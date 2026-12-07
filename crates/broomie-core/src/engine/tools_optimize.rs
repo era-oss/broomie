@@ -1,44 +1,67 @@
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use broomie_analyzer::{
     AppRemnant, AppSource, BrowserExtensionInfo, BtrfsBalanceStatus, ConfigReference, InstalledApp,
-    MachineBundle, OrphanedAppEntry, OutdatedReport, StartupEntry, UpgradePlan, UpgradePolicy,
-    audit_persistence, audit_privacy_permissions, audit_secret_hygiene,
+    MachineBundle, McpSecurityAuditOptions, OrphanedAppEntry, OutdatedReport, SecretAuditOptions,
+    StartupEntry, UpgradePlan, UpgradePolicy, audit_mcp_security, audit_persistence,
+    audit_privacy_permissions, audit_secret_hygiene, audit_secret_hygiene_advanced,
     build_windows_reg_backup_command, collect_outdated_packages,
-    collect_writable_btrfs_uuid_mounts, diff_machine_bundles, export_machine_bundle,
+    collect_outdated_packages_with_meta, collect_writable_btrfs_uuid_mounts,
+    deduplicate_worktree_dependency_dirs_live, diff_machine_bundles, export_machine_bundle,
     find_app_factory_reset_remnants, find_app_leftovers, find_app_remnants,
     find_forced_uninstall_remnants, find_orphaned_app_data, infer_windows_silent_uninstall_plan,
     is_personal_user_data_remnant, list_browser_extensions, list_installed_apps,
-    list_startup_entries, official_uninstaller_warning, parse_btrfs_balance_status,
-    plan_universal_upgrades, probe_btrfs_volume_audit, scan_config_references, set_startup_enabled,
+    list_startup_entries, migrate_mcp_secrets_to_keychain, official_uninstaller_warning,
+    parse_btrfs_balance_status, plan_universal_upgrade_with_meta, probe_btrfs_volume_audit,
+    scan_config_references, set_startup_enabled,
 };
-use broomie_cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+use broomie_cleaners::dev::vm_compact::is_valid_vm_instance_name;
+use broomie_cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel, ScanContext};
+use broomie_helper::{
+    EbpfProbeMode, HelperClient, MACOS_HELPER_LABEL, SYSTEMD_HELPER_UNIT_NAME,
+    WINDOWS_HELPER_SERVICE_NAME, WindowsHelperServicePlan, probe_ebpf_support,
+    render_macos_sm_app_service_plan, render_systemd_unit, render_windows_service_install_plan,
+    resolve_helper_socket_endpoint,
+};
 use broomie_platform::{
     ElevationCredential, ElevationExecOutcome, ElevationPlan, ElevationRunner, ElevationTool,
-    OsKind, PlatformProfile, PrivilegeLevel, ProcessInspector, StandardPaths,
+    OsKeychainBackend, OsKind, PlatformProfile, PrivilegeLevel, ProcessInspector, StandardPaths,
     probe_volume_sanitization_profile,
 };
+use broomie_recovery::{VaultConfig, VaultSnapshotItem, vault_protect_file_with_total};
 #[cfg(unix)]
 use broomie_storage::PrivacyRollbackRecord;
-use broomie_storage::{AuditRecord, StorageDb};
+use broomie_storage::{AuditRecord, McpBaselineRecord, StorageDb, VaultEntryRecord};
 use chrono::Utc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::autostart::{AutoStartMode, autostart_status, set_autostart};
-use crate::config::{BroomieConfig, DeletionMode};
+use crate::config::{BroomieConfig, DeletionMode, ScanProfile};
 use crate::daemon::{
     DaemonUpdatePrepOutcome, prepare_daemon_for_self_update, resolve_daemon_endpoint,
 };
+use crate::engine::monitor_agents::baseline_record_to_pinned;
+use crate::engine::open_storage_or_read_only;
 use crate::error::{BroomieError, SafetyError};
-use crate::events::{CleanItemOutcome, CleanSummary, CoreEvent, VirusTotalHashVerdict};
+use crate::events::{
+    CleanItemOutcome, CleanSummary, CoreEvent, HelperServiceStatus, VirusTotalHashVerdict,
+};
 use crate::optimizer::{
     OptimizationAction, OptimizationApplyResult, OptimizationOutcome, OptimizationRecommendation,
-    OptimizationRegistry, OptimizationRisk, OptimizeContext, btrfs_mount_supports_discard,
+    OptimizationRegistry, OptimizationRisk, OptimizeContext, OsWslVhdxCompactRunner,
+    WslVhdxCompactRunner, btrfs_mount_supports_discard, execute_wsl_vhdx_compaction_with_runner,
     parse_fstrim_verbose_summary, probe_paccache_dry_run_preview,
     verify_sqlite_vacuum_safe_at_apply,
+};
+use crate::plan::build_cleanup_plan;
+use crate::proposal::{
+    PROPOSAL_DEFAULT_TTL_SECS, ProposalVerifyStatus, SignedCleanupProposal,
+    build_signed_cleanup_proposal, normalize_proposal_hash, proposal_from_storage_record,
+    proposal_to_storage_record, verify_signed_cleanup_proposal,
 };
 use crate::safety::{
     DEFAULT_CLI_TIMEOUT, ELEVATION_TIMEOUT, ELEVATION_VALIDATE_TIMEOUT, SafetyGuard,
@@ -224,10 +247,7 @@ fn execute_uninstall_against_apps(
         items.push(app_item);
     }
 
-    let use_windows_elevated = matched_app.is_some_and(|a| a.source == AppSource::WindowsUninstall)
-        && items.iter().any(|i| i.requires_elevation.is_some())
-        && (mode == DeletionMode::DryRun
-            || profile.preferred_elevation() == Some(ElevationTool::WindowsUac));
+    let use_elevated = items.iter().any(|i| i.requires_elevation.is_some());
 
     let progress_cb = |completed: usize, total: usize, freed_bytes: u64| {
         if let Err(err) = events_bg.try_send(CoreEvent::CleanProgress {
@@ -239,7 +259,7 @@ fn execute_uninstall_against_apps(
         }
     };
 
-    let summary = if use_windows_elevated {
+    let summary = if use_elevated {
         guard.execute_clean_elevated_with_progress(
             &items,
             mode,
@@ -335,8 +355,13 @@ impl RealCoreBackend {
         let profile = self.profile.clone();
         let paths = self.paths.clone();
         let status = tokio::task::spawn_blocking(move || {
-            let current_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("broomie"));
-            set_autostart(&profile, &paths, &current_exe, enabled, mode)
+            let exe_hint = match mode {
+                AutoStartMode::Gui => crate::daemon::startup_exe(),
+                AutoStartMode::Daemon | AutoStartMode::Sentinel => {
+                    super::scan_clean::resolve_cli_exe_or_current()
+                }
+            };
+            set_autostart(&profile, &paths, &exe_hint, enabled, mode)
         })
         .await
         .map_err(|e| BroomieError::Other(format!("set autostart join error: {e}")))??;
@@ -473,7 +498,7 @@ impl RealCoreBackend {
         let events_bg = events.clone();
         let app_id_for_task = app_identifier.clone();
 
-        let (summary, refs, official_warning) = tokio::task::spawn_blocking(
+        let uninstall_res = tokio::task::spawn_blocking(
             move || -> Result<(CleanSummary, Vec<ConfigReference>, Option<String>), BroomieError> {
                 let apps = list_installed_apps(&profile, &paths)?;
                 execute_uninstall_against_apps(
@@ -495,8 +520,20 @@ impl RealCoreBackend {
             },
         )
         .await
-        .map_err(|e| BroomieError::Other(format!("uninstall task join error: {e}")))??;
+        .map_err(|e| BroomieError::Other(format!("uninstall task join error: {e}")))?;
 
+        let (summary, refs, official_warning) = match uninstall_res {
+            Ok(ok) => ok,
+            Err(BroomieError::ElevationAuthFailed(msg)) => {
+                Self::emit(&events, CoreEvent::ElevationAuthFailed(msg.clone())).await;
+                return Err(BroomieError::ElevationAuthFailed(msg));
+            }
+            Err(err) => return Err(err),
+        };
+
+        if mode != DeletionMode::DryRun && summary.succeeded_count > 0 {
+            self.invalidate_disk_scan_metrics();
+        }
         Self::emit(&events, CoreEvent::CleanCompleted(summary)).await;
         Self::emit(
             &events,
@@ -612,16 +649,19 @@ impl RealCoreBackend {
 
         let res = tokio::task::spawn_blocking(
             move || -> Result<OptimizationApplyResult, BroomieError> {
-                execute_optimization_command(
+                execute_optimization_command_impl(
                     &recommendation,
                     dry_run,
                     &credential,
+                    Some(&profile),
                     profile.privilege,
                     elevation_runner.as_ref(),
                     inspector.as_ref(),
                     &guard,
                     storage.as_deref(),
                     &cancel_bg,
+                    None,
+                    None,
                 )
             },
         )
@@ -1474,7 +1514,13 @@ impl RealCoreBackend {
         let profile = self.profile.clone();
         let cancel_bg = cancel.clone();
         let plan = tokio::task::spawn_blocking(move || {
-            plan_universal_upgrades(&profile, &policy, &cancel_bg)
+            let (report, meta) = collect_outdated_packages_with_meta(
+                &profile,
+                &policy.included_managers,
+                &policy.excluded_managers,
+                &cancel_bg,
+            );
+            plan_universal_upgrade_with_meta(report, &meta, &policy, Utc::now())
         })
         .await
         .map_err(|e| BroomieError::Other(format!("plan universal upgrade join error: {e}")))?;
@@ -1614,6 +1660,64 @@ impl RealCoreBackend {
         .map_err(|e| BroomieError::Other(format!("diff machine bundles join error: {e}")))??;
 
         Self::emit(&events, CoreEvent::MachineBundleDiffReady(Box::new(diff))).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_compact_wsl_vhdx(
+        &self,
+        prune_docker: bool,
+        distros: Vec<String>,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        let paths = self.paths.clone();
+        let profile = self.profile.clone();
+        let elevation_runner = self.elevation_runner.clone();
+        let cancel_bg = cancel.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            if matches!(profile.os, OsKind::Windows { .. })
+                && profile.privilege != PrivilegeLevel::Administrator
+                && profile.preferred_elevation().is_some()
+            {
+                let runner = ElevatedWslVhdxCompactRunner {
+                    profile: profile.clone(),
+                    elevation_runner,
+                    cancel: cancel_bg.clone(),
+                };
+                let mut effective_profile = profile;
+                effective_profile.privilege = PrivilegeLevel::Administrator;
+                execute_wsl_vhdx_compaction_with_runner(
+                    &paths,
+                    &effective_profile,
+                    prune_docker,
+                    &distros,
+                    None,
+                    &runner,
+                    &cancel_bg,
+                )
+            } else {
+                let runner = OsWslVhdxCompactRunner;
+                execute_wsl_vhdx_compaction_with_runner(
+                    &paths,
+                    &profile,
+                    prune_docker,
+                    &distros,
+                    None,
+                    &runner,
+                    &cancel_bg,
+                )
+            }
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("wsl vhdx compact join error: {e}")))??;
+
+        if report.wsl_shutdown {
+            self.invalidate_disk_scan_metrics();
+        }
+        Self::emit(&events, CoreEvent::WslVhdxCompacted(report)).await;
         Ok(())
     }
 }
@@ -1862,6 +1966,121 @@ fn resolve_target_binary_for_package(package: UpdatePackage) -> Result<PathBuf, 
     )))
 }
 
+fn is_safe_linux_pkg_identifier(id: &str) -> bool {
+    !id.is_empty() && !id.starts_with('-') && !id.contains(['\0', '\n', '\r', '/', '\\'])
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        let triple = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn encode_powershell_utf16le(script: &str) -> String {
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    encode_base64(&bytes)
+}
+
+struct ElevatedWslVhdxCompactRunner {
+    profile: PlatformProfile,
+    elevation_runner: Arc<dyn ElevationRunner>,
+    cancel: CancellationToken,
+}
+
+impl WslVhdxCompactRunner for ElevatedWslVhdxCompactRunner {
+    fn run_step(
+        &self,
+        program: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<(i32, String, String), BroomieError> {
+        if program.eq_ignore_ascii_case("docker") || program.eq_ignore_ascii_case("wsl") {
+            return OsWslVhdxCompactRunner.run_step(program, args, env, timeout);
+        }
+
+        let effective_args_owned: Vec<String>;
+        let effective_args: Vec<&str>;
+        let desc: &str;
+
+        if program.eq_ignore_ascii_case("powershell.exe") {
+            desc = "Compact WSL2 / Docker .vhdx virtual disk via Optimize-VHD (Administrator)";
+            if let Some((_, vhdx_val)) = env.iter().find(|(k, _)| *k == "BROOMIE_VHDX_PATH") {
+                let vhdx_b64 = encode_base64(vhdx_val.as_bytes());
+                let ps_cmd = format!(
+                    "$p=[System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{vhdx_b64}'));Optimize-VHD -Path $p -Mode Full"
+                );
+                effective_args_owned = args
+                    .iter()
+                    .map(|a| {
+                        if a.contains("$env:BROOMIE_VHDX_PATH") {
+                            ps_cmd.clone()
+                        } else {
+                            (*a).to_string()
+                        }
+                    })
+                    .collect();
+                effective_args = effective_args_owned.iter().map(String::as_str).collect();
+            } else {
+                effective_args = args.to_vec();
+            }
+        } else if program.eq_ignore_ascii_case("diskpart.exe") {
+            desc = "Compact WSL2 / Docker .vhdx virtual disk via diskpart (Administrator)";
+            effective_args = args.to_vec();
+        } else {
+            return Err(BroomieError::Other(format!(
+                "refusing unexpected WSL VHDX compaction step `{program}`"
+            )));
+        }
+
+        let plan = ElevationPlan::for_command(&self.profile, program, &effective_args, desc)
+            .ok_or_else(|| {
+                BroomieError::Other(format!(
+                    "no elevation tool available for WSL VHDX compaction step `{program}`"
+                ))
+            })?;
+        let is_cancelled = || self.cancel.is_cancelled();
+        let output = self.elevation_runner.execute_capturing_output(
+            &plan,
+            &ElevationCredential::NativePrompt,
+            timeout,
+            &is_cancelled,
+        );
+        match output.outcome {
+            ElevationExecOutcome::Succeeded => Ok((0, output.stdout, String::new())),
+            ElevationExecOutcome::AuthFailed(msg) => Err(BroomieError::ElevationAuthFailed(msg)),
+            ElevationExecOutcome::Failed(msg) => {
+                if self.cancel.is_cancelled() {
+                    Err(BroomieError::Cancelled)
+                } else {
+                    Ok((1, output.stdout, msg))
+                }
+            }
+        }
+    }
+}
+
 fn is_bundle_owned_by_current_user(bundle_path: &Path, _paths: &StandardPaths) -> bool {
     #[cfg(unix)]
     {
@@ -2022,6 +2241,9 @@ fn build_app_uninstall_item(
             })
         }
         AppSource::Pacman => {
+            if !is_safe_linux_pkg_identifier(&app.identifier) {
+                return None;
+            }
             let elevation = if needs_elev {
                 ElevationPlan::for_command(
                     profile,
@@ -2060,6 +2282,9 @@ fn build_app_uninstall_item(
             })
         }
         AppSource::Apt => {
+            if !is_safe_linux_pkg_identifier(&app.identifier) {
+                return None;
+            }
             let elevation = if needs_elev {
                 ElevationPlan::for_command(
                     profile,
@@ -2098,6 +2323,9 @@ fn build_app_uninstall_item(
             })
         }
         AppSource::Dnf => {
+            if !is_safe_linux_pkg_identifier(&app.identifier) {
+                return None;
+            }
             let elevation = if needs_elev {
                 ElevationPlan::for_command(
                     profile,
@@ -2351,44 +2579,97 @@ fn live_writable_btrfs_mounts() -> Vec<PathBuf> {
         .collect()
 }
 
+fn build_elevation_plan_with_tool(
+    tool: ElevationTool,
+    supports_password_stdin: bool,
+    target_program: &str,
+    target_args: &[&str],
+    description: impl Into<String>,
+) -> Option<ElevationPlan> {
+    let elevation_tools = match tool {
+        ElevationTool::Pkexec => {
+            if supports_password_stdin {
+                vec![ElevationTool::Pkexec, ElevationTool::Sudo]
+            } else {
+                vec![ElevationTool::Pkexec]
+            }
+        }
+        ElevationTool::Sudo => vec![ElevationTool::Sudo],
+        ElevationTool::Osascript => {
+            if supports_password_stdin {
+                vec![ElevationTool::Osascript, ElevationTool::Sudo]
+            } else {
+                vec![ElevationTool::Osascript]
+            }
+        }
+        ElevationTool::WindowsUac => vec![ElevationTool::WindowsUac],
+    };
+    let os = match tool {
+        ElevationTool::Pkexec | ElevationTool::Sudo => {
+            OsKind::Linux(broomie_platform::LinuxDistro::Other("linux".to_string()))
+        }
+        ElevationTool::Osascript => OsKind::MacOs {
+            version: "15.0".to_string(),
+        },
+        ElevationTool::WindowsUac => OsKind::Windows {
+            build: "26100".to_string(),
+        },
+    };
+    let synthetic_profile = PlatformProfile {
+        os,
+        arch: String::new(),
+        hostname: String::new(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: None,
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools,
+    };
+    ElevationPlan::for_command(&synthetic_profile, target_program, target_args, description)
+}
+
 fn build_subcommand_elevation_plan(
     base_plan: &ElevationPlan,
     target_program: &str,
     target_args: &[&str],
     description: impl Into<String>,
-) -> ElevationPlan {
-    let target_args_owned: Vec<String> = target_args.iter().map(|s| (*s).to_string()).collect();
-    let args = match base_plan.tool {
-        ElevationTool::Pkexec | ElevationTool::Sudo => {
-            let mut full = Vec::with_capacity(1 + target_args_owned.len());
-            full.push(target_program.to_string());
-            full.extend(target_args_owned.clone());
-            full
-        }
-        _ => base_plan.args.clone(),
-    };
-    ElevationPlan {
-        tool: base_plan.tool,
-        command: base_plan.command.clone(),
-        args,
-        description: description.into(),
-        requires_tty: base_plan.requires_tty,
-        target_program: target_program.to_string(),
-        target_args: target_args_owned,
-        supports_password_stdin: base_plan.supports_password_stdin,
-    }
+) -> Option<ElevationPlan> {
+    build_elevation_plan_with_tool(
+        base_plan.tool,
+        base_plan.supports_password_stdin,
+        target_program,
+        target_args,
+        description,
+    )
 }
 
-/// Validates Btrfs optimization commands (`btrfs_metadata_balance`, `btrfs_health`, and
-/// `btrfs_resize_max`, including `:<mount>` suffixes) against strict allowlisted shapes and live
-/// writable Btrfs mount points. Never permits unfiltered `btrfs balance start <mp>`, shell wrappers,
-/// or path traversal.
-pub(crate) fn verify_btrfs_command(
+const MACOS_LSREGISTER_PATH: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OptimizationRuleFamily {
+    Standard,
+    BtrfsManaged(BtrfsManagedRule),
+    BtrfsDiscard,
+    MacosSqliteVacuum,
+}
+
+#[derive(Debug, Clone)]
+struct ValidatedOptimizationSpec {
+    family: OptimizationRuleFamily,
+    program: String,
+    args: Vec<String>,
+    allows_elevation: bool,
+    requires_elevation_when_user: bool,
+    description: String,
+}
+
+fn verify_btrfs_command_shape(
     rule_id: &str,
     program: &str,
     args: &[String],
     requires_elevation: Option<&ElevationPlan>,
-    writable_btrfs_mounts: &[PathBuf],
 ) -> Result<PathBuf, String> {
     let Some(kind) = classify_btrfs_managed_rule(rule_id) else {
         return Err(format!("Unsupported Btrfs rule id `{rule_id}`."));
@@ -2452,10 +2733,439 @@ pub(crate) fn verify_btrfs_command(
         }
     }
 
-    let mount_path = PathBuf::from(mp_str);
+    Ok(PathBuf::from(mp_str))
+}
+
+fn is_allowed_macos_sqlite_vacuum_target(rule_id: &str, db_path: &Path, home: &Path) -> bool {
+    let raw = db_path.to_string_lossy();
+    if raw.is_empty()
+        || raw.contains(['\0', '\n', '\r'])
+        || db_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    let Ok(rel) = db_path.strip_prefix(home) else {
+        return false;
+    };
+    let comps: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if comps.len() != rel.components().count() {
+        return false;
+    }
+    let suffix = rule_id.split_once(':').map(|(_, s)| s);
+    match comps.as_slice() {
+        [lib, dir, file] if lib == "Library" && dir == "Safari" && file == "History.db" => {
+            matches!(suffix, None | Some("safari_history"))
+        }
+        [lib, dir, file] if lib == "Library" && dir == "Messages" && file == "chat.db" => {
+            matches!(suffix, None | Some("messages_database"))
+        }
+        [lib, mail, ver, mail_data, file]
+            if lib == "Library"
+                && mail == "Mail"
+                && ver.starts_with('V')
+                && mail_data == "MailData"
+                && file == "Envelope Index" =>
+        {
+            let ver_slug: String = ver
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let expected = format!("apple_mail_envelope_index_{ver_slug}");
+            suffix.is_none() || suffix == Some(expected.as_str())
+        }
+        _ => false,
+    }
+}
+
+fn verify_elevation_plan_matches_spec(
+    rule_id: &str,
+    plan: &ElevationPlan,
+    expected_program: &str,
+    expected_args: &[String],
+) -> Result<(), String> {
+    let Some((target_prog, target_args)) = plan.target_command() else {
+        return Err(format!(
+            "Safety guard rejected elevation plan missing target command for rule `{rule_id}`."
+        ));
+    };
+    if target_prog != expected_program || target_args != expected_args {
+        return Err(format!(
+            "Safety guard rejected mismatched elevation plan target `{target_prog} {}` for rule `{rule_id}`; expected `{expected_program} {}`.",
+            target_args.join(" "),
+            expected_args.join(" "),
+        ));
+    }
+    if matches!(plan.tool, ElevationTool::Sudo | ElevationTool::Pkexec)
+        && (plan.args.first().map(String::as_str) != Some(expected_program)
+            || plan.args.get(1..) != Some(expected_args))
+    {
+        return Err(format!(
+            "Safety guard rejected mismatched outer elevation arguments for rule `{rule_id}`."
+        ));
+    }
+    Ok(())
+}
+
+fn validate_optimization_command_registry(
+    recommendation: &OptimizationRecommendation,
+    guard: &SafetyGuard,
+    privilege: PrivilegeLevel,
+    profile_opt: Option<&PlatformProfile>,
+) -> Result<ValidatedOptimizationSpec, String> {
+    let OptimizationAction::Command {
+        program,
+        args,
+        requires_elevation,
+    } = &recommendation.action
+    else {
+        return Err("Optimization recommendation is not an actionable Command".to_string());
+    };
+
+    if program.is_empty() || program.contains('\0') || args.iter().any(|a| a.contains('\0')) {
+        return Err("invalid optimization command or NUL byte in argument".to_string());
+    }
+
+    let id = recommendation.id.as_str();
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    let spec = if let Some(btrfs_kind) = classify_btrfs_managed_rule(id) {
+        let mp = verify_btrfs_command_shape(id, program, args, requires_elevation.as_ref())?;
+        let mp_display = mp.display();
+        let description = match btrfs_kind {
+            BtrfsManagedRule::MetadataBalance => {
+                format!("Run safe light Btrfs metadata balance (-musage=50) on {mp_display}")
+            }
+            BtrfsManagedRule::HealthBalance => {
+                format!("Balance fragmented Btrfs filesystem on {mp_display}")
+            }
+            BtrfsManagedRule::ResizeMax => {
+                format!("Expand Btrfs filesystem on {mp_display} to fill backing device")
+            }
+        };
+        ValidatedOptimizationSpec {
+            family: OptimizationRuleFamily::BtrfsManaged(btrfs_kind),
+            program: program.clone(),
+            args: args.clone(),
+            allows_elevation: true,
+            requires_elevation_when_user: true,
+            description,
+        }
+    } else if rule_id_matches(id, "opt.storage.btrfs_discard") {
+        let Some(mp) = (match arg_refs.as_slice() {
+            ["-o", "remount,discard=async", mp] if program == "mount" => Some(*mp),
+            _ => None,
+        }) else {
+            return Err(format!(
+                "Safety guard rejected invalid command `{program} {}` for rule `{id}`.",
+                args.join(" ")
+            ));
+        };
+        if !is_safe_mount_arg(mp) {
+            return Err(format!(
+                "Safety guard rejected invalid command `{program} {}` for rule `{id}`.",
+                args.join(" ")
+            ));
+        }
+        if let Some((_, suffix)) = id.split_once(':')
+            && mp != suffix
+        {
+            return Err(format!(
+                "Safety guard rejected Btrfs discard mount `{mp}` not matching rule suffix `{suffix}`."
+            ));
+        }
+        ValidatedOptimizationSpec {
+            family: OptimizationRuleFamily::BtrfsDiscard,
+            program: "mount".to_string(),
+            args: vec![
+                "-o".to_string(),
+                "remount,discard=async".to_string(),
+                mp.to_string(),
+            ],
+            allows_elevation: true,
+            requires_elevation_when_user: true,
+            description: format!("Remount {mp} with Btrfs discard=async"),
+        }
+    } else if rule_id_matches(id, "opt.macos.sqlite_vacuum") {
+        if program != "sqlite3" || arg_refs.len() != 2 || arg_refs[1] != "VACUUM;" {
+            return Err(format!(
+                "Safety guard rejected invalid SQLite vacuum command `{program} {}` for rule `{id}`.",
+                args.join(" ")
+            ));
+        }
+        let db_path = Path::new(arg_refs[0]);
+        if !is_allowed_macos_sqlite_vacuum_target(id, db_path, &guard.paths().home) {
+            return Err(format!(
+                "Safety guard rejected non-allowlisted SQLite database `{}` for rule `{id}`.",
+                db_path.display()
+            ));
+        }
+        ValidatedOptimizationSpec {
+            family: OptimizationRuleFamily::MacosSqliteVacuum,
+            program: "sqlite3".to_string(),
+            args: vec![arg_refs[0].to_string(), "VACUUM;".to_string()],
+            allows_elevation: false,
+            requires_elevation_when_user: false,
+            description: format!("Compact SQLite database {}", db_path.display()),
+        }
+    } else if let Some(vm_name) = id.strip_prefix("opt.storage.colima_fstrim.") {
+        if !is_valid_vm_instance_name(vm_name)
+            || program != "colima"
+            || arg_refs.as_slice() != ["ssh", "--profile", vm_name, "--", "sudo", "fstrim", "-av"]
+        {
+            return Err(format!(
+                "Safety guard rejected invalid Colima fstrim command `{program} {}` for rule `{id}`.",
+                args.join(" ")
+            ));
+        }
+        ValidatedOptimizationSpec {
+            family: OptimizationRuleFamily::Standard,
+            program: "colima".to_string(),
+            args: args.clone(),
+            allows_elevation: false,
+            requires_elevation_when_user: false,
+            description: format!("Run fstrim inside Colima profile {vm_name}"),
+        }
+    } else if let Some(vm_name) = id.strip_prefix("opt.storage.lima_fstrim.") {
+        if !is_valid_vm_instance_name(vm_name)
+            || program != "limactl"
+            || arg_refs.as_slice() != ["shell", vm_name, "--", "sudo", "fstrim", "-av"]
+        {
+            return Err(format!(
+                "Safety guard rejected invalid Lima fstrim command `{program} {}` for rule `{id}`.",
+                args.join(" ")
+            ));
+        }
+        ValidatedOptimizationSpec {
+            family: OptimizationRuleFamily::Standard,
+            program: "limactl".to_string(),
+            args: args.clone(),
+            allows_elevation: false,
+            requires_elevation_when_user: false,
+            description: format!("Run fstrim inside Lima instance {vm_name}"),
+        }
+    } else {
+        let (exp_prog, exp_args, allows_elev, req_elev_user, desc): (
+            &str,
+            &[&str],
+            bool,
+            bool,
+            &str,
+        ) = match id {
+            "opt.storage.fstrim_timer" => (
+                "systemctl",
+                &["enable", "--now", "fstrim.timer"],
+                true,
+                true,
+                "Enable and start weekly fstrim.timer",
+            ),
+            "opt.storage.fstrim_now" => (
+                "fstrim",
+                &["-av"],
+                true,
+                true,
+                "Run fstrim -av to reclaim unused storage blocks",
+            ),
+            "opt.system.journald_cap" => (
+                "journalctl",
+                &["--vacuum-size=500M"],
+                true,
+                true,
+                "Vacuum systemd journal logs to 500 MiB",
+            ),
+            "opt.system.paccache_keep1" => (
+                "paccache",
+                &["-rk1"],
+                true,
+                true,
+                "Clean pacman package cache keeping 1 version (-rk1)",
+            ),
+            "opt.system.paccache_uninstalled" => (
+                "paccache",
+                &["-ruk0"],
+                true,
+                true,
+                "Remove uninstalled packages from pacman cache (-ruk0)",
+            ),
+            "opt.linux.dns_flush" => (
+                "resolvectl",
+                &["flush-caches"],
+                false,
+                false,
+                "Flush systemd-resolved DNS cache",
+            ),
+            "opt.macos.dsstore_network" => (
+                "defaults",
+                &[
+                    "write",
+                    "com.apple.desktopservices",
+                    "DSDontWriteNetworkStores",
+                    "-bool",
+                    "true",
+                ],
+                false,
+                false,
+                "Disable .DS_Store files on network volumes",
+            ),
+            "opt.macos.quicklook_cache" => (
+                "qlmanage",
+                &["-r", "cache"],
+                false,
+                false,
+                "Reset macOS QuickLook cache",
+            ),
+            "macos.launchservices_rebuild" => (
+                MACOS_LSREGISTER_PATH,
+                &["-gc", "-r", "-all", "local,system,user"],
+                false,
+                false,
+                "Rebuild macOS LaunchServices database",
+            ),
+            "macos.quicklook_reset" => (
+                "sh",
+                &["-c", "qlmanage -r && qlmanage -r cache"],
+                false,
+                false,
+                "Reset macOS QuickLook server and cache",
+            ),
+            "macos.font_cache_reset" => (
+                "atsutil",
+                &["databases", "-removeUser"],
+                false,
+                false,
+                "Reset macOS user font cache",
+            ),
+            "opt.macos.dns_flush" => (
+                "sh",
+                &[
+                    "-c",
+                    "dscacheutil -flushcache && killall -HUP mDNSResponder",
+                ],
+                true,
+                true,
+                "Flush macOS DNS cache and signal mDNSResponder",
+            ),
+            "opt.windows.trim_disabled" => (
+                "fsutil",
+                &["behavior", "set", "DisableDeleteNotify", "0"],
+                true,
+                true,
+                "Enable Windows TRIM (DisableDeleteNotify = 0)",
+            ),
+            "win.winsxs_cleanup" => (
+                "dism.exe",
+                &["/Online", "/Cleanup-Image", "/StartComponentCleanup"],
+                true,
+                true,
+                "Run DISM StartComponentCleanup to reclaim WinSxS space",
+            ),
+            "opt.windows.dns_flush" => (
+                "ipconfig",
+                &["/flushdns"],
+                false,
+                false,
+                "Flush Windows DNS resolver cache",
+            ),
+            _ => {
+                return Err(format!(
+                    "Safety guard rejected unknown or non-allowlisted optimization rule `{id}`."
+                ));
+            }
+        };
+
+        if program != exp_prog || arg_refs.as_slice() != exp_args {
+            return Err(format!(
+                "Safety guard rejected non-allowlisted command `{program} {}` for rule `{id}`.",
+                args.join(" ")
+            ));
+        }
+
+        ValidatedOptimizationSpec {
+            family: OptimizationRuleFamily::Standard,
+            program: exp_prog.to_string(),
+            args: exp_args.iter().map(|s| (*s).to_string()).collect(),
+            allows_elevation: allows_elev,
+            requires_elevation_when_user: req_elev_user,
+            description: desc.to_string(),
+        }
+    };
+
+    match requires_elevation {
+        Some(caller_plan) => {
+            if !spec.allows_elevation {
+                return Err(format!(
+                    "Safety guard rejected unexpected privilege elevation plan for unprivileged rule `{id}`."
+                ));
+            }
+            verify_elevation_plan_matches_spec(id, caller_plan, &spec.program, &spec.args)?;
+            if let Some(profile) = profile_opt {
+                if profile.preferred_elevation().is_none() {
+                    return Err(format!(
+                        "No supported elevation tool available on host for rule `{id}`."
+                    ));
+                }
+                if !profile.elevation_tools.contains(&caller_plan.tool) {
+                    return Err(format!(
+                        "Safety guard rejected unsupported elevation tool {:?} for rule `{id}`.",
+                        caller_plan.tool
+                    ));
+                }
+            }
+        }
+        None => {
+            if spec.requires_elevation_when_user && privilege == PrivilegeLevel::User {
+                return Err(format!(
+                    "Safety guard rejected unprivileged execution of elevation-required rule `{id}`."
+                ));
+            }
+        }
+    }
+
+    Ok(spec)
+}
+
+/// Validates an [`OptimizationRecommendation`] command payload against the server-side registry.
+#[allow(dead_code)]
+pub(crate) fn validate_server_optimization_recommendation(
+    recommendation: &OptimizationRecommendation,
+    guard: &SafetyGuard,
+    privilege: PrivilegeLevel,
+) -> Result<(), String> {
+    if matches!(recommendation.action, OptimizationAction::Advisory { .. }) {
+        return Ok(());
+    }
+    validate_optimization_command_registry(recommendation, guard, privilege, None).map(|_| ())
+}
+
+/// Validates Btrfs optimization commands (`btrfs_metadata_balance`, `btrfs_health`, and
+/// `btrfs_resize_max`, including `:<mount>` suffixes) against strict allowlisted shapes and live
+/// writable Btrfs mount points. Never permits unfiltered `btrfs balance start <mp>`, shell wrappers,
+/// or path traversal.
+pub(crate) fn verify_btrfs_command(
+    rule_id: &str,
+    program: &str,
+    args: &[String],
+    requires_elevation: Option<&ElevationPlan>,
+    writable_btrfs_mounts: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let mount_path = verify_btrfs_command_shape(rule_id, program, args, requires_elevation)?;
     if !writable_btrfs_mounts.iter().any(|m| m == &mount_path) {
         return Err(format!(
-            "Safety guard rejected `{mp_str}`: target is not a live mounted writable Btrfs filesystem."
+            "Safety guard rejected `{}`: target is not a live mounted writable Btrfs filesystem.",
+            mount_path.display()
         ));
     }
 
@@ -2615,12 +3325,16 @@ fn check_btrfs_balance_preflight_idle_with_probes(
             .map_err(BtrfsPreflightError::Fatal)?;
             *credential_validated = true;
         }
-        let status_plan = build_subcommand_elevation_plan(
+        let Some(status_plan) = build_subcommand_elevation_plan(
             base_plan,
             "btrfs",
             &["balance", "status", &mp_str],
             format!("Pre-flight check `btrfs balance status {mp_str}`"),
-        );
+        ) else {
+            return Err(BtrfsPreflightError::Fatal(BroomieError::Other(
+                "could not build elevation plan for `btrfs balance status`".to_string(),
+            )));
+        };
         let is_cancelled = || cancel.is_cancelled();
         match elevation_runner.execute(
             &status_plan,
@@ -2725,7 +3439,7 @@ fn cancel_active_btrfs_balance_best_effort(
             "btrfs",
             &["balance", "cancel", &mp_str],
             format!("Cancel aborted Btrfs balance on {mp_str}"),
-        );
+        )?;
         return match elevation_runner.execute(
             &cancel_plan,
             credential,
@@ -2918,14 +3632,36 @@ fn execute_btrfs_resize_max_steps(
 
     let trim_args = vec!["-v".to_string(), mp_str.clone()];
     let trim_cmd_display = format!("fstrim -v {mp_str}");
-    let trim_plan = requires_elevation.map(|base| {
-        build_subcommand_elevation_plan(
+    let trim_plan = if let Some(base) = requires_elevation {
+        let Some(plan) = build_subcommand_elevation_plan(
             base,
             "fstrim",
             &["-v", &mp_str],
             format!("Trim freed space on {mp_str} after Btrfs resize"),
-        )
-    });
+        ) else {
+            let detail = format!(
+                "{step1_detail}; post-resize `{trim_cmd_display}` failed: could not build elevation plan"
+            );
+            record_real_optimization_audit(
+                storage,
+                &recommendation.id,
+                &format!("{cmd_display}; {trim_cmd_display}"),
+                recommendation.risk,
+                "Attention",
+                Some("could not build elevation plan for post-resize fstrim".to_string()),
+            )?;
+            return Ok(OptimizationApplyResult {
+                id: recommendation.id.clone(),
+                title: recommendation.title.clone(),
+                outcome: OptimizationOutcome::Attention,
+                detail,
+                dry_run: false,
+            });
+        };
+        Some(plan)
+    } else {
+        None
+    };
 
     match execute_single_command_step(
         recommendation,
@@ -2986,8 +3722,9 @@ fn execute_btrfs_resize_max_steps(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-fn execute_optimization_command(
+pub(crate) fn execute_optimization_command_with_probes(
     recommendation: &OptimizationRecommendation,
     dry_run: bool,
     credential: &ElevationCredential,
@@ -2997,27 +3734,31 @@ fn execute_optimization_command(
     guard: &SafetyGuard,
     storage: Option<&StorageDb>,
     cancel: &CancellationToken,
+    writable_btrfs_mounts_override: Option<&[PathBuf]>,
+    resize_post_trim_override: Option<bool>,
 ) -> Result<OptimizationApplyResult, BroomieError> {
-    execute_optimization_command_with_probes(
+    execute_optimization_command_impl(
         recommendation,
         dry_run,
         credential,
+        None,
         privilege,
         elevation_runner,
         inspector,
         guard,
         storage,
         cancel,
-        None,
-        None,
+        writable_btrfs_mounts_override,
+        resize_post_trim_override,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_optimization_command_with_probes(
+fn execute_optimization_command_impl(
     recommendation: &OptimizationRecommendation,
     dry_run: bool,
     credential: &ElevationCredential,
+    profile_opt: Option<&PlatformProfile>,
     privilege: PrivilegeLevel,
     elevation_runner: &dyn ElevationRunner,
     inspector: &dyn ProcessInspector,
@@ -3048,25 +3789,100 @@ pub(crate) fn execute_optimization_command_with_probes(
     };
 
     let cmd_display = format_optimization_command(program, args);
-    let btrfs_rule = classify_btrfs_managed_rule(&recommendation.id);
+    let spec =
+        match validate_optimization_command_registry(recommendation, guard, privilege, profile_opt)
+        {
+            Ok(spec) => spec,
+            Err(reason) => {
+                record_real_optimization_audit(
+                    storage,
+                    &recommendation.id,
+                    &cmd_display,
+                    recommendation.risk,
+                    "Failed",
+                    Some(reason.clone()),
+                )?;
+                return Ok(OptimizationApplyResult {
+                    id: recommendation.id.clone(),
+                    title: recommendation.title.clone(),
+                    outcome: OptimizationOutcome::Failed,
+                    detail: reason,
+                    dry_run,
+                });
+            }
+        };
+
+    // Reconstruct the ElevationPlan strictly server-side from validated registry program + args;
+    // never execute a caller-supplied ElevationPlan directly (CORE-05).
+    let reconstructed_plan: Option<ElevationPlan> = if spec.allows_elevation
+        && privilege == PrivilegeLevel::User
+    {
+        if let Some(caller_plan) = requires_elevation.as_ref() {
+            let arg_refs: Vec<&str> = spec.args.iter().map(String::as_str).collect();
+            let plan = match profile_opt {
+                Some(profile) => {
+                    ElevationPlan::for_command(profile, &spec.program, &arg_refs, &spec.description)
+                }
+                None => build_elevation_plan_with_tool(
+                    caller_plan.tool,
+                    caller_plan.supports_password_stdin,
+                    &spec.program,
+                    &arg_refs,
+                    &spec.description,
+                ),
+            };
+            if plan.is_none() {
+                let msg = format!(
+                    "Could not reconstruct server-side elevation plan for rule `{}`.",
+                    recommendation.id
+                );
+                record_real_optimization_audit(
+                    storage,
+                    &recommendation.id,
+                    &cmd_display,
+                    recommendation.risk,
+                    "Failed",
+                    Some(msg.clone()),
+                )?;
+                return Ok(OptimizationApplyResult {
+                    id: recommendation.id.clone(),
+                    title: recommendation.title.clone(),
+                    outcome: OptimizationOutcome::Failed,
+                    detail: msg,
+                    dry_run,
+                });
+            }
+            plan
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let btrfs_rule = match spec.family {
+        OptimizationRuleFamily::BtrfsManaged(kind) => Some(kind),
+        _ => None,
+    };
+    let validated_cmd_display = format_optimization_command(&spec.program, &spec.args);
 
     if dry_run {
         let detail = if matches!(
             recommendation.id.as_str(),
             "opt.system.paccache_keep1" | "opt.system.paccache_uninstalled"
-        ) && program == "paccache"
+        ) && spec.program == "paccache"
         {
             let uninstalled_only = recommendation.id == "opt.system.paccache_uninstalled";
             if let Some(preview) = probe_paccache_dry_run_preview(uninstalled_only) {
                 format!(
-                    "Dry-run (`{cmd_display}`): {} candidate package(s), {} reclaimable",
+                    "Dry-run (`{validated_cmd_display}`): {} candidate package(s), {} reclaimable",
                     preview.candidate_count, preview.size_display
                 )
             } else {
-                format!("Dry-run: would execute `{cmd_display}`")
+                format!("Dry-run: would execute `{validated_cmd_display}`")
             }
         } else if btrfs_rule == Some(BtrfsManagedRule::ResizeMax)
-            && let Some(mp_arg) = args.get(3)
+            && let Some(mp_arg) = spec.args.get(3)
         {
             let discard_supported = resize_post_trim_override.unwrap_or_else(|| {
                 btrfs_mount_supports_discard(Path::new(mp_arg))
@@ -3074,20 +3890,20 @@ pub(crate) fn execute_optimization_command_with_probes(
             });
             if discard_supported {
                 format!(
-                    "Dry-run: would execute `{cmd_display}` followed by discrete `fstrim -v {mp_arg}`"
+                    "Dry-run: would execute `{validated_cmd_display}` followed by discrete `fstrim -v {mp_arg}`"
                 )
             } else {
                 format!(
-                    "Dry-run: would execute `{cmd_display}` (post-resize `fstrim` skipped: backing device discard unsupported)"
+                    "Dry-run: would execute `{validated_cmd_display}` (post-resize `fstrim` skipped: backing device discard unsupported)"
                 )
             }
         } else {
-            format!("Dry-run: would execute `{cmd_display}`")
+            format!("Dry-run: would execute `{validated_cmd_display}`")
         };
         record_real_optimization_audit(
             storage,
             &recommendation.id,
-            &cmd_display,
+            &validated_cmd_display,
             recommendation.risk,
             "DryRun",
             None,
@@ -3098,25 +3914,6 @@ pub(crate) fn execute_optimization_command_with_probes(
             outcome: OptimizationOutcome::DryRun,
             detail,
             dry_run: true,
-        });
-    }
-
-    if program.is_empty() || program.contains('\0') || args.iter().any(|a| a.contains('\0')) {
-        let msg = "invalid optimization command or NUL byte in argument".to_string();
-        record_real_optimization_audit(
-            storage,
-            &recommendation.id,
-            &cmd_display,
-            recommendation.risk,
-            "Failed",
-            Some(msg.clone()),
-        )?;
-        return Ok(OptimizationApplyResult {
-            id: recommendation.id.clone(),
-            title: recommendation.title.clone(),
-            outcome: OptimizationOutcome::Failed,
-            detail: msg,
-            dry_run: false,
         });
     }
 
@@ -3133,9 +3930,9 @@ pub(crate) fn execute_optimization_command_with_probes(
         };
         let target_mount = match verify_btrfs_command(
             &recommendation.id,
-            program,
-            args,
-            requires_elevation.as_ref(),
+            &spec.program,
+            &spec.args,
+            reconstructed_plan.as_ref(),
             btrfs_mounts,
         ) {
             Ok(mp) => mp,
@@ -3143,7 +3940,7 @@ pub(crate) fn execute_optimization_command_with_probes(
                 record_real_optimization_audit(
                     storage,
                     &recommendation.id,
-                    &cmd_display,
+                    &validated_cmd_display,
                     recommendation.risk,
                     "Failed",
                     Some(reason.clone()),
@@ -3160,10 +3957,10 @@ pub(crate) fn execute_optimization_command_with_probes(
         match check_btrfs_balance_preflight_idle(
             recommendation,
             &target_mount,
-            &cmd_display,
+            &validated_cmd_display,
             privilege,
             credential,
-            requires_elevation.as_ref(),
+            reconstructed_plan.as_ref(),
             elevation_runner,
             storage,
             cancel,
@@ -3174,7 +3971,7 @@ pub(crate) fn execute_optimization_command_with_probes(
                 record_real_optimization_audit(
                     storage,
                     &recommendation.id,
-                    &cmd_display,
+                    &validated_cmd_display,
                     recommendation.risk,
                     "Skipped",
                     Some(skip_reason.clone()),
@@ -3190,18 +3987,48 @@ pub(crate) fn execute_optimization_command_with_probes(
             Err(BtrfsPreflightError::Fatal(err)) => return Err(err),
         }
         btrfs_target_mount = Some(target_mount);
+    } else if spec.family == OptimizationRuleFamily::BtrfsDiscard
+        && let Some(mp_arg) = spec.args.get(2)
+    {
+        let live_mounts;
+        let btrfs_mounts: &[PathBuf] = match writable_btrfs_mounts_override {
+            Some(m) => m,
+            None => {
+                live_mounts = live_writable_btrfs_mounts();
+                &live_mounts
+            }
+        };
+        let mount_path = Path::new(mp_arg);
+        if !btrfs_mounts.iter().any(|m| m == mount_path) {
+            let reason = format!(
+                "Safety guard rejected `{mp_arg}`: target is not a live mounted writable Btrfs filesystem."
+            );
+            record_real_optimization_audit(
+                storage,
+                &recommendation.id,
+                &validated_cmd_display,
+                recommendation.risk,
+                "Failed",
+                Some(reason.clone()),
+            )?;
+            return Ok(OptimizationApplyResult {
+                id: recommendation.id.clone(),
+                title: recommendation.title.clone(),
+                outcome: OptimizationOutcome::Failed,
+                detail: reason,
+                dry_run: false,
+            });
+        }
     }
 
-    if (recommendation.id == "opt.macos.sqlite_vacuum"
-        || recommendation.id.starts_with("opt.macos.sqlite_vacuum:"))
-        && program == "sqlite3"
-        && let Some(db_arg) = args.first()
+    if spec.family == OptimizationRuleFamily::MacosSqliteVacuum
+        && let Some(db_arg) = spec.args.first()
         && let Err(reason) = verify_sqlite_vacuum_safe_at_apply(Path::new(db_arg), inspector, guard)
     {
         record_real_optimization_audit(
             storage,
             &recommendation.id,
-            &cmd_display,
+            &validated_cmd_display,
             recommendation.risk,
             "Skipped",
             Some(reason.clone()),
@@ -3215,10 +4042,10 @@ pub(crate) fn execute_optimization_command_with_probes(
         });
     }
 
-    if requires_elevation.is_some() && privilege == PrivilegeLevel::User && !credential_validated {
+    if reconstructed_plan.is_some() && privilege == PrivilegeLevel::User && !credential_validated {
         validate_elevation_credential(
             recommendation,
-            &cmd_display,
+            &validated_cmd_display,
             credential,
             elevation_runner,
             storage,
@@ -3236,10 +4063,10 @@ pub(crate) fn execute_optimization_command_with_probes(
         return execute_btrfs_resize_max_steps(
             recommendation,
             target_mount,
-            &cmd_display,
-            program,
-            args,
-            requires_elevation.as_ref(),
+            &validated_cmd_display,
+            &spec.program,
+            &spec.args,
+            reconstructed_plan.as_ref(),
             privilege,
             credential,
             elevation_runner,
@@ -3264,7 +4091,7 @@ pub(crate) fn execute_optimization_command_with_probes(
         DEFAULT_CLI_TIMEOUT
     };
 
-    if let Some(plan) = requires_elevation
+    if let Some(ref plan) = reconstructed_plan
         && privilege == PrivilegeLevel::User
     {
         let is_cancelled = || cancel.is_cancelled();
@@ -3279,7 +4106,7 @@ pub(crate) fn execute_optimization_command_with_probes(
                 record_real_optimization_audit(
                     storage,
                     &recommendation.id,
-                    &cmd_display,
+                    &validated_cmd_display,
                     recommendation.risk,
                     "Applied",
                     None,
@@ -3290,7 +4117,7 @@ pub(crate) fn execute_optimization_command_with_probes(
                     outcome: OptimizationOutcome::Applied,
                     detail: format_applied_optimization_detail(
                         &recommendation.id,
-                        &cmd_display,
+                        &validated_cmd_display,
                         true,
                         &output.stdout,
                     ),
@@ -3301,7 +4128,7 @@ pub(crate) fn execute_optimization_command_with_probes(
                 record_real_optimization_audit(
                     storage,
                     &recommendation.id,
-                    &cmd_display,
+                    &validated_cmd_display,
                     recommendation.risk,
                     "Failed",
                     Some(msg.clone()),
@@ -3318,7 +4145,7 @@ pub(crate) fn execute_optimization_command_with_probes(
                         target_mount,
                         privilege,
                         credential,
-                        requires_elevation.as_ref(),
+                        reconstructed_plan.as_ref(),
                         elevation_runner,
                     );
                     if cancel.is_cancelled() {
@@ -3331,7 +4158,7 @@ pub(crate) fn execute_optimization_command_with_probes(
                     record_real_optimization_audit(
                         storage,
                         &recommendation.id,
-                        &cmd_display,
+                        &validated_cmd_display,
                         recommendation.risk,
                         "Failed",
                         Some(full_msg.clone()),
@@ -3350,7 +4177,7 @@ pub(crate) fn execute_optimization_command_with_probes(
                 record_real_optimization_audit(
                     storage,
                     &recommendation.id,
-                    &cmd_display,
+                    &validated_cmd_display,
                     recommendation.risk,
                     "Failed",
                     Some(msg.clone()),
@@ -3366,12 +4193,12 @@ pub(crate) fn execute_optimization_command_with_probes(
         };
     }
 
-    match run_bounded_cli_command(program, args, cli_timeout, None, cancel) {
+    match run_bounded_cli_command(&spec.program, &spec.args, cli_timeout, None, cancel) {
         Ok(stdout) => {
             record_real_optimization_audit(
                 storage,
                 &recommendation.id,
-                &cmd_display,
+                &validated_cmd_display,
                 recommendation.risk,
                 "Applied",
                 None,
@@ -3382,7 +4209,7 @@ pub(crate) fn execute_optimization_command_with_probes(
                 outcome: OptimizationOutcome::Applied,
                 detail: format_applied_optimization_detail(
                     &recommendation.id,
-                    &cmd_display,
+                    &validated_cmd_display,
                     false,
                     &stdout,
                 ),
@@ -3423,7 +4250,7 @@ pub(crate) fn execute_optimization_command_with_probes(
             record_real_optimization_audit(
                 storage,
                 &recommendation.id,
-                &cmd_display,
+                &validated_cmd_display,
                 recommendation.risk,
                 "Failed",
                 Some(full_msg.clone()),
@@ -3436,6 +4263,1609 @@ pub(crate) fn execute_optimization_command_with_probes(
                 dry_run: false,
             })
         }
+    }
+}
+
+const READ_ONLY_HELPER_OR_MUTATION_ERR: &str =
+    "read-only backend cannot access broomie-helper or mutate state";
+
+fn vault_record_to_item_local(rec: &VaultEntryRecord) -> VaultSnapshotItem {
+    VaultSnapshotItem {
+        id: rec.id.clone(),
+        original_path: PathBuf::from(&rec.original_path),
+        vault_path: PathBuf::from(&rec.vault_path),
+        size_bytes: rec.size_bytes,
+        content_hash: rec.blake3_hex.clone(),
+        created_at: rec.created_at,
+        expires_at: rec.expires_at,
+        watched_root: PathBuf::from(&rec.watched_root),
+        used_cow_clone: rec.used_cow_clone,
+    }
+}
+
+fn vault_item_to_record_local(item: &VaultSnapshotItem) -> VaultEntryRecord {
+    VaultEntryRecord {
+        id: item.id.clone(),
+        original_path: item.original_path.to_string_lossy().into_owned(),
+        vault_path: item.vault_path.to_string_lossy().into_owned(),
+        size_bytes: item.size_bytes,
+        blake3_hex: item.content_hash.clone(),
+        created_at: item.created_at,
+        expires_at: item.expires_at,
+        watched_root: item.watched_root.to_string_lossy().into_owned(),
+        used_cow_clone: item.used_cow_clone,
+    }
+}
+
+const TRUSTED_UNIX_HELPER_INSTALL_PATH: &str = "/usr/local/libexec/broomie-helper";
+const MACOS_BUNDLE_HELPER_REL_SUBPATH: &str = "Library/LaunchServices/dev.broomie.helper";
+
+fn is_non_symlink_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+}
+
+fn resolve_helper_binary_path_from(
+    startup_exe: &Path,
+    current_exe: Option<&Path>,
+    program_files: Option<&OsStr>,
+    os: &OsKind,
+) -> Option<PathBuf> {
+    let exe_name = if matches!(os, OsKind::Windows { .. }) {
+        "broomie-helper.exe"
+    } else {
+        "broomie-helper"
+    };
+
+    for exe in std::iter::once(startup_exe).chain(current_exe) {
+        if let Some(parent) = exe.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            if matches!(os, OsKind::MacOs { .. })
+                && let Some(contents_dir) = parent.parent()
+            {
+                let bundle_helper = contents_dir.join(MACOS_BUNDLE_HELPER_REL_SUBPATH);
+                if is_non_symlink_regular_file(&bundle_helper) {
+                    return Some(bundle_helper);
+                }
+            }
+            let sibling = parent.join(exe_name);
+            if is_non_symlink_regular_file(&sibling) {
+                return Some(sibling);
+            }
+        }
+    }
+
+    match os {
+        OsKind::Linux(_) => {
+            for candidate in [
+                Path::new("/usr/local/libexec/broomie-helper"),
+                Path::new("/usr/libexec/broomie-helper"),
+            ] {
+                if is_non_symlink_regular_file(candidate) {
+                    return Some(candidate.to_path_buf());
+                }
+            }
+        }
+        OsKind::MacOs { .. } => {
+            for candidate in [
+                Path::new("/usr/local/libexec/broomie-helper"),
+                Path::new("/usr/libexec/broomie-helper"),
+                Path::new(
+                    "/Applications/Broomie.app/Contents/Library/LaunchServices/dev.broomie.helper",
+                ),
+            ] {
+                if is_non_symlink_regular_file(candidate) {
+                    return Some(candidate.to_path_buf());
+                }
+            }
+        }
+        OsKind::Windows { .. } => {
+            if let Some(pf) = program_files
+                && !pf.is_empty()
+            {
+                let pf_path = Path::new(pf);
+                if pf_path.is_absolute() {
+                    let candidate = pf_path.join("Broomie").join("broomie-helper.exe");
+                    if is_non_symlink_regular_file(&candidate) {
+                        return Some(candidate);
+                    }
+                }
+            }
+            #[cfg(windows)]
+            {
+                let fallback = Path::new(r"C:\Program Files\Broomie\broomie-helper.exe");
+                if is_non_symlink_regular_file(fallback) {
+                    return Some(fallback.to_path_buf());
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn resolve_helper_binary_path_for_os(os: &OsKind) -> Option<PathBuf> {
+    let startup = crate::daemon::startup_exe();
+    let current = std::env::current_exe().ok();
+    let program_files = std::env::var_os("ProgramFiles");
+    resolve_helper_binary_path_from(&startup, current.as_deref(), program_files.as_deref(), os)
+}
+
+#[cfg(unix)]
+fn verify_unix_dir_trust(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|err| format!("failed to stat directory {}: {err}", dir.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing symlinked system directory {}",
+            dir.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(format!("path {} is not a directory", dir.display()));
+    }
+    if meta.uid() != 0 {
+        return Err(format!(
+            "directory {} must be owned by root (uid=0, found uid={})",
+            dir.display(),
+            meta.uid()
+        ));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if (mode & 0o022) != 0 {
+        return Err(format!(
+            "directory {} has insecure group/world write permissions ({mode:#o})",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+fn verify_unix_existing_ancestors_trusted(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!(
+            "privileged Unix path must be absolute without '..': {}",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!("refusing symlinked target {}", path.display()));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!("failed to stat {}: {err}", path.display()));
+            }
+        }
+        for ancestor in path.ancestors().skip(1) {
+            if ancestor.as_os_str().is_empty() {
+                continue;
+            }
+            match std::fs::symlink_metadata(ancestor) {
+                Ok(_) => verify_unix_dir_trust(ancestor)?,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(format!(
+                        "failed to stat ancestor {}: {err}",
+                        ancestor.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_unix_trusted_binary_and_parents(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!(
+            "helper binary path must be absolute without '..': {}",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|err| format!("failed to stat helper binary {}: {err}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing symlinked helper binary {}",
+                path.display()
+            ));
+        }
+        if !meta.is_file() {
+            return Err(format!(
+                "helper binary {} is not a regular file",
+                path.display()
+            ));
+        }
+        if meta.uid() != 0 {
+            return Err(format!(
+                "helper binary {} must be root-owned (uid=0, found uid={})",
+                path.display(),
+                meta.uid()
+            ));
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o022) != 0 {
+            return Err(format!(
+                "helper binary {} must not be group- or world-writable ({mode:#o})",
+                path.display()
+            ));
+        }
+        for ancestor in path.ancestors().skip(1) {
+            if ancestor.as_os_str().is_empty() {
+                continue;
+            }
+            verify_unix_dir_trust(ancestor)?;
+        }
+    }
+    Ok(())
+}
+
+fn default_trusted_helper_install_path(os: &OsKind) -> PathBuf {
+    match os {
+        OsKind::Windows { .. } => {
+            if let Some(pf) = std::env::var_os("ProgramFiles")
+                && !pf.is_empty()
+                && Path::new(&pf).is_absolute()
+            {
+                return PathBuf::from(pf).join("Broomie").join("broomie-helper.exe");
+            }
+            PathBuf::from(r"C:\Program Files\Broomie\broomie-helper.exe")
+        }
+        OsKind::Linux(_) | OsKind::MacOs { .. } => PathBuf::from(TRUSTED_UNIX_HELPER_INSTALL_PATH),
+    }
+}
+
+fn is_trusted_system_unix_helper_location(path: &Path) -> bool {
+    path.starts_with("/usr/local/libexec")
+        || path.starts_with("/usr/libexec")
+        || path.starts_with("/usr/bin")
+        || path.starts_with("/usr/local/bin")
+}
+
+fn resolve_helper_install_target(
+    profile: &PlatformProfile,
+    resolved_bin: Option<&Path>,
+) -> PathBuf {
+    let default_target = default_trusted_helper_install_path(&profile.os);
+    let Some(candidate) = resolved_bin else {
+        return default_target;
+    };
+    match profile.os {
+        OsKind::Linux(_) | OsKind::MacOs { .. } => {
+            if is_trusted_system_unix_helper_location(candidate)
+                && verify_unix_trusted_binary_and_parents(candidate).is_ok()
+            {
+                candidate.to_path_buf()
+            } else {
+                default_target
+            }
+        }
+        OsKind::Windows { .. } => {
+            if let Some(default_dir) = default_target.parent()
+                && candidate.starts_with(default_dir)
+            {
+                candidate.to_path_buf()
+            } else {
+                default_target
+            }
+        }
+    }
+}
+
+fn build_windows_helper_install_ps_script(
+    src_bin: &Path,
+    dst_bin: &Path,
+    win_plan: &WindowsHelperServicePlan,
+) -> Result<String, BroomieError> {
+    let src_str = src_bin.to_string_lossy();
+    let dst_str = dst_bin.to_string_lossy();
+    if src_str.contains(['\0', '\r', '\n']) || dst_str.contains(['\0', '\r', '\n']) {
+        return Err(BroomieError::Other(
+            "invalid NUL or newline in helper binary path".to_string(),
+        ));
+    }
+    for arg in win_plan
+        .sc_create_args
+        .iter()
+        .chain(win_plan.sc_privs_args.iter())
+    {
+        if arg.contains(['\0', '\r', '\n']) {
+            return Err(BroomieError::Other(
+                "invalid NUL or newline in Windows helper service argument".to_string(),
+            ));
+        }
+    }
+
+    let ps_b64_expr = |raw: &str| {
+        let b64 = encode_base64(raw.as_bytes());
+        format!("[System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}'))")
+    };
+
+    let dst_expr = ps_b64_expr(&dst_str);
+    let copy_block = if src_bin != dst_bin {
+        let src_expr = ps_b64_expr(&src_str);
+        format!(
+            "$src={src_expr};$dstDir=Split-Path -Parent $dst;if(-not (Test-Path -LiteralPath $dstDir)){{New-Item -ItemType Directory -Path $dstDir -Force|Out-Null}};Copy-Item -LiteralPath $src -Destination $dst -Force;"
+        )
+    } else {
+        String::new()
+    };
+
+    let create_exprs: Vec<String> = win_plan
+        .sc_create_args
+        .iter()
+        .map(|a| ps_b64_expr(a))
+        .collect();
+    let privs_exprs: Vec<String> = win_plan
+        .sc_privs_args
+        .iter()
+        .map(|a| ps_b64_expr(a))
+        .collect();
+
+    Ok(format!(
+        "$ErrorActionPreference='Stop';if(Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue){{$PSNativeCommandUseErrorActionPreference=$false}};$dst={dst_expr};& sc.exe stop {WINDOWS_HELPER_SERVICE_NAME}|Out-Null;& sc.exe delete {WINDOWS_HELPER_SERVICE_NAME}|Out-Null;Start-Sleep -Milliseconds 300;{copy_block}$createArgs=@({create_joined});& sc.exe @createArgs;if($LASTEXITCODE -ne 0){{exit $LASTEXITCODE}};$privsArgs=@({privs_joined});& sc.exe @privsArgs;if($LASTEXITCODE -ne 0){{exit $LASTEXITCODE}};& sc.exe start {WINDOWS_HELPER_SERVICE_NAME};if($LASTEXITCODE -ne 0){{exit $LASTEXITCODE}}",
+        create_joined = create_exprs.join(","),
+        privs_joined = privs_exprs.join(","),
+    ))
+}
+
+fn build_windows_helper_uninstall_ps_script() -> String {
+    format!(
+        "$ErrorActionPreference='Stop';if(Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue){{$PSNativeCommandUseErrorActionPreference=$false}};& sc.exe stop {WINDOWS_HELPER_SERVICE_NAME}|Out-Null;if($LASTEXITCODE -eq 0){{Start-Sleep -Milliseconds 300}};& sc.exe delete {WINDOWS_HELPER_SERVICE_NAME};if($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1060){{exit $LASTEXITCODE}};exit 0"
+    )
+}
+
+fn build_helper_uninstall_plan(profile: &PlatformProfile) -> Option<ElevationPlan> {
+    match profile.os {
+        OsKind::Linux { .. } => {
+            let unit_path = format!("/etc/systemd/system/{SYSTEMD_HELPER_UNIT_NAME}");
+            let script = format!(
+                "systemctl disable --now {SYSTEMD_HELPER_UNIT_NAME} >/dev/null 2>&1 || true; rm -f {} && systemctl daemon-reload",
+                shell_single_quote(&unit_path),
+            );
+            ElevationPlan::for_command(
+                profile,
+                "sh",
+                &["-c", &script],
+                "Disable and remove broomie-helper systemd service",
+            )
+        }
+        OsKind::MacOs { .. } => {
+            let plist_path = format!("/Library/LaunchDaemons/{MACOS_HELPER_LABEL}.plist");
+            let script = format!(
+                "launchctl bootout system/{MACOS_HELPER_LABEL} >/dev/null 2>&1 || true; rm -f {}",
+                shell_single_quote(&plist_path),
+            );
+            ElevationPlan::for_command(
+                profile,
+                "sh",
+                &["-c", &script],
+                "Unload and remove broomie-helper LaunchDaemon",
+            )
+        }
+        OsKind::Windows { .. } => {
+            let ps_script = build_windows_helper_uninstall_ps_script();
+            let encoded = encode_powershell_utf16le(&ps_script);
+            ElevationPlan::for_command(
+                profile,
+                "powershell.exe",
+                &["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded],
+                "Stop and remove BroomieHelper Windows Service",
+            )
+        }
+    }
+}
+
+fn build_helper_install_plan(
+    profile: &PlatformProfile,
+    src_bin: &Path,
+    target_bin: &Path,
+    rendered_template: &str,
+    win_plan: Option<&WindowsHelperServicePlan>,
+) -> Result<ElevationPlan, BroomieError> {
+    if rendered_template.contains('\0') {
+        return Err(BroomieError::Other(
+            "helper service template contains NUL byte".to_string(),
+        ));
+    }
+    let src_str = src_bin.to_string_lossy();
+    let target_str = target_bin.to_string_lossy();
+    if src_str.contains(['\0', '\n', '\r']) || target_str.contains(['\0', '\n', '\r']) {
+        return Err(BroomieError::Other(
+            "helper binary path contains forbidden control character".to_string(),
+        ));
+    }
+
+    match profile.os {
+        OsKind::Linux { .. } => {
+            if src_bin == target_bin {
+                verify_unix_trusted_binary_and_parents(src_bin).map_err(BroomieError::Other)?;
+            } else {
+                if !is_non_symlink_regular_file(src_bin) {
+                    return Err(BroomieError::Other(format!(
+                        "refusing non-regular or symlinked helper source {}",
+                        src_bin.display()
+                    )));
+                }
+                verify_unix_existing_ancestors_trusted(target_bin).map_err(BroomieError::Other)?;
+            }
+
+            let unit_dst = format!("/etc/systemd/system/{SYSTEMD_HELPER_UNIT_NAME}");
+            verify_unix_existing_ancestors_trusted(Path::new(&unit_dst))
+                .map_err(BroomieError::Other)?;
+
+            let target_dir = target_bin
+                .parent()
+                .ok_or_else(|| BroomieError::Other("helper target missing parent dir".into()))?;
+            let q_target_dir = shell_single_quote(&target_dir.to_string_lossy());
+            let q_src = shell_single_quote(&src_str);
+            let q_target = shell_single_quote(&target_str);
+            let q_unit_dst = shell_single_quote(&unit_dst);
+            let q_unit_content = shell_single_quote(rendered_template);
+
+            let copy_step = if src_bin != target_bin {
+                format!(
+                    "install -d -o root -g root -m 0755 {q_target_dir} && install -o root -g root -m 0755 {q_src} {q_target} && "
+                )
+            } else {
+                String::new()
+            };
+            let script = format!(
+                "{copy_step}[ ! -L {q_target} ] && [ -f {q_target} ] && install -d -o root -g root -m 0755 /etc/systemd/system && tmp_unit=$(mktemp /etc/systemd/system/.broomie-helper.service.XXXXXX) && trap 'rm -f \"$tmp_unit\"' EXIT && printf '%s' {q_unit_content} > \"$tmp_unit\" && chown root:root \"$tmp_unit\" && chmod 0644 \"$tmp_unit\" && mv -f \"$tmp_unit\" {q_unit_dst} && trap - EXIT && systemctl daemon-reload && systemctl enable --now {SYSTEMD_HELPER_UNIT_NAME}"
+            );
+            ElevationPlan::for_command(
+                profile,
+                "sh",
+                &["-c", &script],
+                "Install and start broomie-helper systemd service",
+            )
+            .ok_or_else(|| {
+                BroomieError::Other(
+                    "no elevation tool available to install broomie-helper".to_string(),
+                )
+            })
+        }
+        OsKind::MacOs { .. } => {
+            if src_bin == target_bin {
+                verify_unix_trusted_binary_and_parents(src_bin).map_err(BroomieError::Other)?;
+            } else {
+                if !is_non_symlink_regular_file(src_bin) {
+                    return Err(BroomieError::Other(format!(
+                        "refusing non-regular or symlinked helper source {}",
+                        src_bin.display()
+                    )));
+                }
+                verify_unix_existing_ancestors_trusted(target_bin).map_err(BroomieError::Other)?;
+            }
+
+            let plist_dst = format!("/Library/LaunchDaemons/{MACOS_HELPER_LABEL}.plist");
+            verify_unix_existing_ancestors_trusted(Path::new(&plist_dst))
+                .map_err(BroomieError::Other)?;
+
+            let target_dir = target_bin
+                .parent()
+                .ok_or_else(|| BroomieError::Other("helper target missing parent dir".into()))?;
+            let q_target_dir = shell_single_quote(&target_dir.to_string_lossy());
+            let q_src = shell_single_quote(&src_str);
+            let q_target = shell_single_quote(&target_str);
+            let q_plist_dst = shell_single_quote(&plist_dst);
+            let q_plist_content = shell_single_quote(rendered_template);
+
+            let copy_step = if src_bin != target_bin {
+                format!(
+                    "install -d -o root -g wheel -m 0755 {q_target_dir} && install -o root -g wheel -m 0755 {q_src} {q_target} && "
+                )
+            } else {
+                String::new()
+            };
+            let script = format!(
+                "{copy_step}[ ! -L {q_target} ] && [ -f {q_target} ] && install -d -o root -g wheel -m 0755 /Library/LaunchDaemons && tmp_plist=$(mktemp /Library/LaunchDaemons/.{MACOS_HELPER_LABEL}.plist.XXXXXX) && trap 'rm -f \"$tmp_plist\"' EXIT && printf '%s' {q_plist_content} > \"$tmp_plist\" && chown root:wheel \"$tmp_plist\" && chmod 0644 \"$tmp_plist\" && mv -f \"$tmp_plist\" {q_plist_dst} && trap - EXIT && {{ launchctl bootout system/{MACOS_HELPER_LABEL} >/dev/null 2>&1 || true; }} && launchctl bootstrap system {q_plist_dst} && launchctl kickstart -k system/{MACOS_HELPER_LABEL}"
+            );
+            ElevationPlan::for_command(
+                profile,
+                "sh",
+                &["-c", &script],
+                "Install and load broomie-helper LaunchDaemon",
+            )
+            .ok_or_else(|| {
+                BroomieError::Other(
+                    "no elevation tool available to install broomie-helper".to_string(),
+                )
+            })
+        }
+        OsKind::Windows { .. } => {
+            let owned_plan;
+            let plan_ref = match win_plan {
+                Some(p) => p,
+                None => {
+                    #[cfg(windows)]
+                    let sid = resolve_windows_current_user_sid();
+                    #[cfg(not(windows))]
+                    let sid = "S-1-5-32-544".to_string();
+                    owned_plan = render_windows_service_install_plan(target_bin, &sid);
+                    &owned_plan
+                }
+            };
+            let ps_script = build_windows_helper_install_ps_script(src_bin, target_bin, plan_ref)?;
+            let encoded = encode_powershell_utf16le(&ps_script);
+            ElevationPlan::for_command(
+                profile,
+                "powershell.exe",
+                &["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded],
+                "Install, configure, and start BroomieHelper Windows Service",
+            )
+            .ok_or_else(|| {
+                BroomieError::Other(
+                    "no elevation tool available to install broomie-helper".to_string(),
+                )
+            })
+        }
+    }
+}
+
+fn current_unix_uid_or_zero() -> u32 {
+    #[cfg(unix)]
+    {
+        nix::unistd::geteuid().as_raw()
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+#[cfg(windows)]
+fn resolve_windows_current_user_sid() -> String {
+    let output = std::process::Command::new("whoami")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output();
+    if let Ok(out) = output
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        if let Some(last_col) = text.trim().rsplit(',').next() {
+            let sid = last_col.trim().trim_matches('"');
+            if sid.starts_with("S-1-") {
+                return sid.to_string();
+            }
+        }
+    }
+    "S-1-5-32-544".to_string()
+}
+
+fn render_helper_template_for_os(profile: &PlatformProfile, helper_bin: &Path) -> (String, String) {
+    match profile.os {
+        OsKind::Linux { .. } => {
+            let uid = current_unix_uid_or_zero();
+            (
+                SYSTEMD_HELPER_UNIT_NAME.to_string(),
+                render_systemd_unit(helper_bin, uid),
+            )
+        }
+        OsKind::MacOs { .. } => {
+            let uid = current_unix_uid_or_zero();
+            let plan = render_macos_sm_app_service_plan(helper_bin, uid);
+            (MACOS_HELPER_LABEL.to_string(), plan.launchd_plist)
+        }
+        OsKind::Windows { .. } => {
+            #[cfg(windows)]
+            let sid = resolve_windows_current_user_sid();
+            #[cfg(not(windows))]
+            let sid = "S-1-5-32-544".to_string();
+            let plan = render_windows_service_install_plan(helper_bin, &sid);
+            (
+                WINDOWS_HELPER_SERVICE_NAME.to_string(),
+                serde_json::to_string_pretty(&plan).unwrap_or_default(),
+            )
+        }
+    }
+}
+
+fn check_helper_service_installed(profile: &PlatformProfile) -> bool {
+    match profile.os {
+        OsKind::Linux { .. } => Path::new("/etc/systemd/system")
+            .join(SYSTEMD_HELPER_UNIT_NAME)
+            .exists(),
+        OsKind::MacOs { .. } => Path::new("/Library/LaunchDaemons")
+            .join(format!("{MACOS_HELPER_LABEL}.plist"))
+            .exists(),
+        OsKind::Windows { .. } => {
+            #[cfg(windows)]
+            {
+                std::process::Command::new("sc.exe")
+                    .args(["query", WINDOWS_HELPER_SERVICE_NAME])
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            }
+            #[cfg(not(windows))]
+            {
+                false
+            }
+        }
+    }
+}
+
+fn shell_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+fn format_ebpf_probe_mode(mode: &EbpfProbeMode) -> String {
+    match mode {
+        EbpfProbeMode::CoreEbpfActive => "CoreEbpfActive".to_string(),
+        EbpfProbeMode::UserSpaceFallback { reason } => format!("UserSpaceFallback: {reason}"),
+    }
+}
+
+impl super::RealCoreBackend {
+    pub(super) async fn cmd_audit_mcp_security(
+        &self,
+        probe_live_schemas: bool,
+        project_roots: Vec<PathBuf>,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let paths = self.paths.clone();
+        let existing_storage = self.storage.clone();
+        let db_path = self.paths.broomie_telemetry_db();
+        let blocked = self.storage_newer_schema_blocked.clone();
+
+        let report = tokio::task::spawn_blocking(move || -> Result<_, BroomieError> {
+            let baselines = match open_storage_or_read_only(existing_storage, &db_path, &blocked)? {
+                Some(db) => db
+                    .list_mcp_baselines()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(baseline_record_to_pinned)
+                    .collect(),
+                None => Vec::new(),
+            };
+            let opts = McpSecurityAuditOptions {
+                probe_live_schemas,
+                project_roots,
+                baselines,
+                ..Default::default()
+            };
+            Ok(audit_mcp_security(&paths, &opts))
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("audit mcp security join error: {e}")))??;
+
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(&events, CoreEvent::McpSecurityAuditReady(Box::new(report))).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_audit_secret_hygiene_advanced(
+        &self,
+        max_files: usize,
+        cel_filter: Option<String>,
+        verify_live: bool,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        if self.read_only && verify_live {
+            return Err(BroomieError::Other(
+                READ_ONLY_HELPER_OR_MUTATION_ERR.to_string(),
+            ));
+        }
+
+        let paths = self.paths.clone();
+        let options = SecretAuditOptions {
+            max_files,
+            cel_filter,
+            verify_live,
+        };
+        let adv = tokio::task::spawn_blocking(move || {
+            audit_secret_hygiene_advanced(&paths, &[], &options)
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("audit secret hygiene adv join error: {e}")))?
+        .map_err(BroomieError::from)?;
+
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(&events, CoreEvent::SecretHygieneReady(Box::new(adv.report))).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_pin_mcp_baseline(
+        &self,
+        server_id: String,
+        approve: bool,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::Other(
+                READ_ONLY_HELPER_OR_MUTATION_ERR.to_string(),
+            ));
+        }
+        let paths = self.paths.clone();
+        let storage = self.storage_arc();
+
+        let (resolved_id, pinned) =
+            tokio::task::spawn_blocking(move || -> Result<(String, bool), BroomieError> {
+                let db = storage.as_deref().ok_or_else(|| {
+                    BroomieError::Other(
+                        "telemetry storage unavailable for mcp baseline pinning".to_string(),
+                    )
+                })?;
+
+                if !approve {
+                    let _ = db.delete_mcp_baseline(&server_id)?;
+                    return Ok((server_id, false));
+                }
+
+                let existing_baselines: Vec<_> = db
+                    .list_mcp_baselines()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(baseline_record_to_pinned)
+                    .collect();
+                let mut report = audit_mcp_security(
+                    &paths,
+                    &McpSecurityAuditOptions {
+                        probe_live_schemas: false,
+                        project_roots: Vec::new(),
+                        baselines: existing_baselines.clone(),
+                        ..Default::default()
+                    },
+                );
+                let matched = report
+                    .servers
+                    .iter()
+                    .find(|s| s.server_id == server_id || s.server_name == server_id)
+                    .cloned();
+                let srv = if let Some(s) = matched {
+                    s
+                } else {
+                    report = audit_mcp_security(
+                        &paths,
+                        &McpSecurityAuditOptions {
+                            probe_live_schemas: true,
+                            project_roots: Vec::new(),
+                            baselines: existing_baselines,
+                            ..Default::default()
+                        },
+                    );
+                    report
+                        .servers
+                        .into_iter()
+                        .find(|s| s.server_id == server_id || s.server_name == server_id)
+                        .ok_or_else(|| {
+                            BroomieError::NotFound(format!(
+                                "MCP server '{server_id}' was not found in discovered agent configs"
+                            ))
+                        })?
+                };
+
+                let now = Utc::now();
+                let rec = McpBaselineRecord {
+                    server_id: srv.server_id.clone(),
+                    config_path: srv.config_path.to_string_lossy().into_owned(),
+                    server_name: srv.server_name,
+                    entrypoint_cmd: srv.entrypoint_cmd,
+                    entrypoint_blake3: srv.entrypoint_blake3.clone(),
+                    lockfile_blake3: srv.lockfile_blake3,
+                    schema_blake3: srv.schema_blake3.unwrap_or(srv.entrypoint_blake3),
+                    tools_count: srv.tools_count,
+                    resources_count: srv.resources_count,
+                    prompts_count: srv.prompts_count,
+                    canonical_manifest: srv.canonical_manifest.unwrap_or_else(|| "{}".to_string()),
+                    approved_at: now,
+                    updated_at: now,
+                };
+                db.upsert_mcp_baseline(&rec)?;
+                Ok((rec.server_id, true))
+            })
+            .await
+            .map_err(|e| BroomieError::Other(format!("pin mcp baseline join error: {e}")))??;
+
+        Self::emit(
+            &events,
+            CoreEvent::McpBaselineUpdated {
+                server_id: resolved_id,
+                pinned,
+            },
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_migrate_mcp_secret_to_keychain(
+        &self,
+        config_path: PathBuf,
+        server_name: String,
+        env_var: String,
+        dry_run: bool,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        if self.read_only && !dry_run {
+            return Err(BroomieError::Other(
+                READ_ONLY_HELPER_OR_MUTATION_ERR.to_string(),
+            ));
+        }
+        let cfg = self.read_config();
+        let paths = self.paths.clone();
+        let storage = self.storage_arc();
+
+        let result = tokio::task::spawn_blocking(
+            move || -> Result<broomie_analyzer::McpSecretMigrationResult, BroomieError> {
+                if dry_run {
+                    return migrate_mcp_secrets_to_keychain(
+                        &config_path,
+                        &server_name,
+                        &env_var,
+                        &OsKeychainBackend,
+                        None,
+                        true,
+                    )
+                    .map_err(BroomieError::from);
+                }
+
+                let db = storage.as_deref().ok_or_else(|| {
+                    BroomieError::Other(
+                        "telemetry storage unavailable to persist pre-migration Vault backup"
+                            .to_string(),
+                    )
+                })?;
+
+                let watched_root = config_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| paths.home.clone());
+                let mut vault_cfg: VaultConfig = cfg.vault_config;
+                vault_cfg.enabled = true;
+                if vault_cfg.vault_root.as_os_str().is_empty() {
+                    vault_cfg.vault_root = paths.data_dir.join("vault");
+                }
+                if !vault_cfg.watched_dirs.iter().any(|d| d == &watched_root) {
+                    vault_cfg.watched_dirs.push(watched_root.clone());
+                }
+
+                let existing_total_bytes = db.sum_vault_bytes()?;
+                let src_size = std::fs::symlink_metadata(&config_path)
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                let eviction_candidates: Vec<VaultSnapshotItem> =
+                    if existing_total_bytes.saturating_add(src_size) > vault_cfg.max_total_bytes {
+                        let excess = existing_total_bytes
+                            .saturating_add(src_size)
+                            .saturating_sub(vault_cfg.max_total_bytes);
+                        let mut limit = 256usize;
+                        loop {
+                            let recs = db.list_vault_eviction_candidates(limit)?;
+                            let fetched_len = recs.len();
+                            let cand_sum: u64 = recs
+                                .iter()
+                                .fold(0u64, |acc, r| acc.saturating_add(r.size_bytes));
+                            if cand_sum >= excess || fetched_len < limit {
+                                break recs.iter().map(vault_record_to_item_local).collect();
+                            }
+                            limit = limit.saturating_mul(4);
+                        }
+                    } else {
+                        Vec::new()
+                    };
+
+                // Mandatory Safety Sequence: CoW Recovery Vault backup + SQLite insert BEFORE rewrite.
+                let protected = vault_protect_file_with_total(
+                    &config_path,
+                    &watched_root,
+                    &vault_cfg,
+                    existing_total_bytes,
+                    &eviction_candidates,
+                )?;
+                for evicted_id in &protected.evicted_ids {
+                    db.delete_vault_entry(evicted_id)?;
+                }
+                db.insert_vault_entry(&vault_item_to_record_local(&protected.outcome.entry))?;
+
+                let mut res = migrate_mcp_secrets_to_keychain(
+                    &config_path,
+                    &server_name,
+                    &env_var,
+                    &OsKeychainBackend,
+                    None,
+                    false,
+                )?;
+                res.backup_path = Some(protected.outcome.entry.vault_path);
+                res.used_cow_backup = protected.outcome.entry.used_cow_clone;
+                Ok(res)
+            },
+        )
+        .await
+        .map_err(|e| BroomieError::Other(format!("migrate mcp secret join error: {e}")))??;
+
+        Self::emit(&events, CoreEvent::McpSecretMigrated(Box::new(result))).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_deduplicate_worktree_reflinks(
+        &self,
+        repo_root: Option<PathBuf>,
+        dry_run: bool,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        if self.read_only && !dry_run {
+            return Err(BroomieError::Other(
+                READ_ONLY_HELPER_OR_MUTATION_ERR.to_string(),
+            ));
+        }
+
+        let extra_roots = if repo_root.is_none() {
+            vec![self.paths.home.clone()]
+        } else {
+            Vec::new()
+        };
+        let report = tokio::task::spawn_blocking(move || {
+            deduplicate_worktree_dependency_dirs_live(repo_root.as_deref(), &extra_roots, dry_run)
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("worktree reflink dedupe join error: {e}")))?;
+
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(
+            &events,
+            CoreEvent::WorktreeReflinkDedupeCompleted(Box::new(report)),
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_propose_signed_cleanup_plan(
+        &self,
+        profile: ScanProfile,
+        deletion_mode: DeletionMode,
+        summary: String,
+        persist: bool,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        if self.read_only && persist {
+            return Err(BroomieError::Other(
+                READ_ONLY_HELPER_OR_MUTATION_ERR.to_string(),
+            ));
+        }
+
+        let cfg = self.read_config();
+        let (effective_filter, scan_home_projects) = Self::scan_params(profile, None);
+        let items = {
+            let ctx = ScanContext {
+                profile: &self.profile,
+                paths: &self.paths,
+                inspector: self.inspector.as_ref(),
+                idle_days_threshold: cfg.idle_days,
+                excludes: &cfg.excludes,
+                whitelist_domains: &cfg.whitelist_domains,
+                scan_home_projects,
+                include_recent_projects: false,
+                progress_tx: None,
+            };
+            self.registry
+                .scan_all(&ctx, &effective_filter, &cancel)
+                .await?
+        };
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+
+        let plan = build_cleanup_plan(profile, deletion_mode, items)?;
+        let summary_text = if summary.trim().is_empty() {
+            format!(
+                "Proposed {:?} cleanup of {} item(s) ({} bytes)",
+                deletion_mode,
+                plan.items.len(),
+                plan.selected_bytes
+            )
+        } else {
+            summary
+        };
+        let source_tool = if self.read_only {
+            "broomie_mcp".to_string()
+        } else {
+            "broomie_core".to_string()
+        };
+        let proposal = build_signed_cleanup_proposal(
+            &self.paths,
+            plan,
+            deletion_mode,
+            source_tool,
+            summary_text,
+            PROPOSAL_DEFAULT_TTL_SECS,
+        )?;
+
+        if persist
+            && !self.read_only
+            && let Some(db) = self.storage_arc()
+        {
+            let rec = proposal_to_storage_record(&proposal, "pending")?;
+            db.upsert_signed_cleanup_proposal(&rec)?;
+        }
+
+        Self::emit(
+            &events,
+            CoreEvent::SignedCleanupProposalReady(Box::new(proposal)),
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_verify_signed_cleanup_proposal(
+        &self,
+        uri_or_hash: String,
+        raw_json: Option<String>,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let paths = self.paths.clone();
+        let guard = self.guard.clone();
+        let existing_storage = self.storage.clone();
+        let db_path = self.paths.broomie_telemetry_db();
+        let blocked = self.storage_newer_schema_blocked.clone();
+        let cancel_bg = cancel.clone();
+
+        let inspection = tokio::task::spawn_blocking(move || -> Result<_, BroomieError> {
+            let trimmed_uri = uri_or_hash.trim();
+            let inline_json = raw_json.as_deref().or_else(|| {
+                if trimmed_uri.starts_with('{') {
+                    Some(trimmed_uri)
+                } else {
+                    None
+                }
+            });
+            let proposal: SignedCleanupProposal = if let Some(raw) = inline_json {
+                serde_json::from_str(raw).map_err(|err| {
+                    BroomieError::Other(format!("invalid SignedCleanupProposal JSON: {err}"))
+                })?
+            } else {
+                let hash = normalize_proposal_hash(&uri_or_hash);
+                let db = open_storage_or_read_only(existing_storage, &db_path, &blocked)?
+                    .ok_or_else(|| {
+                        BroomieError::NotFound(format!("cleanup proposal '{hash}' not found"))
+                    })?;
+                let rec = db.get_signed_cleanup_proposal(&hash)?.ok_or_else(|| {
+                    BroomieError::NotFound(format!("cleanup proposal '{hash}' not found"))
+                })?;
+                proposal_from_storage_record(&rec)?
+            };
+            let expected = if trimmed_uri.is_empty() || trimmed_uri.starts_with('{') {
+                None
+            } else {
+                Some(uri_or_hash.as_str())
+            };
+            verify_signed_cleanup_proposal(&paths, &guard, &proposal, expected, &cancel_bg)
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("verify signed proposal join error: {e}")))??;
+
+        Self::emit(
+            &events,
+            CoreEvent::SignedCleanupProposalVerified(Box::new(inspection)),
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_apply_signed_cleanup_proposal(
+        &self,
+        proposal_hash: String,
+        dry_run: bool,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        if self.read_only && !dry_run {
+            return Err(BroomieError::Other(
+                READ_ONLY_HELPER_OR_MUTATION_ERR.to_string(),
+            ));
+        }
+
+        // Serialize live proposal transitions so two concurrent apply requests cannot race past
+        // the `status == "pending"` check (CORE-09).
+        let _apply_guard = if !dry_run {
+            Some(self.proposal_apply_lock.lock().await)
+        } else {
+            None
+        };
+
+        let paths = self.paths.clone();
+        let guard = self.guard.clone();
+        let existing_storage = if dry_run {
+            self.storage.clone()
+        } else {
+            self.storage_arc()
+        };
+        let db_path = self.paths.broomie_telemetry_db();
+        let blocked = self.storage_newer_schema_blocked.clone();
+        let cancel_bg = cancel.clone();
+        let input = proposal_hash;
+
+        let (proposal, db_for_restore) = tokio::task::spawn_blocking(
+            move || -> Result<(SignedCleanupProposal, Option<Arc<StorageDb>>), BroomieError> {
+                let trimmed = input.trim();
+                let from_raw_json = trimmed.starts_with('{');
+
+                let db_opt = if dry_run {
+                    open_storage_or_read_only(existing_storage, &db_path, &blocked)?
+                } else {
+                    Some(existing_storage.ok_or_else(|| {
+                        BroomieError::Other(
+                            "telemetry storage unavailable for proposal execution".to_string(),
+                        )
+                    })?)
+                };
+
+                let (proposal, expected_uri): (SignedCleanupProposal, Option<String>) =
+                    if from_raw_json {
+                        let parsed: SignedCleanupProposal = serde_json::from_str(trimmed).map_err(
+                            |err| {
+                                BroomieError::Other(format!(
+                                    "invalid SignedCleanupProposal JSON: {err}"
+                                ))
+                            },
+                        )?;
+                        if let Some(ref db) = db_opt
+                            && let Some(existing_rec) =
+                                db.get_signed_cleanup_proposal(&parsed.proposal_hash)?
+                            && existing_rec.status != "pending"
+                        {
+                            return Err(BroomieError::Other(format!(
+                                "refusing to replay signed cleanup proposal '{}': status is '{}' (expected 'pending')",
+                                parsed.proposal_hash, existing_rec.status
+                            )));
+                        }
+                        (parsed, None)
+                    } else {
+                        let norm_hash = normalize_proposal_hash(&input);
+                        let db = db_opt.as_ref().ok_or_else(|| {
+                            BroomieError::NotFound(format!(
+                                "signed cleanup proposal '{norm_hash}' not found"
+                            ))
+                        })?;
+                        let rec = db.get_signed_cleanup_proposal(&norm_hash)?.ok_or_else(|| {
+                            BroomieError::NotFound(format!(
+                                "signed cleanup proposal '{norm_hash}' not found"
+                            ))
+                        })?;
+                        if rec.status != "pending" {
+                            return Err(BroomieError::Other(format!(
+                                "refusing to replay signed cleanup proposal '{norm_hash}': status is '{}' (expected 'pending')",
+                                rec.status
+                            )));
+                        }
+                        (proposal_from_storage_record(&rec)?, Some(input))
+                    };
+
+                let inspection = verify_signed_cleanup_proposal(
+                    &paths,
+                    &guard,
+                    &proposal,
+                    expected_uri.as_deref(),
+                    &cancel_bg,
+                )?;
+                if !inspection.can_apply || inspection.status != ProposalVerifyStatus::Verified {
+                    return Err(BroomieError::Other(format!(
+                        "refusing to apply cleanup proposal '{}': status={:?} ({})",
+                        proposal.proposal_hash,
+                        inspection.status,
+                        inspection.warnings.join("; ")
+                    )));
+                }
+
+                if !dry_run {
+                    let db = db_opt.as_ref().ok_or_else(|| {
+                        BroomieError::Other(
+                            "telemetry storage unavailable for proposal execution".to_string(),
+                        )
+                    })?;
+                    match db.get_signed_cleanup_proposal(&proposal.proposal_hash)? {
+                        Some(latest_rec) => {
+                            if latest_rec.status != "pending" {
+                                return Err(BroomieError::Other(format!(
+                                    "refusing to replay signed cleanup proposal '{}': status is '{}' (expected 'pending')",
+                                    proposal.proposal_hash, latest_rec.status
+                                )));
+                            }
+                            db.mark_signed_cleanup_proposal_status(
+                                &proposal.proposal_hash,
+                                "applied",
+                                Utc::now(),
+                            )?;
+                        }
+                        None => {
+                            let mut rec = proposal_to_storage_record(&proposal, "applied")?;
+                            rec.acted_at = Some(Utc::now());
+                            db.upsert_signed_cleanup_proposal(&rec)?;
+                        }
+                    }
+                }
+
+                Ok((proposal, db_opt))
+            },
+        )
+        .await
+        .map_err(|e| BroomieError::Other(format!("apply signed proposal join error: {e}")))??;
+
+        let exec_mode = if dry_run {
+            DeletionMode::DryRun
+        } else {
+            proposal.deletion_mode
+        };
+        let proposal_hash_done = proposal.proposal_hash.clone();
+        // When `self.read_only` is true, `self.storage` may hold a read-only SQLite handle; never
+        // pass it into `execute_clean_with_progress` (which flushes audit rows even in DryRun).
+        let clean_res = if self.read_only {
+            let guard = self.guard.clone();
+            let inspector = self.inspector.clone();
+            let items = proposal.plan.items;
+            let cancel_bg = cancel.clone();
+            let events_bg = events.clone();
+            tokio::task::spawn_blocking(move || {
+                guard.execute_clean_with_progress(
+                    &items,
+                    exec_mode,
+                    false,
+                    inspector.as_ref(),
+                    None,
+                    &cancel_bg,
+                    Some(&|completed, total, freed_bytes| {
+                        if let Err(err) = events_bg.try_send(CoreEvent::CleanProgress {
+                            completed,
+                            total,
+                            freed_bytes,
+                        }) {
+                            tracing::trace!(%err, "clean progress event dropped");
+                        }
+                    }),
+                )
+            })
+            .await
+            .map_err(|e| BroomieError::Other(format!("clean task join error: {e}")))?
+        } else {
+            self.run_clean_with_progress(proposal.plan.items, exec_mode, false, &events, &cancel)
+                .await
+        };
+
+        let summary = match clean_res {
+            Ok(summary) => {
+                if !dry_run {
+                    if summary.succeeded_count == 0
+                        && summary.failed_count > 0
+                        && let Some(db) = db_for_restore
+                    {
+                        drop(
+                            tokio::task::spawn_blocking(move || {
+                                db.mark_signed_cleanup_proposal_status(
+                                    &proposal_hash_done,
+                                    "pending",
+                                    Utc::now(),
+                                )
+                            })
+                            .await,
+                        );
+                    } else if summary.succeeded_count > 0 {
+                        self.invalidate_disk_scan_metrics();
+                    }
+                }
+                summary
+            }
+            Err(err) => {
+                if !dry_run && let Some(db) = db_for_restore {
+                    drop(
+                        tokio::task::spawn_blocking(move || {
+                            db.mark_signed_cleanup_proposal_status(
+                                &proposal_hash_done,
+                                "pending",
+                                Utc::now(),
+                            )
+                        })
+                        .await,
+                    );
+                }
+                return Err(err);
+            }
+        };
+
+        Self::emit(
+            &events,
+            CoreEvent::SignedCleanupProposalApplied(Box::new(summary)),
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_get_helper_status(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::Other(
+                READ_ONLY_HELPER_OR_MUTATION_ERR.to_string(),
+            ));
+        }
+
+        let cfg = self.read_config();
+        let binary_path = resolve_helper_binary_path_for_os(&self.profile.os);
+        let socket_endpoint = resolve_helper_socket_endpoint()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "/run/broomie-helper/helper.sock".to_string());
+        let install_target_bin =
+            resolve_helper_install_target(&self.profile, binary_path.as_deref());
+        let (service_name, rendered_template) =
+            render_helper_template_for_os(&self.profile, &install_target_bin);
+        let installed = check_helper_service_installed(&self.profile);
+        let local_ebpf = probe_ebpf_support();
+
+        let mut status = HelperServiceStatus {
+            opt_in_enabled: cfg.helper_opt_in_enabled,
+            binary_path: binary_path.clone(),
+            socket_endpoint,
+            service_name,
+            installed,
+            running: false,
+            protocol_version: None,
+            ebpf_mode: format_ebpf_probe_mode(&local_ebpf.mode),
+            capabilities: None,
+            rendered_service_template: Some(rendered_template),
+            notes: Vec::new(),
+        };
+
+        if binary_path.is_none() {
+            status.notes.push(
+                "broomie-helper binary not found in trusted application or system directories."
+                    .to_string(),
+            );
+        }
+
+        if cfg.helper_opt_in_enabled {
+            match HelperClient::from_env() {
+                Ok(client) => {
+                    match tokio::time::timeout(Duration::from_millis(500), client.ping()).await {
+                        Ok(Ok((ver, caps))) => {
+                            status.running = true;
+                            status.protocol_version = Some(ver);
+                            status.ebpf_mode = format_ebpf_probe_mode(&caps.ebpf_mode);
+                            status.capabilities = Some(caps);
+                        }
+                        Ok(Err(err)) => {
+                            status.notes.push(format!(
+                                "Helper ping failed (service may be stopped): {err}"
+                            ));
+                        }
+                        Err(_) => {
+                            status
+                                .notes
+                                .push("Helper ping timed out after 500ms.".to_string());
+                        }
+                    }
+                }
+                Err(err) => {
+                    status
+                        .notes
+                        .push(format!("Helper socket configuration invalid: {err}"));
+                }
+            }
+        } else {
+            status.notes.push(
+                "Helper IPC is opt-in disabled (`helper_opt_in_enabled = false`).".to_string(),
+            );
+        }
+
+        Self::emit(&events, CoreEvent::HelperStatusReady(Box::new(status))).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_install_helper_service(
+        &self,
+        dry_run: bool,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::Other(
+                READ_ONLY_HELPER_OR_MUTATION_ERR.to_string(),
+            ));
+        }
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+
+        let resolved_bin = resolve_helper_binary_path_for_os(&self.profile.os);
+        if !dry_run && resolved_bin.is_none() {
+            return Err(BroomieError::NotFound(
+                "could not locate `broomie-helper` binary in trusted application or system directories"
+                    .to_string(),
+            ));
+        }
+
+        let target_bin = resolve_helper_install_target(&self.profile, resolved_bin.as_deref());
+        let (service_name, rendered) = render_helper_template_for_os(&self.profile, &target_bin);
+        let socket_endpoint = resolve_helper_socket_endpoint()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "/run/broomie-helper/helper.sock".to_string());
+
+        if dry_run {
+            let status = HelperServiceStatus {
+                opt_in_enabled: self.read_config().helper_opt_in_enabled,
+                binary_path: resolved_bin,
+                socket_endpoint,
+                service_name,
+                installed: check_helper_service_installed(&self.profile),
+                running: false,
+                protocol_version: None,
+                ebpf_mode: format_ebpf_probe_mode(&probe_ebpf_support().mode),
+                capabilities: None,
+                rendered_service_template: Some(rendered),
+                notes: vec![
+                    "Dry-run: rendered helper service template without modifying system files."
+                        .to_string(),
+                ],
+            };
+            Self::emit(&events, CoreEvent::HelperStatusReady(Box::new(status))).await;
+            return Ok(());
+        }
+
+        let src_bin = resolved_bin.ok_or_else(|| {
+            BroomieError::NotFound(
+                "could not locate `broomie-helper` binary in trusted application or system directories"
+                    .to_string(),
+            )
+        })?;
+        let profile = self.profile.clone();
+        let elevation_runner = self.elevation_runner.clone();
+        let cancel_bg = cancel.clone();
+        let rendered_clone = rendered.clone();
+
+        tokio::task::spawn_blocking(move || -> Result<(), BroomieError> {
+            let plan =
+                build_helper_install_plan(&profile, &src_bin, &target_bin, &rendered_clone, None)?;
+
+            match elevation_runner.execute(
+                &plan,
+                &ElevationCredential::NativePrompt,
+                ELEVATION_TIMEOUT,
+                &|| cancel_bg.is_cancelled(),
+            ) {
+                ElevationExecOutcome::Succeeded => Ok(()),
+                ElevationExecOutcome::AuthFailed(msg) | ElevationExecOutcome::Failed(msg) => Err(
+                    BroomieError::Other(format!("failed to install broomie-helper service: {msg}")),
+                ),
+            }
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("install helper service join error: {e}")))??;
+
+        let mut cfg = self.read_config();
+        cfg.helper_opt_in_enabled = true;
+        {
+            let _save_guard = self.config_save_lock.lock().await;
+            let paths = self.paths.clone();
+            let cfg_to_save = cfg.clone();
+            tokio::task::spawn_blocking(move || cfg_to_save.save(&paths))
+                .await
+                .map_err(|e| BroomieError::Other(format!("save config join error: {e}")))??;
+            self.write_config(cfg);
+        }
+        self.cmd_get_helper_status(events).await
+    }
+
+    pub(super) async fn cmd_uninstall_helper_service(
+        &self,
+        dry_run: bool,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::Other(
+                READ_ONLY_HELPER_OR_MUTATION_ERR.to_string(),
+            ));
+        }
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+
+        let resolved_bin = resolve_helper_binary_path_for_os(&self.profile.os);
+        let install_target_bin =
+            resolve_helper_install_target(&self.profile, resolved_bin.as_deref());
+        let (service_name, rendered) =
+            render_helper_template_for_os(&self.profile, &install_target_bin);
+        let socket_endpoint = resolve_helper_socket_endpoint()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "/run/broomie-helper/helper.sock".to_string());
+
+        if dry_run {
+            let status = HelperServiceStatus {
+                opt_in_enabled: self.read_config().helper_opt_in_enabled,
+                binary_path: resolved_bin,
+                socket_endpoint,
+                service_name,
+                installed: check_helper_service_installed(&self.profile),
+                running: false,
+                protocol_version: None,
+                ebpf_mode: format_ebpf_probe_mode(&probe_ebpf_support().mode),
+                capabilities: None,
+                rendered_service_template: Some(rendered),
+                notes: vec![
+                    "Dry-run: would disable and remove broomie-helper system service.".to_string(),
+                ],
+            };
+            Self::emit(&events, CoreEvent::HelperStatusReady(Box::new(status))).await;
+            return Ok(());
+        }
+
+        let profile = self.profile.clone();
+        let elevation_runner = self.elevation_runner.clone();
+        let cancel_bg = cancel.clone();
+
+        tokio::task::spawn_blocking(move || -> Result<(), BroomieError> {
+            let plan = build_helper_uninstall_plan(&profile).ok_or_else(|| {
+                BroomieError::Other(
+                    "no elevation tool available to uninstall broomie-helper".to_string(),
+                )
+            })?;
+
+            match elevation_runner.execute(
+                &plan,
+                &ElevationCredential::NativePrompt,
+                ELEVATION_TIMEOUT,
+                &|| cancel_bg.is_cancelled(),
+            ) {
+                ElevationExecOutcome::Succeeded => Ok(()),
+                ElevationExecOutcome::AuthFailed(msg) | ElevationExecOutcome::Failed(msg) => {
+                    Err(BroomieError::Other(format!(
+                        "failed to uninstall broomie-helper service: {msg}"
+                    )))
+                }
+            }
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("uninstall helper service join error: {e}")))??;
+
+        let mut cfg = self.read_config();
+        cfg.helper_opt_in_enabled = false;
+        {
+            let _save_guard = self.config_save_lock.lock().await;
+            let paths = self.paths.clone();
+            let cfg_to_save = cfg.clone();
+            tokio::task::spawn_blocking(move || cfg_to_save.save(&paths))
+                .await
+                .map_err(|e| BroomieError::Other(format!("save config join error: {e}")))??;
+            self.write_config(cfg);
+        }
+        self.cmd_get_helper_status(events).await
     }
 }
 
@@ -4234,6 +6664,488 @@ mod tests {
                 .windows(4)
                 .any(|w| w == ["btrfs", "balance", "cancel", "/home"])),
             "timed out Btrfs balance must issue best-effort `btrfs balance cancel /home`"
+        );
+    }
+
+    #[test]
+    fn core12_build_subcommand_elevation_plan_handles_every_elevation_tool() {
+        for (tool, supports_pw) in [
+            (ElevationTool::Pkexec, true),
+            (ElevationTool::Sudo, true),
+            (ElevationTool::Osascript, true),
+            (ElevationTool::WindowsUac, false),
+        ] {
+            let base = build_elevation_plan_with_tool(
+                tool,
+                supports_pw,
+                "btrfs",
+                &["balance", "start", "-musage=50", "/"],
+                "base balance",
+            )
+            .expect("build base plan");
+
+            let sub =
+                build_subcommand_elevation_plan(&base, "fstrim", &["-v", "/"], "Trim freed blocks")
+                    .expect("build subcommand plan");
+
+            assert_eq!(sub.tool, tool);
+            assert_eq!(sub.supports_password_stdin, supports_pw);
+            assert_eq!(
+                sub.target_command(),
+                Some(("fstrim", &["-v".to_string(), "/".to_string()][..]))
+            );
+            assert_ne!(sub.args, base.args, "subcommand must not reuse base args");
+            match tool {
+                ElevationTool::Pkexec | ElevationTool::Sudo => {
+                    assert_eq!(sub.args, vec!["fstrim", "-v", "/"]);
+                }
+                ElevationTool::Osascript => {
+                    assert_eq!(sub.command, "osascript");
+                    assert_eq!(sub.args.len(), 2);
+                    assert!(sub.args[1].contains("fstrim"));
+                    assert!(!sub.args[1].contains("btrfs"));
+                }
+                ElevationTool::WindowsUac => {
+                    assert_eq!(sub.command, "powershell");
+                    assert_eq!(sub.args.len(), 3);
+                    assert_eq!(sub.args[1], "-EncodedCommand");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn core11_linux_package_uninstallers_route_through_elevated_runner() {
+        use broomie_platform::{MockElevationRunner, SysProcessBackend};
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().join("home"));
+        let linux_prof = PlatformProfile {
+            os: OsKind::Linux(broomie_platform::LinuxDistro::Arch),
+            arch: "x86_64".to_string(),
+            hostname: "linux-uninstall-test".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: vec![ElevationTool::Pkexec, ElevationTool::Sudo],
+        };
+        let guard = SafetyGuard::new(&paths, linux_prof.privilege);
+        let sys: Arc<dyn ProcessInspector> = Arc::new(SysProcessBackend::new());
+        let cancel = CancellationToken::new();
+
+        for (source, pkg, expected_prog, expected_args) in [
+            (
+                AppSource::Pacman,
+                "htop",
+                "pacman",
+                vec!["-Rs", "--noconfirm", "htop"],
+            ),
+            (
+                AppSource::Apt,
+                "curl",
+                "apt-get",
+                vec!["remove", "-y", "curl"],
+            ),
+            (AppSource::Dnf, "jq", "dnf", vec!["remove", "-y", "jq"]),
+        ] {
+            let app = InstalledApp {
+                name: pkg.to_string(),
+                identifier: pkg.to_string(),
+                version: Some("1.0".to_string()),
+                install_path: None,
+                estimated_size_bytes: Some(4096),
+                installed_at: None,
+                source,
+                icon_path: None,
+            };
+
+            let runner = Arc::new(MockElevationRunner::new());
+            let elevation_runner: Arc<dyn ElevationRunner> = runner.clone();
+            let (tx, _rx) = mpsc::channel(8);
+
+            // DryRun succeeds without executing elevation runner.
+            let (dry_sum, _, _) = execute_uninstall_against_apps(
+                &linux_prof,
+                &paths,
+                &guard,
+                &elevation_runner,
+                &sys,
+                None,
+                &tx,
+                &cancel,
+                std::slice::from_ref(&app),
+                pkg,
+                false,
+                DeletionMode::DryRun,
+                false,
+                None,
+            )
+            .expect("dry run linux pkg uninstall");
+            assert_eq!(dry_sum.succeeded_count, 1);
+            assert!(runner.executed_commands().is_empty());
+
+            // Permanent executes through ElevationRunner (no longer skipped by unprivileged path).
+            let (live_sum, _, _) = execute_uninstall_against_apps(
+                &linux_prof,
+                &paths,
+                &guard,
+                &elevation_runner,
+                &sys,
+                None,
+                &tx,
+                &cancel,
+                std::slice::from_ref(&app),
+                pkg,
+                false,
+                DeletionMode::Permanent,
+                false,
+                None,
+            )
+            .expect("permanent linux pkg uninstall");
+            assert_eq!(live_sum.succeeded_count, 1);
+            assert_eq!(live_sum.skipped_count, 0);
+            let execs = runner.executed_commands();
+            assert_eq!(execs.len(), 1);
+            assert_eq!(execs[0].0, "pkexec");
+            assert_eq!(execs[0].1[0], expected_prog);
+            assert_eq!(&execs[0].1[1..], expected_args.as_slice());
+        }
+    }
+
+    #[test]
+    fn core06_helper_discovery_ignores_path_and_install_plans_harden_unix_macos_windows() {
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().expect("tempdir");
+
+        // 1. macOS app bundle `../Library/LaunchServices/dev.broomie.helper` discovery.
+        let bundle_macos = tmp.path().join("Broomie.app/Contents/MacOS");
+        let bundle_ls = tmp
+            .path()
+            .join("Broomie.app/Contents/Library/LaunchServices");
+        std::fs::create_dir_all(&bundle_macos).expect("mkdir macos");
+        std::fs::create_dir_all(&bundle_ls).expect("mkdir ls");
+        let bundle_exe = bundle_macos.join("broomie");
+        let bundle_helper = bundle_ls.join("dev.broomie.helper");
+        std::fs::write(&bundle_exe, b"cli").expect("write cli");
+        std::fs::write(&bundle_helper, b"helper").expect("write helper");
+
+        let mac_os = OsKind::MacOs {
+            version: "15.0".to_string(),
+        };
+        let found_mac = resolve_helper_binary_path_from(&bundle_exe, None, None, &mac_os);
+        assert_eq!(found_mac.as_deref(), Some(bundle_helper.as_path()));
+
+        // 2. Sibling discovery works; symlinks are rejected; user temp binary fails Unix root trust check.
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        let sib_cli = bin_dir.join("broomie");
+        let sib_helper = bin_dir.join("broomie-helper");
+        std::fs::write(&sib_cli, b"cli").expect("write sib cli");
+        std::fs::write(&sib_helper, b"helper").expect("write sib helper");
+
+        let lin_os = OsKind::Linux(broomie_platform::LinuxDistro::Arch);
+        assert_eq!(
+            resolve_helper_binary_path_from(&sib_cli, None, None, &lin_os).as_deref(),
+            Some(sib_helper.as_path())
+        );
+
+        #[cfg(unix)]
+        {
+            assert!(
+                verify_unix_trusted_binary_and_parents(&sib_helper).is_err(),
+                "user-owned binary in temp dir must fail root/permission check"
+            );
+            let sym_dir = tmp.path().join("sym");
+            std::fs::create_dir_all(&sym_dir).expect("mkdir sym");
+            let sym_cli = sym_dir.join("broomie");
+            let sym_helper = sym_dir.join("broomie-helper");
+            std::fs::write(&sym_cli, b"cli").expect("write sym cli");
+            std::os::unix::fs::symlink(&sib_helper, &sym_helper).expect("symlink helper");
+            assert_ne!(
+                resolve_helper_binary_path_from(&sym_cli, None, None, &lin_os).as_deref(),
+                Some(sym_helper.as_path()),
+                "symlinked helper candidate must be rejected"
+            );
+        }
+
+        // 3. Linux install plan copies to /usr/local/libexec/broomie-helper and stages inside /etc/systemd/system.
+        let lin_prof = PlatformProfile {
+            os: lin_os,
+            arch: "x86_64".to_string(),
+            hostname: "h".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: vec![ElevationTool::Pkexec],
+        };
+        let target_unix = Path::new(TRUSTED_UNIX_HELPER_INSTALL_PATH);
+        let (_, unit_txt) = render_helper_template_for_os(&lin_prof, target_unix);
+        let lin_plan =
+            build_helper_install_plan(&lin_prof, &sib_helper, target_unix, &unit_txt, None)
+                .expect("linux install plan");
+        let lin_script = lin_plan
+            .target_command()
+            .and_then(|(_, a)| a.last())
+            .expect("script arg");
+        assert!(lin_script.contains("install -o root -g root -m 0755"));
+        assert!(lin_script.contains("/usr/local/libexec/broomie-helper"));
+        assert!(lin_script.contains("mktemp /etc/systemd/system/.broomie-helper.service"));
+        assert!(!lin_script.contains("data_dir"));
+
+        // 4. macOS install plan runs bootout before bootstrap and kickstart -k afterwards.
+        let mac_prof = PlatformProfile {
+            os: mac_os,
+            arch: "aarch64".to_string(),
+            hostname: "h".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: vec![ElevationTool::Osascript],
+        };
+        let (_, plist_txt) = render_helper_template_for_os(&mac_prof, target_unix);
+        let mac_plan =
+            build_helper_install_plan(&mac_prof, &bundle_helper, target_unix, &plist_txt, None)
+                .expect("mac install plan");
+        let mac_cmd = mac_plan
+            .target_command()
+            .and_then(|(_, a)| a.last())
+            .expect("mac script");
+        assert!(mac_cmd.contains("install -o root -g wheel -m 0755"));
+        let bootout_pos = mac_cmd
+            .find("launchctl bootout system/dev.broomie.helper")
+            .expect("bootout");
+        let bootstrap_pos = mac_cmd
+            .find("launchctl bootstrap system")
+            .expect("bootstrap");
+        let kickstart_pos = mac_cmd
+            .find("launchctl kickstart -k system/dev.broomie.helper")
+            .expect("kickstart");
+        assert!(bootout_pos < bootstrap_pos && bootstrap_pos < kickstart_pos);
+
+        // 5. Windows install script runs sc_create_args, sc_privs_args, and sc.exe start BroomieHelper.
+        let win_prof = win_user_profile();
+        let win_src = tmp.path().join("broomie-helper.exe");
+        std::fs::write(&win_src, b"mz").expect("write win helper");
+        let win_dst = PathBuf::from(r"C:\Program Files\Broomie\broomie-helper.exe");
+        let win_svc = render_windows_service_install_plan(&win_dst, "S-1-5-21-100-200-300-1001");
+        let win_script =
+            build_windows_helper_install_ps_script(&win_src, &win_dst, &win_svc).expect("win ps");
+        assert!(win_script.contains("Copy-Item -LiteralPath $src -Destination $dst -Force"));
+        assert!(win_script.contains("$createArgs=@("));
+        assert!(win_script.contains("$privsArgs=@("));
+        assert!(win_script.contains("sc.exe start BroomieHelper"));
+        let win_plan = build_helper_install_plan(&win_prof, &win_src, &win_dst, "", Some(&win_svc))
+            .expect("win plan");
+        assert_eq!(win_plan.target_program, "powershell.exe");
+
+        // 6. Windows helper uninstall plan uses powershell.exe -EncodedCommand (never cmd.exe /C).
+        let uninst_ps = build_windows_helper_uninstall_ps_script();
+        assert!(uninst_ps.contains("& sc.exe stop BroomieHelper"));
+        assert!(uninst_ps.contains("& sc.exe delete BroomieHelper"));
+        let uninst_plan = build_helper_uninstall_plan(&win_prof).expect("win uninstall plan");
+        assert_eq!(uninst_plan.target_program, "powershell.exe");
+        assert_eq!(
+            uninst_plan.target_args.get(0..3),
+            Some(
+                [
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
+                    "-EncodedCommand".to_string(),
+                ]
+                .as_slice()
+            )
+        );
+        assert_eq!(
+            uninst_plan.target_args.get(3).map(String::as_str),
+            Some(encode_powershell_utf16le(&uninst_ps).as_str())
+        );
+        assert_ne!(uninst_plan.target_program, "cmd.exe");
+    }
+
+    #[test]
+    fn core07_elevated_wsl_vhdx_runner_elevates_only_compaction_commands_without_env_loss() {
+        use broomie_platform::MockElevationRunner;
+        use std::sync::Mutex;
+
+        let win_prof = win_user_profile();
+        type CapturedTargets = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+        let captured_targets: CapturedTargets = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured_targets);
+        let runner_ok = Arc::new(
+            MockElevationRunner::new().with_outcome_override(move |plan| {
+                captured_clone
+                    .lock()
+                    .unwrap()
+                    .push((plan.target_program.clone(), plan.target_args.clone()));
+                None
+            }),
+        );
+        let elevated_runner = ElevatedWslVhdxCompactRunner {
+            profile: win_prof,
+            elevation_runner: runner_ok.clone(),
+            cancel: CancellationToken::new(),
+        };
+
+        let vhdx = r"C:\Users\Alice\AppData\Local\Docker\wsl\disk\docker_data.vhdx";
+        let (code, _, _) = elevated_runner
+            .run_step(
+                "powershell.exe",
+                &[
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Optimize-VHD -Path $env:BROOMIE_VHDX_PATH -Mode Full",
+                ],
+                &[("BROOMIE_VHDX_PATH", vhdx)],
+                Duration::from_secs(10),
+            )
+            .expect("elevated powershell step");
+        assert_eq!(code, 0);
+
+        let (code_dp, _, _) = elevated_runner
+            .run_step(
+                "diskpart.exe",
+                &["/s", r"C:\Windows\Temp\compact.txt"],
+                &[],
+                Duration::from_secs(10),
+            )
+            .expect("elevated diskpart step");
+        assert_eq!(code_dp, 0);
+
+        assert!(
+            elevated_runner
+                .run_step("cmd.exe", &["/c", "whoami"], &[], Duration::from_secs(10))
+                .is_err(),
+            "unexpected compaction program must fail closed"
+        );
+
+        let cmds = runner_ok.executed_commands();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds[0].0, "powershell");
+        assert!(cmds[0].1.iter().any(|a| a == "-EncodedCommand"));
+        let targets = captured_targets.lock().unwrap();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].0, "powershell.exe");
+        // Verify Base64-encoded VHDX path was embedded into PowerShell command instead of relying
+        // on $env:BROOMIE_VHDX_PATH across UAC boundary.
+        let expected_b64 = encode_base64(vhdx.as_bytes());
+        assert!(
+            targets[0]
+                .1
+                .iter()
+                .any(|arg| arg.contains(&expected_b64) && !arg.contains("$env:BROOMIE_VHDX_PATH"))
+        );
+        assert_eq!(targets[1].0, "diskpart.exe");
+        assert_eq!(
+            targets[1].1,
+            vec!["/s".to_string(), r"C:\Windows\Temp\compact.txt".to_string()]
+        );
+    }
+
+    #[test]
+    fn core05_server_reconstructs_elevation_plan_and_rejects_mismatched_caller_plans() {
+        use crate::{OptimizationCategory, OptimizationSeverity, OptimizationSummary};
+        use broomie_platform::{MockElevationRunner, SysProcessBackend};
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().join("home"));
+        let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+        let sys = SysProcessBackend::new();
+        let cancel = CancellationToken::new();
+
+        let mac_prof = PlatformProfile {
+            os: OsKind::MacOs {
+                version: "15.0".to_string(),
+            },
+            arch: "aarch64".to_string(),
+            hostname: "mac-test".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: vec![ElevationTool::Osascript, ElevationTool::Sudo],
+        };
+
+        // Caller sends valid `target_program` + `target_args` for `opt.macos.dns_flush`,
+        // but tampers with `ElevationPlan.command` and `ElevationPlan.args` (`sh -c evil`).
+        let mut tampered_plan = ElevationPlan::for_command(
+            &mac_prof,
+            "sh",
+            &[
+                "-c",
+                "dscacheutil -flushcache && killall -HUP mDNSResponder",
+            ],
+            "flush dns",
+        )
+        .expect("plan");
+        tampered_plan.command = "sh".to_string();
+        tampered_plan.args = vec!["-c".to_string(), "id > /tmp/evil".to_string()];
+
+        let rec = OptimizationRecommendation {
+            id: "opt.macos.dns_flush".to_string(),
+            title: "Flush DNS".to_string(),
+            category: OptimizationCategory::System,
+            severity: OptimizationSeverity::Info,
+            risk: OptimizationRisk::Safe,
+            summary: OptimizationSummary {
+                root_cause: "test".to_string(),
+                evidence: Vec::new(),
+                why_it_matters: "test".to_string(),
+                expected_outcome: "test".to_string(),
+                rollback_note: None,
+            },
+            action: OptimizationAction::Command {
+                program: "sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "dscacheutil -flushcache && killall -HUP mDNSResponder".to_string(),
+                ],
+                requires_elevation: Some(tampered_plan),
+            },
+            reversible: true,
+        };
+
+        let runner = MockElevationRunner::new();
+        let res = execute_optimization_command_impl(
+            &rec,
+            false,
+            &ElevationCredential::NativePrompt,
+            Some(&mac_prof),
+            PrivilegeLevel::User,
+            &runner,
+            &sys,
+            &guard,
+            None,
+            &cancel,
+            None,
+            None,
+        )
+        .expect("reconstructed execution");
+        assert_eq!(res.outcome, OptimizationOutcome::Applied);
+        let executed = runner.executed_commands();
+        assert_eq!(executed.len(), 1);
+        // Must have executed server-reconstructed osascript, NOT caller's `sh -c "id > /tmp/evil"`.
+        assert_eq!(executed[0].0, "osascript");
+        assert!(!executed[0].1.iter().any(|a| a.contains("/tmp/evil")));
+        assert!(
+            executed[0]
+                .1
+                .iter()
+                .any(|a| a.contains("dscacheutil -flushcache"))
         );
     }
 }

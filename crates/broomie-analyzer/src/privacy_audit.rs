@@ -312,6 +312,15 @@ fn collect_macos_tcc_permissions(paths: &StandardPaths, report: &mut PrivacyPerm
         .join("com.apple.TCC")
         .join("TCC.db");
 
+    if std::fs::symlink_metadata(&tcc_db).is_ok_and(|m| m.file_type().is_symlink() || !m.is_file())
+    {
+        report.source_notes.push(format!(
+            "Refusing symlink or non-regular TCC database at {}",
+            tcc_db.display()
+        ));
+        return;
+    }
+
     if !tcc_db.exists() {
         report.source_notes.push(format!(
             "User TCC database not found at {}",
@@ -402,7 +411,7 @@ pub fn parse_tcc_access_lines(output: &str, source: &str) -> Vec<AppPermissionEn
         if line.is_empty() {
             continue;
         }
-        let mut parts = line.splitn(3, '|');
+        let mut parts = line.split('|');
         let (Some(service), Some(client), Some(auth_str)) =
             (parts.next(), parts.next(), parts.next())
         else {
@@ -581,4 +590,20 @@ fn derive_app_name_from_id(id: &str) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or(id)
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tcc_access_lines_handles_extra_columns_gracefully() {
+        let entries = parse_tcc_access_lines(
+            "kTCCServiceCamera|com.example.cam|2|extra_col\nkTCCServiceMicrophone|com.example.mic|0|extra\n",
+            "macos-tcc-user",
+        );
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].granted);
+        assert!(!entries[1].granted);
+    }
 }

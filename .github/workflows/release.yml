@@ -106,7 +106,7 @@ jobs:
           WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
           WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
         run: |
-          cargo build --locked --profile dist --target ${{ matrix.target }} -p broomie-cli -p broomie-gui
+          cargo build --locked --profile dist --target ${{ matrix.target }} -p broomie-cli -p broomie-gui -p broomie-helper
           ./scripts/release/sign-windows.ps1 `
             -DistribDir "target/distrib" `
             -BinaryDir "target/${{ matrix.target }}/dist" `
@@ -114,6 +114,60 @@ jobs:
             -SignBinariesOnly
       - name: Build artifacts
         run: dist build --artifacts=local --target=${{ matrix.target }} --tag=${{ needs.plan.outputs.tag }}
+      - name: Build and archive opt-in broomie-helper (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo build --locked --profile dist --target "$TARGET" -p broomie-helper
+          STAGE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$STAGE_DIR"' EXIT
+          PKG_DIR="$STAGE_DIR/broomie-helper-${TARGET}"
+          mkdir -p "$PKG_DIR"
+          cp "target/${TARGET}/dist/broomie-helper" "$PKG_DIR/broomie-helper"
+          chmod +x "$PKG_DIR/broomie-helper"
+          cp LICENSE README.md "$PKG_DIR/"
+          ARCHIVE="broomie-helper-${TARGET}.tar.xz"
+          mkdir -p target/distrib
+          tar -C "$STAGE_DIR" -cJf "target/distrib/${ARCHIVE}" "broomie-helper-${TARGET}"
+          (
+            cd target/distrib
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256"
+            else
+              shasum -a 256 "$ARCHIVE" > "${ARCHIVE}.sha256"
+            fi
+          )
+      - name: Archive opt-in broomie-helper (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $target = "${{ matrix.target }}"
+          $helperExe = "target/$target/dist/broomie-helper.exe"
+          if (-not (Test-Path -LiteralPath $helperExe)) {
+            throw "Expected broomie-helper.exe at $helperExe"
+          }
+          $stage = Join-Path ([System.IO.Path]::GetTempPath()) ("broomie-helper-" + [System.Guid]::NewGuid().ToString("N"))
+          $pkgDir = Join-Path $stage "broomie-helper-$target"
+          New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
+          try {
+            Copy-Item -LiteralPath $helperExe -Destination (Join-Path $pkgDir "broomie-helper.exe") -Force
+            Copy-Item -LiteralPath "LICENSE" -Destination (Join-Path $pkgDir "LICENSE") -Force
+            Copy-Item -LiteralPath "README.md" -Destination (Join-Path $pkgDir "README.md") -Force
+            New-Item -ItemType Directory -Path "target/distrib" -Force | Out-Null
+            $archiveName = "broomie-helper-$target.zip"
+            $archivePath = Join-Path "target/distrib" $archiveName
+            if (Test-Path -LiteralPath $archivePath) { Remove-Item -LiteralPath $archivePath -Force }
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $archivePath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $archivePath).Hash.ToLowerInvariant()
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            [System.IO.File]::WriteAllText("$archivePath.sha256", "$hash  $archiveName`n", $utf8NoBom)
+          } finally {
+            if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
+          }
       - name: Package macOS DMG bundle
         if: runner.os == 'macOS'
         shell: bash
@@ -157,7 +211,8 @@ jobs:
             "$GUI_BIN" \
             "$CLI_BIN" \
             "assets/icons/broomie.icns" \
-            "target/distrib"
+            "target/distrib" \
+            "target/${TARGET}/dist/broomie-helper"
       - name: Download pinned appimagetool and package Linux AppImage
         if: runner.os == 'Linux'
         shell: bash
@@ -219,7 +274,8 @@ jobs:
             "assets/linux/broomie.desktop" \
             "assets/icons/broomie.svg" \
             "assets/icons/broomie-256.png" \
-            "target/distrib"
+            "target/distrib" \
+            "target/${TARGET}/dist/broomie-helper"
       - name: Sign Windows artifacts (if configured)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -232,6 +288,26 @@ jobs:
             -BinaryDir "target/${{ matrix.target }}/dist" `
             -Target "${{ matrix.target }}" `
             -Version "${{ needs.plan.outputs.tag }}"
+      - name: Extract Windows MSI ProductCode for WinGet manifest
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $msi = Get-ChildItem -Path "target/distrib" -Filter "*${{ matrix.target }}*.msi" -File | Select-Object -First 1
+          if (-not $msi) {
+            throw "Expected MSI artifact in target/distrib for ${{ matrix.target }}"
+          }
+          $installer = New-Object -ComObject WindowsInstaller.Installer
+          $db = $installer.GetType().InvokeMember("OpenDatabase", "InvokeMethod", $null, $installer, @($msi.FullName, 0))
+          $view = $db.GetType().InvokeMember("OpenView", "InvokeMethod", $null, $db, @("SELECT Value FROM Property WHERE Property = 'ProductCode'"))
+          $null = $view.GetType().InvokeMember("Execute", "InvokeMethod", $null, $view, $null)
+          $record = $view.GetType().InvokeMember("Fetch", "InvokeMethod", $null, $view, $null)
+          if (-not $record) {
+            throw "Could not read ProductCode from $($msi.FullName)"
+          }
+          $productCode = $record.GetType().InvokeMember("StringData", "GetProperty", $null, $record, @(1))
+          Write-Host "Extracted MSI ProductCode: $productCode"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText("target/distrib/msi-product-code.txt", "$productCode`n", $utf8NoBom)
       - uses: actions/upload-artifact@v7
         with:
           name: artifacts-${{ matrix.target }}
@@ -258,6 +334,20 @@ jobs:
           merge-multiple: true
       - name: Build global artifacts
         run: dist build --artifacts=global --tag=${{ needs.plan.outputs.tag }}
+      - name: Package vendored Cargo sources for offline Flatpak builds
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          VENDOR_STAGE="$(mktemp -d)"
+          trap 'rm -rf "$VENDOR_STAGE"' EXIT
+          cargo vendor --locked "$VENDOR_STAGE/vendor" >/dev/null
+          VENDOR_ARCHIVE="broomie-${TAG}-vendor.tar.xz"
+          tar -C "$VENDOR_STAGE" -cJf "target/distrib/${VENDOR_ARCHIVE}" vendor
+          (
+            cd target/distrib
+            sha256sum "$VENDOR_ARCHIVE" > "${VENDOR_ARCHIVE}.sha256"
+          )
       - uses: actions/upload-artifact@v7
         with:
           name: artifacts-global
@@ -281,13 +371,19 @@ jobs:
         with:
           name: artifacts-global
           path: target/distrib
+      - name: Stage internal release metadata outside upload directory
+        run: |
+          set -euo pipefail
+          if [ -f target/distrib/msi-product-code.txt ]; then
+            mv target/distrib/msi-product-code.txt /tmp/msi-product-code.txt
+          fi
       - name: Generate release notes with git-cliff
         env:
           TAG: ${{ needs.plan.outputs.tag }}
         run: |
           git-cliff --tag "$TAG" --latest --strip header > release-notes.md
           if [ ! -s release-notes.md ]; then
-            echo "Release ${TAG}" > release-notes.md
+            python3 -c 'import re, sys; from pathlib import Path; tag=sys.argv[1]; ver=tag.lstrip("vV"); text=Path("CHANGELOG.md").read_text(encoding="utf-8"); m=re.search(rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M|re.S); print(m.group(1).strip() if m and m.group(1).strip() else f"Release {tag}")' "$TAG" > release-notes.md
           fi
           cat <<'EOF' >> release-notes.md
 
@@ -295,9 +391,10 @@ jobs:
 
           ## Desktop GUI Installation & Verification Notes
 
-          This release provides separate packages for the **CLI/TUI (`broomie-cli`)** and the **Desktop GUI (`broomie-gui`)**:
+          This release provides separate packages for the **CLI/TUI (`broomie-cli`)**, **Desktop GUI (`broomie-gui`)**, and **Opt-In Minimal-Privilege Helper (`broomie-helper`)**:
 
           - **CLI/TUI (`broomie-cli`)**: Lightweight terminal & daemon binary (`broomie`). Install via `broomie-cli-installer.sh`, `broomie-cli-installer.ps1`, or the platform archive (`broomie-cli-<target>.*`).
+          - **Opt-In Helper (`broomie-helper`)**: Optional minimal-privilege service bundled inside `.dmg` (`Contents/Library/LaunchServices/dev.broomie.helper` & `Contents/MacOS/broomie-helper`) and `.AppImage` (`usr/bin/broomie-helper`), and published separately as `broomie-helper-<target>.*`.
           - **Desktop GUI (`broomie-gui`)**: Native GPU desktop application (`broomie-gui`) with bundled sibling `broomie` daemon/CLI in desktop bundles:
             - **macOS (`.dmg`)**: Open `broomie-gui-<tag>-<target>.dmg` and drag `Broomie.app` into `Applications`.
               - Unsigned / ad-hoc builds trigger Gatekeeper on first launch; clear the quarantine attribute after copying to `/Applications`:
@@ -322,3 +419,56 @@ jobs:
           name: ${{ needs.plan.outputs.tag }}
           body_path: release-notes.md
           files: target/distrib/*
+      - name: Backfill packaging manifest checksums & WinGet ProductCode
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          SRC_TARBALL="/tmp/source-${TAG}.tar.gz"
+          curl --proto '=https' --tlsv1.2 --retry 5 --retry-delay 3 --retry-all-errors -fsSL \
+            "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${TAG}.tar.gz" \
+            -o "$SRC_TARBALL"
+
+          MSI_CODE_ARG=()
+          if [ -f /tmp/msi-product-code.txt ]; then
+            MSI_CODE_ARG=(--msi-product-code-file /tmp/msi-product-code.txt)
+          fi
+
+          python3 scripts/release/update_packaging_manifests.py \
+            --backfill-checksums \
+            --tag "$TAG" \
+            --distrib-dir target/distrib \
+            --source-tarball "$SRC_TARBALL" \
+            "${MSI_CODE_ARG[@]}"
+          python3 scripts/release/update_packaging_manifests.py --check
+
+          MANIFEST_ARCHIVE="/tmp/broomie-${TAG}-packaging-manifests.tar.gz"
+          tar -czf "$MANIFEST_ARCHIVE" packaging/
+          sha256sum "$MANIFEST_ARCHIVE" | sed "s|/tmp/||" > "${MANIFEST_ARCHIVE}.sha256"
+          gh release upload "$TAG" "$MANIFEST_ARCHIVE" "${MANIFEST_ARCHIVE}.sha256" --clobber
+
+          if [ -n "$(git status --porcelain packaging/)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git fetch origin main
+            if git merge-base --is-ancestor HEAD origin/main; then
+              TMP_PATCH="$(mktemp)"
+              WORKTREE_DIR="$(mktemp -d)"
+              trap 'rm -f "$TMP_PATCH"; git worktree remove --force "$WORKTREE_DIR" 2>/dev/null || rm -rf "$WORKTREE_DIR"' EXIT
+              git diff packaging/ > "$TMP_PATCH"
+              git worktree add --detach "$WORKTREE_DIR" origin/main
+              if git -C "$WORKTREE_DIR" apply --check "$TMP_PATCH" 2>/dev/null; then
+                git -C "$WORKTREE_DIR" apply "$TMP_PATCH"
+                git -C "$WORKTREE_DIR" add packaging/
+                git -C "$WORKTREE_DIR" commit -m "chore(release): backfill packaging checksums for ${TAG}"
+                git -C "$WORKTREE_DIR" push origin HEAD:main || echo "warning: could not push checksum backfill to main (branch protection?); manifests are uploaded on the GitHub Release." >&2
+              else
+                echo "warning: main has diverged from ${TAG}; skipping direct push of packaging backfill (available on GitHub Release)." >&2
+              fi
+            fi
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packaging-manifests-${{ needs.plan.outputs.tag }}
+          path: packaging/

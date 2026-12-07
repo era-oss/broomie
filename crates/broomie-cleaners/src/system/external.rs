@@ -7,7 +7,7 @@ use broomie_platform::{
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
-use crate::fs_util::{make_item_id, measure_path};
+use crate::fs_util::{is_symlink_or_reparse_point, make_item_id, measure_path};
 use crate::traits::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
 
 const MAX_EXTERNAL_SCAN_DEPTH: usize = 12;
@@ -30,9 +30,9 @@ pub fn scan_external_volume(
     validate_external_volume_root(root)?;
 
     let root_meta = std::fs::symlink_metadata(root)?;
-    if root_meta.file_type().is_symlink() {
+    if is_symlink_or_reparse_point(&root_meta) {
         return Err(CleanerError::InvalidTarget(format!(
-            "refusing symlinked external volume root: {}",
+            "refusing symlinked or reparse external volume root: {}",
             root.display()
         )));
     }
@@ -78,7 +78,7 @@ pub fn scan_external_volume(
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse_point(&meta) {
                 continue;
             }
             #[cfg(unix)]
@@ -222,6 +222,23 @@ fn classify_volume_file_debris(name: &str) -> Option<DebrisSpec> {
 }
 
 fn validate_external_volume_root(root: &Path) -> Result<(), CleanerError> {
+    #[cfg(windows)]
+    {
+        validate_external_volume_root_with_drive_check(root, is_allowed_windows_external_drive)
+    }
+    #[cfg(not(windows))]
+    {
+        validate_external_volume_root_with_drive_check(root, |_| true)
+    }
+}
+
+fn validate_external_volume_root_with_drive_check<F>(
+    root: &Path,
+    allow_drive_fn: F,
+) -> Result<(), CleanerError>
+where
+    F: FnOnce(&str) -> bool,
+{
     if root.as_os_str().is_empty() {
         return Err(CleanerError::InvalidTarget(
             "external volume root cannot be empty".to_string(),
@@ -234,10 +251,20 @@ fn validate_external_volume_root(root: &Path) -> Result<(), CleanerError> {
         .trim_end_matches('/')
         .to_string();
     let lower_norm = raw_norm.to_ascii_lowercase();
-    let trimmed_unc = lower_norm
+    let trimmed_unc_cow: std::borrow::Cow<'_, str> = if let Some(rest) = lower_norm
+        .strip_prefix("//?/unc/")
+        .or_else(|| lower_norm.strip_prefix("//./unc/"))
+    {
+        std::borrow::Cow::Owned(format!("//{rest}"))
+    } else if let Some(rest) = lower_norm
         .strip_prefix("//?/")
         .or_else(|| lower_norm.strip_prefix("//./"))
-        .unwrap_or(&lower_norm);
+    {
+        std::borrow::Cow::Borrowed(rest)
+    } else {
+        std::borrow::Cow::Borrowed(lower_norm.as_str())
+    };
+    let trimmed_unc: &str = trimmed_unc_cow.as_ref();
 
     // Reject `/` (raw_norm became empty after stripping trailing '/')
     if raw_norm.is_empty() || root == Path::new("/") {
@@ -246,28 +273,54 @@ fn validate_external_volume_root(root: &Path) -> Result<(), CleanerError> {
         ));
     }
 
-    // Reject Windows drive roots (`C:`, `C:\`, `D:/`, etc.) and UNC root-only paths.
+    // Reject bare UNC roots (`\\server\share`) and non-Windows root paths (`/`), while permitting
+    // non-system Windows external/removable drive roots (`E:\`, `F:\`).
+    if trimmed_unc.starts_with("//") {
+        let unc_parts: Vec<&str> = trimmed_unc
+            .trim_start_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if unc_parts.len() <= 2 {
+            return Err(CleanerError::InvalidTarget(format!(
+                "refusing to scan UNC root path '{}'",
+                root.display()
+            )));
+        }
+    }
+
     let b = trimmed_unc.as_bytes();
-    if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-        return Err(CleanerError::InvalidTarget(format!(
-            "refusing to scan drive root '{}'",
-            root.display()
-        )));
-    }
-    if root.parent().is_none() {
-        return Err(CleanerError::InvalidTarget(format!(
-            "refusing to scan root path '{}'",
-            root.display()
-        )));
-    }
-    if root
-        .components()
-        .all(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
-    {
-        return Err(CleanerError::InvalidTarget(format!(
-            "refusing to scan root path '{}'",
-            root.display()
-        )));
+    let is_windows_drive_root = b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    if is_windows_drive_root {
+        let sys_drive_prefix = windows_system_drive_prefix();
+        if trimmed_unc == sys_drive_prefix {
+            return Err(CleanerError::InvalidTarget(format!(
+                "refusing to scan Windows system drive root '{}'",
+                root.display()
+            )));
+        }
+        if !allow_drive_fn(trimmed_unc) {
+            return Err(CleanerError::InvalidTarget(format!(
+                "refusing non-removable or invalid Windows drive root '{}'",
+                root.display()
+            )));
+        }
+    } else {
+        if root.parent().is_none() {
+            return Err(CleanerError::InvalidTarget(format!(
+                "refusing to scan root path '{}'",
+                root.display()
+            )));
+        }
+        if root
+            .components()
+            .all(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+        {
+            return Err(CleanerError::InvalidTarget(format!(
+                "refusing to scan root path '{}'",
+                root.display()
+            )));
+        }
     }
 
     // Reject `$HOME` and `%USERPROFILE%`.
@@ -357,7 +410,7 @@ fn validate_external_volume_root(root: &Path) -> Result<(), CleanerError> {
         )));
     }
 
-    // Reject `<drive>:/Windows...` and `<drive>:/System...`
+    // Reject `<drive>:/Windows...`, `<drive>:/Users`, `<drive>:/Program Files...`, and `<drive>:/System...`
     if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/' {
         let after_drive = &trimmed_unc[2..];
         if after_drive == "/windows"
@@ -368,6 +421,7 @@ fn validate_external_volume_root(root: &Path) -> Result<(), CleanerError> {
             || after_drive.starts_with("/program files/")
             || after_drive == "/program files (x86)"
             || after_drive.starts_with("/program files (x86)/")
+            || after_drive == "/users"
         {
             return Err(CleanerError::InvalidTarget(format!(
                 "refusing to scan protected Windows OS directory '{}'",
@@ -377,4 +431,80 @@ fn validate_external_volume_root(root: &Path) -> Result<(), CleanerError> {
     }
 
     Ok(())
+}
+
+fn windows_system_drive_prefix() -> String {
+    for var in ["SystemDrive", "WINDIR", "SystemRoot"] {
+        if let Some(val) = std::env::var_os(var) {
+            let s = val.to_string_lossy().trim().to_ascii_lowercase();
+            let b = s.as_bytes();
+            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                return s[..2].to_string();
+            }
+        }
+    }
+    "c:".to_string()
+}
+
+#[cfg(windows)]
+fn is_allowed_windows_external_drive(drive_prefix: &str) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+
+    let root_wide: Vec<u16> = format!("{drive_prefix}\\")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `root_wide` is a valid NUL-terminated UTF-16 drive root string.
+    let drive_type = unsafe { GetDriveTypeW(root_wide.as_ptr()) };
+    matches!(drive_type, DRIVE_REMOVABLE | DRIVE_FIXED)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cln09_validate_external_volume_root_rejects_os_and_unc_allows_data_drives() {
+        assert!(validate_external_volume_root(Path::new("")).is_err());
+        assert!(validate_external_volume_root(Path::new("/")).is_err());
+        assert!(validate_external_volume_root(Path::new("/etc")).is_err());
+        assert!(validate_external_volume_root(Path::new(r"\\server")).is_err());
+        assert!(validate_external_volume_root(Path::new(r"\\server\share")).is_err());
+        assert!(validate_external_volume_root(Path::new(r"\\?\UNC\server\share")).is_err());
+        assert!(validate_external_volume_root(Path::new(r"\\server\share\photos")).is_ok());
+        assert!(validate_external_volume_root(Path::new(r"C:\Windows\System32")).is_err());
+
+        // Non-system Windows drives & mounted macOS/Linux external volumes are valid targets.
+        let system_drive = windows_system_drive_prefix();
+        if system_drive != "e:" {
+            assert!(
+                validate_external_volume_root_with_drive_check(Path::new(r"E:\"), |d| d == "e:")
+                    .is_ok()
+            );
+            assert!(
+                validate_external_volume_root_with_drive_check(Path::new(r"Z:\"), |d| d == "e:")
+                    .is_err()
+            );
+            assert!(validate_external_volume_root(Path::new(r"E:\Photos")).is_ok());
+
+            #[cfg(windows)]
+            {
+                if is_allowed_windows_external_drive("e:") {
+                    assert!(validate_external_volume_root(Path::new(r"E:\")).is_ok());
+                } else {
+                    assert!(validate_external_volume_root(Path::new(r"E:\")).is_err());
+                }
+            }
+            #[cfg(not(windows))]
+            assert!(validate_external_volume_root(Path::new(r"E:\")).is_ok());
+        }
+        let sys_drive_root = format!("{system_drive}\\");
+        assert!(
+            validate_external_volume_root_with_drive_check(Path::new(&sys_drive_root), |_| true)
+                .is_err()
+        );
+        assert!(validate_external_volume_root(Path::new("/Volumes/BackupDrive")).is_ok());
+    }
 }

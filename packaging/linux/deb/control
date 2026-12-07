@@ -1,0 +1,26 @@
+Source: broomie
+Section: utils
+Priority: optional
+Maintainer: Broomie Contributors <maintainers@era-oss.dev>
+Build-Depends: debhelper-compat (= 13), cargo, rustc, pkg-config, libxkbcommon-dev, libwayland-dev, libx11-dev, libxcb1-dev, libxcb-render0-dev, libxcb-shape0-dev, libxcb-xfixes0-dev, libfontconfig1-dev
+Standards-Version: 4.7.0
+Homepage: https://github.com/era-oss/broomie
+Vcs-Browser: https://github.com/era-oss/broomie
+Vcs-Git: https://github.com/era-oss/broomie.git
+Rules-Requires-Root: no
+
+Package: broomie
+Architecture: amd64 arm64
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: Cross-platform system cleaner, monitor, agent reaper, and recovery CLI/TUI
+ Broomie is a local-first system and developer-cache cleaner, live resource
+ monitor, coding-agent process reaper, disk space analyzer, read-only data
+ recovery toolkit, and read-only Model Context Protocol (MCP) server.
+
+Package: broomie-gui
+Architecture: amd64 arm64
+Depends: broomie (= ${binary:Version}), ${shlibs:Depends}, ${misc:Depends}, libxkbcommon0, libfontconfig1
+Description: Native GPU desktop UI for Broomie
+ Provides the native desktop GUI application (dev.broomie.app) for Broomie,
+ including Space Lens 3.0, Smart Care, Pro Recovery, AI Command Center,
+ and ambient tray popover.

@@ -7,8 +7,9 @@ use tokio_util::sync::CancellationToken;
 use crate::dev::{DevTargetSpec, scan_dev_targets};
 use crate::error::CleanerError;
 use crate::fs_util::{
-    emit_progress, is_excluded, is_protected_cleaner_target, list_processes_blocking_safe,
-    make_item_id, matching_process_pids, measure_path, run_blocking_scan,
+    emit_progress, is_excluded, is_protected_cleaner_target, is_real_dir,
+    list_processes_blocking_safe, make_item_id, matching_process_pids, measure_path,
+    run_blocking_scan,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
@@ -295,14 +296,11 @@ impl CleanerModule for JvmMobileDevCleaner {
         ctx: &ScanContext<'_>,
         cancel: &CancellationToken,
     ) -> Result<Vec<CleanItem>, CleanerError> {
-        let specs = [
+        let jvm_android_specs = [
             DevTargetSpec {
                 label: "Gradle Global Caches",
-                env_overrides: &[
-                    ("GRADLE_USER_HOME", "caches"),
-                    ("GRADLE_USER_HOME", "wrapper/dists"),
-                ],
-                templates: &["~/.gradle/caches", "~/.gradle/wrapper/dists"],
+                env_overrides: &[("GRADLE_USER_HOME", "caches")],
+                templates: &["~/.gradle/caches"],
                 risk: RiskLevel::Moderate,
                 notes: None,
             },
@@ -313,6 +311,19 @@ impl CleanerModule for JvmMobileDevCleaner {
                 risk: RiskLevel::Moderate,
                 notes: Some("Clearing ~/.m2/repository requires re-downloading dependencies"),
             },
+            DevTargetSpec {
+                label: "Android SDK Caches",
+                env_overrides: &[
+                    ("ANDROID_USER_HOME", "build-cache"),
+                    ("ANDROID_USER_HOME", "cache"),
+                ],
+                templates: &["~/.android/build-cache", "~/.android/cache"],
+                risk: RiskLevel::Safe,
+                notes: None,
+            },
+        ];
+
+        let xcode_specs = [
             DevTargetSpec {
                 label: "Xcode DerivedData",
                 env_overrides: &[],
@@ -342,32 +353,9 @@ impl CleanerModule for JvmMobileDevCleaner {
                 notes: None,
             },
             DevTargetSpec {
-                label: "Xcode iOS DeviceSupport",
-                env_overrides: &[],
-                templates: &["~/Library/Developer/Xcode/iOS DeviceSupport"],
-                risk: RiskLevel::Moderate,
-                notes: Some(
-                    "iOS device debug symbol caches; re-extracted automatically when connecting a device",
-                ),
-            },
-            DevTargetSpec {
                 label: "CocoaPods Cache",
                 env_overrides: &[],
                 templates: &["~/Library/Caches/CocoaPods"],
-                risk: RiskLevel::Safe,
-                notes: None,
-            },
-            DevTargetSpec {
-                label: "Android SDK / Studio Caches",
-                env_overrides: &[
-                    ("ANDROID_USER_HOME", "build-cache"),
-                    ("ANDROID_USER_HOME", "cache"),
-                ],
-                templates: &[
-                    "~/.android/build-cache",
-                    "~/.android/cache",
-                    "~/Library/Caches/Google/AndroidStudio*",
-                ],
                 risk: RiskLevel::Safe,
                 notes: None,
             },
@@ -376,12 +364,29 @@ impl CleanerModule for JvmMobileDevCleaner {
         let mut items = scan_dev_targets(
             "dev.jvm_mobile",
             CleanerCategory::DevGlobal,
-            &["gradle", "java", "xcodebuild", "adb"],
-            &specs,
+            &["gradle", "java", "adb", "studio", "studio64.exe"],
+            &jvm_android_specs,
             ctx,
             cancel,
         )
         .await?;
+
+        let xcode_items = scan_dev_targets(
+            "dev.jvm_mobile",
+            CleanerCategory::DevGlobal,
+            &[
+                "Xcode",
+                "xcodebuild",
+                "Simulator",
+                "com.apple.CoreSimulator.CoreSimulatorService",
+                "ibtool",
+            ],
+            &xcode_specs,
+            ctx,
+            cancel,
+        )
+        .await?;
+        items.extend(xcode_items);
 
         let sim_items = scan_shutdown_coresimulator_leaves(ctx, cancel).await?;
         items.extend(sim_items);
@@ -403,7 +408,7 @@ async fn scan_shutdown_coresimulator_leaves(
     else {
         return Ok(Vec::new());
     };
-    if !devices_dir.is_dir() {
+    if !is_real_dir(&devices_dir) {
         return Ok(Vec::new());
     }
 
@@ -425,7 +430,7 @@ async fn scan_shutdown_coresimulator_leaves(
         let Ok(dev_meta) = std::fs::symlink_metadata(&devices_dir) else {
             return Ok((Vec::new(), 0, 0));
         };
-        if !dev_meta.is_dir() {
+        if dev_meta.file_type().is_symlink() || !dev_meta.is_dir() {
             return Ok((Vec::new(), 0, 0));
         }
 
@@ -453,7 +458,7 @@ async fn scan_shutdown_coresimulator_leaves(
             let Ok(d_meta) = std::fs::symlink_metadata(&device_dir) else {
                 continue;
             };
-            if !d_meta.is_dir() {
+            if d_meta.file_type().is_symlink() || !d_meta.is_dir() {
                 continue;
             }
 
@@ -461,7 +466,7 @@ async fn scan_shutdown_coresimulator_leaves(
             let Ok(plist_meta) = std::fs::symlink_metadata(&plist_path) else {
                 continue;
             };
-            if !plist_meta.is_file() {
+            if plist_meta.file_type().is_symlink() || !plist_meta.is_file() {
                 continue;
             }
             let Ok(xml) = std::fs::read_to_string(&plist_path) else {
@@ -484,7 +489,8 @@ async fn scan_shutdown_coresimulator_leaves(
                 let Ok(leaf_meta) = std::fs::symlink_metadata(&leaf_path) else {
                     continue;
                 };
-                if !leaf_meta.is_dir()
+                if leaf_meta.file_type().is_symlink()
+                    || !leaf_meta.is_dir()
                     || is_excluded(&leaf_path, &excludes)
                     || is_protected_cleaner_target(&leaf_path)
                 {

@@ -13,7 +13,7 @@ use crate::app::{AppState, FocusPane};
 use crate::components::widgets::{
     format_install_packaging_label, glyphs, render_scrollable_paragraph, wrapped_line_count,
 };
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_pick};
 
 /// Renders `[0] Update`: version banner with 12h cache status, packaging & SHA-256 card,
 /// and scrollable Release Notes box.
@@ -73,10 +73,7 @@ fn format_next_check_duration(
 ) -> String {
     let secs = next_check_at.signed_duration_since(now).num_seconds();
     if secs <= 0 {
-        return match lang {
-            Language::En => "now".to_string(),
-            Language::Vi => "ngay bây giờ".to_string(),
-        };
+        return tr_pick(lang, "now", "ngay bây giờ").to_string();
     }
     let total_mins = secs / 60;
     let hours = total_mins / 60;
@@ -258,10 +255,7 @@ fn build_version_banner_lines(state: &AppState) -> Vec<Line<'static>> {
     ));
     action_spans.push(Span::raw("  "));
     action_spans.push(Span::styled(
-        match lang {
-            Language::En => " [y] Copy Release URL ",
-            Language::Vi => " [y] Chép URL phát hành ",
-        },
+        tr_pick(lang, " [y] Copy Release URL ", " [y] Chép URL phát hành "),
         palette.elevated_surface_style(),
     ));
 
@@ -318,10 +312,11 @@ fn render_packaging_card(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let g = glyphs(state.icon_set);
     let lang = state.language;
 
-    let card_title = match lang {
-        Language::En => " Packaging & SHA-256 Verification ",
-        Language::Vi => " Đóng gói & Xác minh SHA-256 ",
-    };
+    let card_title = tr_pick(
+        lang,
+        " Packaging & SHA-256 Verification ",
+        " Đóng gói & Xác minh SHA-256 ",
+    );
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -356,10 +351,12 @@ fn render_packaging_card(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         .filter(|s| !s.is_empty())
         .unwrap_or("https://github.com/era-oss/broomie/releases");
 
-    let (pkg_lbl, asset_lbl, url_lbl, repo_lbl) = match lang {
-        Language::En => ("Packaging", "Target Asset", "Release URL", "Repository"),
-        Language::Vi => ("Đóng gói", "Gói mục tiêu", "URL phát hành", "Kho lưu trữ"),
-    };
+    let (pkg_lbl, asset_lbl, url_lbl, repo_lbl) = (
+        tr_pick(lang, "Packaging", "Đóng gói"),
+        tr_pick(lang, "Target Asset", "Gói mục tiêu"),
+        tr_pick(lang, "Release URL", "URL phát hành"),
+        tr_pick(lang, "Repository", "Kho lưu trữ"),
+    );
 
     let mut lines = vec![
         Line::from(vec![
@@ -394,10 +391,7 @@ fn render_packaging_card(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     }
 
     if let Some(applied) = &state.last_update_apply {
-        let sha_lbl = match lang {
-            Language::En => "Verified SHA-256",
-            Language::Vi => "SHA-256 đã xác thực",
-        };
+        let sha_lbl = tr_pick(lang, "Verified SHA-256", "SHA-256 đã xác thực");
         lines.push(Line::from(vec![
             Span::styled(format!("{sha_lbl}: "), palette.muted_style()),
             Span::styled(
@@ -449,12 +443,11 @@ fn render_release_notes_box(frame: &mut Frame<'_>, area: Rect, state: &mut AppSt
             .map(|l| Line::from(Span::styled(l.to_string(), Style::default().fg(palette.fg))))
             .collect(),
         None => {
-            let empty_msg = match lang {
-                Language::En => {
-                    "No release notes excerpt available yet. Press [r] to check GitHub Releases."
-                }
-                Language::Vi => "Chưa có ghi chú phát hành. Nhấn [r] để kiểm tra GitHub Releases.",
-            };
+            let empty_msg = tr_pick(
+                lang,
+                "No release notes excerpt available yet. Press [r] to check GitHub Releases.",
+                "Chưa có ghi chú phát hành. Nhấn [r] để kiểm tra GitHub Releases.",
+            );
             vec![Line::from(Span::styled(empty_msg, palette.muted_style()))]
         }
     };

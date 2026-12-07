@@ -1,6 +1,4 @@
-use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use broomie_platform::{ElevationPlan, PlatformProfile, PrivilegeLevel, StandardPaths};
@@ -41,11 +39,13 @@ pub use macos::{
     parse_plutil_lint_failures, parse_spotlight_orphan_bundle_ids,
 };
 pub use windows::{
-    VssShadowStorageInfo, build_hibernation_disable_recommendation,
-    build_vm_disk_compaction_recommendation, build_vss_shadowstorage_recommendation,
-    build_winsxs_cleanup_recommendation, build_wsl_vhdx_recommendation,
+    OsWslVhdxCompactRunner, VssShadowStorageInfo, WslVhdxCompactRunner,
+    build_hibernation_disable_recommendation, build_vm_disk_compaction_recommendation,
+    build_vss_shadowstorage_recommendation, build_winsxs_cleanup_recommendation,
+    build_wsl_vhdx_recommendation, execute_wsl_vhdx_compaction_with_runner,
     measure_windows_explorer_caches, parse_vss_shadowstorage_output, parse_windows_trim_disabled,
-    parse_wslconfig_sparse_vhd,
+    parse_wslconfig_sparse_vhd, render_diskpart_compact_script, select_wsl_vhdx_compaction_targets,
+    upsert_wslconfig_sparse_vhd,
 };
 
 use dns_network::{
@@ -266,16 +266,37 @@ impl OptimizationRegistry {
     /// Scans all supported rules against `ctx` and returns an [`OptimizationReport`].
     pub fn scan(&self, ctx: &OptimizeContext<'_>) -> OptimizationReport {
         let started = Instant::now();
-        let mut recommendations = Vec::new();
-        let mut scanned_rules = 0usize;
+        let supported_rules: Vec<&dyn OptimizationRule> = self
+            .rules
+            .iter()
+            .filter(|rule| rule.is_supported(ctx.profile))
+            .map(Box::as_ref)
+            .collect();
+        let scanned_rules = supported_rules.len();
 
-        for rule in &self.rules {
-            if !rule.is_supported(ctx.profile) {
-                continue;
-            }
-            scanned_rules += 1;
-            recommendations.extend(rule.inspect(ctx));
-        }
+        let mut recommendations = if supported_rules.len() <= 1 {
+            supported_rules
+                .into_iter()
+                .flat_map(|rule| rule.inspect(ctx))
+                .collect()
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = supported_rules
+                    .into_iter()
+                    .map(|rule| scope.spawn(move || rule.inspect(ctx)))
+                    .collect();
+                let mut all = Vec::new();
+                for handle in handles {
+                    match handle.join() {
+                        Ok(recs) => all.extend(recs),
+                        Err(_) => {
+                            tracing::warn!("optimization rule inspection thread panicked");
+                        }
+                    }
+                }
+                all
+            })
+        };
 
         recommendations.sort_by(|a, b| b.severity.cmp(&a.severity).then_with(|| a.id.cmp(&b.id)));
 
@@ -324,85 +345,19 @@ pub(crate) fn probe_command_output(
     args: &[&str],
     timeout: Duration,
 ) -> Option<(bool, String, String)> {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-
-    let mut child = cmd.spawn().ok()?;
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let started = Instant::now();
-
-    let (out_tx, out_rx) = std::sync::mpsc::channel();
-    let (err_tx, err_rx) = std::sync::mpsc::channel();
-
-    std::thread::spawn(move || {
-        drop(out_tx.send(read_bounded_pipe(stdout_pipe, MAX_PROBE_OUTPUT_BYTES)));
-    });
-    std::thread::spawn(move || {
-        drop(err_tx.send(read_bounded_pipe(stderr_pipe, MAX_PROBE_OUTPUT_BYTES)));
-    });
-
-    let status = loop {
-        if started.elapsed() >= timeout {
-            terminate_probe_child(&mut child);
-            return None;
-        }
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(_) => {
-                terminate_probe_child(&mut child);
-                return None;
-            }
-        }
-    };
-
-    let stdout = out_rx
-        .recv_timeout(Duration::from_millis(250))
-        .unwrap_or_default();
-    let stderr = err_rx
-        .recv_timeout(Duration::from_millis(250))
-        .unwrap_or_default();
-    Some((status.success(), stdout, stderr))
-}
-
-fn terminate_probe_child(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    if let Ok(pgid) = i32::try_from(child.id())
-        && let Err(err) = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(pgid),
-            nix::sys::signal::Signal::SIGKILL,
-        )
-    {
-        tracing::debug!(%err, "killpg on timed-out probe process returned error");
-    }
-    if let Err(err) = child.kill() {
-        tracing::debug!(%err, "failed killing timed-out probe process");
-    }
-    if let Err(err) = child.wait() {
-        tracing::debug!(%err, "failed reaping timed-out probe process");
-    }
-}
-
-fn read_bounded_pipe(pipe: Option<impl Read>, max_bytes: usize) -> String {
-    let Some(mut reader) = pipe else {
-        return String::new();
-    };
-    let mut buf = Vec::new();
-    if let Err(err) = reader.by_ref().take(max_bytes as u64).read_to_end(&mut buf) {
-        tracing::debug!(%err, "failed reading bounded probe pipe");
-    }
-    drop(std::io::copy(&mut reader, &mut std::io::sink()));
-    String::from_utf8_lossy(&buf).into_owned()
+    let out = broomie_platform::run_command_bounded(
+        program,
+        args,
+        &[("LC_ALL", "C")],
+        timeout,
+        MAX_PROBE_OUTPUT_BYTES,
+    )
+    .ok()?;
+    Some((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
 }
 
 pub(super) fn dir_size_bounded(root: &Path, max_depth: usize) -> u64 {
@@ -480,6 +435,7 @@ mod tests {
                 healthy: Some(true),
                 detail: "healthy".to_string(),
             }],
+            bluetooth_batteries: Vec::new(),
         };
         assert!(evaluate_hardware_health_recommendation(&healthy).is_none());
 
@@ -502,6 +458,7 @@ mod tests {
                 healthy: Some(false),
                 detail: "failing".to_string(),
             }],
+            bluetooth_batteries: Vec::new(),
         };
         let rec = evaluate_hardware_health_recommendation(&worn_and_hot)
             .expect("should recommend hardware inspection");

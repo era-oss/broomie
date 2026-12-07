@@ -1,8 +1,9 @@
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, params, types::ValueRef};
+use rusqlite::{Connection, TransactionBehavior, params, types::ValueRef};
 use serde::{Deserialize, Serialize};
 
 use crate::error::StorageError;
+use crate::is_missing_table_error;
 
 /// Point-in-time directory size measurement for Junk Radar.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,7 +79,7 @@ pub(crate) fn insert_dir_snapshots(
         return Ok(());
     }
     let ts_ms = captured_at.timestamp_millis();
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     {
         let mut stmt = tx.prepare_cached(
             "INSERT INTO dir_snapshots (session_id, captured_at_ms, dir_path, category, size_bytes, file_count)
@@ -184,14 +185,22 @@ pub(crate) fn delete_telemetry_before(
     cutoff: DateTime<Utc>,
 ) -> Result<(usize, usize), StorageError> {
     let cutoff_ms = cutoff.timestamp_millis();
-    let del_dirs = conn.execute(
+    let del_dirs = match conn.execute(
         "DELETE FROM dir_snapshots WHERE captured_at_ms < ?1",
         params![cutoff_ms],
-    )?;
-    let del_writes = conn.execute(
+    ) {
+        Ok(n) => n,
+        Err(err) if is_missing_table_error(&err) => 0,
+        Err(err) => return Err(StorageError::Sqlite(err)),
+    };
+    let del_writes = match conn.execute(
         "DELETE FROM process_write_samples WHERE captured_at_ms < ?1",
         params![cutoff_ms],
-    )?;
+    ) {
+        Ok(n) => n,
+        Err(err) if is_missing_table_error(&err) => 0,
+        Err(err) => return Err(StorageError::Sqlite(err)),
+    };
     Ok((del_dirs, del_writes))
 }
 
@@ -202,7 +211,7 @@ pub(crate) fn insert_process_write_samples(
     if samples.is_empty() {
         return Ok(());
     }
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     {
         let mut stmt = tx.prepare_cached(
             "INSERT INTO process_write_samples (
@@ -270,7 +279,11 @@ pub(crate) fn select_top_writers_since(
     Ok(out)
 }
 
-fn value_ref_to_u64(val: ValueRef<'_>, col_idx: usize, col_name: &str) -> rusqlite::Result<u64> {
+pub(crate) fn value_ref_to_u64(
+    val: ValueRef<'_>,
+    col_idx: usize,
+    col_name: &str,
+) -> rusqlite::Result<u64> {
     match val {
         ValueRef::Integer(v) => Ok(v.max(0) as u64),
         ValueRef::Real(v) => Ok(v.max(0.0).min(u64::MAX as f64) as u64),

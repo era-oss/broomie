@@ -1,13 +1,18 @@
 //! Read-only hardware health telemetry: battery wear/cycle count and NVMe/SSD S.M.A.R.T. metrics.
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-use std::time::Duration;
+use std::ffi::OsStr;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use crate::cmd::run_command_bounded;
+use crate::error::MonitorError;
 
 const NVME_DATA_UNIT_BYTES: f64 = 512_000.0;
 const BYTES_PER_TB: f64 = 1_000_000_000_000.0;
@@ -58,13 +63,33 @@ pub struct DiskSmartHealth {
     pub detail: String,
 }
 
-/// Aggregated read-only hardware health snapshot (battery + S.M.A.R.T. disks).
+/// Connected Bluetooth peripheral battery telemetry (keyboards, mice, headsets, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BluetoothBatteryDevice {
+    /// Human-readable device name or model.
+    pub name: String,
+    /// Optional Bluetooth MAC address or device identifier.
+    pub address: Option<String>,
+    /// Peripheral kind (`keyboard`, `mouse`, `headset`, `gamepad`, `peripheral`, etc.).
+    pub kind: String,
+    /// Battery charge percentage (`0..=100`), if reported.
+    pub battery_percent: Option<u8>,
+    /// Whether the peripheral is actively charging, if known.
+    pub charging: Option<bool>,
+    /// Telemetry source identifier (`upower`, `sysfs`, `system_profiler`, `ioreg`, `windows_pnp`).
+    pub source: String,
+}
+
+/// Aggregated read-only hardware health snapshot (battery + S.M.A.R.T. disks + Bluetooth devices).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HardwareHealthSnapshot {
     /// Primary battery telemetry, if a battery is detected.
     pub battery: Option<BatteryHealth>,
     /// S.M.A.R.T. telemetry for detected physical drives.
     pub smart_disks: Vec<DiskSmartHealth>,
+    /// Connected Bluetooth peripheral batteries.
+    #[serde(default)]
+    pub bluetooth_batteries: Vec<BluetoothBatteryDevice>,
 }
 
 /// Predictive S.M.A.R.T. health grade derived from Backblaze/Scrutiny failure thresholds.
@@ -96,7 +121,7 @@ pub enum SmartProtocol {
 }
 
 /// Deep predictive S.M.A.R.T. report modeling Backblaze/Scrutiny ATA + NVMe failure indicators.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SmartPredictiveReport {
     /// OS device identifier (e.g. `/dev/sda`, `/dev/nvme0`, `PhysicalDrive0`).
     pub device_id: String,
@@ -110,6 +135,12 @@ pub struct SmartPredictiveReport {
     pub temperature_c: Option<i32>,
     /// Rated SSD wear consumed (`0..=100`, or `> 100` if past rated endurance).
     pub wear_percent: Option<u8>,
+    /// Cumulative power-on hours, if reported by S.M.A.R.T.
+    #[serde(default)]
+    pub power_on_hours: Option<u64>,
+    /// Total host data written in decimal terabytes (TB, `10^12` bytes), if reported.
+    #[serde(default)]
+    pub data_units_written_tb: Option<f64>,
     /// ATA ID 5 (`Reallocated_Sector_Ct`).
     pub reallocated_sectors: Option<u64>,
     /// ATA ID 187 (`Reported_Uncorrect`).
@@ -451,10 +482,38 @@ pub fn parse_smartctl_json(device: &str, raw: &str) -> Option<DiskSmartHealth> {
         .and_then(Value::as_bool);
 
     let nvme_log = obj.get("nvme_smart_health_information_log");
+    let ata_table = obj
+        .get("ata_smart_attributes")
+        .and_then(|a| a.get("table"))
+        .and_then(Value::as_array);
 
-    let wear_percent_used = nvme_log
+    let mut wear_percent_used = nvme_log
         .and_then(|l| l.get("percentage_used").or_else(|| l.get("percent_used")))
         .and_then(json_u8_clamped);
+    let mut ata_temp: Option<f32> = None;
+    let mut ata_poh: Option<u64> = None;
+    let mut ata_wear_231: Option<u8> = None;
+    let mut ata_wear_233: Option<u8> = None;
+    if let Some(table) = ata_table {
+        for attr in table {
+            let Some(id) = attr.get("id").and_then(json_u64) else {
+                continue;
+            };
+            match id {
+                9 if ata_poh.is_none() => ata_poh = parse_ata_raw_u64(attr),
+                194 => ata_temp = parse_ata_temperature_c(attr).map(|t| t as f32),
+                190 if ata_temp.is_none() => {
+                    ata_temp = parse_ata_temperature_c(attr).map(|t| t as f32);
+                }
+                231 => ata_wear_231 = parse_ata_wear_percent(attr),
+                233 => ata_wear_233 = parse_ata_wear_percent(attr),
+                _ => {}
+            }
+        }
+    }
+    if wear_percent_used.is_none() {
+        wear_percent_used = ata_wear_231.or(ata_wear_233);
+    }
 
     let temperature_celsius = obj
         .get("temperature")
@@ -465,7 +524,8 @@ pub fn parse_smartctl_json(device: &str, raw: &str) -> Option<DiskSmartHealth> {
                 .and_then(|l| l.get("temperature"))
                 .and_then(json_f64)
         })
-        .map(|t| t as f32);
+        .map(|t| t as f32)
+        .or(ata_temp);
 
     let power_on_hours = obj
         .get("power_on_time")
@@ -475,7 +535,8 @@ pub fn parse_smartctl_json(device: &str, raw: &str) -> Option<DiskSmartHealth> {
             nvme_log
                 .and_then(|l| l.get("power_on_hours"))
                 .and_then(json_u64)
-        });
+        })
+        .or(ata_poh);
 
     let data_units_written_tb = nvme_log
         .and_then(|l| l.get("data_units_written"))
@@ -658,10 +719,12 @@ pub fn grade_smart_report(report: &mut SmartPredictiveReport, smart_passed: Opti
     {
         warning_reasons.push(format!("ATA ID 188 Command_Timeout = {timeouts} (> 0)"));
     }
-    if let Some(wear) = report.wear_percent
-        && wear >= 85
-    {
-        warning_reasons.push(format!("SSD wear level elevated ({wear}% >= 85%)"));
+    if let Some(wear) = report.wear_percent {
+        if wear >= 100 {
+            failing_reasons.push(format!("SSD wear level exhausted ({wear}% >= 100%)"));
+        } else if wear >= 85 {
+            warning_reasons.push(format!("SSD wear level elevated ({wear}% >= 85%)"));
+        }
     }
     if let Some(temp) = report.temperature_c
         && temp >= 65
@@ -898,6 +961,7 @@ pub fn parse_smartctl_predictive_json(
     let mut ata_temp_190: Option<i32> = None;
     let mut ata_wear_231: Option<u8> = None;
     let mut ata_wear_233: Option<u8> = None;
+    let mut ata_poh_9: Option<u64> = None;
 
     if let Some(table) = obj
         .get("ata_smart_attributes")
@@ -910,6 +974,7 @@ pub fn parse_smartctl_predictive_json(
             };
             match id {
                 5 => reallocated_sectors = parse_ata_raw_u64(attr),
+                9 if ata_poh_9.is_none() => ata_poh_9 = parse_ata_raw_u64(attr),
                 187 => reported_uncorrect = parse_ata_raw_u64(attr),
                 188 => command_timeouts = parse_ata_raw_u64(attr),
                 190 => ata_temp_190 = parse_ata_temperature_c(attr),
@@ -926,6 +991,22 @@ pub fn parse_smartctl_predictive_json(
     if wear_percent.is_none() {
         wear_percent = ata_wear_231.or(ata_wear_233);
     }
+
+    let power_on_hours = obj
+        .get("power_on_time")
+        .and_then(|p| p.get("hours"))
+        .and_then(json_u64)
+        .or_else(|| {
+            nvme_log
+                .and_then(|l| l.get("power_on_hours"))
+                .and_then(json_u64)
+        })
+        .or(ata_poh_9);
+
+    let data_units_written_tb = nvme_log
+        .and_then(|l| l.get("data_units_written"))
+        .and_then(json_f64)
+        .and_then(data_units_to_tb);
 
     let temperature_c = obj
         .get("temperature")
@@ -944,6 +1025,8 @@ pub fn parse_smartctl_predictive_json(
         || smart_passed.is_some()
         || temperature_c.is_some()
         || wear_percent.is_some()
+        || power_on_hours.is_some()
+        || data_units_written_tb.is_some()
         || reallocated_sectors.is_some()
         || reported_uncorrect.is_some()
         || command_timeouts.is_some()
@@ -964,6 +1047,8 @@ pub fn parse_smartctl_predictive_json(
         grade: SmartHealthGrade::Unknown,
         temperature_c,
         wear_percent,
+        power_on_hours,
+        data_units_written_tb,
         reallocated_sectors,
         reported_uncorrect,
         command_timeouts,
@@ -1002,6 +1087,11 @@ fn parse_nvme_cli_predictive_json(device_id: &str, raw: &str) -> Option<SmartPre
         .get("percent_used")
         .or_else(|| obj.get("percentage_used"))
         .and_then(json_u8_clamped);
+    let power_on_hours = obj.get("power_on_hours").and_then(json_u64);
+    let data_units_written_tb = obj
+        .get("data_units_written")
+        .and_then(json_f64)
+        .and_then(data_units_to_tb);
     let temperature_c = obj
         .get("temperature")
         .and_then(json_f64)
@@ -1013,6 +1103,8 @@ fn parse_nvme_cli_predictive_json(device_id: &str, raw: &str) -> Option<SmartPre
         && nvme_available_spare.is_none()
         && nvme_media_errors.is_none()
         && wear_percent.is_none()
+        && power_on_hours.is_none()
+        && data_units_written_tb.is_none()
         && temperature_c.is_none()
     {
         return None;
@@ -1025,6 +1117,8 @@ fn parse_nvme_cli_predictive_json(device_id: &str, raw: &str) -> Option<SmartPre
         grade: SmartHealthGrade::Unknown,
         temperature_c,
         wear_percent,
+        power_on_hours,
+        data_units_written_tb,
         nvme_critical_warning,
         nvme_available_spare,
         nvme_media_errors,
@@ -1080,8 +1174,83 @@ pub fn sample_hardware_health() -> HardwareHealthSnapshot {
         HardwareHealthSnapshot {
             battery: None,
             smart_disks: Vec::new(),
+            bluetooth_batteries: Vec::new(),
         }
     }
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+struct LinuxSdBlockProbe {
+    device: String,
+    sysfs_model: Option<String>,
+    sysfs_temp: Option<f32>,
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn read_linux_hwmon_temp_in_dir(parent_dir: &std::path::Path) -> Option<f32> {
+    use std::fs;
+
+    let entries = fs::read_dir(parent_dir).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("hwmon") {
+            continue;
+        }
+        let temp_path = entry.path().join("temp1_input");
+        if let Ok(raw) = fs::read_to_string(temp_path)
+            && let Ok(millic) = raw.trim().parse::<f64>()
+            && millic.is_finite()
+        {
+            return Some((millic / 1000.0) as f32);
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn collect_linux_sd_block_devices(
+    sys_class_block: &std::path::Path,
+    max_devices: usize,
+) -> Vec<LinuxSdBlockProbe> {
+    use std::fs;
+    use std::path::PathBuf;
+
+    let Ok(entries) = fs::read_dir(sys_class_block) else {
+        return Vec::new();
+    };
+    let mut sd_dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let is_sd_disk = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.starts_with("sd")
+                    && n.len() >= 3
+                    && n[2..].bytes().all(|b| b.is_ascii_alphabetic())
+            });
+            is_sd_disk && !p.join("partition").is_file()
+        })
+        .collect();
+    sd_dirs.sort();
+
+    let mut out = Vec::new();
+    for sd_dir in sd_dirs.into_iter().take(max_devices) {
+        let Some(name) = sd_dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let device = format!("/dev/{name}");
+        let sysfs_model = fs::read_to_string(sd_dir.join("device/model"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let sysfs_temp = read_linux_hwmon_temp_in_dir(&sd_dir.join("device"))
+            .or_else(|| read_linux_hwmon_temp_in_dir(&sd_dir));
+        out.push(LinuxSdBlockProbe {
+            device,
+            sysfs_model,
+            sysfs_temp,
+        });
+    }
+    out
 }
 
 #[cfg(target_os = "linux")]
@@ -1095,92 +1264,154 @@ fn sample_linux() -> HardwareHealthSnapshot {
     let battery = sample_linux_battery(Path::new("/sys/class/power_supply"));
     let mut smart_disks = Vec::new();
 
-    let Ok(entries) = fs::read_dir("/sys/class/nvme") else {
-        return HardwareHealthSnapshot {
-            battery,
-            smart_disks,
-        };
-    };
+    if let Ok(entries) = fs::read_dir("/sys/class/nvme") {
+        let mut nvme_dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("nvme"))
+            })
+            .collect();
+        nvme_dirs.sort();
 
-    let mut nvme_dirs: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("nvme"))
-        })
-        .collect();
-    nvme_dirs.sort();
+        for nvme_dir in nvme_dirs.into_iter().take(8) {
+            let Some(name) = nvme_dir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let device = format!("/dev/{name}");
+            let sysfs_model = fs::read_to_string(nvme_dir.join("model"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let sysfs_temp = read_linux_nvme_hwmon_temp(&nvme_dir);
 
-    for nvme_dir in nvme_dirs.into_iter().take(8) {
-        let Some(name) = nvme_dir.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let device = format!("/dev/{name}");
-        let sysfs_model = fs::read_to_string(nvme_dir.join("model"))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let sysfs_temp = read_linux_nvme_hwmon_temp(&nvme_dir);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let cmd_timeout = remaining.min(HARDWARE_CMD_TIMEOUT);
 
+            let cli_disk = if !cmd_timeout.is_zero() {
+                run_command_bounded(
+                    "nvme",
+                    &["smart-log", &device, "-o", "json"],
+                    cmd_timeout,
+                    MAX_CMD_OUTPUT_BYTES,
+                )
+                .and_then(|out| parse_nvme_smart_json(&device, &out))
+                .or_else(|| {
+                    let rem = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(HARDWARE_CMD_TIMEOUT);
+                    run_command_bounded(
+                        "smartctl",
+                        &["-j", "-H", "-A", &device],
+                        rem,
+                        MAX_CMD_OUTPUT_BYTES,
+                    )
+                    .and_then(|out| parse_smartctl_json(&device, &out))
+                })
+            } else {
+                None
+            };
+
+            let disk = match cli_disk {
+                Some(parsed) => enrich_linux_disk(parsed, sysfs_model, sysfs_temp),
+                None => {
+                    let detail = format_disk_detail(
+                        &device,
+                        sysfs_model.as_deref(),
+                        None,
+                        sysfs_temp,
+                        None,
+                        None,
+                    );
+                    DiskSmartHealth {
+                        device,
+                        model: sysfs_model,
+                        wear_percent_used: None,
+                        temperature_celsius: sysfs_temp,
+                        power_on_hours: None,
+                        data_units_written_tb: None,
+                        healthy: None,
+                        detail,
+                    }
+                }
+            };
+
+            smart_disks.push(disk);
+        }
+    }
+
+    // SATA / SAS / USB block drives (`/sys/class/block/sd*`) with `-d sat` fallback for USB bridges.
+    for probe in collect_linux_sd_block_devices(Path::new("/sys/class/block"), 8) {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let cmd_timeout = remaining.min(HARDWARE_CMD_TIMEOUT);
 
         let cli_disk = if !cmd_timeout.is_zero() {
             run_command_bounded(
-                "nvme",
-                &["smart-log", &device, "-o", "json"],
+                "smartctl",
+                &["-j", "-H", "-A", &probe.device],
                 cmd_timeout,
                 MAX_CMD_OUTPUT_BYTES,
             )
-            .and_then(|out| parse_nvme_smart_json(&device, &out))
+            .and_then(|out| parse_smartctl_json(&probe.device, &out))
             .or_else(|| {
                 let rem = deadline
                     .saturating_duration_since(Instant::now())
                     .min(HARDWARE_CMD_TIMEOUT);
+                if rem.is_zero() {
+                    return None;
+                }
                 run_command_bounded(
                     "smartctl",
-                    &["-j", "-H", "-A", &device],
+                    &["-j", "-H", "-A", "-d", "sat", &probe.device],
                     rem,
                     MAX_CMD_OUTPUT_BYTES,
                 )
-                .and_then(|out| parse_smartctl_json(&device, &out))
+                .and_then(|out| parse_smartctl_json(&probe.device, &out))
             })
         } else {
             None
         };
 
-        let disk = match cli_disk {
-            Some(parsed) => enrich_linux_disk(parsed, sysfs_model, sysfs_temp),
-            None => {
+        match cli_disk {
+            Some(parsed) => {
+                smart_disks.push(enrich_linux_disk(
+                    parsed,
+                    probe.sysfs_model,
+                    probe.sysfs_temp,
+                ));
+            }
+            None if probe.sysfs_model.is_some() || probe.sysfs_temp.is_some() => {
                 let detail = format_disk_detail(
-                    &device,
-                    sysfs_model.as_deref(),
+                    &probe.device,
+                    probe.sysfs_model.as_deref(),
                     None,
-                    sysfs_temp,
+                    probe.sysfs_temp,
                     None,
                     None,
                 );
-                DiskSmartHealth {
-                    device,
-                    model: sysfs_model,
+                smart_disks.push(DiskSmartHealth {
+                    device: probe.device,
+                    model: probe.sysfs_model,
                     wear_percent_used: None,
-                    temperature_celsius: sysfs_temp,
+                    temperature_celsius: probe.sysfs_temp,
                     power_on_hours: None,
                     data_units_written_tb: None,
                     healthy: None,
                     detail,
-                }
+                });
             }
-        };
-
-        smart_disks.push(disk);
+            None => {}
+        }
     }
+
+    let bluetooth_batteries = sample_linux_bluetooth_batteries(deadline);
 
     HardwareHealthSnapshot {
         battery,
         smart_disks,
+        bluetooth_batteries,
     }
 }
 
@@ -1280,7 +1511,7 @@ fn enrich_linux_disk(
     parsed
 }
 
-fn parse_smartctl_scan_devices(raw: &str, max_devices: usize) -> Vec<String> {
+fn parse_smartctl_scan_devices(raw: &str, max_devices: usize) -> Vec<(String, Option<String>)> {
     let Ok(scan_json) = serde_json::from_str::<Value>(raw) else {
         return Vec::new();
     };
@@ -1290,14 +1521,35 @@ fn parse_smartctl_scan_devices(raw: &str, max_devices: usize) -> Vec<String> {
     devices
         .iter()
         .filter_map(|dev| {
-            dev.get("name")
+            let name = dev
+                .get("name")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
+                .filter(|s| !s.is_empty() && !s.starts_with('-'))?
+                .to_string();
+            let dev_type = dev
+                .get("type")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                .map(ToString::to_string);
+            Some((name, dev_type))
         })
         .take(max_devices)
         .collect()
+}
+
+fn smartctl_device_args<'a>(dev_name: &'a str, dev_type: Option<&'a str>) -> Vec<&'a str> {
+    let mut args = vec!["-j", "-H", "-A"];
+    if let Some(dt) = dev_type
+        && !dt.is_empty()
+        && !dt.starts_with('-')
+    {
+        args.push("-d");
+        args.push(dt);
+    }
+    args.push(dev_name);
+    args
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1318,14 +1570,15 @@ fn collect_smartctl_disks(
         return smart_disks;
     };
 
-    for dev_name in parse_smartctl_scan_devices(&scan_raw, max_devices) {
+    for (dev_name, dev_type) in parse_smartctl_scan_devices(&scan_raw, max_devices) {
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             break;
         }
+        let args = smartctl_device_args(&dev_name, dev_type.as_deref());
         if let Some(out) = run_command_bounded(
             "smartctl",
-            &["-j", "-H", "-A", &dev_name],
+            &args,
             rem.min(HARDWARE_CMD_TIMEOUT),
             MAX_CMD_OUTPUT_BYTES,
         ) && let Some(disk) = parse_smartctl_json(&dev_name, &out)
@@ -1446,9 +1699,16 @@ fn parse_windows_hardware_json(raw: &str) -> Option<HardwareHealthSnapshot> {
         });
     }
 
+    let bluetooth_batteries = root
+        .get("Bluetooth")
+        .and_then(|v| serde_json::to_string(v).ok())
+        .map(|s| parse_windows_bluetooth_batteries_json(&s))
+        .unwrap_or_default();
+
     Some(HardwareHealthSnapshot {
         battery,
         smart_disks,
+        bluetooth_batteries,
     })
 }
 
@@ -1467,10 +1727,12 @@ fn sample_macos() -> HardwareHealthSnapshot {
     .filter(|b| b.present);
 
     let smart_disks = collect_smartctl_disks(deadline, 4);
+    let bluetooth_batteries = sample_macos_bluetooth_batteries(deadline);
 
     HardwareHealthSnapshot {
         battery,
         smart_disks,
+        bluetooth_batteries,
     }
 }
 
@@ -1484,7 +1746,11 @@ fn sample_windows() -> HardwareHealthSnapshot {
         "  $rel = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue;",
         "  [PSCustomObject]@{ DeviceId=$_.DeviceId; FriendlyName=$_.FriendlyName; HealthStatus=\"$($_.HealthStatus)\"; Wear=$rel.Wear; Temperature=$rel.Temperature; PowerOnHours=$rel.PowerOnHours }",
         "});",
-        "[PSCustomObject]@{ Battery=$bat; Disks=@($disks | Where-Object { $null -ne $_ }) } | ConvertTo-Json -Compress -Depth 4"
+        "$bt = @(Get-PnpDevice -Class Bluetooth,HIDClass -Status OK -ErrorAction SilentlyContinue | ForEach-Object {",
+        "  $prop = $_ | Get-PnpDeviceProperty -KeyName '{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2' -ErrorAction SilentlyContinue;",
+        "  if ($null -ne $prop -and $null -ne $prop.Data) { [PSCustomObject]@{ Name=$_.FriendlyName; InstanceId=$_.InstanceId; Class=$_.Class; BatteryPercent=$prop.Data } }",
+        "});",
+        "[PSCustomObject]@{ Battery=$bat; Disks=@($disks | Where-Object { $null -ne $_ }); Bluetooth=@($bt | Where-Object { $null -ne $_ }) } | ConvertTo-Json -Compress -Depth 4"
     );
 
     let mut snapshot = run_command_bounded(
@@ -1497,6 +1763,7 @@ fn sample_windows() -> HardwareHealthSnapshot {
     .unwrap_or(HardwareHealthSnapshot {
         battery: None,
         smart_disks: Vec::new(),
+        bluetooth_batteries: Vec::new(),
     });
 
     // Best-effort smartctl enrichment if PowerShell returned no disks or lacks wear/TBW.
@@ -1544,14 +1811,15 @@ fn collect_smartctl_predictive_reports(
         return reports;
     };
 
-    for dev_name in parse_smartctl_scan_devices(&scan_json, max_devices) {
+    for (dev_name, dev_type) in parse_smartctl_scan_devices(&scan_json, max_devices) {
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             break;
         }
+        let args = smartctl_device_args(&dev_name, dev_type.as_deref());
         if let Some(out) = run_command_bounded(
             "smartctl",
-            &["-j", "-H", "-A", &dev_name],
+            &args,
             rem.min(HARDWARE_CMD_TIMEOUT),
             MAX_CMD_OUTPUT_BYTES,
         ) && let Some(report) = parse_smartctl_predictive_json(&dev_name, &out)
@@ -1610,8 +1878,13 @@ fn sample_predictive_linux() -> Vec<SmartPredictiveReport> {
                 if existing.temperature_c.is_none()
                     && let Some(t) = sysfs_temp
                 {
+                    let had_failed_self_assessment = existing
+                        .reasons
+                        .iter()
+                        .any(|r| r.contains("self-assessment failed"));
+                    let smart_passed = had_failed_self_assessment.then_some(false);
                     existing.temperature_c = Some(t);
-                    grade_smart_report(existing, None);
+                    grade_smart_report(existing, smart_passed);
                 }
                 seen_devices.insert(device);
                 continue;
@@ -1904,6 +2177,7 @@ fn parse_windows_predictive_json(raw: &str) -> Vec<SmartPredictiveReport> {
             .get("HealthStatus")
             .and_then(parse_windows_health_status);
         let wear_percent = disk.get("Wear").and_then(json_u8_clamped);
+        let power_on_hours = disk.get("PowerOnHours").and_then(json_u64);
         let temperature_c = disk
             .get("Temperature")
             .and_then(json_f64)
@@ -1920,6 +2194,7 @@ fn parse_windows_predictive_json(raw: &str) -> Vec<SmartPredictiveReport> {
             && model.is_empty()
             && smart_passed.is_none()
             && wear_percent.is_none()
+            && power_on_hours.is_none()
             && temperature_c.is_none()
             && read_errors_uncorrected.is_none()
         {
@@ -1953,6 +2228,7 @@ fn parse_windows_predictive_json(raw: &str) -> Vec<SmartPredictiveReport> {
             protocol,
             temperature_c,
             wear_percent,
+            power_on_hours,
             uncorrectable_sectors: if protocol != SmartProtocol::Nvme {
                 total_uncorr
             } else {
@@ -1979,7 +2255,7 @@ fn sample_predictive_windows() -> Vec<SmartPredictiveReport> {
     let ps_script = concat!(
         "$disks = @(Get-PhysicalDisk -ErrorAction SilentlyContinue | Where-Object { $null -ne $_ } | ForEach-Object {",
         "  $rel = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue;",
-        "  [PSCustomObject]@{ DeviceId=$_.DeviceId; FriendlyName=$_.FriendlyName; BusType=\"$($_.BusType)\"; HealthStatus=\"$($_.HealthStatus)\"; Wear=$rel.Wear; Temperature=$rel.Temperature; ReadErrorsUncorrected=$rel.ReadErrorsUncorrected; WriteErrorsUncorrected=$rel.WriteErrorsUncorrected }",
+        "  [PSCustomObject]@{ DeviceId=$_.DeviceId; FriendlyName=$_.FriendlyName; BusType=\"$($_.BusType)\"; HealthStatus=\"$($_.HealthStatus)\"; Wear=$rel.Wear; Temperature=$rel.Temperature; PowerOnHours=$rel.PowerOnHours; ReadErrorsUncorrected=$rel.ReadErrorsUncorrected; WriteErrorsUncorrected=$rel.WriteErrorsUncorrected }",
         "});",
         "[PSCustomObject]@{ Disks=@($disks | Where-Object { $null -ne $_ }) } | ConvertTo-Json -Compress -Depth 4"
     );
@@ -2010,6 +2286,2358 @@ fn sample_predictive_windows() -> Vec<SmartPredictiveReport> {
     }
 
     reports
+}
+
+// ---------------------------------------------------------------------------
+// DriveDx SMART Storytelling, Lifetime Left, Pure-Rust PDF 1.4 & RMA Bundle
+// ---------------------------------------------------------------------------
+
+/// Plain-English DriveDx-style interpretation of a single S.M.A.R.T. attribute.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmartAttributeStory {
+    /// Attribute identifier (e.g. `"5"`, `"197"`, `"NVMe-Spare"`).
+    pub id: String,
+    /// Human-readable attribute name.
+    pub name: String,
+    /// Raw or formatted attribute value.
+    pub raw_value: String,
+    /// Severity grade for this individual attribute.
+    pub severity: SmartHealthGrade,
+    /// Plain-English explanation of what this indicator means.
+    pub plain_english_meaning: String,
+    /// Concrete recommended next step for the user.
+    pub recommended_action: String,
+}
+
+/// DriveDx-style narrative report and remaining SSD lifetime estimate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SmartStoryReport {
+    /// OS device identifier.
+    pub device_id: String,
+    /// Drive model string.
+    pub model: String,
+    /// Overall predictive health grade.
+    pub grade: SmartHealthGrade,
+    /// Rated SSD wear consumed (`0..=100+`).
+    pub wear_percent: Option<u8>,
+    /// Cumulative power-on hours.
+    pub power_on_hours: Option<u64>,
+    /// Total terabytes written (TBW).
+    pub tbw_written_tb: Option<f64>,
+    /// Estimated remaining SSD lifetime in days, when calculable.
+    pub estimated_lifetime_left_days: Option<u64>,
+    /// Human-readable remaining lifetime label.
+    pub estimated_lifetime_label: String,
+    /// Plain-English summary narrative of overall drive condition.
+    pub summary_story: String,
+    /// Plain-English breakdown of individual S.M.A.R.T. attributes.
+    pub attributes: Vec<SmartAttributeStory>,
+}
+
+/// Builds a DriveDx-style [`SmartStoryReport`] and estimates remaining SSD lifetime from
+/// [`SmartPredictiveReport::wear_percent`] and [`SmartPredictiveReport::power_on_hours`].
+#[must_use]
+pub fn build_smart_story_report(report: &SmartPredictiveReport) -> SmartStoryReport {
+    let estimated_lifetime_left_days = match (report.wear_percent, report.power_on_hours) {
+        (Some(w), _) if w >= 100 => Some(0),
+        (Some(w), Some(poh)) if (1..100).contains(&w) && poh >= 24 => {
+            let days = ((100u8 - w) as f64 / w as f64) * (poh as f64 / 24.0);
+            (days.is_finite() && days >= 0.0).then_some(days.round() as u64)
+        }
+        _ => None,
+    };
+
+    let estimated_lifetime_label = match estimated_lifetime_left_days {
+        Some(0) => "0 days remaining (rated endurance exhausted)".to_string(),
+        Some(days) if days >= 365 => {
+            format!("~{days} days (~{:.1} years) remaining", days as f64 / 365.0)
+        }
+        Some(days) => format!("~{days} days remaining"),
+        None if report.wear_percent == Some(0) => {
+            "Early life (0% rated endurance wear consumed)".to_string()
+        }
+        None => "Insufficient wear or power-on telemetry".to_string(),
+    };
+
+    let mut attributes = Vec::new();
+
+    if let Some(reallocated) = report.reallocated_sectors {
+        let (severity, meaning, action) = if reallocated >= 10 {
+            (
+                SmartHealthGrade::Failing,
+                format!(
+                    "{reallocated} physical sectors failed and were remapped to spare blocks (critical threshold >= 10)."
+                ),
+                "Image this drive immediately to another disk and prepare an RMA or replacement."
+                    .to_string(),
+            )
+        } else if reallocated > 0 {
+            (
+                SmartHealthGrade::Warning,
+                format!(
+                    "{reallocated} sector(s) were remapped to spares; early surface/NAND degradation."
+                ),
+                "Ensure backups are current and monitor whether this counter climbs.".to_string(),
+            )
+        } else {
+            (
+                SmartHealthGrade::Healthy,
+                "No bad sectors have been remapped to spare blocks.".to_string(),
+                "No action needed.".to_string(),
+            )
+        };
+        attributes.push(SmartAttributeStory {
+            id: "5".to_string(),
+            name: "Reallocated_Sector_Ct".to_string(),
+            raw_value: reallocated.to_string(),
+            severity,
+            plain_english_meaning: meaning,
+            recommended_action: action,
+        });
+    }
+
+    if let Some(rep_uncorr) = report.reported_uncorrect {
+        let (severity, meaning, action) = if rep_uncorr >= 5 {
+            (
+                SmartHealthGrade::Failing,
+                format!(
+                    "{rep_uncorr} uncorrectable read/write errors reached the host (>= 5 threshold)."
+                ),
+                "Stop writing to the drive and create a read-only image immediately.".to_string(),
+            )
+        } else if rep_uncorr > 0 {
+            (
+                SmartHealthGrade::Warning,
+                format!("{rep_uncorr} hardware ECC uncorrectable error(s) reported."),
+                "Verify important files and keep a fresh backup.".to_string(),
+            )
+        } else {
+            (
+                SmartHealthGrade::Healthy,
+                "Zero uncorrectable host errors reported.".to_string(),
+                "No action needed.".to_string(),
+            )
+        };
+        attributes.push(SmartAttributeStory {
+            id: "187".to_string(),
+            name: "Reported_Uncorrect".to_string(),
+            raw_value: rep_uncorr.to_string(),
+            severity,
+            plain_english_meaning: meaning,
+            recommended_action: action,
+        });
+    }
+
+    if let Some(timeouts) = report.command_timeouts {
+        let (severity, meaning, action) = if timeouts > 0 {
+            (
+                SmartHealthGrade::Warning,
+                format!(
+                    "{timeouts} storage command(s) timed out; often caused by a loose cable, power sag, or dying controller."
+                ),
+                "Inspect SATA/power cabling and check host kernel I/O logs.".to_string(),
+            )
+        } else {
+            (
+                SmartHealthGrade::Healthy,
+                "Zero command timeouts recorded.".to_string(),
+                "No action needed.".to_string(),
+            )
+        };
+        attributes.push(SmartAttributeStory {
+            id: "188".to_string(),
+            name: "Command_Timeout".to_string(),
+            raw_value: timeouts.to_string(),
+            severity,
+            plain_english_meaning: meaning,
+            recommended_action: action,
+        });
+    }
+
+    if let Some(pending) = report.pending_sectors {
+        let (severity, meaning, action) = if pending > 0 {
+            (
+                SmartHealthGrade::Failing,
+                format!(
+                    "{pending} unstable sector(s) failed reads and are waiting to be remapped."
+                ),
+                "Do not write or run fsck in-place; image the drive read-only first.".to_string(),
+            )
+        } else {
+            (
+                SmartHealthGrade::Healthy,
+                "No unstable sectors waiting for reallocation.".to_string(),
+                "No action needed.".to_string(),
+            )
+        };
+        attributes.push(SmartAttributeStory {
+            id: "197".to_string(),
+            name: "Current_Pending_Sector".to_string(),
+            raw_value: pending.to_string(),
+            severity,
+            plain_english_meaning: meaning,
+            recommended_action: action,
+        });
+    }
+
+    if let Some(uncorr) = report.uncorrectable_sectors {
+        let (severity, meaning, action) = if uncorr > 0 {
+            (
+                SmartHealthGrade::Failing,
+                format!(
+                    "{uncorr} sector(s) failed offline surface/ECC checks and cannot be read cleanly."
+                ),
+                "Evacuate critical data and replace the drive.".to_string(),
+            )
+        } else {
+            (
+                SmartHealthGrade::Healthy,
+                "No offline uncorrectable sectors detected.".to_string(),
+                "No action needed.".to_string(),
+            )
+        };
+        attributes.push(SmartAttributeStory {
+            id: "198".to_string(),
+            name: "Offline_Uncorrectable".to_string(),
+            raw_value: uncorr.to_string(),
+            severity,
+            plain_english_meaning: meaning,
+            recommended_action: action,
+        });
+    }
+
+    if let Some(cw) = report.nvme_critical_warning {
+        let (severity, meaning, action) = if cw > 0 {
+            (
+                SmartHealthGrade::Failing,
+                format!("NVMe controller raised critical_warning bitmask 0x{cw:02X}."),
+                "Evacuate data onto another drive immediately and initiate RMA.".to_string(),
+            )
+        } else {
+            (
+                SmartHealthGrade::Healthy,
+                "NVMe controller critical_warning bitmask is clear (0x00).".to_string(),
+                "No action needed.".to_string(),
+            )
+        };
+        attributes.push(SmartAttributeStory {
+            id: "NVMe-CW".to_string(),
+            name: "Critical_Warning".to_string(),
+            raw_value: format!("0x{cw:02X}"),
+            severity,
+            plain_english_meaning: meaning,
+            recommended_action: action,
+        });
+    }
+
+    if let Some(spare) = report.nvme_available_spare {
+        let (severity, meaning, action) = if spare < 10 {
+            (
+                SmartHealthGrade::Failing,
+                format!("Only {spare}% NVMe spare flash blocks remain (< 10% critical floor)."),
+                "Back up and replace SSD immediately before it switches read-only.".to_string(),
+            )
+        } else if spare < 25 {
+            (
+                SmartHealthGrade::Warning,
+                format!("NVMe spare block reserve has dropped to {spare}%."),
+                "Monitor wear closely and plan a replacement drive.".to_string(),
+            )
+        } else {
+            (
+                SmartHealthGrade::Healthy,
+                format!("{spare}% of factory spare flash blocks remain available."),
+                "No action needed.".to_string(),
+            )
+        };
+        attributes.push(SmartAttributeStory {
+            id: "NVMe-Spare".to_string(),
+            name: "Available_Spare".to_string(),
+            raw_value: format!("{spare}%"),
+            severity,
+            plain_english_meaning: meaning,
+            recommended_action: action,
+        });
+    }
+
+    if let Some(media) = report.nvme_media_errors {
+        let (severity, meaning, action) = if media > 0 {
+            (
+                SmartHealthGrade::Failing,
+                format!(
+                    "{media} unrecovered NVMe media/data integrity error(s) detected by controller ECC."
+                ),
+                "Image or evacuate critical files immediately; SSD NAND is failing.".to_string(),
+            )
+        } else {
+            (
+                SmartHealthGrade::Healthy,
+                "Zero NVMe media and data integrity errors logged.".to_string(),
+                "No action needed.".to_string(),
+            )
+        };
+        attributes.push(SmartAttributeStory {
+            id: "NVMe-Media".to_string(),
+            name: "Media_and_Data_Integrity_Errors".to_string(),
+            raw_value: media.to_string(),
+            severity,
+            plain_english_meaning: meaning,
+            recommended_action: action,
+        });
+    }
+
+    if let Some(wear) = report.wear_percent {
+        let (severity, meaning, action) = if wear >= 100 {
+            (
+                SmartHealthGrade::Failing,
+                format!("SSD rated write endurance is exhausted ({wear}% used)."),
+                "Back up immediately and replace SSD.".to_string(),
+            )
+        } else if wear >= 85 {
+            (
+                SmartHealthGrade::Warning,
+                format!(
+                    "SSD has consumed {wear}% of its rated endurance ({estimated_lifetime_label})."
+                ),
+                "Plan a proactive replacement and verify backups.".to_string(),
+            )
+        } else {
+            (
+                SmartHealthGrade::Healthy,
+                format!(
+                    "SSD has consumed {wear}% of its rated endurance ({estimated_lifetime_label})."
+                ),
+                "No action needed.".to_string(),
+            )
+        };
+        attributes.push(SmartAttributeStory {
+            id: "Wear".to_string(),
+            name: "SSD_Wear_Percent".to_string(),
+            raw_value: format!("{wear}%"),
+            severity,
+            plain_english_meaning: meaning,
+            recommended_action: action,
+        });
+    }
+
+    if let Some(temp) = report.temperature_c {
+        let (severity, meaning, action) = if temp >= 65 {
+            (
+                SmartHealthGrade::Warning,
+                format!("Drive temperature is elevated at {temp} °C (>= 65 °C warning threshold)."),
+                "Improve airflow/heatsink cooling and pause heavy sustained imaging if > 55 °C."
+                    .to_string(),
+            )
+        } else {
+            (
+                SmartHealthGrade::Healthy,
+                format!("Operating temperature is normal at {temp} °C."),
+                "No action needed.".to_string(),
+            )
+        };
+        attributes.push(SmartAttributeStory {
+            id: "Temp".to_string(),
+            name: "Temperature_Celsius".to_string(),
+            raw_value: format!("{temp} C"),
+            severity,
+            plain_english_meaning: meaning,
+            recommended_action: action,
+        });
+    }
+
+    if let Some(poh) = report.power_on_hours {
+        let days_powered = poh / 24;
+        attributes.push(SmartAttributeStory {
+            id: "9".to_string(),
+            name: "Power_On_Hours".to_string(),
+            raw_value: poh.to_string(),
+            severity: SmartHealthGrade::Healthy,
+            plain_english_meaning: format!(
+                "Drive has accumulated {poh} power-on hours (~{days_powered} days of runtime)."
+            ),
+            recommended_action: "Informational age metric.".to_string(),
+        });
+    }
+
+    if let Some(tbw) = report.data_units_written_tb {
+        attributes.push(SmartAttributeStory {
+            id: "TBW".to_string(),
+            name: "Data_Units_Written".to_string(),
+            raw_value: format!("{tbw:.2} TB"),
+            severity: SmartHealthGrade::Healthy,
+            plain_english_meaning: format!(
+                "Host has written approximately {tbw:.2} TB across the lifetime of this drive."
+            ),
+            recommended_action: "Informational endurance metric.".to_string(),
+        });
+    }
+
+    let label = if report.model.is_empty() {
+        report.device_id.clone()
+    } else {
+        format!("{} ({})", report.model, report.device_id)
+    };
+
+    let summary_story = match report.grade {
+        SmartHealthGrade::Failing => format!(
+            "{label} is FAILING predictive SMART checks ({}). Immediate read-only backup or ddrescue imaging is recommended; avoid writing new data.",
+            if report.reasons.is_empty() {
+                "critical threshold breached".to_string()
+            } else {
+                report.reasons.join("; ")
+            }
+        ),
+        SmartHealthGrade::Warning => format!(
+            "{label} shows early warning signs ({}). Verify backups and avoid stressful benchmarks until healthy.",
+            if report.reasons.is_empty() {
+                "elevated wear or temperature".to_string()
+            } else {
+                report.reasons.join("; ")
+            }
+        ),
+        SmartHealthGrade::Healthy => format!(
+            "{label} is healthy with zero critical sector or media errors. Estimated endurance: {estimated_lifetime_label}."
+        ),
+        SmartHealthGrade::Unknown => format!(
+            "{label} has limited SMART telemetry available; run with elevated privileges or smartmontools for full diagnostics."
+        ),
+    };
+
+    SmartStoryReport {
+        device_id: report.device_id.clone(),
+        model: report.model.clone(),
+        grade: report.grade,
+        wear_percent: report.wear_percent,
+        power_on_hours: report.power_on_hours,
+        tbw_written_tb: report.data_units_written_tb,
+        estimated_lifetime_left_days,
+        estimated_lifetime_label,
+        summary_story,
+        attributes,
+    }
+}
+
+fn sanitize_pdf_ascii(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '°' => out.push_str(" deg"),
+            '—' | '–' => out.push('-'),
+            '’' | '‘' => out.push('\''),
+            '“' | '”' => out.push('"'),
+            '\t' => out.push(' '),
+            c if c.is_ascii() && (0x20..=0x7E).contains(&(c as u32)) => out.push(c),
+            c if c.is_control() => out.push(' '),
+            _ => out.push('?'),
+        }
+    }
+    out
+}
+
+fn wrap_ascii_line(line: &str, max_cols: usize) -> Vec<String> {
+    let clean = sanitize_pdf_ascii(line);
+    if clean.len() <= max_cols {
+        return vec![clean];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in clean.split_whitespace() {
+        if current.is_empty() {
+            if word.len() <= max_cols {
+                current.push_str(word);
+            } else {
+                let mut start = 0;
+                while start < word.len() {
+                    let end = (start + max_cols).min(word.len());
+                    lines.push(word[start..end].to_string());
+                    start = end;
+                }
+            }
+        } else if current.len() + 1 + word.len() <= max_cols {
+            current.push(' ');
+            current.push_str(word);
+        } else {
+            lines.push(std::mem::take(&mut current));
+            if word.len() <= max_cols {
+                current.push_str(word);
+            } else {
+                let mut start = 0;
+                while start < word.len() {
+                    let end = (start + max_cols).min(word.len());
+                    lines.push(word[start..end].to_string());
+                    start = end;
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn escape_pdf_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '(' => out.push_str("\\("),
+            ')' => out.push_str("\\)"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Renders a minimal, spec-compliant pure-Rust PDF 1.4 RMA diagnostic report (`%PDF-1.4`,
+/// `/Helvetica`, valid `xref` byte offsets, and `%%EOF` trailer).
+#[must_use]
+pub fn render_rma_pdf_bytes(stories: &[SmartStoryReport]) -> Vec<u8> {
+    const MAX_COLS: usize = 86;
+    const LINES_PER_PAGE: usize = 48;
+
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("Broomie S.M.A.R.T. & RMA Diagnostic Report".to_string());
+    lines.push("====================================================".to_string());
+    lines.push(String::new());
+
+    if stories.is_empty() {
+        lines.push("No drives were included in this diagnostic report.".to_string());
+    } else {
+        for (idx, story) in stories.iter().enumerate() {
+            if idx > 0 {
+                lines.push(String::new());
+                lines.push("----------------------------------------------------".to_string());
+            }
+            let title = if story.model.is_empty() {
+                story.device_id.clone()
+            } else {
+                format!("{} ({})", story.model, story.device_id)
+            };
+            lines.extend(wrap_ascii_line(&format!("Drive: {title}"), MAX_COLS));
+            lines.push(format!("Grade: {:?}", story.grade));
+            if let Some(w) = story.wear_percent {
+                lines.push(format!("SSD Wear Used: {w}%"));
+            }
+            if let Some(poh) = story.power_on_hours {
+                lines.push(format!("Power-On Hours: {poh}"));
+            }
+            if let Some(tbw) = story.tbw_written_tb {
+                lines.push(format!("Total Written (TBW): {tbw:.2} TB"));
+            }
+            lines.extend(wrap_ascii_line(
+                &format!("Estimated Lifetime: {}", story.estimated_lifetime_label),
+                MAX_COLS,
+            ));
+            lines.extend(wrap_ascii_line(
+                &format!("Summary: {}", story.summary_story),
+                MAX_COLS,
+            ));
+            if !story.attributes.is_empty() {
+                lines.push("Attributes:".to_string());
+                for attr in &story.attributes {
+                    let row = format!(
+                        "  [{}] {} ({}) = {} -> {}",
+                        match attr.severity {
+                            SmartHealthGrade::Healthy => "OK",
+                            SmartHealthGrade::Warning => "WARN",
+                            SmartHealthGrade::Failing => "FAIL",
+                            SmartHealthGrade::Unknown => "UNK",
+                        },
+                        attr.name,
+                        attr.id,
+                        attr.raw_value,
+                        attr.plain_english_meaning
+                    );
+                    lines.extend(wrap_ascii_line(&row, MAX_COLS));
+                }
+            }
+        }
+    }
+
+    let pages: Vec<&[String]> = lines.chunks(LINES_PER_PAGE).collect();
+    let page_count = pages.len().max(1);
+
+    // Object numbering:
+    // 1: Catalog
+    // 2: Pages
+    // 3: Font (/Helvetica)
+    // 4..4+page_count: Page objects
+    // 4+page_count..4+2*page_count: Content stream objects
+    let first_page_id = 4usize;
+    let first_stream_id = first_page_id + page_count;
+    let total_objects = 3 + page_count * 2;
+
+    let mut pdf = Vec::with_capacity(4096);
+    pdf.extend_from_slice(b"%PDF-1.4\n");
+
+    let mut offsets = vec![0usize; total_objects + 1];
+
+    let push_obj = |buf: &mut Vec<u8>, offsets: &mut [usize], id: usize, body: &[u8]| {
+        offsets[id] = buf.len();
+        buf.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+        buf.extend_from_slice(body);
+        if !body.ends_with(b"\n") {
+            buf.push(b'\n');
+        }
+        buf.extend_from_slice(b"endobj\n");
+    };
+
+    push_obj(
+        &mut pdf,
+        &mut offsets,
+        1,
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+    );
+
+    let kids: Vec<String> = (0..page_count)
+        .map(|i| format!("{} 0 R", first_page_id + i))
+        .collect();
+    let pages_body = format!(
+        "<< /Type /Pages /Kids [ {} ] /Count {page_count} >>",
+        kids.join(" ")
+    );
+    push_obj(&mut pdf, &mut offsets, 2, pages_body.as_bytes());
+
+    push_obj(
+        &mut pdf,
+        &mut offsets,
+        3,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    );
+
+    for i in 0..page_count {
+        let page_id = first_page_id + i;
+        let stream_id = first_stream_id + i;
+        let page_body = format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {stream_id} 0 R >>"
+        );
+        push_obj(&mut pdf, &mut offsets, page_id, page_body.as_bytes());
+    }
+
+    for (i, chunk) in pages.iter().enumerate() {
+        let stream_id = first_stream_id + i;
+        let mut content = String::from("BT\n/F1 10 Tf\n14 TL\n48 748 Td\n");
+        for (line_idx, line) in chunk.iter().enumerate() {
+            let escaped = escape_pdf_literal(line);
+            if line_idx == 0 {
+                content.push_str(&format!("({escaped}) Tj\n"));
+            } else {
+                content.push_str(&format!("T* ({escaped}) Tj\n"));
+            }
+        }
+        content.push_str("ET\n");
+        let stream_obj = format!(
+            "<< /Length {} >>\nstream\n{content}endstream",
+            content.len()
+        );
+        push_obj(&mut pdf, &mut offsets, stream_id, stream_obj.as_bytes());
+    }
+
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(b"xref\n");
+    pdf.extend_from_slice(format!("0 {}\n", total_objects + 1).as_bytes());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for off in offsets.iter().skip(1) {
+        let line = format!("{off:010} 00000 n \n");
+        pdf.extend_from_slice(line.as_bytes());
+    }
+    pdf.extend_from_slice(b"trailer\n");
+    pdf.extend_from_slice(format!("<< /Size {} /Root 1 0 R >>\n", total_objects + 1).as_bytes());
+    pdf.extend_from_slice(b"startxref\n");
+    pdf.extend_from_slice(format!("{xref_offset}\n").as_bytes());
+    pdf.extend_from_slice(b"%%EOF\n");
+
+    pdf
+}
+
+/// Renders a human-readable Markdown summary (`rma_summary.md`) for RMA diagnostic bundles.
+#[must_use]
+pub fn render_rma_markdown(stories: &[SmartStoryReport]) -> String {
+    let mut out = String::from("# Broomie S.M.A.R.T. & RMA Diagnostic Summary\n\n");
+    if stories.is_empty() {
+        out.push_str("No drives were included in this report.\n");
+        return out;
+    }
+
+    for story in stories {
+        let label = if story.model.is_empty() {
+            story.device_id.clone()
+        } else {
+            format!("{} (`{}`)", story.model, story.device_id)
+        };
+        out.push_str(&format!("## {label}\n\n"));
+        out.push_str(&format!("- **Grade:** `{:?}`\n", story.grade));
+        if let Some(wear) = story.wear_percent {
+            out.push_str(&format!("- **SSD Wear:** {wear}%\n"));
+        }
+        if let Some(poh) = story.power_on_hours {
+            out.push_str(&format!("- **Power-On Hours:** {poh}\n"));
+        }
+        if let Some(tbw) = story.tbw_written_tb {
+            out.push_str(&format!("- **Data Written (TBW):** {tbw:.2} TB\n"));
+        }
+        out.push_str(&format!(
+            "- **Estimated Remaining Lifetime:** {}\n",
+            story.estimated_lifetime_label
+        ));
+        out.push_str(&format!("\n{}\n\n", story.summary_story));
+
+        if !story.attributes.is_empty() {
+            out.push_str("| ID | Attribute | Value | Severity | Meaning | Recommended Action |\n");
+            out.push_str("| :--- | :--- | :--- | :--- | :--- | :--- |\n");
+            for attr in &story.attributes {
+                out.push_str(&format!(
+                    "| {} | {} | {} | `{:?}` | {} | {} |\n",
+                    attr.id,
+                    attr.name,
+                    attr.raw_value,
+                    attr.severity,
+                    attr.plain_english_meaning.replace('|', "\\|"),
+                    attr.recommended_action.replace('|', "\\|"),
+                ));
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+fn build_stored_zip(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, MonitorError> {
+    struct CdEntry<'a> {
+        name: &'a [u8],
+        crc: u32,
+        size: u32,
+        local_offset: u32,
+    }
+
+    let mut out = Vec::new();
+    let mut cd = Vec::with_capacity(entries.len());
+
+    for &(name, data) in entries {
+        let name_bytes = name.as_bytes();
+        let size = u32::try_from(data.len()).map_err(|_| {
+            MonitorError::InvalidAction(format!("ZIP entry `{name}` exceeds 4 GiB limit"))
+        })?;
+        let name_len = u16::try_from(name_bytes.len()).map_err(|_| {
+            MonitorError::InvalidAction(format!("ZIP entry name `{name}` too long"))
+        })?;
+        let local_offset = u32::try_from(out.len()).map_err(|_| {
+            MonitorError::InvalidAction("ZIP archive offset exceeds 4 GiB limit".to_string())
+        })?;
+        let crc = crc32_ieee(data);
+
+        // Local file header (30 bytes + name)
+        out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // method: Store (0)
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0x5421u16.to_le_bytes()); // mod date (2022-01-01)
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        cd.push(CdEntry {
+            name: name_bytes,
+            crc,
+            size,
+            local_offset,
+        });
+    }
+
+    let cd_offset = u32::try_from(out.len()).map_err(|_| {
+        MonitorError::InvalidAction("ZIP central directory offset exceeds 4 GiB".to_string())
+    })?;
+
+    for entry in &cd {
+        let name_len = entry.name.len() as u16;
+        out.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // method: Store (0)
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0x5421u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&entry.crc.to_le_bytes());
+        out.extend_from_slice(&entry.size.to_le_bytes());
+        out.extend_from_slice(&entry.size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk number start
+        out.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        out.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        out.extend_from_slice(&entry.local_offset.to_le_bytes());
+        out.extend_from_slice(entry.name);
+    }
+
+    let cd_size = u32::try_from(out.len().saturating_sub(cd_offset as usize))
+        .map_err(|_| MonitorError::InvalidAction("ZIP central directory too large".to_string()))?;
+    let count = u16::try_from(cd.len())
+        .map_err(|_| MonitorError::InvalidAction("too many ZIP entries".to_string()))?;
+
+    // End of central directory record (22 bytes)
+    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk number
+    out.extend_from_slice(&0u16.to_le_bytes()); // start disk
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+
+    Ok(out)
+}
+
+fn default_forbidden_export_prefixes() -> Vec<PathBuf> {
+    let mut prefixes = Vec::new();
+    #[cfg(unix)]
+    {
+        for sys_dir in [
+            "/etc",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib64",
+            "/boot",
+            "/dev",
+            "/proc",
+            "/sys",
+            "/run",
+            "/var/run",
+            "/System",
+            "/Library",
+            "/private/etc",
+            "/private/var/db",
+        ] {
+            prefixes.push(PathBuf::from(sys_dir));
+        }
+    }
+    #[cfg(windows)]
+    {
+        for key in ["SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(val) = std::env::var_os(key)
+                && !val.is_empty()
+            {
+                prefixes.push(PathBuf::from(val));
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let home_path = PathBuf::from(home);
+        for cred in [".ssh", ".gnupg", ".aws", ".kube", ".docker"] {
+            prefixes.push(home_path.join(cred));
+        }
+    }
+    prefixes
+}
+
+fn lexical_normalize_export_path(path: &Path) -> Result<PathBuf, MonitorError> {
+    if path.as_os_str().is_empty() {
+        return Err(MonitorError::InvalidAction(
+            "target path is empty".to_string(),
+        ));
+    }
+    if path.to_string_lossy().contains('\0') {
+        return Err(MonitorError::InvalidAction(
+            "target path contains null byte".to_string(),
+        ));
+    }
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(MonitorError::InvalidAction(format!(
+                    "parent directory traversal (`..`) disallowed in target path: {}",
+                    path.display()
+                )));
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    Ok(out)
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn path_starts_with_case_insensitive(candidate: &Path, prefix: &Path) -> bool {
+    let mut cand_iter = candidate.components();
+    for p_comp in prefix.components() {
+        let Some(c_comp) = cand_iter.next() else {
+            return false;
+        };
+        if c_comp.as_os_str().to_string_lossy().to_ascii_lowercase()
+            != p_comp.as_os_str().to_string_lossy().to_ascii_lowercase()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_safe_export_target(path: &Path) -> Result<PathBuf, MonitorError> {
+    let normalized = lexical_normalize_export_path(path)?;
+    if !normalized.is_absolute() {
+        return Err(MonitorError::InvalidAction(format!(
+            "target path must be absolute: {}",
+            normalized.display()
+        )));
+    }
+
+    let mut resolved_forbidden = Vec::new();
+    for prefix in default_forbidden_export_prefixes() {
+        if let Ok(norm) = lexical_normalize_export_path(&prefix) {
+            if let Ok(canon) = std::fs::canonicalize(&norm) {
+                resolved_forbidden.push(canon);
+            }
+            resolved_forbidden.push(norm);
+        }
+    }
+
+    let check_forbidden = |candidate: &Path| -> Result<(), MonitorError> {
+        for prefix in &resolved_forbidden {
+            let blocked = {
+                #[cfg(windows)]
+                {
+                    path_starts_with_case_insensitive(candidate, prefix)
+                }
+                #[cfg(not(windows))]
+                {
+                    candidate.starts_with(prefix)
+                }
+            };
+            if blocked {
+                return Err(MonitorError::InvalidAction(format!(
+                    "target path {} targets protected prefix {}",
+                    candidate.display(),
+                    prefix.display()
+                )));
+            }
+        }
+        Ok(())
+    };
+
+    check_forbidden(&normalized)?;
+
+    let mut existing_ancestor: Option<PathBuf> = None;
+    let mut tail_segments: Vec<&OsStr> = Vec::new();
+    let mut cursor: &Path = &normalized;
+    loop {
+        if let Ok(meta) = std::fs::symlink_metadata(cursor) {
+            if meta.file_type().is_symlink() {
+                match std::fs::canonicalize(cursor) {
+                    Ok(canon_link) => {
+                        check_forbidden(&canon_link)?;
+                        existing_ancestor = Some(cursor.to_path_buf());
+                        break;
+                    }
+                    Err(e) => {
+                        if !tail_segments.is_empty() {
+                            return Err(MonitorError::InvalidAction(format!(
+                                "unresolvable symlink in target path {}: {e}",
+                                normalized.display()
+                            )));
+                        }
+                    }
+                }
+            } else {
+                existing_ancestor = Some(cursor.to_path_buf());
+                break;
+            }
+        }
+        match (cursor.file_name(), cursor.parent()) {
+            (Some(name), Some(parent)) => {
+                tail_segments.push(name);
+                cursor = parent;
+            }
+            _ => break,
+        }
+    }
+
+    if let Some(ancestor) = existing_ancestor {
+        let canon = std::fs::canonicalize(&ancestor)?;
+        let mut resolved = canon;
+        for seg in tail_segments.into_iter().rev() {
+            resolved.push(seg);
+        }
+        check_forbidden(&resolved)?;
+    }
+
+    Ok(normalized)
+}
+
+fn numbered_export_filename(base: &str, attempt: u32) -> String {
+    if attempt == 0 {
+        return base.to_string();
+    }
+    if let Some((stem, ext)) = base.rsplit_once('.')
+        && !stem.is_empty()
+        && !ext.is_empty()
+    {
+        return format!("{stem} ({attempt}).{ext}");
+    }
+    format!("{base} ({attempt})")
+}
+
+fn sanitize_leaf_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c == '/' || c == '\\' || c == '\0' || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "rma_report.zip".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+struct TempPathGuard(Option<PathBuf>);
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            drop(std::fs::remove_file(p));
+        }
+    }
+}
+
+fn open_exclusive_private(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+fn write_atomic_noclobber_bytes(
+    dest_dir: &Path,
+    filename: &str,
+    data: &[u8],
+) -> Result<PathBuf, MonitorError> {
+    static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    std::fs::create_dir_all(dest_dir)?;
+    let safe_name = sanitize_leaf_filename(filename);
+
+    let mut tmp_guard = TempPathGuard(None);
+    let mut tmp_file = None;
+    for _ in 0..32 {
+        let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate_tmp = dest_dir.join(format!(".broomie-rma-{}-{seq}.tmp", std::process::id()));
+        match open_exclusive_private(&candidate_tmp) {
+            Ok(file) => {
+                tmp_guard.0 = Some(candidate_tmp.clone());
+                tmp_file = Some(file);
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(MonitorError::Io(e)),
+        }
+    }
+
+    let mut file = tmp_file.ok_or_else(|| {
+        MonitorError::Io(std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            "failed to allocate temporary export file",
+        ))
+    })?;
+    let tmp_path = tmp_guard
+        .0
+        .clone()
+        .ok_or_else(|| MonitorError::Io(std::io::Error::other("missing temporary export path")))?;
+
+    file.write_all(data)?;
+    file.flush()?;
+    file.sync_all()?;
+    drop(file);
+
+    for attempt in 0..=1000 {
+        let candidate_name = numbered_export_filename(&safe_name, attempt);
+        let candidate_path = dest_dir.join(&candidate_name);
+        match std::fs::hard_link(&tmp_path, &candidate_path) {
+            Ok(()) => {
+                drop(tmp_guard);
+                return Ok(candidate_path);
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) if e.kind() == ErrorKind::Unsupported => {
+                match open_exclusive_private(&candidate_path) {
+                    Ok(mut direct) => {
+                        direct.write_all(data)?;
+                        direct.flush()?;
+                        direct.sync_all()?;
+                        drop(tmp_guard);
+                        return Ok(candidate_path);
+                    }
+                    Err(e2) if e2.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(e2) => return Err(MonitorError::Io(e2)),
+                }
+            }
+            Err(e) => return Err(MonitorError::Io(e)),
+        }
+    }
+
+    Err(MonitorError::Io(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        format!("exceeded no-clobber attempts for {safe_name}"),
+    )))
+}
+
+/// Exports an RMA diagnostic bundle (`.zip` with `rma_report.pdf`, `rma_summary.md`,
+/// `rma_report.json`) or standalone `.pdf` / `.md` / `.json` report atomically without
+/// overwriting existing files.
+pub fn export_rma_diagnostic_bundle(
+    out_path: &Path,
+    stories: &[SmartStoryReport],
+) -> Result<PathBuf, MonitorError> {
+    let safe_target = validate_safe_export_target(out_path)?;
+    let dest_dir = safe_target.parent().ok_or_else(|| {
+        MonitorError::InvalidAction(format!(
+            "export target {} has no parent directory",
+            safe_target.display()
+        ))
+    })?;
+    let raw_filename = safe_target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            MonitorError::InvalidAction(format!(
+                "export target {} has no valid filename",
+                safe_target.display()
+            ))
+        })?;
+
+    let ext = safe_target
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+
+    let (target_filename, payload) = match ext.as_deref() {
+        Some("pdf") => (raw_filename.to_string(), render_rma_pdf_bytes(stories)),
+        Some("md") => (
+            raw_filename.to_string(),
+            render_rma_markdown(stories).into_bytes(),
+        ),
+        Some("json") => (
+            raw_filename.to_string(),
+            serde_json::to_vec_pretty(stories)?,
+        ),
+        Some("zip") => {
+            let pdf_bytes = render_rma_pdf_bytes(stories);
+            let md_bytes = render_rma_markdown(stories).into_bytes();
+            let json_bytes = serde_json::to_vec_pretty(stories)?;
+            let zip_bytes = build_stored_zip(&[
+                ("rma_report.pdf", &pdf_bytes),
+                ("rma_summary.md", &md_bytes),
+                ("rma_report.json", &json_bytes),
+            ])?;
+            (raw_filename.to_string(), zip_bytes)
+        }
+        _ => {
+            let pdf_bytes = render_rma_pdf_bytes(stories);
+            let md_bytes = render_rma_markdown(stories).into_bytes();
+            let json_bytes = serde_json::to_vec_pretty(stories)?;
+            let zip_bytes = build_stored_zip(&[
+                ("rma_report.pdf", &pdf_bytes),
+                ("rma_summary.md", &md_bytes),
+                ("rma_report.json", &json_bytes),
+            ])?;
+            (format!("{raw_filename}.zip"), zip_bytes)
+        }
+    };
+
+    write_atomic_noclobber_bytes(dest_dir, &target_filename, &payload)
+}
+
+// ---------------------------------------------------------------------------
+// SSD TRIM / Discard Probe & Non-Destructive Benchmark
+// ---------------------------------------------------------------------------
+
+/// Read-only TRIM/discard capability check plus optional healthy-drive sequential benchmark.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SsdTrimAndBenchmarkReport {
+    /// OS device identifier probed for TRIM support.
+    pub device_id: String,
+    /// Whether OS/controller TRIM/discard is enabled (`None` if indeterminate).
+    pub trim_supported: Option<bool>,
+    /// Human-readable TRIM capability detail.
+    pub trim_detail: String,
+    /// User-chosen healthy directory where benchmark ran (if requested).
+    pub benchmark_dir: Option<PathBuf>,
+    /// Measured sequential read throughput in MB/s (`10^6` B/s), if benchmark ran.
+    pub sequential_read_mb_per_sec: Option<f64>,
+    /// Measured sequential write throughput in MB/s (`10^6` B/s), if benchmark ran.
+    pub sequential_write_mb_per_sec: Option<f64>,
+    /// Reason benchmark was skipped or refused (e.g. `Warning`/`Failing` drive guard).
+    pub benchmark_skipped_reason: Option<String>,
+}
+
+/// Parses Linux `/sys/block/<dev>/queue/discard_max_bytes` and `discard_granularity`.
+#[must_use]
+pub fn parse_linux_trim_sysfs_bytes(
+    discard_max_bytes: Option<&str>,
+    discard_granularity: Option<&str>,
+) -> Option<bool> {
+    let max_b = discard_max_bytes?.trim().parse::<u64>().ok()?;
+    if max_b == 0 {
+        return Some(false);
+    }
+    if let Some(gran) = discard_granularity.and_then(|s| s.trim().parse::<u64>().ok())
+        && gran == 0
+    {
+        return Some(false);
+    }
+    Some(true)
+}
+
+/// Parses `lsblk -J -b -o NAME,KNAME,PATH,DISC-MAX,DISC-GRAN` JSON output for `device_id`.
+#[must_use]
+pub fn parse_lsblk_discard_json(raw: &str, device_id: &str) -> Option<(bool, String)> {
+    let root: Value = serde_json::from_str(raw.trim()).ok()?;
+    let list = root.get("blockdevices")?.as_array()?;
+    let target_leaf = Path::new(device_id)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(device_id);
+
+    fn search(items: &[Value], device_id: &str, target_leaf: &str) -> Option<(bool, String)> {
+        for dev in items {
+            let path = dev.get("path").and_then(Value::as_str).unwrap_or("");
+            let name = dev.get("name").and_then(Value::as_str).unwrap_or("");
+            let kname = dev.get("kname").and_then(Value::as_str).unwrap_or("");
+            let matches = path == device_id
+                || name == target_leaf
+                || kname == target_leaf
+                || (!target_leaf.is_empty() && path.ends_with(&format!("/{target_leaf}")));
+            if matches {
+                let disc_max = dev.get("disc-max").and_then(json_u64).unwrap_or(0);
+                let disc_gran = dev.get("disc-gran").and_then(json_u64).unwrap_or(0);
+                let supported = disc_max > 0 && disc_gran > 0;
+                let detail = if supported {
+                    format!("TRIM/discard supported (disc-max={disc_max} B, gran={disc_gran} B)")
+                } else {
+                    format!("TRIM/discard unsupported (disc-max={disc_max} B, gran={disc_gran} B)")
+                };
+                return Some((supported, detail));
+            }
+            if let Some(children) = dev.get("children").and_then(Value::as_array)
+                && let Some(found) = search(children, device_id, target_leaf)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    search(list, device_id, target_leaf)
+}
+
+/// Parses macOS `system_profiler SPNVMeDataType` / `SPSerialATADataType` or `diskutil` TRIM status.
+#[must_use]
+pub fn parse_macos_trim_output(raw: &str) -> Option<bool> {
+    if let Ok(val) = serde_json::from_str::<Value>(raw.trim()) {
+        for key in ["SPNVMeDataType", "SPSerialATADataType"] {
+            if let Some(arr) = val.get(key).and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(sub) = item.get("_items").and_then(Value::as_array) {
+                        for dev in sub {
+                            if let Some(ts) = dev
+                                .get("device_trim_support")
+                                .or_else(|| dev.get("trim_support"))
+                                .and_then(Value::as_str)
+                            {
+                                let l = ts.trim().to_ascii_lowercase();
+                                if l == "yes" || l == "true" {
+                                    return Some(true);
+                                }
+                                if l == "no" || l == "false" {
+                                    return Some(false);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for line in raw.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("trim support") || lower.contains("ssd trim") {
+            if lower.contains(": yes") || lower.contains("supported") {
+                return Some(true);
+            }
+            if lower.contains(": no") || lower.contains("not supported") {
+                return Some(false);
+            }
+        }
+    }
+    None
+}
+
+/// Parses Windows `fsutil behavior query DisableDeleteNotify` output.
+/// Note: `DisableDeleteNotify = 0` means TRIM is **enabled** (`Some(true)`).
+#[must_use]
+pub fn parse_windows_fsutil_trim(raw: &str) -> Option<bool> {
+    let mut saw_zero = false;
+    let mut saw_one = false;
+    for line in raw.lines() {
+        let lower = line.to_ascii_lowercase();
+        if !lower.contains("disabledeletenotify") {
+            continue;
+        }
+        if let Some((_, rhs)) = line.split_once('=') {
+            let val = rhs.split_whitespace().next().unwrap_or("");
+            if val == "0" {
+                saw_zero = true;
+            } else if val == "1" {
+                saw_one = true;
+            }
+        }
+    }
+    if saw_zero {
+        Some(true)
+    } else if saw_one {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn linux_trim_block_candidates(device_id: &str) -> Vec<String> {
+    let leaf = Path::new(device_id)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(device_id)
+        .trim();
+    if leaf.is_empty() || leaf.contains('/') || leaf.contains("..") {
+        return Vec::new();
+    }
+
+    let mut out = vec![leaf.to_string()];
+    let mut push_unique = |cand: &str| {
+        if !cand.is_empty() && !out.iter().any(|existing| existing == cand) {
+            out.push(cand.to_string());
+        }
+    };
+
+    // Map `/dev/nvme0` controller IDs to namespace block devices (sysfs + `nvme0n1` fallback).
+    if let Some(ctrl_suffix) = leaf.strip_prefix("nvme")
+        && !ctrl_suffix.is_empty()
+        && ctrl_suffix.bytes().all(|b| b.is_ascii_digit())
+    {
+        #[cfg(target_os = "linux")]
+        if let Ok(entries) = std::fs::read_dir(Path::new("/sys/class/nvme").join(leaf)) {
+            let mut ns_names: Vec<String> = entries
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| n.starts_with(&format!("{leaf}n")))
+                .collect();
+            ns_names.sort();
+            for ns in ns_names {
+                push_unique(&ns);
+            }
+        }
+        push_unique(&format!("{leaf}n1"));
+    }
+
+    // Strip partition suffixes: `nvme0n1p3` -> `nvme0n1`, `mmcblk0p2` -> `mmcblk0`, `sda12` -> `sda`.
+    if let Some((base, part)) = leaf.rsplit_once('p')
+        && !part.is_empty()
+        && part.bytes().all(|b| b.is_ascii_digit())
+        && base.ends_with(|c: char| c.is_ascii_digit())
+    {
+        push_unique(base);
+    } else if (leaf.starts_with("sd")
+        || leaf.starts_with("vd")
+        || leaf.starts_with("xvd")
+        || leaf.starts_with("hd"))
+        && let trimmed = leaf.trim_end_matches(|c: char| c.is_ascii_digit())
+        && trimmed.len() < leaf.len()
+        && !trimmed.is_empty()
+    {
+        push_unique(trimmed);
+    }
+
+    out
+}
+
+fn probe_trim_readonly(device_id: &str) -> (Option<bool>, String) {
+    #[cfg(target_os = "linux")]
+    {
+        let candidates = linux_trim_block_candidates(device_id);
+        for name in &candidates {
+            let qdir = Path::new("/sys/block").join(name).join("queue");
+            let max_raw = std::fs::read_to_string(qdir.join("discard_max_bytes")).ok();
+            let gran_raw = std::fs::read_to_string(qdir.join("discard_granularity")).ok();
+            if let Some(supported) =
+                parse_linux_trim_sysfs_bytes(max_raw.as_deref(), gran_raw.as_deref())
+            {
+                let detail = if supported {
+                    format!(
+                        "Linux sysfs discard enabled for /dev/{name} (discard_max_bytes={})",
+                        max_raw.as_deref().unwrap_or("?").trim()
+                    )
+                } else {
+                    format!("Linux sysfs discard disabled for /dev/{name} (discard_max_bytes=0)")
+                };
+                return (Some(supported), detail);
+            }
+        }
+        if let Some(lsblk_out) = run_command_bounded(
+            "lsblk",
+            &["-J", "-b", "-o", "NAME,KNAME,PATH,DISC-MAX,DISC-GRAN"],
+            HARDWARE_CMD_TIMEOUT,
+            MAX_CMD_OUTPUT_BYTES,
+        ) {
+            if let Some((supported, detail)) = parse_lsblk_discard_json(&lsblk_out, device_id) {
+                return (Some(supported), detail);
+            }
+            for cand in &candidates {
+                if let Some((supported, detail)) =
+                    parse_lsblk_discard_json(&lsblk_out, &format!("/dev/{cand}"))
+                {
+                    return (Some(supported), detail);
+                }
+            }
+        }
+        (
+            None,
+            format!("TRIM status indeterminate for {device_id} (sysfs/lsblk unavailable)"),
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for dtype in ["SPNVMeDataType", "SPSerialATADataType"] {
+            if let Some(out) = run_command_bounded(
+                "system_profiler",
+                &[dtype, "-json"],
+                HARDWARE_CMD_TIMEOUT,
+                MAX_CMD_OUTPUT_BYTES,
+            ) && let Some(supported) = parse_macos_trim_output(&out)
+            {
+                let detail = if supported {
+                    "macOS TRIM support: Yes".to_string()
+                } else {
+                    "macOS TRIM support: No".to_string()
+                };
+                return (Some(supported), detail);
+            }
+        }
+        if !device_id.starts_with('-')
+            && let Some(out) = run_command_bounded(
+                "diskutil",
+                &["info", device_id],
+                HARDWARE_CMD_TIMEOUT,
+                MAX_CMD_OUTPUT_BYTES,
+            )
+            && let Some(supported) = parse_macos_trim_output(&out)
+        {
+            return (
+                Some(supported),
+                format!(
+                    "macOS diskutil TRIM support: {}",
+                    if supported { "Yes" } else { "No" }
+                ),
+            );
+        }
+        (
+            None,
+            format!("TRIM status indeterminate for {device_id} on macOS"),
+        )
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(out) = run_command_bounded(
+            "fsutil",
+            &["behavior", "query", "DisableDeleteNotify"],
+            HARDWARE_CMD_TIMEOUT,
+            MAX_CMD_OUTPUT_BYTES,
+        ) && let Some(supported) = parse_windows_fsutil_trim(&out)
+        {
+            let detail = if supported {
+                "Windows DisableDeleteNotify = 0 (TRIM enabled)".to_string()
+            } else {
+                "Windows DisableDeleteNotify = 1 (TRIM disabled)".to_string()
+            };
+            return (Some(supported), detail);
+        }
+        (
+            None,
+            format!("TRIM status indeterminate for {device_id} on Windows"),
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        (
+            None,
+            format!("TRIM probe not implemented for {device_id} on this OS"),
+        )
+    }
+}
+
+/// Probes read-only SSD TRIM/discard capability and optionally runs a bounded non-destructive
+/// sequential read/write scratch benchmark inside `benchmark_dir`.
+///
+/// Strictly refuses to write scratch files onto any drive whose `smart_grade` is
+/// [`SmartHealthGrade::Warning`] or [`SmartHealthGrade::Failing`].
+pub fn probe_ssd_trim_and_benchmark(
+    device_id: &str,
+    smart_grade: SmartHealthGrade,
+    benchmark_dir: Option<&Path>,
+) -> Result<SsdTrimAndBenchmarkReport, MonitorError> {
+    static BENCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let (trim_supported, trim_detail) = probe_trim_readonly(device_id);
+
+    let Some(dir) = benchmark_dir else {
+        return Ok(SsdTrimAndBenchmarkReport {
+            device_id: device_id.to_string(),
+            trim_supported,
+            trim_detail,
+            benchmark_dir: None,
+            sequential_read_mb_per_sec: None,
+            sequential_write_mb_per_sec: None,
+            benchmark_skipped_reason: None,
+        });
+    };
+
+    let safe_dir = validate_safe_export_target(dir)?;
+    if matches!(
+        smart_grade,
+        SmartHealthGrade::Warning | SmartHealthGrade::Failing
+    ) {
+        return Ok(SsdTrimAndBenchmarkReport {
+            device_id: device_id.to_string(),
+            trim_supported,
+            trim_detail,
+            benchmark_dir: Some(safe_dir),
+            sequential_read_mb_per_sec: None,
+            sequential_write_mb_per_sec: None,
+            benchmark_skipped_reason: Some(format!(
+                "Refused scratch benchmark writes onto drive {device_id} because SMART grade is {smart_grade:?}."
+            )),
+        });
+    }
+
+    if !safe_dir.is_dir() {
+        return Err(MonitorError::InvalidAction(format!(
+            "benchmark directory does not exist: {}",
+            safe_dir.display()
+        )));
+    }
+
+    const BENCH_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+    const CHUNK_BYTES: usize = 64 * 1024;
+    const ALIGN_BYTES: usize = 4096;
+
+    // Allocate 4 KiB-aligned buffers so O_DIRECT / FILE_FLAG_NO_BUFFERING never fails alignment checks.
+    struct AlignedIoBuf {
+        backing: Vec<u64>,
+        u64_offset: usize,
+        len: usize,
+    }
+    impl AlignedIoBuf {
+        fn new(len: usize, fill: u8) -> Self {
+            let backing_u64s = (len + ALIGN_BYTES).div_ceil(std::mem::size_of::<u64>());
+            let fill_word = u64::from_ne_bytes([fill; 8]);
+            let backing = vec![fill_word; backing_u64s];
+            let base_addr = backing.as_ptr() as usize;
+            let align_rem = base_addr % ALIGN_BYTES;
+            let byte_off = if align_rem == 0 {
+                0
+            } else {
+                ALIGN_BYTES - align_rem
+            };
+            let u64_offset = byte_off / std::mem::size_of::<u64>();
+            Self {
+                backing,
+                u64_offset,
+                len,
+            }
+        }
+        fn as_slice(&self) -> &[u8] {
+            // SAFETY: `backing[u64_offset..]` holds at least `len` initialized `u64` bytes aligned to `ALIGN_BYTES`.
+            unsafe {
+                std::slice::from_raw_parts(
+                    self.backing.as_ptr().add(self.u64_offset).cast::<u8>(),
+                    self.len,
+                )
+            }
+        }
+        fn as_mut_slice(&mut self) -> &mut [u8] {
+            // SAFETY: `backing[u64_offset..]` holds at least `len` mutable bytes exclusively owned by `&mut self`.
+            unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.backing.as_mut_ptr().add(self.u64_offset).cast::<u8>(),
+                    self.len,
+                )
+            }
+        }
+    }
+
+    fn open_bench_write(path: &Path) -> std::io::Result<(File, bool)> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut direct_opts = OpenOptions::new();
+            direct_opts
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_DIRECT);
+            match direct_opts.open(path) {
+                Ok(f) => return Ok((f, true)),
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)
+                    ) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+            const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+            let mut direct_opts = OpenOptions::new();
+            direct_opts
+                .write(true)
+                .create_new(true)
+                .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH);
+            if let Ok(f) = direct_opts.open(path) {
+                return Ok((f, true));
+            }
+        }
+        let file = open_exclusive_private(path)?;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: Disabling unified buffer cache on freshly opened benchmark scratch descriptor.
+            unsafe {
+                let _ = libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
+            }
+            return Ok((file, true));
+        }
+        #[allow(unreachable_code)]
+        Ok((file, false))
+    }
+
+    fn open_bench_read(path: &Path, prefer_direct: bool) -> std::io::Result<File> {
+        #[cfg(target_os = "linux")]
+        if prefer_direct {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut direct_opts = OpenOptions::new();
+            direct_opts.read(true).custom_flags(libc::O_DIRECT);
+            match direct_opts.open(path) {
+                Ok(f) => return Ok(f),
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)
+                    ) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if prefer_direct {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+            if let Ok(f) = OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_NO_BUFFERING)
+                .open(path)
+            {
+                return Ok(f);
+            }
+        }
+        let file = File::open(path)?;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: Enabling `F_NOCACHE` bypasses unified buffer cache reads.
+            unsafe {
+                let _ = libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: Hint kernel page cache to drop buffered pages before sequential benchmark read.
+            unsafe {
+                let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        let _ = prefer_direct;
+        Ok(file)
+    }
+
+    let payload = AlignedIoBuf::new(CHUNK_BYTES, 0xA5);
+
+    // Retry exclusive creation and ONLY arm TempPathGuard once creation actually succeeds.
+    let mut _guard = TempPathGuard(None);
+    let mut created: Option<(PathBuf, File, bool)> = None;
+    for _ in 0..32 {
+        let seq = BENCH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate_tmp =
+            safe_dir.join(format!(".broomie-bench-{}-{seq}.tmp", std::process::id()));
+        match open_bench_write(&candidate_tmp) {
+            Ok((f, direct)) => {
+                _guard.0 = Some(candidate_tmp.clone());
+                created = Some((candidate_tmp, f, direct));
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(MonitorError::Io(e)),
+        }
+    }
+    let (scratch_path, mut write_file, used_direct) = created.ok_or_else(|| {
+        MonitorError::Io(std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            "failed to allocate exclusive benchmark scratch file",
+        ))
+    })?;
+
+    let write_start = Instant::now();
+    {
+        let mut written = 0usize;
+        while written < BENCH_TOTAL_BYTES {
+            let to_write = CHUNK_BYTES.min(BENCH_TOTAL_BYTES - written);
+            write_file.write_all(&payload.as_slice()[..to_write])?;
+            written += to_write;
+        }
+        write_file.flush()?;
+        write_file.sync_all()?;
+        #[cfg(target_os = "linux")]
+        if !used_direct {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: Evict written pages from page cache before benchmark read phase.
+            unsafe {
+                let _ =
+                    libc::posix_fadvise(write_file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+            }
+        }
+        drop(write_file);
+    }
+    let write_secs = write_start.elapsed().as_secs_f64().max(1e-6);
+    let write_mb_s =
+        ((BENCH_TOTAL_BYTES as f64 / 1_000_000.0) / write_secs * 100.0).round() / 100.0;
+
+    let read_start = Instant::now();
+    {
+        let mut f = open_bench_read(&scratch_path, used_direct)?;
+        let mut buf = AlignedIoBuf::new(CHUNK_BYTES, 0);
+        let mut total_read = 0usize;
+        loop {
+            let n = f.read(buf.as_mut_slice())?;
+            if n == 0 {
+                break;
+            }
+            total_read += n;
+        }
+        if total_read != BENCH_TOTAL_BYTES {
+            return Err(MonitorError::Io(std::io::Error::new(
+                ErrorKind::UnexpectedEof,
+                format!("short benchmark read: {total_read} != {BENCH_TOTAL_BYTES}"),
+            )));
+        }
+    }
+    let read_secs = read_start.elapsed().as_secs_f64().max(1e-6);
+    let read_mb_s = ((BENCH_TOTAL_BYTES as f64 / 1_000_000.0) / read_secs * 100.0).round() / 100.0;
+
+    Ok(SsdTrimAndBenchmarkReport {
+        device_id: device_id.to_string(),
+        trim_supported,
+        trim_detail,
+        benchmark_dir: Some(safe_dir),
+        sequential_read_mb_per_sec: Some(read_mb_s),
+        sequential_write_mb_per_sec: Some(write_mb_s),
+        benchmark_skipped_reason: None,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Cross-OS Bluetooth Peripheral Battery Parsers
+// ---------------------------------------------------------------------------
+
+fn normalize_bt_kind(hint: &str) -> String {
+    let lower = hint.to_ascii_lowercase();
+    if lower.contains("keyboard") || lower.contains("mx keys") || lower.contains("keychron") {
+        "keyboard".to_string()
+    } else if lower.contains("mouse")
+        || lower.contains("trackpad")
+        || lower.contains("trackball")
+        || lower.contains("mx master")
+        || lower.contains("mx anywhere")
+    {
+        "mouse".to_string()
+    } else if lower.contains("headset")
+        || lower.contains("headphone")
+        || lower.contains("airpod")
+        || lower.contains("audio")
+    {
+        "headset".to_string()
+    } else if lower.contains("gaming") || lower.contains("controller") || lower.contains("gamepad")
+    {
+        "gamepad".to_string()
+    } else if lower.contains("phone") {
+        "phone".to_string()
+    } else {
+        "peripheral".to_string()
+    }
+}
+
+fn parse_pct_u8(raw: &str) -> Option<u8> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let val = cleaned.parse::<f64>().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    Some(val.round().clamp(0.0, 100.0) as u8)
+}
+
+fn extract_mac_from_str(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 17 {
+        return None;
+    }
+    for i in 0..=bytes.len() - 17 {
+        let win = &bytes[i..i + 17];
+        let sep = win[2];
+        if (sep == b':' || sep == b'-' || sep == b'_')
+            && win[5] == sep
+            && win[8] == sep
+            && win[11] == sep
+            && win[14] == sep
+        {
+            let hex_ok = [0, 1, 3, 4, 6, 7, 9, 10, 12, 13, 15, 16]
+                .into_iter()
+                .all(|idx| win[idx].is_ascii_hexdigit());
+            if hex_ok {
+                let raw = std::str::from_utf8(win).ok()?;
+                return Some(raw.replace(['-', '_'], ":").to_ascii_uppercase());
+            }
+        }
+    }
+    None
+}
+
+fn dedup_bluetooth_batteries(devices: Vec<BluetoothBatteryDevice>) -> Vec<BluetoothBatteryDevice> {
+    let mut out: Vec<BluetoothBatteryDevice> = Vec::new();
+    for dev in devices {
+        let dup = out.iter().any(|existing| {
+            if let (Some(a), Some(b)) = (&existing.address, &dev.address) {
+                a.eq_ignore_ascii_case(b)
+            } else {
+                existing.name.eq_ignore_ascii_case(&dev.name)
+                    && existing.kind.eq_ignore_ascii_case(&dev.kind)
+            }
+        });
+        if !dup {
+            out.push(dev);
+        }
+    }
+    out
+}
+
+/// Parses Linux `upower -d` output for connected Bluetooth/HID peripheral batteries.
+#[must_use]
+pub fn parse_linux_upower_bluetooth_batteries(raw: &str) -> Vec<BluetoothBatteryDevice> {
+    #[derive(Default)]
+    struct Block {
+        header: String,
+        native_path: String,
+        model: String,
+        serial: String,
+        kind_hint: String,
+        percent: Option<u8>,
+        charging: Option<bool>,
+        power_supply: Option<bool>,
+    }
+
+    let mut out = Vec::new();
+    let mut cur: Option<Block> = None;
+
+    let flush = |block: Block, out: &mut Vec<BluetoothBatteryDevice>| {
+        let header_l = block.header.to_ascii_lowercase();
+        if header_l.contains("displaydevice") || header_l.contains("line_power") {
+            return;
+        }
+        let path_l = block.native_path.to_ascii_lowercase();
+        let is_bat_main = header_l.contains("battery_bat") && block.power_supply == Some(true);
+        if is_bat_main {
+            return;
+        }
+        let looks_bt_or_hid = path_l.contains("bluez")
+            || path_l.contains("hid-")
+            || header_l.contains("keyboard")
+            || header_l.contains("mouse")
+            || header_l.contains("headset")
+            || header_l.contains("headphone")
+            || header_l.contains("gaming_input")
+            || header_l.contains("phone")
+            || block.power_supply == Some(false)
+            || extract_mac_from_str(&block.native_path).is_some()
+            || extract_mac_from_str(&block.serial).is_some();
+
+        if !looks_bt_or_hid || block.percent.is_none() {
+            return;
+        }
+
+        let name = if !block.model.is_empty() {
+            block.model
+        } else if !block.kind_hint.is_empty() {
+            block.kind_hint.clone()
+        } else {
+            "Bluetooth Device".to_string()
+        };
+        let address = extract_mac_from_str(&block.serial)
+            .or_else(|| extract_mac_from_str(&block.native_path))
+            .or_else(|| (!block.serial.is_empty()).then_some(block.serial));
+        let kind = normalize_bt_kind(&format!("{} {} {}", block.header, block.kind_hint, name));
+        out.push(BluetoothBatteryDevice {
+            name,
+            address,
+            kind,
+            battery_percent: block.percent,
+            charging: block.charging,
+            source: "upower".to_string(),
+        });
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(dev_hdr) = trimmed.strip_prefix("Device:") {
+            if let Some(prev) = cur.take() {
+                flush(prev, &mut out);
+            }
+            cur = Some(Block {
+                header: dev_hdr.trim().to_string(),
+                ..Default::default()
+            });
+            continue;
+        }
+        let Some(ref mut blk) = cur else {
+            continue;
+        };
+        let Some((lhs, rhs)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = lhs.trim().to_ascii_lowercase();
+        let val = rhs.trim();
+        match key.as_str() {
+            "native-path" => blk.native_path = val.to_string(),
+            "model" => blk.model = val.to_string(),
+            "serial" => blk.serial = val.to_string(),
+            "percentage" => blk.percent = parse_pct_u8(val),
+            "power supply" => {
+                blk.power_supply =
+                    Some(val.eq_ignore_ascii_case("yes") || val.eq_ignore_ascii_case("true"));
+            }
+            "state" => {
+                let vl = val.to_ascii_lowercase();
+                if vl == "charging" {
+                    blk.charging = Some(true);
+                } else if vl == "discharging" || vl == "fully-charged" {
+                    blk.charging = Some(false);
+                }
+            }
+            "keyboard" | "mouse" | "headset" | "headphones" | "gaming-input" | "phone" => {
+                blk.kind_hint = key;
+            }
+            _ => {}
+        }
+    }
+    if let Some(prev) = cur.take() {
+        flush(prev, &mut out);
+    }
+
+    dedup_bluetooth_batteries(out)
+}
+
+/// Parses Linux `/sys/class/power_supply` entries for Bluetooth/HID peripheral batteries.
+#[must_use]
+pub fn parse_linux_sysfs_bluetooth_batteries(
+    power_supply_dir: &Path,
+) -> Vec<BluetoothBatteryDevice> {
+    let Ok(entries) = std::fs::read_dir(power_supply_dir) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    dirs.sort();
+
+    let mut out = Vec::new();
+    for dir in dirs {
+        let Some(entry_name) = dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let name_l = entry_name.to_ascii_lowercase();
+        if name_l.starts_with("bat") || name_l.starts_with("ac") || name_l.starts_with("ucsi") {
+            continue;
+        }
+        let scope = std::fs::read_to_string(dir.join("scope"))
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase());
+        let is_bt_hid = scope.as_deref() == Some("device")
+            || name_l.starts_with("hid-")
+            || name_l.contains("bluetooth")
+            || name_l.contains("sony_controller")
+            || name_l.contains("dualsense")
+            || name_l.contains("nintendo");
+        if !is_bt_hid {
+            continue;
+        }
+
+        let capacity = std::fs::read_to_string(dir.join("capacity"))
+            .ok()
+            .and_then(|s| parse_pct_u8(&s));
+        let Some(battery_percent) = capacity else {
+            continue;
+        };
+
+        let model_name = std::fs::read_to_string(dir.join("model_name"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| entry_name.to_string());
+        let status = std::fs::read_to_string(dir.join("status"))
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase());
+        let charging = match status.as_deref() {
+            Some("charging") => Some(true),
+            Some("discharging" | "not charging" | "full") => Some(false),
+            _ => None,
+        };
+        let serial = std::fs::read_to_string(dir.join("serial_number"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let address = serial
+            .as_deref()
+            .and_then(extract_mac_from_str)
+            .or_else(|| extract_mac_from_str(entry_name))
+            .or(serial);
+        let kind = normalize_bt_kind(&format!("{entry_name} {model_name}"));
+
+        out.push(BluetoothBatteryDevice {
+            name: model_name,
+            address,
+            kind,
+            battery_percent: Some(battery_percent),
+            charging,
+            source: "sysfs".to_string(),
+        });
+    }
+
+    dedup_bluetooth_batteries(out)
+}
+
+/// Parses macOS `system_profiler SPBluetoothDataType -json` output into [`BluetoothBatteryDevice`] list.
+#[must_use]
+pub fn parse_macos_bluetooth_batteries_json(raw: &str) -> Vec<BluetoothBatteryDevice> {
+    let Ok(root) = serde_json::from_str::<Value>(raw.trim()) else {
+        return Vec::new();
+    };
+    let Some(controllers) = root.get("SPBluetoothDataType").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+
+    fn inspect_device_obj(
+        name: &str,
+        obj: &serde_json::Map<String, Value>,
+        out: &mut Vec<BluetoothBatteryDevice>,
+    ) {
+        let battery_val = obj
+            .get("device_batteryLevelMain")
+            .or_else(|| obj.get("device_batteryPercent"))
+            .or_else(|| obj.get("device_batteryLevelLeft"))
+            .or_else(|| obj.get("device_batteryLevelRight"))
+            .or_else(|| obj.get("device_batteryLevelCase"));
+        let battery_percent = battery_val.and_then(|v| {
+            v.as_str()
+                .and_then(parse_pct_u8)
+                .or_else(|| json_u64(v).map(|u| u.min(100) as u8))
+        });
+        let Some(pct) = battery_percent else {
+            return;
+        };
+
+        let address = obj
+            .get("device_address")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let minor_type = obj
+            .get("device_minorType")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let kind = normalize_bt_kind(&format!("{minor_type} {name}"));
+
+        out.push(BluetoothBatteryDevice {
+            name: name.to_string(),
+            address,
+            kind,
+            battery_percent: Some(pct),
+            charging: None,
+            source: "system_profiler".to_string(),
+        });
+    }
+
+    for ctrl in controllers {
+        if let Some(connected) = ctrl.get("device_connected").and_then(Value::as_array) {
+            for entry in connected {
+                if let Some(map) = entry.as_object() {
+                    // Older/newer macOS format: `{ "AirPods Pro": { "device_batteryLevelMain": "85%" } }`
+                    // OR flat object `{ "device_name": "...", "device_batteryLevelMain": "85%" }`
+                    if map.contains_key("device_batteryLevelMain")
+                        || map.contains_key("device_batteryPercent")
+                        || map.contains_key("device_batteryLevelLeft")
+                    {
+                        let name = map
+                            .get("_name")
+                            .or_else(|| map.get("device_name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("Bluetooth Device");
+                        inspect_device_obj(name, map, &mut out);
+                    } else {
+                        for (dev_name, dev_val) in map {
+                            if let Some(dev_obj) = dev_val.as_object() {
+                                inspect_device_obj(dev_name, dev_obj, &mut out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    dedup_bluetooth_batteries(out)
+}
+
+/// Parses macOS `ioreg -r -c AppleDeviceManagementHIDEventService` output for Bluetooth HID batteries.
+#[must_use]
+pub fn parse_macos_ioreg_bluetooth_batteries(raw: &str) -> Vec<BluetoothBatteryDevice> {
+    let mut out = Vec::new();
+    let mut name: Option<String> = None;
+    let mut address: Option<String> = None;
+    let mut percent: Option<u8> = None;
+    let mut transport: Option<String> = None;
+
+    let flush = |name: &mut Option<String>,
+                 address: &mut Option<String>,
+                 percent: &mut Option<u8>,
+                 transport: &mut Option<String>,
+                 out: &mut Vec<BluetoothBatteryDevice>| {
+        if let (Some(n), Some(pct)) = (name.take(), percent.take()) {
+            let is_bt = transport
+                .as_deref()
+                .is_none_or(|t| t.to_ascii_lowercase().contains("bluetooth"));
+            if is_bt {
+                let kind = normalize_bt_kind(&n);
+                out.push(BluetoothBatteryDevice {
+                    name: n,
+                    address: address.take(),
+                    kind,
+                    battery_percent: Some(pct),
+                    charging: None,
+                    source: "ioreg".to_string(),
+                });
+            }
+        }
+        *name = None;
+        *address = None;
+        *percent = None;
+        *transport = None;
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("+-o ") {
+            flush(
+                &mut name,
+                &mut address,
+                &mut percent,
+                &mut transport,
+                &mut out,
+            );
+            continue;
+        }
+        let Some((lhs, rhs)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = lhs.trim().trim_matches('"');
+        let val = rhs.trim().trim_matches('"');
+        match key {
+            "Product" if !val.is_empty() => name = Some(val.to_string()),
+            "DeviceAddress" if !val.is_empty() => address = Some(val.to_string()),
+            "Transport" if !val.is_empty() => transport = Some(val.to_string()),
+            "BatteryPercent" => percent = parse_pct_u8(val),
+            _ => {}
+        }
+    }
+    flush(
+        &mut name,
+        &mut address,
+        &mut percent,
+        &mut transport,
+        &mut out,
+    );
+
+    dedup_bluetooth_batteries(out)
+}
+
+/// Parses Windows PowerShell PnP/WMI JSON for Bluetooth peripheral battery levels.
+#[must_use]
+pub fn parse_windows_bluetooth_batteries_json(raw: &str) -> Vec<BluetoothBatteryDevice> {
+    let Ok(val) = serde_json::from_str::<Value>(raw.trim()) else {
+        return Vec::new();
+    };
+    let entries: Vec<&Value> = match &val {
+        Value::Array(arr) => arr.iter().collect(),
+        obj @ Value::Object(_) => vec![obj],
+        _ => Vec::new(),
+    };
+
+    let mut out = Vec::new();
+    for item in entries {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let battery_percent = obj
+            .get("BatteryPercent")
+            .or_else(|| obj.get("Level"))
+            .and_then(|v| {
+                json_u64(v)
+                    .map(|u| u.min(100) as u8)
+                    .or_else(|| v.as_str().and_then(parse_pct_u8))
+            });
+        let Some(pct) = battery_percent else {
+            continue;
+        };
+        let name = obj
+            .get("Name")
+            .or_else(|| obj.get("FriendlyName"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Bluetooth Device")
+            .to_string();
+        let instance_id = obj
+            .get("Address")
+            .or_else(|| obj.get("InstanceId"))
+            .or_else(|| obj.get("DeviceID"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let address = instance_id
+            .and_then(extract_mac_from_str)
+            .or_else(|| instance_id.map(ToString::to_string));
+        let class_str = obj.get("Class").and_then(Value::as_str).unwrap_or("");
+        let kind = normalize_bt_kind(&format!("{class_str} {name}"));
+        let charging = obj.get("Charging").and_then(Value::as_bool);
+
+        out.push(BluetoothBatteryDevice {
+            name,
+            address,
+            kind,
+            battery_percent: Some(pct),
+            charging,
+            source: "windows_pnp".to_string(),
+        });
+    }
+
+    dedup_bluetooth_batteries(out)
+}
+
+#[cfg(target_os = "linux")]
+fn sample_linux_bluetooth_batteries(deadline: Instant) -> Vec<BluetoothBatteryDevice> {
+    let mut devices = parse_linux_sysfs_bluetooth_batteries(Path::new("/sys/class/power_supply"));
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if !rem.is_zero()
+        && let Some(out) = run_command_bounded(
+            "upower",
+            &["-d"],
+            rem.min(HARDWARE_CMD_TIMEOUT),
+            MAX_CMD_OUTPUT_BYTES,
+        )
+    {
+        devices.extend(parse_linux_upower_bluetooth_batteries(&out));
+    }
+    dedup_bluetooth_batteries(devices)
+}
+
+#[cfg(target_os = "macos")]
+fn sample_macos_bluetooth_batteries(deadline: Instant) -> Vec<BluetoothBatteryDevice> {
+    let mut devices = Vec::new();
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if !rem.is_zero()
+        && let Some(out) = run_command_bounded(
+            "system_profiler",
+            &["SPBluetoothDataType", "-json"],
+            rem.min(HARDWARE_CMD_TIMEOUT),
+            MAX_CMD_OUTPUT_BYTES,
+        )
+    {
+        devices.extend(parse_macos_bluetooth_batteries_json(&out));
+    }
+    let rem2 = deadline.saturating_duration_since(Instant::now());
+    if devices.is_empty()
+        && !rem2.is_zero()
+        && let Some(out) = run_command_bounded(
+            "ioreg",
+            &["-r", "-c", "AppleDeviceManagementHIDEventService"],
+            rem2.min(HARDWARE_CMD_TIMEOUT),
+            MAX_CMD_OUTPUT_BYTES,
+        )
+    {
+        devices.extend(parse_macos_ioreg_bluetooth_batteries(&out));
+    }
+    dedup_bluetooth_batteries(devices)
 }
 
 #[cfg(test)]
@@ -2067,12 +4695,37 @@ mod tests {
 
         let devs = parse_smartctl_scan_devices(scan, 8);
         assert_eq!(devs.len(), 8);
-        assert_eq!(devs[0], "/dev/nvme0");
-        assert_eq!(devs[1], "/dev/sda");
-        assert_eq!(devs[7], "/dev/sdg");
+        assert_eq!(
+            devs[0],
+            ("/dev/nvme0".to_string(), Some("nvme".to_string()))
+        );
+        assert_eq!(devs[1], ("/dev/sda".to_string(), Some("sat".to_string())));
+        assert_eq!(devs[7], ("/dev/sdg".to_string(), Some("sat".to_string())));
+        assert_eq!(
+            smartctl_device_args("/dev/sda", Some("sat,12")),
+            vec!["-j", "-H", "-A", "-d", "sat,12", "/dev/sda"]
+        );
+        assert_eq!(
+            smartctl_device_args("/dev/nvme0", None),
+            vec!["-j", "-H", "-A", "/dev/nvme0"]
+        );
 
         assert!(parse_smartctl_scan_devices("not json", 8).is_empty());
         assert!(parse_smartctl_scan_devices("{}", 8).is_empty());
+
+        // MON-23: component-boundary case-insensitive prefix matching must not block sibling dirs.
+        assert!(!path_starts_with_case_insensitive(
+            Path::new("/WindowsBackup/report.zip"),
+            Path::new("/Windows")
+        ));
+        assert!(!path_starts_with_case_insensitive(
+            Path::new("/Users/u/.ssh-backup/report.zip"),
+            Path::new("/Users/u/.ssh")
+        ));
+        assert!(path_starts_with_case_insensitive(
+            Path::new("/USERS/U/.SSH/id_ed25519"),
+            Path::new("/Users/u/.ssh")
+        ));
     }
 
     #[test]
@@ -2368,5 +5021,521 @@ mod tests {
         assert_eq!(win_reports[1].grade, SmartHealthGrade::Failing);
         assert!(win_reports[1].recommend_image_first);
         assert_eq!(win_reports[1].uncorrectable_sectors, Some(3));
+    }
+
+    #[test]
+    fn linux_sd_block_discovery_filters_partitions_and_reads_ata_smartctl_health() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = tmp.path();
+
+        // Whole disks sda & sdb plus partition sda1 and non-sd nvme0n1/loop0.
+        std::fs::create_dir_all(root.join("sda/device/hwmon0")).expect("sda");
+        std::fs::write(root.join("sda/device/model"), "Samsung SSD 870 EVO\n").expect("model");
+        std::fs::write(root.join("sda/device/hwmon0/temp1_input"), "36000\n").expect("temp");
+
+        std::fs::create_dir_all(root.join("sda1")).expect("sda1");
+        std::fs::write(root.join("sda1/partition"), "1\n").expect("part");
+
+        std::fs::create_dir_all(root.join("sdb/device")).expect("sdb");
+        std::fs::write(root.join("sdb/device/model"), "USB Bridge Disk\n").expect("sdb model");
+
+        std::fs::create_dir_all(root.join("loop0")).expect("loop0");
+        std::fs::create_dir_all(root.join("nvme0n1")).expect("nvme0n1");
+
+        let found = collect_linux_sd_block_devices(root, 8);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].device, "/dev/sda");
+        assert_eq!(found[0].sysfs_model.as_deref(), Some("Samsung SSD 870 EVO"));
+        assert_eq!(found[0].sysfs_temp, Some(36.0));
+        assert_eq!(found[1].device, "/dev/sdb");
+
+        // Verify parse_smartctl_json extracts ATA wear/temp/POH for `-d sat` JSON too.
+        let sat_json = r#"{
+            "model_name": "Samsung SSD 870 EVO 1TB",
+            "smart_status": { "passed": true },
+            "ata_smart_attributes": {
+                "table": [
+                    { "id": 9, "name": "Power_On_Hours", "value": 99, "raw": { "value": 4120, "string": "4120" } },
+                    { "id": 194, "name": "Temperature_Celsius", "value": 64, "raw": { "value": 36, "string": "36 (Min/Max 22/45)" } },
+                    { "id": 231, "name": "SSD_Life_Left", "value": 96, "raw": { "value": 96, "string": "96" } }
+                ]
+            }
+        }"#;
+        let parsed = parse_smartctl_json("/dev/sdb", sat_json).expect("sat smartctl json");
+        assert_eq!(parsed.healthy, Some(true));
+        assert_eq!(parsed.power_on_hours, Some(4120));
+        assert_eq!(parsed.temperature_celsius, Some(36.0));
+        assert_eq!(parsed.wear_percent_used, Some(4));
+    }
+
+    #[test]
+    fn smart_story_and_lifetime_math_cover_wear_bounds() {
+        let base = SmartPredictiveReport {
+            device_id: "/dev/nvme0".to_string(),
+            model: "Samsung 990 PRO (Rev B)".to_string(),
+            protocol: SmartProtocol::Nvme,
+            grade: SmartHealthGrade::Healthy,
+            temperature_c: Some(41),
+            wear_percent: Some(10),
+            power_on_hours: Some(2400),
+            data_units_written_tb: Some(48.5),
+            nvme_critical_warning: Some(0),
+            nvme_available_spare: Some(100),
+            nvme_media_errors: Some(0),
+            ..SmartPredictiveReport::default()
+        };
+        let story = build_smart_story_report(&base);
+        // ((100 - 10) / 10) * (2400 / 24) = 9.0 * 100.0 = 900 days
+        assert_eq!(story.estimated_lifetime_left_days, Some(900));
+        assert!(story.estimated_lifetime_label.contains("900 days"));
+        assert!(story.summary_story.contains("healthy"));
+        assert!(story.attributes.iter().any(|a| a.id == "Wear"));
+        assert!(story.attributes.iter().any(|a| a.id == "9"));
+        assert!(story.attributes.iter().any(|a| a.id == "TBW"));
+
+        // w == 1, poh == 24 -> 99 days
+        let min_poh = SmartPredictiveReport {
+            wear_percent: Some(1),
+            power_on_hours: Some(24),
+            ..base.clone()
+        };
+        assert_eq!(
+            build_smart_story_report(&min_poh).estimated_lifetime_left_days,
+            Some(99)
+        );
+
+        // poh < 24 -> None
+        let too_young = SmartPredictiveReport {
+            wear_percent: Some(10),
+            power_on_hours: Some(23),
+            ..base.clone()
+        };
+        assert_eq!(
+            build_smart_story_report(&too_young).estimated_lifetime_left_days,
+            None
+        );
+
+        // w == 0 -> None
+        let zero_wear = SmartPredictiveReport {
+            wear_percent: Some(0),
+            power_on_hours: Some(5000),
+            ..base.clone()
+        };
+        assert_eq!(
+            build_smart_story_report(&zero_wear).estimated_lifetime_left_days,
+            None
+        );
+
+        // w >= 100 -> Some(0) even without POH
+        let exhausted = SmartPredictiveReport {
+            wear_percent: Some(100),
+            power_on_hours: None,
+            grade: SmartHealthGrade::Failing,
+            ..base
+        };
+        let exh_story = build_smart_story_report(&exhausted);
+        assert_eq!(exh_story.estimated_lifetime_left_days, Some(0));
+        assert!(exh_story.estimated_lifetime_label.contains("0 days"));
+    }
+
+    #[test]
+    fn render_rma_pdf_bytes_produces_valid_pdf_14_with_exact_xref_offsets() {
+        let mut rep = SmartPredictiveReport {
+            device_id: "/dev/sda".to_string(),
+            model: "Crucial MX500 \\ (Test)".to_string(),
+            protocol: SmartProtocol::Sata,
+            grade: SmartHealthGrade::Failing,
+            temperature_c: Some(68),
+            wear_percent: Some(92),
+            power_on_hours: Some(24000),
+            reallocated_sectors: Some(14),
+            pending_sectors: Some(3),
+            reasons: vec!["ATA ID 5 Reallocated_Sector_Ct = 14 (>= 10)".to_string()],
+            recommend_image_first: true,
+            ..SmartPredictiveReport::default()
+        };
+        grade_smart_report(&mut rep, Some(false));
+        let story = build_smart_story_report(&rep);
+
+        // Render 4 drives to force multi-page pagination too.
+        let pdf = render_rma_pdf_bytes(&[story.clone(), story.clone(), story.clone(), story]);
+        let pdf_text = String::from_utf8(pdf.clone()).expect("pure ASCII PDF 1.4");
+        assert!(pdf_text.starts_with("%PDF-1.4\n"));
+        assert!(pdf_text.contains("/BaseFont /Helvetica"));
+        assert!(pdf_text.ends_with("%%EOF\n"));
+        // Verify parentheses/backslash escaping in content stream.
+        assert!(pdf_text.contains("Crucial MX500 \\\\ \\(Test\\)"));
+
+        // Validate startxref offset and every xref object offset.
+        let startxref_pos = pdf_text.rfind("startxref\n").expect("startxref");
+        let after_sx = &pdf_text[startxref_pos + "startxref\n".len()..];
+        let xref_offset: usize = after_sx
+            .lines()
+            .next()
+            .expect("xref offset line")
+            .trim()
+            .parse()
+            .expect("numeric xref offset");
+        assert!(
+            pdf_text[xref_offset..].starts_with("xref\n"),
+            "xref offset {xref_offset} did not point to xref header"
+        );
+
+        let mut xref_lines = pdf_text[xref_offset..].lines();
+        assert_eq!(xref_lines.next(), Some("xref"));
+        let count_line = xref_lines.next().expect("xref count line");
+        let total_objs: usize = count_line
+            .split_whitespace()
+            .nth(1)
+            .expect("count")
+            .parse()
+            .expect("usize count");
+        assert!(total_objs >= 6);
+        assert_eq!(xref_lines.next(), Some("0000000000 65535 f "));
+        for obj_id in 1..total_objs {
+            let entry = xref_lines.next().expect("xref entry");
+            assert_eq!(entry.len(), 19, "unexpected xref line len: `{entry}`");
+            let off: usize = entry[..10].parse().expect("10-digit offset");
+            let expected_hdr = format!("{obj_id} 0 obj\n");
+            assert!(
+                pdf_text[off..].starts_with(&expected_hdr),
+                "object {obj_id} offset {off} did not start with `{expected_hdr}`"
+            );
+        }
+    }
+
+    #[test]
+    fn export_rma_diagnostic_bundle_writes_zip_pdf_md_json_atomically_without_clobber() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let rep = SmartPredictiveReport {
+            device_id: "/dev/nvme0".to_string(),
+            model: "WD Black SN850X".to_string(),
+            protocol: SmartProtocol::Nvme,
+            grade: SmartHealthGrade::Healthy,
+            wear_percent: Some(5),
+            power_on_hours: Some(1200),
+            data_units_written_tb: Some(14.2),
+            ..SmartPredictiveReport::default()
+        };
+        let stories = vec![build_smart_story_report(&rep)];
+
+        // 1. .zip bundle with rma_report.pdf, rma_summary.md, rma_report.json
+        let zip_req = tmp.path().join("rma_bundle.zip");
+        let zip_written =
+            export_rma_diagnostic_bundle(&zip_req, &stories).expect("export zip bundle");
+        assert_eq!(zip_written, zip_req);
+        let zip_bytes = std::fs::read(&zip_written).expect("read zip");
+        assert!(zip_bytes.starts_with(b"PK\x03\x04"));
+
+        // Walk PKZIP local headers and verify exact entry names + CRC32s.
+        let mut cursor = 0usize;
+        let mut names = Vec::new();
+        while cursor + 30 <= zip_bytes.len() && &zip_bytes[cursor..cursor + 4] == b"PK\x03\x04" {
+            let crc = u32::from_le_bytes(zip_bytes[cursor + 14..cursor + 18].try_into().unwrap());
+            let size = u32::from_le_bytes(zip_bytes[cursor + 18..cursor + 22].try_into().unwrap())
+                as usize;
+            let name_len =
+                u16::from_le_bytes(zip_bytes[cursor + 26..cursor + 28].try_into().unwrap())
+                    as usize;
+            let extra_len =
+                u16::from_le_bytes(zip_bytes[cursor + 28..cursor + 30].try_into().unwrap())
+                    as usize;
+            let name_start = cursor + 30;
+            let data_start = name_start + name_len + extra_len;
+            let name = String::from_utf8(zip_bytes[name_start..name_start + name_len].to_vec())
+                .expect("utf8 entry name");
+            let data = &zip_bytes[data_start..data_start + size];
+            assert_eq!(crc32_ieee(data), crc, "CRC mismatch for {name}");
+            if name == "rma_report.pdf" {
+                assert!(data.starts_with(b"%PDF-1.4\n"));
+            } else if name == "rma_summary.md" {
+                let md = std::str::from_utf8(data).expect("utf8 md");
+                assert!(md.contains("WD Black SN850X"));
+            } else if name == "rma_report.json" {
+                let decoded: Vec<SmartStoryReport> =
+                    serde_json::from_slice(data).expect("valid json in zip");
+                assert_eq!(decoded, stories);
+            }
+            names.push(name);
+            cursor = data_start + size;
+        }
+        assert_eq!(
+            names,
+            vec!["rma_report.pdf", "rma_summary.md", "rma_report.json"]
+        );
+
+        // 2. Standalone .pdf + no-clobber conflict numbering
+        let pdf_req = tmp.path().join("report.pdf");
+        let p1 = export_rma_diagnostic_bundle(&pdf_req, &stories).expect("export pdf 1");
+        assert_eq!(p1, pdf_req);
+        let p2 = export_rma_diagnostic_bundle(&pdf_req, &stories).expect("export pdf 2");
+        assert_eq!(p2, tmp.path().join("report (1).pdf"));
+        assert!(
+            std::fs::read(&p1)
+                .expect("read p1")
+                .starts_with(b"%PDF-1.4\n")
+        );
+        assert!(
+            std::fs::read(&p2)
+                .expect("read p2")
+                .starts_with(b"%PDF-1.4\n")
+        );
+
+        // 3. Standalone .md and .json
+        let md_path =
+            export_rma_diagnostic_bundle(&tmp.path().join("summary.md"), &stories).expect("md");
+        assert!(
+            std::fs::read_to_string(md_path)
+                .expect("read md")
+                .contains("WD Black SN850X")
+        );
+        let json_path =
+            export_rma_diagnostic_bundle(&tmp.path().join("report.json"), &stories).expect("json");
+        let parsed: Vec<SmartStoryReport> =
+            serde_json::from_slice(&std::fs::read(json_path).expect("read json")).expect("parse");
+        assert_eq!(parsed, stories);
+
+        // 4. Rejects relative, traversal, and system paths
+        assert!(export_rma_diagnostic_bundle(Path::new("rel/report.zip"), &stories).is_err());
+        assert!(export_rma_diagnostic_bundle(&tmp.path().join("../escape.zip"), &stories).is_err());
+        #[cfg(unix)]
+        assert!(export_rma_diagnostic_bundle(Path::new("/etc/rma_report.pdf"), &stories).is_err());
+    }
+
+    #[test]
+    fn ssd_trim_parsers_and_benchmark_refusal_on_degraded_drives() {
+        assert_eq!(
+            parse_linux_trim_sysfs_bytes(Some("2147450880\n"), Some("512\n")),
+            Some(true)
+        );
+        assert_eq!(
+            parse_linux_trim_sysfs_bytes(Some("0\n"), Some("512\n")),
+            Some(false)
+        );
+
+        let lsblk = r#"{
+            "blockdevices": [
+                { "name": "nvme0n1", "kname": "nvme0n1", "path": "/dev/nvme0n1", "disc-max": 2199023255040, "disc-gran": 512 },
+                { "name": "sda", "kname": "sda", "path": "/dev/sda", "disc-max": 0, "disc-gran": 0 }
+            ]
+        }"#;
+        assert_eq!(
+            parse_lsblk_discard_json(lsblk, "/dev/nvme0n1").map(|(b, _)| b),
+            Some(true)
+        );
+        assert_eq!(
+            parse_lsblk_discard_json(lsblk, "/dev/sda").map(|(b, _)| b),
+            Some(false)
+        );
+
+        assert_eq!(
+            parse_macos_trim_output("   TRIM Support: Yes\n"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_macos_trim_output("   TRIM Support: No\n"),
+            Some(false)
+        );
+        assert_eq!(
+            parse_windows_fsutil_trim("NTFS DisableDeleteNotify = 0  (Disabled)\n"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_windows_fsutil_trim("NTFS DisableDeleteNotify = 1  (Enabled)\n"),
+            Some(false)
+        );
+
+        // Refuses to write scratch files onto Warning or Failing drives!
+        let warn_dir = tempfile::TempDir::new().expect("warn dir");
+        let warn_rep = probe_ssd_trim_and_benchmark(
+            "/dev/sda",
+            SmartHealthGrade::Warning,
+            Some(warn_dir.path()),
+        )
+        .expect("warning probe succeeds safely");
+        assert!(warn_rep.benchmark_skipped_reason.is_some());
+        assert_eq!(warn_rep.sequential_read_mb_per_sec, None);
+        assert_eq!(warn_rep.sequential_write_mb_per_sec, None);
+        assert_eq!(
+            std::fs::read_dir(warn_dir.path())
+                .expect("read warn dir")
+                .count(),
+            0,
+            "Warning drive must receive ZERO scratch writes"
+        );
+
+        let fail_rep = probe_ssd_trim_and_benchmark(
+            "/dev/sdb",
+            SmartHealthGrade::Failing,
+            Some(warn_dir.path()),
+        )
+        .expect("failing probe succeeds safely");
+        assert!(fail_rep.benchmark_skipped_reason.is_some());
+        assert_eq!(fail_rep.sequential_read_mb_per_sec, None);
+        assert_eq!(
+            std::fs::read_dir(warn_dir.path())
+                .expect("read fail dir")
+                .count(),
+            0,
+            "Failing drive must receive ZERO scratch writes"
+        );
+
+        // Healthy drive executes bounded benchmark and cleans up its scratch file.
+        let ok_dir = tempfile::TempDir::new().expect("ok dir");
+        let ok_rep = probe_ssd_trim_and_benchmark(
+            "/dev/nvme0n1",
+            SmartHealthGrade::Healthy,
+            Some(ok_dir.path()),
+        )
+        .expect("healthy benchmark");
+        assert_eq!(ok_rep.benchmark_skipped_reason, None);
+        assert!(ok_rep.sequential_read_mb_per_sec.is_some_and(|v| v > 0.0));
+        assert!(ok_rep.sequential_write_mb_per_sec.is_some_and(|v| v > 0.0));
+        assert_eq!(
+            std::fs::read_dir(ok_dir.path())
+                .expect("read ok dir")
+                .count(),
+            0,
+            "Healthy benchmark must clean up scratch file"
+        );
+    }
+
+    #[test]
+    fn bluetooth_battery_parsers_cover_linux_macos_windows_and_legacy_serde() {
+        let upower = "\
+Device: /org/freedesktop/UPower/devices/battery_BAT0
+  native-path:          BAT0
+  power supply:         yes
+  percentage:           82%
+Device: /org/freedesktop/UPower/devices/keyboard_dev_AA_BB_CC_DD_EE_FF
+  native-path:          /org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF
+  model:                Keychron K2 Pro
+  serial:               AA:BB:CC:DD:EE:FF
+  power supply:         no
+  keyboard
+    state:              discharging
+    percentage:         74%
+Device: /org/freedesktop/UPower/devices/headset_dev_11_22_33_44_55_66
+  native-path:          /org/bluez/hci0/dev_11_22_33_44_55_66
+  model:                Sony WH-1000XM5
+  power supply:         no
+  state:                charging
+  percentage:           91%
+";
+        let up_devs = parse_linux_upower_bluetooth_batteries(upower);
+        assert_eq!(up_devs.len(), 2);
+        assert_eq!(up_devs[0].name, "Keychron K2 Pro");
+        assert_eq!(up_devs[0].kind, "keyboard");
+        assert_eq!(up_devs[0].battery_percent, Some(74));
+        assert_eq!(up_devs[0].charging, Some(false));
+        assert_eq!(up_devs[0].address.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
+        assert_eq!(up_devs[1].kind, "headset");
+        assert_eq!(up_devs[1].charging, Some(true));
+
+        let sysfs_tmp = tempfile::TempDir::new().expect("sysfs");
+        let hid_dir = sysfs_tmp.path().join("hid-dc:2c:26:11:22:33-battery");
+        std::fs::create_dir_all(&hid_dir).expect("hid dir");
+        std::fs::write(hid_dir.join("scope"), "Device\n").expect("scope");
+        std::fs::write(hid_dir.join("model_name"), "MX Master 3S\n").expect("model");
+        std::fs::write(hid_dir.join("capacity"), "65\n").expect("cap");
+        std::fs::write(hid_dir.join("status"), "Discharging\n").expect("status");
+        let sysfs_devs = parse_linux_sysfs_bluetooth_batteries(sysfs_tmp.path());
+        assert_eq!(sysfs_devs.len(), 1);
+        assert_eq!(sysfs_devs[0].name, "MX Master 3S");
+        assert_eq!(sysfs_devs[0].kind, "mouse");
+        assert_eq!(sysfs_devs[0].battery_percent, Some(65));
+        assert_eq!(sysfs_devs[0].address.as_deref(), Some("DC:2C:26:11:22:33"));
+
+        let mac_sp = r#"{
+            "SPBluetoothDataType": [{
+                "device_connected": [
+                    {
+                        "Magic Trackpad": {
+                            "device_address": "11-22-33-44-55-66",
+                            "device_minorType": "Trackpad",
+                            "device_batteryLevelMain": "88%"
+                        }
+                    }
+                ]
+            }]
+        }"#;
+        let mac_devs = parse_macos_bluetooth_batteries_json(mac_sp);
+        assert_eq!(mac_devs.len(), 1);
+        assert_eq!(mac_devs[0].name, "Magic Trackpad");
+        assert_eq!(mac_devs[0].kind, "mouse");
+        assert_eq!(mac_devs[0].battery_percent, Some(88));
+
+        let mac_ioreg = "\
++-o AppleDeviceManagementHIDEventService  <class AppleDeviceManagementHIDEventService>
+    {
+      \"Product\" = \"Magic Keyboard\"
+      \"DeviceAddress\" = \"aa-bb-cc-dd-ee-01\"
+      \"Transport\" = \"Bluetooth\"
+      \"BatteryPercent\" = 53
+    }
+";
+        let ioreg_devs = parse_macos_ioreg_bluetooth_batteries(mac_ioreg);
+        assert_eq!(ioreg_devs.len(), 1);
+        assert_eq!(ioreg_devs[0].kind, "keyboard");
+        assert_eq!(ioreg_devs[0].battery_percent, Some(53));
+
+        let win_bt = r#"[
+            { "Name": "Xbox Wireless Controller", "InstanceId": "BTHENUM\\DEV_AABBCCDDEEFF", "Class": "HIDClass", "BatteryPercent": 45, "Charging": false }
+        ]"#;
+        let win_devs = parse_windows_bluetooth_batteries_json(win_bt);
+        assert_eq!(win_devs.len(), 1);
+        assert_eq!(win_devs[0].name, "Xbox Wireless Controller");
+        assert_eq!(win_devs[0].battery_percent, Some(45));
+        assert_eq!(win_devs[0].charging, Some(false));
+
+        // Legacy serde defaults without bluetooth_batteries / power_on_hours / data_units_written_tb
+        let legacy_hw: HardwareHealthSnapshot =
+            serde_json::from_str(r#"{"battery":null,"smart_disks":[]}"#).expect("legacy hw");
+        assert!(legacy_hw.bluetooth_batteries.is_empty());
+
+        let legacy_smart: SmartPredictiveReport = serde_json::from_str(
+            r#"{"device_id":"/dev/sda","model":"M","protocol":"Sata","grade":"Healthy","temperature_c":35,"wear_percent":1,"reallocated_sectors":0,"reported_uncorrect":0,"command_timeouts":0,"pending_sectors":0,"uncorrectable_sectors":0,"nvme_critical_warning":null,"nvme_available_spare":null,"nvme_media_errors":null,"reasons":[],"recommend_image_first":false}"#,
+        )
+        .expect("legacy smart");
+        assert_eq!(legacy_smart.power_on_hours, None);
+        assert_eq!(legacy_smart.data_units_written_tb, None);
+    }
+
+    #[test]
+    fn mon13_mon14_wear_100_failing_smart_preserved_and_nvme_trim_candidates() {
+        let mut rep = SmartPredictiveReport {
+            device_id: "/dev/nvme0".into(),
+            wear_percent: Some(100),
+            ..Default::default()
+        };
+        grade_smart_report(&mut rep, Some(false));
+        assert_eq!(rep.grade, SmartHealthGrade::Failing);
+        assert!(rep.recommend_image_first);
+        assert!(
+            rep.reasons
+                .iter()
+                .any(|r| r.contains("self-assessment failed"))
+        );
+        assert!(
+            rep.reasons
+                .iter()
+                .any(|r| r.contains("wear level exhausted"))
+        );
+
+        let had_failed = rep
+            .reasons
+            .iter()
+            .any(|r| r.contains("self-assessment failed"));
+        rep.temperature_c = Some(42);
+        grade_smart_report(&mut rep, had_failed.then_some(false));
+        assert_eq!(rep.grade, SmartHealthGrade::Failing);
+        assert!(rep.recommend_image_first);
+
+        let nvme_cands = linux_trim_block_candidates("/dev/nvme0");
+        assert!(nvme_cands.contains(&"nvme0n1".to_string()));
+        let part_cands = linux_trim_block_candidates("/dev/nvme0n1p3");
+        assert!(part_cands.contains(&"nvme0n1".to_string()));
+        let sda_cands = linux_trim_block_candidates("/dev/sda12");
+        assert!(sda_cands.contains(&"sda".to_string()));
     }
 }

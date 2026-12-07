@@ -451,7 +451,7 @@ async fn mock_backend_emits_media_broken_files_and_sentinel_events() {
     let broken_evs = dispatch(
         &mock,
         CoreCommand::ScanBrokenFiles {
-            root,
+            root: root.clone(),
             check_bad_extensions: true,
         },
     )
@@ -462,6 +462,15 @@ async fn mock_backend_emits_media_broken_files_and_sentinel_events() {
             assert_eq!(report.bad_extensions.len(), 1);
         }
         other => panic!("unexpected mock broken events: {other:?}"),
+    }
+
+    let hygiene_evs = dispatch(&mock, CoreCommand::ScanHygiene { root }).await;
+    match hygiene_evs.as_slice() {
+        [CoreEvent::HygieneReady(report)] => {
+            assert_eq!(report.empty_dirs.len(), 1);
+            assert_eq!(report.broken_symlinks.len(), 1);
+        }
+        other => panic!("unexpected mock hygiene events: {other:?}"),
     }
 
     let sentinel_evs = dispatch(&mock, CoreCommand::ListSentinelEvents { limit: 10 }).await;

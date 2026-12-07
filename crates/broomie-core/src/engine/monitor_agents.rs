@@ -1,18 +1,26 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
+use broomie_analyzer::{
+    McpCapabilityTag as AnalyzerMcpCapabilityTag, McpPinnedBaseline, McpSecurityAuditOptions,
+    audit_mcp_security,
+};
 use broomie_cleaners::CleanItem;
+use broomie_helper::{EbpfEventFilter, EbpfEventKind, HelperClient};
 use broomie_monitor::{
     AgentReaper, AgentSignatures, AgentTreeSnapshot, BootProfileReport, ClassifierThresholds,
-    DeepSensorsSnapshot, JunkReport, OsTimerCommandRunner, ProcessBandwidthSnapshot, ReapAction,
-    ReapReport, ResourceMonitor, ResourceSnapshot, SentinelStatus, SmartHealthGrade,
-    SmartPredictiveReport, SmartProtocol, SmartTrendDelta, SystemHealthScore, TimerStatus,
-    apply_smart_trend_to_report, build_junk_report, capture_hot_dir_snapshots,
+    DeepSensorsSnapshot, JunkReport, McpCapabilityTag as FirewallMcpCapabilityTag,
+    McpDeclaredCapabilityProfile, McpRuntimeObservation, McpTelemetryEventKind,
+    OsTimerCommandRunner, ProcessBandwidthSnapshot, ReapAction, ReapReport, ResourceMonitor,
+    ResourceSnapshot, SentinelStatus, SmartHealthGrade, SmartPredictiveReport, SmartProtocol,
+    SmartTrendDelta, SystemHealthScore, TimerStatus, apply_smart_trend_to_report,
+    build_causal_forensics_graph, build_junk_report, capture_hot_dir_snapshots,
     compute_health_score_with_hardware, compute_smart_trend, install_radar_timer,
     install_sentinel_service, profile_boot_time, radar_timer_status, sample_deep_sensors,
-    sample_hardware_health, sample_process_network_connections, sample_smart_predictive_reports,
-    scan_agent_tree, sentinel_service_status, uninstall_radar_timer, uninstall_sentinel_service,
+    sample_hardware_health, sample_mcp_firewall, sample_process_network_connections,
+    sample_smart_predictive_reports, scan_agent_tree, scan_agent_usage, sentinel_service_status,
+    uninstall_radar_timer, uninstall_sentinel_service,
 };
 use broomie_storage::{AuditRecord, SentinelEventRecord, SmartSampleRecord, StorageDb};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -248,6 +256,18 @@ impl RealCoreBackend {
         let snapshot = tokio::task::spawn_blocking(sample_hardware_health)
             .await
             .map_err(|e| BroomieError::Other(format!("sample hardware health join error: {e}")))?;
+        let samples: Vec<(String, SmartHealthGrade, Vec<String>)> = snapshot
+            .smart_disks
+            .iter()
+            .map(|d| {
+                let (grade, reasons) = super::v14::evaluate_disk_smart_grade(d);
+                (d.device.clone(), grade, reasons)
+            })
+            .collect();
+        let alerts = super::v14::collect_smart_grade_transitions(&self.last_smart_grades, &samples);
+        for alert in alerts {
+            Self::emit(&events, alert).await;
+        }
         Self::emit(&events, CoreEvent::HardwareHealthReady(snapshot)).await;
         Ok(())
     }
@@ -318,7 +338,7 @@ impl RealCoreBackend {
         let paths = self.paths.clone();
         let status =
             tokio::task::spawn_blocking(move || -> Result<SentinelStatus, BroomieError> {
-                let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("broomie"));
+                let exe = super::scan_clean::resolve_cli_exe_or_current();
                 Ok(install_sentinel_service(
                     &paths,
                     &exe,
@@ -415,21 +435,25 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
         let since = safe_since_timestamp(since_hours);
-        let report = if let Some(db) = self.storage.clone() {
-            tokio::task::spawn_blocking(move || -> Result<JunkReport, BroomieError> {
+        let existing_storage = self.storage.clone();
+        let db_path = self.paths.broomie_telemetry_db();
+        let blocked = self.storage_newer_schema_blocked.clone();
+        let report = tokio::task::spawn_blocking(move || -> Result<JunkReport, BroomieError> {
+            let storage = super::open_storage_or_read_only(existing_storage, &db_path, &blocked)?;
+            if let Some(db) = storage {
                 Ok(build_junk_report(&db, since, 15)?)
-            })
-            .await
-            .map_err(|e| BroomieError::Other(format!("junk report join error: {e}")))??
-        } else {
-            JunkReport {
-                generated_at: Utc::now(),
-                since,
-                top_writers: Vec::new(),
-                dir_growth: Vec::new(),
-                total_growth_bytes: 0,
+            } else {
+                Ok(JunkReport {
+                    generated_at: Utc::now(),
+                    since,
+                    top_writers: Vec::new(),
+                    dir_growth: Vec::new(),
+                    total_growth_bytes: 0,
+                })
             }
-        };
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("junk report join error: {e}")))??;
         Self::emit(&events, CoreEvent::JunkReportReady(report)).await;
         Ok(())
     }
@@ -458,7 +482,7 @@ impl RealCoreBackend {
         let profile = self.profile.clone();
         let paths = self.paths.clone();
         let status = tokio::task::spawn_blocking(move || -> Result<TimerStatus, BroomieError> {
-            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("broomie"));
+            let exe = super::scan_clean::resolve_cli_exe_or_current();
             Ok(install_radar_timer(
                 interval_minutes,
                 &profile,
@@ -632,6 +656,14 @@ impl RealCoreBackend {
 
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
+        }
+        let samples: Vec<(String, SmartHealthGrade, Vec<String>)> = reports
+            .iter()
+            .map(|r| (r.device_id.clone(), r.grade, r.reasons.clone()))
+            .collect();
+        let alerts = super::v14::collect_smart_grade_transitions(&self.last_smart_grades, &samples);
+        for alert in alerts {
+            Self::emit(&events, alert).await;
         }
         Self::emit(&events, CoreEvent::PredictiveSmartReady { reports, trends }).await;
         Ok(())
@@ -832,6 +864,8 @@ fn smart_record_to_report(rec: &SmartSampleRecord) -> SmartPredictiveReport {
         nvme_critical_warning: rec.nvme_critical_warning,
         nvme_available_spare: rec.nvme_available_spare,
         nvme_media_errors: rec.nvme_media_errors,
+        power_on_hours: None,
+        data_units_written_tb: None,
         reasons,
         recommend_image_first: grade == SmartHealthGrade::Failing,
     }
@@ -866,6 +900,239 @@ pub(super) fn safe_since_timestamp(since_hours: i64) -> chrono::DateTime<Utc> {
     Utc::now() - delta
 }
 
+fn map_security_servers_to_firewall_profiles(
+    report: &broomie_analyzer::McpSecurityReport,
+) -> Vec<McpDeclaredCapabilityProfile> {
+    report
+        .servers
+        .iter()
+        .map(|srv| {
+            let mut tags = Vec::new();
+            let mut allow_public_network = false;
+            let mut allow_shell_spawn = false;
+            let mut is_read_only = true;
+
+            for cap in &srv.capabilities {
+                match cap {
+                    AnalyzerMcpCapabilityTag::UntrustedInput => {
+                        tags.push(FirewallMcpCapabilityTag::UntrustedInput);
+                        tags.push(FirewallMcpCapabilityTag::NetworkOutbound);
+                        allow_public_network = true;
+                    }
+                    AnalyzerMcpCapabilityTag::SensitiveRead => {
+                        tags.push(FirewallMcpCapabilityTag::SensitiveRead);
+                        tags.push(FirewallMcpCapabilityTag::FilesystemRead);
+                    }
+                    AnalyzerMcpCapabilityTag::DangerousSink => {
+                        tags.push(FirewallMcpCapabilityTag::DangerousSink);
+                        tags.push(FirewallMcpCapabilityTag::ShellExec);
+                        allow_shell_spawn = true;
+                        is_read_only = false;
+                    }
+                }
+            }
+            if is_read_only {
+                tags.push(FirewallMcpCapabilityTag::ReadOnly);
+            }
+
+            let mut entrypoint_patterns = Vec::new();
+            if !srv.entrypoint_cmd.trim().is_empty() {
+                entrypoint_patterns.push(srv.entrypoint_cmd.clone());
+            }
+            if !srv.server_name.trim().is_empty() {
+                entrypoint_patterns.push(srv.server_name.clone());
+            }
+
+            McpDeclaredCapabilityProfile {
+                server_id: srv.server_id.clone(),
+                server_name: srv.server_name.clone(),
+                entrypoint_patterns,
+                capabilities: tags,
+                allowed_paths: Vec::new(),
+                allow_public_network,
+                allow_shell_spawn,
+                is_read_only,
+            }
+        })
+        .collect()
+}
+
+pub(super) fn baseline_record_to_pinned(
+    rec: &broomie_storage::McpBaselineRecord,
+) -> McpPinnedBaseline {
+    McpPinnedBaseline {
+        server_id: rec.server_id.clone(),
+        config_path: rec.config_path.clone(),
+        server_name: rec.server_name.clone(),
+        entrypoint_cmd: rec.entrypoint_cmd.clone(),
+        entrypoint_blake3: rec.entrypoint_blake3.clone(),
+        lockfile_blake3: rec.lockfile_blake3.clone(),
+        schema_blake3: rec.schema_blake3.clone(),
+        tools_count: rec.tools_count,
+        resources_count: rec.resources_count,
+        prompts_count: rec.prompts_count,
+        canonical_manifest: rec.canonical_manifest.clone(),
+    }
+}
+
+impl RealCoreBackend {
+    pub(super) async fn cmd_scan_agent_usage(
+        &self,
+        persist_offsets: bool,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        if self.read_only && persist_offsets {
+            return Err(BroomieError::Other(
+                "read-only backend cannot access broomie-helper or mutate state".to_string(),
+            ));
+        }
+        let paths = self.paths.clone();
+        let storage = self.storage_arc();
+        let existing_storage = self.storage.clone();
+        let db_path = self.paths.broomie_telemetry_db();
+        let blocked = self.storage_newer_schema_blocked.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            // Offset persistence needs the writable handle; read-only scans may use a
+            // read-only telemetry connection so cached offsets are still honoured.
+            let storage = if persist_offsets {
+                storage
+            } else {
+                super::open_storage_or_read_only(existing_storage, &db_path, &blocked)?
+            };
+            scan_agent_usage(&paths, storage.as_deref(), persist_offsets)
+                .map_err(BroomieError::from)
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("scan agent usage join error: {e}")))??;
+
+        Self::emit(&events, CoreEvent::AgentUsageReady(Box::new(report))).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_sample_mcp_firewall(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        let cfg = self.read_config();
+        let paths = self.paths.clone();
+        let existing_storage = self.storage.clone();
+        let db_path = self.paths.broomie_telemetry_db();
+        let blocked = self.storage_newer_schema_blocked.clone();
+        let inspector = self.inspector.clone();
+
+        // Strictly never instantiate or contact `broomie-helper` when `read_only == true`.
+        let mut helper_observations = Vec::new();
+        if cfg.helper_opt_in_enabled
+            && !self.read_only
+            && let Ok(client) = HelperClient::from_env()
+            && let Ok(Ok((_mode, ebpf_events))) = tokio::time::timeout(
+                Duration::from_millis(500),
+                client.stream_ebpf_events(EbpfEventFilter::default(), 512, 250),
+            )
+            .await
+        {
+            for ev in ebpf_events {
+                let kind = match ev.kind {
+                    EbpfEventKind::FileOpen => McpTelemetryEventKind::FileOpen,
+                    EbpfEventKind::SocketConnect => McpTelemetryEventKind::SocketConnect,
+                    EbpfEventKind::ProcessExec => McpTelemetryEventKind::ProcessExec,
+                };
+                helper_observations.push(McpRuntimeObservation {
+                    pid: ev.pid,
+                    kind,
+                    target: ev.detail,
+                    source: "ebpf".to_string(),
+                });
+            }
+        }
+
+        let report = tokio::task::spawn_blocking(move || -> Result<_, BroomieError> {
+            let sigs = AgentSignatures::load(&paths)?;
+            let thresholds = ClassifierThresholds {
+                runaway_cpu_percent: cfg.runaway_cpu_percent,
+                runaway_rss_bytes: cfg.runaway_rss_mb.saturating_mul(1024 * 1024),
+                min_runaway_age_secs: 60,
+            };
+            let snapshot = scan_agent_tree(inspector.as_ref(), &sigs, &thresholds)?;
+            let storage = super::open_storage_or_read_only(existing_storage, &db_path, &blocked)?;
+            let baselines = match storage.as_deref() {
+                Some(db) => db
+                    .list_mcp_baselines()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(baseline_record_to_pinned)
+                    .collect(),
+                None => Vec::new(),
+            };
+            let sec_report = audit_mcp_security(
+                &paths,
+                &McpSecurityAuditOptions {
+                    probe_live_schemas: false,
+                    project_roots: Vec::new(),
+                    baselines,
+                    ..Default::default()
+                },
+            );
+            let profiles = map_security_servers_to_firewall_profiles(&sec_report);
+            Ok(sample_mcp_firewall(
+                inspector.as_ref(),
+                &snapshot,
+                &profiles,
+                &helper_observations,
+                Some(&paths.home),
+            ))
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("sample mcp firewall join error: {e}")))??;
+
+        Self::emit(&events, CoreEvent::McpFirewallReady(Box::new(report))).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_build_causal_forensics_graph(
+        &self,
+        since_hours: i64,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        let cfg = self.read_config();
+        let paths = self.paths.clone();
+        let existing_storage = self.storage.clone();
+        let db_path = self.paths.broomie_telemetry_db();
+        let blocked = self.storage_newer_schema_blocked.clone();
+        let inspector = self.inspector.clone();
+        let sampler_arc = self.bandwidth_sampler.clone();
+
+        let graph = tokio::task::spawn_blocking(move || -> Result<_, BroomieError> {
+            let storage = super::open_storage_or_read_only(existing_storage, &db_path, &blocked)?;
+            let agent_tree = AgentSignatures::load(&paths).ok().and_then(|sigs| {
+                let thresholds = ClassifierThresholds {
+                    runaway_cpu_percent: cfg.runaway_cpu_percent,
+                    runaway_rss_bytes: cfg.runaway_rss_mb.saturating_mul(1024 * 1024),
+                    min_runaway_age_secs: 60,
+                };
+                scan_agent_tree(inspector.as_ref(), &sigs, &thresholds).ok()
+            });
+
+            let bandwidth = sampler_arc.lock().ok().map(|mut sampler| {
+                sampler.sample(inspector.as_ref(), cfg.enable_packet_bandwidth_probe)
+            });
+
+            build_causal_forensics_graph(
+                storage.as_deref(),
+                agent_tree.as_ref(),
+                bandwidth.as_ref(),
+                since_hours,
+            )
+            .map_err(BroomieError::from)
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("causal forensics join error: {e}")))??;
+
+        Self::emit(&events, CoreEvent::CausalForensicsReady(Box::new(graph))).await;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
@@ -890,6 +1157,8 @@ mod tests {
             nvme_critical_warning: None,
             nvme_available_spare: None,
             nvme_media_errors: None,
+            power_on_hours: None,
+            data_units_written_tb: None,
             reasons: Vec::new(),
             recommend_image_first: false,
         };

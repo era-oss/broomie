@@ -5,16 +5,20 @@ pub mod browser_extensions;
 pub mod btrfs;
 pub mod disk_snapshot;
 pub mod disk_tree;
+pub mod dropper_detect;
 pub mod duplicates;
 pub mod error;
 pub mod hygiene_deep;
 pub mod install_trace;
+pub mod malware_scan;
+pub mod mcp_security;
 pub mod media_dedupe;
 pub mod outdated;
 pub mod persistence;
 pub mod pkg_lens;
 pub mod privacy_audit;
 pub mod reflink;
+pub mod remote_ssh;
 pub mod secret_hygiene;
 pub mod space_lens;
 pub mod startup;
@@ -24,57 +28,98 @@ pub mod upgrade;
 
 pub use browser_extensions::{BrowserExtensionInfo, list_browser_extensions};
 pub use btrfs::{
-    BtrfsBalanceStatus, BtrfsMetadataAllocation, BtrfsMountEntry, BtrfsResizeSlack,
+    BtrfsBalanceStatus, BtrfsCompressionCodecStats, BtrfsCompsizeReport, BtrfsMetadataAllocation,
+    BtrfsMountEntry, BtrfsParsedFileExtent, BtrfsQgroupEntry, BtrfsResizeSlack,
     BtrfsSubvolumeEntry, BtrfsUsageMetrics, BtrfsUuidMount, BtrfsVolumeAudit, SnapperConfigSummary,
     SnapperSnapshotEntry, collect_btrfs_hidden_space_insights_from_audit,
     collect_live_btrfs_hidden_space_insights, collect_writable_btrfs_uuid_mounts,
-    collect_writable_btrfs_uuid_mounts_from_roots, format_btrfs_binary_bytes,
-    parse_btrfs_balance_status, parse_btrfs_subvolume_list_output, parse_btrfs_usage_bytes,
-    parse_mountinfo_btrfs_mounts, parse_snapper_config, parse_snapper_list_output,
-    probe_btrfs_resize_slack, probe_btrfs_resize_slack_from_roots, probe_btrfs_volume_audit,
+    collect_writable_btrfs_uuid_mounts_from_roots, decode_btrfs_compression_codec,
+    format_btrfs_binary_bytes, format_btrfs_qgroupid, parse_btrfs_balance_status,
+    parse_btrfs_file_extent_item, parse_btrfs_qgroup_info_item, parse_btrfs_qgroup_limit_item,
+    parse_btrfs_qgroup_show_output, parse_btrfs_subvolume_list_output, parse_btrfs_usage_bytes,
+    parse_compsize_output, parse_mountinfo_btrfs_mounts, parse_snapper_config,
+    parse_snapper_list_output, probe_btrfs_compsize, probe_btrfs_qgroups, probe_btrfs_resize_slack,
+    probe_btrfs_resize_slack_from_roots, probe_btrfs_volume_audit,
     probe_btrfs_volume_audit_from_roots, read_btrfs_metadata_allocation_at,
     read_snapper_configs_in, resolve_btrfs_sysfs_uuid_in,
 };
 pub use disk_snapshot::{
-    DiskPathDelta, DiskSnapshotDiff, NcduExportError, diff_disk_snapshots, export_ncdu_json,
+    BROOMIE_SNAP_MAGIC, BinarySnapshotFormat, DiskPathDelta, DiskSnapshotDiff,
+    MAX_BLOCK_UNCOMPRESSED_BYTES, MAX_NCDU_DEPTH, MAX_NCDU_NODES, NCDU_26_EX1_MAGIC,
+    NcduChildEntry, NcduDirRef, NcduExportError, NcduSnapshotSummary, OutOfCoreSnapshotReader,
+    detect_binary_snapshot_format, diff_disk_snapshots, export_broomie_snapshot,
+    export_ncdu_binary, export_ncdu_json, import_broomie_snapshot, import_ncdu_binary,
     import_ncdu_json,
 };
 #[cfg(target_os = "macos")]
 pub use disk_tree::query_apfs_clone_info;
 pub use disk_tree::{
     ApfsCloneInfo, ApfsCloneTracker, DiskScanProgress, DiskTreeCloudStats, DiskTreeNode,
-    HiddenSpaceInsight, LargeFileEntry, LargeOldFilter, MAX_IPC_DISK_TREE_NODES, MftRecordEntry,
-    NtfsBootSector, NtfsDataRun, build_disk_tree_from_mft_records, collect_hidden_space_insights,
-    compact_disk_tree_for_ipc, count_disk_tree_nodes, find_large_old_files, parse_mft_data_runs,
-    parse_mft_records_from_slice, parse_ntfs_boot_sector, scan_disk_tree,
-    scan_disk_tree_with_cloud_stats, scan_disk_tree_with_progress,
+    DiskTreeScanExtras, HiddenSpaceInsight, LargeFileEntry, LargeOldFilter,
+    MAX_IPC_DISK_TREE_NODES, MAX_UNREADABLE_PATHS, MftExtendedRecord, MftRecordEntry,
+    NodeProvenanceFlags, NtfsBootSector, NtfsDataRun, build_disk_tree_from_extended_mft_records,
+    build_disk_tree_from_extended_mft_slice, build_disk_tree_from_mft_records,
+    build_disk_tree_from_mft_records_with_max_depth, collect_hidden_space_insights,
+    compact_disk_tree_for_ipc, compute_firmlink_twin_set, count_disk_tree_nodes,
+    find_large_old_files, is_sparse_container_ext, is_sparse_file_entry,
+    merge_extended_mft_records, parse_extended_mft_records_from_slice, parse_mft_data_runs,
+    parse_mft_records_from_slice, parse_ntfs_boot_sector, resolve_mft_root_frn, scan_disk_tree,
+    scan_disk_tree_full, scan_disk_tree_with_cloud_stats, scan_disk_tree_with_progress,
 };
+pub use dropper_detect::{detect_shell_dropper, is_shell_dropper_command};
 pub use duplicates::{
     DuplicateGroup, DuplicateReport, HygieneScanReport, find_duplicates, find_empty_and_broken,
 };
 pub use error::AnalyzerError;
 pub use hygiene_deep::{
-    BadExtensionEntry, BrokenFileEntry, BrokenFilesReport, find_broken_and_mismatched_files,
+    BadExtensionEntry, BrokenFileEntry, BrokenFilesReport, CorruptedVideoEntry,
+    CorruptedVideoReport, ElfDebugInfo, FilenameSanitizeApplyResult, FilenameSanitizeCandidate,
+    FilenameSanitizeOptions, FilenameSanitizeOutcome, FilenameSanitizeReport,
+    MediaElfHygieneReport, NonStrippedElfEntry, NonStrippedElfReport, apply_filename_sanitization,
+    find_broken_and_mismatched_files, inspect_elf_debug_sections, plan_filename_sanitization,
+    sanitize_filename_str, scan_corrupted_videos, scan_corrupted_videos_and_elf,
+    scan_non_stripped_elf_binaries,
 };
 pub use install_trace::{
     InstallDiffReport, InstallSnapshot, TracedFileMeta, TracedPathEntry, capture_install_snapshot,
     default_install_trace_roots, diff_install_snapshots,
 };
+pub use malware_scan::{
+    PupFinding, PupFindingCategory, PupScanReport, PupSeverity, PupSignatureCatalog,
+    PupSignatureEntry, scan_local_pup_threats,
+};
+pub use mcp_security::{
+    McpBaselineStatus, McpCapabilityTag, McpFindingCategory, McpManifestInput, McpPinnedBaseline,
+    McpPoisoningRuleset, McpSecretMigrationResult, McpSecurityAuditOptions, McpSecurityFinding,
+    McpSecurityReport, McpSecuritySeverity, McpServerDiscovered, McpToolDescriptor,
+    ToxicDataFlowAlert, UnicodeStegoHit, audit_mcp_security, canonicalize_json_value,
+    classify_server_capabilities, compute_adjacent_lockfile_blake3, compute_entrypoint_blake3,
+    compute_manifest_schema_blake3, detect_unicode_steganography, discover_mcp_configs,
+    discover_skill_and_instruction_files, evaluate_toxic_data_flow_matrix,
+    extract_tool_descriptors, make_mcp_server_id, migrate_mcp_secrets_to_keychain,
+    probe_mcp_stdio_manifest, scan_manifest_for_poisoning, scan_text_for_poisoning,
+    validate_env_var_name,
+};
 pub use media_dedupe::{
-    CachedMediaHash, MediaDuplicateGroup, MediaDuplicateReport, MediaHashCache, MediaItem,
-    MediaKind, compute_audio_fingerprint, compute_audio_fingerprint_from_bytes,
-    compute_image_dhash, find_media_duplicates, hamming_distance,
+    BkTree, CachedMediaHash, DEFAULT_MEDIA_PATH_PRIORITY, MediaDiffBadge, MediaDuplicateGroup,
+    MediaDuplicateReport, MediaHashCache, MediaItem, MediaKind, SmartSelectStrategy,
+    build_ffmpeg_multiframe_vf, compute_acoustic_fingerprint_from_pcm, compute_audio_fingerprint,
+    compute_audio_fingerprint_from_bytes, compute_group_media_diff_badges, compute_image_dhash,
+    compute_media_diff_badges, decode_media_thumbnail, fft_radix2_in_place, find_media_duplicates,
+    hamming_distance, media_path_priority_rank, parse_exif_taken_at, read_jpeg_sof_dimensions,
+    select_media_similars, split_png_stream,
 };
 pub use outdated::{
-    GoBinaryModule, OutdatedPackage, OutdatedReport, SUPPORTED_UPGRADE_MANAGERS,
-    build_go_outdated_package, collect_outdated_packages, collect_outdated_packages_filtered,
-    parse_apt_upgradable, parse_brew_outdated_json, parse_bun_outdated, parse_cargo_install_update,
-    parse_choco_outdated, parse_composer_outdated_json, parse_deno_upgrade_dry_run,
-    parse_dnf_check_update, parse_flatpak_updates, parse_gem_outdated, parse_go_version_m,
-    parse_mas_outdated, parse_mise_outdated_json, parse_nix_env_dry_run, parse_npm_outdated_json,
-    parse_pacman_qu, parse_pip_outdated_json, parse_pipx_list_json, parse_pnpm_outdated_json,
-    parse_rustup_check, parse_scoop_status, parse_snap_refresh_list, parse_sparkle_info_plist,
-    parse_uv_outdated_json, parse_uv_tool_outdated, parse_winget_upgrade, parse_yarn_outdated,
+    GoBinaryModule, OutdatedPackage, OutdatedPackageMeta, OutdatedReport,
+    SUPPORTED_UPGRADE_MANAGERS, build_go_outdated_package, collect_outdated_packages,
+    collect_outdated_packages_filtered, collect_outdated_packages_with_meta, parse_apt_upgradable,
+    parse_brew_outdated_json, parse_bun_outdated, parse_cargo_install_update, parse_choco_outdated,
+    parse_composer_outdated_json, parse_deno_upgrade_dry_run, parse_dnf_check_update,
+    parse_flatpak_updates, parse_gem_outdated, parse_go_version_m, parse_mas_outdated,
+    parse_mise_outdated_json, parse_nix_env_dry_run, parse_npm_outdated_json, parse_pacman_qu,
+    parse_pip_outdated_json, parse_pipx_list_json, parse_pnpm_outdated_json, parse_rustup_check,
+    parse_scoop_status, parse_snap_refresh_list, parse_sparkle_info_plist, parse_uv_outdated_json,
+    parse_uv_tool_outdated, parse_winget_upgrade, parse_yarn_outdated,
 };
 pub use persistence::{
     PersistenceAuditOptions, PersistenceAuditReport, PersistenceCategory, PersistenceEntry,
@@ -86,8 +131,11 @@ pub use persistence::{
 };
 pub use pkg_lens::{
     PackageDiskBucket, PackageOwnershipReport, UnpackagedPathEntry,
-    classify_tree_package_ownership, inspect_package_disk_ownership, parse_dpkg_s_map,
-    parse_pacman_qql_map, parse_rpm_qal_map,
+    classify_special_linux_path_owner, classify_tree_package_ownership,
+    inspect_package_disk_ownership, normalize_usrmerge_path, parse_apk_files_map, parse_dpkg_s_map,
+    parse_flatpak_installed_ids, parse_flatpak_owner_from_path, parse_nix_owner_from_path,
+    parse_pacman_qql_map, parse_rpm_qal_map, parse_snap_installed_names,
+    parse_snap_owner_from_path, parse_xbps_files_map, parse_zypper_rpm_map,
 };
 pub use privacy_audit::{
     AppPermissionEntry, PermissionCategory, PrivacyPermissionsReport, audit_privacy_permissions,
@@ -95,38 +143,63 @@ pub use privacy_audit::{
     parse_windows_consent_store,
 };
 pub use reflink::{
-    DedupeAction, ZeroLossDedupeItemResult, ZeroLossDedupeReport, deduplicate_group_zero_loss,
-    query_file_physical_offset,
+    DedupeAction, WORKTREE_DEPENDENCY_DIR_NAMES, WorktreeReflinkClusterSummary,
+    WorktreeReflinkReport, ZeroLossDedupeItemResult, ZeroLossDedupeReport,
+    deduplicate_group_zero_loss, deduplicate_worktree_dependency_dirs,
+    deduplicate_worktree_dependency_dirs_live, is_sysfs_rotational_zero, plan_extent_dedupe_chunks,
+    query_file_physical_offset, resolve_git_common_dir,
+};
+pub use remote_ssh::{
+    MAX_REMOTE_SSH_STDOUT_BYTES, RemoteSshScanReport, RemoteSshTarget, SshCommandOutput,
+    SshCommandRunner, SystemSshRunner, parse_remote_ssh_listing, scan_remote_disk_ssh,
+    scan_remote_disk_ssh_with_runner,
 };
 pub use secret_hygiene::{
-    SecretFindingKind, SecretHygieneFinding, SecretHygieneReport, SecretSeverity,
-    audit_agent_config_content, audit_secret_hygiene, audit_secret_hygiene_with_roots,
-    redact_secret, scan_text_redacted_tokens,
+    LiveSecretVerificationResult, LiveVerificationStatus, MIN_GENERIC_SECRET_EFFICIENCY_SCORE,
+    SecretAuditOptions, SecretFilterExpr, SecretFindingKind, SecretHygieneAdvancedReport,
+    SecretHygieneFinding, SecretHygieneReport, SecretSeverity, WindowsWeakDaclEntry,
+    audit_agent_config_content, audit_secret_hygiene, audit_secret_hygiene_advanced,
+    audit_secret_hygiene_with_options, audit_secret_hygiene_with_roots, inspect_windows_dacl_bytes,
+    redact_secret, scan_text_redacted_tokens, token_efficiency_score, verify_live_secret_curl,
 };
 pub use space_lens::{
-    ApfsContainerAccounting, ApfsLocalSnapshotEntry, BasketAddOutcome, BasketItem, CollectorBasket,
-    DiskColorMode, FileAgeBucket, FileVisualCategory, VolumeSpaceBreakdown,
-    classify_file_age_bucket, classify_file_visual_category, inspect_volume_space_breakdown,
-    parse_df_pk_line, parse_diskutil_apfs_list, parse_tmutil_local_snapshots,
+    AgeMatrixCell, ApfsContainerAccounting, ApfsLocalSnapshotEntry, BasketAddOutcome, BasketItem,
+    CollectorBasket, DiskColorMode, DiskSizeBasis, ExtensionBreakdownEntry, FileAgeBucket,
+    FileVisualCategory, FlatFileEntry, HiddenSpaceReconciliation, MimeHistogramEntry, SunburstArc,
+    VolumeSpaceBreakdown, WorktreeReflinkDirSummary, WorktreeReflinkOverlay,
+    build_age_matrix_and_mime_histogram, build_flat_file_index, classify_file_age_bucket,
+    classify_file_visual_category, compute_sunburst_arcs, estimate_worktree_reflink_overlay,
+    inspect_volume_space_breakdown, inspect_volume_space_breakdown_from_scan, parse_df_pk_line,
+    parse_diskutil_apfs_list, parse_tmutil_local_snapshots, reconcile_volume_space,
 };
 pub use startup::{StartupBackend, StartupEntry, list_startup_entries, set_startup_enabled};
-pub use treemap::{NestedBarRow, TreemapRect, build_nested_bar_rows, compute_squarified_treemap};
+pub use treemap::{
+    NestedBarRow, NestedTreemapRect, TreemapRect, build_nested_bar_rows,
+    compute_squarified_treemap, compute_squarified_treemap_v3, dynamic_treemap_tile_cap,
+};
 pub use uninstaller::{
-    AppRemnant, AppSource, ConfigReference, InstalledApp, OrphanedAppEntry, RemnantConfidence,
-    RemnantKind, SilentUninstallPlan, WindowsEntryKind, WindowsUninstallEntry,
-    build_windows_reg_backup_command, find_app_factory_reset_remnants, find_app_leftovers,
-    find_app_remnants, find_forced_uninstall_remnants, find_orphaned_app_data,
-    find_orphaned_windows_entries, infer_windows_silent_uninstall_plan,
-    is_personal_user_data_remnant, is_system_app, is_system_scoped_path, list_installed_apps,
-    matches_bundle_id_dot_boundary, official_uninstaller_warning, parse_info_plist_strings_name,
-    parse_lsbom_paths, parse_windows_display_icon_path, parse_windows_silent_uninstall_plan,
-    parse_windows_uninstall_entries, resolve_linux_icon_in_roots, resolve_macos_bundle_icon_path,
-    scan_config_references, system_app_reason,
+    AppBlueprintCatalog, AppBlueprintEntry, AppRemnant, AppSource, BatchUninstallItem,
+    BatchUninstallItemResult, BatchUninstallQueuePlan, BatchUninstallReport, BatchUninstallStatus,
+    ConfigReference, InstalledApp, OrphanedAppEntry, RemnantConfidence, RemnantKind,
+    SilentUninstallPlan, WindowsEntryKind, WindowsUninstallEntry, build_windows_reg_backup_command,
+    classify_remnant_kind, execute_batch_uninstall_queue,
+    execute_batch_uninstall_queue_with_progress, expand_blueprint_template,
+    find_app_factory_reset_remnants, find_app_leftovers, find_app_remnants,
+    find_forced_uninstall_remnants, find_orphaned_app_data, find_orphaned_app_data_with_traces,
+    find_orphaned_windows_entries, find_orphaned_windows_entries_with_traces,
+    infer_windows_silent_uninstall_plan, is_personal_user_data_remnant, is_system_app,
+    is_system_scoped_path, list_installed_apps, matches_bundle_id_dot_boundary,
+    official_uninstaller_warning, parse_info_plist_strings_name, parse_lsbom_paths,
+    parse_windows_appx_json, parse_windows_display_icon_path, parse_windows_silent_uninstall_plan,
+    parse_windows_uninstall_entries, plan_batch_uninstall_queue, resolve_linux_icon_in_roots,
+    resolve_macos_bundle_icon_path, scan_config_references, system_app_reason,
 };
 pub use upgrade::{
-    BundlePackageChange, BundlePackageEntry, MachineBundle, MachineBundleDiff, SparkleAppInfo,
-    UniversalUpgradeCandidate, UpgradeDecision, UpgradePlan, UpgradePlanItem, UpgradePolicy,
-    build_upgrade_command_argv, build_upgrade_plan, diff_machine_bundles,
-    discover_sparkle_apps_in_dirs, export_machine_bundle, parse_sparkle_appcast_xml,
-    plan_universal_upgrades, validate_safe_package_name,
+    BundlePackageChange, BundlePackageEntry, MachineBundle, MachineBundleDiff, SemverUpgradeGroups,
+    SparkleAppInfo, UniversalUpgradeCandidate, UpgradeDecision, UpgradePlan, UpgradePlanItem,
+    UpgradePolicy, UpgradeSemverBucket, build_upgrade_command_argv, build_upgrade_plan,
+    classify_semver_upgrade, diff_machine_bundles, discover_sparkle_apps_in_dirs,
+    export_machine_bundle, group_upgrade_plan_by_semver, parse_sparkle_appcast_xml,
+    plan_universal_upgrade_with_meta, plan_universal_upgrades, validate_safe_package_name,
+    verify_machine_bundle_live,
 };

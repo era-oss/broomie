@@ -5,17 +5,20 @@ use broomie_core::monitor::{
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
+use ratatui::widgets::canvas::{Canvas, Line as CanvasLine};
 use ratatui::widgets::{Block, BorderType, Borders, Cell, Gauge, Paragraph, Row, Table, Wrap};
 
-use crate::app::{AppState, FocusPane, MonitorSubView, ProcessSort};
+use crate::app::{AppState, FocusPane, MonitorSubView, ProcessSort, clamp_index};
 use crate::components::widgets::{
-    LayoutTier, format_bytes, format_compact_bytes, format_health_grade_label, format_rate,
-    fractional_bar, glyphs, health_grade_style, render_inline_search_bar,
-    render_scrollable_paragraph, render_sparkline_card, render_subview_strip, truncate_display,
+    LayoutTier, compute_viewport_window, format_bytes, format_compact_bytes,
+    format_health_grade_label, format_rate, fractional_bar, glyphs, health_grade_style,
+    render_inline_search_bar, render_scrollable_paragraph, render_subview_strip,
+    render_windowed_table, truncate_display,
 };
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_fmt, tr_pick};
 use crate::theme::ThemePalette;
 
 /// Renders `[5] Monitor`: `80×24`-safe vertical layout with multi-column CPU core meters,
@@ -27,52 +30,119 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     }
 
     let palette = state.palette();
-    let show_subview_strip = state.monitor_subview != MonitorSubView::Overview || area.height >= 26;
+    let show_subview_strip = state.monitor_subview != MonitorSubView::Overview || area.height >= 12;
     let body_area = if show_subview_strip {
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(3)])
             .split(area);
-        let (lbl_overview, lbl_bw, lbl_sensors, lbl_boot) = if area.width >= 115 {
-            (
-                match state.language {
-                    Language::En => "Overview",
-                    Language::Vi => "Tổng quan",
-                },
-                tr(state.language, "telemetry.bandwidth.title"),
-                tr(state.language, "telemetry.sensors.title"),
-                tr(state.language, "telemetry.boot.title"),
-            )
-        } else {
-            match state.language {
-                Language::En => ("Overview", "Bandwidth", "Sensors", "Boot Gantt"),
-                Language::Vi => ("Tổng quan", "Băng thông", "Cảm biến", "Khởi động"),
-            }
-        };
-        let sub_labels = [lbl_overview, lbl_bw, lbl_sensors, lbl_boot];
+        let (lbl_overview, lbl_bw, lbl_sensors, lbl_boot, lbl_net_intel, lbl_triggers, lbl_radar) =
+            if area.width >= 150 {
+                (
+                    tr_pick(state.language, "Overview", "Tổng quan"),
+                    tr(state.language, "telemetry.bandwidth.title"),
+                    tr(state.language, "telemetry.sensors.title"),
+                    tr(state.language, "telemetry.boot.title"),
+                    tr(state.language, "net_tm.title"),
+                    tr(state.language, "triggers.tab_label"),
+                    tr(state.language, "tab.junk_radar"),
+                )
+            } else {
+                (
+                    tr_pick(state.language, "Overview", "Tổng quan"),
+                    tr_pick(state.language, "Bandwidth", "Băng thông"),
+                    tr_pick(state.language, "Sensors", "Cảm biến"),
+                    tr_pick(state.language, "Boot", "Khởi động"),
+                    tr_pick(state.language, "Net", "Mạng"),
+                    tr(state.language, "triggers.tab_label"),
+                    tr(state.language, "tab.short.junk_radar"),
+                )
+            };
+        let sub_labels = [
+            lbl_overview,
+            lbl_bw,
+            lbl_sensors,
+            lbl_boot,
+            lbl_net_intel,
+            lbl_triggers,
+            lbl_radar,
+        ];
         let active_idx = match state.monitor_subview {
             MonitorSubView::Overview => 0,
             MonitorSubView::Bandwidth => 1,
             MonitorSubView::Sensors => 2,
             MonitorSubView::Boot => 3,
+            MonitorSubView::NetworkIntel => 4,
+            MonitorSubView::TriggersLocks => 5,
+            MonitorSubView::JunkRadar => 6,
         };
-        let right_badge = match state.monitor_subview {
-            MonitorSubView::Bandwidth => state.process_bandwidth.as_ref().map(|bw| {
-                let mode_lbl = match bw.capture_mode {
-                    BandwidthCaptureMode::KernelZeroDriver => {
-                        tr(state.language, "telemetry.bandwidth.zero_driver")
+        let right_badge = if state.monitor_preset_mode {
+            Some(Span::styled(
+                format!(" {} ", tr(state.language, "monitor.preset_mode_banner")),
+                palette.pill_warning_style(),
+            ))
+        } else {
+            match state.monitor_subview {
+                MonitorSubView::Overview => {
+                    let mode_lbl = if state.monitor_app_groups_mode {
+                        tr(state.language, "app_group.view_apps")
+                    } else {
+                        tr(state.language, "app_group.view_processes")
+                    };
+                    Some(Span::styled(
+                        format!(" #{} · {mode_lbl} ", state.active_monitor_preset),
+                        palette.pill_secondary_style(),
+                    ))
+                }
+                MonitorSubView::Bandwidth => state.process_bandwidth.as_ref().map(|bw| {
+                    let mode_lbl = match bw.capture_mode {
+                        BandwidthCaptureMode::KernelZeroDriver => {
+                            tr(state.language, "telemetry.bandwidth.zero_driver")
+                        }
+                        BandwidthCaptureMode::LinuxPacketCapNetRaw => {
+                            tr(state.language, "telemetry.bandwidth.cap_net_raw")
+                        }
+                        BandwidthCaptureMode::Unavailable => {
+                            tr_pick(state.language, "Unavailable", "Không khả dụng")
+                        }
+                    };
+                    Span::styled(format!(" {mode_lbl} "), palette.pill_secondary_style())
+                }),
+                MonitorSubView::NetworkIntel => {
+                    if state.config.network_silent_mode {
+                        Some(Span::styled(
+                            format!(" {} ", tr(state.language, "anomalies.suppressed_badge")),
+                            palette.pill_warning_style(),
+                        ))
+                    } else {
+                        None
                     }
-                    BandwidthCaptureMode::LinuxPacketCapNetRaw => {
-                        tr(state.language, "telemetry.bandwidth.cap_net_raw")
-                    }
-                    BandwidthCaptureMode::Unavailable => match state.language {
-                        Language::En => "Unavailable",
-                        Language::Vi => "Không khả dụng",
-                    },
-                };
-                Span::styled(format!(" {mode_lbl} "), palette.pill_secondary_style())
-            }),
-            _ => None,
+                }
+                MonitorSubView::TriggersLocks => {
+                    let badge = if state.config.probalance_policy.enabled {
+                        let cnt = state
+                            .last_probalance_report
+                            .as_ref()
+                            .map_or(0, |r| r.outcomes.len());
+                        tr_fmt(
+                            state.language,
+                            "probalance.status_active",
+                            &[("count", &cnt.to_string())],
+                        )
+                    } else {
+                        tr(state.language, "probalance.status_off").to_string()
+                    };
+                    Some(Span::styled(
+                        format!(" {badge} "),
+                        if state.config.probalance_policy.enabled {
+                            palette.pill_success_style()
+                        } else {
+                            palette.pill_secondary_style()
+                        },
+                    ))
+                }
+                _ => None,
+            }
         };
         let mut subview_areas = std::mem::take(&mut state.subview_bar_areas);
         render_subview_strip(
@@ -95,6 +165,9 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         MonitorSubView::Bandwidth => render_bandwidth_view(frame, body_area, state),
         MonitorSubView::Sensors => render_sensors_view(frame, body_area, state),
         MonitorSubView::Boot => render_boot_view(frame, body_area, state),
+        MonitorSubView::NetworkIntel => render_network_intel_view(frame, body_area, state),
+        MonitorSubView::TriggersLocks => render_triggers_locks_view(frame, body_area, state),
+        MonitorSubView::JunkRadar => crate::views::junk_radar::render(frame, body_area, state),
     }
 }
 
@@ -194,21 +267,23 @@ fn render_overview(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             .direction(Direction::Vertical)
             .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
             .split(mid_cols[0]);
-        render_sparkline_card(
+        render_braille_history_card(
             frame,
             net_split[0],
             &format!("{} RX ↓", tr(state.language, "monitor.network")),
             &net_rx_label,
             &state.net_rx_history,
+            None,
             palette.accent_secondary,
             &palette,
         );
-        render_sparkline_card(
+        render_braille_history_card(
             frame,
             net_split[1],
             &format!("{} TX ↑", tr(state.language, "monitor.network")),
             &net_tx_label,
             &state.net_tx_history,
+            None,
             palette.info,
             &palette,
         );
@@ -217,21 +292,23 @@ fn render_overview(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
             .split(mid_cols[0]);
-        render_sparkline_card(
+        render_braille_history_card(
             frame,
             net_cols[0],
             "RX ↓",
             &net_rx_label,
             &state.net_rx_history,
+            None,
             palette.accent_secondary,
             &palette,
         );
-        render_sparkline_card(
+        render_braille_history_card(
             frame,
             net_cols[1],
             "TX ↑",
             &net_tx_label,
             &state.net_tx_history,
+            None,
             palette.info,
             &palette,
         );
@@ -239,7 +316,7 @@ fn render_overview(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
 
     render_disk_io_panel(frame, mid_cols[1], state);
 
-    // Bottom: Scrollable & Sortable Top Processes Table (+ Top Networked Processes when space permits)
+    // Bottom: Scrollable & Sortable Top Processes (or Aggregated Apps) + Top Networked Processes
     let show_net_procs = state.last_layout_tier.shows_inspector()
         && (bot_area.width >= 115 || bot_area.height >= 11);
     if show_net_procs {
@@ -248,7 +325,11 @@ fn render_overview(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
                 .split(bot_area);
-            render_top_processes(frame, bot_cols[0], state);
+            if state.monitor_app_groups_mode {
+                render_aggregated_apps(frame, bot_cols[0], state);
+            } else {
+                render_top_processes(frame, bot_cols[0], state);
+            }
             render_networked_processes(frame, bot_cols[1], state);
         } else {
             let net_h = if bot_area.height >= 15 { 7u16 } else { 5u16 };
@@ -256,9 +337,15 @@ fn render_overview(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Min(6), Constraint::Length(net_h)])
                 .split(bot_area);
-            render_top_processes(frame, bot_rows[0], state);
+            if state.monitor_app_groups_mode {
+                render_aggregated_apps(frame, bot_rows[0], state);
+            } else {
+                render_top_processes(frame, bot_rows[0], state);
+            }
             render_networked_processes(frame, bot_rows[1], state);
         }
+    } else if state.monitor_app_groups_mode {
+        render_aggregated_apps(frame, bot_area, state);
     } else {
         render_top_processes(frame, bot_area, state);
     }
@@ -271,10 +358,7 @@ fn render_health_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let palette = state.palette();
     let mut spans = Vec::new();
     if state.resources.is_some() {
-        let live_lbl = match state.language {
-            Language::En => " ● LIVE ",
-            Language::Vi => " ● TRỰC TIẾP ",
-        };
+        let live_lbl = tr_pick(state.language, " ● LIVE ", " ● TRỰC TIẾP ");
         spans.push(Span::styled(live_lbl, palette.pill_success_style()));
         spans.push(Span::raw(" "));
     }
@@ -289,7 +373,36 @@ fn render_health_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             format!("{}/100 ({grade_lbl})", health.score),
             h_style,
         ));
-        if let Some(failing) = state
+        if let Some((dev, _prev, new_grade, _reasons)) = state.smart_transition_alerts.last() {
+            let g = glyphs(state.icon_set);
+            let grade_lbl = match new_grade {
+                SmartHealthGrade::Healthy => tr(state.language, "smart.healthy"),
+                SmartHealthGrade::Warning => tr(state.language, "smart.warning"),
+                SmartHealthGrade::Failing => tr(state.language, "smart.failing"),
+                SmartHealthGrade::Unknown => tr(state.language, "monitor.smart_unknown"),
+            };
+            spans.push(Span::styled("  │  ", palette.subtle_border_style()));
+            let used_w: usize = spans.iter().map(Span::width).sum();
+            let avail = (area.width as usize).saturating_sub(used_w + 1);
+            let alert = truncate_display(
+                &format!(
+                    "{} {} [G]",
+                    g.warn,
+                    tr_fmt(
+                        state.language,
+                        "evac.alert_banner",
+                        &[("device", dev), ("grade", grade_lbl)],
+                    )
+                ),
+                avail,
+            );
+            spans.push(Span::styled(
+                alert,
+                Style::default()
+                    .fg(palette.danger)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else if let Some(failing) = state
             .predictive_smart_reports
             .iter()
             .find(|r| r.grade == SmartHealthGrade::Failing || r.recommend_image_first)
@@ -353,10 +466,7 @@ fn render_health_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 
 fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let palette = state.palette();
-    let cores_unit = match state.language {
-        Language::En => "cores",
-        Language::Vi => "nhân",
-    };
+    let cores_unit = tr_pick(state.language, "cores", "nhân");
     let title = state
         .resources
         .as_ref()
@@ -391,6 +501,16 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         return;
     };
 
+    let (inner, braille_cpu_area) = if inner.height >= 4 {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(2), Constraint::Length(2)])
+            .split(inner);
+        (split[0], Some(split[1]))
+    } else {
+        (inner, None)
+    };
+
     if res.cpu_per_core.is_empty() {
         frame.render_widget(
             Paragraph::new(format!(
@@ -401,6 +521,15 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             .style(Style::default().fg(palette.accent)),
             inner,
         );
+        if let Some(graph_area) = braille_cpu_area {
+            render_braille_canvas(
+                frame,
+                graph_area,
+                &state.cpu_history,
+                Some(100.0),
+                palette.accent,
+            );
+        }
         return;
     }
 
@@ -527,6 +656,15 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
+    if let Some(graph_area) = braille_cpu_area {
+        render_braille_canvas(
+            frame,
+            graph_area,
+            &state.cpu_history,
+            Some(100.0),
+            palette.accent,
+        );
+    }
 }
 
 fn render_mem_temp_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
@@ -661,12 +799,41 @@ fn render_mem_temp_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         {
             sensor_lines.push(format_battery_line(bat, state.language, &palette));
         }
-        frame.render_widget(
-            Paragraph::new(sensor_lines)
-                .wrap(Wrap { trim: true })
-                .style(palette.base_style()),
-            chunks[2],
-        );
+        let inner_w = chunks[2].width.max(1);
+        let text_rows: u16 = sensor_lines
+            .iter()
+            .map(|l| {
+                let w = l.width() as u16;
+                w.max(1).div_ceil(inner_w)
+            })
+            .sum::<u16>()
+            .clamp(1, chunks[2].height);
+        if chunks[2].height > text_rows {
+            let split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(text_rows), Constraint::Min(1)])
+                .split(chunks[2]);
+            frame.render_widget(
+                Paragraph::new(sensor_lines)
+                    .wrap(Wrap { trim: true })
+                    .style(palette.base_style()),
+                split[0],
+            );
+            render_braille_canvas(
+                frame,
+                split[1],
+                &state.mem_history,
+                Some(100.0),
+                palette.info,
+            );
+        } else {
+            frame.render_widget(
+                Paragraph::new(sensor_lines)
+                    .wrap(Wrap { trim: true })
+                    .style(palette.base_style()),
+                chunks[2],
+            );
+        }
     }
 }
 
@@ -1147,6 +1314,31 @@ fn render_compact_hw_net_detail(frame: &mut Frame<'_>, area: Rect, state: &mut A
                 palette.muted_style(),
             )));
         }
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "bluetooth.batteries_title"),
+            palette.title_style(),
+        )));
+        if hw.bluetooth_batteries.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!("  {}", tr(state.language, "bluetooth.empty")),
+                palette.muted_style(),
+            )));
+        } else {
+            for bt in &hw.bluetooth_batteries {
+                let pct = bt
+                    .battery_percent
+                    .map(|p| format!("{p}%"))
+                    .unwrap_or_else(|| "—".to_string());
+                let chg = match bt.charging {
+                    Some(true) => " ⚡",
+                    _ => "",
+                };
+                lines.push(Line::from(format!(
+                    "  {} ({}) · {pct}{chg}",
+                    bt.name, bt.kind
+                )));
+            }
+        }
     } else {
         lines.push(Line::from(Span::styled(
             tr(state.language, "monitor.no_battery"),
@@ -1345,6 +1537,9 @@ fn render_compact_hw_net_detail(frame: &mut Frame<'_>, area: Rect, state: &mut A
         }
     }
 
+    append_energy_impact_lines(&mut lines, state, &palette);
+    append_smart_story_and_homelab_lines(&mut lines, state, &palette);
+
     let max_scroll =
         render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
     state.inspector_max_scroll = Some(max_scroll);
@@ -1408,8 +1603,27 @@ fn render_top_processes(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
         inner
     };
 
-    let rows: Vec<Row<'_>> = procs
-        .into_iter()
+    let (list_body_rect, start, end, selected_opt) = if row_count == 0 {
+        (Rect::default(), 0, 0, None)
+    } else {
+        let body_area = Rect::new(
+            table_area.x,
+            table_area.y.saturating_add(1),
+            table_area.width,
+            table_area.height.saturating_sub(1),
+        );
+        let selected_idx = state.monitor_selected.min(row_count - 1);
+        let (s, e) = compute_viewport_window(
+            Some(selected_idx),
+            state.monitor_table_state.offset(),
+            body_area.height as usize,
+            row_count,
+        );
+        (body_area, s, e, Some(selected_idx))
+    };
+
+    let rows: Vec<Row<'_>> = procs[start..end]
+        .iter()
         .map(|p| {
             let cpu_style = if p.cpu_percent >= 80.0 {
                 Style::default()
@@ -1420,30 +1634,25 @@ fn render_top_processes(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
             } else {
                 Style::default().fg(palette.fg)
             };
+            let pwr_suffix = p
+                .energy_impact_score
+                .map(|s| format!(" · {s:.1}"))
+                .unwrap_or_default();
             Row::new(vec![
                 Cell::from(p.pid.to_string()),
                 Cell::from(p.name.clone()),
-                Cell::from(Span::styled(format!("{:.1}%", p.cpu_percent), cpu_style)),
+                Cell::from(Span::styled(
+                    format!("{:.1}%{pwr_suffix}", p.cpu_percent),
+                    cpu_style,
+                )),
                 Cell::from(format_bytes(p.mem_bytes)),
                 Cell::from(format_rate(p.disk_write_bytes_per_sec)),
             ])
         })
         .collect();
-
-    let mut table_state = std::mem::take(&mut state.monitor_table_state);
-    if rows.is_empty() {
-        state.list_body_area = Rect::default();
-        table_state.select(None);
-    } else {
-        state.list_body_area = Rect::new(
-            table_area.x,
-            table_area.y.saturating_add(1),
-            table_area.width,
-            table_area.height.saturating_sub(1),
-        );
-        let selected_idx = state.monitor_selected.min(rows.len() - 1);
-        table_state.select(Some(selected_idx));
-    }
+    let materialized_count = rows.len();
+    drop(procs);
+    state.list_body_area = list_body_rect;
 
     let active_hdr_style = Style::default()
         .fg(palette.accent)
@@ -1490,7 +1699,16 @@ fn render_top_processes(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");
 
-    frame.render_stateful_widget(table, table_area, &mut table_state);
+    let mut table_state = std::mem::take(&mut state.monitor_table_state);
+    render_windowed_table(
+        frame,
+        table_area,
+        table,
+        materialized_count,
+        start,
+        selected_opt,
+        &mut table_state,
+    );
     state.monitor_table_state = table_state;
 }
 
@@ -1528,10 +1746,7 @@ fn render_bandwidth_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
             BandwidthCaptureMode::LinuxPacketCapNetRaw => {
                 tr(lang, "telemetry.bandwidth.cap_net_raw")
             }
-            BandwidthCaptureMode::Unavailable => match lang {
-                Language::En => "Unavailable",
-                Language::Vi => "Không khả dụng",
-            },
+            BandwidthCaptureMode::Unavailable => tr_pick(lang, "Unavailable", "Không khả dụng"),
         })
         .unwrap_or("—");
     let total_str = state
@@ -1625,7 +1840,20 @@ fn render_bandwidth_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
                 body_area,
             );
         } else {
-            let rows: Vec<Row<'_>> = procs
+            let list_body_rect = Rect::new(
+                body_area.x,
+                body_area.y.saturating_add(1),
+                body_area.width,
+                body_area.height.saturating_sub(1),
+            );
+            let selected = state.bandwidth_selected.min(row_count - 1);
+            let (start, end) = compute_viewport_window(
+                Some(selected),
+                state.monitor_bandwidth_table_state.offset(),
+                list_body_rect.height as usize,
+                row_count,
+            );
+            let rows: Vec<Row<'_>> = procs[start..end]
                 .iter()
                 .map(|p| {
                     Row::new(vec![
@@ -1637,17 +1865,10 @@ fn render_bandwidth_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
                     ])
                 })
                 .collect();
+            let materialized_count = rows.len();
             drop(procs);
+            state.list_body_area = list_body_rect;
 
-            state.list_body_area = Rect::new(
-                body_area.x,
-                body_area.y.saturating_add(1),
-                body_area.width,
-                body_area.height.saturating_sub(1),
-            );
-            let selected = state.bandwidth_selected.min(row_count - 1);
-            let mut ts = std::mem::take(&mut state.monitor_bandwidth_table_state);
-            ts.select(Some(selected));
             let table = Table::new(
                 rows,
                 [
@@ -1670,7 +1891,16 @@ fn render_bandwidth_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
             )
             .row_highlight_style(palette.highlight_style())
             .highlight_symbol("▶ ");
-            frame.render_stateful_widget(table, body_area, &mut ts);
+            let mut ts = std::mem::take(&mut state.monitor_bandwidth_table_state);
+            render_windowed_table(
+                frame,
+                body_area,
+                table,
+                materialized_count,
+                start,
+                Some(selected),
+                &mut ts,
+            );
             state.monitor_bandwidth_table_state = ts;
         }
     } else {
@@ -1723,6 +1953,17 @@ fn render_bandwidth_hosts_panel(
     }
 
     if let Some(bw) = &state.process_bandwidth {
+        let mode_lbl = match bw.capture_mode {
+            BandwidthCaptureMode::KernelZeroDriver => tr(lang, "telemetry.bandwidth.zero_driver"),
+            BandwidthCaptureMode::LinuxPacketCapNetRaw => {
+                tr(lang, "telemetry.bandwidth.cap_net_raw")
+            }
+            BandwidthCaptureMode::Unavailable => tr_pick(lang, "Unavailable", "Không khả dụng"),
+        };
+        lines.push(Line::from(Span::styled(
+            format!(" {mode_lbl} "),
+            palette.pill_secondary_style(),
+        )));
         let procs = state.filtered_bandwidth_processes();
         if let Some(proc_entry) = procs
             .get(state.bandwidth_selected.min(procs.len().saturating_sub(1)))
@@ -1732,27 +1973,31 @@ fn render_bandwidth_hosts_panel(
                 format!("{} (PID {})", proc_entry.process_name, proc_entry.pid),
                 palette.title_style(),
             )));
-            lines.push(Line::from(format!(
-                "Total: ↓{} ↑{} · {} sockets",
-                format_bytes(proc_entry.rx_bytes_total),
-                format_bytes(proc_entry.tx_bytes_total),
-                proc_entry.active_sockets
+            lines.push(Line::from(tr_fmt(
+                lang,
+                "tui.monitor.bw_total",
+                &[
+                    ("rx", &format_bytes(proc_entry.rx_bytes_total)),
+                    ("tx", &format_bytes(proc_entry.tx_bytes_total)),
+                    ("sockets", &proc_entry.active_sockets.to_string()),
+                ],
             )));
             for h in &proc_entry.top_hosts {
                 let port = h.remote_port.map(|p| format!(":{p}")).unwrap_or_default();
                 lines.push(Line::from(format!(
-                    "  • {}{port}  ↓{} ↑{} ({} conn)",
+                    "  • {}{port}  ↓{} ↑{} ({} {})",
                     h.remote_host,
                     format_rate(h.rx_bytes_per_sec as f64),
                     format_rate(h.tx_bytes_per_sec as f64),
-                    h.connections
+                    h.connections,
+                    tr(lang, "tui.monitor.bw_conn"),
                 )));
             }
             lines.push(Line::from(""));
         }
         if !bw.top_remote_hosts.is_empty() {
             lines.push(Line::from(Span::styled(
-                "Top Remote Hosts",
+                tr(lang, "monitor.top_remote_hosts"),
                 Style::default()
                     .fg(palette.accent_secondary)
                     .add_modifier(Modifier::BOLD),
@@ -1862,13 +2107,29 @@ fn render_sensors_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
                 pwr.push(format!("Pkg {w:.1}W"));
             }
             if !pwr.is_empty() {
-                lines.push(Line::from(format!("  Power: {}", pwr.join(" · "))));
+                lines.push(Line::from(format!(
+                    "  {}: {}",
+                    tr(lang, "tui.monitor.power"),
+                    pwr.join(" · ")
+                )));
             }
             if apple.memory_pressure_level.is_some() || apple.memory_free_percent.is_some() {
                 lines.push(Line::from(format!(
-                    "  Memory Pressure: {} ({:.0}% free)",
-                    apple.memory_pressure_level.as_deref().unwrap_or("—"),
-                    apple.memory_free_percent.unwrap_or(0.0)
+                    "  {}",
+                    tr_fmt(
+                        lang,
+                        "tui.monitor.mem_pressure_fmt",
+                        &[
+                            (
+                                "level",
+                                apple.memory_pressure_level.as_deref().unwrap_or("—"),
+                            ),
+                            (
+                                "free",
+                                &format!("{:.0}", apple.memory_free_percent.unwrap_or(0.0)),
+                            ),
+                        ],
+                    )
                 )));
             }
             for tz in &apple.thermal_zones {
@@ -1916,8 +2177,10 @@ fn render_sensors_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
                     .map(|t| format!(" · {t:.1}°C"))
                     .unwrap_or_default();
                 lines.push(Line::from(format!(
-                    "  {} ({}) — Busy: {busy} · VRAM: {vram}{temp}",
-                    gpu.card, gpu.vendor
+                    "  {} ({}) — {}: {busy} · VRAM: {vram}{temp}",
+                    gpu.card,
+                    gpu.vendor,
+                    tr(lang, "tui.monitor.busy_label"),
                 )));
             }
         }
@@ -1932,6 +2195,45 @@ fn render_sensors_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
                 format_bytes(pg.gtt_bytes)
             )));
         }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            tr(lang, "npu.title"),
+            palette.title_style(),
+        )));
+        if let Some(npu) = snap.npu.as_ref().filter(|n| n.available) {
+            let vendor = npu.vendor.as_deref().unwrap_or("—");
+            let model = npu.model.as_deref().unwrap_or("—");
+            let driver = npu.driver.as_deref().unwrap_or("—");
+            let util = npu
+                .utilization_percent
+                .map(|u| format!("{u:.1}%"))
+                .unwrap_or_else(|| "—".to_string());
+            let power = npu
+                .power_watts
+                .map(|p| format!("{p:.1} W"))
+                .unwrap_or_else(|| "—".to_string());
+            let mem = npu
+                .memory_used_bytes
+                .map(format_bytes)
+                .unwrap_or_else(|| "—".to_string());
+            lines.push(Line::from(format!(
+                "  {}: {vendor} · {}: {model} · {}: {driver}",
+                tr(lang, "npu.vendor"),
+                tr(lang, "npu.model"),
+                tr(lang, "npu.driver")
+            )));
+            lines.push(Line::from(format!(
+                "  {}: {util} · {}: {power} · {}: {mem}",
+                tr(lang, "npu.utilization"),
+                tr(lang, "npu.power"),
+                tr(lang, "npu.memory")
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                format!("  {}", tr(lang, "npu.unavailable")),
+                palette.muted_style(),
+            )));
+        }
         for note in &snap.notes {
             lines.push(Line::from(Span::styled(
                 format!("• {note}"),
@@ -1944,6 +2246,10 @@ fn render_sensors_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
             palette.muted_style(),
         )));
     }
+
+    append_bluetooth_batteries_lines(&mut lines, state, &palette);
+    append_energy_impact_lines(&mut lines, state, &palette);
+    append_smart_story_and_homelab_lines(&mut lines, state, &palette);
 
     let max_scroll =
         render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
@@ -2094,4 +2400,904 @@ fn render_boot_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let max_scroll =
         render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
     state.inspector_max_scroll = Some(max_scroll);
+}
+
+fn render_braille_canvas(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    history: &[u64],
+    fixed_max_y: Option<f64>,
+    line_color: Color,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let samples: Vec<f64> = if history.is_empty() {
+        vec![0.0, 0.0]
+    } else if history.len() == 1 {
+        vec![history[0] as f64, history[0] as f64]
+    } else {
+        history.iter().map(|&v| v as f64).collect()
+    };
+    let max_y =
+        fixed_max_y.unwrap_or_else(|| samples.iter().copied().fold(1.0f64, f64::max).max(1.0));
+    let max_x = (samples.len().saturating_sub(1)).max(1) as f64;
+    let canvas = Canvas::default()
+        .marker(Marker::Braille)
+        .x_bounds([0.0, max_x])
+        .y_bounds([0.0, max_y])
+        .paint(|ctx| {
+            for (idx, win) in samples.windows(2).enumerate() {
+                ctx.draw(&CanvasLine {
+                    x1: idx as f64,
+                    y1: win[0].clamp(0.0, max_y),
+                    x2: (idx + 1) as f64,
+                    y2: win[1].clamp(0.0, max_y),
+                    color: line_color,
+                });
+            }
+        });
+    frame.render_widget(canvas, area);
+}
+
+fn render_braille_history_card(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    title: &str,
+    subtitle: &str,
+    history: &[u64],
+    fixed_max_y: Option<f64>,
+    line_color: Color,
+    palette: &ThemePalette,
+) {
+    if area.width < 4 || area.height < 3 {
+        return;
+    }
+    let full_title = format!(" {title}: {subtitle} ");
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(palette.border_style())
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            truncate_display(&full_title, area.width.saturating_sub(2) as usize),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    render_braille_canvas(frame, inner, history, fixed_max_y, line_color);
+}
+
+fn render_aggregated_apps(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let lang = state.language;
+    let searching = state.search_active || !state.search_input.value().is_empty();
+    let apps = state.filtered_aggregated_apps();
+    let total_count = state.aggregated_apps.len();
+    let row_count = apps.len();
+
+    let title = format!(
+        " {} ({row_count}) · [g] {} · [b] {} ",
+        tr(lang, "app_group.view_apps"),
+        tr(lang, "app_group.view_processes"),
+        tr(lang, "app_group.toggle_bg_services"),
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(palette.focused_border_style())
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(title, palette.title_style())));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    let table_area = if searching && inner.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        render_inline_search_bar(
+            frame,
+            chunks[0],
+            state.search_input.value(),
+            state.search_active,
+            row_count,
+            total_count,
+            state.icon_set,
+            lang,
+            &palette,
+        );
+        chunks[1]
+    } else {
+        inner
+    };
+
+    if apps.is_empty() {
+        state.list_body_area = Rect::default();
+        state.monitor_apps_table_state.select(None);
+        frame.render_widget(
+            Paragraph::new(tr(lang, "app_group.empty")).style(palette.muted_style()),
+            table_area,
+        );
+        return;
+    }
+
+    let selected = clamp_index(state.aggregated_apps_selected, row_count);
+    let list_body_rect = Rect::new(
+        table_area.x,
+        table_area.y.saturating_add(1),
+        table_area.width,
+        table_area.height.saturating_sub(1),
+    );
+    let (start, end) = compute_viewport_window(
+        Some(selected),
+        state.monitor_apps_table_state.offset(),
+        list_body_rect.height as usize,
+        row_count,
+    );
+    let rows: Vec<Row<'_>> = apps[start..end]
+        .iter()
+        .map(|g| {
+            let badge = if g.is_background_service {
+                tr(lang, "app_group.badge_bg_service")
+            } else {
+                tr(lang, "app_group.badge_app")
+            };
+            Row::new(vec![
+                Cell::from(g.display_name.clone()),
+                Cell::from(badge.to_string()),
+                Cell::from(g.process_count.to_string()),
+                Cell::from(format!("{:.1}%", g.total_cpu_percent)),
+                Cell::from(format_bytes(g.total_memory_bytes)),
+                Cell::from(format!(
+                    "↓{} ↑{}",
+                    format_compact_bytes(g.total_net_rx_bytes_per_sec),
+                    format_compact_bytes(g.total_net_tx_bytes_per_sec)
+                )),
+            ])
+        })
+        .collect();
+    let materialized_count = rows.len();
+    drop(apps);
+    state.list_body_area = list_body_rect;
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Min(18),
+            Constraint::Length(14),
+            Constraint::Length(5),
+            Constraint::Length(7),
+            Constraint::Length(9),
+            Constraint::Length(13),
+        ],
+    )
+    .header(
+        Row::new(vec![
+            tr(lang, "app_group.view_apps"),
+            tr(lang, "monitor.col_process"),
+            tr(lang, "tui.monitor.col_procs"),
+            "CPU%",
+            "RAM",
+            tr(lang, "tui.monitor.col_net"),
+        ])
+        .style(palette.title_style()),
+    )
+    .row_highlight_style(palette.highlight_style())
+    .highlight_symbol("▶ ");
+    let mut ts = std::mem::take(&mut state.monitor_apps_table_state);
+    render_windowed_table(
+        frame,
+        table_area,
+        table,
+        materialized_count,
+        start,
+        Some(selected),
+        &mut ts,
+    );
+    state.monitor_apps_table_state = ts;
+}
+
+fn render_network_intel_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    state.list_body_area = Rect::default();
+    let palette = state.palette();
+    let lang = state.language;
+    let cols = if area.width >= 96 {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .split(area)
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .split(area)
+    };
+
+    let tm_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(palette.focused_border_style())
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(lang, "net_tm.title")),
+            palette.title_style(),
+        )));
+    let tm_inner = tm_block.inner(cols[0]);
+    frame.render_widget(tm_block, cols[0]);
+    if tm_inner.width > 0 && tm_inner.height > 0 {
+        let mut lines = vec![
+            Line::from(Span::styled(
+                tr(lang, "net_tm.subtitle"),
+                palette.muted_style(),
+            )),
+            Line::from(tr_fmt(
+                lang,
+                "tui.monitor.window_hours",
+                &[("hours", &state.network_timeline_hours.to_string())],
+            )),
+        ];
+        if let Some(tm) = &state.network_timeline {
+            lines.push(Line::from(Span::styled(
+                tr_fmt(
+                    lang,
+                    "net_tm.total_traffic",
+                    &[
+                        ("rx", &format_bytes(tm.total_rx_bytes)),
+                        ("tx", &format_bytes(tm.total_tx_bytes)),
+                    ],
+                ),
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            if let Some(bucket) = tm.buckets.get(clamp_index(
+                state.network_timeline_scrub_idx,
+                tm.buckets.len(),
+            )) {
+                lines.push(Line::from(format!(
+                    "{}: {} ↓{} ↑{} ({} {})",
+                    tr(lang, "net_tm.scrub_label"),
+                    bucket.bucket_start.format("%m-%d %H:%M"),
+                    format_compact_bytes(bucket.rx_bytes),
+                    format_compact_bytes(bucket.tx_bytes),
+                    bucket.flow_count,
+                    tr(lang, "tui.monitor.flows_label"),
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                tr(lang, "net_tm.top_apps"),
+                palette.title_style(),
+            )));
+            if tm.top_apps.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    tr(lang, "net_tm.empty"),
+                    palette.muted_style(),
+                )));
+            } else {
+                for app in tm.top_apps.iter().take(6) {
+                    lines.push(Line::from(format!(
+                        "  {} ({}) — ↓{} ↑{}",
+                        app.app_group,
+                        app.process_name,
+                        format_bytes(app.rx_bytes),
+                        format_bytes(app.tx_bytes)
+                    )));
+                }
+            }
+            if !tm.top_countries.is_empty() {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    tr(lang, "net_tm.by_country"),
+                    palette.title_style(),
+                )));
+                for c in tm.top_countries.iter().take(5) {
+                    lines.push(Line::from(format!(
+                        "  {} — {}",
+                        c.country_code,
+                        format_bytes(c.total_bytes)
+                    )));
+                }
+            }
+            if !tm.top_asns.is_empty() {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    tr(lang, "net_tm.by_asn"),
+                    palette.title_style(),
+                )));
+                for a in tm.top_asns.iter().take(5) {
+                    lines.push(Line::from(format!(
+                        "  AS{} {} — {}",
+                        a.asn
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "?".to_string()),
+                        a.asn_org,
+                        format_bytes(a.total_bytes)
+                    )));
+                }
+            }
+        } else {
+            lines.push(Line::from(Span::styled(
+                tr(lang, "net_tm.empty"),
+                palette.muted_style(),
+            )));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "[U] {} · [K] {}",
+                tr(lang, "ecmp.title"),
+                tr(lang, "prometheus.title")
+            ),
+            palette.title_style(),
+        )));
+        if let Some(ecmp) = &state.ecmp_report {
+            lines.push(Line::from(format!(
+                "  {}",
+                tr_fmt(
+                    lang,
+                    "tui.monitor.ecmp_summary",
+                    &[
+                        ("label", tr(lang, "ecmp.target")),
+                        ("target", &ecmp.target),
+                        ("flows", &ecmp.flows_probed.to_string()),
+                        ("paths", &ecmp.distinct_path_count.to_string()),
+                    ],
+                )
+            )));
+            if ecmp.ecmp_detected {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "  {}",
+                        tr_fmt(
+                            lang,
+                            "ecmp.divergent_paths",
+                            &[("paths", &ecmp.distinct_path_count.to_string())],
+                        )
+                    ),
+                    Style::default().fg(palette.warning),
+                )));
+            }
+        } else {
+            lines.push(Line::from(Span::styled(
+                format!("  {}", tr(lang, "ecmp.empty")),
+                palette.muted_style(),
+            )));
+        }
+        if let Some(metrics) = &state.prometheus_metrics_preview {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  {}: {}",
+                    tr(lang, "prometheus.title"),
+                    tr_fmt(
+                        lang,
+                        "tui.monitor.lines_count",
+                        &[("count", &metrics.lines().count().to_string())],
+                    )
+                ),
+                Style::default().fg(palette.info),
+            )));
+        }
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .style(palette.base_style()),
+            tm_inner,
+        );
+    }
+
+    let right_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+        .split(cols[1]);
+
+    let anom_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(palette.border_style())
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(
+                " {} ({}) ",
+                tr(lang, "anomalies.title"),
+                state.network_anomalies.len()
+            ),
+            palette.title_style(),
+        )));
+    let anom_inner = anom_block.inner(right_rows[0]);
+    frame.render_widget(anom_block, right_rows[0]);
+    if anom_inner.width > 0 && anom_inner.height > 0 {
+        let mut lines = vec![Line::from(vec![
+            Span::styled(
+                format!("[B] {}: ", tr(lang, "anomalies.silent_mode_toggle")),
+                palette.muted_style(),
+            ),
+            Span::styled(
+                if state.config.network_silent_mode {
+                    tr(lang, "anomalies.suppressed_badge")
+                } else {
+                    tr(lang, "triggers.enable_toggle")
+                },
+                Style::default().fg(palette.accent),
+            ),
+        ])];
+        if state.network_anomalies.is_empty() {
+            lines.push(Line::from(Span::styled(
+                tr(lang, "anomalies.empty"),
+                palette.muted_style(),
+            )));
+        } else {
+            for alert in state.network_anomalies.iter().take(10) {
+                lines.push(Line::from(format!("• {} — {}", alert.title, alert.detail)));
+            }
+        }
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .style(palette.base_style()),
+            anom_inner,
+        );
+    }
+
+    let pcap_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(palette.border_style())
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(lang, "pcap.title")),
+            palette.title_style(),
+        )));
+    let pcap_inner = pcap_block.inner(right_rows[1]);
+    frame.render_widget(pcap_block, right_rows[1]);
+    if pcap_inner.width > 0 && pcap_inner.height > 0 {
+        let mut lines = vec![Line::from(format!(
+            "[v] {}  ·  [V] {}",
+            tr(lang, "pcap.export_btn"),
+            tr(lang, "pcap.inspect_btn")
+        ))];
+        if let Some((path, count, bytes)) = &state.last_pcap_export {
+            lines.push(Line::from(tr_fmt(
+                lang,
+                "pcap.exported_status",
+                &[
+                    ("count", &count.to_string()),
+                    ("bytes", &format_bytes(*bytes)),
+                    ("path", &path.display().to_string()),
+                ],
+            )));
+        } else if let Some(rep) = &state.last_pcap_inspect {
+            lines.push(Line::from(format!(
+                "{} · {} pkts · {}",
+                rep.magic,
+                rep.packet_count,
+                format_bytes(rep.total_bytes)
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                tr(lang, "pcap.empty"),
+                palette.muted_style(),
+            )));
+        }
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .style(palette.base_style()),
+            pcap_inner,
+        );
+    }
+}
+
+fn render_triggers_locks_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    state.list_body_area = Rect::default();
+    let palette = state.palette();
+    let lang = state.language;
+    let cols = if area.width >= 96 {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(area)
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(area)
+    };
+
+    let left_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+        .split(cols[0]);
+
+    let trig_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(palette.focused_border_style())
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(
+                " {} ({}) ",
+                tr(lang, "triggers.title"),
+                state.trigger_rules.len()
+            ),
+            palette.title_style(),
+        )));
+    let trig_inner = trig_block.inner(left_rows[0]);
+    frame.render_widget(trig_block, left_rows[0]);
+    if trig_inner.width > 0 && trig_inner.height > 0 {
+        let mut lines = vec![Line::from(format!(
+            "[n] {}  ·  [x] {}  ·  [e] {}",
+            tr(lang, "triggers.add_btn"),
+            tr(lang, "triggers.delete_btn"),
+            tr(lang, "triggers.evaluate_btn")
+        ))];
+        if state.trigger_rules.is_empty() {
+            lines.push(Line::from(Span::styled(
+                tr(lang, "triggers.empty"),
+                palette.muted_style(),
+            )));
+        } else {
+            for r in state.trigger_rules.iter().take(8) {
+                lines.push(Line::from(format!(
+                    "• {} ({} {} {}) -> {}",
+                    r.name, r.metric, r.comparator, r.threshold_value, r.action_kind
+                )));
+            }
+        }
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .style(palette.base_style()),
+            trig_inner,
+        );
+    }
+
+    let pb_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(palette.border_style())
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(lang, "probalance.title")),
+            palette.title_style(),
+        )));
+    let pb_inner = pb_block.inner(left_rows[1]);
+    frame.render_widget(pb_block, left_rows[1]);
+    if pb_inner.width > 0 && pb_inner.height > 0 {
+        let pb_status = if state.config.probalance_policy.enabled {
+            let cnt = state
+                .last_probalance_report
+                .as_ref()
+                .map_or(0, |r| r.outcomes.len());
+            tr_fmt(
+                lang,
+                "probalance.status_active",
+                &[("count", &cnt.to_string())],
+            )
+        } else {
+            tr(lang, "probalance.status_off").to_string()
+        };
+        let mut lines = vec![
+            Line::from(format!(
+                "[B] {}: {pb_status}  ·  [P] {}",
+                tr(lang, "probalance.toggle_label"),
+                tr(lang, "probalance.run_pass_btn")
+            )),
+            Line::from(Span::styled(
+                tr(lang, "probalance.safety_note"),
+                palette.muted_style(),
+            )),
+        ];
+        if let Some(rep) = &state.last_probalance_report {
+            for out in rep.outcomes.iter().take(4) {
+                let nice_str = out
+                    .applied_nice
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "—".to_string());
+                lines.push(Line::from(format!(
+                    "  PID {} {} -> nice {nice_str} ({})",
+                    out.pid, out.process_name, out.note
+                )));
+            }
+        }
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .style(palette.base_style()),
+            pb_inner,
+        );
+    }
+
+    let right_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+        .split(cols[1]);
+
+    let sleep_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(palette.border_style())
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(
+                " {} ({}) ",
+                tr(lang, "sleep.title"),
+                state.app_sleep_states.len()
+            ),
+            palette.title_style(),
+        )));
+    let sleep_inner = sleep_block.inner(right_rows[0]);
+    frame.render_widget(sleep_block, right_rows[0]);
+    if sleep_inner.width > 0 && sleep_inner.height > 0 {
+        let mut lines = vec![Line::from(format!(
+            "[z] {}  ·  [u] {}",
+            tr(lang, "sleep.sleep_btn"),
+            tr(lang, "sleep.wake_btn")
+        ))];
+        if state.app_sleep_states.is_empty() {
+            lines.push(Line::from(Span::styled(
+                tr(lang, "sleep.empty"),
+                palette.muted_style(),
+            )));
+        } else {
+            for s in state.app_sleep_states.iter().take(6) {
+                let st_lbl = if s.state == "sleeping" {
+                    tr(lang, "sleep.status_sleeping")
+                } else {
+                    tr(lang, "sleep.status_awake")
+                };
+                lines.push(Line::from(format!(
+                    "• {} [{st_lbl}] · {}",
+                    s.display_name,
+                    tr_fmt(
+                        lang,
+                        "sleep.ram_reclaimed",
+                        &[("bytes", &format_bytes(s.estimated_ram_bytes))],
+                    )
+                )));
+            }
+        }
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .style(palette.base_style()),
+            sleep_inner,
+        );
+    }
+
+    let lock_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(palette.border_style())
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(lang, "locks.title")),
+            palette.title_style(),
+        )));
+    let lock_inner = lock_block.inner(right_rows[1]);
+    frame.render_widget(lock_block, right_rows[1]);
+    if lock_inner.width > 0 && lock_inner.height > 0 {
+        let mut lines = vec![Line::from(format!("[F] {}", tr(lang, "locks.inspect_btn")))];
+        if let Some(rep) = &state.file_lock_report {
+            let scope_badge = if rep.used_helper {
+                tr(lang, "locks.badge_helper")
+            } else {
+                tr(lang, "locks.badge_userspace")
+            };
+            lines.push(Line::from(Span::styled(
+                scope_badge,
+                palette.pill_secondary_style(),
+            )));
+            if rep.holders.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    tr(lang, "locks.no_locks_found"),
+                    palette.muted_style(),
+                )));
+            } else {
+                for h in rep.holders.iter().take(8) {
+                    lines.push(Line::from(format!(
+                        "  {} {} [{} · {}] {}",
+                        h.pid,
+                        h.process_name,
+                        h.fd_or_handle,
+                        h.access_mode,
+                        h.matched_path.display()
+                    )));
+                }
+            }
+        } else {
+            lines.push(Line::from(Span::styled(
+                tr(lang, "locks.no_locks_found"),
+                palette.muted_style(),
+            )));
+        }
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .style(palette.base_style()),
+            lock_inner,
+        );
+    }
+}
+
+fn append_bluetooth_batteries_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    let lang = state.language;
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        tr(lang, "bluetooth.batteries_title"),
+        palette.title_style(),
+    )));
+    let bt_devs = state
+        .hardware_health
+        .as_ref()
+        .map(|h| h.bluetooth_batteries.as_slice())
+        .unwrap_or(&[]);
+    if bt_devs.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!("  {}", tr(lang, "bluetooth.empty")),
+            palette.muted_style(),
+        )));
+    } else {
+        for bt in bt_devs {
+            let pct = bt
+                .battery_percent
+                .map(|p| format!("{p}%"))
+                .unwrap_or_else(|| "—".to_string());
+            let chg = if bt.charging == Some(true) {
+                " ⚡"
+            } else {
+                ""
+            };
+            lines.push(Line::from(format!(
+                "  {} ({}) · {pct}{chg}",
+                bt.name, bt.kind
+            )));
+        }
+    }
+}
+
+fn append_energy_impact_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    let lang = state.language;
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        tr(lang, "energy.title"),
+        palette.title_style(),
+    )));
+    let energy = state
+        .resources
+        .as_ref()
+        .map(|r| r.process_energy.as_slice())
+        .unwrap_or(&[]);
+    if energy.is_empty() {
+        lines.push(Line::from(Span::styled("  —", palette.muted_style())));
+    } else {
+        for pe in energy.iter().take(6) {
+            let score_str = tr_fmt(
+                lang,
+                "energy.score",
+                &[("score", &format!("{:.1}", pe.power_score))],
+            );
+            let wake_str = tr_fmt(
+                lang,
+                "energy.wakeups",
+                &[("rate", &format!("{:.0}", pe.wakeups_per_sec))],
+            );
+            lines.push(Line::from(format!(
+                "  {:>6} {} · {score_str} · {wake_str}",
+                pe.pid, pe.name
+            )));
+        }
+    }
+}
+
+fn append_smart_story_and_homelab_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    let lang = state.language;
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!(
+            "{} [m] · {} [E]",
+            tr(lang, "smart_story.title"),
+            tr(lang, "rma.export_btn")
+        ),
+        palette.title_style(),
+    )));
+    for story in state.smart_stories.iter().take(4) {
+        lines.push(Line::from(format!(
+            "  {} ({}) — {}: {}",
+            story.device_id,
+            story.model,
+            tr(lang, "smart_story.lifetime_left"),
+            story.estimated_lifetime_label
+        )));
+        lines.push(Line::from(Span::styled(
+            format!("    {}", story.summary_story),
+            palette.muted_style(),
+        )));
+    }
+    if let Some(bench) = &state.ssd_benchmark_report {
+        let trim_lbl = match bench.trim_supported {
+            Some(true) => tr(lang, "smart_story.trim_supported"),
+            Some(false) => tr(lang, "smart_story.trim_unsupported"),
+            None => bench.trim_detail.as_str(),
+        };
+        lines.push(Line::from(format!(
+            "  {}: {} ({trim_lbl})",
+            tr(lang, "smart_story.trim_check_btn"),
+            bench.device_id
+        )));
+        if let Some(skip) = &bench.benchmark_skipped_reason {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  {} ({skip})",
+                    tr(lang, "smart_story.bench_blocked_failing")
+                ),
+                Style::default().fg(palette.warning),
+            )));
+        }
+    }
+    if let Some((path, _count)) = &state.last_rma_bundle {
+        let path_str = path.display().to_string();
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  {}",
+                tr_fmt(lang, "rma.export_done", &[("path", &path_str)])
+            ),
+            Style::default().fg(palette.success),
+        )));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!(
+            "[K] {} ({}) · [H/A] {}",
+            tr(lang, "prometheus.title"),
+            tr(lang, "prometheus.opt_in_note"),
+            tr(lang, "homelab.remote_upgrade_title")
+        ),
+        palette.title_style(),
+    )));
+    if let Some(metrics) = &state.prometheus_metrics_preview {
+        for mline in metrics.lines().take(4) {
+            lines.push(Line::from(Span::styled(
+                format!("  {mline}"),
+                palette.muted_style(),
+            )));
+        }
+    }
+    if let Some(plan) = &state.remote_upgrade_plan {
+        lines.push(Line::from(format!(
+            "  {}: {} hosts",
+            tr(lang, "homelab.remote_upgrade_title"),
+            plan.hosts.len()
+        )));
+    } else if let Some(rep) = &state.remote_upgrade_report {
+        lines.push(Line::from(format!(
+            "  {}: {}/{}",
+            tr(lang, "homelab.remote_upgrade_title"),
+            rep.succeeded_hosts,
+            rep.total_hosts
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            format!("  {}", tr(lang, "homelab.remote_empty")),
+            palette.muted_style(),
+        )));
+    }
 }

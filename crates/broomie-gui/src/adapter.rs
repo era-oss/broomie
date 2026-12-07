@@ -66,6 +66,16 @@ impl GuiAdapter {
         section: GuiSection,
         cancel: CancellationToken,
     ) -> Result<(), GuiError> {
+        Box::pin(self.refresh_section_cancellable_inner(state, section, cancel)).await
+    }
+
+    #[inline(never)]
+    async fn refresh_section_cancellable_inner(
+        &self,
+        state: &mut GuiState,
+        section: GuiSection,
+        cancel: CancellationToken,
+    ) -> Result<(), GuiError> {
         state.section = section;
         match section {
             GuiSection::Dashboard => {
@@ -129,11 +139,25 @@ impl GuiAdapter {
                     .await?;
             }
             GuiSection::Disk => {
+                if state.mounted_volumes.is_empty() {
+                    state.mounted_volumes = broomie_core::platform::list_mounted_volumes();
+                }
                 let root = if state.disk_root.as_os_str().is_empty() {
                     self.backend.paths().home
                 } else {
                     state.disk_root.clone()
                 };
+                let scanned_bytes = state
+                    .disk_tree
+                    .as_ref()
+                    .filter(|t| t.path == root)
+                    .map(|t| t.size_bytes)
+                    .unwrap_or(0);
+                let cloud_apparent_bytes = state
+                    .disk_tree_extras
+                    .as_ref()
+                    .map(|e| e.cloud_stats.placeholder_apparent_bytes)
+                    .unwrap_or(0);
                 let cmds = [
                     CoreCommand::ScanDisk {
                         root: root.clone(),
@@ -150,8 +174,8 @@ impl GuiAdapter {
                     CoreCommand::ListHiddenSpaceInsights,
                     CoreCommand::InspectVolumeSpaceBreakdown {
                         root: root.clone(),
-                        scanned_bytes: 0,
-                        cloud_apparent_bytes: 0,
+                        scanned_bytes,
+                        cloud_apparent_bytes,
                     },
                     CoreCommand::ScanCloudStorage,
                     CoreCommand::ListDiskSnapshots {
@@ -198,6 +222,10 @@ impl GuiAdapter {
                                 state,
                                 CoreCommand::InspectRecoverySource {
                                     source_path: source_path.clone(),
+                                    unlocked_session_id: state
+                                        .recovery
+                                        .active_unlocked_session_id
+                                        .clone(),
                                 },
                                 cancel.clone(),
                             )
@@ -315,8 +343,12 @@ impl GuiAdapter {
                     .await?;
             }
             GuiSection::Settings => {
-                self.dispatch_command_cancellable(state, CoreCommand::GetAutoStartStatus, cancel)
-                    .await?;
+                self.dispatch_command_cancellable(
+                    state,
+                    CoreCommand::GetAutoStartStatus,
+                    cancel.clone(),
+                )
+                .await?;
                 state.runtime_info = self.backend.runtime_info();
                 if let Some(ctrl) = self.daemon_control() {
                     match ctrl.daemon_status().await {
@@ -326,25 +358,27 @@ impl GuiAdapter {
                 } else {
                     state.daemon_status = None;
                 }
-            }
-            GuiSection::Update => {
-                state.update_checking = true;
-                let res = self
-                    .dispatch_command_cancellable(
-                        state,
-                        CoreCommand::CheckUpdate {
-                            repo: broomie_core::DEFAULT_UPDATE_REPO.to_string(),
-                            target_package: broomie_core::UpdatePackage::Gui,
-                            force: false,
-                            current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                        },
-                        cancel,
-                    )
-                    .await;
-                if res.is_err() {
-                    state.update_checking = false;
+                if state.settings_tab == crate::state::SettingsTab::UpdatesAbout
+                    && state.update_check.is_none()
+                {
+                    state.update_checking = true;
+                    let res = self
+                        .dispatch_command_cancellable(
+                            state,
+                            CoreCommand::CheckUpdate {
+                                repo: broomie_core::DEFAULT_UPDATE_REPO.to_string(),
+                                target_package: broomie_core::UpdatePackage::Gui,
+                                force: false,
+                                current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                            },
+                            cancel,
+                        )
+                        .await;
+                    if res.is_err() {
+                        state.update_checking = false;
+                    }
+                    res?;
                 }
-                res?;
             }
             GuiSection::Logs => {
                 state.mark_logs_read();
@@ -356,6 +390,7 @@ impl GuiAdapter {
                 .await?;
             }
         }
+        state.mark_section_loaded(section);
         Ok(())
     }
 
@@ -714,6 +749,17 @@ impl GuiAdapter {
             .await
     }
 
+    /// Runs the broken-files & filesystem hygiene scanner respecting `cancel`.
+    pub async fn scan_hygiene_cancellable(
+        &self,
+        state: &mut GuiState,
+        root: std::path::PathBuf,
+        cancel: CancellationToken,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command_cancellable(state, CoreCommand::ScanHygiene { root }, cancel)
+            .await
+    }
+
     /// Reaps coding agents according to `action`.
     pub async fn reap_agents(
         &self,
@@ -1060,6 +1106,16 @@ impl GuiAdapter {
         cmd: CoreCommand,
         cancel: CancellationToken,
     ) -> Result<(), GuiError> {
+        Box::pin(self.dispatch_command_cancellable_inner(state, cmd, cancel)).await
+    }
+
+    #[inline(never)]
+    async fn dispatch_command_cancellable_inner(
+        &self,
+        state: &mut GuiState,
+        cmd: CoreCommand,
+        cancel: CancellationToken,
+    ) -> Result<(), GuiError> {
         if cancel.is_cancelled() {
             state.busy = false;
             return Err(GuiError::Cancelled);
@@ -1104,25 +1160,29 @@ impl GuiAdapter {
         cmds: impl IntoIterator<Item = CoreCommand>,
         cancel: CancellationToken,
     ) -> Result<(), GuiError> {
-        let mut first_err: Option<GuiError> = None;
-        for cmd in cmds {
-            match self
-                .dispatch_command_cancellable(state, cmd, cancel.clone())
-                .await
-            {
-                Ok(()) => {}
-                Err(GuiError::Cancelled) => return Err(GuiError::Cancelled),
-                Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
+        let cmds: Vec<CoreCommand> = cmds.into_iter().collect();
+        Box::pin(async move {
+            let mut first_err: Option<GuiError> = None;
+            for cmd in cmds {
+                match self
+                    .dispatch_command_cancellable(state, cmd, cancel.clone())
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(GuiError::Cancelled) => return Err(GuiError::Cancelled),
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
                     }
                 }
             }
-        }
-        if let Some(err) = first_err {
-            state.status_message = format!("{section_label} partially updated ({err})");
-            return Err(err);
-        }
-        Ok(())
+            if let Some(err) = first_err {
+                state.status_message = format!("{section_label} partially updated ({err})");
+                return Err(err);
+            }
+            Ok(())
+        })
+        .await
     }
 }

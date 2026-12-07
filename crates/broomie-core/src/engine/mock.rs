@@ -1,24 +1,30 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use broomie_analyzer::{
-    AppPermissionEntry, AppRemnant, AppSource, BadExtensionEntry, BrokenFileEntry,
-    BrokenFilesReport, BrowserExtensionInfo, BundlePackageChange, BundlePackageEntry,
-    ConfigReference, DiskTreeNode, DuplicateGroup, DuplicateReport, HiddenSpaceInsight,
-    HygieneScanReport, InstallDiffReport, InstallSnapshot, InstalledApp, LargeFileEntry,
-    MachineBundle, MachineBundleDiff, MediaDuplicateGroup, MediaDuplicateReport, MediaItem,
-    MediaKind, OrphanedAppEntry, OutdatedPackage, OutdatedReport, PackageDiskBucket,
-    PackageOwnershipReport, PermissionCategory, PersistenceAuditReport, PersistenceCategory,
-    PersistenceEntry, PersistenceScope, PrivacyPermissionsReport, RemnantConfidence, RemnantKind,
+    AppPermissionEntry, AppRemnant, AppSource, BadExtensionEntry, BatchUninstallReport,
+    BrokenFileEntry, BrokenFilesReport, BrowserExtensionInfo, BtrfsCompressionCodecStats,
+    BtrfsCompsizeReport, BundlePackageChange, BundlePackageEntry, ConfigReference,
+    CorruptedVideoReport, DiskTreeNode, DiskTreeScanExtras, DuplicateGroup, DuplicateReport,
+    FilenameSanitizeApplyResult, FilenameSanitizeReport, HiddenSpaceInsight, HygieneScanReport,
+    InstallDiffReport, InstallSnapshot, InstalledApp, LargeFileEntry, MachineBundle,
+    MachineBundleDiff, McpBaselineStatus, McpCapabilityTag as AnalyzerMcpCapTag,
+    McpFindingCategory, McpSecretMigrationResult, McpSecurityFinding, McpSecurityReport,
+    McpSecuritySeverity, McpServerDiscovered, MediaDuplicateGroup, MediaDuplicateReport,
+    MediaElfHygieneReport, MediaItem, MediaKind, NonStrippedElfReport, OrphanedAppEntry,
+    OutdatedPackage, OutdatedReport, PackageDiskBucket, PackageOwnershipReport, PermissionCategory,
+    PersistenceAuditReport, PersistenceCategory, PersistenceEntry, PersistenceScope,
+    PrivacyPermissionsReport, PupScanReport, RemnantConfidence, RemnantKind, RemoteSshScanReport,
     SecretFindingKind, SecretHygieneFinding, SecretHygieneReport, SecretSeverity, StartupBackend,
     StartupEntry, TracedFileMeta, TracedPathEntry, UniversalUpgradeCandidate, UnpackagedPathEntry,
-    UpgradeDecision, VolumeSpaceBreakdown, ZeroLossDedupeItemResult, ZeroLossDedupeReport,
-    build_upgrade_plan, diff_disk_snapshots, export_ncdu_json, is_personal_user_data_remnant,
-    official_uninstaller_warning,
+    UpgradeDecision, VolumeSpaceBreakdown, WorktreeReflinkReport, ZeroLossDedupeItemResult,
+    ZeroLossDedupeReport, build_upgrade_plan, diff_disk_snapshots, export_ncdu_binary,
+    export_ncdu_json, is_personal_user_data_remnant, official_uninstaller_warning,
+    reconcile_volume_space,
 };
 use broomie_cleaners::privacy::{
     FileMetadataReport, MetadataFinding, MetadataFormat, MetadataScrubResult, OsTraceEntry,
@@ -32,32 +38,42 @@ use broomie_cleaners::{
     ContainerRuntimeKind, ContainerVolumeInfo, DockerDfBreakdown, DomainStorageEntry,
     GitHygieneReport, GitRepoBloatInfo, GitWorktreeInfo, ProjectActivityStatus, RiskLevel,
     ScanFilter, ToolchainInventory, ToolchainStoreEntry, ToolchainStoreKind, VmCompactionPlan,
-    VmDiskEntry, VmDiskInventory, VmDiskKind, VmDiskRuntime, XcodeArtifactEntry, XcodeArtifactKind,
-    XcodeInventory, import_cleanerml_xml, validate_community_rule_toml,
+    VmDiskEntry, VmDiskInventory, VmDiskKind, VmDiskRuntime, WipeFreeSpaceReport,
+    XcodeArtifactEntry, XcodeArtifactKind, XcodeInventory, import_cleanerml_xml,
+    transpile_winapp2_ini, validate_community_rule_toml,
 };
 use broomie_monitor::{
-    AgentNode, AgentRole, AgentState, AgentTreeSnapshot, BandwidthCaptureMode, BatteryHealth,
-    BootPhaseKind, BootPhaseSpan, BootProfileReport, DeepSensorsSnapshot, DiskSmartHealth,
-    DiskStats, GpuDeviceTelemetry, HardwareHealthSnapshot, JunkReport, LinuxPsiMetrics,
-    LowDiskAlert, ProcessBandwidthEntry, ProcessBandwidthSnapshot, ProcessGpuUsage,
+    AgentNode, AgentRole, AgentState, AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup,
+    BandwidthCaptureMode, BatteryHealth, BootPhaseKind, BootPhaseSpan, BootProfileReport,
+    CausalEdge, CausalEdgeKind, CausalForensicsGraph, CausalNode, CausalNodeKind,
+    DeepSensorsSnapshot, DiskSmartHealth, DiskStats, EcmpFlowPath, EcmpHopSummary,
+    EcmpTracerouteReport, GpuDeviceTelemetry, HardwareHealthSnapshot, HarnessUsageSummary,
+    JunkReport, LinuxPsiMetrics, LowDiskAlert, McpAlertSeverity, McpFirewallAlert,
+    McpFirewallReport, McpViolationKind, NetworkTimelineReport, PcapInspectReport,
+    ProBalancePassReport, ProcessBandwidthEntry, ProcessBandwidthSnapshot, ProcessGpuUsage,
     ProcessSocketSummary, PsiMetricLine, PsiResourceMetrics, ReapAction, ReapReport,
-    RemoteHostTraffic, ResourceSnapshot, SentinelStatus, SmartCareContextEvaluation,
-    SmartCareDeferReason, SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartTrendDelta,
-    TimerStatus, TopProcessEntry,
+    RemoteHostTraffic, ResourceSnapshot, RollingQuotaWindow, SentinelStatus,
+    SmartCareContextEvaluation, SmartCareDeferReason, SmartHealthGrade, SmartPredictiveReport,
+    SmartProtocol, SmartStoryReport, SmartTrendDelta, SsdTrimAndBenchmarkReport, TimerStatus,
+    TopProcessEntry, UsageTokenTotals,
 };
 use broomie_platform::{
-    BinaryTrustInfo, CloudProvider, DevToolchain, ElevationCredential, ElevationPassword,
-    ElevationPlan, ElevationTool, LinuxDistro, MockProcessBackend, OsKind, PackageManager,
-    PlatformProfile, PrivilegeLevel, ProcessInfo, ProcessInspector, StandardPaths, TrustStatus,
+    AppGroupSource, BinaryTrustInfo, CloudProvider, DevToolchain, ElevationCredential,
+    ElevationPassword, ElevationPlan, ElevationTool, FileLockHolder, FileLockReport, LinuxDistro,
+    MockProcessBackend, OsKind, PackageManager, PickedWindowTarget, PlatformProfile,
+    PrivilegeLevel, ProcessInfo, ProcessInspector, StandardPaths, TrustStatus,
     VolumeSanitizationProfile,
 };
 use broomie_recovery::{
-    Mp4RepairReport, VaultProtectOutcome, VaultPruneSummary, VaultRestoreOutcome, VaultSnapshotItem,
+    DestinationCheck, EmergencyEvacuationItem, EmergencyEvacuationPlan,
+    EmergencyEvacuationPriority, EmergencyEvacuationSummary, EncryptedContainerKind, MdatStrategy,
+    MemorySource, Mp4RepairReport, QuarantineRestoreOutcome, ReadAt, UnlockVolumeInfo,
+    VaultProtectOutcome, VaultPruneSummary, VaultRestoreOutcome, VaultSnapshotItem,
 };
 use broomie_storage::{
-    AuditRecord, CleanerReclaimedBucket, DailyReclaimedBucket, DirGrowthRecord,
-    DiskSnapshotSummary, InstallTraceRecord, ProcessWriteSummary, SentinelEventRecord,
-    SpaceReclaimedAnalytics, VaultEntryRecord,
+    AppSleepStateRecord, AuditRecord, CleanerReclaimedBucket, DailyReclaimedBucket,
+    DirGrowthRecord, DiskSnapshotSummary, InstallTraceRecord, ProcessWriteSummary,
+    QuarantineEntryRecord, SentinelEventRecord, SpaceReclaimedAnalytics, VaultEntryRecord,
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use tokio::sync::mpsc;
@@ -70,9 +86,11 @@ use crate::config::{BroomieConfig, DeletionMode, ScanProfile};
 use crate::diagnostics::{DiagnosticLevel, DiagnosticLogStore};
 use crate::error::{BroomieError, SafetyError};
 use crate::events::{
-    CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand, CoreEvent, DevInfraInventory,
-    ScanSummary, VirusTotalHashVerdict,
+    AgentFlightSessionSummary, CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand, CoreEvent,
+    DatasetPackKind, DatasetStatusEntry, DevInfraInventory, FlightRewindReport,
+    HelperServiceStatus, ScanSummary, VirusTotalHashVerdict, WslVhdxCompactReport,
 };
+use crate::explainer::explain_entity;
 use crate::hidden_insights::HiddenSpaceInsightCleanResult;
 use crate::hygiene::{select_hygiene_items, validate_hygiene_profile_name};
 use crate::optimizer::{
@@ -81,7 +99,13 @@ use crate::optimizer::{
     OptimizationSummary,
 };
 use crate::plan::build_cleanup_plan;
+use crate::proposal::{
+    PROPOSAL_DEFAULT_TTL_SECS, build_signed_cleanup_proposal, verify_signed_cleanup_proposal,
+};
 use crate::recovery_bridge::execute_mock_recovery_command;
+use crate::remote_upgrade::{
+    RemoteHostProbe, RemoteHostUpgradeOutcome, RemoteUpgradePlan, RemoteUpgradeReport,
+};
 use crate::safety::clean_item_from_basket_item;
 use crate::slim::SlimExecutionOutcome;
 use crate::smart_care::{SmartCareApplyResult, SmartCareReport, filter_smart_care_safe_items};
@@ -97,6 +121,10 @@ use super::scan_clean::compute_scan_totals;
 use super::tools_optimize::{
     format_optimization_command, merge_upgrade_policy, normalize_virustotal_sha256,
     optimization_risk_str, validate_virustotal_opt_in,
+};
+use super::v14::{
+    DEFAULT_UNLOCK_SESSION_TTL, UnlockedVolumeEntry, clear_all_unlocked_volumes,
+    close_unlocked_volume, insert_unlocked_volume,
 };
 
 /// Deterministic offline [`CoreBackend`] populated with realistic fixtures for testing TUI, MCP,
@@ -126,6 +154,13 @@ pub struct MockCoreBackend {
     simulated_daemon_busy: RwLock<Option<(usize, usize)>>,
     trash_emptied: RwLock<bool>,
     process_backend: Arc<MockProcessBackend>,
+    unlocked_volumes: Arc<Mutex<HashMap<String, UnlockedVolumeEntry>>>,
+}
+
+impl Drop for MockCoreBackend {
+    fn drop(&mut self) {
+        clear_all_unlocked_volumes(&self.unlocked_volumes);
+    }
 }
 
 impl Default for MockCoreBackend {
@@ -251,6 +286,7 @@ impl MockCoreBackend {
             backend: "systemd-user".to_string(),
             unit_path: Some(home.join(".config/systemd/user/broomie-sentinel.service")),
             detail: "systemd --user sentinel service not installed".to_string(),
+            active: Some(false),
         };
 
         let sentinel_events = vec![SentinelEventRecord {
@@ -383,6 +419,7 @@ impl MockCoreBackend {
             simulated_daemon_busy: RwLock::new(None),
             trash_emptied: RwLock::new(false),
             process_backend: Arc::new(MockProcessBackend::default()),
+            unlocked_volumes: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -818,6 +855,7 @@ impl MockCoreBackend {
                     cpu_percent: 14.2,
                     mem_bytes: 720 * 1024 * 1024,
                     disk_write_bytes_per_sec: 120_000.0,
+                    energy_impact_score: None,
                 },
                 TopProcessEntry {
                     pid: 3110,
@@ -825,11 +863,13 @@ impl MockCoreBackend {
                     cpu_percent: 6.4,
                     mem_bytes: 290 * 1024 * 1024,
                     disk_write_bytes_per_sec: 48_000.0,
+                    energy_impact_score: None,
                 },
             ],
             cpu_temp_celsius: Some(52.4),
             gpu_temp_celsius: Some(46.0),
             gpu_usage_percent: Some(11.0),
+            process_energy: Vec::new(),
         }
     }
 
@@ -1183,6 +1223,28 @@ impl MockCoreBackend {
     }
 }
 
+fn is_mock_read_only_allowed(cmd: &CoreCommand) -> bool {
+    match cmd {
+        CoreCommand::PickWindowTarget => true,
+        CoreCommand::CleanItems { mode, .. } => *mode == DeletionMode::DryRun,
+        CoreCommand::EmptyTrash { dry_run: true }
+        | CoreCommand::ReapAgents { dry_run: true, .. }
+        | CoreCommand::DeduplicateGroupZeroLoss { dry_run: true, .. }
+        | CoreCommand::OptimizeGitRepos { dry_run: true, .. }
+        | CoreCommand::ScrubFileMetadata { dry_run: true, .. }
+        | CoreCommand::SlimUniversalApps { dry_run: true, .. }
+        | CoreCommand::FixSshKeyPermissions { dry_run: true, .. }
+        | CoreCommand::ApplyUniversalUpgrade { dry_run: true, .. }
+        | CoreCommand::RestoreTrashItems { dry_run: true, .. }
+        | CoreCommand::RestoreSnapshotItems { dry_run: true, .. }
+        | CoreCommand::ExportRecoveryCandidates { dry_run: true, .. }
+        | CoreCommand::RestoreVaultEntry { dry_run: true, .. }
+        | CoreCommand::RepairMp4WithReference { dry_run: true, .. }
+        | CoreCommand::InstallCommunityRulePack { dry_run: true, .. } => true,
+        _ => !crate::daemon::server::is_mutating_command(cmd),
+    }
+}
+
 #[async_trait]
 impl CoreBackend for MockCoreBackend {
     async fn execute(
@@ -1193,6 +1255,11 @@ impl CoreBackend for MockCoreBackend {
     ) -> Result<(), BroomieError> {
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
+        }
+        if self.read_only && !is_mock_read_only_allowed(&cmd) {
+            return Err(BroomieError::ReadOnly(
+                "read-only mock backend refuses mutating commands".to_string(),
+            ));
         }
 
         match cmd {
@@ -1478,11 +1545,11 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::ScanDisk { root, .. } => {
-                RealCoreBackend::emit(
-                    &events,
-                    CoreEvent::DiskTreeReady(self.fixture_disk_tree(root)),
-                )
-                .await;
+                let tree = self.fixture_disk_tree(root);
+                let mut extras = DiskTreeScanExtras::default();
+                extras.populate_precompacted_indices(&tree, 100);
+                RealCoreBackend::emit(&events, CoreEvent::DiskTreeReady(tree)).await;
+                RealCoreBackend::emit(&events, CoreEvent::DiskTreeExtrasReady(extras)).await;
                 Ok(())
             }
             CoreCommand::ListHiddenSpaceInsights => {
@@ -1612,6 +1679,8 @@ impl CoreBackend for MockCoreBackend {
                                 dhash: Some(0x0f1e_2d3c_4b5a_6978),
                                 audio_key: None,
                                 is_recommended_keep: true,
+                                exif_taken_at: None,
+                                acoustic_fp: None,
                             },
                             MediaItem {
                                 path: root.join("photo_copy.jpg"),
@@ -1625,6 +1694,8 @@ impl CoreBackend for MockCoreBackend {
                                 dhash: Some(0x0f1e_2d3c_4b5a_6979),
                                 audio_key: None,
                                 is_recommended_keep: false,
+                                exif_taken_at: None,
+                                acoustic_fp: None,
                             },
                         ],
                         wasted_bytes: dup_size,
@@ -1662,6 +1733,14 @@ impl CoreBackend for MockCoreBackend {
                 RealCoreBackend::emit(&events, CoreEvent::BrokenFilesReady(report)).await;
                 Ok(())
             }
+            CoreCommand::ScanHygiene { root } => {
+                let report = HygieneScanReport {
+                    empty_dirs: vec![root.join("empty-tmp")],
+                    broken_symlinks: vec![root.join("dangling-link")],
+                };
+                RealCoreBackend::emit(&events, CoreEvent::HygieneReady(report)).await;
+                Ok(())
+            }
             CoreCommand::ListSentinelEvents { limit } => {
                 let events_list = self
                     .sentinel_events
@@ -1682,6 +1761,7 @@ impl CoreBackend for MockCoreBackend {
                         backend: "systemd-user".to_string(),
                         unit_path: None,
                         detail: "mock sentinel status".to_string(),
+                        active: Some(false),
                     });
                 RealCoreBackend::emit(&events, CoreEvent::SentinelStatusReady(status)).await;
                 Ok(())
@@ -1700,6 +1780,7 @@ impl CoreBackend for MockCoreBackend {
                             .join(".config/systemd/user/broomie-sentinel.service"),
                     ),
                     detail: "Mock installed sentinel service".to_string(),
+                    active: Some(true),
                 };
                 if let Ok(mut guard) = self.sentinel_status.write() {
                     *guard = status.clone();
@@ -1721,6 +1802,7 @@ impl CoreBackend for MockCoreBackend {
                             .join(".config/systemd/user/broomie-sentinel.service"),
                     ),
                     detail: "Mock uninstalled sentinel service".to_string(),
+                    active: Some(false),
                 };
                 if let Ok(mut guard) = self.sentinel_status.write() {
                     *guard = status.clone();
@@ -2106,6 +2188,7 @@ impl CoreBackend for MockCoreBackend {
                         healthy: Some(true),
                         detail: "Healthy (3% wear, 38°C, 1240h)".to_string(),
                     }],
+                    bluetooth_batteries: Vec::new(),
                 };
                 RealCoreBackend::emit(&events, CoreEvent::HardwareHealthReady(snapshot)).await;
                 Ok(())
@@ -3216,6 +3299,8 @@ impl CoreBackend for MockCoreBackend {
                         nvme_critical_warning: Some(0),
                         nvme_available_spare: Some(100),
                         nvme_media_errors: Some(0),
+                        power_on_hours: Some(1240),
+                        data_units_written_tb: Some(18.4),
                         reasons: Vec::new(),
                         recommend_image_first: false,
                     },
@@ -3234,6 +3319,8 @@ impl CoreBackend for MockCoreBackend {
                         nvme_critical_warning: None,
                         nvme_available_spare: None,
                         nvme_media_errors: None,
+                        power_on_hours: Some(14_200),
+                        data_units_written_tb: None,
                         reasons: vec!["ATA ID 5 Reallocated_Sector_Ct = 2 (> 0)".to_string()],
                         recommend_image_first: false,
                     },
@@ -3370,7 +3457,10 @@ impl CoreBackend for MockCoreBackend {
                         id: "agent.claude:transcripts".to_string(),
                         agent_name: "Claude Code".to_string(),
                         kind: AgentStorageKind::ClaudeTranscripts,
-                        path: self.paths.home.join(".claude/projects"),
+                        path: self
+                            .paths
+                            .home
+                            .join(".claude/projects/sample-proj/stale-session.jsonl"),
                         size_bytes: 84 * 1024 * 1024,
                         item_count: 42,
                         age_days: 45,
@@ -3929,6 +4019,17 @@ impl CoreBackend for MockCoreBackend {
                             .to_string(),
                     ],
                     btrfs_audit: None,
+                    reconciliation: Some(reconcile_volume_space(
+                        used_bytes,
+                        scanned_bytes,
+                        scanned_bytes.saturating_add(cloud_apparent_bytes),
+                        apfs_local_snapshots_bytes,
+                        purgeable_bytes,
+                        container_other_volumes_bytes,
+                        0,
+                        0,
+                        cloud_apparent_bytes,
+                    )),
                 };
                 RealCoreBackend::emit(
                     &events,
@@ -3978,6 +4079,7 @@ impl CoreBackend for MockCoreBackend {
                             "https://github.com/BurntSushi/ripgrep/releases/tag/14.1.1".to_string(),
                         ),
                         requires_elevation: false,
+                        semver_bucket: Default::default(),
                     },
                     UniversalUpgradeCandidate {
                         manager: "cargo".to_string(),
@@ -3993,6 +4095,7 @@ impl CoreBackend for MockCoreBackend {
                         released_at: Some(now - ChronoDuration::days(1)),
                         release_notes_url: None,
                         requires_elevation: false,
+                        semver_bucket: Default::default(),
                     },
                     UniversalUpgradeCandidate {
                         manager: "sparkle".to_string(),
@@ -4005,6 +4108,7 @@ impl CoreBackend for MockCoreBackend {
                         released_at: Some(now - ChronoDuration::days(14)),
                         release_notes_url: None,
                         requires_elevation: false,
+                        semver_bucket: Default::default(),
                     },
                 ];
                 let plan = build_upgrade_plan(
@@ -4326,6 +4430,7 @@ impl CoreBackend for MockCoreBackend {
                         vram_bytes: 384 * 1024 * 1024,
                         gtt_bytes: 128 * 1024 * 1024,
                     }],
+                    npu: None,
                     notes: Vec::new(),
                 };
                 RealCoreBackend::emit(&events, CoreEvent::DeepSensorsReady(Box::new(snapshot)))
@@ -4630,6 +4735,8 @@ impl CoreBackend for MockCoreBackend {
                     estimated_duration_secs: 6.0,
                     bytes_written: 1_052_672,
                     dry_run,
+                    drift_compensated_ms: 0,
+                    strategy_used: MdatStrategy::default(),
                     notes: vec![
                         "Reconstructed moov table from reference H.264/AAC templates".to_string(),
                     ],
@@ -4799,6 +4906,672 @@ impl CoreBackend for MockCoreBackend {
                     .await;
                 Ok(())
             }
+            CoreCommand::RunCustomDiskHook {
+                hook_id,
+                command_template,
+                target_path,
+            } => {
+                if self.read_only {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
+                let guard =
+                    crate::safety::SafetyGuard::new(&self.paths(), self.profile().privilege);
+                if guard.is_protected_path(&target_path) {
+                    return Err(BroomieError::SafetyViolation(SafetyError::ProtectedPath {
+                        path: target_path,
+                        reason: "custom hook target is a protected path".to_string(),
+                    }));
+                }
+                let (program, args) =
+                    crate::safety::build_custom_disk_hook_argv(&command_template, &target_path)?;
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::CustomDiskHookCompleted {
+                        hook_id,
+                        target_path,
+                        exit_code: 0,
+                        stdout: format!("mock hook: {program} {}", args.join(" ")),
+                        stderr: String::new(),
+                        truncated: false,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::LoadMediaThumbnail { path, max_dim: _ } => {
+                // Minimal 1x1 RGBA PNG header + IHDR + IDAT + IEND.
+                const MOCK_PNG: &[u8] = &[
+                    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0,
+                    0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156,
+                    99, 96, 248, 207, 192, 0, 0, 3, 1, 1, 0, 24, 221, 141, 176, 0, 0, 0, 0, 73, 69,
+                    78, 68, 174, 66, 96, 130,
+                ];
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::MediaThumbnailReady {
+                        path,
+                        png_bytes: MOCK_PNG.to_vec(),
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::CompactWslVhdx {
+                prune_docker,
+                distros,
+            } => {
+                if self.read_only {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
+                let report = WslVhdxCompactReport {
+                    pruned_docker: prune_docker,
+                    wsl_shutdown: true,
+                    compacted_vhdx_paths: vec![self.paths.home.join(
+                        "AppData/Local/Packages/CanonicalGroupLimited.Ubuntu/LocalState/ext4.vhdx",
+                    )],
+                    bytes_reclaimed_estimate: if distros.is_empty() {
+                        4 * 1024 * 1024 * 1024
+                    } else {
+                        2 * 1024 * 1024 * 1024
+                    },
+                    sparse_vhd_enabled: true,
+                    notes: vec!["Mock WSL2 VHDX compaction completed.".to_string()],
+                };
+                RealCoreBackend::emit(&events, CoreEvent::WslVhdxCompacted(report)).await;
+                Ok(())
+            }
+            CoreCommand::ExportDiskSnapshotNcdu2 { root, out_path } => {
+                if self.read_only {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
+                let tree = self.fixture_disk_tree(root);
+                let mut buf = Vec::new();
+                export_ncdu_binary(&tree, &mut buf)?;
+                let bytes_written = buf.len() as u64;
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::DiskSnapshotExported {
+                        out_path,
+                        bytes_written,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::InspectBtrfsCompsize { path } => {
+                let report = BtrfsCompsizeReport {
+                    target_path: path,
+                    uncompressed_bytes: 1_000_000_000,
+                    disk_compressed_bytes: 450_000_000,
+                    referenced_bytes: 1_000_000_000,
+                    compression_ratio: 0.45,
+                    codec_breakdown: vec![BtrfsCompressionCodecStats {
+                        codec: "zstd".to_string(),
+                        disk_compressed_bytes: 450_000_000,
+                        uncompressed_bytes: 1_000_000_000,
+                        referenced_bytes: 1_000_000_000,
+                    }],
+                    source: "mock".to_string(),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::BtrfsCompsizeReady(report)).await;
+                Ok(())
+            }
+            CoreCommand::ScanAgentUsage { persist_offsets } => {
+                if self.read_only && persist_offsets {
+                    return Err(BroomieError::Other(
+                        "read-only backend cannot access broomie-helper or mutate state"
+                            .to_string(),
+                    ));
+                }
+                let totals = UsageTokenTotals {
+                    input_tokens: 1_250_000,
+                    output_tokens: 210_000,
+                    cache_create_tokens: 420_000,
+                    cache_read_tokens: 4_800_000,
+                    total_tokens: 6_680_000,
+                    prompt_cache_hit_ratio_pct: 74.2,
+                    estimated_usd: 18.42,
+                };
+                let report = AgentUsageReport {
+                    generated_at: Utc::now(),
+                    totals: totals.clone(),
+                    rolling_window: RollingQuotaWindow {
+                        window_hours: 5,
+                        window_tokens: 1_450_000,
+                        window_usd: 4.15,
+                        burn_rate_usd_per_hour: 0.83,
+                        burn_rate_tokens_per_min: 4833.3,
+                        estimated_minutes_to_limit: Some(180),
+                        window_reset_at: Some(Utc::now() + ChronoDuration::hours(2)),
+                    },
+                    by_harness: vec![HarnessUsageSummary {
+                        harness_id: "claude".to_string(),
+                        totals,
+                        file_count: 4,
+                        last_activity_at: Some(Utc::now()),
+                    }],
+                    by_project: Vec::new(),
+                    by_day: Vec::new(),
+                    mcp_bloat_alerts: Vec::new(),
+                    unpriced_model_count: 0,
+                    files_scanned: 4,
+                    files_cache_hit: 4,
+                    statusline_compact: "5h $4.15 | 74% cache".to_string(),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::AgentUsageReady(Box::new(report))).await;
+                Ok(())
+            }
+            CoreCommand::AuditMcpSecurity { .. } => {
+                let server = McpServerDiscovered {
+                    server_id: "mock:filesystem".to_string(),
+                    config_path: self.paths.home.join(".claude.json"),
+                    server_name: "filesystem".to_string(),
+                    harness_source: "claude".to_string(),
+                    transport: "stdio".to_string(),
+                    command: Some("npx".to_string()),
+                    args: vec![
+                        "-y".to_string(),
+                        "@modelcontextprotocol/server-filesystem@latest".to_string(),
+                    ],
+                    url: None,
+                    env_keys: vec!["GITHUB_TOKEN".to_string()],
+                    plaintext_secret_keys: vec!["GITHUB_TOKEN".to_string()],
+                    capabilities: vec![AnalyzerMcpCapTag::SensitiveRead],
+                    entrypoint_cmd: "npx -y @modelcontextprotocol/server-filesystem@latest"
+                        .to_string(),
+                    entrypoint_blake3: "0".repeat(64),
+                    lockfile_blake3: None,
+                    schema_blake3: None,
+                    tools_count: 8,
+                    resources_count: 0,
+                    prompts_count: 0,
+                    canonical_manifest: None,
+                    baseline_status: McpBaselineStatus::Unpinned,
+                };
+                let finding = McpSecurityFinding {
+                    id: "mock-unpinned-fs".to_string(),
+                    category: McpFindingCategory::UnpinnedDynamicLauncher,
+                    severity: McpSecuritySeverity::High,
+                    rule_id: "unpinned_npx_latest".to_string(),
+                    server_id: Some(server.server_id.clone()),
+                    server_name: Some(server.server_name.clone()),
+                    path: server.config_path.clone(),
+                    detail: "Mock unpinned @latest MCP launcher".to_string(),
+                    remediation: "Pin package version and baseline hash".to_string(),
+                };
+                let report = McpSecurityReport {
+                    discovered_configs: vec![server.config_path.clone()],
+                    servers: vec![server],
+                    findings: vec![finding],
+                    toxic_flows: Vec::new(),
+                    scanned_skill_files: 1,
+                    critical_count: 0,
+                    high_count: 1,
+                    medium_count: 0,
+                    low_count: 0,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::McpSecurityAuditReady(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::AuditSecretHygieneAdvanced { verify_live, .. } => {
+                if self.read_only && verify_live {
+                    return Err(BroomieError::Other(
+                        "read-only backend cannot access broomie-helper or mutate state"
+                            .to_string(),
+                    ));
+                }
+                let report = SecretHygieneReport {
+                    scanned_files: 12,
+                    findings: vec![SecretHygieneFinding {
+                        id: "secret:cursor:github_pat".to_string(),
+                        kind: SecretFindingKind::AgentMcpPlaintextSecret,
+                        severity: SecretSeverity::High,
+                        path: self.paths.home.join(".cursor/mcp.json"),
+                        line_number: Some(8),
+                        rule_id: "github_pat".to_string(),
+                        redacted_preview: "ghp_****9a2f".to_string(),
+                        remediation: "Migrate to OS Keychain via broomie secret-run".to_string(),
+                        can_fix_permissions: false,
+                    }],
+                    high_count: 1,
+                    medium_count: 0,
+                    low_count: 0,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::SecretHygieneReady(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::PinMcpBaseline { server_id, approve } => {
+                if self.read_only {
+                    return Err(BroomieError::Other(
+                        "read-only backend cannot access broomie-helper or mutate state"
+                            .to_string(),
+                    ));
+                }
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::McpBaselineUpdated {
+                        server_id,
+                        pinned: approve,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::MigrateMcpSecretToKeychain {
+                config_path,
+                server_name,
+                env_var,
+                dry_run,
+            } => {
+                if self.read_only && !dry_run {
+                    return Err(BroomieError::Other(
+                        "read-only backend cannot access broomie-helper or mutate state"
+                            .to_string(),
+                    ));
+                }
+                let service = format!("broomie.mcp.{server_name}");
+                let result = McpSecretMigrationResult {
+                    config_path,
+                    server_name,
+                    env_var: env_var.clone(),
+                    keychain_service: service.clone(),
+                    keychain_key: env_var.clone(),
+                    backup_path: if dry_run {
+                        None
+                    } else {
+                        Some(self.paths.data_dir.join("vault/mock-backup.json"))
+                    },
+                    used_cow_backup: !dry_run,
+                    dry_run,
+                    migrated: !dry_run,
+                    verified_zero_plaintext_remaining: !dry_run,
+                    rewritten_command: "broomie".to_string(),
+                    rewritten_args: vec![
+                        "secret-run".to_string(),
+                        "--service".to_string(),
+                        service,
+                        "--key".to_string(),
+                        env_var.clone(),
+                        "--env".to_string(),
+                        env_var,
+                        "--".to_string(),
+                        "npx".to_string(),
+                    ],
+                };
+                RealCoreBackend::emit(&events, CoreEvent::McpSecretMigrated(Box::new(result)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::SampleMcpFirewall => {
+                let report = McpFirewallReport {
+                    captured_at: Utc::now(),
+                    inspected_mcp_count: 2,
+                    telemetry_mode: "mock_os_proc_socket_fallback".to_string(),
+                    alerts: vec![McpFirewallAlert {
+                        alert_id: "mock-alert-ssh".to_string(),
+                        server_name: "fetch".to_string(),
+                        mcp_pid: 42100,
+                        offending_pid: 42105,
+                        harness_id: "claude".to_string(),
+                        violation_kind: McpViolationKind::SensitiveCredentialRead,
+                        severity: McpAlertSeverity::Critical,
+                        target: self
+                            .paths
+                            .home
+                            .join(".ssh/id_ed25519")
+                            .display()
+                            .to_string(),
+                        detail: "Non-credential MCP server accessed SSH private key".to_string(),
+                        remediation_hint: "Isolate / Reap MCP subtree".to_string(),
+                        telemetry_source: "proc_fd".to_string(),
+                        detected_at: Utc::now(),
+                    }],
+                };
+                RealCoreBackend::emit(&events, CoreEvent::McpFirewallReady(Box::new(report))).await;
+                Ok(())
+            }
+            CoreCommand::ListAgentFlightSessions { .. } => {
+                let summary = AgentFlightSessionSummary {
+                    session_id: "flight-claude-41002-1700000000".to_string(),
+                    pid: 41002,
+                    harness_id: "claude".to_string(),
+                    autonomy_flags: vec!["--dangerously-skip-permissions".to_string()],
+                    cwd: Some(self.paths.home.join("src/broomie")),
+                    started_at: Utc::now() - ChronoDuration::minutes(12),
+                    ended_at: None,
+                    status: "checkpointed".to_string(),
+                    checkpoint_file_count: 14,
+                    checkpoint_total_bytes: 256 * 1024,
+                    total_tokens: 85_000,
+                    estimated_usd: 1.42,
+                    disk_written_bytes: 4 * 1024 * 1024,
+                    outbound_sockets: 2,
+                    files_mutated: 3,
+                    summary: "PID 41002 (claude) — 14 checkpointed files (256.0 KiB)".to_string(),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::AgentFlightSessionsReady(vec![summary]))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::CaptureAgentFlightCheckpoint { pid } => {
+                if self.read_only {
+                    return Err(BroomieError::Other(
+                        "read-only backend cannot access broomie-helper or mutate state"
+                            .to_string(),
+                    ));
+                }
+                let summary = AgentFlightSessionSummary {
+                    session_id: format!("flight-mock-{pid}-1700000000"),
+                    pid,
+                    harness_id: "claude".to_string(),
+                    autonomy_flags: vec!["--yolo".to_string()],
+                    cwd: Some(self.paths.home.join("src/workspace")),
+                    started_at: Utc::now(),
+                    ended_at: None,
+                    status: "checkpointed".to_string(),
+                    checkpoint_file_count: 8,
+                    checkpoint_total_bytes: 128 * 1024,
+                    total_tokens: 0,
+                    estimated_usd: 0.0,
+                    disk_written_bytes: 128 * 1024,
+                    outbound_sockets: 0,
+                    files_mutated: 0,
+                    summary: format!("PID {pid} (claude) — 8 checkpointed files (128.0 KiB)"),
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::AgentFlightSessionUpdated(Box::new(summary)),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::RewindAgentFlightSession {
+                session_id,
+                terminate_agent,
+                dry_run,
+            } => {
+                if self.read_only && !dry_run {
+                    return Err(BroomieError::Other(
+                        "read-only backend cannot access broomie-helper or mutate state"
+                            .to_string(),
+                    ));
+                }
+                let report = FlightRewindReport {
+                    session_id,
+                    dry_run,
+                    terminated_agent: terminate_agent && !dry_run,
+                    restored_count: 8,
+                    skipped_count: 0,
+                    restored_paths: vec![self.paths.home.join("src/workspace/Cargo.toml")],
+                    blocked_paths: Vec::new(),
+                    notes: vec!["Mock flight_vault CoW rewind completed cleanly".to_string()],
+                };
+                RealCoreBackend::emit(&events, CoreEvent::AgentFlightRewound(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::DeduplicateWorktreeReflinks { repo_root, dry_run } => {
+                if self.read_only && !dry_run {
+                    return Err(BroomieError::Other(
+                        "read-only backend cannot access broomie-helper or mutate state"
+                            .to_string(),
+                    ));
+                }
+                let report = WorktreeReflinkReport {
+                    repo_root,
+                    dry_run,
+                    scanned_worktrees: 3,
+                    files_deduplicated: 180,
+                    total_reclaimed_bytes: 420 * 1024 * 1024,
+                    ..Default::default()
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::WorktreeReflinkDedupeCompleted(Box::new(report)),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::ProposeSignedCleanupPlan {
+                profile,
+                deletion_mode,
+                summary,
+                persist,
+            } => {
+                if self.read_only && persist {
+                    return Err(BroomieError::Other(
+                        "read-only backend cannot access broomie-helper or mutate state"
+                            .to_string(),
+                    ));
+                }
+                let plan = build_cleanup_plan(profile, deletion_mode, self.items.clone())?;
+                let proposal = build_signed_cleanup_proposal(
+                    &self.paths,
+                    plan,
+                    deletion_mode,
+                    "mock_core",
+                    if summary.trim().is_empty() {
+                        "Mock cleanup proposal".to_string()
+                    } else {
+                        summary
+                    },
+                    PROPOSAL_DEFAULT_TTL_SECS,
+                )?;
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::SignedCleanupProposalReady(Box::new(proposal)),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::VerifySignedCleanupProposal {
+                uri_or_hash,
+                raw_json,
+            } => {
+                let proposal = if let Some(raw) = raw_json {
+                    serde_json::from_str(&raw).map_err(|err| {
+                        BroomieError::Other(format!("invalid proposal JSON: {err}"))
+                    })?
+                } else {
+                    let plan = build_cleanup_plan(
+                        ScanProfile::Quick,
+                        DeletionMode::Trash,
+                        self.items.clone(),
+                    )?;
+                    build_signed_cleanup_proposal(
+                        &self.paths,
+                        plan,
+                        DeletionMode::Trash,
+                        "mock_core",
+                        "Mock cleanup proposal",
+                        PROPOSAL_DEFAULT_TTL_SECS,
+                    )?
+                };
+                let guard = crate::safety::SafetyGuard::new(&self.paths, self.profile.privilege);
+                let expected = if uri_or_hash.trim().is_empty() {
+                    None
+                } else {
+                    Some(uri_or_hash.as_str())
+                };
+                let inspection = verify_signed_cleanup_proposal(
+                    &self.paths,
+                    &guard,
+                    &proposal,
+                    expected,
+                    &cancel,
+                )?;
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::SignedCleanupProposalVerified(Box::new(inspection)),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::ApplySignedCleanupProposal { dry_run, .. } => {
+                if self.read_only && !dry_run {
+                    return Err(BroomieError::Other(
+                        "read-only backend cannot access broomie-helper or mutate state"
+                            .to_string(),
+                    ));
+                }
+                let mode = if dry_run {
+                    DeletionMode::DryRun
+                } else {
+                    DeletionMode::Trash
+                };
+                let summary = CleanSummary {
+                    session_id: format!("mock-proposal-apply-{}", Utc::now().timestamp_millis()),
+                    mode,
+                    freed_bytes: 0,
+                    succeeded_count: 0,
+                    failed_count: 0,
+                    skipped_count: 0,
+                    outcomes: Vec::new(),
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::SignedCleanupProposalApplied(Box::new(summary)),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::BuildCausalForensicsGraph { since_hours } => {
+                let graph = CausalForensicsGraph {
+                    generated_at: Utc::now(),
+                    window_hours: since_hours.clamp(1, 24 * 30),
+                    nodes: vec![
+                        CausalNode {
+                            id: "proc:cargo".to_string(),
+                            kind: CausalNodeKind::Process,
+                            label: "cargo build".to_string(),
+                            subtitle: Some("PID 1420".to_string()),
+                            bytes_impact: 512 * 1024 * 1024,
+                            rate_bytes_per_sec: 12_000_000,
+                            pid: Some(1420),
+                            path: None,
+                            timestamp: Some(Utc::now()),
+                        },
+                        CausalNode {
+                            id: "dir:target".to_string(),
+                            kind: CausalNodeKind::Directory,
+                            label: "target/".to_string(),
+                            subtitle: Some("Rust build artifacts".to_string()),
+                            bytes_impact: 512 * 1024 * 1024,
+                            rate_bytes_per_sec: 0,
+                            pid: None,
+                            path: Some(self.paths.home.join("src/broomie/target")),
+                            timestamp: Some(Utc::now()),
+                        },
+                    ],
+                    edges: vec![CausalEdge {
+                        from_id: "proc:cargo".to_string(),
+                        to_id: "dir:target".to_string(),
+                        kind: CausalEdgeKind::WroteTo,
+                        weight_bytes: 512 * 1024 * 1024,
+                        confidence: 0.92,
+                        label: "cargo wrote 512 MiB into target/".to_string(),
+                    }],
+                    spikes: Vec::new(),
+                    total_attributed_growth_bytes: 512 * 1024 * 1024,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::CausalForensicsReady(Box::new(graph)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::GetHelperStatus => {
+                if self.read_only {
+                    return Err(BroomieError::Other(
+                        "read-only backend cannot access broomie-helper or mutate state"
+                            .to_string(),
+                    ));
+                }
+                let status = HelperServiceStatus {
+                    opt_in_enabled: self.config().helper_opt_in_enabled,
+                    binary_path: Some(PathBuf::from("/usr/local/bin/broomie-helper")),
+                    socket_endpoint: "/run/broomie-helper/helper.sock".to_string(),
+                    service_name: "broomie-helper.service".to_string(),
+                    installed: false,
+                    running: false,
+                    protocol_version: None,
+                    ebpf_mode: "UserSpaceFallback: mock".to_string(),
+                    capabilities: None,
+                    rendered_service_template: Some(
+                        "[Unit]\nDescription=Mock Helper\n".to_string(),
+                    ),
+                    notes: vec!["Mock helper status".to_string()],
+                };
+                RealCoreBackend::emit(&events, CoreEvent::HelperStatusReady(Box::new(status)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::InstallHelperService { dry_run } => {
+                if self.read_only {
+                    return Err(BroomieError::Other(
+                        "read-only backend cannot access broomie-helper or mutate state"
+                            .to_string(),
+                    ));
+                }
+                if !dry_run && let Ok(mut cfg) = self.config.write() {
+                    cfg.helper_opt_in_enabled = true;
+                }
+                let status = HelperServiceStatus {
+                    opt_in_enabled: self.config().helper_opt_in_enabled,
+                    binary_path: Some(PathBuf::from("/usr/local/bin/broomie-helper")),
+                    socket_endpoint: "/run/broomie-helper/helper.sock".to_string(),
+                    service_name: "broomie-helper.service".to_string(),
+                    installed: !dry_run,
+                    running: !dry_run,
+                    protocol_version: if dry_run { None } else { Some(1) },
+                    ebpf_mode: "UserSpaceFallback: mock".to_string(),
+                    capabilities: None,
+                    rendered_service_template: Some(
+                        "[Unit]\nDescription=Mock Helper\n".to_string(),
+                    ),
+                    notes: vec![if dry_run {
+                        "Mock dry-run helper install".to_string()
+                    } else {
+                        "Mock helper installed".to_string()
+                    }],
+                };
+                RealCoreBackend::emit(&events, CoreEvent::HelperStatusReady(Box::new(status)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::UninstallHelperService { dry_run } => {
+                if self.read_only {
+                    return Err(BroomieError::Other(
+                        "read-only backend cannot access broomie-helper or mutate state"
+                            .to_string(),
+                    ));
+                }
+                if !dry_run && let Ok(mut cfg) = self.config.write() {
+                    cfg.helper_opt_in_enabled = false;
+                }
+                let status = HelperServiceStatus {
+                    opt_in_enabled: self.config().helper_opt_in_enabled,
+                    binary_path: Some(PathBuf::from("/usr/local/bin/broomie-helper")),
+                    socket_endpoint: "/run/broomie-helper/helper.sock".to_string(),
+                    service_name: "broomie-helper.service".to_string(),
+                    installed: false,
+                    running: false,
+                    protocol_version: None,
+                    ebpf_mode: "UserSpaceFallback: mock".to_string(),
+                    capabilities: None,
+                    rendered_service_template: Some(
+                        "[Unit]\nDescription=Mock Helper\n".to_string(),
+                    ),
+                    notes: vec![if dry_run {
+                        "Mock dry-run helper uninstall".to_string()
+                    } else {
+                        "Mock helper uninstalled".to_string()
+                    }],
+                };
+                RealCoreBackend::emit(&events, CoreEvent::HelperStatusReady(Box::new(status)))
+                    .await;
+                Ok(())
+            }
             CoreCommand::ScanTrashAndAuditUndo => {
                 if self.trash_emptied.read().map(|g| *g).unwrap_or(false) {
                     RealCoreBackend::emit(
@@ -4815,6 +5588,7 @@ impl CoreBackend for MockCoreBackend {
                     execute_mock_recovery_command(
                         CoreCommand::ScanTrashAndAuditUndo,
                         &self.paths.home,
+                        Arc::clone(&self.unlocked_volumes),
                         &events,
                         &cancel,
                     )
@@ -4891,8 +5665,825 @@ impl CoreBackend for MockCoreBackend {
             | CoreCommand::ExportRecoveryCandidates { .. }
             | CoreCommand::ListRecoverySessions { .. }
             | CoreCommand::LoadRecoverySession { .. }
-            | CoreCommand::DeleteRecoverySession { .. }) => {
-                execute_mock_recovery_command(cmd, &self.paths.home, &events, &cancel).await
+            | CoreCommand::DeleteRecoverySession { .. }
+            | CoreCommand::GenerateDdrescueDomainMapfile { .. }
+            | CoreCommand::ApplyDdrescueFillMode { .. }
+            | CoreCommand::AnalyzeDdrescueBadSectorImpact { .. }
+            | CoreCommand::RepairMp4Streaming { .. }
+            | CoreCommand::BuildRecoveryMacbTimeline { .. }
+            | CoreCommand::SearchUnallocatedKeywords { .. }
+            | CoreCommand::DiffSnapperSnapshots { .. }
+            | CoreCommand::RollbackSnapperSnapshot { .. }
+            | CoreCommand::ReloadExternalCarvingRules { .. }
+            | CoreCommand::StitchCameraVideoAcr { .. }
+            | CoreCommand::ScanVirtualRaid { .. }) => {
+                execute_mock_recovery_command(
+                    cmd,
+                    &self.paths.home,
+                    Arc::clone(&self.unlocked_volumes),
+                    &events,
+                    &cancel,
+                )
+                .await
+            }
+            CoreCommand::InspectFileLocks { target_paths } => {
+                let report = FileLockReport {
+                    target_paths: target_paths.clone(),
+                    holders: target_paths
+                        .first()
+                        .map(|p| {
+                            vec![FileLockHolder {
+                                pid: 4242,
+                                process_name: "mock-holder".to_string(),
+                                exe: Some(PathBuf::from("/usr/bin/mock-holder")),
+                                matched_path: p.clone(),
+                                fd_or_handle: "fd:7".to_string(),
+                                access_mode: "write".to_string(),
+                                is_elevated_target: false,
+                            }]
+                        })
+                        .unwrap_or_default(),
+                    used_helper: false,
+                    partial_permission_warning: None,
+                    notes: vec!["Mock FileLocksmith report".to_string()],
+                };
+                RealCoreBackend::emit(&events, CoreEvent::FileLocksReady(Box::new(report))).await;
+                Ok(())
+            }
+            CoreCommand::SampleAggregatedApps {
+                include_background_services,
+            } => {
+                let mut groups = vec![AggregatedAppGroup {
+                    group_id: "desktop:firefox".to_string(),
+                    display_name: "Firefox".to_string(),
+                    source: AppGroupSource::ParentExecutable,
+                    is_background_service: false,
+                    pids: vec![1204, 1205],
+                    process_count: 2,
+                    total_cpu_percent: 12.5,
+                    total_memory_bytes: 512 * 1024 * 1024,
+                    total_vram_bytes: 64 * 1024 * 1024,
+                    total_net_rx_bytes_per_sec: 100_000,
+                    total_net_tx_bytes_per_sec: 20_000,
+                }];
+                if include_background_services {
+                    groups.push(AggregatedAppGroup {
+                        group_id: "systemd:docker".to_string(),
+                        display_name: "Docker Daemon".to_string(),
+                        source: AppGroupSource::SystemdCgroup,
+                        is_background_service: true,
+                        pids: vec![880],
+                        process_count: 1,
+                        total_cpu_percent: 2.0,
+                        total_memory_bytes: 128 * 1024 * 1024,
+                        total_vram_bytes: 0,
+                        total_net_rx_bytes_per_sec: 0,
+                        total_net_tx_bytes_per_sec: 0,
+                    });
+                }
+                RealCoreBackend::emit(&events, CoreEvent::AggregatedAppsReady(groups)).await;
+                Ok(())
+            }
+            CoreCommand::ListTriggerRules => {
+                RealCoreBackend::emit(&events, CoreEvent::TriggerRulesReady(Vec::new())).await;
+                Ok(())
+            }
+            CoreCommand::UpsertTriggerRule { rule } => {
+                if self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "UpsertTriggerRule cannot run in read-only mode".to_string(),
+                    ));
+                }
+                RealCoreBackend::emit(&events, CoreEvent::TriggerRulesReady(vec![rule])).await;
+                Ok(())
+            }
+            CoreCommand::DeleteTriggerRule { .. } => {
+                if self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "DeleteTriggerRule cannot run in read-only mode".to_string(),
+                    ));
+                }
+                RealCoreBackend::emit(&events, CoreEvent::TriggerRulesReady(Vec::new())).await;
+                Ok(())
+            }
+            CoreCommand::EvaluateTriggersNow => {
+                RealCoreBackend::emit(&events, CoreEvent::TriggersEvaluated(Vec::new())).await;
+                Ok(())
+            }
+            CoreCommand::SleepApp {
+                app_id,
+                display_name,
+                pids,
+                unit_names,
+                dry_run,
+            } => {
+                if self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "SleepApp cannot run in read-only mode".to_string(),
+                    ));
+                }
+                let rec = AppSleepStateRecord {
+                    app_id,
+                    display_name,
+                    platform: "linux".to_string(),
+                    state: if dry_run { "dry_run_sleep" } else { "sleeping" }.to_string(),
+                    suspended_pids_json: serde_json::to_string(&pids).unwrap_or_default(),
+                    disabled_units_json: serde_json::to_string(&unit_names).unwrap_or_default(),
+                    estimated_ram_bytes: 128 * 1024 * 1024,
+                    slept_at_ms: Utc::now().timestamp_millis(),
+                    woken_at_ms: None,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::AppSleepUpdated(Box::new(rec))).await;
+                Ok(())
+            }
+            CoreCommand::WakeApp { app_id, dry_run } => {
+                if self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "WakeApp cannot run in read-only mode".to_string(),
+                    ));
+                }
+                let now_ms = Utc::now().timestamp_millis();
+                let rec = AppSleepStateRecord {
+                    app_id,
+                    display_name: "Mock App".to_string(),
+                    platform: "linux".to_string(),
+                    state: if dry_run { "dry_run_wake" } else { "woken" }.to_string(),
+                    suspended_pids_json: "[]".to_string(),
+                    disabled_units_json: "[]".to_string(),
+                    estimated_ram_bytes: 0,
+                    slept_at_ms: now_ms.saturating_sub(60_000),
+                    woken_at_ms: Some(now_ms),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::AppSleepUpdated(Box::new(rec))).await;
+                Ok(())
+            }
+            CoreCommand::ListAppSleepStates => {
+                RealCoreBackend::emit(&events, CoreEvent::AppSleepStatesReady(Vec::new())).await;
+                Ok(())
+            }
+            CoreCommand::RunProBalancePass { dry_run } => {
+                if self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "RunProBalancePass cannot run in read-only mode".to_string(),
+                    ));
+                }
+                let report = ProBalancePassReport {
+                    evaluated_at: Utc::now(),
+                    enabled: self.config().probalance_policy.enabled,
+                    dry_run,
+                    candidates: Vec::new(),
+                    outcomes: Vec::new(),
+                    skipped_protected_count: 1,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::ProBalancePassReady(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::SampleNetworkTimeline {
+                since_hours,
+                bucket_secs,
+                ..
+            } => {
+                let report = NetworkTimelineReport {
+                    generated_at: Utc::now(),
+                    since_hours,
+                    bucket_secs: bucket_secs.max(60),
+                    total_rx_bytes: 0,
+                    total_tx_bytes: 0,
+                    buckets: Vec::new(),
+                    top_apps: Vec::new(),
+                    top_asns: Vec::new(),
+                    top_countries: Vec::new(),
+                    record_count: 0,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::NetworkTimelineReady(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::SampleNetworkAnomalies => {
+                RealCoreBackend::emit(&events, CoreEvent::NetworkAnomaliesReady(Vec::new())).await;
+                Ok(())
+            }
+            CoreCommand::ExportNetworkPcap {
+                out_path,
+                max_packets: _,
+            } => {
+                if self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "ExportNetworkPcap cannot run in read-only mode".to_string(),
+                    ));
+                }
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::NetworkPcapExported {
+                        out_path,
+                        packet_count: 0,
+                        bytes_written: 24,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::InspectNetworkPcap { .. } => {
+                let report = PcapInspectReport {
+                    magic: "0xa1b2c3d4".to_string(),
+                    version_major: 2,
+                    version_minor: 4,
+                    snaplen: 65535,
+                    linktype: 1,
+                    packet_count: 0,
+                    total_bytes: 24,
+                    truncated: false,
+                    packets: Vec::new(),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::NetworkPcapInspected(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::ImportWinapp2Ini {
+                source_label,
+                ini_content,
+                ..
+            } => {
+                if self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "ImportWinapp2Ini cannot run in read-only mode".to_string(),
+                    ));
+                }
+                let report = transpile_winapp2_ini(&source_label, &ini_content);
+                RealCoreBackend::emit(&events, CoreEvent::Winapp2ImportReady(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::ExplainEntity {
+                kind,
+                identifier,
+                detail,
+                use_ai_fallback,
+            } => {
+                let explanation = explain_entity(
+                    kind,
+                    &identifier,
+                    detail.as_deref(),
+                    use_ai_fallback,
+                    &self.config(),
+                    &self.paths,
+                );
+                RealCoreBackend::emit(&events, CoreEvent::EntityExplained(Box::new(explanation)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::PickWindowTarget => {
+                let picked = PickedWindowTarget {
+                    pid: 1204,
+                    process_name: "firefox".to_string(),
+                    window_title: Some("Mozilla Firefox".to_string()),
+                    exe: Some(PathBuf::from("/usr/bin/firefox")),
+                    app_identifier: Some("org.mozilla.firefox".to_string()),
+                    source: "mock".to_string(),
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::WindowTargetPicked(Box::new(Some(picked))),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::RunBatchSilentUninstall { dry_run, .. } => {
+                if self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "RunBatchSilentUninstall cannot run in read-only mode".to_string(),
+                    ));
+                }
+                let report = BatchUninstallReport {
+                    dry_run,
+                    sequential_only: true,
+                    results: Vec::new(),
+                    succeeded_count: 0,
+                    failed_count: 0,
+                    manual_required_count: 0,
+                    pending_count: 0,
+                    total_leftover_bytes: 0,
+                    cancelled: false,
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::BatchUninstallCompleted(Box::new(report)),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::ScanFilenameSanitize { root } => {
+                let report = FilenameSanitizeReport {
+                    root,
+                    scanned_files: 0,
+                    candidates: Vec::new(),
+                    collision_count: 0,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::FilenameSanitizeReady(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::ApplyFilenameSanitize { dry_run, .. } => {
+                if self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "ApplyFilenameSanitize cannot run in read-only mode".to_string(),
+                    ));
+                }
+                let result = FilenameSanitizeApplyResult {
+                    dry_run,
+                    renamed_count: 0,
+                    skipped_collision_count: 0,
+                    failed_count: 0,
+                    outcomes: Vec::new(),
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::FilenameSanitizeApplied(Box::new(result)),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::ScanCorruptedVideosAndElf { root, .. } => {
+                let report = MediaElfHygieneReport {
+                    videos: CorruptedVideoReport {
+                        root: root.clone(),
+                        ffprobe_available: false,
+                        scanned_videos: 0,
+                        corrupted_videos: Vec::new(),
+                        note: Some("Mock media scan".to_string()),
+                    },
+                    elf: NonStrippedElfReport {
+                        root,
+                        scanned_elf_files: 0,
+                        non_stripped_binaries: Vec::new(),
+                        total_strippable_bytes: 0,
+                    },
+                };
+                RealCoreBackend::emit(&events, CoreEvent::MediaElfHygieneReady(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::WipeFreeSpace { options } => {
+                if self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "WipeFreeSpace cannot run in read-only mode".to_string(),
+                    ));
+                }
+                let report = WipeFreeSpaceReport {
+                    target_dir: options.target_dir,
+                    filesystem: "ext4".to_string(),
+                    is_solid_state_or_trim: true,
+                    ssd_wear_warning: Some("Mock SSD wear warning".to_string()),
+                    bytes_written: 0,
+                    aborted_or_cancelled: false,
+                    dry_run: options.dry_run,
+                    cleaned_up_temp_file: true,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::WipeFreeSpaceCompleted(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::ScanPupThreats { custom_roots } => {
+                let report = PupScanReport {
+                    scanned_hotspots: custom_roots,
+                    scanned_files: 0,
+                    scanned_extensions: 0,
+                    findings: Vec::new(),
+                    rules_loaded: 0,
+                    cancelled: false,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::PupScanReady(Box::new(report))).await;
+                Ok(())
+            }
+            CoreCommand::QuarantineFile {
+                path,
+                reason,
+                rule_id,
+                severity,
+            } => {
+                if self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "QuarantineFile cannot run in read-only mode".to_string(),
+                    ));
+                }
+                let rec = QuarantineEntryRecord {
+                    id: "mock-q-1".to_string(),
+                    original_path: path.to_string_lossy().into_owned(),
+                    quarantine_path: self
+                        .paths
+                        .data_dir
+                        .join("quarantine/blobs/mock-q-1.bqv")
+                        .to_string_lossy()
+                        .into_owned(),
+                    blake3_hex: "0".repeat(64),
+                    size_bytes: 0,
+                    unix_mode: 0o600,
+                    reason,
+                    rule_id,
+                    severity,
+                    cipher_suite: "chacha20-poly1305".to_string(),
+                    nonce_hex: "0".repeat(24),
+                    quarantined_at_ms: Utc::now().timestamp_millis(),
+                    restored_at_ms: None,
+                    status: "quarantined".to_string(),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::QuarantineUpdated(Box::new(rec))).await;
+                Ok(())
+            }
+            CoreCommand::ListQuarantineEntries { .. } => {
+                RealCoreBackend::emit(&events, CoreEvent::QuarantineEntriesReady(Vec::new())).await;
+                Ok(())
+            }
+            CoreCommand::RestoreQuarantinedFile {
+                entry_id,
+                dest_override,
+                dry_run,
+                ..
+            } => {
+                if self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "RestoreQuarantinedFile cannot run in read-only mode".to_string(),
+                    ));
+                }
+                let outcome = QuarantineRestoreOutcome {
+                    entry_id,
+                    destination: dest_override
+                        .unwrap_or_else(|| self.paths.home.join("restored.bin")),
+                    bytes_written: 0,
+                    blake3_hex: "0".repeat(64),
+                    unix_mode: 0,
+                    skipped: false,
+                    dry_run,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::QuarantineRestored(Box::new(outcome)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::PurgeQuarantinedFile { entry_id } => {
+                if self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "PurgeQuarantinedFile cannot run in read-only mode".to_string(),
+                    ));
+                }
+                RealCoreBackend::emit(&events, CoreEvent::QuarantinePurged { entry_id }).await;
+                Ok(())
+            }
+            CoreCommand::VerifyMachineBundle { .. } => {
+                let diff = MachineBundleDiff {
+                    added: Vec::new(),
+                    removed: Vec::new(),
+                    changed: Vec::new(),
+                    unchanged_count: 0,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::MachineBundleVerified(Box::new(diff)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::InstallDatasetPack { kind, .. } => {
+                if self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "InstallDatasetPack cannot run in read-only mode".to_string(),
+                    ));
+                }
+                let entry = DatasetStatusEntry {
+                    kind,
+                    name: kind.as_str().to_string(),
+                    installed: true,
+                    path: Some(self.paths.data_dir.join("data").join(kind.as_str())),
+                    size_bytes: Some(0),
+                    sha256: Some("0".repeat(64)),
+                    note: Some("Mock dataset installed".to_string()),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::DatasetStatusReady(vec![entry])).await;
+                Ok(())
+            }
+            CoreCommand::ListDatasetStatuses => {
+                let statuses = vec![
+                    DatasetStatusEntry {
+                        kind: DatasetPackKind::GeoIpCountryMmdb,
+                        name: "GeoIP Country/City MMDB".to_string(),
+                        installed: false,
+                        path: None,
+                        size_bytes: None,
+                        sha256: None,
+                        note: None,
+                    },
+                    DatasetStatusEntry {
+                        kind: DatasetPackKind::GeoIpAsnMmdb,
+                        name: "GeoIP ASN MMDB".to_string(),
+                        installed: false,
+                        path: None,
+                        size_bytes: None,
+                        sha256: None,
+                        note: None,
+                    },
+                    DatasetStatusEntry {
+                        kind: DatasetPackKind::Winapp2Ini,
+                        name: "Winapp2.ini Community Cleaner Pack".to_string(),
+                        installed: false,
+                        path: None,
+                        size_bytes: None,
+                        sha256: None,
+                        note: None,
+                    },
+                    DatasetStatusEntry {
+                        kind: DatasetPackKind::NsrlBloomFilter,
+                        name: "NSRL Bloom Filter (nsrl_bloom.bin)".to_string(),
+                        installed: false,
+                        path: None,
+                        size_bytes: None,
+                        sha256: None,
+                        note: None,
+                    },
+                ];
+                RealCoreBackend::emit(&events, CoreEvent::DatasetStatusReady(statuses)).await;
+                Ok(())
+            }
+            CoreCommand::UnlockEncryptedVolume { source_path, .. } => {
+                if self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "UnlockEncryptedVolume cannot run in read-only mode".to_string(),
+                    ));
+                }
+                let mock_reader: Arc<dyn ReadAt> =
+                    Arc::new(MemorySource::new(vec![0u8; 64 * 1024]));
+                let session_id = insert_unlocked_volume(
+                    &self.unlocked_volumes,
+                    "mock-unlock",
+                    UnlockedVolumeEntry {
+                        reader: mock_reader,
+                        sector_size: 512,
+                        source_path,
+                        created_at: Instant::now(),
+                        ttl: DEFAULT_UNLOCK_SESSION_TTL,
+                    },
+                )?;
+                let info = UnlockVolumeInfo {
+                    session_id: Some(session_id.clone()),
+                    container_kind: EncryptedContainerKind::Luks2,
+                    cipher: "aes-xts-plain64".to_string(),
+                    key_bits: 512,
+                    sector_size: 512,
+                    volume_size_bytes: 64 * 1024,
+                    volume_uuid: Some("00000000-0000-4000-8000-000000000001".to_string()),
+                    label: Some("MockUnlocked".to_string()),
+                    read_only: true,
+                    warnings: Vec::new(),
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::EncryptedVolumeUnlocked {
+                        session_id,
+                        info: Box::new(info),
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::CloseUnlockedVolume { session_id } => {
+                if self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "CloseUnlockedVolume cannot run in read-only mode".to_string(),
+                    ));
+                }
+                let _ = close_unlocked_volume(&self.unlocked_volumes, &session_id)?;
+                RealCoreBackend::emit(&events, CoreEvent::UnlockedVolumeClosed { session_id })
+                    .await;
+                Ok(())
+            }
+            CoreCommand::ProbeSmartStoryAndBenchmark {
+                device_id,
+                run_benchmark,
+                benchmark_dir,
+            } => {
+                let dev = device_id.unwrap_or_else(|| "/dev/nvme0n1".to_string());
+                let stories = vec![SmartStoryReport {
+                    device_id: dev.clone(),
+                    model: "Samsung SSD 990 PRO 2TB".to_string(),
+                    grade: SmartHealthGrade::Healthy,
+                    wear_percent: Some(4),
+                    power_on_hours: Some(1240),
+                    tbw_written_tb: Some(18.4),
+                    estimated_lifetime_left_days: Some(1240),
+                    estimated_lifetime_label: "~1240 days remaining".to_string(),
+                    summary_story: format!("{dev} is healthy with 4% wear."),
+                    attributes: Vec::new(),
+                }];
+                let benchmark = Some(SsdTrimAndBenchmarkReport {
+                    device_id: dev,
+                    trim_supported: Some(true),
+                    trim_detail: "Mock TRIM enabled".to_string(),
+                    benchmark_dir: if run_benchmark { benchmark_dir } else { None },
+                    sequential_read_mb_per_sec: run_benchmark.then_some(3400.0),
+                    sequential_write_mb_per_sec: run_benchmark.then_some(2800.0),
+                    benchmark_skipped_reason: None,
+                });
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::SmartStoryAndBenchmarkReady { stories, benchmark },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::ExportRmaDiagnosticBundle { out_path, .. } => {
+                if self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "ExportRmaDiagnosticBundle cannot run in read-only mode".to_string(),
+                    ));
+                }
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::RmaDiagnosticBundleExported {
+                        out_path,
+                        device_count: 1,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::PlanEmergencyEvacuation {
+                device_id,
+                source_mount,
+                dest_dir,
+            } => {
+                let plan = EmergencyEvacuationPlan {
+                    device_id,
+                    source_mount: source_mount.clone(),
+                    dest_dir: dest_dir.clone(),
+                    destination_check: dest_dir.map(|_| DestinationCheck::Separate),
+                    items: vec![EmergencyEvacuationItem {
+                        priority: EmergencyEvacuationPriority::CriticalKeysAndDirtyGit,
+                        source_path: source_mount.join(".ssh/id_ed25519"),
+                        rel_dest_path: PathBuf::from(".ssh/id_ed25519"),
+                        size_bytes: 512,
+                        reason: "Critical cryptographic key material".to_string(),
+                        selected: true,
+                    }],
+                    total_bytes: 512,
+                    critical_count: 1,
+                    documents_count: 0,
+                    warnings: Vec::new(),
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::EmergencyEvacuationPlanReady(Box::new(plan)),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::ExecuteEmergencyEvacuation {
+                plan,
+                dest_dir,
+                dry_run,
+                ..
+            } => {
+                if !dry_run && self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "ExecuteEmergencyEvacuation cannot run in read-only mode".to_string(),
+                    ));
+                }
+                let summary = EmergencyEvacuationSummary {
+                    device_id: plan.device_id,
+                    source_mount: plan.source_mount,
+                    dest_dir,
+                    dry_run,
+                    files_copied: plan.items.iter().filter(|i| i.selected).count(),
+                    files_skipped: plan.items.iter().filter(|i| !i.selected).count(),
+                    files_failed: 0,
+                    bytes_copied: plan.total_bytes,
+                    errors: Vec::new(),
+                    domain_image_summary: None,
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::EmergencyEvacuationCompleted(Box::new(summary)),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::ScanRemoteDiskSsh { target_uri } => {
+                let report = RemoteSshScanReport {
+                    target: broomie_analyzer::RemoteSshTarget::parse(&target_uri)?,
+                    tree: DiskTreeNode {
+                        name: "remote".to_string(),
+                        path: PathBuf::from("/"),
+                        size_bytes: 1024,
+                        apparent_bytes: 1024,
+                        file_count: 1,
+                        dir_count: 1,
+                        is_dir: true,
+                        children: Vec::new(),
+                        modified_at: None,
+                    },
+                    extras: DiskTreeScanExtras::default(),
+                    entry_count: 1,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::RemoteDiskSshReady(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::PlanRemoteUpgrade {
+                hosts,
+                pre_hook,
+                post_hook,
+            } => {
+                let plan = RemoteUpgradePlan {
+                    hosts: hosts
+                        .into_iter()
+                        .map(|h| RemoteHostProbe {
+                            ssh_destination: h.clone(),
+                            host_spec: h,
+                            reachable: true,
+                            package_manager: "apt".to_string(),
+                            pending_updates: 3,
+                            preview_command: "sudo -n apt-get upgrade -y".to_string(),
+                            detail: "Mock reachable host".to_string(),
+                        })
+                        .collect(),
+                    pre_hook,
+                    post_hook,
+                    warnings: Vec::new(),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::RemoteUpgradePlanReady(Box::new(plan)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::ApplyRemoteUpgrade {
+                hosts,
+                confirmed,
+                dry_run,
+                ..
+            } => {
+                if !dry_run && self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "ApplyRemoteUpgrade cannot run in read-only mode".to_string(),
+                    ));
+                }
+                let outcomes: Vec<RemoteHostUpgradeOutcome> = hosts
+                    .into_iter()
+                    .map(|h| RemoteHostUpgradeOutcome {
+                        host_spec: h,
+                        package_manager: "apt".to_string(),
+                        pre_hook_output: None,
+                        upgrade_output: Some("Mock upgrade ok".to_string()),
+                        post_hook_output: None,
+                        command_preview: "sudo -n apt-get upgrade -y".to_string(),
+                        succeeded: true,
+                        dry_run,
+                        skipped_reason: None,
+                    })
+                    .collect();
+                let count = outcomes.len();
+                let report = RemoteUpgradeReport {
+                    dry_run,
+                    confirmed,
+                    total_hosts: count,
+                    succeeded_hosts: count,
+                    failed_hosts: 0,
+                    skipped_hosts: 0,
+                    outcomes,
+                    notes: Vec::new(),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::RemoteUpgradeApplied(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::RunEcmpTraceroute { config } => {
+                let report = EcmpTracerouteReport {
+                    target: config.target,
+                    tool_used: "mock-ecmp".to_string(),
+                    flows_probed: usize::from(config.flows),
+                    distinct_path_count: 2,
+                    ecmp_detected: true,
+                    divergent_hops: vec![2],
+                    hops: vec![EcmpHopSummary {
+                        hop_ttl: 2,
+                        responders: vec!["10.0.0.1".to_string(), "10.0.0.2".to_string()],
+                        asns: Vec::new(),
+                        distinct_responder_count: 2,
+                        is_divergent: true,
+                        min_rtt_ms: Some(1.1),
+                        avg_rtt_ms: Some(1.4),
+                        max_rtt_ms: Some(1.8),
+                        lost_flows: 0,
+                    }],
+                    flow_paths: vec![EcmpFlowPath {
+                        flow_id: 0,
+                        hops: vec![Some("10.0.0.1".to_string())],
+                        path_signature: "10.0.0.1".to_string(),
+                    }],
+                    notes: Vec::new(),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::EcmpTracerouteReady(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::RenderPrometheusMetrics => {
+                let metrics_text = "# HELP broomie_cpu_usage_percent Global CPU utilization percentage (0..100).\n# TYPE broomie_cpu_usage_percent gauge\nbroomie_cpu_usage_percent 23.500\n".to_string();
+                RealCoreBackend::emit(&events, CoreEvent::PrometheusMetricsReady { metrics_text })
+                    .await;
+                Ok(())
             }
         }
     }

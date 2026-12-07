@@ -4,15 +4,19 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use broomie_core::RecoverySessionSummary;
-use broomie_core::monitor::{SmartPredictiveReport, SmartTrendDelta};
+use broomie_core::monitor::{SmartHealthGrade, SmartPredictiveReport, SmartTrendDelta};
 use broomie_core::recovery::{
-    AuditUndoSession, ConflictPolicy, DdrescueOptions, DdrescueProgress, DdrescueSummary,
-    DestinationCheck, DiskImageProgress, DiskImageSummary, DriveEntry, DriveInspection,
-    DrivePermissionNotice, EmptyTrashSummary, EncryptionStatus, LostPartitionReport, MediaCategory,
-    Mp4RepairReport, PreviewPayload, Recoverability, RecoveryCandidate, RecoveryExportSummary,
-    RecoveryScanProgress, RecoveryScanSummary, ScanMode, SnapshotEntry, SnapshotInfo, TrashItem,
-    TrashPermissionNotice, VaultProtectOutcome, VaultPruneSummary, VaultRestoreOutcome,
-    VirtualTreeNode,
+    AcrStitchOptions, AcrStitchReport, AuditUndoSession, ConflictPolicy, DdrescueOptions,
+    DdrescueProgress, DdrescueSummary, DestinationCheck, DiskImageProgress, DiskImageSummary,
+    DriveEntry, DriveInspection, DrivePermissionNotice, EmergencyEvacuationPlan,
+    EmergencyEvacuationSummary, EmptyTrashSummary, EncryptionStatus, FileCorruptionReport,
+    FillModeReport, KeywordSearchReport, LostPartitionReport, MacbTimelineReport, MdatStrategy,
+    MediaCategory, Mp4RepairReport, NsrlFilterReport, PreviewPayload, Recoverability,
+    RecoveryCandidate, RecoveryExportSummary, RecoveryScanProgress, RecoveryScanSummary, ScanMode,
+    SnapperDiffReport, SnapperRollbackResult, SnapshotEntry, SnapshotInfo, TrashItem,
+    TrashPermissionNotice, UnlockVolumeInfo, VaultProtectOutcome, VaultPruneSummary,
+    VaultRestoreOutcome, VirtualRaidConfig, VirtualRaidInspection, VirtualRaidLayout,
+    VirtualRaidLevel, VirtualRaidMemberSpec, VirtualTreeNode,
 };
 
 /// Preset block/skip size options for the 4-phase `ddrescue` imager (`None` = engine default 64 KiB).
@@ -77,15 +81,17 @@ pub enum RecoverySubTab {
     #[default]
     TrashUndo,
     Vault,
+    QuarantineVault,
     Snapshots,
     DeepScan,
     Imaging,
 }
 
 impl RecoverySubTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::TrashUndo,
         Self::Vault,
+        Self::QuarantineVault,
         Self::Snapshots,
         Self::DeepScan,
         Self::Imaging,
@@ -95,6 +101,7 @@ impl RecoverySubTab {
         match self {
             Self::TrashUndo => "recovery.tab.trash_undo",
             Self::Vault => "vault.title",
+            Self::QuarantineVault => "quarantine.tab_label",
             Self::Snapshots => "recovery.tab.snapshots",
             Self::DeepScan => "recovery.tab.deep_scan",
             Self::Imaging => "recovery.tab.imaging",
@@ -126,9 +133,13 @@ impl RecoveryViewMode {
 pub enum RecoveryInspectorTarget {
     TrashItem(String),
     VaultEntry(String),
+    QuarantineEntry(String),
     Snapshot(String),
     DeepScanCandidate(u64),
 }
+
+/// Alert payload recorded when predictive S.M.A.R.T. health transitions to a worse grade.
+pub type SmartTransitionAlert = (String, SmartHealthGrade, SmartHealthGrade, Vec<String>);
 
 /// Complete state for all 4 tiers of `broomie-recovery` in the GUI.
 #[derive(Debug, Clone)]
@@ -142,6 +153,8 @@ pub struct RecoveryState {
     // Tier 1: Trash & Broomie Audit 1-Click Undo
     pub audit_undo_sessions: Vec<AuditUndoSession>,
     pub trash_items: Vec<TrashItem>,
+    pub cached_filtered_trash_indices: Vec<usize>,
+    pub cached_trash_filter_key: (usize, String, String),
     pub trash_permission_notices: Vec<TrashPermissionNotice>,
     pub selected_trash_ids: BTreeSet<String>,
     pub trash_search: String,
@@ -214,6 +227,66 @@ pub struct RecoveryState {
     pub mp4_reference_path: Option<PathBuf>,
     pub mp4_output_path: Option<PathBuf>,
     pub last_mp4_repair: Option<Mp4RepairReport>,
+    pub mp4_mdat_strategy: MdatStrategy,
+
+    // v0.14.0 Stage A: ddrescue Domain Mapfile, Fill-Mode, Bad-Sector Impact & Thermal Pause
+    pub ddrescue_domain_mapfile_enabled: bool,
+    pub ddrescue_domain_mapfile_path: Option<PathBuf>,
+    pub ddrescue_use_allocated_domain_from_fs: bool,
+    pub ddrescue_fill_mode_marker: String,
+    pub ddrescue_thermal_pause_celsius: Option<i32>,
+    pub ddrescue_thermal_resume_celsius: Option<i32>,
+    pub last_domain_mapfile_report: Option<Box<(PathBuf, usize, u64, u64)>>,
+    pub last_fill_mode_report: Option<Box<FillModeReport>>,
+    pub bad_sector_impact_reports: Vec<FileCorruptionReport>,
+
+    // v0.14.0 Stage B/C: Snapper Diff/Rollback, Forensics, Carving Rules, Unlock, ACR, RAID & Evacuation
+    pub snapper_config_name: String,
+    pub snapper_pre_id_draft: String,
+    pub snapper_post_id_draft: String,
+    pub snapper_diff_report: Option<Box<SnapperDiffReport>>,
+    pub snapper_rollback_result: Option<Box<SnapperRollbackResult>>,
+
+    pub acr_output_dir: Option<PathBuf>,
+    pub acr_include_lrv_proxy: bool,
+    pub acr_stitch_report: Option<Box<AcrStitchReport>>,
+
+    pub macb_cluster_window_secs: i64,
+    pub macb_timeline: Option<Box<MacbTimelineReport>>,
+    pub macb_csv: Option<String>,
+
+    pub keyword_query: String,
+    pub keyword_use_regex: bool,
+    pub keyword_use_free_map: bool,
+    pub keyword_search_report: Option<Box<KeywordSearchReport>>,
+
+    pub nsrl_skip_known_good: bool,
+    pub nsrl_filter_report: Option<Box<NsrlFilterReport>>,
+
+    pub external_carving_rule_count: usize,
+    pub external_carving_rules_path: Option<PathBuf>,
+
+    pub active_unlocked_session_id: Option<String>,
+    pub unlocked_volume_info: Option<Box<UnlockVolumeInfo>>,
+    pub unlock_passphrase_draft: String,
+    pub unlock_use_recovery_key: bool,
+
+    pub raid_level: VirtualRaidLevel,
+    pub raid_layout: VirtualRaidLayout,
+    pub raid_chunk_size_bytes: u64,
+    pub raid_sector_size: u32,
+    pub raid_member_paths: Vec<Option<PathBuf>>,
+    pub raid_member_stashed_paths: Vec<Option<PathBuf>>,
+    pub raid_new_member_draft: String,
+    pub raid_session_id: Option<String>,
+    pub raid_inspection: Option<Box<VirtualRaidInspection>>,
+
+    pub smart_transition_alert: Option<Box<SmartTransitionAlert>>,
+    pub evacuation_wizard_open: bool,
+    pub evacuation_dest_dir: Option<PathBuf>,
+    pub evacuation_include_disk_image_fallback: bool,
+    pub evacuation_plan: Option<Box<EmergencyEvacuationPlan>>,
+    pub evacuation_summary: Option<Box<EmergencyEvacuationSummary>>,
 }
 
 impl Default for RecoveryState {
@@ -226,6 +299,8 @@ impl Default for RecoveryState {
             loaded_once: false,
             audit_undo_sessions: Vec::new(),
             trash_items: Vec::new(),
+            cached_filtered_trash_indices: Vec::new(),
+            cached_trash_filter_key: (0, String::new(), String::new()),
             trash_permission_notices: Vec::new(),
             selected_trash_ids: BTreeSet::new(),
             trash_search: String::new(),
@@ -288,18 +363,85 @@ impl Default for RecoveryState {
             mp4_reference_path: None,
             mp4_output_path: None,
             last_mp4_repair: None,
+            mp4_mdat_strategy: MdatStrategy::InterleavedAvScan,
+            ddrescue_domain_mapfile_enabled: false,
+            ddrescue_domain_mapfile_path: None,
+            ddrescue_use_allocated_domain_from_fs: false,
+            ddrescue_fill_mode_marker: String::new(),
+            ddrescue_thermal_pause_celsius: Some(55),
+            ddrescue_thermal_resume_celsius: Some(48),
+            last_domain_mapfile_report: None,
+            last_fill_mode_report: None,
+            bad_sector_impact_reports: Vec::new(),
+            snapper_config_name: "root".to_string(),
+            snapper_pre_id_draft: "1".to_string(),
+            snapper_post_id_draft: "2".to_string(),
+            snapper_diff_report: None,
+            snapper_rollback_result: None,
+            acr_output_dir: None,
+            acr_include_lrv_proxy: false,
+            acr_stitch_report: None,
+            macb_cluster_window_secs: 60,
+            macb_timeline: None,
+            macb_csv: None,
+            keyword_query: String::new(),
+            keyword_use_regex: false,
+            keyword_use_free_map: true,
+            keyword_search_report: None,
+            nsrl_skip_known_good: false,
+            nsrl_filter_report: None,
+            external_carving_rule_count: 0,
+            external_carving_rules_path: None,
+            active_unlocked_session_id: None,
+            unlocked_volume_info: None,
+            unlock_passphrase_draft: String::new(),
+            unlock_use_recovery_key: false,
+            raid_level: VirtualRaidLevel::Raid5,
+            raid_layout: VirtualRaidLayout::LeftSymmetric,
+            raid_chunk_size_bytes: 64 * 1024,
+            raid_sector_size: 512,
+            raid_member_paths: Vec::new(),
+            raid_member_stashed_paths: Vec::new(),
+            raid_new_member_draft: String::new(),
+            raid_session_id: None,
+            raid_inspection: None,
+            smart_transition_alert: None,
+            evacuation_wizard_open: false,
+            evacuation_dest_dir: None,
+            evacuation_include_disk_image_fallback: false,
+            evacuation_plan: None,
+            evacuation_summary: None,
         }
     }
 }
 
 impl RecoveryState {
-    /// Returns filtered Trash items matching `trash_search` (and global `search_query` if passed).
-    pub fn filtered_trash_items(&self, global_search: &str) -> Vec<&TrashItem> {
+    /// Rebuilds cached filtered trash item indices on [`RecoveryState`].
+    pub fn rebuild_trash_cache(&mut self, global_search: &str) {
+        self.cached_filtered_trash_indices = self.compute_filtered_trash_indices(global_search);
+        self.cached_trash_filter_key = (
+            self.trash_items.len(),
+            self.trash_search.clone(),
+            global_search.to_string(),
+        );
+    }
+
+    fn is_trash_cache_valid(&self, global_search: &str) -> bool {
+        self.cached_trash_filter_key.0 == self.trash_items.len()
+            && self.cached_trash_filter_key.1 == self.trash_search
+            && self.cached_trash_filter_key.2 == global_search
+    }
+
+    fn compute_filtered_trash_indices(&self, global_search: &str) -> Vec<usize> {
         let local_q = self.trash_search.trim().to_ascii_lowercase();
         let global_q = global_search.trim().to_ascii_lowercase();
         self.trash_items
             .iter()
-            .filter(|item| {
+            .enumerate()
+            .filter_map(|(idx, item)| {
+                if local_q.is_empty() && global_q.is_empty() {
+                    return Some(idx);
+                }
                 let name = item.name.to_ascii_lowercase();
                 let orig = item
                     .original_path
@@ -310,8 +452,44 @@ impl RecoveryState {
                     local_q.is_empty() || name.contains(&local_q) || orig.contains(&local_q);
                 let matches_global =
                     global_q.is_empty() || name.contains(&global_q) || orig.contains(&global_q);
-                matches_local && matches_global
+                (matches_local && matches_global).then_some(idx)
             })
+            .collect()
+    }
+
+    /// Returns count of filtered Trash items in `O(1)` when cache is warm.
+    pub fn filtered_trash_items_len(&self, global_search: &str) -> usize {
+        if self.is_trash_cache_valid(global_search) {
+            self.cached_filtered_trash_indices.len()
+        } else {
+            self.compute_filtered_trash_indices(global_search).len()
+        }
+    }
+
+    /// Returns filtered Trash item at `idx` in `O(1)` when cache is warm.
+    pub fn filtered_trash_item_at(&self, global_search: &str, idx: usize) -> Option<&TrashItem> {
+        if self.is_trash_cache_valid(global_search) {
+            self.cached_filtered_trash_indices
+                .get(idx)
+                .and_then(|&src| self.trash_items.get(src))
+        } else {
+            let indices = self.compute_filtered_trash_indices(global_search);
+            indices.get(idx).and_then(|&src| self.trash_items.get(src))
+        }
+    }
+
+    /// Returns filtered Trash items matching `trash_search` (and global `search_query` if passed).
+    pub fn filtered_trash_items(&self, global_search: &str) -> Vec<&TrashItem> {
+        if self.is_trash_cache_valid(global_search) {
+            return self
+                .cached_filtered_trash_indices
+                .iter()
+                .filter_map(|&idx| self.trash_items.get(idx))
+                .collect();
+        }
+        self.compute_filtered_trash_indices(global_search)
+            .into_iter()
+            .filter_map(|idx| self.trash_items.get(idx))
             .collect()
     }
 
@@ -383,6 +561,11 @@ impl RecoveryState {
                     | EncryptionStatus::FileVault
             )
         })
+    }
+
+    /// `true` when the active source is an encrypted container without an open in-RAM unlock session.
+    pub fn blocks_deep_scan_until_unlocked(&self) -> bool {
+        self.is_source_locked_encrypted() && self.active_unlocked_session_id.is_none()
     }
 
     /// Clears all discovered recovery candidates and their `O(1)` lookup index.
@@ -499,6 +682,19 @@ impl RecoveryState {
     /// Builds [`DdrescueOptions`] from the active `RecoveryState` settings.
     pub fn ddrescue_options(&self) -> DdrescueOptions {
         let def = DdrescueOptions::default();
+        let domain_mapfile_path = if self.ddrescue_domain_mapfile_enabled {
+            self.ddrescue_domain_mapfile_path.clone()
+        } else {
+            None
+        };
+        let fill_mode_marker = {
+            let trimmed = self.ddrescue_fill_mode_marker.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
         DdrescueOptions {
             block_size: self
                 .ddrescue_block_size
@@ -512,6 +708,60 @@ impl RecoveryState {
                 .unwrap_or(def.skip_size),
             max_retries: self.ddrescue_retries,
             allow_unknown_destination: self.image_allow_unknown_dest || self.ddrescue_force,
+            domain_mapfile_path,
+            use_allocated_domain_from_fs: self.ddrescue_use_allocated_domain_from_fs,
+            fill_mode_marker,
+            thermal_pause_celsius: self.ddrescue_thermal_pause_celsius,
+            thermal_resume_celsius: self.ddrescue_thermal_resume_celsius,
+        }
+    }
+
+    /// Clears and zeroizes any pending unlock passphrase draft in memory.
+    pub fn clear_unlock_secret(&mut self) {
+        #[cfg(feature = "rune-ui")]
+        {
+            use zeroize::Zeroize;
+            self.unlock_passphrase_draft.zeroize();
+        }
+        #[cfg(not(feature = "rune-ui"))]
+        {
+            // Overwrite capacity before clearing even without the `zeroize` optional dep.
+            self.unlock_passphrase_draft.replace_range(.., "");
+            self.unlock_passphrase_draft.clear();
+        }
+    }
+
+    /// Builds a [`VirtualRaidConfig`] from the current RAID builder fields.
+    pub fn virtual_raid_config(&self) -> VirtualRaidConfig {
+        let members = self
+            .raid_member_paths
+            .iter()
+            .enumerate()
+            .map(|(slot_index, path)| VirtualRaidMemberSpec {
+                slot_index,
+                path: path.clone(),
+                data_offset_bytes: 0,
+                member_size_bytes: None,
+            })
+            .collect();
+        VirtualRaidConfig {
+            level: self.raid_level,
+            layout: self.raid_layout,
+            chunk_size_bytes: self.raid_chunk_size_bytes.max(512),
+            sector_size: self.raid_sector_size.max(512),
+            members,
+            raid10_copies: 2,
+            array_size_bytes: None,
+        }
+    }
+
+    /// Builds [`AcrStitchOptions`] for reference-free ACR camera video stitching.
+    pub fn acr_stitch_options(&self) -> AcrStitchOptions {
+        AcrStitchOptions {
+            dry_run: self.dry_run,
+            include_lrv_proxy: self.acr_include_lrv_proxy,
+            allow_unknown_destination: self.allow_unknown_destination,
+            ..AcrStitchOptions::default()
         }
     }
 
@@ -635,7 +885,7 @@ pub fn recoverability_filter_key(r: Recoverability) -> &'static str {
     }
 }
 
-/// Human-readable label for a [`MediaCategory`].
+/// Human-readable fallback label for a [`MediaCategory`].
 pub const fn media_category_label(cat: MediaCategory) -> &'static str {
     match cat {
         MediaCategory::Image => "Images",
@@ -646,6 +896,23 @@ pub const fn media_category_label(cat: MediaCategory) -> &'static str {
         MediaCategory::Database => "Database",
         MediaCategory::Other => "Other",
     }
+}
+
+/// Localized label for a [`MediaCategory`].
+pub fn media_category_label_localized(
+    lang: broomie_core::Language,
+    cat: MediaCategory,
+) -> &'static str {
+    let key = match cat {
+        MediaCategory::Image => "recovery.media_cat.image",
+        MediaCategory::Document => "recovery.media_cat.document",
+        MediaCategory::Archive => "recovery.media_cat.archive",
+        MediaCategory::Audio => "recovery.media_cat.audio",
+        MediaCategory::Video => "recovery.media_cat.video",
+        MediaCategory::Database => "recovery.media_cat.database",
+        MediaCategory::Other => "recovery.media_cat.other",
+    };
+    broomie_i18n::tr(lang, key)
 }
 
 /// Ordered list of all [`MediaCategory`] variants for filter chips.

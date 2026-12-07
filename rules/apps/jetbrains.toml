@@ -1,6 +1,6 @@
 id = "app.jetbrains"
-name = "JetBrains IDEs Caches"
-description = "JetBrains IntelliJ, RustRover, PyCharm, WebStorm, and GoLand caches and logs"
+name = "JetBrains IDEs Logs"
+description = "JetBrains IntelliJ, RustRover, PyCharm, WebStorm, and GoLand logs (versioned IDE caches/indexes are managed by Keep-Latest-N SDK Retention)"
 category = "App"
 risk = "Safe"
 os = ["linux", "macos", "windows"]
@@ -28,20 +28,6 @@ process_names = [
 ]
 
 [[targets]]
-label = "JetBrains Caches"
-paths = [
-  "$XDG_CACHE_HOME/JetBrains/*/caches",
-  "$XDG_CACHE_HOME/JetBrains/*/index",
-  "$XDG_CACHE_HOME/JetBrains/*/tmp",
-  "~/Library/Caches/JetBrains/*/caches",
-  "~/Library/Caches/JetBrains/*/index",
-  "~/Library/Caches/JetBrains/*/tmp",
-  "%LOCALAPPDATA%/JetBrains/*/caches",
-  "%LOCALAPPDATA%/JetBrains/*/index",
-]
-risk = "Safe"
-
-[[targets]]
 label = "JetBrains Logs"
 paths = [
   "$XDG_CACHE_HOME/JetBrains/*/log",
@@ -49,3 +35,4 @@ paths = [
   "%LOCALAPPDATA%/JetBrains/*/log",
 ]
 risk = "Safe"
+notes = "IDE logs only; versioned caches and indexes are governed by Keep-Latest-N SDK retention"

@@ -46,11 +46,11 @@ run = "cargo run -p broomie-cli -- doctor"
 
 [tasks.fmt]
 description = "Format Rust and TOML sources in place"
-run = "cargo fmt --all && taplo fmt"
+run = "cargo fmt --all && taplo fmt *.toml .config/*.toml crates/*/*.toml rules/*/*.toml"
 
 [tasks.fmt-check]
 description = "Check Rust and TOML formatting without writing"
-run = "cargo fmt --all -- --check && taplo fmt --check"
+run = "cargo fmt --all -- --check && taplo fmt --check *.toml .config/*.toml crates/*/*.toml rules/*/*.toml"
 
 [tasks.build]
 description = "Build every workspace target and the headless GUI configuration"

@@ -97,6 +97,46 @@ pub(crate) fn list_vault_entries(
     Ok(out)
 }
 
+pub(crate) fn sum_vault_bytes(conn: &Connection) -> Result<u64, StorageError> {
+    let mut stmt =
+        match conn.prepare_cached("SELECT COALESCE(TOTAL(size_bytes), 0) FROM vault_entries") {
+            Ok(stmt) => stmt,
+            Err(err) if is_missing_table_error(&err) => return Ok(0),
+            Err(err) => return Err(StorageError::Sqlite(err)),
+        };
+    stmt.query_row([], |row| {
+        crate::snapshots::value_ref_to_u64(row.get_ref(0)?, 0, "total_vault_bytes")
+    })
+    .map_err(StorageError::from)
+}
+
+pub(crate) fn list_vault_eviction_candidates(
+    conn: &Connection,
+    limit: usize,
+) -> Result<Vec<VaultEntryRecord>, StorageError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let sql = format!(
+        "SELECT {VAULT_ENTRY_COLUMNS}
+         FROM vault_entries
+         ORDER BY created_at ASC, id ASC
+         LIMIT ?1"
+    );
+    let mut stmt = match conn.prepare_cached(&sql) {
+        Ok(stmt) => stmt,
+        Err(err) if is_missing_table_error(&err) => return Ok(Vec::new()),
+        Err(err) => return Err(StorageError::Sqlite(err)),
+    };
+    let rows = stmt.query_map(params![limit_i64], read_raw_vault_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(parse_raw_vault_entry(row?)?);
+    }
+    Ok(out)
+}
+
 pub(crate) fn get_vault_entry(
     conn: &Connection,
     id: &str,

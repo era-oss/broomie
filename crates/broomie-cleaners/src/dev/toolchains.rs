@@ -4,7 +4,7 @@
 //! so hardlinked CAS stores (`pnpm`, `uv`, Nix) report true deduplicated disk consumption
 //! alongside apparent sizes and hardlink savings.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use broomie_platform::StandardPaths;
@@ -12,7 +12,12 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::dev::resolve_env_override_paths;
-use crate::fs_util::{is_real_dir, make_item_id, measure_path_hardlink_stats};
+use crate::dev::sdk_retention::{SdkFamily, SdkVersionedEntry, apply_keep_latest_n_retention};
+use crate::error::CleanerError;
+use crate::fs_util::{
+    is_real_dir, make_item_id, measure_path_hardlink_stats, normalize_lexical_path,
+};
+use crate::traits::{CleanMethod, RiskLevel};
 
 /// Developer toolchain or content-addressable store family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -231,4 +236,365 @@ pub fn scan_toolchains_inventory_with_extra_nix(
         total_dedup_bytes,
         total_hardlink_saved_bytes,
     }
+}
+
+/// Configurable Nix profile roots and active system/user symlinks for `nh clean`-style
+/// generation retention.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NixProfileRoots {
+    pub profile_dirs: Vec<PathBuf>,
+    pub current_system_link: PathBuf,
+    pub booted_system_link: PathBuf,
+    pub user_profile_links: Vec<PathBuf>,
+}
+
+impl NixProfileRoots {
+    /// Resolves standard Nix profile directories and `/run/{current,booted}-system` links for
+    /// `paths`, staying isolated under `paths.home` for synthetic `StandardPaths::for_home(...)`.
+    #[must_use]
+    pub fn for_paths(paths: &StandardPaths) -> Self {
+        let mut profile_dirs = Vec::new();
+        let mut user_profile_links = Vec::new();
+
+        for tmpl in [
+            "$XDG_STATE_HOME/nix/profiles",
+            "~/.local/state/nix/profiles",
+            "~/.local/state/nix/profiles/per-user",
+        ] {
+            if let Some(p) = paths.expand_template(tmpl)
+                && !profile_dirs.contains(&p)
+            {
+                profile_dirs.push(p);
+            }
+        }
+        for tmpl in [
+            "~/.nix-profile",
+            "$XDG_STATE_HOME/nix/profiles/profile",
+            "~/.local/state/nix/profiles/profile",
+            "$XDG_STATE_HOME/nix/profiles/home-manager",
+            "~/.local/state/nix/profiles/home-manager",
+        ] {
+            if let Some(p) = paths.expand_template(tmpl)
+                && !user_profile_links.contains(&p)
+            {
+                user_profile_links.push(p);
+            }
+        }
+
+        if paths.is_real_home() {
+            let sys_profiles = PathBuf::from("/nix/var/nix/profiles");
+            if !profile_dirs.contains(&sys_profiles) {
+                profile_dirs.push(sys_profiles.clone());
+            }
+            if let Ok(user) = std::env::var("USER")
+                && !user.trim().is_empty()
+            {
+                let per_user = sys_profiles.join("per-user").join(user.trim());
+                if !profile_dirs.contains(&per_user) {
+                    profile_dirs.push(per_user.clone());
+                }
+                for link_name in ["profile", "home-manager", "channels"] {
+                    let link = per_user.join(link_name);
+                    if !user_profile_links.contains(&link) {
+                        user_profile_links.push(link);
+                    }
+                }
+            }
+            let sys_link = sys_profiles.join("system");
+            if !user_profile_links.contains(&sys_link) {
+                user_profile_links.push(sys_link);
+            }
+            Self {
+                profile_dirs,
+                current_system_link: PathBuf::from("/run/current-system"),
+                booted_system_link: PathBuf::from("/run/booted-system"),
+                user_profile_links,
+            }
+        } else {
+            let synth_sys = paths.home.join("nix/var/nix/profiles");
+            profile_dirs.push(synth_sys.clone());
+            user_profile_links.push(synth_sys.join("system"));
+            Self {
+                profile_dirs,
+                current_system_link: paths.home.join("run/current-system"),
+                booted_system_link: paths.home.join("run/booted-system"),
+                user_profile_links,
+            }
+        }
+    }
+}
+
+/// A single Nix profile generation symlink discovered under a Nix profile directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NixGenerationEntry {
+    pub profile_dir: PathBuf,
+    pub profile_name: String,
+    pub generation: u64,
+    pub symlink_path: PathBuf,
+    pub store_target: Option<PathBuf>,
+    pub rank_newest_first: usize,
+    pub is_latest_n_kept: bool,
+    pub is_current_system: bool,
+    pub is_booted_system: bool,
+    pub is_active_user_profile: bool,
+    pub prunable: bool,
+    pub protection_reasons: Vec<String>,
+}
+
+/// Parses a Nix generation symlink filename like `"system-100-link"` or `"home-manager-42-link"`
+/// into `(profile_name, generation_number)`.
+#[must_use]
+pub fn parse_nix_generation_link_name(name: &str) -> Option<(String, u64)> {
+    let stem = name.strip_suffix("-link")?;
+    let dash = stem.rfind('-')?;
+    let profile = &stem[..dash];
+    let gen_str = &stem[dash + 1..];
+    if profile.is_empty() || gen_str.is_empty() || !gen_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let gen_num = gen_str.parse::<u64>().ok()?;
+    Some((profile.to_string(), gen_num))
+}
+
+fn collect_symlink_chain_targets(link_path: &Path) -> HashSet<PathBuf> {
+    let mut targets = HashSet::new();
+    let mut cur = link_path.to_path_buf();
+    for _ in 0..16 {
+        let norm = normalize_lexical_path(&cur);
+        targets.insert(norm.clone());
+        if let Ok(canon) = std::fs::canonicalize(&cur) {
+            targets.insert(canon);
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            break;
+        };
+        if !meta.file_type().is_symlink() {
+            break;
+        }
+        let Ok(raw_target) = std::fs::read_link(&cur) else {
+            break;
+        };
+        let next = if raw_target.is_absolute() {
+            raw_target
+        } else if let Some(parent) = cur.parent() {
+            parent.join(raw_target)
+        } else {
+            raw_target
+        };
+        let next_norm = normalize_lexical_path(&next);
+        if !targets.insert(next_norm.clone()) {
+            break;
+        }
+        cur = next_norm;
+    }
+    targets
+}
+
+fn generation_matches_protected_set(gen_path: &Path, protected: &HashSet<PathBuf>) -> bool {
+    if protected.is_empty() {
+        return false;
+    }
+    let gen_targets = collect_symlink_chain_targets(gen_path);
+    gen_targets.iter().any(|p| protected.contains(p))
+}
+
+/// Scans Nix profile generations under `paths` using `keep_latest_n`, strictly protecting
+/// `/run/current-system`, `/run/booted-system`, and active user profile symlink targets.
+#[must_use]
+pub fn scan_nix_generations(
+    paths: &StandardPaths,
+    keep_latest_n: usize,
+) -> Vec<NixGenerationEntry> {
+    let roots = NixProfileRoots::for_paths(paths);
+    scan_nix_generations_with_roots(&roots, keep_latest_n)
+}
+
+/// Variant of [`scan_nix_generations`] accepting explicit [`NixProfileRoots`] for deterministic tests.
+#[must_use]
+pub fn scan_nix_generations_with_roots(
+    roots: &NixProfileRoots,
+    keep_latest_n: usize,
+) -> Vec<NixGenerationEntry> {
+    let current_system_targets = collect_symlink_chain_targets(&roots.current_system_link);
+    let booted_system_targets = collect_symlink_chain_targets(&roots.booted_system_link);
+
+    let mut active_user_targets = HashSet::new();
+    for link in &roots.user_profile_links {
+        active_user_targets.extend(collect_symlink_chain_targets(link));
+    }
+
+    // Also inspect non-generation `<profile>` symlinks inside each profile_dir (e.g. `profile` -> `profile-10-link`).
+    let mut seen_dirs = HashSet::new();
+    let mut discovered_dirs = Vec::new();
+    for dir in &roots.profile_dirs {
+        if !is_real_dir(dir) {
+            continue;
+        }
+        let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| normalize_lexical_path(dir));
+        if seen_dirs.insert(canon) {
+            discovered_dirs.push(dir.clone());
+        }
+    }
+
+    let mut raw_gens = Vec::new();
+    for profile_dir in &discovered_dirs {
+        let Ok(entries) = std::fs::read_dir(profile_dir) else {
+            continue;
+        };
+        let mut paths_in_dir: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths_in_dir.sort();
+
+        for p in &paths_in_dir {
+            let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if parse_nix_generation_link_name(fname).is_none()
+                && std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
+            {
+                active_user_targets.extend(collect_symlink_chain_targets(p));
+            }
+        }
+
+        for p in paths_in_dir {
+            let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some((profile_name, generation)) = parse_nix_generation_link_name(fname) else {
+                continue;
+            };
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if !meta.file_type().is_symlink() {
+                continue;
+            }
+
+            let store_target = std::fs::canonicalize(&p)
+                .ok()
+                .or_else(|| std::fs::read_link(&p).ok());
+
+            let is_current_system = generation_matches_protected_set(&p, &current_system_targets);
+            let is_booted_system = generation_matches_protected_set(&p, &booted_system_targets);
+            let is_active_user_profile = generation_matches_protected_set(&p, &active_user_targets);
+
+            let mut protection_reasons = Vec::new();
+            if is_current_system {
+                protection_reasons.push("Protected: /run/current-system target".to_string());
+            }
+            if is_booted_system {
+                protection_reasons.push("Protected: /run/booted-system target".to_string());
+            }
+            if is_active_user_profile {
+                protection_reasons.push("Protected: active Nix profile symlink target".to_string());
+            }
+
+            raw_gens.push(NixGenerationEntry {
+                profile_dir: profile_dir.clone(),
+                profile_name,
+                generation,
+                symlink_path: p,
+                store_target,
+                rank_newest_first: 0,
+                is_latest_n_kept: false,
+                is_current_system,
+                is_booted_system,
+                is_active_user_profile,
+                prunable: false,
+                protection_reasons,
+            });
+        }
+    }
+
+    let mut grouped: BTreeMap<(PathBuf, String), Vec<usize>> = BTreeMap::new();
+    for (idx, g) in raw_gens.iter().enumerate() {
+        grouped
+            .entry((g.profile_dir.clone(), g.profile_name.clone()))
+            .or_default()
+            .push(idx);
+    }
+
+    for (_key, mut indices) in grouped {
+        indices.sort_by(|&ia, &ib| {
+            raw_gens[ib]
+                .generation
+                .cmp(&raw_gens[ia].generation)
+                .then_with(|| raw_gens[ia].symlink_path.cmp(&raw_gens[ib].symlink_path))
+        });
+        for (rank, idx) in indices.into_iter().enumerate() {
+            let entry = &mut raw_gens[idx];
+            entry.rank_newest_first = rank;
+            entry.is_latest_n_kept = rank < keep_latest_n;
+            if entry.is_latest_n_kept {
+                entry.protection_reasons.push(format!(
+                    "Kept by Keep-Latest-{} policy (rank #{})",
+                    keep_latest_n,
+                    rank + 1
+                ));
+            }
+            let system_protected =
+                entry.is_current_system || entry.is_booted_system || entry.is_active_user_profile;
+            entry.prunable = !entry.is_latest_n_kept && !system_protected;
+        }
+    }
+
+    raw_gens.sort_by(|a, b| {
+        a.profile_dir
+            .cmp(&b.profile_dir)
+            .then_with(|| a.profile_name.cmp(&b.profile_name))
+            .then_with(|| b.generation.cmp(&a.generation))
+    });
+    raw_gens
+}
+
+/// Converts discovered Nix profile generations under `roots` into [`SdkVersionedEntry`] records.
+pub fn collect_nix_retention_candidates(
+    roots: &NixProfileRoots,
+    keep_latest_n: usize,
+    cancel: &CancellationToken,
+) -> Result<Vec<SdkVersionedEntry>, CleanerError> {
+    if cancel.is_cancelled() {
+        return Err(CleanerError::Cancelled);
+    }
+    let gens = scan_nix_generations_with_roots(roots, keep_latest_n);
+    let mut entries = Vec::with_capacity(gens.len());
+
+    for g in gens {
+        if cancel.is_cancelled() {
+            return Err(CleanerError::Cancelled);
+        }
+        let is_protected_by_system_link =
+            g.is_current_system || g.is_booted_system || g.is_active_user_profile;
+        let profile_base = g.profile_dir.join(&g.profile_name);
+        entries.push(SdkVersionedEntry {
+            id: make_item_id("dev.sdk_retention.nix", &g.symlink_path.to_string_lossy()),
+            family: SdkFamily::NixGeneration,
+            group: format!("{}:{}", g.profile_dir.display(), g.profile_name),
+            label: format!("Nix {} generation {}", g.profile_name, g.generation),
+            version: g.generation.to_string(),
+            allowed_root: Some(g.profile_dir),
+            path: g.symlink_path,
+            size_bytes: 0,
+            file_count: 1,
+            rank_newest_first: g.rank_newest_first,
+            is_latest_n_kept: g.is_latest_n_kept,
+            is_protected_by_process: false,
+            is_protected_by_system_link,
+            protected_reasons: g.protection_reasons,
+            active_pids: Vec::new(),
+            prunable: g.prunable,
+            risk: RiskLevel::Caution,
+            method: CleanMethod::CliCommand {
+                program: "nix-env".to_string(),
+                args: vec![
+                    "--profile".to_string(),
+                    profile_base.to_string_lossy().into_owned(),
+                    "--delete-generations".to_string(),
+                    g.generation.to_string(),
+                ],
+            },
+        });
+    }
+
+    apply_keep_latest_n_retention(&mut entries, keep_latest_n);
+    Ok(entries)
 }

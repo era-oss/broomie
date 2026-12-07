@@ -9,7 +9,7 @@ pre-commit:
       run: mise run fmt-check
     - name: typos
       glob: "*.{rs,toml,md,yml,yaml,sh,ps1}"
-      run: typos {staged_files}
+      run: typos --force-exclude {staged_files}
 
 # Pushes verify formatting, clippy/typos lint, dependency audit, and full workspace + headless GUI tests.
 pre-push:

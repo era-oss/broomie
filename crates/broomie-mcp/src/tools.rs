@@ -2,31 +2,33 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use broomie_core::analyzer::{
-    BrokenFilesReport, BrowserExtensionInfo, DiskSnapshotDiff, HiddenSpaceInsight, LargeFileEntry,
-    LargeOldFilter, MachineBundle, MediaDuplicateReport, PackageOwnershipReport,
-    PersistenceAuditReport, SecretHygieneReport, UpgradePlan, UpgradePolicy, VolumeSpaceBreakdown,
+    BrokenFilesReport, BrowserExtensionInfo, BtrfsQgroupEntry, DiskSnapshotDiff,
+    HiddenSpaceInsight, LargeFileEntry, LargeOldFilter, MachineBundle, McpSecurityReport,
+    MediaDuplicateReport, PackageOwnershipReport, PersistenceAuditReport, SecretHygieneReport,
+    UpgradePlan, UpgradePolicy, VolumeSpaceBreakdown, reconcile_volume_space,
 };
 use broomie_core::cleaners::{
     CleanItem, CleanerCategory, CleanerMlImportReport, CloudStorageSummary, DomainStorageEntry,
     GitHygieneReport, ScanFilter,
 };
 use broomie_core::monitor::{
-    AgentNode, AgentState, BootProfileReport, DeepSensorsSnapshot, DuplicateMcpAlert,
-    HardwareHealthSnapshot, JunkReport, ProcessBandwidthSnapshot, ProcessSocketSummary,
-    ResourceSnapshot, SentinelStatus, SmartCareContextEvaluation, SmartCareSchedulePolicy,
-    SmartPredictiveReport, SmartTrendDelta, SystemHealthScore, compute_health_score_with_hardware,
+    AgentNode, AgentState, AgentUsageReport, BootProfileReport, DeepSensorsSnapshot,
+    DuplicateMcpAlert, HardwareHealthSnapshot, JunkReport, NetworkAnomalyAlert,
+    NetworkTimelineReport, ProcessBandwidthSnapshot, ProcessSocketSummary, ResourceSnapshot,
+    SentinelStatus, SmartCareContextEvaluation, SmartCareSchedulePolicy, SmartPredictiveReport,
+    SmartTrendDelta, SystemHealthScore, UsageTokenTotals, compute_health_score_with_hardware,
 };
-use broomie_core::platform::PlatformProfile;
+use broomie_core::platform::{FileLockReport, PlatformProfile};
 use broomie_core::recovery::{
     AuditUndoSession, LostPartitionReport, SnapshotInfo, TrashItem, TrashPermissionNotice,
 };
 use broomie_core::storage::{
-    DiskSnapshotSummary, InstallTraceRecord, SentinelEventRecord, SpaceReclaimedAnalytics,
-    VaultEntryRecord,
+    DiskSnapshotSummary, InstallTraceRecord, QuarantineEntryRecord, SentinelEventRecord,
+    SpaceReclaimedAnalytics, VaultEntryRecord,
 };
 use broomie_core::{
     AutoStartStatus, BroomieError, CleanupPlan, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
-    OptimizationReport, ScanProfile, ScanSummary, SmartCareReport,
+    OptimizationReport, ScanProfile, ScanSummary, SignedCleanupProposal, SmartCareReport,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -35,6 +37,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::McpError;
 use crate::protocol::{CallToolResult, ToolAnnotations, ToolDefinition};
+
+/// Maximum number of root directories accepted by MCP root-list parameters
+/// (`roots`, `project_roots`), bounding per-request filesystem walk fan-out.
+pub const MAX_ROOT_LIST_ITEMS: usize = 64;
+/// Maximum number of entries accepted by MCP package-list parameters
+/// (`managers`, `pinned_packages`).
+pub const MAX_PACKAGE_LIST_ITEMS: usize = 128;
 
 pub const TOOL_SYSTEM_HEALTH: &str = "broomie_system_health";
 pub const TOOL_SCAN_JUNK: &str = "broomie_scan_junk";
@@ -71,6 +80,12 @@ pub const TOOL_SPACE_RECLAIMED_ANALYTICS: &str = "broomie_space_reclaimed_analyt
 pub const TOOL_SMART_CARE_CONTEXT: &str = "broomie_smart_care_context";
 pub const TOOL_LINT_CLEANERML: &str = "broomie_lint_cleanerml";
 pub const TOOL_PACKAGE_DISK_OWNERSHIP: &str = "broomie_package_disk_ownership";
+pub const TOOL_AGENT_USAGE_SUMMARY: &str = "broomie_agent_usage_summary";
+pub const TOOL_MCP_SECURITY_AUDIT: &str = "broomie_mcp_security_audit";
+pub const TOOL_PROPOSE_CLEANUP_PLAN: &str = "broomie_propose_cleanup_plan";
+pub const TOOL_FILE_LOCKS: &str = "broomie_file_locks";
+pub const TOOL_NETWORK_TIMELINE_SUMMARY: &str = "broomie_network_timeline_summary";
+pub const TOOL_QUARANTINE_LIST: &str = "broomie_quarantine_list";
 
 const DEFAULT_MIN_SIZE_MB: u64 = 100;
 const DEFAULT_TOP_FILES: usize = 25;
@@ -95,8 +110,18 @@ const DEFAULT_CLEANERML_SOURCE_LABEL: &str = "mcp-lint";
 const MAX_CLEANERML_XML_BYTES: usize = 256 * 1024;
 const DEFAULT_PACKAGE_OWNERSHIP_MAX_FILES: usize = 5_000;
 const MAX_PACKAGE_OWNERSHIP_MAX_FILES: u64 = 50_000;
+const DEFAULT_PAGINATION_LIMIT: usize = 200;
+const MAX_PAGINATION_LIMIT: u64 = 1_000;
+const MAX_FILE_LOCK_TARGET_PATHS: usize = 256;
+const DEFAULT_NETWORK_TIMELINE_HOURS: i64 = 24;
+const MAX_NETWORK_TIMELINE_HOURS: i64 = 24 * 30;
+const DEFAULT_NETWORK_BUCKET_SECS: u32 = 3600;
+const MIN_NETWORK_BUCKET_SECS: i64 = 60;
+const MAX_NETWORK_BUCKET_SECS: i64 = 86_400;
+const DEFAULT_QUARANTINE_LIST_LIMIT: usize = 100;
+const MAX_QUARANTINE_LIST_LIMIT: u64 = 500;
 
-/// Returns the 35 strictly read-only MCP tool descriptors for `tools/list`.
+/// Returns the 41 strictly read-only MCP tool descriptors for `tools/list`.
 pub fn list_tools() -> Vec<ToolDefinition> {
     let ro = ToolAnnotations::read_only();
     vec![
@@ -120,6 +145,17 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "type": "string",
                         "enum": ["quick", "dev", "deep"],
                         "description": "Scan profile scope: 'quick' (system/browser/app/privacy), 'dev' (toolchains/AI/stale projects), or 'deep' (all categories). Defaults to 'quick'."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 1000,
+                        "description": "Maximum number of items to return, clamped to 1..=1000 (default: 200)."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Number of items to skip for pagination (default: 0)."
                     }
                 },
                 "additionalProperties": false
@@ -257,7 +293,19 @@ pub fn list_tools() -> Vec<ToolDefinition> {
             description: "Strictly read-only listing of OS Trash / Recycle Bin entries and Broomie audit-log undoable sessions (never restores or modifies files; guide users to `broomie recover undo` or GUI).".to_string(),
             input_schema: json!({
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 1000,
+                        "description": "Maximum number of trash items to return, clamped to 1..=1000 (default: 200)."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Number of trash items to skip for pagination (default: 0)."
+                    }
+                },
                 "additionalProperties": false
             }),
             annotations: ro.clone(),
@@ -326,6 +374,17 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     "include_domains": {
                         "type": "boolean",
                         "description": "When true, also inspect read-only browser domain storage footprints and allowlist status. Defaults to false."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 1000,
+                        "description": "Maximum number of extensions to return, clamped to 1..=1000 (default: 200)."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Number of extensions to skip for pagination (default: 0)."
                     }
                 },
                 "additionalProperties": false
@@ -337,7 +396,19 @@ pub fn list_tools() -> Vec<ToolDefinition> {
             description: "Strictly read-only inventory of local AI/LLM model weights (Ollama, HuggingFace, LM Studio, llama.cpp, vLLM), unreferenced orphan blobs, and cross-runtime duplicate clusters. Never deletes or deduplicates files.".to_string(),
             input_schema: json!({
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 1000,
+                        "description": "Maximum number of models to return, clamped to 1..=1000 (default: 200)."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Number of models to skip for pagination (default: 0)."
+                    }
+                },
                 "additionalProperties": false
             }),
             annotations: ro.clone(),
@@ -361,7 +432,8 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     "roots": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional root directories to scan for Git repositories and orphaned worktrees (defaults to user home directory)."
+                        "maxItems": MAX_ROOT_LIST_ITEMS,
+                        "description": "Optional root directories to scan for Git repositories and orphaned worktrees (defaults to user home directory; at most 64 roots)."
                     }
                 },
                 "additionalProperties": false
@@ -443,7 +515,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: TOOL_VOLUME_SPACE_BREAKDOWN.to_string(),
-            description: "Strictly read-only volume space breakdown reconciling total, used, available, purgeable, APFS local snapshots, sibling container volumes, and unreadable/hidden space for a target path (defaults to user home directory). Never modifies disk.".to_string(),
+            description: "Strictly read-only volume space breakdown reconciling total, used, available, purgeable, APFS local snapshots, sibling container volumes, hidden-space reconciliation, Btrfs qgroups, and unreadable/hidden space for a target path (defaults to user home directory). Never modifies disk.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -465,12 +537,14 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     "managers": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional allow-list of package managers to include (e.g. ['brew', 'cargo', 'pacman'])."
+                        "maxItems": MAX_PACKAGE_LIST_ITEMS,
+                        "description": "Optional allow-list of package managers to include (e.g. ['brew', 'cargo', 'pacman']; at most 128 entries)."
                     },
                     "pinned_packages": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional package names or manager-scoped specs (e.g. 'ripgrep' or 'brew:ripgrep') to mark as pinned."
+                        "maxItems": MAX_PACKAGE_LIST_ITEMS,
+                        "description": "Optional package names or manager-scoped specs (e.g. 'ripgrep' or 'brew:ripgrep') to mark as pinned (at most 128 entries)."
                     },
                     "min_release_age_days": {
                         "type": "integer",
@@ -661,6 +735,135 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_AGENT_USAGE_SUMMARY.to_string(),
+            description: "Strictly read-only summary of local AI coding-agent token, prompt-cache hit ratio, 5-hour rolling burn-rate, and estimated USD cost telemetry without persisting SQLite byte offsets or mutating logs.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "harness": {
+                        "type": "string",
+                        "description": "Optional coding-agent harness identifier filter (e.g., 'claude', 'codex', 'opencode', 'cline', 'cursor', 'gemini', 'copilot')."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_MCP_SECURITY_AUDIT.to_string(),
+            description: "Strictly read-only offline audit of MCP server configurations, BLAKE3 entrypoint/schema pinning drift, tool/skill prompt-injection & Unicode steganography, and toxic data-flow chains. Never executes live schema probes or modifies configs.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_roots": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "maxItems": MAX_ROOT_LIST_ITEMS,
+                        "description": "Optional project root directories to inspect for local .mcp.json and agent instruction/skill files (at most 64 roots)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_PROPOSE_CLEANUP_PLAN.to_string(),
+            description: "Strictly read-only cleanup proposal handoff returning a SignedCleanupProposal JSON and `broomie://plan/<hash>` URI without writing to disk, creating proposal.key, persisting to telemetry.db, or executing deletions. Only non-destructive 'trash' and 'dry_run' deletion_mode values are permitted; the proposal is not persisted, so save the returned JSON to a file and have a human verify it with `broomie plan verify <proposal.json>` and apply it with `broomie plan apply <proposal.json>`.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "profile": {
+                        "type": "string",
+                        "enum": ["quick", "dev", "deep"],
+                        "description": "Scan profile scope: 'quick' (system/browser/app/privacy), 'dev' (toolchains/AI/stale projects), or 'deep' (all categories). Defaults to 'quick'."
+                    },
+                    "deletion_mode": {
+                        "type": "string",
+                        "enum": ["trash", "dry_run"],
+                        "description": "Proposed deletion mode ('trash' or 'dry_run'). Defaults to 'trash'. Destructive modes ('shred', 'permanent') are strictly rejected."
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "Optional human-readable rationale included in the proposal payload."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_FILE_LOCKS.to_string(),
+            description: "Strictly read-only user-space file lock and open-handle inspection (File Locksmith) identifying processes holding open descriptors, memory mappings, or locks on target paths. Never terminates processes, never modifies files, and never connects to broomie-helper.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "target_paths": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "maxItems": 256,
+                        "description": "One or more file or directory paths to inspect for open handles and locks (1..=256 paths)."
+                    }
+                },
+                "required": ["target_paths"],
+                "additionalProperties": false
+            }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_NETWORK_TIMELINE_SUMMARY.to_string(),
+            description: "Strictly read-only Network Time Machine rollup summary and network anomaly report (time buckets, top apps, top ASNs, top countries, and active anomaly alerts). Never exports PCAPs or modifies firewall/network state.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "since_hours": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 720,
+                        "description": "Trailing lookback window in hours, clamped to 1..=720 (default: 24)."
+                    },
+                    "bucket_secs": {
+                        "type": "integer",
+                        "minimum": 60,
+                        "maximum": 86400,
+                        "description": "Time-bucket width in seconds, clamped to 60..=86400 (default: 3600)."
+                    },
+                    "process_filter": {
+                        "type": "string",
+                        "description": "Optional process or application group substring filter."
+                    },
+                    "country_filter": {
+                        "type": "string",
+                        "description": "Optional ISO-3166-1 alpha-2 country code filter (e.g., 'US', 'DE')."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_QUARANTINE_LIST.to_string(),
+            description: "Strictly read-only listing of encrypted quarantine vault metadata records (original path, BLAKE3 digest, rule ID, severity, status, timestamps). Never decrypts, restores, quarantines, or purges vault blobs.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "status_filter": {
+                        "type": "string",
+                        "enum": ["quarantined", "restored", "purged"],
+                        "description": "Optional lifecycle status filter ('quarantined', 'restored', or 'purged')."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 500,
+                        "description": "Maximum number of quarantine metadata records to return, clamped to 1..=500 (default: 100)."
+                    }
+                },
+                "additionalProperties": false
+            }),
             annotations: ro,
         },
     ]
@@ -755,8 +958,16 @@ pub(crate) async fn call_tool_rpc_cancellable(
         TOOL_PACKAGE_DISK_OWNERSHIP => {
             handle_package_disk_ownership(arguments, backend, cancel).await
         }
+        TOOL_AGENT_USAGE_SUMMARY => handle_agent_usage_summary(arguments, backend, cancel).await,
+        TOOL_MCP_SECURITY_AUDIT => handle_mcp_security_audit(arguments, backend, cancel).await,
+        TOOL_PROPOSE_CLEANUP_PLAN => handle_propose_cleanup_plan(arguments, backend, cancel).await,
+        TOOL_FILE_LOCKS => handle_file_locks(arguments, backend, cancel).await,
+        TOOL_NETWORK_TIMELINE_SUMMARY => {
+            handle_network_timeline_summary(arguments, backend, cancel).await
+        }
+        TOOL_QUARANTINE_LIST => handle_quarantine_list(arguments, backend, cancel).await,
         other => Ok(CallToolResult::err_message(format!(
-            "Unknown or disallowed tool '{other}'. Only read-only tools are exposed: {TOOL_SYSTEM_HEALTH}, {TOOL_SCAN_JUNK}, {TOOL_LIST_AGENTS}, {TOOL_JUNK_REPORT}, {TOOL_FIND_LARGE_FILES}, {TOOL_SCAN_OPTIMIZATIONS}, {TOOL_SMART_CARE}, {TOOL_SCAN_MEDIA_DUPLICATES}, {TOOL_SCAN_BROKEN_FILES}, {TOOL_LIST_TRASH}, {TOOL_LIST_SNAPSHOTS}, {TOOL_CLOUD_STORAGE_SUMMARY}, {TOOL_DIFF_DISK_SNAPSHOTS}, {TOOL_LIST_BROWSER_EXTENSIONS}, {TOOL_LIST_AI_MODELS}, {TOOL_SCAN_AGENT_STORAGE}, {TOOL_LIST_GIT_WORKTREES}, {TOOL_DEV_INFRA_SUMMARY}, {TOOL_AUDIT_PERSISTENCE}, {TOOL_AUDIT_SECRET_HYGIENE}, {TOOL_AUDIT_PERMISSIONS}, {TOOL_PLAN_CLEANUP}, {TOOL_VOLUME_SPACE_BREAKDOWN}, {TOOL_PLAN_UNIVERSAL_UPGRADE}, {TOOL_EXPORT_MACHINE_BUNDLE}, {TOOL_SEARCH_LOST_PARTITIONS}, {TOOL_SAMPLE_PROCESS_BANDWIDTH}, {TOOL_SAMPLE_DEEP_SENSORS}, {TOOL_PROFILE_BOOT_TIME}, {TOOL_LIST_INSTALL_TRACES}, {TOOL_LIST_VAULT_ENTRIES}, {TOOL_SPACE_RECLAIMED_ANALYTICS}, {TOOL_SMART_CARE_CONTEXT}, {TOOL_LINT_CLEANERML}, {TOOL_PACKAGE_DISK_OWNERSHIP}."
+            "Unknown or disallowed tool '{other}'. Only read-only tools are exposed: {TOOL_SYSTEM_HEALTH}, {TOOL_SCAN_JUNK}, {TOOL_LIST_AGENTS}, {TOOL_JUNK_REPORT}, {TOOL_FIND_LARGE_FILES}, {TOOL_SCAN_OPTIMIZATIONS}, {TOOL_SMART_CARE}, {TOOL_SCAN_MEDIA_DUPLICATES}, {TOOL_SCAN_BROKEN_FILES}, {TOOL_LIST_TRASH}, {TOOL_LIST_SNAPSHOTS}, {TOOL_CLOUD_STORAGE_SUMMARY}, {TOOL_DIFF_DISK_SNAPSHOTS}, {TOOL_LIST_BROWSER_EXTENSIONS}, {TOOL_LIST_AI_MODELS}, {TOOL_SCAN_AGENT_STORAGE}, {TOOL_LIST_GIT_WORKTREES}, {TOOL_DEV_INFRA_SUMMARY}, {TOOL_AUDIT_PERSISTENCE}, {TOOL_AUDIT_SECRET_HYGIENE}, {TOOL_AUDIT_PERMISSIONS}, {TOOL_PLAN_CLEANUP}, {TOOL_VOLUME_SPACE_BREAKDOWN}, {TOOL_PLAN_UNIVERSAL_UPGRADE}, {TOOL_EXPORT_MACHINE_BUNDLE}, {TOOL_SEARCH_LOST_PARTITIONS}, {TOOL_SAMPLE_PROCESS_BANDWIDTH}, {TOOL_SAMPLE_DEEP_SENSORS}, {TOOL_PROFILE_BOOT_TIME}, {TOOL_LIST_INSTALL_TRACES}, {TOOL_LIST_VAULT_ENTRIES}, {TOOL_SPACE_RECLAIMED_ANALYTICS}, {TOOL_SMART_CARE_CONTEXT}, {TOOL_LINT_CLEANERML}, {TOOL_PACKAGE_DISK_OWNERSHIP}, {TOOL_AGENT_USAGE_SUMMARY}, {TOOL_MCP_SECURITY_AUDIT}, {TOOL_PROPOSE_CLEANUP_PLAN}, {TOOL_FILE_LOCKS}, {TOOL_NETWORK_TIMELINE_SUMMARY}, {TOOL_QUARANTINE_LIST}."
         ))),
     }
 }
@@ -835,11 +1046,7 @@ async fn handle_system_health(
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
 ) -> Result<CallToolResult, McpError> {
-    if !arguments.is_empty() {
-        return Ok(CallToolResult::err_message(
-            "broomie_system_health does not accept arguments",
-        ));
-    }
+    let _: EmptyArgs = parse_args(arguments, TOOL_SYSTEM_HEALTH)?;
 
     let platform_fut = async {
         let events = run_command(backend, CoreCommand::DetectPlatform, cancel.clone()).await?;
@@ -1084,6 +1291,10 @@ fn compute_health_alerts(resources: &ResourceSnapshot) -> Vec<String> {
 struct ScanJunkArgs {
     #[serde(default)]
     profile: Option<String>,
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    offset: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1093,6 +1304,10 @@ struct ScanJunkOutput {
     selected_bytes: u64,
     duration_ms: u64,
     item_count: usize,
+    total_count: usize,
+    offset: usize,
+    limit: usize,
+    truncated: bool,
     items: Vec<CleanItem>,
 }
 
@@ -1101,25 +1316,19 @@ async fn handle_scan_junk(
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
 ) -> Result<CallToolResult, McpError> {
-    let args: ScanJunkArgs = match serde_json::from_value(Value::Object(arguments)) {
-        Ok(a) => a,
-        Err(err) => {
-            return Ok(CallToolResult::err_message(format!(
-                "Invalid arguments for {TOOL_SCAN_JUNK}: {err}"
-            )));
-        }
-    };
+    let args: ScanJunkArgs = parse_args(arguments, TOOL_SCAN_JUNK)?;
 
     let profile = match args.profile.as_deref() {
         None | Some("quick") => ScanProfile::Quick,
         Some("dev") => ScanProfile::Dev,
         Some("deep") => ScanProfile::Deep,
         Some(other) => {
-            return Ok(CallToolResult::err_message(format!(
-                "Invalid profile '{other}'; expected 'quick', 'dev', or 'deep'"
+            return Err(McpError::InvalidParams(format!(
+                "Invalid arguments for {TOOL_SCAN_JUNK}: invalid profile '{other}'; expected 'quick', 'dev', or 'deep'"
             )));
         }
     };
+    let (limit, offset) = parse_pagination_args(args.limit, args.offset, TOOL_SCAN_JUNK)?;
 
     let events = run_command(
         backend,
@@ -1142,13 +1351,18 @@ async fn handle_scan_junk(
         })
         .ok_or(McpError::MissingEvent("ScanCompleted"))?;
 
+    let (items, total_count, truncated) = paginate_vec(summary.items, offset, limit);
     let output = ScanJunkOutput {
         profile: summary.profile,
         total_bytes: summary.total_bytes,
         selected_bytes: summary.selected_bytes,
         duration_ms: summary.duration_ms,
-        item_count: summary.items.len(),
-        items: summary.items,
+        item_count: items.len(),
+        total_count,
+        offset,
+        limit,
+        truncated,
+        items,
     };
     Ok(CallToolResult::ok_json(&output)?)
 }
@@ -1179,14 +1393,7 @@ async fn handle_list_agents(
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
 ) -> Result<CallToolResult, McpError> {
-    let args: ListAgentsArgs = match serde_json::from_value(Value::Object(arguments)) {
-        Ok(a) => a,
-        Err(err) => {
-            return Ok(CallToolResult::err_message(format!(
-                "Invalid arguments for {TOOL_LIST_AGENTS}: {err}"
-            )));
-        }
-    };
+    let args: ListAgentsArgs = parse_args(arguments, TOOL_LIST_AGENTS)?;
 
     let anomalies_only = args.anomalies_only.unwrap_or(false);
     let events = run_command(backend, CoreCommand::ScanAgents, cancel).await?;
@@ -1258,14 +1465,7 @@ async fn handle_junk_report(
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
 ) -> Result<CallToolResult, McpError> {
-    let args: JunkReportArgs = match serde_json::from_value(Value::Object(arguments)) {
-        Ok(a) => a,
-        Err(err) => {
-            return Ok(CallToolResult::err_message(format!(
-                "Invalid arguments for {TOOL_JUNK_REPORT}: {err}"
-            )));
-        }
-    };
+    let args: JunkReportArgs = parse_args(arguments, TOOL_JUNK_REPORT)?;
 
     let window = args.since.unwrap_or_else(|| "7d".to_string());
     let since_hours = match window.as_str() {
@@ -1273,8 +1473,8 @@ async fn handle_junk_report(
         "7d" => 168,
         "30d" => 720,
         other => {
-            return Ok(CallToolResult::err_message(format!(
-                "Invalid 'since' window '{other}'; expected '24h', '7d', or '30d'"
+            return Err(McpError::InvalidParams(format!(
+                "Invalid arguments for {TOOL_JUNK_REPORT}: invalid 'since' window '{other}'; expected '24h', '7d', or '30d'"
             )));
         }
     };
@@ -1429,11 +1629,7 @@ async fn handle_scan_optimizations(
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
 ) -> Result<CallToolResult, McpError> {
-    if !arguments.is_empty() {
-        return Ok(CallToolResult::err_message(format!(
-            "{TOOL_SCAN_OPTIMIZATIONS} does not accept arguments"
-        )));
-    }
+    let _: EmptyArgs = parse_args(arguments, TOOL_SCAN_OPTIMIZATIONS)?;
 
     let events = run_command(backend, CoreCommand::ScanOptimizations, cancel).await?;
     let report: OptimizationReport = events
@@ -1452,11 +1648,7 @@ async fn handle_smart_care(
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
 ) -> Result<CallToolResult, McpError> {
-    if !arguments.is_empty() {
-        return Ok(CallToolResult::err_message(format!(
-            "{TOOL_SMART_CARE} does not accept arguments"
-        )));
-    }
+    let _: EmptyArgs = parse_args(arguments, TOOL_SMART_CARE)?;
 
     let events = run_command(backend, CoreCommand::RunSmartCareScan, cancel).await?;
     let report: SmartCareReport = events
@@ -1570,10 +1762,23 @@ async fn handle_scan_broken_files(
 #[serde(deny_unknown_fields)]
 struct EmptyArgs {}
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PaginationArgs {
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    offset: Option<i64>,
+}
+
 #[derive(Debug, Serialize)]
 struct ListTrashOutput {
     sessions: Vec<AuditUndoSession>,
     items: Vec<TrashItem>,
+    total_count: usize,
+    offset: usize,
+    limit: usize,
+    truncated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     permission_notices: Vec<TrashPermissionNotice>,
 }
@@ -1583,12 +1788,11 @@ async fn handle_list_trash(
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
 ) -> Result<CallToolResult, McpError> {
-    let _: EmptyArgs = serde_json::from_value(Value::Object(arguments)).map_err(|err| {
-        McpError::InvalidParams(format!("Invalid arguments for {TOOL_LIST_TRASH}: {err}"))
-    })?;
+    let args: PaginationArgs = parse_args(arguments, TOOL_LIST_TRASH)?;
+    let (limit, offset) = parse_pagination_args(args.limit, args.offset, TOOL_LIST_TRASH)?;
 
     let events = run_command(backend, CoreCommand::ScanTrashAndAuditUndo, cancel).await?;
-    let (sessions, items, permission_notices) = events
+    let (sessions, all_items, permission_notices) = events
         .into_iter()
         .find_map(|ev| match ev {
             CoreEvent::TrashUndoReady {
@@ -1600,9 +1804,14 @@ async fn handle_list_trash(
         })
         .ok_or(McpError::MissingEvent("TrashUndoReady"))?;
 
+    let (items, total_count, truncated) = paginate_vec(all_items, offset, limit);
     Ok(CallToolResult::ok_json(&ListTrashOutput {
         sessions,
         items,
+        total_count,
+        offset,
+        limit,
+        truncated,
         permission_notices,
     })?)
 }
@@ -1709,6 +1918,46 @@ fn parse_optional_non_empty(
         }
         None => Ok(None),
     }
+}
+
+fn parse_non_negative_usize(
+    value: Option<i64>,
+    field: &str,
+    tool_name: &str,
+) -> Result<usize, McpError> {
+    match value {
+        None => Ok(0),
+        Some(v) if v >= 0 => usize::try_from(v).map_err(|_| {
+            McpError::InvalidParams(format!(
+                "Invalid arguments for {tool_name}: '{field}' is out of range"
+            ))
+        }),
+        Some(_) => Err(McpError::InvalidParams(format!(
+            "Invalid arguments for {tool_name}: '{field}' must be at least 0"
+        ))),
+    }
+}
+
+fn parse_pagination_args(
+    limit: Option<i64>,
+    offset: Option<i64>,
+    tool_name: &str,
+) -> Result<(usize, usize), McpError> {
+    let limit = parse_positive_bounded_usize(limit, "limit", tool_name, MAX_PAGINATION_LIMIT)?
+        .unwrap_or(DEFAULT_PAGINATION_LIMIT);
+    let offset = parse_non_negative_usize(offset, "offset", tool_name)?;
+    Ok((limit, offset))
+}
+
+fn paginate_vec<T>(mut items: Vec<T>, offset: usize, limit: usize) -> (Vec<T>, usize, bool) {
+    let total_count = items.len();
+    if offset >= total_count {
+        return (Vec::new(), total_count, false);
+    }
+    let end = offset.saturating_add(limit).min(total_count);
+    let truncated = end < total_count;
+    let page = items.drain(offset..end).collect();
+    (page, total_count, truncated)
 }
 
 fn parse_positive_bounded_usize(
@@ -1833,6 +2082,10 @@ async fn handle_diff_disk_snapshots(
 struct ListBrowserExtensionsArgs {
     #[serde(default)]
     include_domains: Option<bool>,
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    offset: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1847,6 +2100,10 @@ struct BrowserDomainStorageSummary {
 #[derive(Debug, Serialize)]
 struct ListBrowserExtensionsOutput {
     extension_count: usize,
+    total_count: usize,
+    offset: usize,
+    limit: usize,
+    truncated: bool,
     flagged_extension_count: usize,
     include_domains: bool,
     extensions: Vec<BrowserExtensionInfo>,
@@ -1858,13 +2115,10 @@ async fn handle_list_browser_extensions(
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
 ) -> Result<CallToolResult, McpError> {
-    let args: ListBrowserExtensionsArgs = serde_json::from_value(Value::Object(arguments))
-        .map_err(|err| {
-            McpError::InvalidParams(format!(
-                "Invalid arguments for {TOOL_LIST_BROWSER_EXTENSIONS}: {err}"
-            ))
-        })?;
+    let args: ListBrowserExtensionsArgs = parse_args(arguments, TOOL_LIST_BROWSER_EXTENSIONS)?;
     let include_domains = args.include_domains.unwrap_or(false);
+    let (limit, offset) =
+        parse_pagination_args(args.limit, args.offset, TOOL_LIST_BROWSER_EXTENSIONS)?;
 
     let extensions_fut = async {
         let events =
@@ -1878,7 +2132,7 @@ async fn handle_list_browser_extensions(
             .ok_or(McpError::MissingEvent("BrowserExtensionsReady"))
     };
 
-    let (extensions, domain_storage) = if include_domains {
+    let (all_extensions, domain_storage) = if include_domains {
         let domains_fut = async {
             let events = run_command(
                 backend,
@@ -1913,13 +2167,18 @@ async fn handle_list_browser_extensions(
         (extensions_fut.await?, None)
     };
 
-    let flagged_extension_count = extensions
+    let flagged_extension_count = all_extensions
         .iter()
         .filter(|ext| !ext.risk_flags.is_empty())
         .count();
+    let (extensions, total_count, truncated) = paginate_vec(all_extensions, offset, limit);
 
     let output = ListBrowserExtensionsOutput {
         extension_count: extensions.len(),
+        total_count,
+        offset,
+        limit,
+        truncated,
         flagged_extension_count,
         include_domains,
         extensions,
@@ -1958,24 +2217,45 @@ where
     Ok(CallToolResult::ok_json(&payload)?)
 }
 
+#[derive(Debug, Serialize)]
+struct ListAiModelsOutput {
+    #[serde(flatten)]
+    inventory: broomie_core::cleaners::AiModelInventory,
+    total_count: usize,
+    offset: usize,
+    limit: usize,
+    truncated: bool,
+}
+
 async fn handle_list_ai_models(
     arguments: Map<String, Value>,
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
 ) -> Result<CallToolResult, McpError> {
-    run_empty_command_json(
-        arguments,
-        backend,
-        cancel,
-        TOOL_LIST_AI_MODELS,
-        CoreCommand::ScanAiModels,
-        "AiModelsReady",
-        |ev| match ev {
+    let args: PaginationArgs = parse_args(arguments, TOOL_LIST_AI_MODELS)?;
+    let (limit, offset) = parse_pagination_args(args.limit, args.offset, TOOL_LIST_AI_MODELS)?;
+
+    let events = run_command(backend, CoreCommand::ScanAiModels, cancel).await?;
+    let mut inventory = events
+        .into_iter()
+        .find_map(|ev| match ev {
             CoreEvent::AiModelsReady(inventory) => Some(*inventory),
             _ => None,
-        },
-    )
-    .await
+        })
+        .ok_or(McpError::MissingEvent("AiModelsReady"))?;
+
+    let all_models = std::mem::take(&mut inventory.models);
+    let (models, total_count, truncated) = paginate_vec(all_models, offset, limit);
+    inventory.models = models;
+
+    let output = ListAiModelsOutput {
+        inventory,
+        total_count,
+        offset,
+        limit,
+        truncated,
+    };
+    Ok(CallToolResult::ok_json(&output)?)
 }
 
 async fn handle_scan_agent_storage(
@@ -2011,17 +2291,15 @@ async fn handle_list_git_worktrees(
     cancel: CancellationToken,
 ) -> Result<CallToolResult, McpError> {
     let args: ListGitWorktreesArgs = parse_args(arguments, TOOL_LIST_GIT_WORKTREES)?;
-    let mut roots = Vec::new();
-    if let Some(raw_roots) = args.roots {
-        for raw in raw_roots {
-            if raw.trim().is_empty() {
-                return Err(McpError::InvalidParams(format!(
-                    "Invalid arguments for {TOOL_LIST_GIT_WORKTREES}: 'roots' entries must not be empty"
-                )));
-            }
-            roots.push(PathBuf::from(raw));
-        }
-    }
+    let roots: Vec<PathBuf> = validate_non_empty_string_list(
+        args.roots,
+        "roots",
+        TOOL_LIST_GIT_WORKTREES,
+        MAX_ROOT_LIST_ITEMS,
+    )?
+    .into_iter()
+    .map(PathBuf::from)
+    .collect();
 
     let events = run_command(backend, CoreCommand::ScanGitHygiene { roots }, cancel).await?;
     let report: GitHygieneReport = events
@@ -2234,6 +2512,13 @@ struct VolumeSpaceBreakdownArgs {
     path: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+struct VolumeSpaceBreakdownToolOutput {
+    #[serde(flatten)]
+    breakdown: VolumeSpaceBreakdown,
+    qgroups: Vec<BtrfsQgroupEntry>,
+}
+
 async fn handle_volume_space_breakdown(
     arguments: Map<String, Value>,
     backend: &Arc<dyn CoreBackend>,
@@ -2252,7 +2537,7 @@ async fn handle_volume_space_breakdown(
         cancel,
     )
     .await?;
-    let breakdown: VolumeSpaceBreakdown = events
+    let mut breakdown: VolumeSpaceBreakdown = events
         .into_iter()
         .find_map(|ev| match ev {
             CoreEvent::VolumeSpaceBreakdownReady(breakdown) => Some(*breakdown),
@@ -2260,7 +2545,28 @@ async fn handle_volume_space_breakdown(
         })
         .ok_or(McpError::MissingEvent("VolumeSpaceBreakdownReady"))?;
 
-    Ok(CallToolResult::ok_json(&breakdown)?)
+    if breakdown.reconciliation.is_none() {
+        breakdown.reconciliation = Some(reconcile_volume_space(
+            breakdown.used_bytes,
+            breakdown.scanned_bytes,
+            breakdown.scanned_bytes,
+            breakdown.apfs_local_snapshots_bytes,
+            breakdown.purgeable_bytes,
+            breakdown.container_other_volumes_bytes,
+            0,
+            breakdown.unreadable_or_hidden_bytes,
+            breakdown.cloud_placeholder_apparent_bytes,
+        ));
+    }
+
+    let qgroups = breakdown
+        .btrfs_audit
+        .as_ref()
+        .map(|audit| audit.qgroups.clone())
+        .unwrap_or_default();
+
+    let output = VolumeSpaceBreakdownToolOutput { breakdown, qgroups };
+    Ok(CallToolResult::ok_json(&output)?)
 }
 
 #[derive(Debug, Deserialize)]
@@ -2274,13 +2580,23 @@ struct PlanUniversalUpgradeArgs {
     min_release_age_days: Option<i64>,
 }
 
+/// Validates an optional string-list parameter: every entry must be non-blank and
+/// the list must contain at most `max_items` entries (bounding per-request work).
 fn validate_non_empty_string_list(
     values: Option<Vec<String>>,
     field: &str,
     tool_name: &str,
+    max_items: usize,
 ) -> Result<Vec<String>, McpError> {
     let mut out = Vec::new();
     if let Some(items) = values {
+        if items.len() > max_items {
+            return Err(McpError::InvalidParams(format!(
+                "Invalid arguments for {tool_name}: '{field}' accepts at most {max_items} entries (got {})",
+                items.len()
+            )));
+        }
+        out.reserve(items.len());
         for item in items {
             if item.trim().is_empty() {
                 return Err(McpError::InvalidParams(format!(
@@ -2303,12 +2619,17 @@ async fn handle_plan_universal_upgrade(
         || args.pinned_packages.is_some()
         || args.min_release_age_days.is_some();
 
-    let included_managers =
-        validate_non_empty_string_list(args.managers, "managers", TOOL_PLAN_UNIVERSAL_UPGRADE)?;
+    let included_managers = validate_non_empty_string_list(
+        args.managers,
+        "managers",
+        TOOL_PLAN_UNIVERSAL_UPGRADE,
+        MAX_PACKAGE_LIST_ITEMS,
+    )?;
     let pinned_packages = validate_non_empty_string_list(
         args.pinned_packages,
         "pinned_packages",
         TOOL_PLAN_UNIVERSAL_UPGRADE,
+        MAX_PACKAGE_LIST_ITEMS,
     )?;
     let min_release_age_days = match args.min_release_age_days {
         None => 0,
@@ -2802,6 +3123,510 @@ async fn handle_package_disk_ownership(
     Ok(CallToolResult::ok_json(&report)?)
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentUsageSummaryArgs {
+    #[serde(default)]
+    harness: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct AgentUsageSummaryOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    harness_filter: Option<String>,
+    #[serde(flatten)]
+    report: AgentUsageReport,
+}
+
+/// Report fields that `AgentUsageReport` only provides as cross-harness aggregates
+/// (no per-harness breakdown exists), so they cannot be honestly filtered by harness.
+const AGENT_USAGE_CROSS_HARNESS_FIELDS: [&str; 3] =
+    ["rolling_window", "by_day", "unpriced_model_count"];
+
+/// Builds the `harness`-filtered agent usage output. Cross-harness-only aggregates are
+/// replaced with `null` and listed in `unavailable_with_harness_filter` (with an
+/// explanatory `harness_filter_note`) instead of mixing all-harness figures with
+/// single-harness totals.
+fn agent_usage_filtered_output(output: &AgentUsageSummaryOutput) -> Result<Value, McpError> {
+    let mut value = serde_json::to_value(output)?;
+    if let Some(obj) = value.as_object_mut() {
+        for field in AGENT_USAGE_CROSS_HARNESS_FIELDS {
+            obj.insert(field.to_string(), Value::Null);
+        }
+        obj.insert(
+            "unavailable_with_harness_filter".to_string(),
+            json!(AGENT_USAGE_CROSS_HARNESS_FIELDS),
+        );
+        obj.insert(
+            "harness_filter_note".to_string(),
+            Value::String(
+                "rolling_window, by_day and unpriced_model_count are only computed across all harnesses and are omitted (null) when a harness filter is applied; call without 'harness' to see them.".to_string(),
+            ),
+        );
+    }
+    Ok(value)
+}
+
+async fn handle_agent_usage_summary(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: AgentUsageSummaryArgs = parse_args(arguments, TOOL_AGENT_USAGE_SUMMARY)?;
+    let harness_filter =
+        parse_optional_non_empty(args.harness, "harness", TOOL_AGENT_USAGE_SUMMARY)?;
+
+    // Strictly read-only: never persists byte offsets to telemetry.db.
+    let events = run_command(
+        backend,
+        CoreCommand::ScanAgentUsage {
+            persist_offsets: false,
+        },
+        cancel,
+    )
+    .await?;
+    let mut report: AgentUsageReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::AgentUsageReady(report) => Some(*report),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("AgentUsageReady"))?;
+
+    if let Some(ref harness) = harness_filter {
+        let needle = harness.trim();
+        report
+            .by_harness
+            .retain(|entry| entry.harness_id.eq_ignore_ascii_case(needle));
+        report
+            .by_project
+            .retain(|entry| entry.harness_id.eq_ignore_ascii_case(needle));
+        report
+            .mcp_bloat_alerts
+            .retain(|alert| alert.harness_id.eq_ignore_ascii_case(needle));
+
+        let mut input_tokens = 0_u64;
+        let mut output_tokens = 0_u64;
+        let mut cache_create_tokens = 0_u64;
+        let mut cache_read_tokens = 0_u64;
+        let mut estimated_usd = 0.0_f64;
+        let mut file_count = 0_usize;
+
+        for entry in &report.by_harness {
+            input_tokens = input_tokens.saturating_add(entry.totals.input_tokens);
+            output_tokens = output_tokens.saturating_add(entry.totals.output_tokens);
+            cache_create_tokens =
+                cache_create_tokens.saturating_add(entry.totals.cache_create_tokens);
+            cache_read_tokens = cache_read_tokens.saturating_add(entry.totals.cache_read_tokens);
+            estimated_usd += entry.totals.estimated_usd;
+            file_count = file_count.saturating_add(entry.file_count);
+        }
+
+        let total_tokens = input_tokens
+            .saturating_add(output_tokens)
+            .saturating_add(cache_create_tokens)
+            .saturating_add(cache_read_tokens);
+        let prompt_denom = input_tokens
+            .saturating_add(cache_create_tokens)
+            .saturating_add(cache_read_tokens);
+        let prompt_cache_hit_ratio_pct = if prompt_denom == 0 {
+            0.0
+        } else {
+            (cache_read_tokens as f64 / prompt_denom as f64) * 100.0
+        };
+
+        report.totals = UsageTokenTotals {
+            input_tokens,
+            output_tokens,
+            cache_create_tokens,
+            cache_read_tokens,
+            total_tokens,
+            prompt_cache_hit_ratio_pct,
+            estimated_usd,
+        };
+        report.files_scanned = file_count;
+        report.files_cache_hit = report.files_cache_hit.min(file_count);
+        report.statusline_compact =
+            format!("{needle}: ${estimated_usd:.2} | {prompt_cache_hit_ratio_pct:.0}% cache");
+    }
+
+    let filtered = harness_filter.is_some();
+    let output = AgentUsageSummaryOutput {
+        harness_filter,
+        report,
+    };
+    if filtered {
+        return Ok(CallToolResult::ok_json(&agent_usage_filtered_output(
+            &output,
+        )?)?);
+    }
+    Ok(CallToolResult::ok_json(&output)?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpSecurityAuditArgs {
+    #[serde(default)]
+    project_roots: Option<Vec<String>>,
+}
+
+async fn handle_mcp_security_audit(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: McpSecurityAuditArgs = parse_args(arguments, TOOL_MCP_SECURITY_AUDIT)?;
+    let project_roots: Vec<PathBuf> = validate_non_empty_string_list(
+        args.project_roots,
+        "project_roots",
+        TOOL_MCP_SECURITY_AUDIT,
+        MAX_ROOT_LIST_ITEMS,
+    )?
+    .into_iter()
+    .map(PathBuf::from)
+    .collect();
+
+    // Strictly offline/read-only: NEVER sets probe_live_schemas: true and NEVER exposes verify_live.
+    let events = run_command(
+        backend,
+        CoreCommand::AuditMcpSecurity {
+            probe_live_schemas: false,
+            project_roots,
+        },
+        cancel,
+    )
+    .await?;
+    let report: McpSecurityReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::McpSecurityAuditReady(report) => Some(*report),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("McpSecurityAuditReady"))?;
+
+    Ok(CallToolResult::ok_json(&report)?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposeCleanupPlanArgs {
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    deletion_mode: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ProposeCleanupPlanOutput {
+    #[serde(flatten)]
+    proposal: SignedCleanupProposal,
+    /// Always `false`: MCP is strictly read-only and never writes the proposal to telemetry.db.
+    persisted: bool,
+    apply_command_hint: String,
+    verify_command_hint: String,
+    handoff_note: String,
+}
+
+/// Placeholder file name used in proposal hand-off hints.
+const PROPOSAL_FILE_PLACEHOLDER: &str = "<proposal.json>";
+
+async fn handle_propose_cleanup_plan(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: ProposeCleanupPlanArgs = parse_args(arguments, TOOL_PROPOSE_CLEANUP_PLAN)?;
+
+    let profile = match args.profile.as_deref() {
+        None | Some("quick") => ScanProfile::Quick,
+        Some("dev") => ScanProfile::Dev,
+        Some("deep") => ScanProfile::Deep,
+        Some(other) => {
+            return Err(McpError::InvalidParams(format!(
+                "Invalid arguments for {TOOL_PROPOSE_CLEANUP_PLAN}: invalid profile '{other}'; expected 'quick', 'dev', or 'deep'"
+            )));
+        }
+    };
+
+    let deletion_mode = match args.deletion_mode.as_deref() {
+        None | Some("trash") => DeletionMode::Trash,
+        Some("dry_run") => DeletionMode::DryRun,
+        Some(other) => {
+            return Err(McpError::InvalidParams(format!(
+                "Invalid arguments for {TOOL_PROPOSE_CLEANUP_PLAN}: disallowed deletion_mode '{other}'; only 'trash' and 'dry_run' are permitted from MCP"
+            )));
+        }
+    };
+
+    let summary = parse_optional_non_empty(args.summary, "summary", TOOL_PROPOSE_CLEANUP_PLAN)?
+        .unwrap_or_default();
+
+    // Strictly read-only proposal handoff: persist MUST stay false, never writes disk or telemetry.db.
+    let events = run_command(
+        backend,
+        CoreCommand::ProposeSignedCleanupPlan {
+            profile,
+            deletion_mode,
+            summary,
+            persist: false,
+        },
+        cancel,
+    )
+    .await?;
+    let proposal: SignedCleanupProposal = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::SignedCleanupProposalReady(proposal) => Some(*proposal),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("SignedCleanupProposalReady"))?;
+
+    // The proposal is NOT persisted (persist: false), so `broomie plan apply <uri>` can never
+    // resolve it. Hand off via the file-based flow: the CLI accepts the serialized
+    // SignedCleanupProposal JSON positionally and re-verifies it against proposal.key +
+    // SafetyGuard before applying.
+    let apply_command_hint = format!("broomie plan apply {PROPOSAL_FILE_PLACEHOLDER}");
+    let verify_command_hint = format!("broomie plan verify {PROPOSAL_FILE_PLACEHOLDER}");
+    let handoff_note = format!(
+        "Proposal {uri} was not persisted (MCP is strictly read-only), so it cannot be applied by URI. \
+         Save this JSON object verbatim to a file (e.g. {PROPOSAL_FILE_PLACEHOLDER}), review and verify it with \
+         `{verify_command_hint}`, then a human may apply it with `{apply_command_hint}` \
+         (add `--dry-run` to preview). Apply refuses proposals that do not verify.",
+        uri = proposal.uri,
+    );
+    let output = ProposeCleanupPlanOutput {
+        proposal,
+        persisted: false,
+        apply_command_hint,
+        verify_command_hint,
+        handoff_note,
+    };
+    Ok(CallToolResult::ok_json(&output)?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileLocksArgs {
+    target_paths: Vec<String>,
+}
+
+async fn handle_file_locks(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: FileLocksArgs = parse_args(arguments, TOOL_FILE_LOCKS)?;
+    if args.target_paths.is_empty() {
+        return Err(McpError::InvalidParams(format!(
+            "Invalid arguments for {TOOL_FILE_LOCKS}: 'target_paths' must contain at least 1 path"
+        )));
+    }
+    if args.target_paths.len() > MAX_FILE_LOCK_TARGET_PATHS {
+        return Err(McpError::InvalidParams(format!(
+            "Invalid arguments for {TOOL_FILE_LOCKS}: 'target_paths' exceeds maximum of {MAX_FILE_LOCK_TARGET_PATHS} paths"
+        )));
+    }
+
+    let mut target_paths = Vec::with_capacity(args.target_paths.len());
+    for raw in args.target_paths {
+        if raw.trim().is_empty() {
+            return Err(McpError::InvalidParams(format!(
+                "Invalid arguments for {TOOL_FILE_LOCKS}: 'target_paths' entries must not be empty"
+            )));
+        }
+        target_paths.push(PathBuf::from(raw));
+    }
+
+    // Strictly read-only user-space lock inspection (RealCoreBackend skips helper IPC when read_only == true).
+    let events = run_command(
+        backend,
+        CoreCommand::InspectFileLocks { target_paths },
+        cancel,
+    )
+    .await?;
+    let report: FileLockReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::FileLocksReady(report) => Some(*report),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("FileLocksReady"))?;
+
+    Ok(CallToolResult::ok_json(&report)?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetworkTimelineSummaryArgs {
+    #[serde(default)]
+    since_hours: Option<i64>,
+    #[serde(default)]
+    bucket_secs: Option<i64>,
+    #[serde(default)]
+    process_filter: Option<String>,
+    #[serde(default)]
+    country_filter: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct NetworkTimelineSummaryOutput {
+    #[serde(flatten)]
+    timeline: NetworkTimelineReport,
+    anomaly_count: usize,
+    anomalies: Vec<NetworkAnomalyAlert>,
+}
+
+async fn handle_network_timeline_summary(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: NetworkTimelineSummaryArgs = parse_args(arguments, TOOL_NETWORK_TIMELINE_SUMMARY)?;
+    let since_hours = match args.since_hours {
+        None => DEFAULT_NETWORK_TIMELINE_HOURS,
+        Some(v) if v >= 1 => v.clamp(1, MAX_NETWORK_TIMELINE_HOURS),
+        Some(_) => {
+            return Err(McpError::InvalidParams(format!(
+                "Invalid arguments for {TOOL_NETWORK_TIMELINE_SUMMARY}: 'since_hours' must be at least 1"
+            )));
+        }
+    };
+    let bucket_secs = match args.bucket_secs {
+        None => DEFAULT_NETWORK_BUCKET_SECS,
+        Some(v) if v >= MIN_NETWORK_BUCKET_SECS => {
+            v.clamp(MIN_NETWORK_BUCKET_SECS, MAX_NETWORK_BUCKET_SECS) as u32
+        }
+        Some(_) => {
+            return Err(McpError::InvalidParams(format!(
+                "Invalid arguments for {TOOL_NETWORK_TIMELINE_SUMMARY}: 'bucket_secs' must be at least {MIN_NETWORK_BUCKET_SECS}"
+            )));
+        }
+    };
+    let process_filter = parse_optional_non_empty(
+        args.process_filter,
+        "process_filter",
+        TOOL_NETWORK_TIMELINE_SUMMARY,
+    )?;
+    let country_filter = parse_optional_non_empty(
+        args.country_filter,
+        "country_filter",
+        TOOL_NETWORK_TIMELINE_SUMMARY,
+    )?;
+
+    let timeline_fut = async {
+        let events = run_command(
+            backend,
+            CoreCommand::SampleNetworkTimeline {
+                since_hours,
+                bucket_secs,
+                process_filter,
+                country_filter,
+            },
+            cancel.clone(),
+        )
+        .await?;
+        events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::NetworkTimelineReady(report) => Some(*report),
+                _ => None,
+            })
+            .ok_or(McpError::MissingEvent("NetworkTimelineReady"))
+    };
+
+    let anomalies_fut = async {
+        let events =
+            run_command(backend, CoreCommand::SampleNetworkAnomalies, cancel.clone()).await?;
+        events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::NetworkAnomaliesReady(alerts) => Some(alerts),
+                _ => None,
+            })
+            .ok_or(McpError::MissingEvent("NetworkAnomaliesReady"))
+    };
+
+    let (timeline, anomalies) = tokio::try_join!(timeline_fut, anomalies_fut)?;
+    let output = NetworkTimelineSummaryOutput {
+        timeline,
+        anomaly_count: anomalies.len(),
+        anomalies,
+    };
+    Ok(CallToolResult::ok_json(&output)?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuarantineListArgs {
+    #[serde(default)]
+    status_filter: Option<String>,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct QuarantineListOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status_filter: Option<String>,
+    limit: usize,
+    count: usize,
+    entries: Vec<QuarantineEntryRecord>,
+}
+
+async fn handle_quarantine_list(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: QuarantineListArgs = parse_args(arguments, TOOL_QUARANTINE_LIST)?;
+    let status_filter = match args.status_filter {
+        None => None,
+        Some(raw) => match raw.trim() {
+            "quarantined" | "restored" | "purged" => Some(raw.trim().to_string()),
+            other => {
+                return Err(McpError::InvalidParams(format!(
+                    "Invalid arguments for {TOOL_QUARANTINE_LIST}: invalid 'status_filter' '{other}'; expected 'quarantined', 'restored', or 'purged'"
+                )));
+            }
+        },
+    };
+    let limit = parse_positive_bounded_usize(
+        args.limit,
+        "limit",
+        TOOL_QUARANTINE_LIST,
+        MAX_QUARANTINE_LIST_LIMIT,
+    )?
+    .unwrap_or(DEFAULT_QUARANTINE_LIST_LIMIT);
+
+    // Strictly read-only metadata listing: NEVER dispatches QuarantineFile, RestoreQuarantinedFile, or PurgeQuarantinedFile.
+    let events = run_command(
+        backend,
+        CoreCommand::ListQuarantineEntries {
+            status_filter: status_filter.clone(),
+            limit,
+        },
+        cancel,
+    )
+    .await?;
+    let entries: Vec<QuarantineEntryRecord> = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::QuarantineEntriesReady(entries) => Some(entries),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("QuarantineEntriesReady"))?;
+
+    let output = QuarantineListOutput {
+        status_filter,
+        limit,
+        count: entries.len(),
+        entries,
+    };
+    Ok(CallToolResult::ok_json(&output)?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -2875,6 +3700,7 @@ mod tests {
                 write_bytes_per_sec: 0.0,
             }],
             top_processes: Vec::new(),
+            process_energy: Vec::new(),
             cpu_temp_celsius: Some(88.0),
             gpu_temp_celsius: Some(86.0),
             gpu_usage_percent: None,

@@ -9,17 +9,20 @@ use broomie_core::{
     BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode, MockCoreBackend,
 };
 use broomie_mcp::{
-    MAX_JSON_RPC_LINE_BYTES, MCP_PROTOCOL_VERSION, TOOL_AUDIT_PERMISSIONS, TOOL_AUDIT_PERSISTENCE,
-    TOOL_AUDIT_SECRET_HYGIENE, TOOL_CLOUD_STORAGE_SUMMARY, TOOL_DEV_INFRA_SUMMARY,
-    TOOL_DIFF_DISK_SNAPSHOTS, TOOL_EXPORT_MACHINE_BUNDLE, TOOL_FIND_LARGE_FILES, TOOL_JUNK_REPORT,
+    MAX_JSON_RPC_LINE_BYTES, MCP_PROTOCOL_VERSION, TOOL_AGENT_USAGE_SUMMARY,
+    TOOL_AUDIT_PERMISSIONS, TOOL_AUDIT_PERSISTENCE, TOOL_AUDIT_SECRET_HYGIENE,
+    TOOL_CLOUD_STORAGE_SUMMARY, TOOL_DEV_INFRA_SUMMARY, TOOL_DIFF_DISK_SNAPSHOTS,
+    TOOL_EXPORT_MACHINE_BUNDLE, TOOL_FILE_LOCKS, TOOL_FIND_LARGE_FILES, TOOL_JUNK_REPORT,
     TOOL_LINT_CLEANERML, TOOL_LIST_AGENTS, TOOL_LIST_AI_MODELS, TOOL_LIST_BROWSER_EXTENSIONS,
     TOOL_LIST_GIT_WORKTREES, TOOL_LIST_INSTALL_TRACES, TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH,
-    TOOL_LIST_VAULT_ENTRIES, TOOL_PACKAGE_DISK_OWNERSHIP, TOOL_PLAN_CLEANUP,
-    TOOL_PLAN_UNIVERSAL_UPGRADE, TOOL_PROFILE_BOOT_TIME, TOOL_SAMPLE_DEEP_SENSORS,
-    TOOL_SAMPLE_PROCESS_BANDWIDTH, TOOL_SCAN_AGENT_STORAGE, TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_JUNK,
-    TOOL_SCAN_MEDIA_DUPLICATES, TOOL_SCAN_OPTIMIZATIONS, TOOL_SEARCH_LOST_PARTITIONS,
-    TOOL_SMART_CARE, TOOL_SMART_CARE_CONTEXT, TOOL_SPACE_RECLAIMED_ANALYTICS, TOOL_SYSTEM_HEALTH,
-    TOOL_VOLUME_SPACE_BREAKDOWN, error_codes, handle_json_rpc_line, run_reader_writer,
+    TOOL_LIST_VAULT_ENTRIES, TOOL_MCP_SECURITY_AUDIT, TOOL_NETWORK_TIMELINE_SUMMARY,
+    TOOL_PACKAGE_DISK_OWNERSHIP, TOOL_PLAN_CLEANUP, TOOL_PLAN_UNIVERSAL_UPGRADE,
+    TOOL_PROFILE_BOOT_TIME, TOOL_PROPOSE_CLEANUP_PLAN, TOOL_QUARANTINE_LIST,
+    TOOL_SAMPLE_DEEP_SENSORS, TOOL_SAMPLE_PROCESS_BANDWIDTH, TOOL_SCAN_AGENT_STORAGE,
+    TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_JUNK, TOOL_SCAN_MEDIA_DUPLICATES, TOOL_SCAN_OPTIMIZATIONS,
+    TOOL_SEARCH_LOST_PARTITIONS, TOOL_SMART_CARE, TOOL_SMART_CARE_CONTEXT,
+    TOOL_SPACE_RECLAIMED_ANALYTICS, TOOL_SYSTEM_HEALTH, TOOL_VOLUME_SPACE_BREAKDOWN, error_codes,
+    handle_json_rpc_line, run_reader_writer,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -159,6 +162,15 @@ async fn destructive_tools_and_invalid_arguments_are_rejected() {
         "broomie_prune_vault_expired",
         "broomie_repair_mp4_with_reference",
         "broomie_install_community_rule_pack",
+        "broomie_sleep_app",
+        "broomie_wipe_free_space",
+        "broomie_quarantine_file",
+        "broomie_restore_quarantined_file",
+        "broomie_purge_quarantined_file",
+        "broomie_run_batch_silent_uninstall",
+        "broomie_import_winapp2_ini",
+        "broomie_install_dataset_pack",
+        "broomie_explain_entity",
         "",
     ] {
         let req = json!({
@@ -180,7 +192,7 @@ async fn destructive_tools_and_invalid_arguments_are_rejected() {
         );
     }
 
-    // Invalid `profile` enum value
+    // Invalid `profile` enum value -> JSON-RPC -32602 InvalidParams
     let bad_profile = json!({
         "jsonrpc": "2.0",
         "id": 2,
@@ -196,14 +208,14 @@ async fn destructive_tools_and_invalid_arguments_are_rejected() {
             .expect("response"),
     )
     .expect("json");
-    assert_eq!(resp["result"]["isError"], true);
+    assert_eq!(resp["error"]["code"], error_codes::INVALID_PARAMS);
     assert!(
-        resp["result"]["content"][0]["text"]
+        resp["error"]["message"]
             .as_str()
-            .is_some_and(|s| s.contains("Invalid profile"))
+            .is_some_and(|s| s.contains("invalid profile"))
     );
 
-    // Unknown fields rejected (`deny_unknown_fields` / strict argument validation)
+    // Unknown fields rejected (`deny_unknown_fields` / strict argument validation) -> -32602 InvalidParams
     let extra_arg_scan = json!({
         "jsonrpc": "2.0",
         "id": 3,
@@ -219,7 +231,7 @@ async fn destructive_tools_and_invalid_arguments_are_rejected() {
             .expect("response"),
     )
     .expect("json");
-    assert_eq!(resp_extra["result"]["isError"], true);
+    assert_eq!(resp_extra["error"]["code"], error_codes::INVALID_PARAMS);
 
     let extra_arg_health = json!({
         "jsonrpc": "2.0",
@@ -236,7 +248,7 @@ async fn destructive_tools_and_invalid_arguments_are_rejected() {
             .expect("response"),
     )
     .expect("json");
-    assert_eq!(resp_health["result"]["isError"], true);
+    assert_eq!(resp_health["error"]["code"], error_codes::INVALID_PARAMS);
 
     let extra_arg_opt = json!({
         "jsonrpc": "2.0",
@@ -253,7 +265,7 @@ async fn destructive_tools_and_invalid_arguments_are_rejected() {
             .expect("response"),
     )
     .expect("json");
-    assert_eq!(resp_opt["result"]["isError"], true);
+    assert_eq!(resp_opt["error"]["code"], error_codes::INVALID_PARAMS);
 
     let extra_arg_smart_care = json!({
         "jsonrpc": "2.0",
@@ -270,7 +282,10 @@ async fn destructive_tools_and_invalid_arguments_are_rejected() {
             .expect("response"),
     )
     .expect("json");
-    assert_eq!(resp_smart_care["result"]["isError"], true);
+    assert_eq!(
+        resp_smart_care["error"]["code"],
+        error_codes::INVALID_PARAMS
+    );
 
     for (id, tool_name) in [
         (42, TOOL_LIST_TRASH),
@@ -317,6 +332,34 @@ async fn destructive_tools_and_invalid_arguments_are_rejected() {
             json!({ "deletion_mode": "permanent" }),
         ),
         (57, TOOL_PLAN_CLEANUP, json!({ "apply": true })),
+        (
+            58,
+            TOOL_AGENT_USAGE_SUMMARY,
+            json!({ "persist_offsets": true }),
+        ),
+        (
+            59,
+            TOOL_MCP_SECURITY_AUDIT,
+            json!({ "probe_live_schemas": true }),
+        ),
+        (60, TOOL_MCP_SECURITY_AUDIT, json!({ "verify_live": true })),
+        (
+            61,
+            TOOL_AUDIT_SECRET_HYGIENE,
+            json!({ "verify_live": true }),
+        ),
+        (
+            62,
+            TOOL_PROPOSE_CLEANUP_PLAN,
+            json!({ "deletion_mode": "shred" }),
+        ),
+        (
+            63,
+            TOOL_PROPOSE_CLEANUP_PLAN,
+            json!({ "deletion_mode": "permanent" }),
+        ),
+        (64, TOOL_PROPOSE_CLEANUP_PLAN, json!({ "persist": true })),
+        (65, TOOL_PROPOSE_CLEANUP_PLAN, json!({ "apply": true })),
     ] {
         let extra_arg_v3 = json!({
             "jsonrpc": "2.0",
@@ -336,7 +379,7 @@ async fn destructive_tools_and_invalid_arguments_are_rejected() {
         assert_eq!(resp_v3["error"]["code"], error_codes::INVALID_PARAMS);
     }
 
-    // Invalid `since` window and wrong argument type on `anomalies_only`
+    // Invalid `since` window and wrong argument type on `anomalies_only` -> -32602 InvalidParams
     let bad_since = json!({
         "jsonrpc": "2.0",
         "id": 5,
@@ -352,7 +395,7 @@ async fn destructive_tools_and_invalid_arguments_are_rejected() {
             .expect("response"),
     )
     .expect("json");
-    assert_eq!(resp_since["result"]["isError"], true);
+    assert_eq!(resp_since["error"]["code"], error_codes::INVALID_PARAMS);
 
     let bad_bool = json!({
         "jsonrpc": "2.0",
@@ -369,7 +412,7 @@ async fn destructive_tools_and_invalid_arguments_are_rejected() {
             .expect("response"),
     )
     .expect("json");
-    assert_eq!(resp_bool["result"]["isError"], true);
+    assert_eq!(resp_bool["error"]["code"], error_codes::INVALID_PARAMS);
 }
 
 #[tokio::test]
@@ -578,7 +621,7 @@ async fn sequential_multi_message_session_full_handshake_and_all_twenty_two_tool
     assert_eq!(responses[1]["id"], 2);
     assert_eq!(
         responses[1]["result"]["tools"].as_array().map(Vec::len),
-        Some(35)
+        Some(41)
     );
 
     for (idx, expected_id) in (2..24).zip(3_i64..=24) {
@@ -684,6 +727,13 @@ impl CoreBackend for SlowCancellableBackend {
                     | CoreCommand::ListBrowserExtensions
                     | CoreCommand::InspectBrowserDomainStorage
                     | CoreCommand::SamplePredictiveSmart
+                    | CoreCommand::ScanAgentUsage { .. }
+                    | CoreCommand::AuditMcpSecurity { .. }
+                    | CoreCommand::ProposeSignedCleanupPlan { .. }
+                    | CoreCommand::InspectFileLocks { .. }
+                    | CoreCommand::SampleNetworkTimeline { .. }
+                    | CoreCommand::SampleNetworkAnomalies
+                    | CoreCommand::ListQuarantineEntries { .. }
             ) {
                 tokio::select! {
                     () = cancel.cancelled() => return Err(BroomieError::Cancelled),
@@ -1187,8 +1237,8 @@ async fn cancel_safe_line_reading_mid_line_in_run_reader_writer() {
     let mut writer = client_in;
     let mut reader = BufReader::new(client_out);
 
-    // Fill worker (1) + bounded worker channel (64) + pending_tasks (1) = 66 calls.
-    for id in 1..=66 {
+    // Fill 8 concurrent workers + bounded worker channel (64) + pending_tasks (1) = 73 calls.
+    for id in 1..=73 {
         let req = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -1199,15 +1249,15 @@ async fn cancel_safe_line_reading_mid_line_in_run_reader_writer() {
         writer.write_all(req.as_bytes()).await.expect("write req");
         writer.write_all(b"\n").await.expect("write nl");
     }
-    // Send partial line #67 so BoundedLineReader holds buffered bytes while select! waits on tools_tx.reserve().
+    // Send partial line #74 so BoundedLineReader holds buffered bytes while select! waits on tools_tx.reserve().
     writer
-        .write_all(br#"{"jsonrpc":"2.0","id":67,"#)
+        .write_all(br#"{"jsonrpc":"2.0","id":74,"#)
         .await
         .expect("write partial line");
     writer.flush().await.expect("flush");
 
-    // Yield briefly so the server reads through #66 and parks mid-line on #67,
-    // then unblock #1 so tools_tx.reserve() cancels read_line() mid-line.
+    // Yield briefly so the server reads through #73 and parks mid-line on #74,
+    // then unblock 1 worker so tools_tx.reserve() cancels read_line() mid-line.
     tokio::time::sleep(Duration::from_millis(25)).await;
     permits.add_permits(1);
 
@@ -1217,9 +1267,13 @@ async fn cancel_safe_line_reading_mid_line_in_run_reader_writer() {
         .expect("first response timeout")
         .expect("read first response");
     let first_resp: Value = serde_json::from_str(&first_line).expect("first json");
-    assert_eq!(first_resp["id"], 1);
+    let first_id = first_resp["id"].as_i64().expect("first integer id");
+    assert!(
+        (1..=8).contains(&first_id),
+        "expected one of the 8 active workers to finish first, got id={first_id}"
+    );
 
-    // Finish line #67 and unblock remaining queued calls.
+    // Finish line #74 and unblock remaining queued calls.
     writer
         .write_all(br#""method":"ping"}"#)
         .await
@@ -1229,7 +1283,7 @@ async fn cancel_safe_line_reading_mid_line_in_run_reader_writer() {
     permits.add_permits(100);
     drop(writer);
 
-    let mut seen_ids = std::collections::HashSet::from([1_i64]);
+    let mut seen_ids = std::collections::HashSet::from([first_id]);
     let mut ping_seen = false;
     loop {
         let mut line = String::new();
@@ -1246,7 +1300,7 @@ async fn cancel_safe_line_reading_mid_line_in_run_reader_writer() {
             resp.get("error").is_none(),
             "unexpected error for id {id}: {resp}"
         );
-        if id == 67 {
+        if id == 74 {
             assert_eq!(resp["result"], json!({}));
             ping_seen = true;
         }
@@ -1255,9 +1309,9 @@ async fn cancel_safe_line_reading_mid_line_in_run_reader_writer() {
 
     assert!(
         ping_seen,
-        "partial line #67 must survive select! cancellation"
+        "partial line #74 must survive select! cancellation"
     );
-    assert_eq!(seen_ids.len(), 67);
+    assert_eq!(seen_ids.len(), 74);
 
     server_handle
         .await
@@ -1655,6 +1709,22 @@ impl CoreBackend for RecordingReadOnlyAuditBackend {
             CoreCommand::ImportCleanerMlXml { .. } => "ImportCleanerMlXml",
             CoreCommand::InspectPackageDiskOwnership { .. } => "InspectPackageDiskOwnership",
             CoreCommand::InspectActiveCleanBlockers { .. } => "InspectActiveCleanBlockers",
+            CoreCommand::ScanAgentUsage {
+                persist_offsets: false,
+            } => "ScanAgentUsage",
+            CoreCommand::AuditMcpSecurity {
+                probe_live_schemas: false,
+                ..
+            } => "AuditMcpSecurity",
+            CoreCommand::ProposeSignedCleanupPlan {
+                deletion_mode: DeletionMode::Trash | DeletionMode::DryRun,
+                persist: false,
+                ..
+            } => "ProposeSignedCleanupPlan",
+            CoreCommand::InspectFileLocks { .. } => "InspectFileLocks",
+            CoreCommand::SampleNetworkTimeline { .. } => "SampleNetworkTimeline",
+            CoreCommand::SampleNetworkAnomalies => "SampleNetworkAnomalies",
+            CoreCommand::ListQuarantineEntries { .. } => "ListQuarantineEntries",
             other => {
                 let msg = format!("mutating or disallowed CoreCommand in MCP: {other:?}");
                 if let Ok(mut guard) = self.recorded_commands.lock() {
@@ -1683,7 +1753,7 @@ impl CoreBackend for RecordingReadOnlyAuditBackend {
 }
 
 #[tokio::test]
-async fn all_thirty_five_mcp_tools_dispatch_only_strictly_read_only_core_commands() {
+async fn all_forty_one_mcp_tools_dispatch_only_strictly_read_only_core_commands() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let img_path = tmp.path().join("probe.img");
     std::fs::write(&img_path, vec![0u8; 4096]).expect("write probe.img");
@@ -1753,6 +1823,32 @@ async fn all_thirty_five_mcp_tools_dispatch_only_strictly_read_only_core_command
             TOOL_PACKAGE_DISK_OWNERSHIP,
             json!({ "root": tmp.path().to_string_lossy(), "max_files": 100 }),
         ),
+        (TOOL_AGENT_USAGE_SUMMARY, json!({})),
+        (TOOL_AGENT_USAGE_SUMMARY, json!({ "harness": "claude" })),
+        (
+            TOOL_MCP_SECURITY_AUDIT,
+            json!({ "project_roots": [tmp.path().to_string_lossy()] }),
+        ),
+        (
+            TOOL_PROPOSE_CLEANUP_PLAN,
+            json!({ "profile": "quick", "deletion_mode": "trash" }),
+        ),
+        (
+            TOOL_PROPOSE_CLEANUP_PLAN,
+            json!({ "profile": "dev", "deletion_mode": "dry_run", "summary": "Dev cache proposal" }),
+        ),
+        (
+            TOOL_FILE_LOCKS,
+            json!({ "target_paths": [img_path.to_string_lossy()] }),
+        ),
+        (
+            TOOL_NETWORK_TIMELINE_SUMMARY,
+            json!({ "since_hours": 24, "bucket_secs": 3600 }),
+        ),
+        (
+            TOOL_QUARANTINE_LIST,
+            json!({ "status_filter": "quarantined", "limit": 20 }),
+        ),
     ];
 
     for (idx, (name, args)) in calls.into_iter().enumerate() {
@@ -1773,14 +1869,19 @@ async fn all_thirty_five_mcp_tools_dispatch_only_strictly_read_only_core_command
         );
     }
 
-    // Disallowed destructive modes on broomie_plan_cleanup must reject before reaching backend
-    for (idx, mode) in [(2000, "shred"), (2001, "permanent")] {
+    // Disallowed destructive modes on broomie_plan_cleanup & broomie_propose_cleanup_plan must reject before reaching backend
+    for (idx, tool_name, mode) in [
+        (2000, TOOL_PLAN_CLEANUP, "shred"),
+        (2001, TOOL_PLAN_CLEANUP, "permanent"),
+        (2002, TOOL_PROPOSE_CLEANUP_PLAN, "shred"),
+        (2003, TOOL_PROPOSE_CLEANUP_PLAN, "permanent"),
+    ] {
         let req = json!({
             "jsonrpc": "2.0",
             "id": idx,
             "method": "tools/call",
             "params": {
-                "name": TOOL_PLAN_CLEANUP,
+                "name": tool_name,
                 "arguments": { "deletion_mode": mode }
             }
         })
@@ -1795,7 +1896,7 @@ async fn all_thirty_five_mcp_tools_dispatch_only_strictly_read_only_core_command
     let commands = recorded.lock().expect("lock recorded").clone();
     assert!(
         !commands.is_empty(),
-        "expected recorded CoreCommands across 35 tools"
+        "expected recorded CoreCommands across 41 tools"
     );
     for cmd in &commands {
         assert!(
@@ -1831,6 +1932,13 @@ async fn all_thirty_five_mcp_tools_dispatch_only_strictly_read_only_core_command
         "EvaluateSmartCareContext",
         "ImportCleanerMlXml",
         "InspectPackageDiskOwnership",
+        "ScanAgentUsage",
+        "AuditMcpSecurity",
+        "ProposeSignedCleanupPlan",
+        "InspectFileLocks",
+        "SampleNetworkTimeline",
+        "SampleNetworkAnomalies",
+        "ListQuarantineEntries",
     ] {
         assert!(
             commands.iter().any(|c| c == expected),
@@ -1972,6 +2080,134 @@ async fn v0_3_0_tools_support_cancellation_notification() {
         tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
             .await
             .expect("cancelled v0.3.0 tool must finish promptly")
+            .expect("read cancelled response");
+        let resp: Value = serde_json::from_str(&line).expect("cancel json");
+        assert_eq!(resp["id"], case_id);
+        assert_eq!(resp["result"]["isError"], true);
+
+        drop(writer);
+        server_handle
+            .await
+            .expect("join server")
+            .expect("server ok");
+    }
+}
+
+#[tokio::test]
+async fn v0_12_0_tools_support_cancellation_notification() {
+    for (case_id, tool_name, args) in [
+        (50_u64, TOOL_AGENT_USAGE_SUMMARY, json!({})),
+        (51_u64, TOOL_MCP_SECURITY_AUDIT, json!({})),
+        (
+            52_u64,
+            TOOL_PROPOSE_CLEANUP_PLAN,
+            json!({ "profile": "quick", "deletion_mode": "trash" }),
+        ),
+    ] {
+        let backend: Arc<dyn CoreBackend> = Arc::new(SlowCancellableBackend {
+            inner: MockCoreBackend::new(),
+        });
+
+        let (client_in, server_in) = tokio::io::duplex(4096);
+        let (server_out, client_out) = tokio::io::duplex(4096);
+
+        let server_handle =
+            tokio::spawn(async move { run_reader_writer(server_in, server_out, backend).await });
+
+        let mut writer = client_in;
+        let mut reader = BufReader::new(client_out);
+
+        let call_line = json!({
+            "jsonrpc": "2.0",
+            "id": case_id,
+            "method": "tools/call",
+            "params": { "name": tool_name, "arguments": args }
+        })
+        .to_string();
+        writer.write_all(call_line.as_bytes()).await.expect("write");
+        writer.write_all(b"\n").await.expect("nl");
+
+        let cancel_line = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": case_id }
+        })
+        .to_string();
+        writer
+            .write_all(cancel_line.as_bytes())
+            .await
+            .expect("write cancel");
+        writer.write_all(b"\n").await.expect("nl");
+        writer.flush().await.expect("flush");
+
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
+            .await
+            .expect("cancelled v0.12.0 tool must finish promptly")
+            .expect("read cancelled response");
+        let resp: Value = serde_json::from_str(&line).expect("cancel json");
+        assert_eq!(resp["id"], case_id);
+        assert_eq!(resp["result"]["isError"], true);
+
+        drop(writer);
+        server_handle
+            .await
+            .expect("join server")
+            .expect("server ok");
+    }
+}
+
+#[tokio::test]
+async fn v0_13_0_tools_support_cancellation_notification() {
+    for (case_id, tool_name, args) in [
+        (
+            60_u64,
+            TOOL_FILE_LOCKS,
+            json!({ "target_paths": ["/tmp/lock-probe"] }),
+        ),
+        (61_u64, TOOL_NETWORK_TIMELINE_SUMMARY, json!({})),
+        (62_u64, TOOL_QUARANTINE_LIST, json!({})),
+    ] {
+        let backend: Arc<dyn CoreBackend> = Arc::new(SlowCancellableBackend {
+            inner: MockCoreBackend::new(),
+        });
+
+        let (client_in, server_in) = tokio::io::duplex(4096);
+        let (server_out, client_out) = tokio::io::duplex(4096);
+
+        let server_handle =
+            tokio::spawn(async move { run_reader_writer(server_in, server_out, backend).await });
+
+        let mut writer = client_in;
+        let mut reader = BufReader::new(client_out);
+
+        let call_line = json!({
+            "jsonrpc": "2.0",
+            "id": case_id,
+            "method": "tools/call",
+            "params": { "name": tool_name, "arguments": args }
+        })
+        .to_string();
+        writer.write_all(call_line.as_bytes()).await.expect("write");
+        writer.write_all(b"\n").await.expect("nl");
+
+        let cancel_line = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": case_id }
+        })
+        .to_string();
+        writer
+            .write_all(cancel_line.as_bytes())
+            .await
+            .expect("write cancel");
+        writer.write_all(b"\n").await.expect("nl");
+        writer.flush().await.expect("flush");
+
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
+            .await
+            .expect("cancelled v0.13.0 tool must finish promptly")
             .expect("read cancelled response");
         let resp: Value = serde_json::from_str(&line).expect("cancel json");
         assert_eq!(resp["id"], case_id);

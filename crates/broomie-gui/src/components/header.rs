@@ -40,7 +40,6 @@ fn active_subview_label(state: &GuiState, lang: Language) -> Option<&'static str
         GuiSection::AppsStartup => Some(tr(lang, state.apps_subview.i18n_key())),
         GuiSection::Optimize => Some(tr(lang, state.optimize_subview.i18n_key())),
         GuiSection::Settings => Some(state.settings_tab.label(lang)),
-        GuiSection::Update => Some(tr(lang, GuiSection::Update.i18n_key())),
         GuiSection::Dashboard | GuiSection::Logs => None,
     }
 }
@@ -90,10 +89,7 @@ pub fn build_toolbar<S: GuiHost>(
     let jobs_label = if active_jobs > 0 {
         format!("{} ({active_jobs})", tr(lang, "nav.open_jobs_drawer"))
     } else {
-        match lang {
-            Language::En => "Jobs".to_string(),
-            Language::Vi => "Tác vụ".to_string(),
-        }
+        tr(lang, "gui.header.jobs").to_string()
     };
     let jobs_btn = Button::new(jobs_label)
         .variant(if active_jobs > 0 {
@@ -114,10 +110,7 @@ pub fn build_toolbar<S: GuiHost>(
         let placeholder = if cfg!(target_os = "macos") {
             tr(lang, "gui.header.search_placeholder")
         } else {
-            match lang {
-                Language::En => "Search (Ctrl+F)...",
-                Language::Vi => "Tìm (Ctrl+F)...",
-            }
+            tr(lang, "gui.header.search_ctrl_f")
         };
         let mut search_group = row().gap(2.0).center_y().child(
             TextInput::new(&state.widgets.search_edit)
@@ -183,23 +176,7 @@ pub fn build_toolbar<S: GuiHost>(
         );
     }
 
-    trailing = trailing
-        .child(
-            IconButton::new(&glyphs::SEARCH)
-                .variant(IconButtonVariant::GhostMuted)
-                .help(tr(lang, "nav.palette_btn"))
-                .shortcut(if cfg!(target_os = "macos") {
-                    "⌘K"
-                } else {
-                    "Ctrl+K"
-                })
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ToggleCommandPalette);
-                })
-                .build(k)
-                .key("toolbar-search-palette"),
-        )
-        .child(jobs_btn);
+    trailing = trailing.child(jobs_btn);
 
     if state.busy || state.active_slot_count > 0 {
         trailing = trailing.child(
@@ -227,11 +204,10 @@ pub fn build_toolbar<S: GuiHost>(
 
     if state.section.supports_inspector() {
         let insp_open = state.widgets.inspector_pane.is_open();
-        let insp_label = match (insp_open, lang) {
-            (true, Language::En) => "Hide inspector",
-            (false, Language::En) => "Show inspector",
-            (true, Language::Vi) => "Ẩn thanh chi tiết",
-            (false, Language::Vi) => "Hiện thanh chi tiết",
+        let insp_label = if insp_open {
+            tr(lang, "gui.header.hide_inspector")
+        } else {
+            tr(lang, "gui.header.show_inspector")
         };
         trailing = trailing.child(
             IconButton::new(&shell::INSPECTOR)

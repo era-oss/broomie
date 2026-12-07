@@ -3,16 +3,21 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use broomie_core::analyzer::{
-    AppPermissionEntry, AppRemnant, BadExtensionEntry, BasketItem, BrokenFileEntry,
-    BrokenFilesReport, BrowserExtensionInfo, CollectorBasket, ConfigReference, DedupeAction,
-    DiskColorMode, DiskSnapshotDiff, DiskTreeNode, DuplicateGroup, DuplicateReport,
-    HiddenSpaceInsight, HygieneScanReport, InstallDiffReport, InstallSnapshot, InstalledApp,
-    LargeFileEntry, MachineBundle, MachineBundleDiff, MediaDuplicateGroup, MediaDuplicateReport,
-    MediaItem, MediaKind, NestedBarRow, OrphanedAppEntry, OutdatedReport, PackageOwnershipReport,
-    PersistenceAuditReport, PersistenceEntry, PrivacyPermissionsReport, RemnantConfidence,
-    SecretHygieneFinding, SecretHygieneReport, StartupEntry, UpgradePlan, UpgradePlanItem,
-    VolumeSpaceBreakdown, ZeroLossDedupeReport, build_nested_bar_rows,
-    official_uninstaller_warning,
+    AgeMatrixCell, AppPermissionEntry, AppRemnant, BadExtensionEntry, BasketItem,
+    BatchUninstallItem, BatchUninstallReport, BrokenFileEntry, BrokenFilesReport,
+    BrowserExtensionInfo, CollectorBasket, ConfigReference, DedupeAction, DiskColorMode,
+    DiskSizeBasis, DiskSnapshotDiff, DiskTreeNode, DiskTreeScanExtras, DuplicateGroup,
+    DuplicateReport, ExtensionBreakdownEntry, FilenameSanitizeApplyResult, FilenameSanitizeReport,
+    FlatFileEntry, HiddenSpaceInsight, HygieneScanReport, InstallDiffReport, InstallSnapshot,
+    InstalledApp, LargeFileEntry, MachineBundle, MachineBundleDiff, McpSecretMigrationResult,
+    McpSecurityReport, MediaDuplicateGroup, MediaDuplicateReport, MediaElfHygieneReport, MediaItem,
+    MediaKind, MimeHistogramEntry, NestedBarRow, NodeProvenanceFlags, OrphanedAppEntry,
+    OutdatedReport, PackageOwnershipReport, PersistenceAuditReport, PersistenceEntry,
+    PrivacyPermissionsReport, PupScanReport, RemnantConfidence, RemoteSshScanReport,
+    SecretHygieneFinding, SecretHygieneReport, SmartSelectStrategy, StartupEntry, UpgradePlan,
+    UpgradePlanItem, VolumeSpaceBreakdown, WorktreeReflinkReport, ZeroLossDedupeReport,
+    build_age_matrix_and_mime_histogram, build_flat_file_index, build_nested_bar_rows,
+    is_sparse_file_entry, official_uninstaller_warning,
 };
 use broomie_core::cleaners::dev::docker::{
     DOCKER_SYSTEM_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID, conflicting_prune_item_ids,
@@ -21,45 +26,57 @@ use broomie_core::cleaners::privacy::{FileMetadataReport, MetadataScrubResult, O
 use broomie_core::cleaners::{
     AgentStorageEntry, AgentStorageKind, AgentStorageReport, AiModelInventory, CleanItem,
     CleanMethod, CleanerCategory, CleanerMlImportReport, CloudStorageSummary, DomainStorageEntry,
-    GitHygieneReport, RiskLevel,
+    GitHygieneReport, RiskLevel, Winapp2ImportReport, WipeFreeSpaceReport,
 };
 use broomie_core::monitor::{
-    AgentNode, AgentTreeSnapshot, BootProfileReport, DeepSensorsSnapshot, HardwareHealthSnapshot,
-    JunkReport, ProcessBandwidthEntry, ProcessBandwidthSnapshot, ProcessSocketSummary, ReapAction,
-    ReapReport, ResourceSnapshot, SentinelStatus, SmartCareContextEvaluation,
-    SmartPredictiveReport, SmartTrendDelta, SystemHealthScore, TimerStatus, TopProcessEntry,
+    AgentNode, AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup, BootProfileReport,
+    CausalForensicsGraph, DeepSensorsSnapshot, EcmpTracerouteReport, HardwareHealthSnapshot,
+    JunkReport, McpFirewallReport, NetworkAnomalyAlert, NetworkTimelineReport, PcapInspectReport,
+    ProBalancePassReport, ProcessBandwidthEntry, ProcessBandwidthSnapshot, ProcessSocketSummary,
+    ReapAction, ReapReport, ResourceSnapshot, SentinelStatus, SmartCareContextEvaluation,
+    SmartHealthGrade, SmartPredictiveReport, SmartStoryReport, SmartTrendDelta,
+    SsdTrimAndBenchmarkReport, SystemHealthScore, TimerStatus, TopProcessEntry, TriggerAlertEvent,
     compute_health_score_with_hardware,
 };
 use broomie_core::platform::{
-    ElevationCredential, ElevationPassword, ElevationPlan, ElevationTool, OsKind, PlatformProfile,
-    PrivilegeLevel, StandardPaths, TrustStatus, VolumeSanitizationProfile,
+    ElevationCredential, ElevationPassword, ElevationPlan, ElevationTool, FileLockReport, OsKind,
+    PickedWindowTarget, PlatformProfile, PrivilegeLevel, StandardPaths, TrustStatus,
+    VolumeSanitizationProfile,
 };
 use broomie_core::recovery::{
-    AuditUndoSession, ConflictPolicy, DdrescueOptions, DdrescueProgress, DdrescueSummary,
-    DestinationCheck, DiskImageProgress, DiskImageSummary, DriveEntry, DriveInspection,
-    EmptyTrashSummary, LostPartitionCandidate, LostPartitionReport, MediaCategory, Mp4RepairReport,
-    PreviewPayload, Recoverability, RecoveryCandidate, RecoveryExportSummary, RecoveryScanProgress,
-    RecoveryScanSummary, ScanCategories, ScanMode, SnapshotEntry, SnapshotInfo, TrashItem,
-    TrashPermissionNotice, VaultProtectOutcome, VaultPruneSummary, VaultRestoreOutcome,
-    VirtualTreeNode,
+    AcrStitchOptions, AcrStitchReport, AuditUndoSession, ConflictPolicy, DdrescueOptions,
+    DdrescueProgress, DdrescueSummary, DestinationCheck, DiskImageProgress, DiskImageSummary,
+    DriveEntry, DriveInspection, EmergencyEvacuationPlan, EmergencyEvacuationSummary,
+    EmptyTrashSummary, FileCorruptionReport, FillModeReport, KeywordSearchReport,
+    LostPartitionCandidate, LostPartitionReport, MacbTimelineReport, MdatStrategy, MediaCategory,
+    Mp4RepairReport, NsrlFilterReport, PreviewPayload, QuarantineRestoreOutcome, Recoverability,
+    RecoveryCandidate, RecoveryExportSummary, RecoveryScanProgress, RecoveryScanSummary,
+    ScanCategories, ScanMode, SnapperDiffReport, SnapperRollbackResult, SnapshotEntry,
+    SnapshotInfo, TrashItem, TrashPermissionNotice, UnlockVolumeInfo, VaultProtectOutcome,
+    VaultPruneSummary, VaultRestoreOutcome, VirtualRaidInspection, VirtualTreeNode,
 };
+use broomie_core::remote_upgrade::{RemoteUpgradePlan, RemoteUpgradeReport};
 use broomie_core::storage::{
-    AuditRecord, DirGrowthRecord, DiskSnapshotSummary, InstallTraceRecord, ProcessWriteSummary,
-    SentinelEventRecord, SpaceReclaimedAnalytics, VaultEntryRecord,
+    AppSleepStateRecord, AuditRecord, DirGrowthRecord, DiskSnapshotSummary, InstallTraceRecord,
+    ProcessWriteSummary, QuarantineEntryRecord, SentinelEventRecord, SpaceReclaimedAnalytics,
+    TriggerRuleRecord, VaultEntryRecord,
 };
 use broomie_core::{
-    AutoStartStatus, BackendMode, BackendRuntimeInfo, BackgroundJobInfo, BackgroundJobState,
-    BasketItemRiskReport, BroomieConfig, CleanSummary, CleanupPlan, CoreCommand, DaemonStatusInfo,
-    DeletionMode, DevInfraInventory, DiagnosticCounts, DiagnosticEntry, DiagnosticLevel,
-    DiagnosticOrigin, ElevationPreference, HiddenSpaceInsightAction, IconSet, Language,
-    OptimizationAction, OptimizationRecommendation, OptimizationReport, RecoverySessionSummary,
-    ResolvedSupportedAgent, ScanSummary, SlimCandidate, SlimExecutionOutcome, SmartCareApplyResult,
+    AgentFlightSessionSummary, AutoStartStatus, BackendMode, BackendRuntimeInfo, BackgroundJobInfo,
+    BackgroundJobState, BasketItemRiskReport, BroomieConfig, CleanSummary, CleanupPlan,
+    CoreCommand, DaemonStatusInfo, DatasetStatusEntry, DeletionMode, DevInfraInventory,
+    DiagnosticCounts, DiagnosticEntry, DiagnosticLevel, DiagnosticOrigin, ElevationPreference,
+    ExplainerKind, FlightRewindReport, HelperServiceStatus, HiddenSpaceInsightAction, IconSet,
+    Language, OptimizationAction, OptimizationRecommendation, OptimizationReport,
+    PlainEnglishExplanation, QuitProcessTarget, RecoverySessionSummary, ResolvedSupportedAgent,
+    ScanSummary, SignedCleanupProposal, SlimCandidate, SlimExecutionOutcome, SmartCareApplyResult,
     SmartCareReport, ThemeKind, TouchIdStatus, UniversalUpgradeApplyResult, UpdateApplyResult,
-    UpdateCheckResult, UpdateInstallTarget, UpdatePackage, VirusTotalHashVerdict,
-    build_slim_execution_plan, clean_item_from_hygiene_path, detect_update_install_target,
-    load_logs_cleared_after, resolve_supported_coding_agents,
+    UpdateCheckResult, UpdateInstallTarget, UpdatePackage, VerifiedProposalInspection,
+    VirusTotalHashVerdict, build_slim_execution_plan, clean_item_from_hygiene_path,
+    detect_update_install_target, load_logs_cleared_after, resolve_supported_coding_agents,
 };
 use chrono::{DateTime, Utc};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::widgets::{ListState, TableState};
 use throbber_widgets_tui::ThrobberState;
@@ -71,50 +88,51 @@ use crate::action::Action;
 use crate::app::permissions::{PermissionId, SystemPermissionsSnapshot};
 use crate::components::toasts::{MAX_QUEUED_TOASTS, ToastNotification, toast_ttl};
 use crate::components::widgets::{LayoutTier, format_optimization_category_label};
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_pick};
 use crate::theme::ThemePalette;
 
 /// Size threshold presets (in MiB) for `4: Disk -> Large/Old`.
 pub const LARGE_FILE_THRESHOLDS_MB: [u64; 4] = [50, 100, 500, 1024];
 
+/// Maximum number of perceptual media duplicate groups displayed per page.
+pub const MEDIA_DUPE_GROUPS_PER_PAGE: usize = 20;
+
 /// Maximum number of diagnostic log entries retained in TUI state.
 pub(super) const MAX_DIAGNOSTIC_LOGS: usize = 500;
 
-/// Number of settings entries in `8: Tools -> Settings`.
-pub const SETTINGS_COUNT: usize = 37;
+/// Number of settings entries in `0: Settings`.
+pub const SETTINGS_COUNT: usize = 38;
 
 /// Number of interactive Quick Actions on `1: Dashboard`.
 pub const DASHBOARD_ACTIONS_COUNT: usize = 5;
 
-/// Identifies the 11 top-level tabs of `broomie-tui`.
+/// Identifies the 10 top-level tabs of `broomie-tui` aligned with the 6-Hub IA.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TabId {
     Dashboard,
     Cleaner,
     DevCaches,
     Disk,
+    Dupes,
+    Recovery,
     Monitor,
     Agents,
-    JunkRadar,
-    Tools,
-    Logs,
-    Update,
-    Recovery,
+    AppsUpgrades,
+    SystemSettings,
 }
 
 impl TabId {
-    pub const ALL: [TabId; 11] = [
+    pub const ALL: [TabId; 10] = [
         TabId::Dashboard,
         TabId::Cleaner,
         TabId::DevCaches,
         TabId::Disk,
+        TabId::Dupes,
+        TabId::Recovery,
         TabId::Monitor,
         TabId::Agents,
-        TabId::JunkRadar,
-        TabId::Tools,
-        TabId::Logs,
-        TabId::Update,
-        TabId::Recovery,
+        TabId::AppsUpgrades,
+        TabId::SystemSettings,
     ];
 
     pub fn index(self) -> usize {
@@ -123,13 +141,12 @@ impl TabId {
             TabId::Cleaner => 1,
             TabId::DevCaches => 2,
             TabId::Disk => 3,
-            TabId::Monitor => 4,
-            TabId::Agents => 5,
-            TabId::JunkRadar => 6,
-            TabId::Tools => 7,
-            TabId::Logs => 8,
-            TabId::Update => 9,
-            TabId::Recovery => 10,
+            TabId::Dupes => 4,
+            TabId::Recovery => 5,
+            TabId::Monitor => 6,
+            TabId::Agents => 7,
+            TabId::AppsUpgrades => 8,
+            TabId::SystemSettings => 9,
         }
     }
 
@@ -147,13 +164,12 @@ impl TabId {
             TabId::Cleaner => "tab.cleaner",
             TabId::DevCaches => "tab.dev_caches",
             TabId::Disk => "tab.disk",
+            TabId::Dupes => "tab.dupes",
+            TabId::Recovery => "tab.recovery",
             TabId::Monitor => "tab.monitor",
             TabId::Agents => "tab.agents",
-            TabId::JunkRadar => "tab.junk_radar",
-            TabId::Tools => "tab.tools",
-            TabId::Logs => "tab.logs",
-            TabId::Update => "tab.update",
-            TabId::Recovery => "tab.recovery",
+            TabId::AppsUpgrades => "tab.apps_upgrades",
+            TabId::SystemSettings => "tab.system_settings",
         }
     }
 }
@@ -229,23 +245,18 @@ impl CleanupSortBy {
         matches!(self, Self::Size)
     }
 
-    pub const fn label(self, lang: Language) -> &'static str {
-        match (self, lang) {
-            (Self::Size, Language::En) => "Size",
-            (Self::Size, Language::Vi) => "Dung lượng",
-            (Self::Name, Language::En) => "Name",
-            (Self::Name, Language::Vi) => "Tên",
-            (Self::Risk, Language::En) => "Risk",
-            (Self::Risk, Language::Vi) => "Rủi ro",
-            (Self::Category, Language::En) => "Category",
-            (Self::Category, Language::Vi) => "Nhóm",
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::Size => tr_pick(lang, "Size", "Dung lượng"),
+            Self::Name => tr_pick(lang, "Name", "Tên"),
+            Self::Risk => tr_pick(lang, "Risk", "Rủi ro"),
+            Self::Category => tr_pick(lang, "Category", "Nhóm"),
         }
     }
 
-    pub const fn label_for_os_traces(self, lang: Language) -> &'static str {
-        match (self, lang) {
-            (Self::Category, Language::En) => "Kind",
-            (Self::Category, Language::Vi) => "Loại",
+    pub fn label_for_os_traces(self, lang: Language) -> &'static str {
+        match self {
+            Self::Category => tr_pick(lang, "Kind", "Loại"),
             _ => self.label(lang),
         }
     }
@@ -277,16 +288,12 @@ impl DomainSortBy {
         matches!(self, Self::Size | Self::Cookies)
     }
 
-    pub const fn label(self, lang: Language) -> &'static str {
-        match (self, lang) {
-            (Self::Size, Language::En) => "Size",
-            (Self::Size, Language::Vi) => "Dung lượng",
-            (Self::Domain, Language::En) => "Domain",
-            (Self::Domain, Language::Vi) => "Tên miền",
-            (Self::Browser, Language::En) => "Browser",
-            (Self::Browser, Language::Vi) => "Trình duyệt",
-            (Self::Cookies, Language::En) => "Cookies",
-            (Self::Cookies, Language::Vi) => "Cookie",
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::Size => tr_pick(lang, "Size", "Dung lượng"),
+            Self::Domain => tr_pick(lang, "Domain", "Tên miền"),
+            Self::Browser => tr_pick(lang, "Browser", "Trình duyệt"),
+            Self::Cookies => tr_pick(lang, "Cookies", "Cookie"),
         }
     }
 }
@@ -317,16 +324,12 @@ impl CloudSortBy {
         matches!(self, Self::Size)
     }
 
-    pub const fn label(self, lang: Language) -> &'static str {
-        match (self, lang) {
-            (Self::Size, Language::En) => "Size",
-            (Self::Size, Language::Vi) => "Dung lượng",
-            (Self::Name, Language::En) => "Name",
-            (Self::Name, Language::Vi) => "Tên",
-            (Self::Provider, Language::En) => "Provider",
-            (Self::Provider, Language::Vi) => "Nhà cung cấp",
-            (Self::Status, Language::En) => "Status",
-            (Self::Status, Language::Vi) => "Trạng thái",
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::Size => tr_pick(lang, "Size", "Dung lượng"),
+            Self::Name => tr_pick(lang, "Name", "Tên"),
+            Self::Provider => tr_pick(lang, "Provider", "Nhà cung cấp"),
+            Self::Status => tr_pick(lang, "Status", "Trạng thái"),
         }
     }
 }
@@ -357,16 +360,12 @@ impl DevSortBy {
         matches!(self, Self::Size)
     }
 
-    pub const fn label(self, lang: Language) -> &'static str {
-        match (self, lang) {
-            (Self::Size, Language::En) => "Size",
-            (Self::Size, Language::Vi) => "Dung lượng",
-            (Self::Name, Language::En) => "Name",
-            (Self::Name, Language::Vi) => "Tên",
-            (Self::Risk, Language::En) => "Risk",
-            (Self::Risk, Language::Vi) => "Rủi ro",
-            (Self::Ecosystem, Language::En) => "Ecosystem",
-            (Self::Ecosystem, Language::Vi) => "Hệ sinh thái",
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::Size => tr_pick(lang, "Size", "Dung lượng"),
+            Self::Name => tr_pick(lang, "Name", "Tên"),
+            Self::Risk => tr_pick(lang, "Risk", "Rủi ro"),
+            Self::Ecosystem => tr_pick(lang, "Ecosystem", "Hệ sinh thái"),
         }
     }
 }
@@ -397,21 +396,17 @@ impl OrphanSortBy {
         matches!(self, Self::Size | Self::Confidence)
     }
 
-    pub const fn label(self, lang: Language) -> &'static str {
-        match (self, lang) {
-            (Self::Size, Language::En) => "Size",
-            (Self::Size, Language::Vi) => "Dung lượng",
-            (Self::Confidence, Language::En) => "Confidence",
-            (Self::Confidence, Language::Vi) => "Độ tin cậy",
-            (Self::Name, Language::En) => "Name",
-            (Self::Name, Language::Vi) => "Tên",
-            (Self::Kind, Language::En) => "Kind",
-            (Self::Kind, Language::Vi) => "Loại",
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::Size => tr_pick(lang, "Size", "Dung lượng"),
+            Self::Confidence => tr_pick(lang, "Confidence", "Độ tin cậy"),
+            Self::Name => tr_pick(lang, "Name", "Tên"),
+            Self::Kind => tr_pick(lang, "Kind", "Loại"),
         }
     }
 }
 
-/// Active subview within Tab `[5] Monitor`.
+/// Active subview within Tab `[7] Monitor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MonitorSubView {
     #[default]
@@ -419,6 +414,29 @@ pub enum MonitorSubView {
     Bandwidth,
     Sensors,
     Boot,
+    NetworkIntel,
+    TriggersLocks,
+    JunkRadar,
+}
+
+/// Active subview within Tab `[8] Agents`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentsSubView {
+    #[default]
+    Agents,
+    UsageCost,
+    McpSecurity,
+    FlightRecorder,
+    Proposals,
+    JunkRadar,
+}
+
+/// Active section in the global `[L]` / `F9` `Logs & Jobs` overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogsJobsOverlayTab {
+    #[default]
+    Logs,
+    Jobs,
 }
 
 /// Severity level for the transient status banner in the Mini-HUD.
@@ -448,6 +466,64 @@ pub enum ConfirmAction {
     CleanLargeFiles,
     CleanDuplicatesAndHygiene,
     ReapAgent(ReapAction),
+    RewindAgentFlightSession {
+        session_id: String,
+        terminate_agent: bool,
+    },
+    IsolateMcpFirewallSubtree {
+        server_name: String,
+        mcp_pid: u32,
+    },
+    DeduplicateWorktreeReflinks {
+        repo_root: Option<PathBuf>,
+    },
+    ApplySignedCleanupProposal {
+        proposal_hash: String,
+        uri: String,
+        item_count: usize,
+    },
+    InstallHelperService,
+    UninstallHelperService,
+    MigrateMcpSecretToKeychain {
+        config_path: PathBuf,
+        server_name: String,
+        env_var: String,
+        dry_run: bool,
+    },
+    // v0.13.0 confirmations
+    QuitBlockingAndRetry {
+        failed_operation: String,
+        targets: Vec<QuitProcessTarget>,
+        lock_report: Box<FileLockReport>,
+    },
+    SleepApp {
+        app_id: String,
+        display_name: String,
+        pids: Vec<u32>,
+        unit_names: Vec<String>,
+    },
+    RunBatchSilentUninstall {
+        items: Vec<BatchUninstallItem>,
+        dry_run: bool,
+    },
+    WipeFreeSpace {
+        target_dir: PathBuf,
+        max_bytes: Option<u64>,
+        zero_fill: bool,
+    },
+    RestoreQuarantinedFile {
+        entry_id: String,
+        original_path: PathBuf,
+    },
+    PurgeQuarantinedFile {
+        entry_id: String,
+    },
+    QuarantineFile {
+        path: PathBuf,
+        reason: String,
+        rule_id: String,
+        severity: String,
+    },
     UninstallApp {
         identifier: String,
         remnants_only: bool,
@@ -586,6 +662,44 @@ pub enum ConfirmAction {
     },
     ShutdownDaemon {
         graceful: bool,
+    },
+    // v0.14.0 gated actions
+    RollbackSnapperSnapshot {
+        config_name: String,
+        snapshot_id: u64,
+        dry_run: bool,
+    },
+    ExecuteEmergencyEvacuation {
+        plan: Box<EmergencyEvacuationPlan>,
+        dest_dir: PathBuf,
+        allow_unknown_destination: bool,
+        include_disk_image_fallback: bool,
+        dry_run: bool,
+    },
+    ApplyRemoteUpgrade {
+        hosts: Vec<String>,
+        pre_hook: Option<String>,
+        post_hook: Option<String>,
+        dry_run: bool,
+    },
+    ApplyDdrescueFillMode {
+        image_path: PathBuf,
+        mapfile_path: PathBuf,
+        marker: String,
+        dry_run: bool,
+    },
+    RepairMp4Streaming {
+        broken_path: PathBuf,
+        reference_path: PathBuf,
+        output_path: PathBuf,
+        strategy: MdatStrategy,
+        dry_run: bool,
+    },
+    StitchCameraVideoAcr {
+        source_path: PathBuf,
+        output_dir: PathBuf,
+        options: AcrStitchOptions,
+        unlocked_session_id: Option<String>,
     },
 }
 
@@ -860,6 +974,220 @@ impl PartialEq for ConfirmAction {
                 },
             ) => pa == pb && da == db,
             (Self::ShutdownDaemon { graceful: a }, Self::ShutdownDaemon { graceful: b }) => a == b,
+            (
+                Self::RewindAgentFlightSession {
+                    session_id: sa,
+                    terminate_agent: ta,
+                },
+                Self::RewindAgentFlightSession {
+                    session_id: sb,
+                    terminate_agent: tb,
+                },
+            ) => sa == sb && ta == tb,
+            (
+                Self::IsolateMcpFirewallSubtree {
+                    server_name: sa,
+                    mcp_pid: pa,
+                },
+                Self::IsolateMcpFirewallSubtree {
+                    server_name: sb,
+                    mcp_pid: pb,
+                },
+            ) => sa == sb && pa == pb,
+            (
+                Self::DeduplicateWorktreeReflinks { repo_root: a },
+                Self::DeduplicateWorktreeReflinks { repo_root: b },
+            ) => a == b,
+            (
+                Self::ApplySignedCleanupProposal {
+                    proposal_hash: ha,
+                    uri: ua,
+                    item_count: ca,
+                },
+                Self::ApplySignedCleanupProposal {
+                    proposal_hash: hb,
+                    uri: ub,
+                    item_count: cb,
+                },
+            ) => ha == hb && ua == ub && ca == cb,
+            (Self::InstallHelperService, Self::InstallHelperService)
+            | (Self::UninstallHelperService, Self::UninstallHelperService) => true,
+            (
+                Self::MigrateMcpSecretToKeychain {
+                    config_path: ca,
+                    server_name: sa,
+                    env_var: ea,
+                    dry_run: da,
+                },
+                Self::MigrateMcpSecretToKeychain {
+                    config_path: cb,
+                    server_name: sb,
+                    env_var: eb,
+                    dry_run: db,
+                },
+            ) => ca == cb && sa == sb && ea == eb && da == db,
+            (
+                Self::QuitBlockingAndRetry {
+                    failed_operation: fa,
+                    targets: ta,
+                    ..
+                },
+                Self::QuitBlockingAndRetry {
+                    failed_operation: fb,
+                    targets: tb,
+                    ..
+                },
+            ) => fa == fb && ta == tb,
+            (
+                Self::SleepApp {
+                    app_id: aa,
+                    display_name: da,
+                    pids: pa,
+                    unit_names: ua,
+                },
+                Self::SleepApp {
+                    app_id: ab,
+                    display_name: db,
+                    pids: pb,
+                    unit_names: ub,
+                },
+            ) => aa == ab && da == db && pa == pb && ua == ub,
+            (
+                Self::RunBatchSilentUninstall {
+                    items: ia,
+                    dry_run: da,
+                },
+                Self::RunBatchSilentUninstall {
+                    items: ib,
+                    dry_run: db,
+                },
+            ) => ia == ib && da == db,
+            (
+                Self::WipeFreeSpace {
+                    target_dir: ta,
+                    max_bytes: ma,
+                    zero_fill: za,
+                },
+                Self::WipeFreeSpace {
+                    target_dir: tb,
+                    max_bytes: mb,
+                    zero_fill: zb,
+                },
+            ) => ta == tb && ma == mb && za == zb,
+            (
+                Self::RestoreQuarantinedFile {
+                    entry_id: ea,
+                    original_path: pa,
+                },
+                Self::RestoreQuarantinedFile {
+                    entry_id: eb,
+                    original_path: pb,
+                },
+            ) => ea == eb && pa == pb,
+            (
+                Self::PurgeQuarantinedFile { entry_id: ea },
+                Self::PurgeQuarantinedFile { entry_id: eb },
+            ) => ea == eb,
+            (
+                Self::QuarantineFile {
+                    path: pa,
+                    reason: ra,
+                    rule_id: ria,
+                    severity: sa,
+                },
+                Self::QuarantineFile {
+                    path: pb,
+                    reason: rb,
+                    rule_id: rib,
+                    severity: sb,
+                },
+            ) => pa == pb && ra == rb && ria == rib && sa == sb,
+            (
+                Self::RollbackSnapperSnapshot {
+                    config_name: ca,
+                    snapshot_id: sa,
+                    dry_run: da,
+                },
+                Self::RollbackSnapperSnapshot {
+                    config_name: cb,
+                    snapshot_id: sb,
+                    dry_run: db,
+                },
+            ) => ca == cb && sa == sb && da == db,
+            (
+                Self::ExecuteEmergencyEvacuation {
+                    plan: pa,
+                    dest_dir: da,
+                    allow_unknown_destination: ua,
+                    include_disk_image_fallback: ia,
+                    dry_run: dra,
+                },
+                Self::ExecuteEmergencyEvacuation {
+                    plan: pb,
+                    dest_dir: db,
+                    allow_unknown_destination: ub,
+                    include_disk_image_fallback: ib,
+                    dry_run: drb,
+                },
+            ) => pa == pb && da == db && ua == ub && ia == ib && dra == drb,
+            (
+                Self::ApplyRemoteUpgrade {
+                    hosts: ha,
+                    pre_hook: pra,
+                    post_hook: poa,
+                    dry_run: da,
+                },
+                Self::ApplyRemoteUpgrade {
+                    hosts: hb,
+                    pre_hook: prb,
+                    post_hook: pob,
+                    dry_run: db,
+                },
+            ) => ha == hb && pra == prb && poa == pob && da == db,
+            (
+                Self::ApplyDdrescueFillMode {
+                    image_path: ia,
+                    mapfile_path: ma,
+                    marker: mka,
+                    dry_run: da,
+                },
+                Self::ApplyDdrescueFillMode {
+                    image_path: ib,
+                    mapfile_path: mb,
+                    marker: mkb,
+                    dry_run: db,
+                },
+            ) => ia == ib && ma == mb && mka == mkb && da == db,
+            (
+                Self::RepairMp4Streaming {
+                    broken_path: broken_a,
+                    reference_path: ra,
+                    output_path: oa,
+                    strategy: sa,
+                    dry_run: da,
+                },
+                Self::RepairMp4Streaming {
+                    broken_path: broken_b,
+                    reference_path: rb,
+                    output_path: ob,
+                    strategy: sb,
+                    dry_run: db,
+                },
+            ) => broken_a == broken_b && ra == rb && oa == ob && sa == sb && da == db,
+            (
+                Self::StitchCameraVideoAcr {
+                    source_path: sa,
+                    output_dir: oa,
+                    options: opa,
+                    unlocked_session_id: ua,
+                },
+                Self::StitchCameraVideoAcr {
+                    source_path: sb,
+                    output_dir: ob,
+                    options: opb,
+                    unlocked_session_id: ub,
+                },
+            ) => sa == sb && oa == ob && opa == opb && ua == ub,
             _ => false,
         }
     }
@@ -916,16 +1244,68 @@ pub enum PromptAction {
     ExportCleanReportPath,
     ExportCleanupPlanPath,
     VerifyCleanupPlanPath,
+    // v0.13.0 prompts
+    EmitCleanupScriptPath,
+    ImportWinapp2Path,
+    WipeFreeSpaceDirPath,
+    InspectFileLocksPath,
+    ExportNetworkPcapPath,
+    InspectNetworkPcapPath,
+    QuarantineFilePath,
+    AddTriggerRuleSpec,
+    // v0.14.0 prompts
+    RecoveryUnlockPassphrase {
+        source_path: PathBuf,
+        partition_offset: u64,
+        partition_length: Option<u64>,
+    },
+    RecoveryDdrescueDomainMapPath,
+    RecoveryDdrescueFillMarker {
+        image_path: PathBuf,
+        mapfile_path: PathBuf,
+    },
+    RecoveryKeywordSearchSpec,
+    RecoverySnapperDiffSpec,
+    RecoverySnapperRollbackId,
+    RecoveryAcrStitchDir,
+    RecoveryVirtualRaidSpec,
+    RecoveryEvacuateMount,
+    RecoveryEvacuateDest,
+    MonitorEcmpTarget,
+    MonitorRmaBundlePath,
+    MonitorRemoteUpgradeHosts,
+    DiskRemoteSshUri,
 }
 
 /// Single-line text prompt overlay state.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PromptModal {
     pub title: String,
     pub hint: String,
     pub input: Input,
+    masked_secret: Zeroizing<String>,
+    masked_cursor: usize,
     pub masked: bool,
     pub action: PromptAction,
+}
+
+impl std::fmt::Debug for PromptModal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PromptModal")
+            .field("title", &self.title)
+            .field("hint", &self.hint)
+            .field(
+                "input",
+                if self.masked {
+                    &"[REDACTED]" as &dyn std::fmt::Debug
+                } else {
+                    &self.input as &dyn std::fmt::Debug
+                },
+            )
+            .field("masked", &self.masked)
+            .field("action", &self.action)
+            .finish()
+    }
 }
 
 impl PromptModal {
@@ -936,13 +1316,144 @@ impl PromptModal {
         masked: bool,
         action: PromptAction,
     ) -> Self {
-        Self {
-            title: title.into(),
-            hint: hint.into(),
-            input: Input::from(initial_value.as_ref()),
-            masked,
-            action,
+        let initial = initial_value.as_ref();
+        if masked {
+            let mut secret = Zeroizing::new(String::with_capacity(initial.len().max(128)));
+            secret.push_str(initial);
+            let cursor = secret.chars().count();
+            Self {
+                title: title.into(),
+                hint: hint.into(),
+                input: Input::default(),
+                masked_secret: secret,
+                masked_cursor: cursor,
+                masked: true,
+                action,
+            }
+        } else {
+            Self {
+                title: title.into(),
+                hint: hint.into(),
+                input: Input::from(initial),
+                masked_secret: Zeroizing::new(String::new()),
+                masked_cursor: 0,
+                masked: false,
+                action,
+            }
         }
+    }
+
+    /// Returns the active text value for display/submission without leaking masked secrets into `tui_input`.
+    pub fn value(&self) -> &str {
+        if self.masked {
+            self.masked_secret.as_str()
+        } else {
+            self.input.value()
+        }
+    }
+
+    /// Returns the visual cursor column within the prompt input.
+    pub fn visual_cursor(&self) -> usize {
+        if self.masked {
+            self.masked_cursor
+        } else {
+            self.input.visual_cursor()
+        }
+    }
+
+    /// Handles a key event directly against the zeroized buffer when `self.masked` is true.
+    pub fn handle_masked_key(&mut self, key: KeyEvent) {
+        if !self.masked {
+            return;
+        }
+        let char_len = self.masked_secret.chars().count();
+        match key.code {
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.zeroize_masked_input();
+            }
+            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.masked_cursor = 0;
+            }
+            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.masked_cursor = char_len;
+            }
+            KeyCode::Home => {
+                self.masked_cursor = 0;
+            }
+            KeyCode::End => {
+                self.masked_cursor = char_len;
+            }
+            KeyCode::Left => {
+                self.masked_cursor = self.masked_cursor.saturating_sub(1);
+            }
+            KeyCode::Right => {
+                self.masked_cursor = (self.masked_cursor + 1).min(char_len);
+            }
+            KeyCode::Backspace => {
+                if self.masked_cursor > 0 {
+                    let target = self.masked_cursor - 1;
+                    if let Some((byte_idx, _)) = self.masked_secret.char_indices().nth(target) {
+                        self.masked_secret.remove(byte_idx);
+                        self.masked_cursor = target;
+                    }
+                }
+            }
+            KeyCode::Delete => {
+                if let Some((byte_idx, _)) =
+                    self.masked_secret.char_indices().nth(self.masked_cursor)
+                {
+                    self.masked_secret.remove(byte_idx);
+                }
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && !c.is_control() =>
+            {
+                let byte_idx = self
+                    .masked_secret
+                    .char_indices()
+                    .nth(self.masked_cursor)
+                    .map_or(self.masked_secret.len(), |(idx, _)| idx);
+                self.masked_secret.insert(byte_idx, c);
+                self.masked_cursor += 1;
+            }
+            _ => {}
+        }
+    }
+
+    /// Moves the masked secret buffer out as `Zeroizing<String>` without making an unzeroized copy.
+    pub fn take_masked_secret(&mut self) -> Zeroizing<String> {
+        let taken = std::mem::replace(
+            &mut self.masked_secret,
+            Zeroizing::new(String::with_capacity(128)),
+        );
+        self.masked_cursor = 0;
+        self.input.reset();
+        taken
+    }
+
+    /// Overwrites and resets masked prompt input bytes (including spare capacity) so secrets are not left in memory.
+    pub fn zeroize_masked_input(&mut self) {
+        if self.masked {
+            let cap = self.masked_secret.capacity();
+            if cap > self.masked_secret.len() {
+                let pad = cap - self.masked_secret.len();
+                for _ in 0..pad {
+                    self.masked_secret.push('\0');
+                }
+            }
+            self.masked_secret.zeroize();
+            self.masked_cursor = 0;
+            self.input.reset();
+        }
+    }
+}
+
+impl Drop for PromptModal {
+    fn drop(&mut self) {
+        self.zeroize_masked_input();
     }
 }
 
@@ -963,6 +1474,7 @@ pub struct UninstallReviewState {
     pub official_warning: Option<String>,
     pub scanning: bool,
     pub selected_idx: usize,
+    pub scroll_offset: usize,
     pub leftovers: Vec<UninstallLeftoverChoice>,
 }
 
@@ -1016,16 +1528,12 @@ impl CargoSweepOption {
         }
     }
 
-    pub const fn label(self, lang: Language) -> &'static str {
-        match (self, lang) {
-            (Self::Off, Language::En) => "Off",
-            (Self::Off, Language::Vi) => "Tắt",
-            (Self::Days14, Language::En) => "14d",
-            (Self::Days14, Language::Vi) => "14 ngày",
-            (Self::Days30, Language::En) => "30d",
-            (Self::Days30, Language::Vi) => "30 ngày",
-            (Self::Days60, Language::En) => "60d",
-            (Self::Days60, Language::Vi) => "60 ngày",
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::Off => tr_pick(lang, "Off", "Tắt"),
+            Self::Days14 => tr_pick(lang, "14d", "14 ngày"),
+            Self::Days30 => tr_pick(lang, "30d", "30 ngày"),
+            Self::Days60 => tr_pick(lang, "60d", "60 ngày"),
         }
     }
 }
@@ -1062,19 +1570,18 @@ impl LargeAgeFilter {
         }
     }
 
-    pub const fn label(self, lang: Language) -> &'static str {
-        match (self, lang) {
-            (Self::All, Language::En) => "Any Age",
-            (Self::All, Language::Vi) => "Mọi tuổi",
-            (Self::Days30, _) => ">30d",
-            (Self::Days90, _) => ">90d",
-            (Self::Days180, _) => ">180d",
-            (Self::Days365, _) => ">365d",
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::All => tr_pick(lang, "Any Age", "Mọi tuổi"),
+            Self::Days30 => ">30d",
+            Self::Days90 => ">90d",
+            Self::Days180 => ">180d",
+            Self::Days365 => ">365d",
         }
     }
 }
 
-/// Execution-mode filter on `[7] Junk Radar -> Audit`.
+/// Execution-mode filter on `Junk Radar -> Audit`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AuditModeFilter {
     #[default]
@@ -1092,14 +1599,11 @@ impl AuditModeFilter {
         }
     }
 
-    pub const fn label(self, lang: Language) -> &'static str {
-        match (self, lang) {
-            (Self::All, Language::En) => "Mode: All",
-            (Self::All, Language::Vi) => "Chế độ: Tất cả",
-            (Self::DryRun, Language::En) => "Mode: Dry-Run",
-            (Self::DryRun, Language::Vi) => "Chế độ: Chạy thử",
-            (Self::Live, Language::En) => "Mode: Live",
-            (Self::Live, Language::Vi) => "Chế độ: Thật",
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::All => tr_pick(lang, "Mode: All", "Chế độ: Tất cả"),
+            Self::DryRun => tr_pick(lang, "Mode: Dry-Run", "Chế độ: Chạy thử"),
+            Self::Live => tr_pick(lang, "Mode: Live", "Chế độ: Thật"),
         }
     }
 }
@@ -1124,16 +1628,12 @@ impl AuditOutcomeFilter {
         }
     }
 
-    pub const fn label(self, lang: Language) -> &'static str {
-        match (self, lang) {
-            (Self::All, Language::En) => "Outcome: All",
-            (Self::All, Language::Vi) => "Kết quả: Tất cả",
-            (Self::Succeeded, Language::En) => "Succeeded",
-            (Self::Succeeded, Language::Vi) => "Thành công",
-            (Self::Skipped, Language::En) => "Skipped",
-            (Self::Skipped, Language::Vi) => "Bỏ qua",
-            (Self::Failed, Language::En) => "Failed",
-            (Self::Failed, Language::Vi) => "Lỗi",
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::All => tr_pick(lang, "Outcome: All", "Kết quả: Tất cả"),
+            Self::Succeeded => tr_pick(lang, "Succeeded", "Thành công"),
+            Self::Skipped => tr_pick(lang, "Skipped", "Bỏ qua"),
+            Self::Failed => tr_pick(lang, "Failed", "Lỗi"),
         }
     }
 }
@@ -1143,6 +1643,7 @@ impl AuditOutcomeFilter {
 pub enum OrphanConfidenceFilter {
     #[default]
     All,
+    Definite,
     High,
     Medium,
     Low,
@@ -1154,34 +1655,33 @@ impl OrphanConfidenceFilter {
             Self::All => Self::High,
             Self::High => Self::Medium,
             Self::Medium => Self::Low,
-            Self::Low => Self::All,
+            Self::Low => Self::Definite,
+            Self::Definite => Self::All,
         }
     }
 
     pub fn matches(self, c: RemnantConfidence) -> bool {
         match self {
             Self::All => true,
+            Self::Definite => c == RemnantConfidence::Definite,
             Self::High => c == RemnantConfidence::High,
             Self::Medium => c == RemnantConfidence::Medium,
             Self::Low => c == RemnantConfidence::Low,
         }
     }
 
-    pub const fn label(self, lang: Language) -> &'static str {
-        match (self, lang) {
-            (Self::All, Language::En) => "All",
-            (Self::All, Language::Vi) => "Tất cả",
-            (Self::High, Language::En) => "High",
-            (Self::High, Language::Vi) => "Cao",
-            (Self::Medium, Language::En) => "Medium",
-            (Self::Medium, Language::Vi) => "Trung bình",
-            (Self::Low, Language::En) => "Low",
-            (Self::Low, Language::Vi) => "Thấp",
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::All => tr_pick(lang, "All", "Tất cả"),
+            Self::Definite => tr(lang, "uninstaller.bcu_definite"),
+            Self::High => tr(lang, "uninstaller.bcu_high"),
+            Self::Medium => tr(lang, "uninstaller.bcu_medium"),
+            Self::Low => tr(lang, "uninstaller.bcu_low"),
         }
     }
 }
 
-/// Filter on `[8] Tools -> Extensions`.
+/// Filter on `[9] Apps & Upgrades -> Extensions`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExtensionFilter {
     #[default]
@@ -1199,14 +1699,11 @@ impl ExtensionFilter {
         }
     }
 
-    pub const fn label(self, lang: Language) -> &'static str {
-        match (self, lang) {
-            (Self::All, Language::En) => "All",
-            (Self::All, Language::Vi) => "Tất cả",
-            (Self::RiskyOnly, Language::En) => "Risky",
-            (Self::RiskyOnly, Language::Vi) => "Rủi ro cao",
-            (Self::DisabledOnly, Language::En) => "Disabled",
-            (Self::DisabledOnly, Language::Vi) => "Đã tắt",
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::All => tr_pick(lang, "All", "Tất cả"),
+            Self::RiskyOnly => tr_pick(lang, "Risky", "Rủi ro cao"),
+            Self::DisabledOnly => tr_pick(lang, "Disabled", "Đã tắt"),
         }
     }
 }
@@ -1257,14 +1754,11 @@ impl RecoverabilityFilter {
         }
     }
 
-    pub const fn label(self, lang: Language) -> &'static str {
-        match (self, lang) {
-            (Self::All, Language::En) => "Recov: All",
-            (Self::All, Language::Vi) => "Khôi phục: Tất cả",
-            (Self::HighOnly, Language::En) => "High Only",
-            (Self::HighOnly, Language::Vi) => "Chỉ mức Cao",
-            (Self::PartialOrHigher, Language::En) => "High+Partial",
-            (Self::PartialOrHigher, Language::Vi) => "Cao+Một phần",
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::All => tr_pick(lang, "Recov: All", "Khôi phục: Tất cả"),
+            Self::HighOnly => tr_pick(lang, "High Only", "Chỉ mức Cao"),
+            Self::PartialOrHigher => tr_pick(lang, "High+Partial", "Cao+Một phần"),
         }
     }
 }
@@ -1709,40 +2203,58 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
             action: Action::SelectTab(TabId::Disk),
         },
         PaletteCommand {
+            id: "tab.dupes",
+            label: tr(lang, "tab.dupes"),
+            hint: "5",
+            action: Action::SelectTab(TabId::Dupes),
+        },
+        PaletteCommand {
+            id: "tab.recovery",
+            label: tr(lang, "recovery.title"),
+            hint: "6/R",
+            action: Action::SelectTab(TabId::Recovery),
+        },
+        PaletteCommand {
             id: "tab.monitor",
             label: tr(lang, "palette.tab_monitor"),
-            hint: "5",
+            hint: "7",
             action: Action::SelectTab(TabId::Monitor),
         },
         PaletteCommand {
             id: "tab.agents",
             label: tr(lang, "palette.tab_agents"),
-            hint: "6",
+            hint: "8",
             action: Action::SelectTab(TabId::Agents),
         },
         PaletteCommand {
             id: "tab.radar",
             label: tr(lang, "palette.tab_radar"),
-            hint: "7",
-            action: Action::SelectTab(TabId::JunkRadar),
+            hint: "",
+            action: Action::SelectMonitorSubView(MonitorSubView::JunkRadar),
         },
         PaletteCommand {
-            id: "tab.tools",
-            label: tr(lang, "palette.tab_tools"),
-            hint: "8",
-            action: Action::SelectTab(TabId::Tools),
-        },
-        PaletteCommand {
-            id: "tab.logs",
-            label: tr(lang, "palette.tab_logs"),
+            id: "tab.apps_upgrades",
+            label: tr(lang, "tab.apps_upgrades"),
             hint: "9",
-            action: Action::SelectTab(TabId::Logs),
+            action: Action::SelectTab(TabId::AppsUpgrades),
+        },
+        PaletteCommand {
+            id: "tab.system_settings",
+            label: tr(lang, "tab.system_settings"),
+            hint: "0",
+            action: Action::SelectTab(TabId::SystemSettings),
+        },
+        PaletteCommand {
+            id: "overlay.logs_jobs",
+            label: tr(lang, "tui.palette.open_logs_jobs"),
+            hint: "L/F9",
+            action: Action::ToggleLogsJobsOverlay,
         },
         PaletteCommand {
             id: "tab.update",
             label: tr(lang, "palette.tab_update"),
-            hint: "0",
-            action: Action::SelectTab(TabId::Update),
+            hint: "",
+            action: Action::SelectToolsSubView(ToolsSubView::Update),
         },
         PaletteCommand {
             id: "update.force",
@@ -1751,35 +2263,32 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
             action: Action::ForceUpdate,
         },
         PaletteCommand {
-            id: "tab.recovery",
-            label: tr(lang, "recovery.title"),
-            hint: "R",
-            action: Action::SelectTab(TabId::Recovery),
-        },
-        PaletteCommand {
             id: "recovery.empty_trash",
-            label: match lang {
-                Language::En => "Empty OS Trash / Recycle Bin",
-                Language::Vi => "Dọn sạch Thùng rác HĐH",
-            },
+            label: tr_pick(
+                lang,
+                "Empty OS Trash / Recycle Bin",
+                "Dọn sạch Thùng rác HĐH",
+            ),
             hint: "E",
             action: Action::RecoveryEmptyTrash,
         },
         PaletteCommand {
             id: "logs.copy_selected",
-            label: match lang {
-                Language::En => "Copy Selected Diagnostic Report",
-                Language::Vi => "Chép báo cáo chẩn đoán đã chọn",
-            },
+            label: tr_pick(
+                lang,
+                "Copy Selected Diagnostic Report",
+                "Chép báo cáo chẩn đoán đã chọn",
+            ),
             hint: "y",
             action: Action::CopyBugReport,
         },
         PaletteCommand {
             id: "logs.copy_all",
-            label: match lang {
-                Language::En => "Copy All Visible Diagnostic Logs",
-                Language::Vi => "Chép tất cả nhật ký đang hiển thị",
-            },
+            label: tr_pick(
+                lang,
+                "Copy All Visible Diagnostic Logs",
+                "Chép tất cả nhật ký đang hiển thị",
+            ),
             hint: "Y",
             action: Action::CopyAllBugReports,
         },
@@ -1929,77 +2438,113 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
         },
         PaletteCommand {
             id: "cleaner.sort_cycle",
-            label: match lang {
-                Language::En => "Cleaner: Cycle Sort (Size / Name / Risk / Category)",
-                Language::Vi => "Dọn dẹp: Đổi sắp xếp (Dung lượng / Tên / Rủi ro / Nhóm)",
-            },
+            label: tr_pick(
+                lang,
+                "Cleaner: Cycle Sort (Size / Name / Risk / Category)",
+                "Dọn dẹp: Đổi sắp xếp (Dung lượng / Tên / Rủi ro / Nhóm)",
+            ),
             hint: "o",
             action: Action::CycleCleanupSort,
         },
         PaletteCommand {
             id: "cleaner.sort_dir",
-            label: match lang {
-                Language::En => "Cleaner: Toggle Sort Direction (Asc/Desc)",
-                Language::Vi => "Dọn dẹp: Đổi chiều sắp xếp (Tăng/Giảm)",
-            },
+            label: tr_pick(
+                lang,
+                "Cleaner: Toggle Sort Direction (Asc/Desc)",
+                "Dọn dẹp: Đổi chiều sắp xếp (Tăng/Giảm)",
+            ),
             hint: "O",
             action: Action::ToggleCleanupSortDir,
         },
         PaletteCommand {
             id: "cleaner.sort_size",
-            label: match lang {
-                Language::En => "Cleaner: Sort by Size (Largest First)",
-                Language::Vi => "Dọn dẹp: Sắp xếp theo Dung lượng (Lớn nhất trước)",
-            },
+            label: tr_pick(
+                lang,
+                "Cleaner: Sort by Size (Largest First)",
+                "Dọn dẹp: Sắp xếp theo Dung lượng (Lớn nhất trước)",
+            ),
             hint: "",
             action: Action::SortCleanupBySize,
         },
         PaletteCommand {
             id: "dev.sort_cycle",
-            label: match lang {
-                Language::En => "Developer Cleanup: Cycle Sort (Size / Name / Risk / Ecosystem)",
-                Language::Vi => "Dọn dẹp Developer: Đổi sắp xếp (Dung lượng / Tên / Rủi ro / Hệ)",
-            },
+            label: tr_pick(
+                lang,
+                "Developer Cleanup: Cycle Sort (Size / Name / Risk / Ecosystem)",
+                "Dọn dẹp Developer: Đổi sắp xếp (Dung lượng / Tên / Rủi ro / Hệ)",
+            ),
             hint: "o",
             action: Action::CycleDevSort,
         },
         PaletteCommand {
             id: "dev.sort_dir",
-            label: match lang {
-                Language::En => "Developer Cleanup: Toggle Sort Direction (Asc/Desc)",
-                Language::Vi => "Dọn dẹp Developer: Đổi chiều sắp xếp (Tăng/Giảm)",
-            },
+            label: tr_pick(
+                lang,
+                "Developer Cleanup: Toggle Sort Direction (Asc/Desc)",
+                "Dọn dẹp Developer: Đổi chiều sắp xếp (Tăng/Giảm)",
+            ),
             hint: "O",
             action: Action::ToggleDevSortDir,
         },
         PaletteCommand {
+            id: "cleaner.sort_size",
+            label: tr_pick(
+                lang,
+                "Cleaner: Sort by Size (Largest First)",
+                "Dọn rác: Sắp xếp theo Dung lượng (Lớn nhất trước)",
+            ),
+            hint: "",
+            action: Action::SetCleanerItemsSort(CleanupSortBy::Size),
+        },
+        PaletteCommand {
+            id: "domains.sort_size",
+            label: tr_pick(
+                lang,
+                "Browser Domains: Sort by Size (Largest First)",
+                "Tên miền trình duyệt: Sắp xếp theo Dung lượng (Lớn nhất trước)",
+            ),
+            hint: "",
+            action: Action::SetDomainSort(DomainSortBy::Size),
+        },
+        PaletteCommand {
             id: "dev.sort_size",
-            label: match lang {
-                Language::En => "Developer Cleanup: Sort by Size (Largest First)",
-                Language::Vi => "Dọn dẹp Developer: Sắp xếp theo Dung lượng (Lớn nhất trước)",
-            },
+            label: tr_pick(
+                lang,
+                "Developer Cleanup: Sort by Size (Largest First)",
+                "Dọn dẹp Developer: Sắp xếp theo Dung lượng (Lớn nhất trước)",
+            ),
             hint: "",
             action: Action::SetDevSort(DevSortBy::Size),
         },
         PaletteCommand {
             id: "orphans.sort_cycle",
-            label: match lang {
-                Language::En => "Orphaned App Data: Cycle Sort (Size / Confidence / Name / Kind)",
-                Language::Vi => {
-                    "Dữ liệu mồ côi: Đổi sắp xếp (Dung lượng / Độ tin cậy / Tên / Loại)"
-                }
-            },
+            label: tr_pick(
+                lang,
+                "Orphaned App Data: Cycle Sort (Size / Confidence / Name / Kind)",
+                "Dữ liệu mồ côi: Đổi sắp xếp (Dung lượng / Độ tin cậy / Tên / Loại)",
+            ),
             hint: "o",
             action: Action::CycleOrphanSort,
         },
         PaletteCommand {
             id: "orphans.sort_dir",
-            label: match lang {
-                Language::En => "Orphaned App Data: Toggle Sort Direction (Asc/Desc)",
-                Language::Vi => "Dữ liệu mồ côi: Đổi chiều sắp xếp (Tăng/Giảm)",
-            },
+            label: tr_pick(
+                lang,
+                "Orphaned App Data: Toggle Sort Direction (Asc/Desc)",
+                "Dữ liệu mồ côi: Đổi chiều sắp xếp (Tăng/Giảm)",
+            ),
             hint: "O",
             action: Action::ToggleOrphanSortDir,
+        },
+        PaletteCommand {
+            id: "orphans.sort_size",
+            label: tr_pick(
+                lang,
+                "Orphaned App Data: Sort by Size (Largest First)",
+                "Dữ liệu mồ côi: Sắp xếp theo Dung lượng (Lớn nhất trước)",
+            ),
+            hint: "",
+            action: Action::SetOrphanSort(OrphanSortBy::Size),
         },
         PaletteCommand {
             id: "ai.models",
@@ -2036,6 +2581,66 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
             label: tr(lang, "persistence.title"),
             hint: "",
             action: Action::AuditPersistence,
+        },
+        PaletteCommand {
+            id: "recovery.unlock_volume",
+            label: tr(lang, "unlock.title"),
+            hint: "z",
+            action: Action::RecoveryPromptUnlockVolume,
+        },
+        PaletteCommand {
+            id: "recovery.macb_timeline",
+            label: tr(lang, "forensics.macb_title"),
+            hint: "B",
+            action: Action::RecoveryBuildMacbTimeline,
+        },
+        PaletteCommand {
+            id: "recovery.keyword_search",
+            label: tr(lang, "forensics.keyword_title"),
+            hint: "Q",
+            action: Action::RecoveryPromptKeywordSearch,
+        },
+        PaletteCommand {
+            id: "recovery.acr_stitch",
+            label: tr(lang, "acr.title"),
+            hint: "A",
+            action: Action::RecoveryPromptAcrStitch,
+        },
+        PaletteCommand {
+            id: "recovery.virtual_raid",
+            label: tr(lang, "raid.title"),
+            hint: "V",
+            action: Action::RecoveryPromptVirtualRaid,
+        },
+        PaletteCommand {
+            id: "recovery.evacuate_plan",
+            label: tr(lang, "evac.wizard_title"),
+            hint: "J",
+            action: Action::RecoveryPromptEvacuationPlan,
+        },
+        PaletteCommand {
+            id: "monitor.smart_story",
+            label: tr(lang, "smart_story.title"),
+            hint: "m",
+            action: Action::ProbeSmartStoryAndBenchmark,
+        },
+        PaletteCommand {
+            id: "monitor.ecmp_traceroute",
+            label: tr(lang, "ecmp.title"),
+            hint: "U",
+            action: Action::PromptEcmpTraceroute,
+        },
+        PaletteCommand {
+            id: "monitor.prometheus",
+            label: tr(lang, "prometheus.title"),
+            hint: "K",
+            action: Action::PreviewPrometheusMetrics,
+        },
+        PaletteCommand {
+            id: "disk.remote_ssh",
+            label: tr(lang, "homelab.ssh_analyze_title"),
+            hint: "U",
+            action: Action::PromptRemoteDiskSsh,
         },
         PaletteCommand {
             id: "tools.persistence_hide_os",
@@ -2173,10 +2778,7 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
         },
         PaletteCommand {
             id: "smart_care.context",
-            label: match lang {
-                Language::En => "Smart Care Context",
-                Language::Vi => "Ngữ cảnh Smart Care",
-            },
+            label: tr_pick(lang, "Smart Care Context", "Ngữ cảnh Smart Care"),
             hint: "",
             action: Action::EvaluateSmartCareContext,
         },
@@ -2221,6 +2823,99 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
             label: tr(lang, "elevation.session.lock_btn"),
             hint: "K",
             action: Action::ClearSessionElevationPassword,
+        },
+        PaletteCommand {
+            id: "agents.sub_usage",
+            label: tr_pick(
+                lang,
+                "Agents: Switch to Usage & Cost",
+                "Coding Agent: Chuyển tới Chi phí & Token",
+            ),
+            hint: "",
+            action: Action::SelectAgentsSubView(AgentsSubView::UsageCost),
+        },
+        PaletteCommand {
+            id: "agents.sub_mcp",
+            label: tr_pick(
+                lang,
+                "Agents: Switch to MCP Security",
+                "Coding Agent: Chuyển tới Bảo mật MCP",
+            ),
+            hint: "",
+            action: Action::SelectAgentsSubView(AgentsSubView::McpSecurity),
+        },
+        PaletteCommand {
+            id: "recovery.vault_restore",
+            label: tr(lang, "vault.restore"),
+            hint: "Enter/c",
+            action: Action::RecoveryVaultRestore,
+        },
+        // v0.13.0 actions
+        PaletteCommand {
+            id: "monitor.network_intel",
+            label: tr(lang, "net_tm.title"),
+            hint: "p 7",
+            action: Action::SelectMonitorSubView(MonitorSubView::NetworkIntel),
+        },
+        PaletteCommand {
+            id: "monitor.triggers_locks",
+            label: tr(lang, "triggers.title"),
+            hint: "p 8",
+            action: Action::SelectMonitorSubView(MonitorSubView::TriggersLocks),
+        },
+        PaletteCommand {
+            id: "monitor.app_groups",
+            label: tr(lang, "app_group.view_apps"),
+            hint: "g",
+            action: Action::ToggleMonitorAppGroups,
+        },
+        PaletteCommand {
+            id: "monitor.locks_inspect",
+            label: tr(lang, "locks.title"),
+            hint: "f",
+            action: Action::PromptInspectFileLocks,
+        },
+        PaletteCommand {
+            id: "monitor.probalance_run",
+            label: tr(lang, "probalance.run_pass_btn"),
+            hint: "P",
+            action: Action::RunProBalancePass { dry_run: false },
+        },
+        PaletteCommand {
+            id: "cleaner.emit_script",
+            label: tr(lang, "cleaner.emit_script_btn"),
+            hint: "K",
+            action: Action::PromptEmitCleanupScript,
+        },
+        PaletteCommand {
+            id: "cleaner.import_winapp2",
+            label: tr(lang, "winapp2.import_btn"),
+            hint: "Y",
+            action: Action::PromptImportWinapp2Ini,
+        },
+        PaletteCommand {
+            id: "cleaner.wipe_free",
+            label: tr(lang, "cleaner.wipe_free_title"),
+            hint: "W",
+            action: Action::PromptWipeFreeSpace,
+        },
+        PaletteCommand {
+            id: "security.pup_scan",
+            label: tr(lang, "pup.title"),
+            hint: "Z",
+            action: Action::ScanPupThreats,
+        },
+        PaletteCommand {
+            id: "apps.hunter_pick",
+            label: tr(lang, "uninstaller.hunter_btn"),
+            hint: "H",
+            action: Action::PickWindowTarget,
+        },
+        PaletteCommand {
+            id: "recovery.quarantine",
+            label: tr(lang, "quarantine.title"),
+            hint: "",
+            action: Action::OpenQuarantineVault,
         },
     ]
 }
@@ -2603,6 +3298,15 @@ pub enum DiskSubView {
     Insights,
 }
 
+/// Active presentation mode within `[4] Disk -> Tree` (Space Lens 3.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpaceLensViewMode {
+    #[default]
+    Tree,
+    MillerColumns,
+    FlatFiles,
+}
+
 /// Collector Basket staging status of a filesystem path in Space Lens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BasketPathStatus {
@@ -2621,7 +3325,7 @@ pub enum RadarSubView {
     Sentinel,
 }
 
-/// Active subview within Tab `[8] Tools`.
+/// Active subview within Tab `[9] Apps & Upgrades` or `[0] System & Settings`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolsSubView {
     Apps,
@@ -2635,6 +3339,74 @@ pub enum ToolsSubView {
     Orphans,
     Extensions,
     Permissions,
+    Update,
+}
+
+/// Ordered subviews for `[9] Apps & Upgrades`.
+pub const APPS_UPGRADES_SUBVIEWS: [ToolsSubView; 5] = [
+    ToolsSubView::Apps,
+    ToolsSubView::Orphans,
+    ToolsSubView::Upgrades,
+    ToolsSubView::Extensions,
+    ToolsSubView::Startup,
+];
+
+/// Ordered subviews for `[0] System & Settings`.
+pub const SYSTEM_SETTINGS_SUBVIEWS: [ToolsSubView; 7] = [
+    ToolsSubView::Optimize,
+    ToolsSubView::Persistence,
+    ToolsSubView::Secrets,
+    ToolsSubView::Privacy,
+    ToolsSubView::Permissions,
+    ToolsSubView::Settings,
+    ToolsSubView::Update,
+];
+
+/// Collapsible groups in `[0] System & Settings -> Settings` covering all 37 setting IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsGroup {
+    GeneralAppearance = 0,
+    CleaningVault = 1,
+    SmartCareAutomation = 2,
+    DaemonElevationUpdates = 3,
+}
+
+impl SettingsGroup {
+    pub const ALL: [Self; 4] = [
+        Self::GeneralAppearance,
+        Self::CleaningVault,
+        Self::SmartCareAutomation,
+        Self::DaemonElevationUpdates,
+    ];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::GeneralAppearance => "settings.group.general_appearance",
+            Self::CleaningVault => "settings.group.cleaning_vault",
+            Self::SmartCareAutomation => "settings.group.smart_care_automation",
+            Self::DaemonElevationUpdates => "settings.group.daemon_elevation_updates",
+        }
+    }
+
+    pub const fn setting_ids(self) -> &'static [usize] {
+        match self {
+            Self::GeneralAppearance => &[0, 1, 3, 29],
+            Self::CleaningVault => &[2, 4, 11, 12, 26, 27, 30, 31, 14, 15, 16],
+            Self::SmartCareAutomation => &[17, 18, 19, 20, 21, 5, 6, 7, 24, 25],
+            Self::DaemonElevationUpdates => &[8, 13, 9, 10, 28, 32, 33, 34, 22, 23, 35, 36, 37],
+        }
+    }
+}
+
+/// Flattened visible row inside the 4-group collapsible Settings view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsRow {
+    GroupHeader(SettingsGroup),
+    Item(usize),
 }
 
 /// Active subview within Tab `[R] Recovery`.
@@ -2646,6 +3418,7 @@ pub enum RecoverySubView {
     SessionsImaging,
     Partitions,
     Vault,
+    Quarantine,
 }
 
 /// Side-effect returned by [`AppState::apply_action`] for the runtime loop to execute.
@@ -2666,6 +3439,16 @@ pub enum TuiEffect {
     ExportCleanReportMarkdown(PathBuf),
     ExportCleanupPlanJson(PathBuf),
     VerifyCleanupPlanJson(PathBuf),
+    EmitCleanupScript {
+        path: PathBuf,
+        items: Vec<CleanItem>,
+        mode: DeletionMode,
+    },
+    ImportWinapp2File {
+        path: PathBuf,
+        expected_sha256: Option<String>,
+        dry_run: bool,
+    },
     RefreshDaemonJobs,
     SilentRefreshDaemonJobs,
     CancelDaemonJob(String),
@@ -2781,6 +3564,63 @@ pub(super) enum BusyOp {
     CleanerMlImport,
     CommunityRuleInstall,
     PackageOwnership,
+    AgentUsage,
+    McpSecurity,
+    McpPinBaseline,
+    McpSecretMigrate,
+    McpFirewall,
+    FlightSessions,
+    FlightCheckpoint,
+    FlightRewind,
+    WorktreeReflink,
+    ProposalPropose,
+    ProposalVerify,
+    ProposalApply,
+    CausalForensics,
+    HelperStatus,
+    HelperInstall,
+    // v0.13.0 ops
+    FileLocks,
+    AggregatedApps,
+    TriggerRules,
+    TriggersEvaluate,
+    AppSleep,
+    ProBalance,
+    NetworkTimeline,
+    NetworkAnomalies,
+    NetworkPcap,
+    Winapp2Import,
+    ExplainEntity,
+    PickWindowTarget,
+    BatchUninstall,
+    FilenameSanitize,
+    MediaElfHygiene,
+    WipeFreeSpace,
+    PupScan,
+    Quarantine,
+    BundleVerify,
+    DatasetStatus,
+    // v0.14.0 ops
+    RecoveryUnlockVolume,
+    RecoveryDdrescueDomainMap,
+    RecoveryDdrescueFill,
+    RecoveryBadSectorImpact,
+    RecoveryMacbTimeline,
+    RecoveryKeywordSearch,
+    RecoverySnapperDiff,
+    RecoverySnapperRollback,
+    RecoveryCarvingRules,
+    SmartStoryBenchmark,
+    RmaDiagnosticExport,
+    EmergencyEvacuationPlan,
+    EmergencyEvacuationRun,
+    AcrVideoStitch,
+    VirtualRaidScan,
+    RemoteDiskSsh,
+    RemoteUpgradePlan,
+    RemoteUpgradeApply,
+    EcmpTraceroute,
+    PrometheusMetrics,
 }
 
 /// Summary of the most recent SSH key permission fix operation.
@@ -2844,11 +3684,41 @@ pub struct AppState {
     pub bandwidth_selected: usize,
     pub monitor_bandwidth_table_state: TableState,
     pub cpu_history: Vec<u64>,
+    pub mem_history: Vec<u64>,
     pub net_rx_history: Vec<u64>,
     pub net_tx_history: Vec<u64>,
     pub monitor_selected: usize,
     pub monitor_table_state: TableState,
+    // v0.13.0 Monitor state
+    pub monitor_preset_mode: bool,
+    pub active_monitor_preset: u8,
+    pub monitor_app_groups_mode: bool,
+    pub monitor_include_bg_services: bool,
+    pub aggregated_apps: Vec<AggregatedAppGroup>,
+    pub aggregated_apps_selected: usize,
+    pub monitor_apps_table_state: TableState,
+    pub network_timeline: Option<NetworkTimelineReport>,
+    pub network_timeline_hours: i64,
+    pub network_timeline_scrub_idx: usize,
+    pub network_anomalies: Vec<NetworkAnomalyAlert>,
+    pub network_anomaly_selected: usize,
+    pub last_pcap_export: Option<(PathBuf, usize, u64)>,
+    pub last_pcap_inspect: Option<PcapInspectReport>,
+    pub trigger_rules: Vec<TriggerRuleRecord>,
+    pub trigger_rule_selected: usize,
+    pub trigger_alerts: Vec<TriggerAlertEvent>,
+    pub app_sleep_states: Vec<AppSleepStateRecord>,
+    pub app_sleep_selected: usize,
+    pub last_probalance_report: Option<ProBalancePassReport>,
+    pub file_lock_report: Option<FileLockReport>,
+    pub file_lock_selected: usize,
+    pub last_explanation: Option<PlainEnglishExplanation>,
+    pub explainer_cache: HashMap<(ExplainerKind, String), PlainEnglishExplanation>,
+    pub pending_locksmith_command: Option<CoreCommand>,
+    pub locksmith_retry_command: Option<CoreCommand>,
+    pub locksmith_retry_in_progress: bool,
 
+    pub agents_subview: AgentsSubView,
     pub agents: Option<AgentTreeSnapshot>,
     pub agent_selected: usize,
     pub agent_tree_state: TreeState<u32>,
@@ -2857,6 +3727,31 @@ pub struct AppState {
     pub agents_catalog_open: bool,
     pub agents_catalog_selected: usize,
     pub agents_catalog_list_state: ListState,
+    pub agent_usage: Option<AgentUsageReport>,
+    pub agent_usage_selected: usize,
+    pub agent_usage_list_state: ListState,
+    pub mcp_security: Option<McpSecurityReport>,
+    pub mcp_probe_live_schemas: bool,
+    pub mcp_sec_selected: usize,
+    pub mcp_sec_list_state: ListState,
+    pub last_mcp_migration: Option<McpSecretMigrationResult>,
+    pub mcp_firewall: Option<McpFirewallReport>,
+    pub firewall_selected: usize,
+    pub firewall_list_state: ListState,
+    pub flight_sessions: Vec<AgentFlightSessionSummary>,
+    pub flight_selected: usize,
+    pub flight_list_state: ListState,
+    pub flight_terminate_on_rewind: bool,
+    pub last_flight_rewind: Option<FlightRewindReport>,
+    pub signed_proposals: Vec<SignedCleanupProposal>,
+    pub proposal_selected: usize,
+    pub proposal_list_state: ListState,
+    pub last_proposal_inspection: Option<VerifiedProposalInspection>,
+    pub last_worktree_reflink: Option<WorktreeReflinkReport>,
+    pub causal_forensics: Option<CausalForensicsGraph>,
+    pub causal_spike_selected: usize,
+    pub causal_window_hours: i64,
+    pub helper_status: Option<HelperServiceStatus>,
 
     pub scan_summary: Option<ScanSummary>,
     pub external_volume_root: Option<PathBuf>,
@@ -2953,8 +3848,11 @@ pub struct AppState {
     pub disk_basket_selected: usize,
     pub disk_insights_selected: usize,
     pub disk_subview: DiskSubView,
+    pub disk_view_mode: SpaceLensViewMode,
     pub disk_bar_mode: bool,
     pub disk_color_mode: DiskColorMode,
+    pub disk_size_basis: DiskSizeBasis,
+    pub disk_scan_extras: Option<DiskTreeScanExtras>,
     pub volume_space_breakdown: Option<VolumeSpaceBreakdown>,
     pub collector_basket: CollectorBasket,
     pub large_files: Vec<LargeFileEntry>,
@@ -2976,6 +3874,8 @@ pub struct AppState {
     pub media_include_video: bool,
     pub media_selected: BTreeSet<PathBuf>,
     pub media_cursor: usize,
+    pub media_select_strategy: SmartSelectStrategy,
+    pub media_page: usize,
     pub collapsed_media_groups: HashSet<String>,
     pub last_zero_loss_dedupe: Option<ZeroLossDedupeReport>,
     pub disk_snapshots: Vec<DiskSnapshotSummary>,
@@ -3035,9 +3935,16 @@ pub struct AppState {
     pub startup_entries: Vec<StartupEntry>,
     pub optimizations: Option<OptimizationReport>,
     pub tools_subview: ToolsSubView,
+    pub last_apps_subview: ToolsSubView,
+    pub last_system_subview: ToolsSubView,
     pub tools_selected: usize,
     pub settings_selected: usize,
+    pub settings_expanded_groups: [bool; 4],
 
+    pub show_logs_jobs_overlay: bool,
+    pub logs_jobs_tab: LogsJobsOverlayTab,
+    pub logs_jobs_tab_areas: Vec<(LogsJobsOverlayTab, Rect)>,
+    pub overlay_jobs_table_state: TableState,
     pub diagnostic_logs: Vec<DiagnosticEntry>,
     pub log_filter: LogFilter,
     pub log_session_filter: LogSessionFilter,
@@ -3059,6 +3966,7 @@ pub struct AppState {
 
     pub tab_bar_areas: Vec<(TabId, Rect)>,
     pub subview_bar_areas: Vec<(usize, Rect)>,
+    pub radar_subview_bar_areas: Vec<(usize, Rect)>,
     pub logs_action_areas: Vec<(Action, Rect)>,
     pub view_action_areas: Vec<(Action, Rect)>,
     pub list_body_area: Rect,
@@ -3075,6 +3983,7 @@ pub struct AppState {
     pub dev_git_hygiene_list_state: ListState,
     pub dev_infra_list_state: ListState,
     pub disk_tree_table_state: TableState,
+    pub disk_flat_table_state: TableState,
     pub disk_bar_list_state: ListState,
     pub disk_large_table_state: TableState,
     pub disk_dupes_list_state: ListState,
@@ -3179,6 +4088,62 @@ pub struct AppState {
     pub last_community_rule_install: Option<(PathBuf, String, Vec<String>, bool)>,
     pub package_ownership: Option<PackageOwnershipReport>,
 
+    // v0.13.0 Cleaner / Tools / Recovery state
+    pub last_emitted_script_path: Option<PathBuf>,
+    pub last_winapp2_import: Option<Winapp2ImportReport>,
+    pub last_wipe_free_report: Option<WipeFreeSpaceReport>,
+    pub filename_sanitize_report: Option<FilenameSanitizeReport>,
+    pub last_filename_sanitize_apply: Option<FilenameSanitizeApplyResult>,
+    pub media_elf_hygiene: Option<MediaElfHygieneReport>,
+    pub pup_scan_report: Option<PupScanReport>,
+    pub batch_uninstall_queue: Vec<BatchUninstallItem>,
+    pub last_batch_uninstall: Option<BatchUninstallReport>,
+    pub last_picked_window: Option<PickedWindowTarget>,
+    pub quarantine_entries: Vec<QuarantineEntryRecord>,
+    pub quarantine_selected: usize,
+    pub recovery_quarantine_list_state: ListState,
+    pub last_quarantine_restore: Option<QuarantineRestoreOutcome>,
+    pub dataset_statuses: Vec<DatasetStatusEntry>,
+
+    // v0.14.0 Recovery Stage A/B/C & Homelab state
+    pub unlocked_volume_session_id: Option<String>,
+    pub unlocked_volume_info: Option<UnlockVolumeInfo>,
+    pub ddrescue_use_domain_map: bool,
+    pub ddrescue_allocated_only: bool,
+    pub ddrescue_domain_mapfile_path: Option<PathBuf>,
+    pub ddrescue_domain_map_summary: Option<(PathBuf, usize, u64, u64)>,
+    pub ddrescue_fill_marker: String,
+    pub ddrescue_last_fill_report: Option<FillModeReport>,
+    pub ddrescue_bad_sector_impact: Vec<FileCorruptionReport>,
+    pub mp4_mdat_strategy: MdatStrategy,
+    pub macb_timeline: Option<(MacbTimelineReport, String)>,
+    pub keyword_search_report: Option<KeywordSearchReport>,
+    pub keyword_search_regex: bool,
+    pub keyword_search_case_insensitive: bool,
+    pub nsrl_skip_known_good: bool,
+    pub nsrl_filter_report: Option<NsrlFilterReport>,
+    pub snapper_config_name: String,
+    pub snapper_pre_id: u64,
+    pub snapper_post_id: u64,
+    pub snapper_diff: Option<SnapperDiffReport>,
+    pub snapper_rollback_result: Option<SnapperRollbackResult>,
+    pub external_carving_rules_count: usize,
+    pub smart_stories: Vec<SmartStoryReport>,
+    pub ssd_benchmark_report: Option<SsdTrimAndBenchmarkReport>,
+    pub smart_transition_alerts: Vec<(String, SmartHealthGrade, SmartHealthGrade, Vec<String>)>,
+    pub last_rma_bundle: Option<(PathBuf, usize)>,
+    pub evacuation_plan: Option<EmergencyEvacuationPlan>,
+    pub evacuation_summary: Option<EmergencyEvacuationSummary>,
+    pub acr_stitch_report: Option<AcrStitchReport>,
+    pub acr_include_lrv: bool,
+    pub virtual_raid_session_id: Option<String>,
+    pub virtual_raid_inspection: Option<VirtualRaidInspection>,
+    pub remote_ssh_report: Option<RemoteSshScanReport>,
+    pub remote_upgrade_plan: Option<RemoteUpgradePlan>,
+    pub remote_upgrade_report: Option<RemoteUpgradeReport>,
+    pub ecmp_report: Option<EcmpTracerouteReport>,
+    pub prometheus_metrics_preview: Option<String>,
+
     pub(super) busy_ops: HashSet<BusyOp>,
     pub(super) cleaner_scanned: bool,
     pub(super) dev_scanned: bool,
@@ -3198,6 +4163,39 @@ pub struct AppState {
     pub(super) next_toast_id: u64,
     pub selection_dirty: bool,
     pub selection_clamp_runs: u64,
+    pub(crate) cached_rail_totals: std::cell::Cell<Option<RailTotalsCache>>,
+    pub(crate) cached_cleaner_order: std::cell::RefCell<Option<std::sync::Arc<CleanerOrderCache>>>,
+    pub(crate) cleaner_row_map_gen: u64,
+}
+
+type RailTotalsCache = (
+    usize,
+    u64,
+    CleanerCategoryFilter,
+    Option<DevEcosystem>,
+    u64,
+    u64,
+);
+
+#[derive(Debug, Clone)]
+pub(crate) struct CleanerOrderCache {
+    pub ptr: usize,
+    pub len: usize,
+    pub total_bytes: u64,
+    pub first_size: u64,
+    pub last_size: u64,
+    pub filter: CleanerCategoryFilter,
+    pub sort_by: CleanupSortBy,
+    pub sort_desc: bool,
+    pub epoch: u64,
+    pub indices: Vec<usize>,
+    pub max_size: u64,
+    pub cat_total_count: usize,
+    pub show_cat_tag: bool,
+    pub row_map: Vec<Option<usize>>,
+    pub item_to_row: Vec<usize>,
+    pub cat_headers: Vec<(usize, CleanerCategory, usize, u64)>,
+    pub id_to_raw_idx: HashMap<String, usize>,
 }
 
 impl AppState {
@@ -3213,7 +4211,8 @@ impl AppState {
         let exe_path = std::env::current_exe().unwrap_or_default();
         let update_install_target = detect_update_install_target(&exe_path, &profile);
         let disk_root = paths.home.clone();
-        let system_permissions = SystemPermissionsSnapshot::baseline_for_profile(&profile, None);
+        let system_permissions =
+            SystemPermissionsSnapshot::baseline_for_profile(&profile, None, config.lang);
         let logs_cleared_after = load_logs_cleared_after(&paths);
         Self {
             active_tab: initial_tab.unwrap_or(TabId::Dashboard),
@@ -3265,10 +4264,39 @@ impl AppState {
             bandwidth_selected: 0,
             monitor_bandwidth_table_state: TableState::default(),
             cpu_history: Vec::new(),
+            mem_history: Vec::new(),
             net_rx_history: Vec::new(),
             net_tx_history: Vec::new(),
             monitor_selected: 0,
             monitor_table_state: TableState::default(),
+            monitor_preset_mode: false,
+            active_monitor_preset: 0,
+            monitor_app_groups_mode: false,
+            monitor_include_bg_services: false,
+            aggregated_apps: Vec::new(),
+            aggregated_apps_selected: 0,
+            monitor_apps_table_state: TableState::default(),
+            network_timeline: None,
+            network_timeline_hours: 24,
+            network_timeline_scrub_idx: 0,
+            network_anomalies: Vec::new(),
+            network_anomaly_selected: 0,
+            last_pcap_export: None,
+            last_pcap_inspect: None,
+            trigger_rules: Vec::new(),
+            trigger_rule_selected: 0,
+            trigger_alerts: Vec::new(),
+            app_sleep_states: Vec::new(),
+            app_sleep_selected: 0,
+            last_probalance_report: None,
+            file_lock_report: None,
+            file_lock_selected: 0,
+            last_explanation: None,
+            explainer_cache: HashMap::new(),
+            pending_locksmith_command: None,
+            locksmith_retry_command: None,
+            locksmith_retry_in_progress: false,
+            agents_subview: AgentsSubView::Agents,
             agents: None,
             agent_selected: 0,
             agent_tree_state: TreeState::default(),
@@ -3277,6 +4305,31 @@ impl AppState {
             agents_catalog_open: false,
             agents_catalog_selected: 0,
             agents_catalog_list_state: ListState::default(),
+            agent_usage: None,
+            agent_usage_selected: 0,
+            agent_usage_list_state: ListState::default(),
+            mcp_security: None,
+            mcp_probe_live_schemas: false,
+            mcp_sec_selected: 0,
+            mcp_sec_list_state: ListState::default(),
+            last_mcp_migration: None,
+            mcp_firewall: None,
+            firewall_selected: 0,
+            firewall_list_state: ListState::default(),
+            flight_sessions: Vec::new(),
+            flight_selected: 0,
+            flight_list_state: ListState::default(),
+            flight_terminate_on_rewind: false,
+            last_flight_rewind: None,
+            signed_proposals: Vec::new(),
+            proposal_selected: 0,
+            proposal_list_state: ListState::default(),
+            last_proposal_inspection: None,
+            last_worktree_reflink: None,
+            causal_forensics: None,
+            causal_spike_selected: 0,
+            causal_window_hours: 24,
+            helper_status: None,
             scan_summary: None,
             external_volume_root: None,
             external_volume_items: Vec::new(),
@@ -3371,8 +4424,11 @@ impl AppState {
             disk_basket_selected: 0,
             disk_insights_selected: 0,
             disk_subview: DiskSubView::Tree,
+            disk_view_mode: SpaceLensViewMode::Tree,
             disk_bar_mode: false,
             disk_color_mode: DiskColorMode::ByType,
+            disk_size_basis: DiskSizeBasis::Allocated,
+            disk_scan_extras: None,
             volume_space_breakdown: None,
             collector_basket: CollectorBasket::new(),
             large_files: Vec::new(),
@@ -3394,6 +4450,8 @@ impl AppState {
             media_include_video: false,
             media_selected: BTreeSet::new(),
             media_cursor: 0,
+            media_select_strategy: SmartSelectStrategy::LowestResolution,
+            media_page: 0,
             collapsed_media_groups: HashSet::new(),
             last_zero_loss_dedupe: None,
             disk_snapshots: Vec::new(),
@@ -3451,8 +4509,15 @@ impl AppState {
             startup_entries: Vec::new(),
             optimizations: None,
             tools_subview: ToolsSubView::Apps,
+            last_apps_subview: ToolsSubView::Apps,
+            last_system_subview: ToolsSubView::Optimize,
             tools_selected: 0,
             settings_selected: 0,
+            settings_expanded_groups: [true, false, false, false],
+            show_logs_jobs_overlay: false,
+            logs_jobs_tab: LogsJobsOverlayTab::Logs,
+            logs_jobs_tab_areas: Vec::new(),
+            overlay_jobs_table_state: TableState::default(),
             diagnostic_logs: Vec::new(),
             log_filter: LogFilter::default(),
             log_session_filter: LogSessionFilter::default(),
@@ -3473,6 +4538,7 @@ impl AppState {
             toast_areas: Vec::new(),
             tab_bar_areas: Vec::new(),
             subview_bar_areas: Vec::new(),
+            radar_subview_bar_areas: Vec::new(),
             logs_action_areas: Vec::new(),
             view_action_areas: Vec::new(),
             list_body_area: Rect::default(),
@@ -3488,6 +4554,7 @@ impl AppState {
             dev_git_hygiene_list_state: ListState::default(),
             dev_infra_list_state: ListState::default(),
             disk_tree_table_state: TableState::default(),
+            disk_flat_table_state: TableState::default(),
             disk_bar_list_state: ListState::default(),
             disk_large_table_state: TableState::default(),
             disk_dupes_list_state: ListState::default(),
@@ -3588,6 +4655,58 @@ impl AppState {
             last_cleanerml_import: None,
             last_community_rule_install: None,
             package_ownership: None,
+            last_emitted_script_path: None,
+            last_winapp2_import: None,
+            last_wipe_free_report: None,
+            filename_sanitize_report: None,
+            last_filename_sanitize_apply: None,
+            media_elf_hygiene: None,
+            pup_scan_report: None,
+            batch_uninstall_queue: Vec::new(),
+            last_batch_uninstall: None,
+            last_picked_window: None,
+            quarantine_entries: Vec::new(),
+            quarantine_selected: 0,
+            recovery_quarantine_list_state: ListState::default(),
+            last_quarantine_restore: None,
+            dataset_statuses: Vec::new(),
+            unlocked_volume_session_id: None,
+            unlocked_volume_info: None,
+            ddrescue_use_domain_map: false,
+            ddrescue_allocated_only: true,
+            ddrescue_domain_mapfile_path: None,
+            ddrescue_domain_map_summary: None,
+            ddrescue_fill_marker: "BROOMIE_BADSEC".to_string(),
+            ddrescue_last_fill_report: None,
+            ddrescue_bad_sector_impact: Vec::new(),
+            mp4_mdat_strategy: MdatStrategy::InterleavedAvScan,
+            macb_timeline: None,
+            keyword_search_report: None,
+            keyword_search_regex: false,
+            keyword_search_case_insensitive: true,
+            nsrl_skip_known_good: false,
+            nsrl_filter_report: None,
+            snapper_config_name: "root".to_string(),
+            snapper_pre_id: 1,
+            snapper_post_id: 2,
+            snapper_diff: None,
+            snapper_rollback_result: None,
+            external_carving_rules_count: 0,
+            smart_stories: Vec::new(),
+            ssd_benchmark_report: None,
+            smart_transition_alerts: Vec::new(),
+            last_rma_bundle: None,
+            evacuation_plan: None,
+            evacuation_summary: None,
+            acr_stitch_report: None,
+            acr_include_lrv: false,
+            virtual_raid_session_id: None,
+            virtual_raid_inspection: None,
+            remote_ssh_report: None,
+            remote_upgrade_plan: None,
+            remote_upgrade_report: None,
+            ecmp_report: None,
+            prometheus_metrics_preview: None,
             busy_ops: HashSet::new(),
             cleaner_scanned: false,
             dev_scanned: false,
@@ -3607,6 +4726,9 @@ impl AppState {
             next_toast_id: 1,
             selection_dirty: false,
             selection_clamp_runs: 0,
+            cached_rail_totals: std::cell::Cell::new(None),
+            cached_cleaner_order: std::cell::RefCell::new(None),
+            cleaner_row_map_gen: 0,
         }
     }
 
@@ -3622,24 +4744,96 @@ impl AppState {
         self
     }
 
+    /// Returns `true` when the `Logs & Jobs` overlay is open on the `Logs` tab.
+    pub fn showing_logs_view(&self) -> bool {
+        self.show_logs_jobs_overlay && self.logs_jobs_tab == LogsJobsOverlayTab::Logs
+    }
+
+    /// Returns `true` when Junk Radar is currently visible under Monitor or Agents.
+    pub fn showing_junk_radar(&self) -> bool {
+        (self.active_tab == TabId::Monitor && self.monitor_subview == MonitorSubView::JunkRadar)
+            || (self.active_tab == TabId::Agents && self.agents_subview == AgentsSubView::JunkRadar)
+    }
+
+    /// Returns `true` when `[0] System & Settings -> Update` is currently visible.
+    pub fn showing_update_view(&self) -> bool {
+        self.active_tab == TabId::SystemSettings && self.tools_subview == ToolsSubView::Update
+    }
+
+    /// Ordered subviews for `[9] Apps & Upgrades` or `[0] System & Settings`.
+    pub fn active_tools_subviews(&self) -> &'static [ToolsSubView] {
+        if self.active_tab == TabId::AppsUpgrades {
+            &APPS_UPGRADES_SUBVIEWS
+        } else {
+            &SYSTEM_SETTINGS_SUBVIEWS
+        }
+    }
+
+    /// Visible flattened rows in the 4-group collapsible Settings pane.
+    pub fn visible_settings_rows(&self) -> Vec<SettingsRow> {
+        let mut rows = Vec::with_capacity(4 + SETTINGS_COUNT);
+        for group in SettingsGroup::ALL {
+            rows.push(SettingsRow::GroupHeader(group));
+            if self.settings_expanded_groups[group.index()] {
+                for &id in group.setting_ids() {
+                    rows.push(SettingsRow::Item(id));
+                }
+            }
+        }
+        rows
+    }
+
+    /// Currently selected row in the 4-group Settings view.
+    pub fn selected_setting_row(&self) -> Option<SettingsRow> {
+        self.visible_settings_rows()
+            .get(self.settings_selected)
+            .copied()
+    }
+
+    /// Toggles expansion state of a Settings group and clamps selection.
+    pub fn toggle_settings_group(&mut self, group: SettingsGroup) {
+        let idx = group.index();
+        self.settings_expanded_groups[idx] = !self.settings_expanded_groups[idx];
+        let len = self.visible_settings_rows().len();
+        self.settings_selected = clamp_index(self.settings_selected, len);
+    }
+
+    /// Expands the group containing `id` and selects its row.
+    pub fn expand_and_select_setting(&mut self, id: usize) {
+        for group in SettingsGroup::ALL {
+            if group.setting_ids().contains(&id) {
+                self.settings_expanded_groups[group.index()] = true;
+                break;
+            }
+        }
+        if let Some(pos) = self
+            .visible_settings_rows()
+            .iter()
+            .position(|row| *row == SettingsRow::Item(id))
+        {
+            self.settings_selected = pos;
+        }
+    }
+
     /// Returns `true` when the currently active tab/subview renders an interactive or scrollable
     /// inspector/detail pane that [`Action::ToggleFocusPane`] (`w`) can focus.
     pub fn active_view_has_inspector(&self) -> bool {
+        if self.show_logs_jobs_overlay {
+            return true;
+        }
         match self.active_tab {
             TabId::Dashboard => false,
             TabId::Cleaner
             | TabId::DevCaches
             | TabId::Disk
+            | TabId::Dupes
             | TabId::Agents
-            | TabId::JunkRadar
-            | TabId::Logs
-            | TabId::Update
             | TabId::Recovery => true,
             TabId::Monitor => {
                 self.last_layout_tier == LayoutTier::Compact
                     || self.monitor_subview != MonitorSubView::Overview
             }
-            TabId::Tools => matches!(
+            TabId::AppsUpgrades | TabId::SystemSettings => matches!(
                 self.tools_subview,
                 ToolsSubView::Apps
                     | ToolsSubView::Upgrades
@@ -3650,6 +4844,7 @@ impl AppState {
                     | ToolsSubView::Secrets
                     | ToolsSubView::Privacy
                     | ToolsSubView::Permissions
+                    | ToolsSubView::Update
             ),
         }
     }
@@ -3746,7 +4941,7 @@ impl AppState {
             return;
         }
 
-        if entry.level == DiagnosticLevel::Error && self.active_tab != TabId::Logs {
+        if entry.level == DiagnosticLevel::Error && !self.showing_logs_view() {
             self.unread_error_count = self.unread_error_count.saturating_add(1);
         }
 
@@ -3772,7 +4967,7 @@ impl AppState {
 
         self.diagnostic_logs.insert(0, entry);
         self.diagnostic_logs.truncate(MAX_DIAGNOSTIC_LOGS);
-        if self.active_tab == TabId::Logs {
+        if self.showing_logs_view() {
             let logs_len = self.filtered_diagnostic_logs().len();
             self.logs_selected = clamp_index(self.logs_selected, logs_len);
         } else {
@@ -3806,7 +5001,7 @@ impl AppState {
         self.diagnostic_logs
             .sort_by_key(|a| std::cmp::Reverse(a.timestamp));
         self.diagnostic_logs.truncate(MAX_DIAGNOSTIC_LOGS);
-        if self.active_tab == TabId::Logs {
+        if self.showing_logs_view() {
             let logs_len = self.filtered_diagnostic_logs().len();
             self.logs_selected = clamp_index(self.logs_selected, logs_len);
         } else {
@@ -4554,6 +5749,214 @@ impl AppState {
         self.set_banner_only(StatusLevel::Error, msg);
     }
 
+    pub(crate) fn cleaner_order_cache(&self) -> Option<std::sync::Arc<CleanerOrderCache>> {
+        let summary = self.scan_summary.as_ref()?;
+        if !self.search_input.value().trim().is_empty() {
+            return None;
+        }
+        let ptr = summary.items.as_ptr() as usize;
+        let len = summary.items.len();
+        let total_bytes = summary.total_bytes;
+        let first_size = summary.items.first().map_or(0, |i| i.size_bytes);
+        let last_size = summary.items.last().map_or(0, |i| i.size_bytes);
+        if let Some(existing) = self.cached_cleaner_order.borrow().as_ref()
+            && existing.ptr == ptr
+            && existing.len == len
+            && existing.total_bytes == total_bytes
+            && existing.first_size == first_size
+            && existing.last_size == last_size
+            && existing.filter == self.cleaner_category_filter
+            && existing.sort_by == self.cleaner_sort_by
+            && existing.sort_desc == self.cleaner_sort_desc
+        {
+            return Some(std::sync::Arc::clone(existing));
+        }
+
+        let mut cat_total_count = 0usize;
+        let mut indices: Vec<usize> = Vec::new();
+        for (idx, item) in summary.items.iter().enumerate() {
+            if !matches!(
+                item.category,
+                CleanerCategory::System
+                    | CleanerCategory::Browser
+                    | CleanerCategory::App
+                    | CleanerCategory::Privacy
+                    | CleanerCategory::Remnant
+            ) {
+                continue;
+            }
+            cat_total_count += 1;
+            let matches_filter = match self.cleaner_category_filter {
+                CleanerCategoryFilter::All => true,
+                CleanerCategoryFilter::System => {
+                    item.category == CleanerCategory::System && !is_installer_clean_item(item)
+                }
+                CleanerCategoryFilter::UserCache => is_user_cache_clean_item(item),
+                CleanerCategoryFilter::Browser => item.category == CleanerCategory::Browser,
+                CleanerCategoryFilter::App => item.category == CleanerCategory::App,
+                CleanerCategoryFilter::Privacy => item.category == CleanerCategory::Privacy,
+                CleanerCategoryFilter::Installers => is_installer_clean_item(item),
+            };
+            if matches_filter {
+                indices.push(idx);
+            }
+        }
+        let sort_by = self.cleaner_sort_by;
+        let sort_desc = self.cleaner_sort_desc;
+        if !indices.is_sorted_by(|&a, &b| {
+            cmp_clean_items(&summary.items[a], &summary.items[b], sort_by, sort_desc)
+                != std::cmp::Ordering::Greater
+        }) {
+            indices.sort_unstable_by(|&a, &b| {
+                cmp_clean_items(&summary.items[a], &summary.items[b], sort_by, sort_desc)
+            });
+        }
+
+        let items_len = indices.len();
+        let mut max_size = 1u64;
+        let mut id_to_raw_idx = HashMap::with_capacity(items_len);
+        for &idx in &indices {
+            let item = &summary.items[idx];
+            max_size = max_size.max(item.size_bytes);
+            id_to_raw_idx.insert(item.id.clone(), idx);
+        }
+        let show_cat_tag = sort_by != CleanupSortBy::Category;
+        let mut row_map = Vec::with_capacity(items_len + 6);
+        let mut item_to_row = vec![0usize; items_len];
+        let mut cat_headers = Vec::new();
+        if sort_by == CleanupSortBy::Category {
+            let categories = if sort_desc {
+                [
+                    CleanerCategory::Remnant,
+                    CleanerCategory::Privacy,
+                    CleanerCategory::App,
+                    CleanerCategory::Browser,
+                    CleanerCategory::System,
+                ]
+            } else {
+                [
+                    CleanerCategory::System,
+                    CleanerCategory::Browser,
+                    CleanerCategory::App,
+                    CleanerCategory::Privacy,
+                    CleanerCategory::Remnant,
+                ]
+            };
+            let mut cursor = 0usize;
+            for cat in categories {
+                let start = cursor;
+                while cursor < items_len && summary.items[indices[cursor]].category == cat {
+                    cursor += 1;
+                }
+                if cursor == start {
+                    continue;
+                }
+                let cat_bytes = indices[start..cursor].iter().fold(0u64, |acc, &i| {
+                    acc.saturating_add(summary.items[i].size_bytes)
+                });
+                let header_row = row_map.len();
+                cat_headers.push((header_row, cat, cursor - start, cat_bytes));
+                row_map.push(None);
+                for (item_idx, slot) in item_to_row.iter_mut().enumerate().take(cursor).skip(start)
+                {
+                    *slot = row_map.len();
+                    row_map.push(Some(item_idx));
+                }
+            }
+        } else {
+            for (item_idx, slot) in item_to_row.iter_mut().enumerate().take(items_len) {
+                *slot = row_map.len();
+                row_map.push(Some(item_idx));
+            }
+        }
+
+        let next_epoch = self
+            .cached_cleaner_order
+            .borrow()
+            .as_ref()
+            .map_or(1, |prev| prev.epoch.saturating_add(1));
+        let built = std::sync::Arc::new(CleanerOrderCache {
+            ptr,
+            len,
+            total_bytes,
+            first_size,
+            last_size,
+            filter: self.cleaner_category_filter,
+            sort_by,
+            sort_desc,
+            epoch: next_epoch,
+            indices,
+            max_size,
+            cat_total_count,
+            show_cat_tag,
+            row_map,
+            item_to_row,
+            cat_headers,
+            id_to_raw_idx,
+        });
+        *self.cached_cleaner_order.borrow_mut() = Some(std::sync::Arc::clone(&built));
+        Some(built)
+    }
+
+    pub fn cleaner_selected_summary(&self) -> (usize, u64) {
+        if self.selected_item_ids.is_empty() {
+            return (0, 0);
+        }
+        let Some(summary) = &self.scan_summary else {
+            return (0, 0);
+        };
+        if let Some(cache) = self.cleaner_order_cache() {
+            let mut count = 0usize;
+            let mut bytes = 0u64;
+            if self.selected_item_ids.len().saturating_mul(4) <= cache.indices.len() {
+                for id in &self.selected_item_ids {
+                    if let Some(&raw_idx) = cache.id_to_raw_idx.get(id)
+                        && let Some(item) = summary.items.get(raw_idx)
+                    {
+                        count += 1;
+                        bytes = bytes.saturating_add(item.size_bytes);
+                    }
+                }
+            } else {
+                for &raw_idx in &cache.indices {
+                    if let Some(item) = summary.items.get(raw_idx)
+                        && self.selected_item_ids.contains(&item.id)
+                    {
+                        count += 1;
+                        bytes = bytes.saturating_add(item.size_bytes);
+                    }
+                }
+            }
+            return (count, bytes);
+        }
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        for item in self.cleaner_items() {
+            if self.selected_item_ids.contains(&item.id) {
+                count += 1;
+                bytes = bytes.saturating_add(item.size_bytes);
+            }
+        }
+        (count, bytes)
+    }
+
+    pub fn cleaner_item_at(&self, selected: usize) -> Option<&CleanItem> {
+        if let Some(cache) = self.cleaner_order_cache() {
+            let summary = self.scan_summary.as_ref()?;
+            let len = cache.indices.len();
+            if len == 0 {
+                return None;
+            }
+            let &raw_idx = cache.indices.get(selected.min(len - 1))?;
+            return summary.items.get(raw_idx);
+        }
+        let items = self.cleaner_items();
+        if items.is_empty() {
+            return None;
+        }
+        items.get(selected.min(items.len() - 1)).copied()
+    }
+
     pub fn cleaner_items(&self) -> Vec<&CleanItem> {
         let Some(summary) = &self.scan_summary else {
             return Vec::new();
@@ -4615,6 +6018,104 @@ impl AppState {
                 )
             })
             .count()
+    }
+
+    pub fn rail_summary_bytes(&self) -> (u64, u64) {
+        let Some(summary) = &self.scan_summary else {
+            return (0, 0);
+        };
+        if self.search_input.value().trim().is_empty() {
+            let key = (
+                summary.items.len(),
+                summary.total_bytes,
+                self.cleaner_category_filter,
+                self.dev_ecosystem_filter,
+            );
+            if let Some((len, tot, cat, eco, c_bytes, d_bytes)) = self.cached_rail_totals.get()
+                && (len, tot, cat, eco) == key
+            {
+                return (c_bytes, d_bytes);
+            }
+            let c_bytes = self.cleaner_total_bytes();
+            let d_bytes = self.dev_total_bytes();
+            self.cached_rail_totals
+                .set(Some((key.0, key.1, key.2, key.3, c_bytes, d_bytes)));
+            (c_bytes, d_bytes)
+        } else {
+            (self.cleaner_total_bytes(), self.dev_total_bytes())
+        }
+    }
+
+    pub fn cleaner_total_bytes(&self) -> u64 {
+        let Some(summary) = &self.scan_summary else {
+            return 0;
+        };
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        summary
+            .items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.category,
+                    CleanerCategory::System
+                        | CleanerCategory::Browser
+                        | CleanerCategory::App
+                        | CleanerCategory::Privacy
+                        | CleanerCategory::Remnant
+                )
+            })
+            .filter(|item| match self.cleaner_category_filter {
+                CleanerCategoryFilter::All => true,
+                CleanerCategoryFilter::System => {
+                    item.category == CleanerCategory::System && !is_installer_clean_item(item)
+                }
+                CleanerCategoryFilter::UserCache => is_user_cache_clean_item(item),
+                CleanerCategoryFilter::Browser => item.category == CleanerCategory::Browser,
+                CleanerCategoryFilter::App => item.category == CleanerCategory::App,
+                CleanerCategoryFilter::Privacy => item.category == CleanerCategory::Privacy,
+                CleanerCategoryFilter::Installers => is_installer_clean_item(item),
+            })
+            .filter(|item| {
+                needle.is_empty()
+                    || item.label.to_ascii_lowercase().contains(&needle)
+                    || item
+                        .path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+            })
+            .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes))
+    }
+
+    pub fn dev_total_bytes(&self) -> u64 {
+        let Some(summary) = &self.scan_summary else {
+            return 0;
+        };
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        let eco_filter = self.dev_ecosystem_filter;
+        summary
+            .items
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i.category,
+                    CleanerCategory::DevGlobal
+                        | CleanerCategory::AiAgent
+                        | CleanerCategory::DevProject
+                )
+            })
+            .filter(|item| {
+                let matches_eco = eco_filter.is_none_or(|eco| classify_dev_ecosystem(item) == eco);
+                let matches_search = needle.is_empty()
+                    || item.label.to_ascii_lowercase().contains(&needle)
+                    || item
+                        .path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&needle);
+                matches_eco && matches_search
+            })
+            .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes))
     }
 
     pub fn filtered_browser_domains(&self) -> Vec<&DomainStorageEntry> {
@@ -4839,14 +6340,16 @@ impl AppState {
         let safe_count = report.safe_clean_items.len();
         let size_str = crate::components::widgets::format_bytes(report.safe_reclaimable_bytes);
         let skipped = report.skipped_non_safe_count;
-        let message = match lang {
-            Language::En => format!(
+        let message = tr_pick(
+            lang,
+            &format!(
                 "Safely move {safe_count} Safe non-elevated item(s) ({size_str}) to Trash?\n{skipped} non-safe or elevated item(s) will remain untouched."
             ),
-            Language::Vi => format!(
+            &format!(
                 "Chuyển an toàn {safe_count} mục An toàn không cần quyền quản trị ({size_str}) vào Thùng rác?\n{skipped} mục không an toàn hoặc cần quyền cao sẽ được giữ nguyên."
             ),
-        };
+        )
+        .to_string();
         self.confirm_modal = Some(ConfirmModal {
             title: tr(lang, "modal.confirm_smart_care_title").to_string(),
             message,
@@ -4896,16 +6399,18 @@ impl AppState {
             .iter()
             .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
         let size_str = crate::components::widgets::format_bytes(total_bytes);
-        let message = match lang {
-            Language::En => format!(
+        let message = tr_pick(
+            lang,
+            &format!(
                 "Move {} Safe non-elevated item(s) ({size_str}) to Trash?",
                 items.len()
             ),
-            Language::Vi => format!(
+            &format!(
                 "Chuyển {} mục An toàn không cần quyền quản trị ({size_str}) vào Thùng rác?",
                 items.len()
             ),
-        };
+        )
+        .to_string();
         self.confirm_modal = Some(ConfirmModal {
             title: tr(lang, "gui.cleaner.clean_safe").to_string(),
             message,
@@ -5279,11 +6784,119 @@ impl AppState {
             .iter()
             .filter(|c| needle.is_empty() || c.name.to_ascii_lowercase().contains(&needle))
             .collect();
-        children.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
+        let basis = self.disk_size_basis;
+        if !children.is_sorted_by_key(|a| std::cmp::Reverse(basis.node_bytes(a))) {
+            children.sort_by_key(|a| std::cmp::Reverse(basis.node_bytes(a)));
+        }
         children
     }
 
+    /// Returns the parent [`DiskTreeNode`] of [`Self::current_disk_node`] when drilled down.
+    pub fn parent_disk_node(&self) -> Option<&DiskTreeNode> {
+        if self.disk_breadcrumb.is_empty() {
+            return None;
+        }
+        let mut cur = self.disk_tree.as_ref()?;
+        for seg in &self.disk_breadcrumb[..self.disk_breadcrumb.len() - 1] {
+            cur = cur.children.iter().find(|c| &c.name == seg)?;
+        }
+        Some(cur)
+    }
+
+    /// Returns combined [`NodeProvenanceFlags`] for `node` from scan extras plus sparse heuristics.
+    pub fn provenance_flags_for_node(&self, node: &DiskTreeNode) -> NodeProvenanceFlags {
+        let mut flags = self
+            .disk_scan_extras
+            .as_ref()
+            .and_then(|e| e.provenance_by_path.get(&node.path).copied())
+            .unwrap_or(NodeProvenanceFlags::NONE);
+        if is_sparse_file_entry(
+            &node.name,
+            node.is_dir,
+            false,
+            node.size_bytes,
+            node.apparent_bytes,
+        ) {
+            flags.insert(NodeProvenanceFlags::SPARSE_FILE);
+        }
+        flags
+    }
+
+    /// Returns global top flat files for the active [`DiskSizeBasis`], preferring pre-compacted
+    /// scan extras when available.
+    pub fn disk_flat_files(&self) -> Vec<FlatFileEntry> {
+        if let Some(extras) = &self.disk_scan_extras {
+            let pre = match self.disk_size_basis {
+                DiskSizeBasis::Allocated => &extras.precompacted_allocated_flat,
+                DiskSizeBasis::Apparent => &extras.precompacted_apparent_flat,
+            };
+            if !pre.is_empty() {
+                return pre.clone();
+            }
+        }
+        let Some(tree) = &self.disk_tree else {
+            return Vec::new();
+        };
+        build_flat_file_index(tree, self.disk_size_basis, 500).0
+    }
+
+    /// Returns [`Self::disk_flat_files`] filtered by the active inline search query.
+    pub fn filtered_flat_files(&self) -> Vec<FlatFileEntry> {
+        let files = self.disk_flat_files();
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            files
+        } else {
+            files
+                .into_iter()
+                .filter(|f| {
+                    f.name.to_ascii_lowercase().contains(&needle)
+                        || f.path
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .contains(&needle)
+                        || f.extension.to_ascii_lowercase().contains(&needle)
+                })
+                .collect()
+        }
+    }
+
+    /// Returns aggregated file extension breakdown for the active [`DiskSizeBasis`].
+    pub fn disk_extension_breakdown(&self) -> Vec<ExtensionBreakdownEntry> {
+        if self.disk_size_basis == DiskSizeBasis::Allocated
+            && let Some(extras) = &self.disk_scan_extras
+            && !extras.precompacted_extensions.is_empty()
+        {
+            return extras.precompacted_extensions.clone();
+        }
+        let Some(tree) = &self.disk_tree else {
+            return Vec::new();
+        };
+        build_flat_file_index(tree, self.disk_size_basis, 0).1
+    }
+
+    /// Returns full-tree `(age_matrix, mime_histogram)` for the active [`DiskSizeBasis`].
+    pub fn disk_age_and_mime(&self) -> (Vec<AgeMatrixCell>, Vec<MimeHistogramEntry>) {
+        if self.disk_size_basis == DiskSizeBasis::Allocated
+            && let Some(extras) = &self.disk_scan_extras
+            && (!extras.precompacted_age_matrix.is_empty()
+                || !extras.precompacted_mime_histogram.is_empty())
+        {
+            return (
+                extras.precompacted_age_matrix.clone(),
+                extras.precompacted_mime_histogram.clone(),
+            );
+        }
+        let Some(tree) = &self.disk_tree else {
+            return (Vec::new(), Vec::new());
+        };
+        build_age_matrix_and_mime_histogram(tree, self.disk_size_basis)
+    }
+
     pub fn disk_tree_total_count(&self) -> usize {
+        if self.disk_view_mode == SpaceLensViewMode::FlatFiles {
+            return self.disk_flat_files().len();
+        }
         self.current_disk_node()
             .map_or(0, |node| node.children.len())
     }
@@ -5292,8 +6905,12 @@ impl AppState {
         if self.current_disk_node().is_none() {
             return 0;
         }
-        if self.disk_bar_mode {
-            return self.disk_nested_bar_rows(12).len();
+        if self.disk_view_mode == SpaceLensViewMode::FlatFiles {
+            return self.filtered_flat_files().len();
+        }
+        if self.disk_view_mode == SpaceLensViewMode::Tree && self.disk_bar_mode {
+            let parent_row = usize::from(!self.disk_breadcrumb.is_empty());
+            return self.disk_nested_bar_rows(12).len() + parent_row;
         }
         let children_len = self.filtered_disk_children().len();
         if self.disk_breadcrumb.is_empty() {
@@ -5308,7 +6925,13 @@ impl AppState {
         let Some(node) = self.current_disk_node() else {
             return Vec::new();
         };
-        let rows = build_nested_bar_rows(node, 4, 48, bar_width);
+        let rows = match self.disk_size_basis {
+            DiskSizeBasis::Allocated => build_nested_bar_rows(node, 4, 48, bar_width),
+            DiskSizeBasis::Apparent => {
+                let rebased = clone_disk_node_apparent_basis(node, 4);
+                build_nested_bar_rows(&rebased, 4, 48, bar_width)
+            }
+        };
         let needle = self.search_input.value().trim().to_ascii_lowercase();
         if needle.is_empty() {
             rows
@@ -5419,10 +7042,38 @@ impl AppState {
         self.media_duplicates.as_ref().map_or(0, |r| r.groups.len())
     }
 
-    /// Returns the flattened list of perceptual media duplicate group headers and item rows.
+    /// Total number of pagination pages across [`Self::filtered_media_duplicate_groups`].
+    pub fn media_total_pages(&self) -> usize {
+        let total = self.filtered_media_duplicate_groups().len();
+        if total == 0 {
+            1
+        } else {
+            total.div_ceil(MEDIA_DUPE_GROUPS_PER_PAGE)
+        }
+    }
+
+    /// Returns the active page slice of [`Self::filtered_media_duplicate_groups`].
+    pub fn paged_media_duplicate_groups(&self) -> Vec<&MediaDuplicateGroup> {
+        let groups = self.filtered_media_duplicate_groups();
+        let pages = if groups.is_empty() {
+            1
+        } else {
+            groups.len().div_ceil(MEDIA_DUPE_GROUPS_PER_PAGE)
+        };
+        let page = self.media_page.min(pages.saturating_sub(1));
+        let start = page * MEDIA_DUPE_GROUPS_PER_PAGE;
+        groups
+            .into_iter()
+            .skip(start)
+            .take(MEDIA_DUPE_GROUPS_PER_PAGE)
+            .collect()
+    }
+
+    /// Returns the flattened list of perceptual media duplicate group headers and item rows
+    /// for the active pagination page.
     pub fn flattened_media_dupe_rows(&self) -> Vec<MediaDupeListRow> {
         let mut rows = Vec::new();
-        for g in self.filtered_media_duplicate_groups() {
+        for g in self.paged_media_duplicate_groups() {
             let expanded = !self.collapsed_media_groups.contains(&g.group_key);
             rows.push(MediaDupeListRow::GroupHeader {
                 group_key: g.group_key.clone(),
@@ -5785,6 +7436,21 @@ impl AppState {
         items
     }
 
+    /// Total number of supported coding agent definitions in the live catalog.
+    pub fn supported_agent_catalog_total(&self) -> usize {
+        let scan_items = self
+            .scan_summary
+            .as_ref()
+            .map_or(&[][..], |s| s.items.as_slice());
+        resolve_supported_coding_agents(
+            self.agents.as_ref(),
+            self.agent_storage.as_ref(),
+            scan_items,
+            self.secret_hygiene.as_ref(),
+        )
+        .total_supported
+    }
+
     /// Returns resolved supported coding agent catalog entries filtered by `/` search query.
     pub fn filtered_agent_catalog(&self) -> Vec<ResolvedSupportedAgent> {
         let needle = self.search_input.value().trim().to_ascii_lowercase();
@@ -5880,29 +7546,25 @@ impl AppState {
 
     /// Returns a human-friendly localized badge label for a [`DeletionMode`].
     pub fn deletion_mode_label(&self, mode: DeletionMode) -> &'static str {
-        match (mode, self.language) {
-            (DeletionMode::DryRun, Language::En) => "Dry-Run (Simulate)",
-            (DeletionMode::DryRun, Language::Vi) => "Chạy thử (Không xóa)",
-            (DeletionMode::Trash, Language::En) => "Trash (Safe)",
-            (DeletionMode::Trash, Language::Vi) => "Thùng rác (An toàn)",
-            (DeletionMode::Permanent, Language::En) => "Permanent Delete",
-            (DeletionMode::Permanent, Language::Vi) => "Xóa vĩnh viễn",
-            (DeletionMode::Shred, Language::En) => "Shred (Overwrite)",
-            (DeletionMode::Shred, Language::Vi) => "Hủy dữ liệu (Ghi đè)",
+        match mode {
+            DeletionMode::DryRun => {
+                tr_pick(self.language, "Dry-Run (Simulate)", "Chạy thử (Không xóa)")
+            }
+            DeletionMode::Trash => tr_pick(self.language, "Trash (Safe)", "Thùng rác (An toàn)"),
+            DeletionMode::Permanent => tr_pick(self.language, "Permanent Delete", "Xóa vĩnh viễn"),
+            DeletionMode::Shred => {
+                tr_pick(self.language, "Shred (Overwrite)", "Hủy dữ liệu (Ghi đè)")
+            }
         }
     }
 
     /// Short compact pill tag for a [`DeletionMode`] in subview header strips.
     pub fn deletion_mode_short_label(&self, mode: DeletionMode) -> &'static str {
-        match (mode, self.language) {
-            (DeletionMode::DryRun, Language::En) => "DryRun",
-            (DeletionMode::DryRun, Language::Vi) => "Thử",
-            (DeletionMode::Trash, Language::En) => "Trash",
-            (DeletionMode::Trash, Language::Vi) => "Thùng rác",
-            (DeletionMode::Permanent, Language::En) => "Perm",
-            (DeletionMode::Permanent, Language::Vi) => "Vĩnh viễn",
-            (DeletionMode::Shred, Language::En) => "Shred",
-            (DeletionMode::Shred, Language::Vi) => "Hủy",
+        match mode {
+            DeletionMode::DryRun => tr_pick(self.language, "DryRun", "Thử"),
+            DeletionMode::Trash => tr_pick(self.language, "Trash", "Thùng rác"),
+            DeletionMode::Permanent => tr_pick(self.language, "Perm", "Vĩnh viễn"),
+            DeletionMode::Shred => tr_pick(self.language, "Shred", "Hủy"),
         }
     }
 
@@ -5937,20 +7599,15 @@ impl AppState {
             official_warning: official_warning.clone(),
             scanning: matched.is_empty(),
             selected_idx: 0,
+            scroll_offset: 0,
             leftovers,
         });
         let mode_label = self.deletion_mode_short_label(self.cleaner_deletion_mode);
         let remnants_only = self.uninstall_remnants_only;
         let verb = if remnants_only {
-            match self.language {
-                Language::En => "Remove remnants for",
-                Language::Vi => "Dọn dữ liệu thừa cho",
-            }
+            tr_pick(self.language, "Remove remnants for", "Dọn dữ liệu thừa cho")
         } else {
-            match self.language {
-                Language::En => "Uninstall",
-                Language::Vi => "Gỡ cài đặt",
-            }
+            tr_pick(self.language, "Uninstall", "Gỡ cài đặt")
         };
         let mut msg = format!("{verb} `{}` ({}) [{mode_label}]?", app.name, app.identifier);
         if let Some(reason) = system_app_reason {
@@ -5977,9 +7634,14 @@ impl AppState {
             return Vec::new();
         };
         let needle = self.search_input.value().trim().to_ascii_lowercase();
+        let port_filter = parse_port_filter_query(&needle);
         snap.processes
             .iter()
             .filter(|p| {
+                if let Some(port) = port_filter {
+                    return p.top_hosts.iter().any(|h| h.remote_port == Some(port))
+                        || self.pid_matches_port_filter(p.pid, port);
+                }
                 needle.is_empty()
                     || p.process_name.to_ascii_lowercase().contains(&needle)
                     || p.pid.to_string().contains(&needle)
@@ -6109,15 +7771,89 @@ impl AppState {
             .copied()
     }
 
+    pub fn pid_matches_port_filter(&self, pid: u32, port: u16) -> bool {
+        let suffix = format!(":{port}");
+        if self.process_network.iter().any(|s| {
+            s.pid == pid
+                && (s.local_ports.contains(&port)
+                    || s.remote_endpoints.iter().any(|e| e.ends_with(&suffix)))
+        }) {
+            return true;
+        }
+        if let Some(bw) = &self.process_bandwidth {
+            return bw
+                .processes
+                .iter()
+                .any(|p| p.pid == pid && p.top_hosts.iter().any(|h| h.remote_port == Some(port)));
+        }
+        false
+    }
+
+    pub fn filtered_aggregated_apps(&self) -> Vec<&AggregatedAppGroup> {
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        let port_filter = parse_port_filter_query(&needle);
+        let mut groups: Vec<&AggregatedAppGroup> = self
+            .aggregated_apps
+            .iter()
+            .filter(|g| self.monitor_include_bg_services || !g.is_background_service)
+            .filter(|g| {
+                if let Some(port) = port_filter {
+                    return g
+                        .pids
+                        .iter()
+                        .any(|&pid| self.pid_matches_port_filter(pid, port));
+                }
+                needle.is_empty()
+                    || g.display_name.to_ascii_lowercase().contains(&needle)
+                    || g.group_id.to_ascii_lowercase().contains(&needle)
+                    || g.pids.iter().any(|p| p.to_string().contains(&needle))
+            })
+            .collect();
+        match self.process_sort {
+            ProcessSort::Cpu => groups.sort_by(|a, b| {
+                b.total_cpu_percent
+                    .total_cmp(&a.total_cpu_percent)
+                    .then_with(|| a.group_id.cmp(&b.group_id))
+            }),
+            ProcessSort::Memory => groups.sort_by(|a, b| {
+                b.total_memory_bytes
+                    .cmp(&a.total_memory_bytes)
+                    .then_with(|| a.group_id.cmp(&b.group_id))
+            }),
+            ProcessSort::Pid => {
+                groups.sort_by_key(|g| g.pids.first().copied().unwrap_or(u32::MAX));
+            }
+        }
+        groups
+    }
+
+    pub fn filtered_quarantine_entries(&self) -> Vec<&QuarantineEntryRecord> {
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        self.quarantine_entries
+            .iter()
+            .filter(|e| {
+                needle.is_empty()
+                    || e.original_path.to_ascii_lowercase().contains(&needle)
+                    || e.reason.to_ascii_lowercase().contains(&needle)
+                    || e.rule_id.to_ascii_lowercase().contains(&needle)
+                    || e.status.to_ascii_lowercase().contains(&needle)
+            })
+            .collect()
+    }
+
     pub fn filtered_top_processes(&self) -> Vec<&TopProcessEntry> {
         let Some(res) = &self.resources else {
             return Vec::new();
         };
         let needle = self.search_input.value().trim().to_ascii_lowercase();
+        let port_filter = parse_port_filter_query(&needle);
         let mut procs: Vec<&TopProcessEntry> = res
             .top_processes
             .iter()
             .filter(|p| {
+                if let Some(port) = port_filter {
+                    return self.pid_matches_port_filter(p.pid, port);
+                }
                 needle.is_empty()
                     || p.name.to_ascii_lowercase().contains(&needle)
                     || p.pid.to_string().contains(&needle)
@@ -6256,7 +7992,7 @@ impl AppState {
     pub fn should_open_update_popup(&self, res: &UpdateCheckResult) -> bool {
         if !res.update_available
             || self.last_update_apply.is_some()
-            || self.active_tab == TabId::Update
+            || self.showing_update_view()
             || self.busy_ops.contains(&BusyOp::UpdateApply)
         {
             return false;
@@ -6455,8 +8191,31 @@ impl AppState {
                 self.dev_infra_selected = clamp_index(self.dev_infra_selected, len);
             }
         }
-        let monitor_len = self.filtered_top_processes().len();
+        let monitor_len = if self.monitor_app_groups_mode {
+            self.filtered_aggregated_apps().len()
+        } else {
+            self.filtered_top_processes().len()
+        };
         self.monitor_selected = clamp_index(self.monitor_selected, monitor_len);
+        self.aggregated_apps_selected = clamp_index(
+            self.aggregated_apps_selected,
+            self.filtered_aggregated_apps().len(),
+        );
+        self.trigger_rule_selected =
+            clamp_index(self.trigger_rule_selected, self.trigger_rules.len());
+        self.app_sleep_selected = clamp_index(self.app_sleep_selected, self.app_sleep_states.len());
+        let lock_len = self
+            .file_lock_report
+            .as_ref()
+            .map_or(0, |r| r.holders.len());
+        self.file_lock_selected = clamp_index(self.file_lock_selected, lock_len);
+        self.network_anomaly_selected =
+            clamp_index(self.network_anomaly_selected, self.network_anomalies.len());
+        let tm_len = self
+            .network_timeline
+            .as_ref()
+            .map_or(0, |r| r.buckets.len());
+        self.network_timeline_scrub_idx = clamp_index(self.network_timeline_scrub_idx, tm_len);
         let bw_len = self.filtered_bandwidth_processes().len();
         self.bandwidth_selected = clamp_index(self.bandwidth_selected, bw_len);
         let agents_len = if self.agents_catalog_open {
@@ -6469,6 +8228,22 @@ impl AppState {
         } else {
             self.agent_selected = clamp_index(self.agent_selected, agents_len);
         }
+        let usage_len = self
+            .agent_usage
+            .as_ref()
+            .map_or(0, |r| r.by_harness.len().max(r.by_project.len()));
+        self.agent_usage_selected = clamp_index(self.agent_usage_selected, usage_len);
+        let mcp_len = self
+            .mcp_security
+            .as_ref()
+            .map_or(0, |r| r.findings.len().max(r.servers.len()));
+        self.mcp_sec_selected = clamp_index(self.mcp_sec_selected, mcp_len);
+        let fw_len = self.mcp_firewall.as_ref().map_or(0, |r| r.alerts.len());
+        self.firewall_selected = clamp_index(self.firewall_selected, fw_len);
+        self.flight_selected = clamp_index(self.flight_selected, self.flight_sessions.len());
+        self.proposal_selected = clamp_index(self.proposal_selected, self.signed_proposals.len());
+        let spike_len = self.causal_forensics.as_ref().map_or(0, |g| g.spikes.len());
+        self.causal_spike_selected = clamp_index(self.causal_spike_selected, spike_len);
         let disk_len = match self.disk_subview {
             DiskSubView::Tree => self.disk_tree_selectable_len(),
             DiskSubView::LargeOld => self.filtered_large_files().len(),
@@ -6485,7 +8260,10 @@ impl AppState {
         let broken_len = self.broken_and_bad_ext_paths().len();
         self.broken_selected = clamp_index(self.broken_selected, broken_len);
         if self.disk_subview == DiskSubView::Duplicates && self.media_dupe_mode {
-            self.media_cursor = clamp_index(self.media_cursor, disk_len);
+            let pages = self.media_total_pages();
+            self.media_page = self.media_page.min(pages.saturating_sub(1));
+            let paged_len = self.flattened_media_dupe_rows().len();
+            self.media_cursor = clamp_index(self.media_cursor, paged_len);
         } else if self.disk_subview == DiskSubView::Basket {
             self.disk_basket_selected = clamp_index(self.disk_basket_selected, disk_len);
         } else if self.disk_subview == DiskSubView::Insights {
@@ -6504,6 +8282,7 @@ impl AppState {
         self.radar_selected = clamp_index(self.radar_selected, radar_len);
         self.disk_snapshot_selected =
             clamp_index(self.disk_snapshot_selected, self.disk_snapshots.len());
+        let settings_len = self.visible_settings_rows().len();
         let tools_len = match self.tools_subview {
             ToolsSubView::Apps => self.filtered_installed_apps().len(),
             ToolsSubView::Upgrades => self.filtered_upgrade_items().len(),
@@ -6515,7 +8294,8 @@ impl AppState {
             ToolsSubView::Persistence => self.filtered_persistence_entries().len(),
             ToolsSubView::Secrets => self.filtered_secret_findings().len(),
             ToolsSubView::Privacy => self.filtered_privacy_permissions().len(),
-            ToolsSubView::Settings => SETTINGS_COUNT,
+            ToolsSubView::Settings => settings_len,
+            ToolsSubView::Update => 0,
         };
         match self.tools_subview {
             ToolsSubView::Persistence => {
@@ -6537,7 +8317,7 @@ impl AppState {
                 self.permissions_selected = clamp_index(self.permissions_selected, tools_len);
             }
             ToolsSubView::Settings => {
-                self.settings_selected = clamp_index(self.settings_selected, SETTINGS_COUNT);
+                self.settings_selected = clamp_index(self.settings_selected, settings_len);
             }
             _ => {
                 self.tools_selected = clamp_index(self.tools_selected, tools_len);
@@ -6574,6 +8354,8 @@ impl AppState {
             clamp_index(self.install_trace_selected, self.install_traces.len());
         let vault_len = self.filtered_vault_entries().len();
         self.vault_selected = clamp_index(self.vault_selected, vault_len);
+        let quar_len = self.filtered_quarantine_entries().len();
+        self.quarantine_selected = clamp_index(self.quarantine_selected, quar_len);
     }
 
     pub fn filtered_recovery_trash_items(&self) -> Vec<&TrashItem> {
@@ -6693,18 +8475,14 @@ impl AppState {
             }
             DestinationCheck::Separate => {
                 let title = tr(self.language, "recovery.confirm.export_title").to_string();
-                let message = match self.language {
-                    Language::En => format!(
-                        "Export {} recovered file(s) to:\n{}",
-                        candidate_ids.len(),
-                        dest_dir.display()
-                    ),
-                    Language::Vi => format!(
-                        "Xuất {} tệp đã khôi phục tới:\n{}",
-                        candidate_ids.len(),
-                        dest_dir.display()
-                    ),
-                };
+                let count = candidate_ids.len();
+                let dest_display = dest_dir.display();
+                let message = tr_pick(
+                    self.language,
+                    &format!("Export {count} recovered file(s) to:\n{dest_display}"),
+                    &format!("Xuất {count} tệp đã khôi phục tới:\n{dest_display}"),
+                )
+                .to_string();
                 self.confirm_modal = Some(ConfirmModal {
                     title,
                     message,
@@ -7081,7 +8859,20 @@ pub fn take_post_event_commands(state: &mut AppState) -> Vec<CoreCommand> {
         cmds.push(CoreCommand::SampleResources);
         cmds.push(CoreCommand::GetSpaceReclaimedAnalytics { days: 30 });
     }
+    if let Some(retry_cmd) = state.locksmith_retry_command.take() {
+        cmds.push(retry_cmd);
+    }
     cmds
+}
+
+/// Parses `:443` or `port:443` filter queries into a TCP/UDP port number.
+pub fn parse_port_filter_query(raw: &str) -> Option<u16> {
+    let trimmed = raw.trim();
+    let num_str = trimmed
+        .strip_prefix(':')
+        .or_else(|| trimmed.strip_prefix("port:"))?;
+    let port = num_str.trim().parse::<u16>().ok()?;
+    (port > 0).then_some(port)
 }
 
 #[inline]
@@ -7127,6 +8918,7 @@ fn orphan_confidence_rank(conf: RemnantConfidence) -> u8 {
         RemnantConfidence::Low => 0,
         RemnantConfidence::Medium => 1,
         RemnantConfidence::High => 2,
+        RemnantConfidence::Definite => 3,
     }
 }
 
@@ -7148,18 +8940,44 @@ fn os_trace_kind_label(
     lang: Language,
 ) -> &'static str {
     use broomie_core::cleaners::privacy::OsTraceKind;
-    match (kind, lang) {
-        (OsTraceKind::RecentFilesXbel, Language::En) => "Recent Files (XBEL)",
-        (OsTraceKind::RecentFilesXbel, Language::Vi) => "Tệp gần đây (XBEL)",
-        (OsTraceKind::MacOsRecentItems, Language::En) => "macOS Recent Items",
-        (OsTraceKind::MacOsRecentItems, Language::Vi) => "Mục gần đây macOS",
-        (OsTraceKind::WindowsJumpLists, Language::En) => "Windows Jump Lists",
-        (OsTraceKind::WindowsJumpLists, Language::Vi) => "Danh sách Jump Windows",
-        (OsTraceKind::WindowsRecentDocs, Language::En) => "Windows Recent Docs",
-        (OsTraceKind::WindowsRecentDocs, Language::Vi) => "Tài liệu gần đây Windows",
-        (OsTraceKind::ShellHistoryAuditNote, Language::En) => "Shell History",
-        (OsTraceKind::ShellHistoryAuditNote, Language::Vi) => "Lịch sử Shell",
+    match kind {
+        OsTraceKind::RecentFilesXbel => tr_pick(lang, "Recent Files (XBEL)", "Tệp gần đây (XBEL)"),
+        OsTraceKind::MacOsRecentItems => tr_pick(lang, "macOS Recent Items", "Mục gần đây macOS"),
+        OsTraceKind::WindowsJumpLists => {
+            tr_pick(lang, "Windows Jump Lists", "Danh sách Jump Windows")
+        }
+        OsTraceKind::WindowsRecentDocs => {
+            tr_pick(lang, "Windows Recent Docs", "Tài liệu gần đây Windows")
+        }
+        OsTraceKind::ShellHistoryAuditNote => tr_pick(lang, "Shell History", "Lịch sử Shell"),
     }
+}
+
+fn cmp_ascii_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
+fn cmp_clean_items(
+    a: &CleanItem,
+    b: &CleanItem,
+    sort_by: CleanupSortBy,
+    desc: bool,
+) -> std::cmp::Ordering {
+    let primary = match sort_by {
+        CleanupSortBy::Size => cmp_dir(a.size_bytes.cmp(&b.size_bytes), desc),
+        CleanupSortBy::Name => cmp_dir(cmp_ascii_ci(&a.label, &b.label), desc),
+        CleanupSortBy::Risk => cmp_dir(a.risk.cmp(&b.risk), desc),
+        CleanupSortBy::Category => cmp_dir(
+            cleaner_category_rank(a.category).cmp(&cleaner_category_rank(b.category)),
+            desc,
+        ),
+    };
+    primary
+        .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+        .then_with(|| cmp_ascii_ci(&a.label, &b.label))
+        .then_with(|| a.id.cmp(&b.id))
 }
 
 pub(crate) fn sort_clean_items_by_cleanup(
@@ -7167,30 +8985,10 @@ pub(crate) fn sort_clean_items_by_cleanup(
     sort_by: CleanupSortBy,
     desc: bool,
 ) {
-    items.sort_by(|a, b| {
-        let primary = match sort_by {
-            CleanupSortBy::Size => cmp_dir(a.size_bytes.cmp(&b.size_bytes), desc),
-            CleanupSortBy::Name => cmp_dir(
-                a.label
-                    .to_ascii_lowercase()
-                    .cmp(&b.label.to_ascii_lowercase()),
-                desc,
-            ),
-            CleanupSortBy::Risk => cmp_dir(a.risk.cmp(&b.risk), desc),
-            CleanupSortBy::Category => cmp_dir(
-                cleaner_category_rank(a.category).cmp(&cleaner_category_rank(b.category)),
-                desc,
-            ),
-        };
-        primary
-            .then_with(|| b.size_bytes.cmp(&a.size_bytes))
-            .then_with(|| {
-                a.label
-                    .to_ascii_lowercase()
-                    .cmp(&b.label.to_ascii_lowercase())
-            })
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    let cmp_fn = |a: &&CleanItem, b: &&CleanItem| cmp_clean_items(a, b, sort_by, desc);
+    if !items.is_sorted_by(|a, b| cmp_fn(a, b) != std::cmp::Ordering::Greater) {
+        items.sort_unstable_by(cmp_fn);
+    }
 }
 
 impl AppState {
@@ -7673,4 +9471,32 @@ fn recompute_disk_dir_totals(node: &mut DiskTreeNode) {
             .then_with(|| b.apparent_bytes.cmp(&a.apparent_bytes))
             .then_with(|| a.name.cmp(&b.name))
     });
+}
+
+fn clone_disk_node_apparent_basis(node: &DiskTreeNode, remaining_depth: usize) -> DiskTreeNode {
+    let mut children = if remaining_depth == 0 {
+        Vec::new()
+    } else {
+        node.children
+            .iter()
+            .map(|c| clone_disk_node_apparent_basis(c, remaining_depth - 1))
+            .collect::<Vec<_>>()
+    };
+    children.sort_by(|a, b| {
+        b.size_bytes
+            .cmp(&a.size_bytes)
+            .then_with(|| b.apparent_bytes.cmp(&a.apparent_bytes))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    DiskTreeNode {
+        name: node.name.clone(),
+        path: node.path.clone(),
+        size_bytes: node.apparent_bytes,
+        apparent_bytes: node.apparent_bytes,
+        is_dir: node.is_dir,
+        file_count: node.file_count,
+        dir_count: node.dir_count,
+        modified_at: node.modified_at,
+        children,
+    }
 }

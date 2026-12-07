@@ -3,28 +3,31 @@
 //! Actionable Duplicate MCP Storm Card, `last_reap` outcome card, and `Collapsible` 41-Agent
 //! Supported Catalog with live status/query filtering.
 
-use broomie_core::Language;
-use broomie_core::monitor::{AgentRole, AgentState, DuplicateMcpAlert, ReapAction, ReapReport};
-use broomie_core::{
-    ResolvedSupportedAgent, SupportedAgentCapability, SupportedAgentLiveStatus,
-    resolve_supported_coding_agents,
+use broomie_core::analyzer::{McpBaselineStatus, McpFindingCategory, McpSecuritySeverity};
+use broomie_core::monitor::{
+    AgentRole, AgentState, DuplicateMcpAlert, McpAlertSeverity, McpViolationKind, ReapAction,
+    ReapReport,
 };
-use broomie_i18n::tr;
+use broomie_core::{
+    Language, ProposalVerifyStatus, ResolvedSupportedAgent, ScanProfile, SupportedAgentCapability,
+    SupportedAgentLiveStatus, resolve_supported_coding_agents,
+};
+use broomie_i18n::{tr, tr_args, tr_fmt, tr_pick};
 use rune::{Color, Cx, El, LineCap, LoopSpec, Shape, Tx, canvas_with, col, el, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, Collapsible, ControlSize, glyphs};
+use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, TextInput, glyphs};
 
 use crate::components::charts::thermal_load_color;
 use crate::components::inspector::{
-    InteractiveRow, apply_card_surface, bento_card, kv_row, neutral_badge, section_card,
-    status_pill, unified_empty_state,
+    HubTabItem, InteractiveRow, apply_card_surface, bento_card, hub_tabs_bar_with_badges, kv_row,
+    neutral_badge, section_card, status_pill, unified_empty_state,
 };
 use crate::components::skeleton::skeleton_table_rows;
 use crate::state::{
-    FlatAgentRow, GuiAction, GuiListKind, GuiState, format_agent_role, format_agent_state,
-    format_bytes,
+    AgentsSubView, FlatAgentRow, GuiAction, GuiListKind, GuiState, format_agent_role,
+    format_agent_state, format_bytes,
 };
 use crate::theme::BroomieTheme;
-use crate::views::pagination_bar;
+use crate::views::{pagination_bar, pagination_bar_with_page_size};
 use crate::widgets::GuiHost;
 
 fn localized_agent_role(lang: Language, role: AgentRole) -> &'static str {
@@ -71,7 +74,7 @@ fn role_badge_el(theme: &BroomieTheme, lang: Language, role: AgentRole) -> Optio
     }
 }
 
-/// Renders the Coding Agents 2.0 view.
+/// Renders the Coding Agents 2.0 view (AI Command Center 2.0).
 pub fn render<S: GuiHost>(
     _host: &S,
     state: &GuiState,
@@ -80,13 +83,98 @@ pub fn render<S: GuiHost>(
     _layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
+    let k = &theme.kit;
     let lang = state.active_lang();
     let reduced_motion = cx.is_reduced_motion();
+
+    let sec_findings = state
+        .mcp_security
+        .as_ref()
+        .map(|r| r.findings.len() + r.toxic_flows.len())
+        .unwrap_or(0);
+    let fw_alerts = state
+        .mcp_firewall
+        .as_ref()
+        .map(|r| r.alerts.len())
+        .unwrap_or(0);
+
+    let tab_items: Vec<HubTabItem<'_>> = AgentsSubView::ALL
+        .iter()
+        .map(|&sv| {
+            let mut item = HubTabItem::new(
+                tr(lang, sv.i18n_key()),
+                state.agents_subview == sv,
+                GuiAction::SetAgentsSubView(sv),
+            );
+            match sv {
+                AgentsSubView::McpSecurity if sec_findings > 0 => {
+                    item = item
+                        .badge(sec_findings.to_string())
+                        .badge_color(k.c.danger.fg);
+                }
+                AgentsSubView::FlightRecorder if fw_alerts > 0 => {
+                    item = item
+                        .badge(fw_alerts.to_string())
+                        .badge_color(k.c.warning.fg);
+                }
+                _ => {}
+            }
+            item
+        })
+        .collect();
+
+    let catalog_btn = Button::new(tr(lang, "agents.supported_catalog_btn"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::OpenSupportedAgentsCatalog);
+        })
+        .build(k)
+        .key("agents-supported-catalog-btn");
+
+    let top_bar = hub_tabs_bar_with_badges(
+        theme,
+        "agents-tabs",
+        &tab_items,
+        Some(catalog_btn),
+        reduced_motion,
+        dispatch,
+    );
+
+    let body = match state.agents_subview {
+        AgentsSubView::LiveTree => {
+            render_live_tree_subview(state, theme, lang, reduced_motion, dispatch)
+        }
+        AgentsSubView::UsageCost => render_usage_cost_subview(state, theme, lang, dispatch),
+        AgentsSubView::McpSecurity => render_mcp_security_subview(state, theme, lang, dispatch),
+        AgentsSubView::FlightRecorder => {
+            render_flight_recorder_subview(state, theme, lang, dispatch)
+        }
+        AgentsSubView::Proposals => render_proposals_subview(state, theme, lang, dispatch),
+    };
+
+    col()
+        .key("view-agents")
+        .w_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .gap(12.0)
+        .child(top_bar)
+        .child(body)
+}
+
+fn render_live_tree_subview<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    reduced_motion: bool,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
     let toolbar = render_summary_toolbar(state, theme, lang, dispatch);
     let tree_list = render_agent_tree_list(state, theme, lang, reduced_motion, dispatch);
 
     let mut out = col()
-        .key("view-agents")
+        .key("agents-subview-live-tree")
         .w_full()
         .min_w(0.0)
         .min_h(0.0)
@@ -109,10 +197,7 @@ pub fn render<S: GuiHost>(
         theme,
         "agents-tree-card",
         tr(lang, "agents.title"),
-        Some(match lang {
-            Language::En => "Select any coding agent session to inspect PID, Git branch, ports, and safe reap controls in the Inspector.".to_string(),
-            Language::Vi => "Chọn một phiên coding agent để xem PID, nhánh Git, cổng và thao tác dọn an toàn trong bảng Chi tiết bên phải.".to_string(),
-        }),
+        Some(tr(lang, "gui.agents.select_any_coding_agent_session").to_string()),
         None,
         None,
         vec![],
@@ -122,10 +207,6 @@ pub fn render<S: GuiHost>(
     if let Some(report) = &state.last_reap {
         out = out.child(render_last_reap_card(theme, lang, report));
     }
-
-    out = out.child(render_supported_agents_section(
-        state, theme, lang, dispatch,
-    ));
 
     out
 }
@@ -146,12 +227,14 @@ fn render_duplicate_mcp_storm_card<S: GuiHost>(
     let mut header_actions = vec![
         status_pill(
             theme,
-            match lang {
-                Language::En => format!("{} storm(s) · {total_instances} proc", alerts.len()),
-                Language::Vi => {
-                    format!("{} cụm trùng · {total_instances} tiến trình", alerts.len())
-                }
-            },
+            tr_fmt(
+                lang,
+                "gui.agents.storm_s_proc",
+                &[
+                    ("0", &alerts.len().to_string()),
+                    ("total_instances", &total_instances.to_string()),
+                ],
+            ),
             k.c.danger.fg,
             k.c.danger.bg,
             k.c.danger.border,
@@ -167,35 +250,25 @@ fn render_duplicate_mcp_storm_card<S: GuiHost>(
 
     if orphan_count > 0 {
         header_actions.push(
-            Button::new(match lang {
-                Language::En => "Reap Orphans",
-                Language::Vi => "Dọn mồ côi",
-            })
-            .variant(ButtonVariant::Danger)
-            .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(
-                    s,
-                    tx,
-                    GuiAction::RequestReapAgents {
-                        action: ReapAction::ReapAllOrphans { force: false },
-                        dry_run: false,
-                    },
-                );
-            })
-            .build(k)
-            .key("agents-mcp-storm-reap-orphans-btn"),
+            Button::new(tr(lang, "gui.agents.reap_orphans"))
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::RequestReapAgents {
+                            action: ReapAction::ReapAllOrphans { force: false },
+                            dry_run: false,
+                        },
+                    );
+                })
+                .build(k)
+                .key("agents-mcp-storm-reap-orphans-btn"),
         );
     }
 
-    let guidance = match lang {
-        Language::En => {
-            "Multiple duplicate MCP server processes are running concurrently and consuming memory. Inspect or gracefully stop redundant instances while keeping your active session intact."
-        }
-        Language::Vi => {
-            "Nhiều tiến trình MCP server trùng lặp đang chạy song song và chiếm bộ nhớ. Hãy kiểm tra hoặc dừng mềm các bản dư thừa mà vẫn giữ phiên làm việc hiện tại."
-        }
-    };
+    let guidance = tr(lang, "gui.agents.multiple_duplicate_mcp_server_process");
 
     let mut rows_col = col().w_full().min_w(0.0).gap(8.0).child(
         text(guidance)
@@ -221,24 +294,22 @@ fn render_duplicate_mcp_storm_card<S: GuiHost>(
         let mut action_btns = row().gap(6.0).center_y().flex_wrap();
         if let Some(&first_pid) = alert.pids.first() {
             action_btns = action_btns.child(
-                Button::new(match lang {
-                    Language::En => "Inspect",
-                    Language::Vi => "Xem",
-                })
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SelectAgentPid(Some(first_pid)));
-                })
-                .build(k)
-                .key(format!("agents-mcp-storm-inspect-{idx}")),
+                Button::new(tr(lang, "gui.agents.inspect"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Mini)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SelectAgentPid(Some(first_pid)));
+                    })
+                    .build(k)
+                    .key(format!("agents-mcp-storm-inspect-{idx}")),
             );
             if alert.pids.len() > 1 {
                 action_btns = action_btns.child(
-                    Button::new(match lang {
-                        Language::En => format!("Stop PID {first_pid}"),
-                        Language::Vi => format!("Dừng PID {first_pid}"),
-                    })
+                    Button::new(tr_fmt(
+                        lang,
+                        "gui.agents.stop_pid",
+                        &[("first_pid", &first_pid.to_string())],
+                    ))
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Mini)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -276,10 +347,11 @@ fn render_duplicate_mcp_storm_card<S: GuiHost>(
                     )
                     .child(status_pill(
                         theme,
-                        match lang {
-                            Language::En => format!("{} instances", alert.pids.len()),
-                            Language::Vi => format!("{} phiên bản", alert.pids.len()),
-                        },
+                        tr_args(
+                            lang,
+                            "gui.agents.instances",
+                            &[&alert.pids.len().to_string()],
+                        ),
                         k.c.danger.fg,
                         k.c.danger.bg,
                         k.c.danger.border,
@@ -287,10 +359,11 @@ fn render_duplicate_mcp_storm_card<S: GuiHost>(
                     .child(neutral_badge(theme, format_bytes(alert.total_rss_bytes))),
             )
             .child(
-                text(match lang {
-                    Language::En => format!("Harnesses: [{harness_list}] · PIDs: [{pid_list}]"),
-                    Language::Vi => format!("Nền tảng: [{harness_list}] · PID: [{pid_list}]"),
-                })
+                text(tr_fmt(
+                    lang,
+                    "gui.agents.harnesses_pids",
+                    &[("harness_list", &harness_list), ("pid_list", &pid_list)],
+                ))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -518,6 +591,7 @@ fn render_agent_tree_list<S: GuiHost>(
     if state.agents.is_none() && (state.busy || state.active_slot_count > 0) {
         return table_col.child(skeleton_table_rows(
             theme,
+            lang,
             "agents-loading-skeleton",
             4,
             reduced_motion,
@@ -746,15 +820,9 @@ fn render_agent_row<S: GuiHost>(
 
     // Hover quick-reap action
     let quick_reap_label = if r.state != AgentState::Active {
-        match lang {
-            Language::En => "Reap",
-            Language::Vi => "Dọn",
-        }
+        tr(lang, "gui.agents.reap")
     } else {
-        match lang {
-            Language::En => "Stop",
-            Language::Vi => "Dừng",
-        }
+        tr(lang, "gui.agents.stop")
     };
     let quick_reap_btn = Button::new(quick_reap_label)
         .variant(if r.state != AgentState::Active {
@@ -867,7 +935,7 @@ fn format_pid_list(pids: &[u32]) -> String {
     }
 }
 
-fn render_supported_agents_section<S: GuiHost>(
+pub(crate) fn render_supported_agents_catalog_card<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
@@ -976,10 +1044,7 @@ fn render_supported_agents_section<S: GuiHost>(
     let filter_chips = [
         (
             "",
-            match lang {
-                Language::En => format!("All ({})", dir.total_supported),
-                Language::Vi => format!("Tất cả ({})", dir.total_supported),
-            },
+            tr_args(lang, "gui.agents.all", &[&dir.total_supported.to_string()]),
             "agents-catalog-filter-all",
         ),
         (
@@ -1043,16 +1108,14 @@ fn render_supported_agents_section<S: GuiHost>(
 
     if !cat_filter.is_empty() || !global_query.is_empty() {
         filter_bar = filter_bar.child(
-            text(match lang {
-                Language::En => {
-                    format!("Showing {} / {}", visible_agents.len(), dir.total_supported)
-                }
-                Language::Vi => format!(
-                    "Hiển thị {} / {}",
-                    visible_agents.len(),
-                    dir.total_supported
-                ),
-            })
+            text(tr_args(
+                lang,
+                "gui.agents.showing",
+                &[
+                    &visible_agents.len().to_string(),
+                    &dir.total_supported.to_string(),
+                ],
+            ))
             .font(theme.ty_mono_num)
             .color(k.c.text_muted),
         );
@@ -1068,16 +1131,13 @@ fn render_supported_agents_section<S: GuiHost>(
             tr(lang, "agents.supported.no_match"),
             if !cat_filter.is_empty() {
                 Some(
-                    Button::new(match lang {
-                        Language::En => "Reset Filter",
-                        Language::Vi => "Xóa bộ lọc",
-                    })
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::SetAgentsCatalogFilter(String::new()));
-                    })
-                    .build(k),
+                    Button::new(tr(lang, "gui.agents.reset_filter"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetAgentsCatalogFilter(String::new()));
+                        })
+                        .build(k),
                 )
             } else {
                 None
@@ -1096,40 +1156,12 @@ fn render_supported_agents_section<S: GuiHost>(
         grid
     };
 
-    let catalog_open = !state.agents_catalog_user_collapsed
-        && (state.agents_catalog_expanded || !cat_filter.is_empty() || !global_query.is_empty());
-
-    let toggle_title = if catalog_open {
-        match lang {
-            Language::En => format!("Hide catalog ({} agents)", dir.total_supported),
-            Language::Vi => format!("Thu gọn danh mục ({} agent)", dir.total_supported),
-        }
-    } else {
-        match lang {
-            Language::En => format!("Browse all {} supported coding agents", dir.total_supported),
-            Language::Vi => format!(
-                "Xem tất cả {} coding agent được hỗ trợ",
-                dir.total_supported
-            ),
-        }
-    };
-
-    let collapsible = Collapsible::new(toggle_title, catalog_open)
-        .arrow_always()
-        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::ToggleAgentsCatalogExpanded);
-        })
-        .child(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .pt(8.0)
-                .gap(10.0)
-                .child(filter_bar)
-                .child(grid_body),
-        )
-        .build(k)
-        .key("agents-supported-collapsible");
+    let catalog_content = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .child(filter_bar)
+        .child(grid_body);
 
     bento_card(
         theme,
@@ -1139,7 +1171,1276 @@ fn render_supported_agents_section<S: GuiHost>(
         None,
         None,
         header_actions,
-        collapsible,
+        catalog_content,
+    )
+}
+
+fn render_usage_cost_subview<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let scan_btn = Button::new(tr(lang, "agent_usage.scan_btn"))
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                GuiAction::ScanAgentUsage {
+                    persist_offsets: true,
+                },
+            );
+        })
+        .build(k)
+        .key("agents-usage-scan-btn");
+
+    let mut out = col()
+        .key("agents-subview-usage-cost")
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0);
+
+    let Some(rep) = &state.agent_usage else {
+        return out.child(bento_card(
+            theme,
+            "agents-usage-cost-card",
+            tr(lang, "agent_usage.title"),
+            None,
+            Some(theme.chart_palette[0]),
+            None,
+            vec![scan_btn],
+            unified_empty_state(
+                theme,
+                "agents-usage-empty",
+                &glyphs::FILE_CODE,
+                Some(k.c.text_muted),
+                tr(lang, "agent_usage.title"),
+                tr(lang, "agent_usage.empty"),
+                None,
+            ),
+        ));
+    };
+
+    let summary_body = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .child(neutral_badge(
+                    theme,
+                    format!(
+                        "{}: {}",
+                        tr(lang, "agent_usage.total_tokens"),
+                        rep.totals.total_tokens
+                    ),
+                ))
+                .child(neutral_badge(
+                    theme,
+                    format!(
+                        "{}: {}",
+                        tr(lang, "agent_usage.input_tokens"),
+                        rep.totals.input_tokens
+                    ),
+                ))
+                .child(neutral_badge(
+                    theme,
+                    format!(
+                        "{}: {}",
+                        tr(lang, "agent_usage.output_tokens"),
+                        rep.totals.output_tokens
+                    ),
+                ))
+                .child(neutral_badge(
+                    theme,
+                    format!(
+                        "{}: {}",
+                        tr(lang, "agent_usage.cache_create_tokens"),
+                        rep.totals.cache_create_tokens
+                    ),
+                ))
+                .child(neutral_badge(
+                    theme,
+                    format!(
+                        "{}: {}",
+                        tr(lang, "agent_usage.cache_read_tokens"),
+                        rep.totals.cache_read_tokens
+                    ),
+                )),
+        )
+        .child(kv_row(
+            theme,
+            tr(lang, "agent_usage.estimated_usd"),
+            format!("${:.4}", rep.totals.estimated_usd),
+            true,
+        ))
+        .child(kv_row(
+            theme,
+            tr(lang, "agent_usage.cache_hit_pct"),
+            format!("{:.1}%", rep.totals.prompt_cache_hit_ratio_pct),
+            true,
+        ));
+
+    out = out.child(bento_card(
+        theme,
+        "agents-usage-cost-card",
+        tr(lang, "agent_usage.title"),
+        None,
+        Some(theme.chart_palette[0]),
+        None,
+        vec![scan_btn],
+        summary_body,
+    ));
+
+    let rolling_body = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(kv_row(
+            theme,
+            tr(lang, "agent_usage.widget_rolling_5h"),
+            format!(
+                "${:.2} ({} tok)",
+                rep.rolling_window.window_usd, rep.rolling_window.window_tokens
+            ),
+            true,
+        ))
+        .child(kv_row(
+            theme,
+            tr(lang, "agent_usage.burn_rate_usd_hr"),
+            format!("${:.2}/hr", rep.rolling_window.burn_rate_usd_per_hour),
+            true,
+        ))
+        .child(kv_row(
+            theme,
+            tr(lang, "agent_usage.burn_rate_tok_min"),
+            format!("{:.0} tok/min", rep.rolling_window.burn_rate_tokens_per_min),
+            true,
+        ))
+        .child(kv_row(
+            theme,
+            tr(lang, "agent_usage.eta_limit"),
+            rep.rolling_window
+                .estimated_minutes_to_limit
+                .map(|m| format!("{m} min"))
+                .unwrap_or_else(|| "—".to_string()),
+            true,
+        ))
+        .child(kv_row(
+            theme,
+            tr(lang, "agent_usage.window_reset"),
+            rep.rolling_window
+                .window_reset_at
+                .map(|t| t.format("%H:%M UTC").to_string())
+                .unwrap_or_else(|| "—".to_string()),
+            true,
+        ));
+
+    out = out.child(bento_card(
+        theme,
+        "agents-usage-rolling-5h-card",
+        tr(lang, "agent_usage.rolling_window_title"),
+        None,
+        Some(k.c.info.fg),
+        None,
+        vec![],
+        rolling_body,
+    ));
+
+    if !rep.mcp_bloat_alerts.is_empty() {
+        let mut bloat_col = col().w_full().min_w(0.0).gap(6.0);
+        for (idx, alert) in rep.mcp_bloat_alerts.iter().take(12).enumerate() {
+            bloat_col = bloat_col.child(
+                row()
+                    .key(format!("agents-usage-bloat-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(8.0)
+                    .gap(8.0)
+                    .radius(k.radius.sm)
+                    .fill(k.c.warning.bg)
+                    .border(1.0, k.c.warning.border)
+                    .child(status_pill(
+                        theme,
+                        &alert.harness_id,
+                        k.c.warning.fg,
+                        k.c.layer_01,
+                        k.c.warning.border,
+                    ))
+                    .child(
+                        text(&alert.reason)
+                            .font(k.ty.small)
+                            .color(k.c.text_base)
+                            .wrap()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(
+                        text(format!("{} tok", alert.context_tokens))
+                            .font(theme.ty_mono_num)
+                            .color(k.c.warning.fg),
+                    ),
+            );
+        }
+        out = out.child(bento_card(
+            theme,
+            "agents-usage-mcp-bloat-card",
+            tr(lang, "agent_usage.mcp_bloat_title"),
+            Some(tr(lang, "agent_usage.mcp_bloat_desc").to_string()),
+            Some(k.c.warning.fg),
+            None,
+            vec![],
+            bloat_col,
+        ));
+    }
+
+    let mut harness_col = col().w_full().min_w(0.0).gap(4.0);
+    for h in rep.by_harness.iter().take(12) {
+        harness_col = harness_col.child(kv_row(
+            theme,
+            &h.harness_id,
+            format!(
+                "${:.2} · {} tok · {} files",
+                h.totals.estimated_usd, h.totals.total_tokens, h.file_count
+            ),
+            true,
+        ));
+    }
+    if rep.by_harness.is_empty() {
+        harness_col = harness_col.child(text("—").font(k.ty.small).color(k.c.text_muted));
+    }
+
+    let mut project_col = col().w_full().min_w(0.0).gap(4.0);
+    for p in rep.by_project.iter().take(10) {
+        project_col = project_col.child(kv_row(
+            theme,
+            &p.project_path,
+            format!("${:.2} ({})", p.totals.estimated_usd, p.harness_id),
+            true,
+        ));
+    }
+    if rep.by_project.is_empty() {
+        project_col = project_col.child(text("—").font(k.ty.small).color(k.c.text_muted));
+    }
+
+    let mut day_col = col().w_full().min_w(0.0).gap(4.0);
+    for d in rep.by_day.iter().take(14) {
+        day_col = day_col.child(kv_row(
+            theme,
+            &d.day,
+            format!(
+                "${:.2} · {} tok",
+                d.totals.estimated_usd, d.totals.total_tokens
+            ),
+            true,
+        ));
+    }
+    if rep.by_day.is_empty() {
+        day_col = day_col.child(text("—").font(k.ty.small).color(k.c.text_muted));
+    }
+
+    out = out
+        .child(bento_card(
+            theme,
+            "agents-usage-by-harness-card",
+            tr(lang, "agent_usage.by_harness"),
+            None,
+            None,
+            None,
+            vec![],
+            harness_col,
+        ))
+        .child(bento_card(
+            theme,
+            "agents-usage-by-project-card",
+            tr(lang, "agent_usage.by_project"),
+            None,
+            None,
+            None,
+            vec![],
+            project_col,
+        ))
+        .child(bento_card(
+            theme,
+            "agents-usage-by-day-card",
+            tr(lang, "agent_usage.by_day"),
+            None,
+            None,
+            None,
+            vec![],
+            day_col,
+        ));
+
+    if rep.unpriced_model_count > 0 {
+        out = out.child(neutral_badge(
+            theme,
+            format!(
+                "{}: {}",
+                tr(lang, "agent_usage.unpriced_models"),
+                rep.unpriced_model_count
+            ),
+        ));
+    }
+
+    out
+}
+
+fn render_mcp_security_subview<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let probe_live = state.mcp_probe_live;
+    let audit_btn = Button::new(tr(lang, "mcp_sec.audit_btn"))
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                GuiAction::AuditMcpSecurity {
+                    probe_live_schemas: s.gui().mcp_probe_live,
+                },
+            );
+        })
+        .build(k)
+        .key("agents-mcp-audit-btn");
+
+    let probe_toggle = Checkbox::new(probe_live)
+        .label(tr(lang, "mcp_sec.probe_live_toggle"))
+        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ToggleMcpProbeLive);
+        })
+        .build(k)
+        .key("agents-mcp-probe-live-toggle");
+
+    let mut out = col()
+        .key("agents-subview-mcp-security")
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0);
+
+    let Some(rep) = &state.mcp_security else {
+        return out.child(bento_card(
+            theme,
+            "agents-mcp-security-card",
+            tr(lang, "mcp_sec.title"),
+            None,
+            Some(k.c.warning.fg),
+            None,
+            vec![probe_toggle, audit_btn],
+            unified_empty_state(
+                theme,
+                "agents-mcp-empty",
+                &glyphs::LOCK,
+                Some(k.c.text_muted),
+                tr(lang, "mcp_sec.title"),
+                tr(lang, "mcp_sec.empty"),
+                None,
+            ),
+        ));
+    };
+
+    let mut servers_col = col().w_full().min_w(0.0).gap(8.0);
+    for (idx, srv) in rep.servers.iter().enumerate() {
+        let (status_lbl, status_role) = match srv.baseline_status {
+            McpBaselineStatus::PinnedMatch => (tr(lang, "mcp_sec.baseline_pinned"), k.c.success),
+            McpBaselineStatus::Drifted => (tr(lang, "mcp_sec.rug_pull_badge"), k.c.danger),
+            McpBaselineStatus::Unpinned => (tr(lang, "mcp_sec.baseline_unpinned"), k.c.warning),
+        };
+        let srv_id = srv.server_id.clone();
+        let mut srv_actions = row().gap(6.0).center_y().flex_wrap().child(
+            Button::new(tr(lang, "mcp_sec.pin_approve_btn"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::PinMcpBaseline {
+                            server_id: srv_id.clone(),
+                            approve: true,
+                        },
+                    );
+                })
+                .build(k)
+                .key(format!("agents-mcp-pin-{idx}")),
+        );
+
+        for (kidx, env_var) in srv.plaintext_secret_keys.iter().enumerate() {
+            let cfg_p = srv.config_path.clone();
+            let s_name = srv.server_name.clone();
+            let e_var = env_var.clone();
+            srv_actions = srv_actions.child(
+                Button::new(format!(
+                    "{} ({env_var})",
+                    tr(lang, "mcp_sec.keychain_migrate_btn")
+                ))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::MigrateMcpSecret {
+                            config_path: cfg_p.clone(),
+                            server_name: s_name.clone(),
+                            env_var: e_var.clone(),
+                            dry_run: false,
+                        },
+                    );
+                })
+                .build(k)
+                .key(format!("agents-mcp-migrate-{idx}-{kidx}")),
+            );
+        }
+
+        servers_col = servers_col.child(
+            col()
+                .key(format!("agents-mcp-server-{idx}"))
+                .w_full()
+                .min_w(0.0)
+                .padding(10.0)
+                .gap(6.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .border(1.0, status_role.border)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .center_y()
+                        .flex_wrap()
+                        .child(
+                            text(format!("{} ({})", srv.server_name, srv.harness_source))
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base),
+                        )
+                        .child(status_pill(
+                            theme,
+                            status_lbl,
+                            status_role.fg,
+                            status_role.bg,
+                            status_role.border,
+                        ))
+                        .child(spacer())
+                        .child(srv_actions),
+                )
+                .child(kv_row(
+                    theme,
+                    tr(lang, "mcp_sec.entrypoint_blake3"),
+                    &srv.entrypoint_blake3,
+                    true,
+                ))
+                .child(kv_row(
+                    theme,
+                    tr(lang, "mcp_sec.schema_blake3"),
+                    srv.schema_blake3.as_deref().unwrap_or("—"),
+                    true,
+                ))
+                .child(kv_row(
+                    theme,
+                    tr(lang, "mcp_sec.lockfile_blake3"),
+                    srv.lockfile_blake3.as_deref().unwrap_or("—"),
+                    true,
+                )),
+        );
+    }
+    if rep.servers.is_empty() {
+        servers_col = servers_col.child(
+            text(tr(lang, "mcp_sec.empty"))
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+    }
+
+    servers_col = servers_col.child(
+        text(tr(lang, "mcp_sec.secret_run_note"))
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full(),
+    );
+
+    out = out.child(bento_card(
+        theme,
+        "agents-mcp-security-card",
+        tr(lang, "mcp_sec.title"),
+        Some(tr(lang, "mcp_sec.rug_pull_title").to_string()),
+        Some(k.c.warning.fg),
+        None,
+        vec![probe_toggle, audit_btn],
+        servers_col,
+    ));
+
+    if !rep.findings.is_empty() {
+        let (f_start, f_end, f_pager) = pagination_bar_with_page_size(
+            theme,
+            "agents-mcp-findings",
+            GuiListKind::AgentsMcpFindings,
+            rep.findings.len(),
+            20,
+            state,
+            dispatch,
+        );
+        let mut f_col = col().w_full().min_w(0.0).gap(6.0);
+        for (idx, f) in rep.findings[f_start..f_end].iter().enumerate() {
+            let sev_role = match f.severity {
+                McpSecuritySeverity::Critical | McpSecuritySeverity::High => k.c.danger,
+                McpSecuritySeverity::Medium => k.c.warning,
+                McpSecuritySeverity::Low => k.c.info,
+            };
+            let cat_lbl = match f.category {
+                McpFindingCategory::UnicodeSteganography => tr(lang, "mcp_sec.unicode_bidi_badge"),
+                McpFindingCategory::SkillPoisoning | McpFindingCategory::ToolPoisoning => {
+                    tr(lang, "mcp_sec.prompt_injection_badge")
+                }
+                McpFindingCategory::RugPullDrift => tr(lang, "mcp_sec.rug_pull_badge"),
+                McpFindingCategory::UnpinnedDynamicLauncher => {
+                    tr(lang, "mcp_sec.unpinned_launcher_badge")
+                }
+                _ => tr(lang, "mcp_sec.poisoning_title"),
+            };
+            f_col = f_col.child(
+                col()
+                    .key(format!("agents-mcp-finding-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(8.0)
+                    .gap(4.0)
+                    .radius(k.radius.sm)
+                    .fill(sev_role.bg)
+                    .border(1.0, sev_role.border)
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .center_y()
+                            .flex_wrap()
+                            .child(status_pill(
+                                theme,
+                                cat_lbl,
+                                sev_role.fg,
+                                k.c.layer_01,
+                                sev_role.border,
+                            ))
+                            .child(neutral_badge(theme, &f.rule_id))
+                            .child(
+                                text(f.path.display().to_string())
+                                    .font(theme.ty_mono_path)
+                                    .color(k.c.text_muted)
+                                    .truncate()
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                            ),
+                    )
+                    .child(
+                        text(&f.detail)
+                            .font(k.ty.small)
+                            .color(k.c.text_base)
+                            .wrap()
+                            .w_full(),
+                    ),
+            );
+        }
+        if let Some(pager_el) = f_pager {
+            f_col = f_col.child(pager_el);
+        }
+        out = out.child(bento_card(
+            theme,
+            "agents-mcp-poisoning-card",
+            tr(lang, "mcp_sec.poisoning_title"),
+            Some(tr(lang, "mcp_sec.skill_scanner_title").to_string()),
+            Some(k.c.danger.fg),
+            None,
+            vec![],
+            f_col,
+        ));
+    }
+
+    if !rep.toxic_flows.is_empty() {
+        let mut t_col = col().w_full().min_w(0.0).gap(6.0);
+        for (idx, tf) in rep.toxic_flows.iter().enumerate() {
+            t_col = t_col.child(
+                col()
+                    .key(format!("agents-mcp-toxic-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(8.0)
+                    .gap(6.0)
+                    .radius(k.radius.sm)
+                    .fill(k.c.danger.bg)
+                    .border(1.0, k.c.danger.border)
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .flex_wrap()
+                            .child(status_pill(
+                                theme,
+                                tr(lang, "mcp_sec.toxic_alert_badge"),
+                                k.c.danger.fg,
+                                k.c.layer_01,
+                                k.c.danger.border,
+                            ))
+                            .child(neutral_badge(
+                                theme,
+                                format!(
+                                    "{}: {}",
+                                    tr(lang, "mcp_sec.toxic_untrusted_input"),
+                                    tf.untrusted_servers.join(", ")
+                                ),
+                            ))
+                            .child(neutral_badge(
+                                theme,
+                                format!(
+                                    "{}: {}",
+                                    tr(lang, "mcp_sec.toxic_sensitive_read"),
+                                    tf.sensitive_read_servers.join(", ")
+                                ),
+                            ))
+                            .child(neutral_badge(
+                                theme,
+                                format!(
+                                    "{}: {}",
+                                    tr(lang, "mcp_sec.toxic_dangerous_sink"),
+                                    tf.dangerous_sink_servers.join(", ")
+                                ),
+                            )),
+                    )
+                    .child(
+                        text(&tf.attack_chain_summary)
+                            .font(k.ty.small)
+                            .color(k.c.text_base)
+                            .wrap()
+                            .w_full(),
+                    ),
+            );
+        }
+        out = out.child(bento_card(
+            theme,
+            "agents-mcp-toxic-matrix-card",
+            tr(lang, "mcp_sec.toxic_matrix_title"),
+            None,
+            Some(k.c.danger.fg),
+            None,
+            vec![],
+            t_col,
+        ));
+    }
+
+    // Secret hygiene CEL & verify_live controls
+    let verify_live_cb = Checkbox::new(state.secret_verify_live)
+        .label(tr(lang, "mcp_sec.verify_live_opt_in"))
+        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ToggleSecretVerifyLive);
+        })
+        .build(k)
+        .key("agents-secret-verify-live-toggle");
+
+    let run_cel_btn = Button::new(tr(lang, "mcp_sec.audit_btn"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Mini)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::AuditSecretHygieneAdvanced);
+        })
+        .build(k)
+        .key("agents-secret-cel-run-btn");
+
+    out.child(bento_card(
+        theme,
+        "agents-secret-cel-card",
+        tr(lang, "mcp_sec.cel_filter_placeholder"),
+        None,
+        None,
+        None,
+        vec![verify_live_cb, run_cel_btn],
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .child(
+                Button::new(tr(lang, "upgrade.filter_all"))
+                    .variant(if state.secret_cel_filter.is_none() {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Mini)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SetSecretCelFilter(None));
+                    })
+                    .build(k),
+            )
+            .child(
+                Button::new("severity == 'high'")
+                    .variant(
+                        if state.secret_cel_filter.as_deref() == Some("severity == 'high'") {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Outline
+                        },
+                    )
+                    .control_size(ControlSize::Mini)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::SetSecretCelFilter(Some("severity == 'high'".to_string())),
+                        );
+                    })
+                    .build(k),
+            ),
+    ))
+}
+
+fn render_flight_recorder_subview<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let rec_toggle = Checkbox::new(state.config.agent_flight_recorder_enabled)
+        .label(tr(lang, "flight.recorder_enabled"))
+        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ToggleAgentFlightRecorderEnabled);
+        })
+        .build(k)
+        .key("agents-flight-recorder-toggle");
+
+    let fw_toggle = Checkbox::new(state.config.mcp_firewall_enabled)
+        .label(tr(lang, "firewall.title"))
+        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ToggleMcpFirewallEnabled);
+        })
+        .build(k)
+        .key("agents-firewall-toggle");
+
+    let term_toggle = Checkbox::new(state.flight_terminate_on_rewind)
+        .label(tr(lang, "flight.terminate_on_rewind"))
+        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ToggleTerminateOnFlightRewind);
+        })
+        .build(k)
+        .key("agents-flight-terminate-toggle");
+
+    let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::RefreshAgentFlightSessions);
+        })
+        .build(k)
+        .key("agents-flight-refresh-btn");
+
+    let mut sessions_col = col().w_full().min_w(0.0).gap(8.0);
+    if state.flight_sessions.is_empty() {
+        sessions_col = sessions_col.child(unified_empty_state(
+            theme,
+            "agents-flight-empty",
+            &glyphs::CLOCK,
+            Some(k.c.text_muted),
+            tr(lang, "flight.title"),
+            tr(lang, "flight.empty"),
+            None,
+        ));
+    } else {
+        for (idx, sess) in state.flight_sessions.iter().enumerate() {
+            let sid = sess.session_id.clone();
+            let sid_dry = sess.session_id.clone();
+            let hid = sess.harness_id.clone();
+            let fcount = sess.checkpoint_file_count;
+
+            let status_lbl = match sess.status.as_str() {
+                "rewound" => tr(lang, "flight.status_rewound"),
+                "closed" => tr(lang, "flight.status_closed"),
+                _ => tr(lang, "flight.status_recording"),
+            };
+
+            sessions_col = sessions_col.child(
+                col()
+                    .key(format!("agents-flight-session-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(10.0)
+                    .gap(6.0)
+                    .radius(k.radius.sm)
+                    .fill(k.c.layer_02)
+                    .border(1.0, k.c.border_muted)
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .center_y()
+                            .flex_wrap()
+                            .child(
+                                text(format!("{} (PID {})", sess.harness_id, sess.pid))
+                                    .font(k.ty.ui_medium)
+                                    .color(k.c.text_base),
+                            )
+                            .child(status_pill(
+                                theme,
+                                status_lbl,
+                                k.c.info.fg,
+                                k.c.info.bg,
+                                k.c.info.border,
+                            ))
+                            .child(neutral_badge(
+                                theme,
+                                format!(
+                                    "{}: {} ({})",
+                                    tr(lang, "flight.cow_checkpoint_badge"),
+                                    sess.checkpoint_file_count,
+                                    format_bytes(sess.checkpoint_total_bytes)
+                                ),
+                            ))
+                            .child(spacer())
+                            .child(
+                                Button::new(tr(lang, "delete_mode.dry_run"))
+                                    .variant(ButtonVariant::Outline)
+                                    .control_size(ControlSize::Mini)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::DryRunRewindAgentFlightSession {
+                                                session_id: sid_dry.clone(),
+                                            },
+                                        );
+                                    })
+                                    .build(k)
+                                    .key(format!("agents-flight-dryrun-{idx}")),
+                            )
+                            .child(
+                                Button::new(tr(lang, "flight.rewind_btn"))
+                                    .variant(ButtonVariant::Danger)
+                                    .control_size(ControlSize::Mini)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::RequestRewindAgentFlightSession {
+                                                session_id: sid.clone(),
+                                                harness_id: hid.clone(),
+                                                checkpoint_file_count: fcount,
+                                            },
+                                        );
+                                    })
+                                    .build(k)
+                                    .key(format!("agents-flight-rewind-{idx}")),
+                            ),
+                    )
+                    .child(kv_row(
+                        theme,
+                        tr(lang, "flight.autonomy_flags_label"),
+                        if sess.autonomy_flags.is_empty() {
+                            "—".to_string()
+                        } else {
+                            sess.autonomy_flags.join(" ")
+                        },
+                        true,
+                    ))
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .flex_wrap()
+                            .child(neutral_badge(
+                                theme,
+                                format!(
+                                    "{}: {}",
+                                    tr(lang, "flight.blast_tokens"),
+                                    sess.total_tokens
+                                ),
+                            ))
+                            .child(neutral_badge(
+                                theme,
+                                format!(
+                                    "{}: ${:.2}",
+                                    tr(lang, "flight.blast_usd"),
+                                    sess.estimated_usd
+                                ),
+                            ))
+                            .child(neutral_badge(
+                                theme,
+                                format!(
+                                    "{}: {}",
+                                    tr(lang, "flight.blast_disk"),
+                                    format_bytes(sess.disk_written_bytes)
+                                ),
+                            ))
+                            .child(neutral_badge(
+                                theme,
+                                format!(
+                                    "{}: {}",
+                                    tr(lang, "flight.blast_sockets"),
+                                    sess.outbound_sockets
+                                ),
+                            ))
+                            .child(neutral_badge(
+                                theme,
+                                format!(
+                                    "{}: {}",
+                                    tr(lang, "flight.blast_files"),
+                                    sess.files_mutated
+                                ),
+                            )),
+                    ),
+            );
+        }
+    }
+
+    let sample_fw_btn = Button::new(tr(lang, "firewall.sample_btn"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::SampleMcpFirewall);
+        })
+        .build(k)
+        .key("agents-firewall-sample-btn");
+
+    let mut fw_col = col().w_full().min_w(0.0).gap(8.0);
+    if let Some(fw) = &state.mcp_firewall
+        && !fw.alerts.is_empty()
+    {
+        for (idx, alert) in fw.alerts.iter().enumerate() {
+            let sev_role = match alert.severity {
+                McpAlertSeverity::Critical | McpAlertSeverity::High => k.c.danger,
+                McpAlertSeverity::Medium => k.c.warning,
+            };
+            let v_lbl = match alert.violation_kind {
+                McpViolationKind::SensitiveCredentialRead => tr(lang, "firewall.cred_read_alert"),
+                McpViolationKind::UnexpectedPublicOutboundSocket => {
+                    tr(lang, "firewall.outbound_socket_alert")
+                }
+                McpViolationKind::UnexpectedShellSpawn => tr(lang, "firewall.shell_spawn_alert"),
+            };
+            let mcp_pid = alert.mcp_pid;
+            fw_col = fw_col.child(
+                row()
+                    .key(format!("agents-firewall-alert-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(10.0)
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .radius(k.radius.sm)
+                    .fill(sev_role.bg)
+                    .border(1.0, sev_role.border)
+                    .child(status_pill(
+                        theme,
+                        v_lbl,
+                        sev_role.fg,
+                        k.c.layer_01,
+                        sev_role.border,
+                    ))
+                    .child(
+                        text(format!(
+                            "{} (PID {mcp_pid}): {}",
+                            alert.server_name, alert.target
+                        ))
+                        .font(k.ty.small)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                    )
+                    .child(
+                        Button::new(tr(lang, "firewall.isolate_reap_btn"))
+                            .variant(ButtonVariant::Danger)
+                            .control_size(ControlSize::Mini)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::RequestReapAgents {
+                                        action: ReapAction::ForceTreeKill { pid: mcp_pid },
+                                        dry_run: false,
+                                    },
+                                );
+                            })
+                            .build(k)
+                            .key(format!("agents-firewall-reap-{idx}")),
+                    ),
+            );
+        }
+    } else {
+        fw_col = fw_col.child(
+            text(tr(lang, "firewall.empty"))
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+    }
+
+    col()
+        .key("agents-subview-flight-recorder")
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .child(bento_card(
+            theme,
+            "agents-flight-sessions-card",
+            tr(lang, "flight.title"),
+            Some(tr(lang, "flight.recorder_desc").to_string()),
+            Some(k.c.info.fg),
+            None,
+            vec![rec_toggle, term_toggle, refresh_btn],
+            sessions_col,
+        ))
+        .child(bento_card(
+            theme,
+            "agents-mcp-firewall-card",
+            tr(lang, "firewall.title"),
+            None,
+            Some(k.c.danger.fg),
+            None,
+            vec![fw_toggle, sample_fw_btn],
+            fw_col,
+        ))
+}
+
+fn render_proposals_subview<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let create_btn = Button::new(tr(lang, "proposal.create_btn"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                GuiAction::ProposeSignedCleanupPlan {
+                    profile: ScanProfile::Quick,
+                    summary: "GUI signed cleanup proposal".to_string(),
+                },
+            );
+        })
+        .build(k)
+        .key("agents-proposal-create-btn");
+
+    let verify_btn = Button::new(tr(lang, "proposal.verify_btn"))
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Small)
+        .disabled(state.proposal_uri_draft.trim().is_empty())
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            let draft = s.gui().proposal_uri_draft.clone();
+            dispatch(
+                s,
+                tx,
+                GuiAction::VerifySignedCleanupProposal { uri_or_hash: draft },
+            );
+        })
+        .build(k)
+        .key("agents-proposal-verify-btn");
+
+    let mut body = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            text(tr(lang, "proposal.readonly_mcp_hint"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+        )
+        .child(
+            row().w_full().min_w(0.0).gap(8.0).center_y().child(
+                el().grow(1.0).min_w(220.0).child(
+                    TextInput::new(&state.v14_edits.proposal_uri)
+                        .placeholder("broomie://proposal/<hash>")
+                        .width(None)
+                        .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.proposal_uri)
+                        .on_change(move |s: &mut S, tx: &mut Tx| {
+                            let v = s.gui().v14_edits.proposal_uri.text.clone();
+                            dispatch(s, tx, GuiAction::SetProposalUriDraft(v));
+                        })
+                        .on_submit(move |s: &mut S, tx: &mut Tx| {
+                            let v = s.gui().v14_edits.proposal_uri.text.trim().to_string();
+                            dispatch(s, tx, GuiAction::SetProposalUriDraft(v.clone()));
+                            if !v.is_empty() {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::VerifySignedCleanupProposal { uri_or_hash: v },
+                                );
+                            }
+                        })
+                        .build(k)
+                        .key("agents-proposal-uri-input"),
+                ),
+            ),
+        )
+        .child(kv_row(
+            theme,
+            tr(lang, "proposal.uri_label"),
+            if state.proposal_uri_draft.is_empty() {
+                "—".to_string()
+            } else {
+                state.proposal_uri_draft.clone()
+            },
+            true,
+        ));
+
+    if !state.signed_proposals.is_empty() {
+        let mut chips = row().w_full().min_w(0.0).gap(6.0).flex_wrap();
+        for (idx, p) in state.signed_proposals.iter().take(6).enumerate() {
+            let uri = p.uri.clone();
+            chips = chips.child(
+                Button::new(&p.uri)
+                    .variant(if state.proposal_uri_draft == p.uri {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Mini)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SetProposalUriDraft(uri.clone()));
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::VerifySignedCleanupProposal {
+                                uri_or_hash: uri.clone(),
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key(format!("agents-proposal-select-{idx}")),
+            );
+        }
+        body = body.child(chips);
+    }
+
+    if let Some(insp) = &state.verified_proposal {
+        let (mac_lbl, mac_role) = match insp.status {
+            ProposalVerifyStatus::Verified => (tr(lang, "proposal.mac_verified"), k.c.success),
+            ProposalVerifyStatus::UnsignedNoDeviceKey => {
+                (tr(lang, "proposal.mac_unverified_readonly"), k.c.warning)
+            }
+            ProposalVerifyStatus::Expired => (tr(lang, "proposal.expired_warning"), k.c.danger),
+            ProposalVerifyStatus::SignatureMismatch | ProposalVerifyStatus::HashMismatch => {
+                (tr(lang, "proposal.tampered_warning"), k.c.danger)
+            }
+        };
+        let phash = insp.proposal.proposal_hash.clone();
+        let can_apply = insp.can_apply
+            && insp.status == ProposalVerifyStatus::Verified
+            && !insp.expired
+            && insp.hard_blocked_count == 0;
+
+        body = body.child(
+            col()
+                .key("agents-proposal-verified-detail")
+                .w_full()
+                .min_w(0.0)
+                .padding(10.0)
+                .gap(6.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .border(1.0, mac_role.border)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .center_y()
+                        .flex_wrap()
+                        .child(status_pill(
+                            theme,
+                            mac_lbl,
+                            mac_role.fg,
+                            mac_role.bg,
+                            mac_role.border,
+                        ))
+                        .child(spacer())
+                        .child(
+                            Button::new(tr(lang, "proposal.dry_run_btn"))
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Mini)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::DryRunSignedProposal {
+                                            proposal_hash: phash.clone(),
+                                        },
+                                    );
+                                })
+                                .build(k)
+                                .key("agents-proposal-dryrun-btn"),
+                        )
+                        .child(
+                            Button::new(tr(lang, "proposal.approve_apply_btn"))
+                                .variant(ButtonVariant::Danger)
+                                .control_size(ControlSize::Mini)
+                                .disabled(!can_apply)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::RequestApplySignedProposal);
+                                })
+                                .build(k)
+                                .key("agents-proposal-apply-btn"),
+                        ),
+                )
+                .child(kv_row(
+                    theme,
+                    tr(lang, "proposal.signature_kind"),
+                    &insp.proposal.signature_kind,
+                    true,
+                ))
+                .child(kv_row(
+                    theme,
+                    tr(lang, "proposal.source_tool"),
+                    &insp.proposal.source_tool,
+                    false,
+                ))
+                .child(kv_row(
+                    theme,
+                    tr(lang, "proposal.expires_at"),
+                    insp.proposal
+                        .expires_at
+                        .format("%Y-%m-%d %H:%M UTC")
+                        .to_string(),
+                    true,
+                )),
+        );
+    } else if state.signed_proposals.is_empty() {
+        body = body.child(
+            text(tr(lang, "proposal.empty"))
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+    }
+
+    bento_card(
+        theme,
+        "agents-proposals-card",
+        tr(lang, "proposal.title"),
+        None,
+        Some(k.c.text_accent),
+        None,
+        vec![create_btn, verify_btn],
+        body,
     )
 }
 
@@ -1151,10 +2452,7 @@ fn matches_supported_agent_query(
     if query.is_empty() {
         return true;
     }
-    let hint = match lang {
-        Language::En => entry.agent.hint_en.as_str(),
-        Language::Vi => entry.agent.hint_vi.as_str(),
-    };
+    let hint = tr_pick(lang, &entry.agent.hint_en, &entry.agent.hint_vi);
     let category = tr(lang, entry.agent.category.i18n_key());
     let status = tr(lang, entry.status.i18n_key());
     let caps: String = entry
@@ -1225,10 +2523,7 @@ fn render_supported_agent_card(
         ),
     };
 
-    let hint = match lang {
-        Language::En => agent.hint_en.as_str(),
-        Language::Vi => agent.hint_vi.as_str(),
-    };
+    let hint = tr_pick(lang, &agent.hint_en, &agent.hint_vi);
 
     let header = row()
         .w_full()

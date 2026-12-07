@@ -934,6 +934,7 @@ fn cleaner_inspect_vs_select_sticky_dock_and_plan_verify_json() {
     state.section = GuiSection::Cleaner;
     state.cleaner_subview = CleanerSubView::CachesJunk;
     state.config.theme = ThemeKind::StudioLight;
+    state.ui_mode = broomie_gui::GuiUiMode::Power;
     let scan = sample_scan_summary_with_cloud_and_privacy();
     state.last_cleanup_plan = Some(
         build_cleanup_plan(ScanProfile::Quick, DeletionMode::Trash, scan.items.clone())
@@ -1135,6 +1136,7 @@ fn pass1_dashboard_vi_localizes_health_factors_categories_and_env_badges() {
         gpu_temp_celsius: None,
         gpu_usage_percent: None,
         top_processes: Vec::new(),
+        process_energy: Vec::new(),
     });
 
     let rt = assert_clean_layout("dashboard-vi-localized", state, (1280.0, 900.0), true, 1.0);

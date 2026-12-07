@@ -5,6 +5,7 @@
 //! and flags suspicious executable locations or command-line patterns.
 
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use broomie_platform::trust::{BinaryTrustInfo, TrustStatus, verify_binary_trust_local};
@@ -15,6 +16,85 @@ use crate::startup::parse_launch_agent_plist;
 #[cfg(target_os = "linux")]
 use crate::startup::parse_xdg_autostart_desktop;
 use crate::uninstaller::extract_plist_string;
+
+#[cfg(target_os = "linux")]
+const MAX_PERSISTENCE_TEXT_BYTES: u64 = 256 * 1024;
+#[cfg(target_os = "macos")]
+const MAX_PLIST_BYTES: u64 = 2 * 1024 * 1024;
+
+#[allow(dead_code)]
+fn read_bounded_utf8_file(path: &Path, max_bytes: u64, reject_symlink: bool) -> Option<String> {
+    let meta = if reject_symlink {
+        std::fs::symlink_metadata(path).ok()?
+    } else {
+        std::fs::metadata(path).ok()?
+    };
+    if (reject_symlink && meta.file_type().is_symlink())
+        || !meta.is_file()
+        || meta.len() > max_bytes
+    {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let cap = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn normalize_windows_service_image_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let pre = if let Some(rest) = trimmed.strip_prefix(r"\??\") {
+        rest.to_string()
+    } else if lower.starts_with(r"\systemroot\") {
+        format!(r"%SystemRoot%\{}", &trimmed[r"\systemroot\".len()..])
+    } else if lower.starts_with("system32\\") {
+        format!(r"%SystemRoot%\{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    crate::uninstaller::expand_windows_env_vars(&pre)
+}
+
+fn percent_decode_file_url_path(url: &str) -> Option<PathBuf> {
+    let rest = url
+        .strip_prefix("file://localhost")
+        .or_else(|| url.strip_prefix("file://"))?;
+    let bytes = rest.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            decoded.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let text = String::from_utf8_lossy(&decoded);
+    let trimmed = if text.len() > 1 {
+        text.trim_end_matches('/')
+    } else {
+        text.as_ref()
+    };
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
 
 /// Scope of an audited persistence mechanism.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -318,25 +398,7 @@ fn is_hidden_dotfile_path(path: &Path) -> bool {
 }
 
 fn is_suspicious_command_line(cmd: &str) -> bool {
-    let lower = cmd.to_ascii_lowercase();
-    let has_pipe_shell = (lower.contains("curl ") || lower.contains("wget "))
-        && (lower.contains("| sh")
-            || lower.contains("|sh")
-            || lower.contains("| bash")
-            || lower.contains("|bash")
-            || lower.contains("| zsh")
-            || lower.contains("|zsh"));
-
-    let has_powershell_enc = lower.contains("powershell")
-        && (lower.contains(" -enc ")
-            || lower.contains(" -encodedcommand ")
-            || lower.ends_with(" -enc")
-            || lower.contains(" -e "));
-
-    let has_base64_pipe = lower.contains("base64")
-        && (lower.contains("| sh") || lower.contains("| bash") || lower.contains("|sh"));
-
-    has_pipe_shell || has_powershell_enc || has_base64_pipe
+    crate::dropper_detect::is_shell_dropper_command(cmd)
 }
 
 fn command_references_temp_dir(cmd: &str) -> bool {
@@ -393,10 +455,30 @@ fn identify_agent_daemon_note(
         haystacks.push(cmd);
     }
 
+    let is_gnome_orca = haystacks.iter().any(|h| {
+        let l = h.to_ascii_lowercase();
+        l.contains("orca-autostart")
+            || l.contains("orca.desktop")
+            || l.contains("screen reader")
+            || l.contains("screen-reader")
+            || l.contains("at-spi")
+            || l.contains("gnome")
+            || l.split_whitespace().any(|tok| {
+                let t = tok.trim_matches(|c| c == '"' || c == '\'' || c == '=');
+                t == "/usr/bin/orca"
+                    || t == "/bin/orca"
+                    || t.strip_prefix("exec=")
+                        .is_some_and(|v| v == "/usr/bin/orca" || v == "/bin/orca")
+            })
+    });
+
     for text in haystacks {
         for token in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
             let lower = token.to_ascii_lowercase();
             for &(needle, note) in DAEMONS {
+                if needle == "orca" && is_gnome_orca {
+                    continue;
+                }
                 if lower == needle {
                     return Some(note.to_string());
                 }
@@ -429,14 +511,17 @@ pub fn extract_executable_path(command_line: &str) -> Option<PathBuf> {
         return None;
     }
 
-    let first_token = split_first_command_token(trimmed)?;
-    if (first_token == "env" || first_token == "/usr/bin/env")
-        && let Some(rest) = trimmed.strip_prefix(&first_token)
-    {
-        let mut cursor = rest.trim_start();
-        while let Some(tok) = split_first_command_token(cursor) {
-            cursor = cursor[tok.len()..].trim_start();
-            // Handle quoted advancement roughly by advancing past matching quotes if needed.
+    let normalized_service_owned = normalize_windows_service_image_path(trimmed);
+    let parse_target = if normalized_service_owned != trimmed {
+        normalized_service_owned.as_str()
+    } else {
+        trimmed
+    };
+
+    let (first_token, mut cursor) = split_first_command_token(parse_target)?;
+    if first_token == "env" || first_token == "/usr/bin/env" {
+        while let Some((tok, rest)) = split_first_command_token(cursor) {
+            cursor = rest;
             if tok.contains('=') || tok.starts_with('-') {
                 continue;
             }
@@ -447,7 +532,7 @@ pub fn extract_executable_path(command_line: &str) -> Option<PathBuf> {
     Some(PathBuf::from(first_token))
 }
 
-fn split_first_command_token(input: &str) -> Option<String> {
+fn split_first_command_token(input: &str) -> Option<(String, &str)> {
     let trimmed = input.trim_start();
     if trimmed.is_empty() {
         return None;
@@ -455,30 +540,37 @@ fn split_first_command_token(input: &str) -> Option<String> {
     if let Some(after_quote) = trimmed.strip_prefix('"') {
         let end = after_quote.find('"')?;
         let tok = after_quote[..end].trim();
-        return (!tok.is_empty()).then(|| tok.to_string());
+        return (!tok.is_empty()).then(|| (tok.to_string(), after_quote[end + 1..].trim_start()));
     }
     if let Some(after_quote) = trimmed.strip_prefix('\'') {
         let end = after_quote.find('\'')?;
         let tok = after_quote[..end].trim();
-        return (!tok.is_empty()).then(|| tok.to_string());
+        return (!tok.is_empty()).then(|| (tok.to_string(), after_quote[end + 1..].trim_start()));
     }
 
-    // Handle Windows unquoted paths containing spaces when an `.exe` / `.bat` / `.cmd` / `.dll` suffix appears.
+    // Handle Windows unquoted paths containing spaces when an executable extension appears on any drive letter.
+    let bytes = trimmed.as_bytes();
+    let has_drive_prefix = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
     let lower = trimmed.to_ascii_lowercase();
-    if (lower.starts_with("c:\\") || lower.starts_with("d:\\") || lower.starts_with('%'))
+    if (has_drive_prefix || lower.starts_with('%'))
         && let Some(ext_pos) = [".exe", ".bat", ".cmd", ".ps1", ".dll"]
             .iter()
             .filter_map(|ext| lower.find(ext).map(|p| p + ext.len()))
             .min()
+        && trimmed.is_char_boundary(ext_pos)
     {
         let after = &trimmed[ext_pos..];
         if after.is_empty() || after.starts_with(char::is_whitespace) {
-            return Some(trimmed[..ext_pos].to_string());
+            return Some((trimmed[..ext_pos].to_string(), after.trim_start()));
         }
     }
 
-    let tok = trimmed.split_whitespace().next()?;
-    (!tok.is_empty()).then(|| tok.to_string())
+    let tok_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    let tok = &trimmed[..tok_end];
+    (!tok.is_empty()).then(|| (tok.to_string(), trimmed[tok_end..].trim_start()))
 }
 
 fn resolve_executable_trust(exec_path: Option<&Path>) -> BinaryTrustInfo {
@@ -647,8 +739,8 @@ fn collect_linux_persistence(paths: &StandardPaths, out: &mut Vec<PersistenceEnt
         if let Ok(entries) = std::fs::read_dir("/etc/cron.d") {
             for item in entries.flatten() {
                 let path = item.path();
-                if path.is_file()
-                    && let Ok(content) = std::fs::read_to_string(&path)
+                if let Some(content) =
+                    read_bounded_utf8_file(&path, MAX_PERSISTENCE_TEXT_BYTES, true)
                 {
                     out.extend(parse_cron_entries(
                         &content,
@@ -676,7 +768,7 @@ fn collect_xdg_autostart_persistence(
         if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
             continue;
         }
-        let Ok(content) = std::fs::read_to_string(&path) else {
+        let Some(content) = read_bounded_utf8_file(&path, MAX_PERSISTENCE_TEXT_BYTES, true) else {
             continue;
         };
         if let Some(startup) = parse_xdg_autostart_desktop(&content, &path) {
@@ -734,7 +826,7 @@ fn collect_systemd_dir_persistence(
         let Some(unit_name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let Ok(content) = std::fs::read_to_string(&path) else {
+        let Some(content) = read_bounded_utf8_file(&path, MAX_PERSISTENCE_TEXT_BYTES, false) else {
             continue;
         };
         let enabled = enabled_wants.contains(unit_name);
@@ -1012,13 +1104,25 @@ fn collect_macos_btm_entries(out: &mut Vec<PersistenceEntry>) {
 
 #[cfg(target_os = "macos")]
 fn read_plist_as_xml_text(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_PLIST_BYTES {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(MAX_PLIST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_PLIST_BYTES {
+        return None;
+    }
     if bytes.starts_with(b"bplist") {
         let args = [
             std::ffi::OsStr::new("-convert"),
             std::ffi::OsStr::new("xml1"),
             std::ffi::OsStr::new("-o"),
             std::ffi::OsStr::new("-"),
+            std::ffi::OsStr::new("--"),
             path.as_os_str(),
         ];
         let output = broomie_platform::run_command_bounded_os(
@@ -1026,7 +1130,7 @@ fn read_plist_as_xml_text(path: &Path) -> Option<String> {
             &args,
             &[],
             std::time::Duration::from_secs(3),
-            2 * 1024 * 1024,
+            MAX_PLIST_BYTES as usize,
         )
         .ok()?;
         if output.status.success() {
@@ -1094,10 +1198,7 @@ pub fn parse_sfltool_dumpbtm(output: &str) -> Vec<PersistenceEntry> {
                 .to_ascii_lowercase();
             let enabled = !(disp_lower.contains("disabled") || disp_lower.contains("not allowed"));
 
-            let url_path = self.url.as_deref().and_then(|u| {
-                u.strip_prefix("file://")
-                    .map(|p| PathBuf::from(p.trim_end_matches('/')))
-            });
+            let url_path = self.url.as_deref().and_then(percent_decode_file_url_path);
             let exec_path = self
                 .executable_path
                 .as_deref()
@@ -1316,14 +1417,32 @@ fn collect_windows_persistence(paths: &StandardPaths, out: &mut Vec<PersistenceE
             }
         }
 
-        // 2. Scheduled Tasks via `schtasks` CSV verbose output.
+        // 2. Scheduled Tasks via locale-independent `schtasks /Query /XML`, with CSV fallback.
+        let mut loaded_schtasks_xml = false;
         if let Ok(output) = broomie_platform::run_command_bounded(
             "schtasks",
-            &["/Query", concat!("/F", "O"), "CSV", "/V"],
+            &["/Query", "/XML"],
             &[],
             std::time::Duration::from_secs(5),
             8 * 1024 * 1024,
         ) && output.status.success()
+        {
+            let xml_text = String::from_utf8_lossy(&output.stdout);
+            let parsed_xml = parse_windows_schtasks_xml(&xml_text);
+            if !parsed_xml.is_empty() {
+                out.extend(parsed_xml);
+                loaded_schtasks_xml = true;
+            }
+        }
+        if !loaded_schtasks_xml
+            && let Ok(output) = broomie_platform::run_command_bounded(
+                "schtasks",
+                &["/Query", concat!("/F", "O"), "CSV", "/V"],
+                &[],
+                std::time::Duration::from_secs(5),
+                8 * 1024 * 1024,
+            )
+            && output.status.success()
         {
             let text = String::from_utf8_lossy(&output.stdout);
             out.extend(parse_windows_schtasks_csv(&text));
@@ -1376,10 +1495,14 @@ fn read_windows_reg_string_values(
     root: windows_sys::Win32::System::Registry::HKEY,
     subkey: &str,
 ) -> Vec<(String, String)> {
-    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
         HKEY, KEY_READ, REG_EXPAND_SZ, REG_SZ, RegCloseKey, RegEnumValueW, RegOpenKeyExW,
     };
+
+    const MAX_REG_ENUM_RETRIES: u32 = 8;
+    const MAX_REG_NAME_CHARS: usize = 16 * 1024;
+    const MAX_REG_DATA_BYTES: usize = 1024 * 1024;
 
     let mut out = Vec::new();
     let wide: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
@@ -1391,6 +1514,7 @@ fn read_windows_reg_string_values(
     }
 
     let mut idx = 0u32;
+    let mut retries = 0u32;
     let mut name_buf = vec![0u16; 512];
     let mut data_buf = vec![0u8; 4096];
     loop {
@@ -1410,9 +1534,33 @@ fn read_windows_reg_string_values(
                 &mut data_bytes,
             )
         };
+        if step == ERROR_MORE_DATA {
+            retries += 1;
+            if retries <= MAX_REG_ENUM_RETRIES {
+                let target_name = (name_len as usize)
+                    .saturating_add(1)
+                    .min(MAX_REG_NAME_CHARS);
+                let target_data = (data_bytes as usize).min(MAX_REG_DATA_BYTES);
+                if target_name > name_buf.len() {
+                    name_buf.resize(target_name, 0);
+                } else if name_buf.len() < MAX_REG_NAME_CHARS {
+                    name_buf.resize((name_buf.len() * 2).min(MAX_REG_NAME_CHARS), 0);
+                }
+                if target_data > data_buf.len() {
+                    data_buf.resize(target_data, 0);
+                } else if data_buf.len() < MAX_REG_DATA_BYTES {
+                    data_buf.resize((data_buf.len() * 2).min(MAX_REG_DATA_BYTES), 0);
+                }
+                continue;
+            }
+            retries = 0;
+            idx = idx.saturating_add(1);
+            continue;
+        }
         if step == ERROR_NO_MORE_ITEMS || step != ERROR_SUCCESS {
             break;
         }
+        retries = 0;
         idx = idx.saturating_add(1);
         if val_type != REG_SZ && val_type != REG_EXPAND_SZ {
             continue;
@@ -1438,11 +1586,14 @@ fn read_windows_reg_string_values(
 
 #[cfg(target_os = "windows")]
 fn collect_windows_registry_services(out: &mut Vec<PersistenceEntry>) {
-    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_EXPAND_SZ, REG_SZ, RegCloseKey,
         RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
     };
+
+    const MAX_REG_KEY_CHARS: usize = 4096;
+    const MAX_SVC_VALUE_BYTES: usize = 64 * 1024;
 
     let base_subkey = "SYSTEM\\CurrentControlSet\\Services";
     let wide_base: Vec<u16> = base_subkey
@@ -1466,7 +1617,8 @@ fn collect_windows_registry_services(out: &mut Vec<PersistenceEntry>) {
     }
 
     let mut idx = 0u32;
-    let mut name_buf = vec![0u16; 256];
+    let mut retries = 0u32;
+    let mut name_buf = vec![0u16; 512];
     loop {
         let mut name_len = name_buf.len() as u32;
         // SAFETY: `base_hkey` is open and `name_buf` capacity is `name_len`.
@@ -1482,9 +1634,20 @@ fn collect_windows_registry_services(out: &mut Vec<PersistenceEntry>) {
                 std::ptr::null_mut(),
             )
         };
+        if rc == ERROR_MORE_DATA {
+            retries += 1;
+            if retries <= 4 && name_buf.len() < MAX_REG_KEY_CHARS {
+                name_buf.resize((name_buf.len() * 2).min(MAX_REG_KEY_CHARS), 0);
+                continue;
+            }
+            retries = 0;
+            idx = idx.saturating_add(1);
+            continue;
+        }
         if rc == ERROR_NO_MORE_ITEMS || rc != ERROR_SUCCESS {
             break;
         }
+        retries = 0;
         idx = idx.saturating_add(1);
         let svc_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
         let svc_path = format!("{base_subkey}\\{svc_name}");
@@ -1511,7 +1674,7 @@ fn collect_windows_registry_services(out: &mut Vec<PersistenceEntry>) {
             let mut buf = vec![0u8; 2048];
             let mut sz = buf.len() as u32;
             // SAFETY: `svc_hkey` is open and `w` is null-terminated.
-            let r = unsafe {
+            let mut r = unsafe {
                 RegQueryValueExW(
                     svc_hkey,
                     w.as_ptr(),
@@ -1521,6 +1684,21 @@ fn collect_windows_registry_services(out: &mut Vec<PersistenceEntry>) {
                     &mut sz,
                 )
             };
+            if r == ERROR_MORE_DATA && (sz as usize) <= MAX_SVC_VALUE_BYTES {
+                buf.resize(sz as usize, 0);
+                sz = buf.len() as u32;
+                // SAFETY: `buf` was resized to the byte count reported by `RegQueryValueExW`.
+                r = unsafe {
+                    RegQueryValueExW(
+                        svc_hkey,
+                        w.as_ptr(),
+                        std::ptr::null_mut(),
+                        &mut ty,
+                        buf.as_mut_ptr(),
+                        &mut sz,
+                    )
+                };
+            }
             if r != ERROR_SUCCESS || (ty != REG_SZ && ty != REG_EXPAND_SZ) {
                 return None;
             }
@@ -1553,7 +1731,8 @@ fn collect_windows_registry_services(out: &mut Vec<PersistenceEntry>) {
             (r == ERROR_SUCCESS && ty == REG_DWORD && sz == 4).then(|| u32::from_le_bytes(bytes))
         };
 
-        if let Some(image_path) = query_str("ImagePath") {
+        if let Some(raw_image_path) = query_str("ImagePath") {
+            let image_path = normalize_windows_service_image_path(&raw_image_path);
             let display_name = query_str("DisplayName").unwrap_or_else(|| svc_name.clone());
             let start = query_dword("Start").unwrap_or(3);
             let enabled = start != 4;
@@ -1678,38 +1857,178 @@ pub fn parse_windows_schtasks_csv(csv: &str) -> Vec<PersistenceEntry> {
     entries
 }
 
-fn parse_csv_rows(input: &str) -> Vec<Vec<String>> {
-    let mut rows = Vec::new();
-    for raw_line in input.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.trim().is_empty() {
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn unescape_schtasks_xml_text(raw: &str) -> String {
+    raw.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn extract_simple_xml_tag(block: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}");
+    let idx = block.find(&open)?;
+    let after = &block[idx + open.len()..];
+    let first = after.chars().next()?;
+    if first != '>' && !first.is_whitespace() {
+        return None;
+    }
+    let gt = after.find('>')?;
+    let body = &after[gt + 1..];
+    let close = format!("</{tag}>");
+    let end = body.find(&close)?;
+    let val = unescape_schtasks_xml_text(body[..end].trim());
+    let trimmed = val.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Parses locale-independent Windows `schtasks /Query /XML` output into [`PersistenceEntry`] records.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn parse_windows_schtasks_xml(xml: &str) -> Vec<PersistenceEntry> {
+    let mut entries = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut cursor = xml;
+    let mut synth_idx = 0usize;
+
+    while let Some(start) = cursor.find("<Task") {
+        let before = &cursor[..start];
+        let after = &cursor[start..];
+        let Some(next_ch) = after["<Task".len()..].chars().next() else {
+            break;
+        };
+        if next_ch != '>' && !next_ch.is_whitespace() {
+            cursor = &after["<Task".len()..];
             continue;
         }
-        let mut fields = Vec::new();
-        let mut cur = String::new();
-        let mut in_quotes = false;
-        let mut chars = line.chars().peekable();
-        while let Some(c) = chars.next() {
-            if in_quotes {
-                if c == '"' {
-                    if chars.peek() == Some(&'"') {
-                        chars.next();
-                        cur.push('"');
-                    } else {
-                        in_quotes = false;
-                    }
+        let Some(gt) = after.find('>') else {
+            break;
+        };
+        let Some(end_rel) = after.find("</Task>") else {
+            break;
+        };
+        if gt + 1 > end_rel {
+            break;
+        }
+        let block = &after[gt + 1..end_rel];
+        cursor = &after[end_rel + "</Task>".len()..];
+        synth_idx += 1;
+
+        let comment_uri = before
+            .rsplit("<!--")
+            .next()
+            .and_then(|tail| tail.split("-->").next())
+            .map(str::trim)
+            .filter(|s| s.starts_with('\\') && !s.contains('\n'))
+            .map(str::to_string);
+        let uri_tag = extract_simple_xml_tag(block, "URI");
+        let task_name = uri_tag
+            .or(comment_uri)
+            .unwrap_or_else(|| format!("\\Task#{synth_idx}"));
+
+        let Some(exec_cmd) = extract_simple_xml_tag(block, "Command") else {
+            continue;
+        };
+        if !seen_ids.insert(task_name.clone()) {
+            continue;
+        }
+        let args = extract_simple_xml_tag(block, "Arguments");
+        let cmd = match args {
+            Some(a) => {
+                if exec_cmd.contains(' ') && !exec_cmd.starts_with('"') {
+                    format!("\"{exec_cmd}\" {a}")
                 } else {
-                    cur.push(c);
+                    format!("{exec_cmd} {a}")
                 }
-            } else if c == '"' {
-                in_quotes = true;
-            } else if c == ',' {
-                fields.push(std::mem::take(&mut cur));
+            }
+            None => exec_cmd,
+        };
+
+        let enabled = !extract_simple_xml_tag(block, "Enabled")
+            .is_some_and(|v| v.eq_ignore_ascii_case("false") || v == "0");
+        let author = extract_simple_xml_tag(block, "Author")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let scope = if task_name.starts_with(r"\Microsoft\")
+            || author.contains("microsoft")
+            || author == "system"
+        {
+            PersistenceScope::System
+        } else {
+            PersistenceScope::User
+        };
+        let display_name = task_name
+            .rsplit('\\')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&task_name)
+            .to_string();
+
+        entries.push(finalize_entry(
+            task_name,
+            display_name,
+            PersistenceCategory::WindowsScheduledTask,
+            scope,
+            enabled,
+            None,
+            Some(cmd),
+            None,
+        ));
+    }
+
+    entries
+}
+
+fn parse_csv_rows(input: &str) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
             } else {
                 cur.push(c);
             }
+        } else {
+            match c {
+                '"' => in_quotes = true,
+                ',' => fields.push(std::mem::take(&mut cur)),
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    fields.push(std::mem::take(&mut cur));
+                    if fields.iter().any(|f| !f.trim().is_empty()) {
+                        rows.push(std::mem::take(&mut fields));
+                    } else {
+                        fields.clear();
+                    }
+                }
+                '\n' => {
+                    fields.push(std::mem::take(&mut cur));
+                    if fields.iter().any(|f| !f.trim().is_empty()) {
+                        rows.push(std::mem::take(&mut fields));
+                    } else {
+                        fields.clear();
+                    }
+                }
+                other => cur.push(other),
+            }
         }
-        fields.push(cur);
+    }
+
+    fields.push(cur);
+    if fields.iter().any(|f| !f.trim().is_empty()) {
         rows.push(fields);
     }
     rows
@@ -1736,6 +2055,11 @@ pub fn parse_windows_services_text(output: &str) -> Vec<PersistenceEntry> {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let enabled = !start_lower.contains("disabled") && start_lower != "4";
+            let binary_path = self
+                .binary_path
+                .as_deref()
+                .map(normalize_windows_service_image_path)
+                .filter(|s| !s.is_empty());
             Some(finalize_entry(
                 name,
                 display,
@@ -1743,7 +2067,7 @@ pub fn parse_windows_services_text(output: &str) -> Vec<PersistenceEntry> {
                 PersistenceScope::System,
                 enabled,
                 None,
-                self.binary_path,
+                binary_path,
                 None,
             ))
         }
@@ -1848,8 +2172,9 @@ pub fn parse_windows_shell_context_menu_text(output: &str) -> Vec<PersistenceEnt
             current_key = Some(trimmed.to_string());
         } else if current_key.is_some()
             && (trimmed.starts_with("(Default)")
-                || trimmed.contains("REG_SZ")
-                || trimmed.contains("REG_EXPAND_SZ"))
+                || trimmed.starts_with('(')
+                || trimmed.starts_with('@'))
+            && (trimmed.contains("REG_SZ") || trimmed.contains("REG_EXPAND_SZ"))
         {
             // Format: `(Default)    REG_SZ    {CLSID}` or `C:\path\tool.exe "%V"`
             if let Some(idx) = trimmed
@@ -2250,5 +2575,88 @@ mod tests {
         let report_explicit =
             audit_persistence_with_options(&paths, PersistenceAuditOptions::default());
         assert_eq!(report_default, report_explicit);
+    }
+
+    #[test]
+    fn persistence_utf8_env_drive_letters_gnome_orca_btm_url_schtasks_xml_and_ctx_menu() {
+        // SEC-03: non-ASCII UTF-8 bytes in env/command wrapper must not panic on cursor advance.
+        assert_eq!(
+            extract_executable_path("/usr/bin/env FOO=\"café\" /opt/café/run --flag"),
+            Some(PathBuf::from("/opt/café/run"))
+        );
+
+        // SEC-35: Windows unquoted paths on non-C/D drives (e.g. E:\Games\...) extract cleanly.
+        assert_eq!(
+            extract_executable_path(r"E:\Program Files\Demo\agent daemon.exe --bg"),
+            Some(PathBuf::from(r"E:\Program Files\Demo\agent daemon.exe"))
+        );
+
+        // SEC-23.1: Windows service ImagePath kernel prefixes normalize cleanly.
+        assert_eq!(
+            normalize_windows_service_image_path(r"\??\E:\Drivers\svc.sys"),
+            r"E:\Drivers\svc.sys"
+        );
+        assert!(
+            normalize_windows_service_image_path(r"\SystemRoot\System32\svchost.exe -k netsvcs")
+                .ends_with(r"\System32\svchost.exe -k netsvcs")
+        );
+
+        // SEC-23.3: locale-independent XML schtasks + RFC 4180 multi-line CSV.
+        let xml = r#"<?xml version="1.0" encoding="UTF-16"?>
+<Tasks>
+  <!-- \MyApp\Helper -->
+  <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+    <RegistrationInfo><Author>Contoso</Author></RegistrationInfo>
+    <Settings><Enabled>true</Enabled></Settings>
+    <Actions><Exec><Command>E:\Tools\helper &amp; go.exe</Command><Arguments>--bg</Arguments></Exec></Actions>
+  </Task>
+</Tasks>"#;
+        let xml_entries = parse_windows_schtasks_xml(xml);
+        assert_eq!(xml_entries.len(), 1);
+        assert_eq!(xml_entries[0].id, r"\MyApp\Helper");
+        assert!(xml_entries[0].enabled);
+
+        let multiline_csv = "\"TaskName\",\"Task To Run\",\"Scheduled Task State\",\"Author\"\n\"\\Multi\\Job\",\"C:\\Tools\\run.exe\n --note\",\"Enabled\",\"Me\"\n";
+        let csv_entries = parse_windows_schtasks_csv(multiline_csv);
+        assert_eq!(csv_entries.len(), 1);
+
+        // SEC-23.4: DelegateExecute must not overwrite (Default) handler value.
+        let reg_ctx = "HKEY_CURRENT_USER\\Software\\Classes\\Directory\\shell\\MyApp\\command\n    (Default)    REG_SZ    \"C:\\Tools\\app.exe\" \"%1\"\n    DelegateExecute    REG_SZ    {11111111-2222-3333-4444-555555555555}\n";
+        let ctx_entries = parse_windows_shell_context_menu_text(reg_ctx);
+        assert_eq!(ctx_entries.len(), 1);
+        assert!(
+            ctx_entries[0]
+                .command_line
+                .as_deref()
+                .is_some_and(|c| c.contains("app.exe"))
+        );
+
+        // SEC-23.5: file:// URL percent-decoding handles UTF-8 & spaces cleanly.
+        assert_eq!(
+            percent_decode_file_url_path("file:///Applications/My%20App%20%C3%A9.app/"),
+            Some(PathBuf::from("/Applications/My App é.app"))
+        );
+
+        // SEC-23.6: GNOME Orca autostart does not get misattributed as AI coding-agent daemon.
+        let gnome_orca = "[Desktop Entry]\nName=Orca Screen Reader\nExec=/usr/bin/orca\n";
+        assert!(
+            identify_agent_daemon_note(
+                "orca-autostart",
+                "Orca Screen Reader",
+                Some(Path::new("/usr/bin/orca")),
+                Some(gnome_orca)
+            )
+            .is_none()
+        );
+
+        // Bounded UTF-8 reader enforces byte limit cleanly.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let p = tmp.path().join("ok.txt");
+        std::fs::write(&p, b"hello").unwrap();
+        assert_eq!(
+            read_bounded_utf8_file(&p, 5, true).as_deref(),
+            Some("hello")
+        );
+        assert!(read_bounded_utf8_file(&p, 4, true).is_none());
     }
 }

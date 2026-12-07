@@ -10,21 +10,23 @@ pub mod views;
 
 pub use action::{Action, map_key_event, map_mouse_event};
 pub use app::{
-    AiModelListRow, AppSortBy, AppState, AuditModeFilter, AuditOutcomeFilter, BasketPathStatus,
-    CargoSweepOption, CleanerCategoryFilter, CleanerSubView, CleanupSortBy, ClipboardWriter,
-    CloudSortBy, CommandPaletteState, ConfirmAction, ConfirmModal, CrosstermTerminalOps,
-    DevEcosystem, DevInfraRow, DevSortBy, DevSubView, DiskSubView, DomainFilterMode, DomainSortBy,
-    DupeListRow, ElevationModal, ElevationTarget, ExtensionFilter, FocusPane, GitHygieneRow,
-    LARGE_FILE_THRESHOLDS_MB, LargeAgeFilter, LogFilter, LogSessionFilter, MonitorSubView,
-    OrphanConfidenceFilter, OrphanSortBy, PaletteCommand, PermissionEntry, PermissionId,
-    PermissionRequirement, PermissionStatus, ProcessSort, PromptAction, PromptModal, RadarSubView,
-    RecoverabilityFilter, RecoverySubView, SshPermFixSummary, StatusBanner, StatusLevel,
-    SystemClipboard, SystemPermissionsSnapshot, TabId, TerminalGuard, TerminalOps, ToolsSubView,
-    TuiEffect, UninstallLeftoverChoice, UninstallReviewState, UpgradeManagerFilter,
-    classify_cloud_provider, classify_dev_ecosystem, cleaner_category_rank, copy_to_clipboard,
-    copy_to_clipboard_with, format_filtered_diagnostic_report, format_selected_diagnostic_report,
-    is_user_cache_clean_item, redact_diagnostic_text, render_app, run_tui, suspend_for_elevation,
-    suspend_for_elevation_with_runner, take_post_event_commands,
+    APPS_UPGRADES_SUBVIEWS, AgentsSubView, AiModelListRow, AppSortBy, AppState, AuditModeFilter,
+    AuditOutcomeFilter, BasketPathStatus, CargoSweepOption, CleanerCategoryFilter, CleanerSubView,
+    CleanupSortBy, ClipboardWriter, CloudSortBy, CommandPaletteState, ConfirmAction, ConfirmModal,
+    CrosstermTerminalOps, DevEcosystem, DevInfraRow, DevSortBy, DevSubView, DiskSubView,
+    DomainFilterMode, DomainSortBy, DupeListRow, ElevationModal, ElevationTarget, ExtensionFilter,
+    FocusPane, GitHygieneRow, LARGE_FILE_THRESHOLDS_MB, LargeAgeFilter, LogFilter,
+    LogSessionFilter, LogsJobsOverlayTab, MonitorSubView, OrphanConfidenceFilter, OrphanSortBy,
+    PaletteCommand, PermissionEntry, PermissionId, PermissionRequirement, PermissionStatus,
+    ProcessSort, PromptAction, PromptModal, RadarSubView, RecoverabilityFilter, RecoverySubView,
+    SYSTEM_SETTINGS_SUBVIEWS, SettingsGroup, SettingsRow, SpaceLensViewMode, SshPermFixSummary,
+    StatusBanner, StatusLevel, SystemClipboard, SystemPermissionsSnapshot, TabId, TerminalGuard,
+    TerminalOps, ToolsSubView, TuiEffect, UninstallLeftoverChoice, UninstallReviewState,
+    UpgradeManagerFilter, classify_cloud_provider, classify_dev_ecosystem, cleaner_category_rank,
+    copy_to_clipboard, copy_to_clipboard_with, format_filtered_diagnostic_report,
+    format_selected_diagnostic_report, is_user_cache_clean_item, redact_diagnostic_text,
+    render_app, run_tui, suspend_for_elevation, suspend_for_elevation_with_runner,
+    take_post_event_commands,
 };
 pub use components::toasts::ToastNotification;
 pub use components::widgets::{

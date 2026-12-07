@@ -1,8 +1,14 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use broomie_cleaners::dev::vm_compact::{VmDiskImage, VmDiskKind, discover_vm_disk_images};
 use broomie_cleaners::{WinSxSComponentStoreInfo, probe_winsxs_component_store};
-use broomie_platform::{OsKind, PlatformProfile};
+use broomie_platform::{OsKind, PlatformProfile, PrivilegeLevel, StandardPaths};
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{BroomieError, SafetyError};
+use crate::events::WslVhdxCompactReport;
 
 use super::{
     OptimizationAction, OptimizationCategory, OptimizationRecommendation, OptimizationRisk,
@@ -568,6 +574,97 @@ pub struct VssShadowStorageInfo {
     pub unbounded: bool,
 }
 
+fn is_valid_thousands_grouped(raw: &str, sep: char) -> bool {
+    let mut parts = raw.split(sep);
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let rest: Vec<&str> = parts.collect();
+    if rest.is_empty() {
+        return false;
+    }
+    if first.is_empty()
+        || first.len() > 3
+        || first.starts_with('0')
+        || !first.chars().all(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+    rest.iter()
+        .all(|g| g.len() == 3 && g.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn parse_vss_locale_number(num_raw: &str) -> Option<f64> {
+    let s = num_raw.trim();
+    if s.is_empty()
+        || !s
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.' || c == ',')
+    {
+        return None;
+    }
+    let normalized = match (s.rfind(','), s.rfind('.')) {
+        (Some(last_comma), Some(last_dot)) => {
+            if last_dot > last_comma {
+                // English style: e.g. `1,024.50` -> strip thousands commas before the dot.
+                let int_part = &s[..last_dot];
+                let frac_part = &s[last_dot + 1..];
+                if int_part.is_empty()
+                    || frac_part.is_empty()
+                    || int_part.contains('.')
+                    || frac_part.contains(',')
+                {
+                    return None;
+                }
+                format!("{}{}", int_part.replace(',', ""), &s[last_dot..])
+            } else {
+                // Continental European style: e.g. `1.024,50` -> strip thousands dots, swap comma.
+                let int_part = &s[..last_comma];
+                let frac_part = &s[last_comma + 1..];
+                if int_part.is_empty()
+                    || frac_part.is_empty()
+                    || int_part.contains(',')
+                    || frac_part.contains('.')
+                {
+                    return None;
+                }
+                format!("{}.{}", int_part.replace('.', ""), frac_part)
+            }
+        }
+        (Some(_), None) => {
+            if is_valid_thousands_grouped(s, ',') {
+                s.replace(',', "")
+            } else if s.matches(',').count() == 1 {
+                let (lhs, rhs) = s.split_once(',')?;
+                if lhs.is_empty() || rhs.is_empty() {
+                    return None;
+                }
+                format!("{lhs}.{rhs}")
+            } else {
+                return None;
+            }
+        }
+        (None, Some(_)) => {
+            if s.matches('.').count() > 1 {
+                if is_valid_thousands_grouped(s, '.') {
+                    s.replace('.', "")
+                } else {
+                    return None;
+                }
+            } else {
+                s.to_string()
+            }
+        }
+        (None, None) => s.to_string(),
+    };
+    let val = normalized.parse::<f64>().ok()?;
+    if val.is_finite() && val >= 0.0 {
+        Some(val)
+    } else {
+        None
+    }
+}
+
 fn parse_vss_size_bytes(raw: &str) -> (Option<u64>, bool) {
     let trimmed = raw.trim();
     if trimmed.to_ascii_uppercase().contains("UNBOUNDED") {
@@ -580,12 +677,9 @@ fn parse_vss_size_bytes(raw: &str) -> (Option<u64>, bool) {
     let Some(unit_raw) = parts.next() else {
         return (None, false);
     };
-    let Ok(val) = num_raw.replace(',', ".").parse::<f64>() else {
+    let Some(val) = parse_vss_locale_number(num_raw) else {
         return (None, false);
     };
-    if !val.is_finite() || val < 0.0 {
-        return (None, false);
-    }
     let mult = match unit_raw.to_ascii_lowercase().as_str() {
         "b" | "bytes" => 1.0,
         "kb" | "kib" => 1024.0,
@@ -850,4 +944,403 @@ impl OptimizationRule for WindowsHibernationDisableRule {
             .into_iter()
             .collect()
     }
+}
+
+/// Inserts or updates `sparseVhd=true` inside the `[wsl2]` section of `.wslconfig`,
+/// preserving unrelated sections, keys, and comments.
+#[must_use]
+pub fn upsert_wslconfig_sparse_vhd(existing: Option<&str>) -> String {
+    let raw = existing.unwrap_or("");
+    let mut lines: Vec<String> = if raw.is_empty() {
+        Vec::new()
+    } else {
+        raw.lines().map(ToString::to_string).collect()
+    };
+
+    let mut wsl2_header_idx: Option<usize> = None;
+    let mut wsl2_end_idx: Option<usize> = None;
+    let mut sparse_line_idx: Option<usize> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let section = trimmed[1..trimmed.len() - 1].trim();
+            if section.eq_ignore_ascii_case("wsl2") {
+                if wsl2_header_idx.is_none() {
+                    wsl2_header_idx = Some(idx);
+                }
+            } else if wsl2_header_idx.is_some() && wsl2_end_idx.is_none() {
+                wsl2_end_idx = Some(idx);
+                break;
+            }
+            continue;
+        }
+        if wsl2_header_idx.is_some()
+            && wsl2_end_idx.is_none()
+            && !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && !trimmed.starts_with(';')
+            && let Some((key, _)) = trimmed.split_once('=')
+            && key.trim().eq_ignore_ascii_case("sparseVhd")
+        {
+            sparse_line_idx = Some(idx);
+        }
+    }
+
+    if let Some(idx) = sparse_line_idx {
+        lines[idx] = "sparseVhd=true".to_string();
+    } else if wsl2_header_idx.is_some() {
+        let insert_at = wsl2_end_idx.unwrap_or(lines.len());
+        lines.insert(insert_at, "sparseVhd=true".to_string());
+    } else {
+        if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.push(String::new());
+        }
+        lines.push("[wsl2]".to_string());
+        lines.push("sparseVhd=true".to_string());
+    }
+
+    let mut out = lines.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// Validates a `.vhdx` path before passing it to `Optimize-VHD -Path` or `diskpart`.
+///
+/// `Optimize-VHD` only accepts `-Path` (not `-LiteralPath`), which interprets PowerShell wildcard
+/// characters `[` `]` `*` `?`. Rejecting those along with quotes, newlines, and NUL prevents
+/// wildcard expansion onto unintended disk images and `diskpart` script injection.
+pub fn validate_optimize_vhd_path(vhdx_path: &Path) -> Result<(), BroomieError> {
+    let raw = vhdx_path.to_string_lossy();
+    if raw.is_empty() || raw.contains(['[', ']', '*', '?', '"', '\n', '\r', '\0']) {
+        return Err(BroomieError::Other(format!(
+            "invalid or wildcard-containing .vhdx path for compaction: '{}'",
+            vhdx_path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Renders a safe `diskpart` compaction script for `vhdx_path`, rejecting quotes, newlines, or NUL bytes.
+pub fn render_diskpart_compact_script(vhdx_path: &Path) -> Result<String, BroomieError> {
+    let raw = vhdx_path.to_string_lossy();
+    if raw.is_empty() || raw.contains(['"', '\n', '\r', '\0']) {
+        return Err(BroomieError::Other(format!(
+            "invalid .vhdx path for diskpart compaction: '{}'",
+            vhdx_path.display()
+        )));
+    }
+    Ok(format!(
+        "select vdisk file=\"{raw}\"\nattach vdisk readonly\ncompact vdisk\ndetach vdisk\n"
+    ))
+}
+
+/// Filters discovered VM disk images down to Windows `.vhdx` compaction targets matching `distros`.
+#[must_use]
+pub fn select_wsl_vhdx_compaction_targets(
+    images: &[VmDiskImage],
+    distros: &[String],
+    prune_docker: bool,
+) -> Vec<PathBuf> {
+    let distro_filters: Vec<String> = distros
+        .iter()
+        .map(|d| d.trim().to_ascii_lowercase())
+        .filter(|d| !d.is_empty())
+        .collect();
+    let mut out = Vec::new();
+    for img in images {
+        if !matches!(
+            img.kind,
+            VmDiskKind::Wsl2Vhdx | VmDiskKind::DockerDesktopVhdx
+        ) {
+            continue;
+        }
+        let is_vhdx = img
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("vhdx"));
+        if !is_vhdx {
+            continue;
+        }
+        if !distro_filters.is_empty() {
+            let path_lower = img.path.to_string_lossy().to_ascii_lowercase();
+            let label_lower = img.label.to_ascii_lowercase();
+            let matches_distro = distro_filters
+                .iter()
+                .any(|d| label_lower.contains(d) || path_lower.contains(d));
+            let include_docker = prune_docker && img.kind == VmDiskKind::DockerDesktopVhdx;
+            if !matches_distro && !include_docker {
+                continue;
+            }
+        }
+        if !out.contains(&img.path) {
+            out.push(img.path.clone());
+        }
+    }
+    out
+}
+
+/// Command runner abstraction for [`execute_wsl_vhdx_compaction_with_runner`].
+pub trait WslVhdxCompactRunner: Send + Sync {
+    fn run_step(
+        &self,
+        program: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<(i32, String, String), BroomieError>;
+}
+
+/// OS command runner for Windows WSL2 / Docker VHDX compaction.
+pub struct OsWslVhdxCompactRunner;
+
+impl WslVhdxCompactRunner for OsWslVhdxCompactRunner {
+    fn run_step(
+        &self,
+        program: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<(i32, String, String), BroomieError> {
+        let out = broomie_platform::run_command_bounded(program, args, env, timeout, 512 * 1024)
+            .map_err(|e| BroomieError::CommandFailed {
+                program: program.to_string(),
+                reason: e.to_string(),
+            })?;
+        let code = out.status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        Ok((code, stdout, stderr))
+    }
+}
+
+/// Runs the 1-click WSL2 / Docker `.vhdx` compaction pipeline:
+/// optional `docker system prune -f` -> `wsl --shutdown` -> `Optimize-VHD -Mode Full` (with
+/// `diskpart` fallback) -> `upsert_wslconfig_sparse_vhd`.
+pub fn execute_wsl_vhdx_compaction_with_runner(
+    paths: &StandardPaths,
+    profile: &PlatformProfile,
+    prune_docker: bool,
+    distros: &[String],
+    discovered_images: Option<&[VmDiskImage]>,
+    runner: &dyn WslVhdxCompactRunner,
+    cancel: &CancellationToken,
+) -> Result<WslVhdxCompactReport, BroomieError> {
+    if cancel.is_cancelled() {
+        return Err(BroomieError::Cancelled);
+    }
+
+    if !matches!(profile.os, OsKind::Windows { .. }) && discovered_images.is_none() {
+        return Ok(WslVhdxCompactReport {
+            pruned_docker: false,
+            wsl_shutdown: false,
+            compacted_vhdx_paths: Vec::new(),
+            bytes_reclaimed_estimate: 0,
+            sparse_vhd_enabled: false,
+            notes: vec!["WSL2 .vhdx compaction is only supported on Windows hosts.".to_string()],
+        });
+    }
+
+    let images = match discovered_images {
+        Some(imgs) => imgs.to_vec(),
+        None => discover_vm_disk_images(paths),
+    };
+    let targets = select_wsl_vhdx_compaction_targets(&images, distros, prune_docker);
+    let wslconfig_path = paths.home.join(".wslconfig");
+    let existing_wslconfig = std::fs::read_to_string(&wslconfig_path).ok();
+
+    if targets.is_empty() {
+        let sparse_vhd_enabled = existing_wslconfig
+            .as_deref()
+            .is_some_and(parse_wslconfig_sparse_vhd);
+        return Ok(WslVhdxCompactReport {
+            pruned_docker: false,
+            wsl_shutdown: false,
+            compacted_vhdx_paths: Vec::new(),
+            bytes_reclaimed_estimate: 0,
+            sparse_vhd_enabled,
+            notes: vec![
+                "No matching WSL2 or Docker .vhdx targets found; skipped docker prune and wsl --shutdown."
+                    .to_string(),
+            ],
+        });
+    }
+
+    for target in &targets {
+        validate_optimize_vhd_path(target)?;
+    }
+
+    // Both `Optimize-VHD` and `diskpart` require Administrator privileges on Windows; fail closed
+    // before pruning Docker or terminating active WSL2 distributions via `wsl --shutdown`.
+    if matches!(profile.os, OsKind::Windows { .. })
+        && profile.privilege != PrivilegeLevel::Administrator
+    {
+        return Err(BroomieError::SafetyViolation(
+            SafetyError::RequiresElevation {
+                path: targets[0].clone(),
+                command: "Optimize-VHD / diskpart".to_string(),
+            },
+        ));
+    }
+
+    let mut notes = Vec::new();
+    let mut pruned_docker = false;
+
+    if prune_docker {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        match runner.run_step(
+            "docker",
+            &["system", "prune", "-f"],
+            &[],
+            Duration::from_secs(120),
+        ) {
+            Ok((0, _, _)) => {
+                pruned_docker = true;
+                notes.push(
+                    "Pruned unused Docker containers, networks, and dangling images.".to_string(),
+                );
+            }
+            Ok((code, _, stderr)) => {
+                notes.push(format!(
+                    "docker system prune -f exited with status {code}: {}",
+                    stderr.trim()
+                ));
+            }
+            Err(err) => {
+                notes.push(format!("docker system prune skipped: {err}"));
+            }
+        }
+    }
+
+    if cancel.is_cancelled() {
+        return Err(BroomieError::Cancelled);
+    }
+
+    let wsl_shutdown = match runner.run_step("wsl", &["--shutdown"], &[], Duration::from_secs(30)) {
+        Ok((0, _, _)) => true,
+        Ok((code, stdout, stderr)) => {
+            let detail = if !stderr.trim().is_empty() {
+                stderr.trim().to_string()
+            } else {
+                stdout.trim().to_string()
+            };
+            return Err(BroomieError::CommandFailed {
+                program: "wsl".to_string(),
+                reason: format!("wsl --shutdown failed with status {code}: {detail}"),
+            });
+        }
+        Err(err) => return Err(err),
+    };
+
+    let mut compacted_vhdx_paths = Vec::new();
+    let mut bytes_reclaimed_estimate = 0u64;
+
+    for vhdx_path in targets {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let before_size = std::fs::symlink_metadata(&vhdx_path)
+            .ok()
+            .filter(|m| !m.file_type().is_symlink() && m.is_file())
+            .map_or(0, |m| m.len());
+        let vhdx_str = vhdx_path.to_string_lossy().into_owned();
+
+        let opt_res = runner.run_step(
+            "powershell.exe",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Optimize-VHD -Path $env:BROOMIE_VHDX_PATH -Mode Full",
+            ],
+            &[("BROOMIE_VHDX_PATH", vhdx_str.as_str())],
+            Duration::from_secs(300),
+        );
+
+        let compacted_ok = match opt_res {
+            Ok((0, _, _)) => true,
+            _ => {
+                let script = render_diskpart_compact_script(&vhdx_path)?;
+                let mut tmp = tempfile::NamedTempFile::new()?;
+                tmp.write_all(script.as_bytes())?;
+                tmp.as_file().sync_all()?;
+                let script_path = tmp.path().to_string_lossy().into_owned();
+                match runner.run_step(
+                    "diskpart.exe",
+                    &["/s", script_path.as_str()],
+                    &[],
+                    Duration::from_secs(300),
+                ) {
+                    Ok((0, _, _)) => {
+                        notes.push(format!(
+                            "Compacted {} via diskpart fallback.",
+                            vhdx_path.display()
+                        ));
+                        true
+                    }
+                    Ok((code, _, stderr)) => {
+                        notes.push(format!(
+                            "Failed compacting {} via Optimize-VHD and diskpart (exit {code}): {}",
+                            vhdx_path.display(),
+                            stderr.trim()
+                        ));
+                        false
+                    }
+                    Err(err) => {
+                        notes.push(format!("Failed compacting {}: {err}", vhdx_path.display()));
+                        false
+                    }
+                }
+            }
+        };
+
+        if compacted_ok {
+            let after_size = std::fs::symlink_metadata(&vhdx_path)
+                .ok()
+                .filter(|m| !m.file_type().is_symlink() && m.is_file())
+                .map_or(before_size, |m| m.len());
+            bytes_reclaimed_estimate =
+                bytes_reclaimed_estimate.saturating_add(before_size.saturating_sub(after_size));
+            compacted_vhdx_paths.push(vhdx_path);
+        }
+    }
+
+    let updated_wslconfig = upsert_wslconfig_sparse_vhd(existing_wslconfig.as_deref());
+    let mut sparse_vhd_enabled = parse_wslconfig_sparse_vhd(&updated_wslconfig);
+    if existing_wslconfig.as_deref() != Some(updated_wslconfig.as_str()) {
+        if let Err(err) = std::fs::create_dir_all(&paths.home).and_then(|()| {
+            let mut tmp = tempfile::NamedTempFile::new_in(&paths.home)?;
+            tmp.write_all(updated_wslconfig.as_bytes())?;
+            tmp.as_file().sync_all()?;
+            tmp.persist(&wslconfig_path).map_err(|e| e.error)?;
+            Ok(())
+        }) {
+            sparse_vhd_enabled = existing_wslconfig
+                .as_deref()
+                .is_some_and(parse_wslconfig_sparse_vhd);
+            notes.push(format!(
+                "Failed updating {}: {err}",
+                wslconfig_path.display()
+            ));
+        } else {
+            notes.push(format!(
+                "Enabled sparseVhd=true in {}.",
+                wslconfig_path.display()
+            ));
+        }
+    }
+
+    Ok(WslVhdxCompactReport {
+        pruned_docker,
+        wsl_shutdown,
+        compacted_vhdx_paths,
+        bytes_reclaimed_estimate,
+        sparse_vhd_enabled,
+        notes,
+    })
 }

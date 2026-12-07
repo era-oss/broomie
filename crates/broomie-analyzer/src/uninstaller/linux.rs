@@ -42,6 +42,17 @@ pub(super) fn collect_linux_installed_apps(
         )
     {
         apps.extend(parse_rpm_qa(&out));
+    } else if broomie_platform::find_executable_in_enriched_path("zypper").is_some()
+        && let Some(out) = run_command_optional(
+            "rpm",
+            &[
+                "-qa",
+                "--queryformat",
+                "%{NAME}\t%{VERSION}-%{RELEASE}\t%{SIZE}\t%{INSTALLTIME}\n",
+            ],
+        )
+    {
+        apps.extend(parse_rpm_qa(&out));
     }
     if profile.has_pkg_manager(PackageManager::Flatpak)
         && let Some(out) = run_command_optional(
@@ -50,6 +61,28 @@ pub(super) fn collect_linux_installed_apps(
         )
     {
         apps.extend(parse_flatpak_list(&out));
+    }
+    if (profile.has_pkg_manager(PackageManager::Snap)
+        || broomie_platform::find_executable_in_enriched_path("snap").is_some())
+        && let Some(out) = run_command_optional("snap", &["list"])
+    {
+        apps.extend(parse_snap_list(&out));
+    }
+    if (profile.has_pkg_manager(PackageManager::Nix)
+        || broomie_platform::find_executable_in_enriched_path("nix-env").is_some())
+        && let Some(out) = run_command_optional("nix-env", &["-q"])
+    {
+        apps.extend(parse_nix_env_q(&out));
+    }
+    if broomie_platform::find_executable_in_enriched_path("apk").is_some()
+        && let Some(out) = run_command_optional("apk", &["info", "-v"])
+    {
+        apps.extend(parse_apk_info_v(&out));
+    }
+    if broomie_platform::find_executable_in_enriched_path("xbps-query").is_some()
+        && let Some(out) = run_command_optional("xbps-query", &["-l"])
+    {
+        apps.extend(parse_xbps_query_l(&out));
     }
 
     // Enrich package-manager and Flatpak entries using the already-parsed `.desktop` icon map
@@ -273,7 +306,7 @@ fn detect_active_linux_icon_theme(paths: &StandardPaths) -> Option<String> {
     None
 }
 
-fn read_theme_inherits(icon_roots: &[PathBuf], theme: &str) -> Vec<String> {
+pub(super) fn read_theme_inherits(icon_roots: &[PathBuf], theme: &str) -> Vec<String> {
     let mut inherited = Vec::new();
     for root in icon_roots {
         let index_path = root.join(theme).join("index.theme");
@@ -295,7 +328,12 @@ fn read_theme_inherits(icon_roots: &[PathBuf], theme: &str) -> Vec<String> {
             {
                 for parent in v.split(',') {
                     let p = parent.trim();
-                    if !p.is_empty() && !inherited.iter().any(|existing: &String| existing == p) {
+                    if !p.is_empty()
+                        && p != "."
+                        && !p.contains("..")
+                        && !p.contains(['/', '\\', '\0'])
+                        && !inherited.iter().any(|existing: &String| existing == p)
+                    {
                         inherited.push(p.to_string());
                     }
                 }
@@ -931,6 +969,131 @@ pub fn parse_flatpak_list(output: &str) -> Vec<InstalledApp> {
             estimated_size_bytes: size_bytes,
             installed_at: None,
             source: AppSource::Flatpak,
+            icon_path: None,
+        });
+    }
+    apps
+}
+
+/// Parses `snap list` output into [`InstalledApp`] entries.
+pub fn parse_snap_list(output: &str) -> Vec<InstalledApp> {
+    let mut apps = Vec::new();
+    for (idx, line) in output.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || (idx == 0 && trimmed.starts_with("Name")) {
+            continue;
+        }
+        let mut cols = trimmed.split_whitespace();
+        let Some(pkg) = cols.next().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let version = cols.next().map(str::to_string);
+        apps.push(InstalledApp {
+            name: pkg.to_string(),
+            identifier: pkg.to_string(),
+            version,
+            install_path: None,
+            estimated_size_bytes: None,
+            installed_at: None,
+            source: AppSource::Other,
+            icon_path: None,
+        });
+    }
+    apps
+}
+
+/// Parses `nix-env -q` output into [`InstalledApp`] entries.
+pub fn parse_nix_env_q(output: &str) -> Vec<InstalledApp> {
+    let mut apps = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Strip trailing `-<version>` when present (e.g. `ripgrep-14.1.0` -> name `ripgrep`).
+        let (name, version) = match trimmed.rsplit_once('-') {
+            Some((n, v))
+                if !n.is_empty() && v.chars().next().is_some_and(|c| c.is_ascii_digit()) =>
+            {
+                (n, Some(v.to_string()))
+            }
+            _ => (trimmed, None),
+        };
+        apps.push(InstalledApp {
+            name: name.to_string(),
+            identifier: name.to_string(),
+            version,
+            install_path: None,
+            estimated_size_bytes: None,
+            installed_at: None,
+            source: AppSource::Other,
+            icon_path: None,
+        });
+    }
+    apps
+}
+
+/// Parses `apk info -v` output into [`InstalledApp`] entries.
+pub fn parse_apk_info_v(output: &str) -> Vec<InstalledApp> {
+    let mut apps = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Format: `<pkg>-<ver>-r<rel>` -> split at `-<digit>` boundary.
+        let split_pos = trimmed
+            .match_indices('-')
+            .find(|&(i, _)| {
+                trimmed[i + 1..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit())
+            })
+            .map(|(i, _)| i);
+        let (name, version) = match split_pos {
+            Some(i) if i > 0 => (&trimmed[..i], Some(trimmed[i + 1..].to_string())),
+            _ => (trimmed, None),
+        };
+        apps.push(InstalledApp {
+            name: name.to_string(),
+            identifier: name.to_string(),
+            version,
+            install_path: None,
+            estimated_size_bytes: None,
+            installed_at: None,
+            source: AppSource::Other,
+            icon_path: None,
+        });
+    }
+    apps
+}
+
+/// Parses `xbps-query -l` output into [`InstalledApp`] entries.
+pub fn parse_xbps_query_l(output: &str) -> Vec<InstalledApp> {
+    let mut apps = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut cols = trimmed.split_whitespace();
+        let _status = cols.next();
+        let Some(pkg_ver) = cols.next().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let (name, version) = match pkg_ver.rsplit_once('-') {
+            Some((n, v)) if !n.is_empty() => (n, Some(v.to_string())),
+            _ => (pkg_ver, None),
+        };
+        apps.push(InstalledApp {
+            name: name.to_string(),
+            identifier: name.to_string(),
+            version,
+            install_path: None,
+            estimated_size_bytes: None,
+            installed_at: None,
+            source: AppSource::Other,
             icon_path: None,
         });
     }

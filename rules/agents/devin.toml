@@ -17,6 +17,16 @@ paths = [
   "$XDG_DATA_HOME/devin/tmp",
   "$XDG_CACHE_HOME/devin",
   "~/.cache/devin",
+  "~/Library/Caches/devin",
+  "~/Library/Logs/devin",
+  "~/Library/Application Support/devin/cache",
+  "~/Library/Application Support/devin/logs",
+  "~/Library/Application Support/devin/tmp",
+  "%LOCALAPPDATA%/devin/cache",
+  "%LOCALAPPDATA%/devin/logs",
+  "%LOCALAPPDATA%/devin/tmp",
+  "%APPDATA%/devin/cache",
+  "%APPDATA%/devin/logs",
 ]
 risk = "Safe"
 notes = "Preserves ~/.local/share/devin/cli/sessions.db"

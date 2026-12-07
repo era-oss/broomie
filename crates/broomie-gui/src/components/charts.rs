@@ -2,25 +2,25 @@
 //! `BarChart` wrappers, Compact Thermal Per-Core CPU Equalizer (`render_cpu_core_equalizer`),
 //! and Interactive Squarified Treemap.
 
-use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 use broomie_core::Language;
 use broomie_core::analyzer::{
-    CollectorBasket, DiskColorMode, DiskTreeNode, FileAgeBucket, FileVisualCategory, TreemapRect,
-    classify_file_age_bucket, classify_file_visual_category,
+    CollectorBasket, DiskColorMode, DiskSizeBasis, DiskTreeNode, FileAgeBucket, FileVisualCategory,
+    NestedTreemapRect, NodeProvenanceFlags, SunburstArc, TreemapRect, classify_file_age_bucket,
+    classify_file_visual_category,
 };
 use broomie_core::monitor::{HealthGrade, SystemHealthScore};
-use broomie_i18n::tr;
+use broomie_i18n::{tr, tr_fmt};
 use chrono::Utc;
-use rune::{Color, El, LineCap, PointerPress, Shape, Tx, canvas_with, col, el, row, spacer, text};
+use rune::{Color, El, LineCap, Shape, Tx, canvas_with, col, el, row, spacer, text};
 use rune_kit::{
     BarChart, Button, ButtonVariant, ControlSize, HoverCard, LineChart, MenuItem, Placement,
-    RollingText, context_menu, glyphs,
+    RollingText, ScrollBar, context_menu, glyphs,
 };
 
-use crate::state::{GuiAction, format_bytes};
+use crate::state::{GuiAction, GuiUiEphemeral, TreemapContextMenuState, format_bytes};
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
 
@@ -46,10 +46,7 @@ pub fn render_health_ring_localized(
     let score = health.map(|h| h.score).unwrap_or(0);
     let grade_label = health
         .map(|h| grade_text(lang, h.grade))
-        .unwrap_or(match lang {
-            Language::En => "Pending",
-            Language::Vi => "Đang chờ",
-        });
+        .unwrap_or_else(|| tr(lang, "gui.charts.pending"));
     let color = health
         .map(|h| theme.health_color(h.grade))
         .unwrap_or(k.c.text_faint);
@@ -159,10 +156,12 @@ pub fn render_health_ring_localized(
         .reduced_motion(reduced_motion)
         .build(k);
 
-    let a11y_label = match lang {
-        Language::En => format!("Health Score {score}/100 ({grade_label})"),
-        Language::Vi => format!("Điểm sức khỏe {score}/100 ({grade_label})"),
-    };
+    let score_str = score.to_string();
+    let a11y_label = tr_fmt(
+        lang,
+        "gui.charts.health_score_100",
+        &[("score", &score_str), ("grade_label", grade_label)],
+    );
     let mut container = el()
         .key("health-radial-gauge")
         .role("img")
@@ -295,7 +294,11 @@ fn build_line_chart_base(
         let values: Vec<f32> = if deque.is_empty() {
             vec![0.0]
         } else {
-            deque.iter().copied().collect()
+            let mut out = Vec::with_capacity(deque.len());
+            let (front, back) = deque.as_slices();
+            out.extend_from_slice(front);
+            out.extend_from_slice(back);
+            out
         };
         chart = chart.series_colored(*name, values, *color);
     }
@@ -790,7 +793,7 @@ pub fn render_cpu_core_equalizer_interactive<S: 'static>(
         .child(plot_box)
 }
 
-fn treemap_tile_color(
+pub(crate) fn treemap_tile_color(
     theme: &BroomieTheme,
     rect: &TreemapRect,
     idx: usize,
@@ -841,45 +844,6 @@ fn treemap_tile_color(
     }
 }
 
-#[derive(Clone)]
-struct TreemapContextMenuState {
-    path: PathBuf,
-    size_bytes: u64,
-    is_dir: bool,
-    point: PointerPress,
-}
-
-thread_local! {
-    static TREEMAP_CTX_MENU: RefCell<Option<TreemapContextMenuState>> = const { RefCell::new(None) };
-    static TREEMAP_CARD_HOVERED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-}
-
-fn get_treemap_ctx_menu() -> Option<TreemapContextMenuState> {
-    TREEMAP_CTX_MENU.with(|cell| cell.borrow().clone())
-}
-
-fn set_treemap_ctx_menu(next: Option<TreemapContextMenuState>) {
-    TREEMAP_CTX_MENU.with(|cell| {
-        *cell.borrow_mut() = next;
-    });
-}
-
-fn set_treemap_card_hovered(next: Option<PathBuf>) {
-    TREEMAP_CARD_HOVERED.with(|cell| {
-        *cell.borrow_mut() = next;
-    });
-}
-
-fn is_treemap_card_hovered(path: &PathBuf) -> bool {
-    TREEMAP_CARD_HOVERED.with(|cell| cell.borrow().as_ref() == Some(path))
-}
-
-/// Clears any floating treemap context menu or hover-card latch (call on navigation / path change).
-pub(crate) fn clear_treemap_ephemeral_state() {
-    set_treemap_ctx_menu(None);
-    set_treemap_card_hovered(None);
-}
-
 fn tile_best_ink(bg: Color) -> (Color, Color) {
     let white = Color {
         r: 1.0,
@@ -927,41 +891,37 @@ fn format_tile_age(
         return "—".to_string();
     };
     let days = (now - mtime).num_days().max(0);
-    match lang {
-        Language::En => {
-            if days == 0 {
-                "Today".to_string()
-            } else if days == 1 {
-                "1 day ago".to_string()
-            } else {
-                format!("{days}d ago")
-            }
-        }
-        Language::Vi => {
-            if days == 0 {
-                "Hôm nay".to_string()
-            } else {
-                format!("{days} ngày trước")
-            }
-        }
+    if days == 0 {
+        tr(lang, "gui.charts.time_today").to_string()
+    } else if days == 1 {
+        tr(lang, "gui.charts.time_one_day_ago").to_string()
+    } else {
+        tr_fmt(
+            lang,
+            "gui.charts.time_days_ago",
+            &[("days", &days.to_string())],
+        )
     }
 }
 
 /// Renders Treemap 2.0: responsive squarified treemap with subtle diagonal tile gradients
 /// (disabled in HighContrast), crisp inner borders, gold staged highlight + diagonal hatch +
-/// `✓` badge, rich `rune_kit::HoverCard` preview with quick `Stage`/`Drill In` actions, and
-/// right-click `context_menu` (`Stage / Unstage`, `Reveal in File Manager`, `Copy Path`).
+/// `✓` badge, lazy `rune_kit::HoverCard` preview built **only** for the single hovered tile,
+/// and right-click `context_menu` (`Stage / Unstage`, `Reveal in File Manager`, `Copy Path`).
 #[allow(clippy::too_many_arguments)]
 pub fn interactive_treemap_v2<S: GuiHost>(
     theme: &BroomieTheme,
     lang: Language,
     rects: &[TreemapRect],
+    tile_colors_rgba: Option<&[[f32; 4]]>,
+    hovered_meta: Option<(u64, Option<chrono::DateTime<Utc>>)>,
     width: f32,
     height: f32,
     hovered_path: Option<&PathBuf>,
     color_mode: DiskColorMode,
     active_node: Option<&DiskTreeNode>,
     basket: &CollectorBasket,
+    ephemeral: &GuiUiEphemeral,
     layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
@@ -989,23 +949,28 @@ pub fn interactive_treemap_v2<S: GuiHost>(
     let max_bytes = rects.iter().map(|r| r.size_bytes).max().unwrap_or(1).max(1);
     let now = Utc::now();
 
-    let node_meta_map: HashMap<PathBuf, (u64, Option<chrono::DateTime<Utc>>)> = active_node
-        .map(|node| {
-            node.children
-                .iter()
-                .map(|c| (c.path.clone(), (c.file_count, c.modified_at)))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let tile_colors: Vec<Color> = rects
-        .iter()
-        .enumerate()
-        .map(|(idx, r)| {
-            let mtime = node_meta_map.get(&r.path).and_then(|(_, m)| *m);
-            treemap_tile_color(theme, r, idx, max_bytes, color_mode, mtime, now)
-        })
-        .collect();
+    let fallback_colors: Vec<[f32; 4]> = if tile_colors_rgba.is_none() {
+        let meta_map: HashMap<PathBuf, Option<chrono::DateTime<Utc>>> = active_node
+            .map(|node| {
+                node.children
+                    .iter()
+                    .map(|c| (c.path.clone(), c.modified_at))
+                    .collect()
+            })
+            .unwrap_or_default();
+        rects
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| {
+                let mtime = meta_map.get(&r.path).copied().flatten();
+                let c = treemap_tile_color(theme, r, idx, max_bytes, color_mode, mtime, now);
+                [c.r, c.g, c.b, c.a]
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let resolved_colors = tile_colors_rgba.unwrap_or(&fallback_colors);
 
     let bg_fill = k.c.bg_base;
     let bg_canvas = canvas_with(move |_size: [f32; 2], _scale: f32| {
@@ -1033,20 +998,25 @@ pub fn interactive_treemap_v2<S: GuiHost>(
         .border(1.0, k.c.border_muted)
         .child(bg_canvas.absolute(0.0, 0.0));
 
-    let ctx_state = get_treemap_ctx_menu();
+    let ctx_state = ephemeral.treemap_ctx_menu();
     let ctx_open = ctx_state.is_some();
     let total_bytes: u64 = rects.iter().map(|r| r.size_bytes).sum::<u64>().max(1);
 
     for (idx, r) in rects.iter().enumerate() {
-        let base_color = tile_colors[idx];
+        let rgba = resolved_colors
+            .get(idx)
+            .copied()
+            .unwrap_or([0.4, 0.5, 0.7, 1.0]);
+        let base_color = Color {
+            r: rgba[0],
+            g: rgba[1],
+            b: rgba[2],
+            a: rgba[3],
+        };
         let is_hovered = hovered_path == Some(&r.path);
         let is_staged = staged_flags.get(idx).copied().unwrap_or(false);
         let is_staged_direct = basket.items().iter().any(|item| item.path == r.path);
         let pct = (r.size_bytes as f64 / total_bytes as f64) * 100.0;
-        let (file_count, modified_at) = node_meta_map
-            .get(&r.path)
-            .copied()
-            .unwrap_or((if r.is_dir { 0 } else { 1 }, None));
 
         let display_name = if is_staged {
             format!("✓ {}", r.name)
@@ -1099,22 +1069,24 @@ pub fn interactive_treemap_v2<S: GuiHost>(
                         );
                     }
                 } else if s.gui().treemap_hovered_path.as_ref() == Some(&path_hover)
-                    && !is_treemap_card_hovered(&path_hover)
+                    && !s.gui().ephemeral.is_treemap_card_hovered(&path_hover)
                 {
                     dispatch(s, tx, GuiAction::SetDiskTreemapHover(None));
                 }
             })
             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                set_treemap_ctx_menu(None);
+                s.gui().ephemeral.set_treemap_ctx_menu(None);
                 dispatch(s, tx, GuiAction::DrillIntoDiskPath(path_click.clone()));
             })
-            .on_secondary_press(move |s: &mut S, point: PointerPress, tx: &mut Tx| {
-                set_treemap_ctx_menu(Some(TreemapContextMenuState {
-                    path: path_ctx.clone(),
-                    size_bytes: tile_bytes,
-                    is_dir: tile_is_dir,
-                    point,
-                }));
+            .on_secondary_press(move |s: &mut S, point, tx: &mut Tx| {
+                s.gui()
+                    .ephemeral
+                    .set_treemap_ctx_menu(Some(TreemapContextMenuState {
+                        path: path_ctx.clone(),
+                        size_bytes: tile_bytes,
+                        is_dir: tile_is_dir,
+                        point,
+                    }));
                 dispatch(
                     s,
                     tx,
@@ -1215,171 +1187,171 @@ pub fn interactive_treemap_v2<S: GuiHost>(
             );
         }
 
-        // Rich HoverCard preview anchored to the hovered tile
+        // Lazy HoverCard: construct body & overlay ONLY for the single hovered tile (`card_open`).
         let card_open = is_hovered && !ctx_open;
-        let path_card_hover = r.path.clone();
-        let path_card_stage = r.path.clone();
-        let path_card_drill = r.path.clone();
+        let placed_tile = if card_open {
+            let (file_count, modified_at) = hovered_meta.unwrap_or_else(|| {
+                active_node
+                    .and_then(|node| node.children.iter().find(|c| c.path == r.path))
+                    .map(|c| (c.file_count, c.modified_at))
+                    .unwrap_or((if r.is_dir { 0 } else { 1 }, None))
+            });
+            let path_card_hover = r.path.clone();
+            let path_card_stage = r.path.clone();
+            let path_card_drill = r.path.clone();
 
-        let kind_str = match (lang, r.is_dir) {
-            (Language::En, true) => "Folder",
-            (Language::En, false) => "File",
-            (Language::Vi, true) => "Thư mục",
-            (Language::Vi, false) => "Tệp",
-        };
-        let age_str = format_tile_age(lang, modified_at, now);
-        let stage_btn_label = if is_staged_direct {
-            match lang {
-                Language::En => "Unstage",
-                Language::Vi => "Bỏ chọn",
-            }
-        } else {
-            match lang {
-                Language::En => "+ Stage",
-                Language::Vi => "+ Đưa vào giỏ",
-            }
-        };
-        let drill_btn_label = match lang {
-            Language::En => "Drill In",
-            Language::Vi => "Mở thư mục",
-        };
+            let kind_str = if r.is_dir {
+                tr(lang, "gui.charts.folder")
+            } else {
+                tr(lang, "disk.kind_file")
+            };
+            let age_str = format_tile_age(lang, modified_at, now);
+            let stage_btn_label = if is_staged_direct {
+                tr(lang, "gui.charts.unstage")
+            } else {
+                tr(lang, "space_lens.stage_btn")
+            };
+            let drill_btn_label = tr(lang, "gui.charts.drill_in");
 
-        let mut card_actions = row()
-            .w_full()
-            .min_w(0.0)
-            .gap(6.0)
-            .center_y()
-            .flex_wrap()
-            .child(
-                Button::new(stage_btn_label)
-                    .variant(if is_staged_direct {
-                        ButtonVariant::Submit
-                    } else {
-                        ButtonVariant::Outline
-                    })
-                    .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(
-                            s,
-                            tx,
-                            GuiAction::ToggleCollectorBasketItem {
-                                path: path_card_stage.clone(),
-                                size_bytes: tile_bytes,
-                                is_dir: tile_is_dir,
-                            },
-                        );
-                    })
-                    .build(k),
-            );
-        if r.is_dir {
-            card_actions = card_actions.child(
-                Button::new(drill_btn_label)
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        set_treemap_card_hovered(None);
-                        dispatch(s, tx, GuiAction::DrillIntoDiskPath(path_card_drill.clone()));
-                    })
-                    .build(k),
-            );
-        }
-
-        let mut hover_body = col()
-            .w_full()
-            .min_w(0.0)
-            .padding(8.0)
-            .gap(6.0)
-            .child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        el().size(8.0, 8.0)
-                            .radius(4.0)
-                            .fill(base_color)
-                            .a11y_hidden(),
-                    )
-                    .child(
-                        text(&r.name)
-                            .font(k.ty.ui_medium)
-                            .color(k.c.text_base)
-                            .truncate()
-                            .grow(1.0)
-                            .min_w(0.0),
-                    )
-                    .child(text(kind_str).font(k.ty.small).color(k.c.text_muted)),
-            )
-            .child(
-                text(r.path.display().to_string())
-                    .font(theme.ty_mono_path)
-                    .color(k.c.text_muted)
-                    .wrap()
-                    .w_full(),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(10.0)
-                    .center_y()
-                    .flex_wrap()
-                    .child(
-                        text(format!("{} ({pct:.1}%)", format_bytes(r.size_bytes)))
-                            .font(theme.ty_mono_num)
-                            .color(k.c.text_accent),
-                    )
-                    .child(
-                        text(match lang {
-                            Language::En => format!("{file_count} files"),
-                            Language::Vi => format!("{file_count} tệp"),
+            let mut card_actions = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    Button::new(stage_btn_label)
+                        .variant(if is_staged_direct {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Outline
                         })
-                        .font(theme.ty_mono_num)
-                        .color(k.c.text_muted),
-                    )
-                    .child(text(age_str).font(k.ty.small).color(k.c.text_faint)),
-            );
-        if is_staged {
-            hover_body = hover_body.child(
-                text(match lang {
-                    Language::En => "✓ Staged in Collector Basket",
-                    Language::Vi => "✓ Đã đưa vào Giỏ gom dọn",
-                })
-                .font(k.ty.small_medium)
-                .color(border_staged),
-            );
-        }
-        hover_body = hover_body.child(card_actions);
+                        .control_size(ControlSize::Mini)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::ToggleCollectorBasketItem {
+                                    path: path_card_stage.clone(),
+                                    size_bytes: tile_bytes,
+                                    is_dir: tile_is_dir,
+                                },
+                            );
+                        })
+                        .build(k),
+                );
+            if r.is_dir {
+                card_actions = card_actions.child(
+                    Button::new(drill_btn_label)
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            s.gui().ephemeral.set_treemap_card_hovered(None);
+                            dispatch(s, tx, GuiAction::DrillIntoDiskPath(path_card_drill.clone()));
+                        })
+                        .build(k),
+                );
+            }
 
-        let mut hc = HoverCard::new(format!("disk-treemap-hover-{idx}"))
-            .trigger(tile)
-            .open(card_open)
-            .placement(Placement::Top)
-            .gutter(6.0)
-            .min_width(230.0)
-            .max_width(320.0)
-            .label(r.name.clone())
-            .on_hover_tx(move |s: &mut S, over: bool, tx: &mut Tx| {
-                if over {
-                    set_treemap_card_hovered(Some(path_card_hover.clone()));
-                } else {
-                    set_treemap_card_hovered(None);
-                    if s.gui().treemap_hovered_path.as_ref() == Some(&path_card_hover) {
-                        dispatch(s, tx, GuiAction::SetDiskTreemapHover(None));
+            let file_count_str = file_count.to_string();
+            let mut hover_body = col()
+                .w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .gap(6.0)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            el().size(8.0, 8.0)
+                                .radius(4.0)
+                                .fill(base_color)
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            text(&r.name)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(text(kind_str).font(k.ty.small).color(k.c.text_muted)),
+                )
+                .child(
+                    text(r.path.display().to_string())
+                        .font(theme.ty_mono_path)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full(),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(10.0)
+                        .center_y()
+                        .flex_wrap()
+                        .child(
+                            text(format!("{} ({pct:.1}%)", format_bytes(r.size_bytes)))
+                                .font(theme.ty_mono_num)
+                                .color(k.c.text_accent),
+                        )
+                        .child(
+                            text(tr_fmt(
+                                lang,
+                                "gui.charts.files",
+                                &[("file_count", &file_count_str)],
+                            ))
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_muted),
+                        )
+                        .child(text(age_str).font(k.ty.small).color(k.c.text_faint)),
+                );
+            if is_staged {
+                hover_body = hover_body.child(
+                    text(tr(lang, "gui.charts.staged_in_collector_basket"))
+                        .font(k.ty.small_medium)
+                        .color(border_staged),
+                );
+            }
+            hover_body = hover_body.child(card_actions);
+
+            let mut hc = HoverCard::new(format!("disk-treemap-hover-{idx}"))
+                .trigger(tile)
+                .open(true)
+                .placement(Placement::Top)
+                .gutter(6.0)
+                .min_width(230.0)
+                .max_width(320.0)
+                .label(r.name.clone())
+                .on_hover_tx(move |s: &mut S, over: bool, tx: &mut Tx| {
+                    if over {
+                        s.gui()
+                            .ephemeral
+                            .set_treemap_card_hovered(Some(path_card_hover.clone()));
+                    } else {
+                        s.gui().ephemeral.set_treemap_card_hovered(None);
+                        if s.gui().treemap_hovered_path.as_ref() == Some(&path_card_hover) {
+                            dispatch(s, tx, GuiAction::SetDiskTreemapHover(None));
+                        }
                     }
-                }
-            })
-            .child(hover_body);
-        if allows_glass {
-            hc = hc.backdrop_blur(18.0).surface_fill(theme.surface_glass);
-        }
+                })
+                .child(hover_body);
+            if allows_glass {
+                hc = hc.backdrop_blur(18.0).surface_fill(theme.surface_glass);
+            }
 
-        let placed_tile = hc
-            .build(k, layer)
-            .absolute(r.x + pad, r.y + pad)
-            .w(tile_w)
-            .h(tile_h);
+            hc.build(k, layer)
+                .absolute(r.x + pad, r.y + pad)
+                .w(tile_w)
+                .h(tile_h)
+        } else {
+            tile.absolute(r.x + pad, r.y + pad).w(tile_w).h(tile_h)
+        };
 
         container = container.child(placed_tile);
     }
@@ -1387,12 +1359,9 @@ pub fn interactive_treemap_v2<S: GuiHost>(
     // Right-click context menu for any treemap tile
     let ctx_point = ctx_state.as_ref().map(|c| c.point);
     let mut menu = context_menu("disk-treemap-ctx-menu", container, ctx_point)
-        .label(match lang {
-            Language::En => "Space Lens actions",
-            Language::Vi => "Thao tác Space Lens",
-        })
+        .label(tr(lang, "gui.charts.space_lens_actions"))
         .on_close_tx(move |s: &mut S, tx: &mut Tx| {
-            set_treemap_ctx_menu(None);
+            s.gui().ephemeral.set_treemap_ctx_menu(None);
             dispatch(s, tx, GuiAction::SetDiskTreemapHover(None));
         });
     if allows_glass {
@@ -1405,22 +1374,16 @@ pub fn interactive_treemap_v2<S: GuiHost>(
         let stage_bytes = ctx.size_bytes;
         let stage_is_dir = ctx.is_dir;
         let stage_label = if already_staged {
-            match lang {
-                Language::En => "Remove from Collector Basket",
-                Language::Vi => "Bỏ khỏi Giỏ gom dọn",
-            }
+            tr(lang, "gui.charts.remove_from_collector_basket")
         } else {
-            match lang {
-                Language::En => "Stage to Collector Basket",
-                Language::Vi => "Đưa vào Giỏ gom dọn",
-            }
+            tr(lang, "gui.charts.stage_to_collector_basket")
         };
         menu = menu.item(
             MenuItem::new(stage_label)
                 .key("treemap-ctx-stage")
                 .checked(already_staged)
                 .on_select_tx(move |s: &mut S, tx: &mut Tx| {
-                    set_treemap_ctx_menu(None);
+                    s.gui().ephemeral.set_treemap_ctx_menu(None);
                     dispatch(
                         s,
                         tx,
@@ -1436,15 +1399,12 @@ pub fn interactive_treemap_v2<S: GuiHost>(
         if ctx.is_dir {
             let drill_path = ctx.path.clone();
             menu = menu.item(
-                MenuItem::new(match lang {
-                    Language::En => "Drill Into Folder",
-                    Language::Vi => "Mở thư mục này",
-                })
-                .key("treemap-ctx-drill")
-                .on_select_tx(move |s: &mut S, tx: &mut Tx| {
-                    set_treemap_ctx_menu(None);
-                    dispatch(s, tx, GuiAction::DrillIntoDiskPath(drill_path.clone()));
-                }),
+                MenuItem::new(tr(lang, "gui.charts.drill_into_folder"))
+                    .key("treemap-ctx-drill")
+                    .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                        s.gui().ephemeral.set_treemap_ctx_menu(None);
+                        dispatch(s, tx, GuiAction::DrillIntoDiskPath(drill_path.clone()));
+                    }),
             );
         }
 
@@ -1453,28 +1413,22 @@ pub fn interactive_treemap_v2<S: GuiHost>(
         menu = menu
             .separator()
             .item(
-                MenuItem::new(match lang {
-                    Language::En => "Reveal in File Manager",
-                    Language::Vi => "Mở trong trình quản lý tệp",
-                })
-                .key("treemap-ctx-reveal")
-                .icon(&glyphs::EYE)
-                .on_select_tx(move |s: &mut S, tx: &mut Tx| {
-                    set_treemap_ctx_menu(None);
-                    dispatch(s, tx, GuiAction::RevealPath(reveal_path.clone()));
-                }),
+                MenuItem::new(tr(lang, "gui.charts.reveal_in_file_manager"))
+                    .key("treemap-ctx-reveal")
+                    .icon(&glyphs::EYE)
+                    .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                        s.gui().ephemeral.set_treemap_ctx_menu(None);
+                        dispatch(s, tx, GuiAction::RevealPath(reveal_path.clone()));
+                    }),
             )
             .item(
-                MenuItem::new(match lang {
-                    Language::En => "Copy Path",
-                    Language::Vi => "Sao chép đường dẫn",
-                })
-                .key("treemap-ctx-copy")
-                .icon(&glyphs::COPY)
-                .on_select_tx(move |s: &mut S, tx: &mut Tx| {
-                    set_treemap_ctx_menu(None);
-                    dispatch(s, tx, GuiAction::CopyPathToClipboard(copy_path.clone()));
-                }),
+                MenuItem::new(tr(lang, "dev.inspector.copy_path"))
+                    .key("treemap-ctx-copy")
+                    .icon(&glyphs::COPY)
+                    .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                        s.gui().ephemeral.set_treemap_ctx_menu(None);
+                        dispatch(s, tx, GuiAction::CopyPathToClipboard(copy_path.clone()));
+                    }),
             );
     }
 
@@ -1496,19 +1450,933 @@ pub fn interactive_treemap<S: GuiHost>(
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let mut scratch_layer = Vec::new();
+    let ephemeral = GuiUiEphemeral::default();
     interactive_treemap_v2(
         theme,
         Language::En,
         rects,
+        None,
+        None,
         width,
         height,
         hovered_path,
         color_mode,
         active_node,
         basket,
+        &ephemeral,
         &mut scratch_layer,
         dispatch,
     )
+}
+
+pub fn provenance_short_tag(flags: NodeProvenanceFlags) -> Option<&'static str> {
+    if flags.contains(NodeProvenanceFlags::PERMISSION_DENIED) {
+        Some("[Denied]")
+    } else if flags.contains(NodeProvenanceFlags::FIRMLINK_TWIN) {
+        Some("[Firmlink]")
+    } else if flags.contains(NodeProvenanceFlags::SKIPPED_MOUNT) {
+        Some("[Mount]")
+    } else if flags.contains(NodeProvenanceFlags::REFLINK_RECLAIMABLE) {
+        Some("[Reflink]")
+    } else if flags.contains(NodeProvenanceFlags::SPARSE_FILE) {
+        Some("[Sparse]")
+    } else if flags.contains(NodeProvenanceFlags::APFS_CLONE) {
+        Some("[Clone]")
+    } else if flags.contains(NodeProvenanceFlags::HARDLINK_DUPLICATE) {
+        Some("[Hardlink]")
+    } else {
+        None
+    }
+}
+
+/// Renders Treemap 3.0: 2-level nested folder previews (`child_previews`), Van Wijk cushion shading
+/// (`cushion_rgb_scale`), clickable `"Other"` tail tile, bidirectional hover/selection sync,
+/// provenance badges, and lazy `HoverCard` + `context_menu`.
+#[allow(clippy::too_many_arguments)]
+pub fn interactive_treemap_v3<S: GuiHost>(
+    theme: &BroomieTheme,
+    lang: Language,
+    nested_rects: &[NestedTreemapRect],
+    tile_colors_rgba: Option<&[[f32; 4]]>,
+    hovered_meta: Option<(u64, Option<chrono::DateTime<Utc>>)>,
+    width: f32,
+    height: f32,
+    hovered_path: Option<&PathBuf>,
+    selected_path: Option<&PathBuf>,
+    other_expanded: bool,
+    color_mode: DiskColorMode,
+    basis: DiskSizeBasis,
+    active_node: Option<&DiskTreeNode>,
+    provenance_by_path: Option<&std::collections::BTreeMap<PathBuf, NodeProvenanceFlags>>,
+    basket: &CollectorBasket,
+    ephemeral: &GuiUiEphemeral,
+    layer: &mut Vec<El>,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let high_contrast = theme.is_high_contrast();
+    let allows_glass = theme.allows_glass();
+    let border_staged = k.c.warning.fg;
+    let border_selected = k.c.bg_accent;
+    let hatch_color = Color {
+        r: 1.0,
+        g: 0.88,
+        b: 0.45,
+        a: if theme.dark { 0.24 } else { 0.30 },
+    };
+
+    let rects_owned: Vec<NestedTreemapRect> = nested_rects.to_vec();
+    let staged_flags: Vec<bool> = nested_rects
+        .iter()
+        .map(|nr| {
+            !nr.is_other
+                && basket.items().iter().any(|item| {
+                    item.path == nr.rect.path
+                        || (item.is_dir && nr.rect.path.starts_with(&item.path))
+                })
+        })
+        .collect();
+    let max_bytes = nested_rects
+        .iter()
+        .map(|nr| nr.rect.size_bytes)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let now = Utc::now();
+
+    let fallback_colors: Vec<[f32; 4]> = if tile_colors_rgba.is_none() {
+        let meta_map: HashMap<PathBuf, Option<chrono::DateTime<Utc>>> = active_node
+            .map(|node| {
+                node.children
+                    .iter()
+                    .map(|c| (c.path.clone(), c.modified_at))
+                    .collect()
+            })
+            .unwrap_or_default();
+        nested_rects
+            .iter()
+            .enumerate()
+            .map(|(idx, nr)| {
+                let mtime = meta_map.get(&nr.rect.path).copied().flatten();
+                let c = treemap_tile_color(theme, &nr.rect, idx, max_bytes, color_mode, mtime, now);
+                [c.r, c.g, c.b, c.a]
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let resolved_colors = tile_colors_rgba.unwrap_or(&fallback_colors);
+
+    let bg_fill = k.c.bg_base;
+    let sub_border = Color::WHITE.alpha(if theme.dark { 0.20 } else { 0.32 });
+    let sub_fill = Color::BLACK.alpha(if theme.dark { 0.16 } else { 0.08 });
+    let bg_canvas = canvas_with(move |_size: [f32; 2], _scale: f32| {
+        let mut shape = Shape::new();
+        for nr in &rects_owned {
+            let r = &nr.rect;
+            let pad = 1.5;
+            let rw = (r.w - pad * 2.0).max(2.0);
+            let rh = (r.h - pad * 2.0).max(2.0);
+            shape = shape.rounded_rect([r.x + pad, r.y + pad, rw, rh], 5.0, bg_fill);
+            for sub in &nr.child_previews {
+                if sub.w >= 10.0 && sub.h >= 8.0 {
+                    shape = shape.rounded_rect(
+                        [
+                            sub.x + 1.0,
+                            sub.y + 1.0,
+                            (sub.w - 2.0).max(2.0),
+                            (sub.h - 2.0).max(2.0),
+                        ],
+                        3.0,
+                        sub_fill,
+                    );
+                    shape = shape.rounded_rect(
+                        [sub.x + 1.0, sub.y + 1.0, (sub.w - 2.0).max(2.0), 1.0],
+                        0.5,
+                        sub_border,
+                    );
+                }
+            }
+        }
+        shape
+    })
+    .key("disk-treemap-canvas")
+    .w(width)
+    .h(height);
+
+    let mut container = el()
+        .key("disk-treemap")
+        .w(width)
+        .h(height)
+        .radius(k.radius.md)
+        .continuous_corners()
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_muted)
+        .child(bg_canvas.absolute(0.0, 0.0));
+
+    let ctx_state = ephemeral.treemap_ctx_menu();
+    let ctx_open = ctx_state.is_some();
+    let total_bytes: u64 = nested_rects
+        .iter()
+        .map(|nr| nr.rect.size_bytes)
+        .sum::<u64>()
+        .max(1);
+
+    for (idx, nr) in nested_rects.iter().enumerate() {
+        let r = &nr.rect;
+        let rgba = resolved_colors
+            .get(idx)
+            .copied()
+            .unwrap_or([0.4, 0.5, 0.7, 1.0]);
+        let cushion = nr.cushion_rgb_scale.clamp(0.65, 1.15);
+        let base_color = if high_contrast {
+            Color {
+                r: rgba[0],
+                g: rgba[1],
+                b: rgba[2],
+                a: rgba[3],
+            }
+        } else {
+            Color {
+                r: (rgba[0] * cushion).clamp(0.0, 1.0),
+                g: (rgba[1] * cushion).clamp(0.0, 1.0),
+                b: (rgba[2] * cushion).clamp(0.0, 1.0),
+                a: rgba[3],
+            }
+        };
+        let is_hovered = hovered_path == Some(&r.path);
+        let is_selected = selected_path == Some(&r.path) || (nr.is_other && other_expanded);
+        let is_staged = staged_flags.get(idx).copied().unwrap_or(false);
+        let is_staged_direct =
+            !nr.is_other && basket.items().iter().any(|item| item.path == r.path);
+        let pct = (r.size_bytes as f64 / total_bytes as f64) * 100.0;
+
+        let prov_flags = provenance_by_path
+            .and_then(|m| m.get(&r.path).copied())
+            .unwrap_or(NodeProvenanceFlags::NONE);
+        let prov_tag = provenance_short_tag(prov_flags);
+
+        let display_name = if nr.is_other {
+            format!("⊕ {}", r.name)
+        } else if is_staged {
+            format!("✓ {}", r.name)
+        } else {
+            r.name.clone()
+        };
+        let tile_label = format!(
+            "{display_name} — {} ({pct:.1}%)",
+            format_bytes(r.size_bytes)
+        );
+
+        let path_click = r.path.clone();
+        let path_hover = r.path.clone();
+        let path_ctx = r.path.clone();
+        let tile_bytes = r.size_bytes;
+        let tile_is_dir = r.is_dir;
+        let is_other = nr.is_other;
+
+        let (tile_fg, tile_sub_fg) = tile_best_ink(base_color);
+        let top_left = base_color
+            .mix(Color::WHITE, if theme.dark { 0.14 } else { 0.18 })
+            .alpha(if is_hovered || is_staged || is_selected {
+                0.96
+            } else {
+                0.88
+            });
+        let bot_right = base_color
+            .mix(Color::BLACK, if theme.dark { 0.18 } else { 0.12 })
+            .alpha(if is_hovered || is_staged || is_selected {
+                0.94
+            } else {
+                0.84
+            });
+
+        let pad = 1.5;
+        let tile_w = (r.w - pad * 2.0).max(4.0);
+        let tile_h = (r.h - pad * 2.0).max(4.0);
+
+        let mut tile = row()
+            .key(format!("disk-treemap-tile-{idx}"))
+            .role("button")
+            .label(tile_label)
+            .w_full()
+            .h_full()
+            .padding(if tile_w >= 88.0 && tile_h >= 40.0 {
+                7.0
+            } else {
+                4.0
+            })
+            .radius(5.0)
+            .continuous_corners()
+            .on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| {
+                if is_other {
+                    return;
+                }
+                if inside {
+                    if s.gui().treemap_hovered_path.as_ref() != Some(&path_hover) {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::SetDiskTreemapHover(Some(path_hover.clone())),
+                        );
+                    }
+                } else if s.gui().treemap_hovered_path.as_ref() == Some(&path_hover)
+                    && !s.gui().ephemeral.is_treemap_card_hovered(&path_hover)
+                {
+                    dispatch(s, tx, GuiAction::SetDiskTreemapHover(None));
+                }
+            })
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                s.gui().ephemeral.set_treemap_ctx_menu(None);
+                if is_other {
+                    dispatch(s, tx, GuiAction::ToggleDiskTreemapOtherExpanded);
+                } else if tile_is_dir {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetDiskSelectedPath(Some(path_click.clone())),
+                    );
+                    dispatch(s, tx, GuiAction::DrillIntoDiskPath(path_click.clone()));
+                } else {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetDiskSelectedPath(Some(path_click.clone())),
+                    );
+                }
+            })
+            .on_secondary_press(move |s: &mut S, point, tx: &mut Tx| {
+                if is_other {
+                    return;
+                }
+                s.gui()
+                    .ephemeral
+                    .set_treemap_ctx_menu(Some(TreemapContextMenuState {
+                        path: path_ctx.clone(),
+                        size_bytes: tile_bytes,
+                        is_dir: tile_is_dir,
+                        point,
+                    }));
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::SetDiskTreemapHover(Some(path_ctx.clone())),
+                );
+            });
+
+        if high_contrast {
+            tile = tile.fill(base_color).border(
+                if is_staged || is_hovered || is_selected {
+                    2.0
+                } else {
+                    1.0
+                },
+                if is_staged {
+                    border_staged
+                } else if is_selected {
+                    border_selected
+                } else if is_hovered {
+                    k.c.text_base
+                } else {
+                    k.c.border_strong
+                },
+            );
+        } else {
+            tile = tile
+                .fill(base_color.alpha(if is_hovered || is_staged || is_selected {
+                    0.94
+                } else {
+                    0.86
+                }))
+                .linear_gradient(140.0, [(0.0, top_left), (1.0, bot_right)]);
+            if is_staged {
+                tile = tile.border(2.0, border_staged);
+            } else if is_selected {
+                tile = tile.border(2.0, border_selected);
+            } else if is_hovered {
+                tile = tile.border(1.5, Color::WHITE.alpha(0.88));
+            } else {
+                tile = tile.border(
+                    1.0,
+                    Color::WHITE.alpha(if theme.dark { 0.16 } else { 0.28 }),
+                );
+            }
+        }
+
+        if is_staged && !high_contrast && tile_w >= 16.0 && tile_h >= 16.0 {
+            let hatch_w = tile_w;
+            let hatch_h = tile_h;
+            let hatch_overlay = canvas_with(move |_size: [f32; 2], _scale: f32| {
+                let mut shape = Shape::new();
+                let step = 12.0;
+                let span = hatch_w + hatch_h;
+                let mut d = step;
+                while d < span {
+                    let sx = d.min(hatch_w);
+                    let sy = (d - sx).max(0.0);
+                    let ex = (d - hatch_h).max(0.0).min(hatch_w);
+                    let ey = d.min(hatch_h);
+                    if (sx - ex).abs() > 1.0 || (sy - ey).abs() > 1.0 {
+                        shape = shape.line([sx, sy], [ex, ey], 1.25, LineCap::Butt, hatch_color);
+                    }
+                    d += step;
+                }
+                shape
+            })
+            .absolute(0.0, 0.0)
+            .w(tile_w)
+            .h(tile_h)
+            .a11y_hidden();
+            tile = tile.child(hatch_overlay);
+        }
+
+        // Render 2-level nested folder preview overlay inside large parent tiles (`>= 120x72px`)
+        if !nr.child_previews.is_empty() && tile_w >= 120.0 && tile_h >= 72.0 {
+            for (sidx, sub) in nr.child_previews.iter().take(6).enumerate() {
+                if sub.w < 26.0 || sub.h < 18.0 {
+                    continue;
+                }
+                let rx = (sub.x - (r.x + pad)).max(4.0);
+                let ry = (sub.y - (r.y + pad)).max(26.0);
+                let rw = (sub.w - 3.0).min(tile_w - rx - 4.0);
+                let rh = (sub.h - 3.0).min(tile_h - ry - 4.0);
+                if rw >= 24.0 && rh >= 14.0 {
+                    let sub_badge = el()
+                        .key(format!("disk-treemap-sub-{idx}-{sidx}"))
+                        .w(rw)
+                        .h(rh)
+                        .px(4.0)
+                        .py(2.0)
+                        .radius(3.0)
+                        .fill(Color::BLACK.alpha(if theme.dark { 0.24 } else { 0.14 }))
+                        .border(1.0, Color::WHITE.alpha(0.18))
+                        .a11y_hidden()
+                        .child(text(&sub.name).font(k.ty.small).color(tile_fg).truncate())
+                        .absolute(rx, ry);
+                    tile = tile.child(sub_badge);
+                }
+            }
+        }
+
+        if tile_w >= 80.0 && tile_h >= 38.0 {
+            let mut head = row().w_full().min_w(0.0).gap(4.0).center_y().child(
+                text(&display_name)
+                    .font(k.ty.small_medium)
+                    .color(tile_fg)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            );
+            if let Some(tag) = prov_tag
+                && tile_w >= 130.0
+            {
+                head = head.child(text(tag).font(k.ty.small).color(tile_sub_fg));
+            }
+            if is_staged && tile_w >= 110.0 {
+                head = head.child(
+                    row()
+                        .h(16.0)
+                        .px(5.0)
+                        .center()
+                        .radius(4.0)
+                        .fill(Color::BLACK.alpha(0.45))
+                        .border(1.0, border_staged)
+                        .child(text("✓").font(k.ty.small_medium).color(border_staged)),
+                );
+            }
+            tile = tile.child(
+                col().w_full().min_w(0.0).gap(2.0).child(head).child(
+                    text(format!("{} ({pct:.0}%)", format_bytes(r.size_bytes)))
+                        .font(theme.ty_mono_num)
+                        .color(tile_sub_fg)
+                        .truncate(),
+                ),
+            );
+        } else if tile_w >= 46.0 && tile_h >= 20.0 {
+            tile = tile.child(
+                text(&display_name)
+                    .font(k.ty.small)
+                    .color(tile_fg)
+                    .truncate(),
+            );
+        }
+
+        let card_open = is_hovered && !ctx_open && !nr.is_other;
+        let placed_tile = if card_open {
+            let (file_count, modified_at) = hovered_meta.unwrap_or_else(|| {
+                active_node
+                    .and_then(|node| node.children.iter().find(|c| c.path == r.path))
+                    .map(|c| (c.file_count, c.modified_at))
+                    .unwrap_or((if r.is_dir { 0 } else { 1 }, None))
+            });
+            let path_card_hover = r.path.clone();
+            let path_card_stage = r.path.clone();
+            let path_card_drill = r.path.clone();
+
+            let kind_str = if r.is_dir {
+                tr(lang, "gui.charts.folder")
+            } else {
+                tr(lang, "disk.kind_file")
+            };
+            let age_str = format_tile_age(lang, modified_at, now);
+            let stage_btn_label = if is_staged_direct {
+                tr(lang, "gui.charts.unstage")
+            } else {
+                tr(lang, "space_lens.stage_btn")
+            };
+            let drill_btn_label = tr(lang, "gui.charts.drill_in");
+
+            let mut card_actions = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    Button::new(stage_btn_label)
+                        .variant(if is_staged_direct {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Mini)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::ToggleCollectorBasketItem {
+                                    path: path_card_stage.clone(),
+                                    size_bytes: tile_bytes,
+                                    is_dir: tile_is_dir,
+                                },
+                            );
+                        })
+                        .build(k),
+                );
+            if r.is_dir {
+                card_actions = card_actions.child(
+                    Button::new(drill_btn_label)
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            s.gui().ephemeral.set_treemap_card_hovered(None);
+                            dispatch(s, tx, GuiAction::DrillIntoDiskPath(path_card_drill.clone()));
+                        })
+                        .build(k),
+                );
+            }
+
+            let file_count_str = file_count.to_string();
+            let basis_label = match basis {
+                DiskSizeBasis::Allocated => tr(lang, "space_lens.basis_allocated"),
+                DiskSizeBasis::Apparent => tr(lang, "space_lens.basis_apparent"),
+            };
+            let mut hover_body = col()
+                .w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .gap(6.0)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            el().size(8.0, 8.0)
+                                .radius(4.0)
+                                .fill(base_color)
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            text(&r.name)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(text(kind_str).font(k.ty.small).color(k.c.text_muted)),
+                )
+                .child(
+                    text(r.path.display().to_string())
+                        .font(theme.ty_mono_path)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full(),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(10.0)
+                        .center_y()
+                        .flex_wrap()
+                        .child(
+                            text(format!(
+                                "{} ({pct:.1}%) • {basis_label}",
+                                format_bytes(r.size_bytes)
+                            ))
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_accent),
+                        )
+                        .child(
+                            text(tr_fmt(
+                                lang,
+                                "gui.charts.files",
+                                &[("file_count", &file_count_str)],
+                            ))
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_muted),
+                        )
+                        .child(text(age_str).font(k.ty.small).color(k.c.text_faint)),
+                );
+            if let Some(tag) = prov_tag {
+                hover_body =
+                    hover_body.child(text(tag).font(k.ty.small_medium).color(k.c.warning.fg));
+            }
+            if is_staged {
+                hover_body = hover_body.child(
+                    text(tr(lang, "gui.charts.staged_in_collector_basket"))
+                        .font(k.ty.small_medium)
+                        .color(border_staged),
+                );
+            }
+            hover_body = hover_body.child(card_actions);
+
+            let mut hc = HoverCard::new(format!("disk-treemap-hover-{idx}"))
+                .trigger(tile)
+                .open(true)
+                .placement(Placement::Top)
+                .gutter(6.0)
+                .min_width(230.0)
+                .max_width(320.0)
+                .label(r.name.clone())
+                .on_hover_tx(move |s: &mut S, over: bool, tx: &mut Tx| {
+                    if over {
+                        s.gui()
+                            .ephemeral
+                            .set_treemap_card_hovered(Some(path_card_hover.clone()));
+                    } else {
+                        s.gui().ephemeral.set_treemap_card_hovered(None);
+                        if s.gui().treemap_hovered_path.as_ref() == Some(&path_card_hover) {
+                            dispatch(s, tx, GuiAction::SetDiskTreemapHover(None));
+                        }
+                    }
+                })
+                .child(hover_body);
+            if allows_glass {
+                hc = hc.backdrop_blur(18.0).surface_fill(theme.surface_glass);
+            }
+
+            hc.build(k, layer)
+                .absolute(r.x + pad, r.y + pad)
+                .w(tile_w)
+                .h(tile_h)
+        } else {
+            tile.absolute(r.x + pad, r.y + pad).w(tile_w).h(tile_h)
+        };
+
+        container = container.child(placed_tile);
+    }
+
+    let ctx_point = ctx_state.as_ref().map(|c| c.point);
+    let mut menu = context_menu("disk-treemap-ctx-menu", container, ctx_point)
+        .label(tr(lang, "gui.charts.space_lens_actions"))
+        .on_close_tx(move |s: &mut S, tx: &mut Tx| {
+            s.gui().ephemeral.set_treemap_ctx_menu(None);
+            dispatch(s, tx, GuiAction::SetDiskTreemapHover(None));
+        });
+    if allows_glass {
+        menu = menu.backdrop_blur(18.0).surface_fill(theme.surface_glass);
+    }
+
+    if let Some(ctx) = ctx_state {
+        let already_staged = basket.items().iter().any(|item| item.path == ctx.path);
+        let stage_path = ctx.path.clone();
+        let stage_bytes = ctx.size_bytes;
+        let stage_is_dir = ctx.is_dir;
+        let stage_label = if already_staged {
+            tr(lang, "gui.charts.remove_from_collector_basket")
+        } else {
+            tr(lang, "gui.charts.stage_to_collector_basket")
+        };
+        menu = menu.item(
+            MenuItem::new(stage_label)
+                .key("treemap-ctx-stage")
+                .checked(already_staged)
+                .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                    s.gui().ephemeral.set_treemap_ctx_menu(None);
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::ToggleCollectorBasketItem {
+                            path: stage_path.clone(),
+                            size_bytes: stage_bytes,
+                            is_dir: stage_is_dir,
+                        },
+                    );
+                }),
+        );
+
+        if ctx.is_dir {
+            let drill_path = ctx.path.clone();
+            menu = menu.item(
+                MenuItem::new(tr(lang, "gui.charts.drill_into_folder"))
+                    .key("treemap-ctx-drill")
+                    .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                        s.gui().ephemeral.set_treemap_ctx_menu(None);
+                        dispatch(s, tx, GuiAction::DrillIntoDiskPath(drill_path.clone()));
+                    }),
+            );
+        }
+
+        let reveal_path = ctx.path.clone();
+        let copy_path = ctx.path.clone();
+        menu = menu
+            .separator()
+            .item(
+                MenuItem::new(tr(lang, "gui.charts.reveal_in_file_manager"))
+                    .key("treemap-ctx-reveal")
+                    .icon(&glyphs::EYE)
+                    .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                        s.gui().ephemeral.set_treemap_ctx_menu(None);
+                        dispatch(s, tx, GuiAction::RevealPath(reveal_path.clone()));
+                    }),
+            )
+            .item(
+                MenuItem::new(tr(lang, "dev.inspector.copy_path"))
+                    .key("treemap-ctx-copy")
+                    .icon(&glyphs::COPY)
+                    .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                        s.gui().ephemeral.set_treemap_ctx_menu(None);
+                        dispatch(s, tx, GuiAction::CopyPathToClipboard(copy_path.clone()));
+                    }),
+            );
+    }
+
+    menu.build(k, layer)
+}
+
+/// Renders Space Lens 3.0 concentric Sunburst rings (`3–5` rings via `canvas_with`, folding `< 1.5°`
+/// slices) paired with an interactive ring slice selector for drill-in and basket staging.
+#[allow(clippy::too_many_arguments)]
+pub fn interactive_sunburst<S: GuiHost>(
+    theme: &BroomieTheme,
+    lang: Language,
+    arcs: &[SunburstArc],
+    active_node: &DiskTreeNode,
+    basis: DiskSizeBasis,
+    width: f32,
+    height: f32,
+    hovered_path: Option<&PathBuf>,
+    selected_path: Option<&PathBuf>,
+    can_go_up: bool,
+    up_depth: usize,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let ring_size = width.min(height).clamp(200.0, 320.0);
+    let arcs_owned = arcs.to_vec();
+    let palette = theme.chart_palette;
+    let track_bg = k.c.layer_03;
+    let hovered_owned = hovered_path.cloned();
+    let selected_owned = selected_path.cloned();
+    let other_color = k.c.text_faint.alpha(0.55);
+
+    let ring_canvas = canvas_with(move |size: [f32; 2], _scale: f32| {
+        let cx = size[0] * 0.5;
+        let cy = size[1] * 0.5;
+        let max_r = (size[0].min(size[1]) * 0.5 - 8.0).max(40.0);
+        let inner_hub = max_r * 0.25;
+        let ring_count = arcs_owned
+            .iter()
+            .map(|a| a.depth)
+            .max()
+            .unwrap_or(1)
+            .clamp(1, 5);
+        let band_span = (max_r - inner_hub) / (ring_count as f32);
+        let stroke_w = (band_span - 3.0).max(6.0);
+
+        let mut shape = Shape::new();
+        // Faint concentric guide rings
+        for d in 1..=ring_count {
+            let mid_r = inner_hub + (d as f32 - 0.5) * band_span;
+            let steps = 48usize;
+            let mut pts = Vec::with_capacity(steps + 1);
+            for i in 0..=steps {
+                let a = (i as f32 / steps as f32) * std::f32::consts::TAU;
+                pts.push([cx + mid_r * a.cos(), cy + mid_r * a.sin()]);
+            }
+            shape = shape.stroke_with(pts, true, stroke_w, LineCap::Butt, track_bg.alpha(0.32));
+        }
+
+        for (idx, arc) in arcs_owned.iter().enumerate() {
+            if arc.depth == 0 || arc.depth > 5 || arc.sweep_angle_rad <= 0.005 {
+                continue;
+            }
+            let mid_r = inner_hub + (arc.depth as f32 - 0.5) * band_span;
+            let steps = ((arc.sweep_angle_rad / 0.08).ceil() as usize).clamp(3, 64);
+            let mut pts = Vec::with_capacity(steps + 1);
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                let a = arc.start_angle_rad + t * arc.sweep_angle_rad - std::f32::consts::FRAC_PI_2;
+                pts.push([cx + mid_r * a.cos(), cy + mid_r * a.sin()]);
+            }
+            let base = if arc.is_other {
+                other_color
+            } else {
+                palette[(idx + arc.depth) % palette.len()]
+            };
+            let is_hl = hovered_owned.as_ref() == Some(&arc.path)
+                || selected_owned.as_ref() == Some(&arc.path);
+            let col = if is_hl {
+                base.mix(Color::WHITE, 0.25)
+            } else {
+                base.alpha(if arc.depth == 1 { 0.92 } else { 0.78 })
+            };
+            shape = shape.stroke_with(pts, false, stroke_w, LineCap::Butt, col);
+        }
+        shape
+    })
+    .key("disk-sunburst-canvas")
+    .w(ring_size)
+    .h(ring_size);
+
+    let total_bytes = basis.node_bytes(active_node);
+    let mut center_hub = col()
+        .w(ring_size * 0.44)
+        .center()
+        .gap(2.0)
+        .child(
+            text(&active_node.name)
+                .font(k.ty.small_medium)
+                .color(k.c.text_base)
+                .truncate(),
+        )
+        .child(
+            text(format_bytes(total_bytes))
+                .font(theme.ty_mono_num)
+                .color(k.c.text_accent),
+        );
+    if can_go_up {
+        center_hub = center_hub.child(
+            Button::new(tr(lang, "gui.disk.up"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::NavigateDiskBreadcrumb(up_depth));
+                })
+                .build(k)
+                .key("disk-sunburst-up-btn"),
+        );
+    }
+
+    let wheel_box = el()
+        .key("disk-sunburst")
+        .w(ring_size)
+        .h(ring_size)
+        .center()
+        .child(ring_canvas.absolute(0.0, 0.0))
+        .child(center_hub);
+
+    // Interactive slice chips for top depth-1..2 arcs (capped at 24 for 60fps)
+    let mut slice_list = col().w_full().min_w(0.0).gap(4.0);
+    for (idx, arc) in arcs.iter().filter(|a| a.depth <= 2).take(24).enumerate() {
+        let p = arc.path.clone();
+        let is_dir = arc.is_dir;
+        let is_other = arc.is_other;
+        let is_sel = selected_path == Some(&arc.path) || hovered_path == Some(&arc.path);
+        let swatch = if arc.is_other {
+            other_color
+        } else {
+            palette[(idx + arc.depth) % palette.len()]
+        };
+        let label = format!(
+            "{}{} — {} ({:.1}%)",
+            if arc.depth > 1 { "  ↳ " } else { "" },
+            arc.name,
+            format_bytes(arc.size_bytes),
+            arc.ratio * 100.0
+        );
+        let p_hover = arc.path.clone();
+        slice_list = slice_list.child(
+            row()
+                .key(format!("disk-sunburst-slice-{idx}"))
+                .role("button")
+                .label(label.clone())
+                .w_full()
+                .min_w(0.0)
+                .padding(6.0)
+                .gap(8.0)
+                .center_y()
+                .radius(k.radius.xs)
+                .fill(if is_sel { k.c.layer_03 } else { k.c.layer_01 })
+                .hover_fill(k.c.layer_02)
+                .border(
+                    1.0,
+                    if is_sel {
+                        k.c.bg_accent
+                    } else {
+                        k.c.border_muted
+                    },
+                )
+                .on_hover_change(move |s: &mut S, over: bool, tx: &mut Tx| {
+                    if !is_other {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::SetDiskTreemapHover(if over {
+                                Some(p_hover.clone())
+                            } else {
+                                None
+                            }),
+                        );
+                    }
+                })
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    if is_other {
+                        dispatch(s, tx, GuiAction::ToggleDiskTreemapOtherExpanded);
+                    } else {
+                        dispatch(s, tx, GuiAction::SetDiskSelectedPath(Some(p.clone())));
+                        if is_dir {
+                            dispatch(s, tx, GuiAction::DrillIntoDiskPath(p.clone()));
+                        }
+                    }
+                })
+                .child(el().size(10.0, 10.0).radius(3.0).fill(swatch).a11y_hidden())
+                .child(
+                    text(label)
+                        .font(k.ty.small)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        );
+    }
+
+    row()
+        .key("disk-sunburst-container")
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .items_start()
+        .flex_wrap()
+        .child(wheel_box)
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(200.0)
+                .max_h(ring_size.max(260.0))
+                .scroll(rune::ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_bar(k)
+                .child(slice_list),
+        )
 }
 
 #[cfg(test)]

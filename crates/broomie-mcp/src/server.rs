@@ -5,6 +5,7 @@ use broomie_core::CoreBackend;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::McpError;
@@ -16,6 +17,7 @@ pub const MAX_JSON_RPC_LINE_BYTES: usize = 2 * 1024 * 1024;
 const WORKER_QUEUE_CAPACITY: usize = 64;
 const RESPONSE_QUEUE_CAPACITY: usize = 64;
 const MAX_PENDING_PIPELINED: usize = 4096;
+const MAX_CONCURRENT_TOOL_CALLS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum RequestIdKey {
@@ -166,20 +168,54 @@ where
     let worker_in_flight = Arc::clone(&in_flight);
     let worker_resp_tx = resp_tx.clone();
     let worker_handle = tokio::spawn(async move {
-        while let Some(task) = tools_rx.recv().await {
-            let outcome = call_tool_rpc_cancellable(
-                &task.name,
-                task.arguments,
-                &worker_backend,
-                task.cancel.clone(),
-            )
-            .await;
-            remove_in_flight(&worker_in_flight, &task.id_key, task.invocation_id);
-            let rpc_resp = tool_outcome_to_rpc_response(task.id, outcome);
-            if let Some(line) = rpc_resp.to_json_line()
-                && worker_resp_tx.send(line).await.is_err()
-            {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TOOL_CALLS));
+        let mut join_set = JoinSet::new();
+        let mut rx_closed = false;
+
+        loop {
+            if rx_closed && join_set.is_empty() {
                 break;
+            }
+
+            tokio::select! {
+                maybe_task = tools_rx.recv(), if !rx_closed => {
+                    match maybe_task {
+                        Some(task) => {
+                            let Ok(permit) = Arc::clone(&semaphore).acquire_owned().await else {
+                                remove_in_flight(&worker_in_flight, &task.id_key, task.invocation_id);
+                                break;
+                            };
+                            let backend = Arc::clone(&worker_backend);
+                            let in_flight = Arc::clone(&worker_in_flight);
+                            let resp_tx = worker_resp_tx.clone();
+                            join_set.spawn(async move {
+                                let _permit = permit;
+                                let outcome = call_tool_rpc_cancellable(
+                                    &task.name,
+                                    task.arguments,
+                                    &backend,
+                                    task.cancel.clone(),
+                                )
+                                .await;
+                                remove_in_flight(&in_flight, &task.id_key, task.invocation_id);
+                                let rpc_resp = tool_outcome_to_rpc_response(task.id, outcome);
+                                if let Some(line) = rpc_resp.to_json_line()
+                                    && let Err(err) = resp_tx.send(line).await
+                                {
+                                    tracing::debug!(%err, "MCP response channel closed before sending tool result");
+                                }
+                            });
+                        }
+                        None => {
+                            rx_closed = true;
+                        }
+                    }
+                }
+                Some(join_res) = join_set.join_next(), if !join_set.is_empty() => {
+                    if let Err(err) = join_res {
+                        tracing::warn!(%err, "MCP tool worker task terminated unexpectedly");
+                    }
+                }
             }
         }
     });

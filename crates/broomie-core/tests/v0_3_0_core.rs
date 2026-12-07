@@ -681,6 +681,8 @@ async fn f16_smart_predictive_persistence_trends_and_recovery_gate() {
                 categories: Vec::new(),
                 resume_session_id: None,
                 allow_failing_drive: false,
+                unlocked_session_id: None,
+                nsrl_skip_known_good: None,
             },
             tx,
             CancellationToken::new(),
@@ -699,6 +701,8 @@ async fn f16_smart_predictive_persistence_trends_and_recovery_gate() {
             categories: Vec::new(),
             resume_session_id: None,
             allow_failing_drive: true,
+            unlocked_session_id: None,
+            nsrl_skip_known_good: None,
         },
     )
     .await;

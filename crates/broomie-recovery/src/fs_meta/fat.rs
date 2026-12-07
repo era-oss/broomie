@@ -160,7 +160,7 @@ pub fn scan_fat(
             let is_dir = (attr & 0x10) != 0;
 
             let short_sum = fat_lfn_checksum(&entry[0..11]);
-            let lfn_name = try_assemble_lfn(&lfn_parts, short_sum);
+            let lfn_name = try_assemble_lfn(&lfn_parts, short_sum, is_deleted);
             lfn_parts.clear();
 
             let short_name = decode_short_name(&entry[0..11], is_deleted);
@@ -417,22 +417,52 @@ fn read_cluster_chain(
         && visited.insert(cur)
         && out.len() < max_bytes
     {
+        let run_start = cur;
+        let mut run_clusters = 1usize;
+        let mut tail = cur;
+        let mut next_after_run: Option<u32> = None;
+
+        while run_clusters.saturating_mul(csize) < max_bytes - out.len() {
+            let Some(next) = read_fat_entry(bpb.kind, fat, tail) else {
+                break;
+            };
+            if next < 2 || is_fat_eoc(bpb.kind, next) || u64::from(next) >= max_cluster_excl {
+                break;
+            }
+            if next == tail.saturating_add(1) && visited.insert(next) {
+                tail = next;
+                run_clusters += 1;
+            } else {
+                next_after_run = Some(next);
+                break;
+            }
+        }
+
         let off = bpb
             .data_offset
-            .saturating_add(u64::from(cur - 2).saturating_mul(bpb.cluster_size));
-        let take = csize.min(max_bytes - out.len());
+            .saturating_add(u64::from(run_start - 2).saturating_mul(bpb.cluster_size));
+        let take = run_clusters
+            .saturating_mul(csize)
+            .min(max_bytes - out.len());
         let old = out.len();
         out.resize(old + take, 0);
         let got = reader.read_exact_or_eof(off, &mut out[old..old + take])?;
         out.truncate(old + got);
-
-        let Some(next) = read_fat_entry(bpb.kind, fat, cur) else {
-            break;
-        };
-        if next < 2 || is_fat_eoc(bpb.kind, next) {
+        if got < take {
             break;
         }
-        cur = next;
+
+        if let Some(next) = next_after_run {
+            cur = next;
+        } else {
+            let Some(next) = read_fat_entry(bpb.kind, fat, tail) else {
+                break;
+            };
+            if next < 2 || is_fat_eoc(bpb.kind, next) {
+                break;
+            }
+            cur = next;
+        }
     }
     Ok(out)
 }
@@ -540,22 +570,29 @@ fn decode_lfn_chunk(entry: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
-fn try_assemble_lfn(parts: &[(u8, String, u8)], expected_short_sum: u8) -> Option<String> {
+fn try_assemble_lfn(
+    parts: &[(u8, String, u8)],
+    expected_short_sum: u8,
+    short_is_deleted: bool,
+) -> Option<String> {
     if parts.is_empty() {
         return None;
     }
     // Checksum matches when the short entry is live (`entry[0] != 0xE5`), OR when deleted,
-    // all LFN chunks share the same checksum and the number of chunks matches `last_seq`.
+    // all LFN chunks share the same checksum and all LFN slots are deleted (`0xE5`).
     let first_sum = parts[0].2;
     let all_same_sum = parts.iter().all(|(_, _, s)| *s == first_sum);
     if !all_same_sum {
         return None;
     }
 
-    // Either checksum matches verbatim (live or unmutated) OR LFN entries were deleted (`0xE5`)
-    // alongside the short entry (where byte 0 became `0xE5` so checksum differs predictably).
-    let checksum_ok =
-        first_sum == expected_short_sum || parts.iter().all(|(seq, _, _)| *seq == 0xE5);
+    // Never attach deleted LFN entries (`0xE5`) to live short entries or live LFN entries to
+    // deleted short entries (`0xE5`), and require exact checksum match when live.
+    let checksum_ok = if short_is_deleted {
+        parts.iter().all(|(seq, _, _)| *seq == 0xE5) || first_sum == expected_short_sum
+    } else {
+        parts.iter().all(|(seq, _, _)| *seq != 0xE5) && first_sum == expected_short_sum
+    };
     if !checksum_ok {
         return None;
     }
@@ -625,4 +662,21 @@ fn decode_dos_datetime(date: u16, time: u16) -> Option<DateTime<Utc>> {
     let d = NaiveDate::from_ymd_opt(year, month, day)?;
     let t = NaiveTime::from_hms_opt(hour.min(23), min.min(59), sec.min(59))?;
     Some(Utc.from_utc_datetime(&NaiveDateTime::new(d, t)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rec21_deleted_lfn_not_attached_to_live_short_entry() {
+        let deleted_lfn = vec![(0xE5, "secret.txt".to_string(), 0x42)];
+        // Live short entry must NEVER receive a deleted 0xE5 LFN, even if checksum collides.
+        assert_eq!(try_assemble_lfn(&deleted_lfn, 0x42, false), None);
+        // Deleted short entry CAN receive the deleted LFN.
+        assert_eq!(
+            try_assemble_lfn(&deleted_lfn, 0x11, true).as_deref(),
+            Some("secret.txt")
+        );
+    }
 }

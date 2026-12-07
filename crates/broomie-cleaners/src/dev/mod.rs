@@ -12,6 +12,7 @@ pub mod other_langs;
 pub mod project_scan;
 pub mod python;
 pub mod rust;
+pub mod sdk_retention;
 pub mod toolchains;
 pub mod vm_compact;
 pub mod xcode;
@@ -23,9 +24,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
 use crate::fs_util::{
-    ProtectedScanContext, emit_progress, expand_glob_path_with_cancel, is_excluded,
-    is_protected_cleaner_target, list_processes_blocking_safe, make_item_id, matching_process_pids,
-    measure_dir_if_safe_for_clean, run_blocking_scan,
+    emit_progress, expand_glob_path_with_cancel, is_excluded, is_protected_cleaner_target,
+    list_processes_blocking_safe, make_item_id, matching_process_pids,
+    measure_dir_if_safe_for_clean, run_blocking_scan, shared_protected_scan_context,
 };
 use crate::traits::{CleanItem, CleanMethod, CleanerCategory, RiskLevel, ScanContext};
 
@@ -44,7 +45,7 @@ pub use ai_models::{
 };
 pub use android_gradle::{
     AndroidGradleEntry, AndroidGradleInventory, AndroidGradleKind, android_gradle_to_clean_items,
-    scan_android_gradle_inventory,
+    collect_android_gradle_retention_candidates, scan_android_gradle_inventory,
 };
 pub use docker::{
     BuildxBuilderInfo, ContainerImageInfo, ContainerInventory, ContainerRuntimeKind,
@@ -53,11 +54,17 @@ pub use docker::{
     parse_docker_images_json, parse_docker_volumes_json, probe_container_inventory,
 };
 pub use git_hygiene::{
-    GitHygieneReport, GitOptimizeSummary, GitRepoBloatInfo, GitRepoOptimizeOutcome,
-    GitRepoOptimizePreset, GitRepoOptimizeRequest, GitWorktreeInfo, find_active_git_pids_for_path,
-    git_worktree_to_clean_item, git_worktrees_to_clean_items,
-    git_worktrees_to_selected_clean_items, has_git_lock_markers, inspect_single_git_repo,
-    plan_git_repo_optimize_commands, scan_git_hygiene, scan_git_hygiene_with_home,
+    AgentWorktreeCreateOutcome, AgentWorktreeCreatePlan, AgentWorktreeCreateRequest,
+    AgentWorktreePrunePlan, GitHygieneReport, GitOptimizeSummary, GitRepoBloatInfo,
+    GitRepoOptimizeOutcome, GitRepoOptimizePreset, GitRepoOptimizeRequest, GitWorktreeInfo,
+    PruneWorktreeDecision, WorktreeDependencyKind, WorktreeDependencyMember,
+    WorktreeSharedDependencyCluster, create_agent_worktree_plan,
+    discover_worktree_shared_dependency_clusters,
+    discover_worktree_shared_dependency_clusters_with_home, execute_create_agent_worktree,
+    find_active_git_pids_for_path, find_active_worktree_pids, git_worktree_to_clean_item,
+    git_worktrees_to_clean_items, git_worktrees_to_selected_clean_items, has_git_lock_markers,
+    inspect_single_git_repo, plan_git_repo_optimize_commands, prune_stale_agent_worktrees_plan,
+    prune_stale_agent_worktrees_plan_for_infos, scan_git_hygiene, scan_git_hygiene_with_home,
     scan_git_hygiene_with_processes,
 };
 pub use go::GoDevCleaner;
@@ -68,12 +75,23 @@ pub use other_langs::OtherLangsDevCleaner;
 pub use project_scan::{AGENT_WORKTREE_ROOTS, HomeProjectScanner};
 pub use python::PythonDevCleaner;
 pub use rust::{
-    CargoSweepCandidate, DEFAULT_CARGO_SWEEP_MAX_AGE_DAYS, RustDevCleaner,
-    cargo_sweep_items_for_target, cargo_sweep_items_for_target_with_cancel,
-    scan_cargo_sweep_candidates,
+    CargoSweepCandidate, CargoSweepUninstalledCandidate, DEFAULT_CARGO_SWEEP_MAX_AGE_DAYS,
+    InstalledRustToolchain, RustDevCleaner, RustcInfoSnapshot, cargo_sweep_items_for_target,
+    cargo_sweep_items_for_target_with_cancel, cargo_sweep_uninstalled_items_for_target,
+    discover_installed_rustup_toolchains, parse_rustc_info_json, parse_rustup_toolchain_list,
+    scan_cargo_sweep_candidates, scan_cargo_sweep_uninstalled_toolchains,
+};
+pub use sdk_retention::{
+    SdkFamily, SdkRetentionCleaner, SdkRetentionPolicy, SdkRetentionReport, SdkVersionKey,
+    SdkVersionedEntry, collect_jetbrains_retention_candidates, compare_sdk_versions,
+    evaluate_sdk_process_protection, parse_jetbrains_product_and_version, parse_sdk_version_key,
+    scan_sdk_retention_report, scan_sdk_retention_report_with_nix_roots,
+    sdk_retention_to_clean_items,
 };
 pub use toolchains::{
-    ToolchainInventory, ToolchainStoreEntry, ToolchainStoreKind, scan_toolchains_inventory,
+    NixGenerationEntry, NixProfileRoots, ToolchainInventory, ToolchainStoreEntry,
+    ToolchainStoreKind, collect_nix_retention_candidates, parse_nix_generation_link_name,
+    scan_nix_generations, scan_nix_generations_with_roots, scan_toolchains_inventory,
     scan_toolchains_inventory_with_extra_nix,
 };
 pub use vm_compact::{
@@ -81,8 +99,8 @@ pub use vm_compact::{
     discover_vm_disk_images, parse_wslconfig_sparse_vhd, scan_vm_disk_inventory,
 };
 pub use xcode::{
-    XcodeArtifactEntry, XcodeArtifactKind, XcodeInventory, scan_xcode_inventory,
-    xcode_inventory_to_clean_items,
+    XcodeArtifactEntry, XcodeArtifactKind, XcodeInventory, collect_xcode_retention_candidates,
+    scan_xcode_inventory, xcode_inventory_to_clean_items,
 };
 
 pub(crate) struct DevTargetSpec<'a> {
@@ -183,7 +201,7 @@ pub(crate) async fn scan_dev_targets(
     let cancel_bg = cancel.clone();
 
     let (items, total_files, total_bytes) = run_blocking_scan(move || {
-        let protected_ctx = ProtectedScanContext::for_paths(&paths);
+        let protected_ctx = shared_protected_scan_context(&paths);
         let mut seen = HashSet::new();
         let mut items = Vec::new();
         let mut total_files = 0u64;

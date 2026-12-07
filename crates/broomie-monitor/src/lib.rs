@@ -1,22 +1,46 @@
 //! Real-time resource telemetry, coding agent zombie reaper, and Junk Radar.
 
 pub mod agents;
+pub mod app_groups;
 pub mod boot_profile;
+pub mod causal_forensics;
 mod cmd;
 pub mod context_guard;
+pub mod ecmp;
 pub mod error;
 pub mod hardware;
 pub mod health;
 pub mod junk_radar;
+pub mod mmdb;
 pub mod network;
+pub mod network_anomalies;
+pub mod network_intel;
+pub mod pcap;
+pub mod probalance;
+pub mod prometheus;
 pub mod resources;
 pub mod sensors;
 pub mod sentinel;
+pub mod triggers;
 
 pub use agents::{
     AgentNode, AgentReaper, AgentRole, AgentSignatures, AgentState, AgentTreeSnapshot,
-    ClassifierThresholds, DuplicateMcpAlert, HarnessSignature, HelperSignature, ReapAction,
-    ReapReport, scan_agent_tree,
+    AgentUsageReport, ClassifierThresholds, DailyUsageSummary, DuplicateMcpAlert,
+    FLIGHT_MAX_CHECKPOINT_BYTES, FLIGHT_MAX_CHECKPOINT_FILES, FLIGHT_VAULT_MAX_BYTES,
+    FLIGHT_VAULT_RETENTION_DAYS, FlightBlastRadius, FlightBlastRadiusInput, FlightCandidateFile,
+    FlightCheckpointCandidates, FlightCheckpointSpec, FlightRiskLevel, FlightTimelineEvent,
+    HIGH_AUTONOMY_FLAGS, HarnessSignature, HarnessUsageSummary, HelperSignature,
+    HighAutonomyAgentMatch, McpAlertSeverity, McpCapabilityTag, McpContextBloatAlert,
+    McpDeclaredCapabilityProfile, McpFirewallAlert, McpFirewallReport, McpRuntimeObservation,
+    McpTelemetryEventKind, McpViolationKind, ModelPricingEntry, PricingCatalog,
+    ProjectUsageSummary, ReapAction, ReapReport, RollingQuotaWindow, UsageTokenTotals,
+    build_flight_checkpoint_spec, build_flight_session_record,
+    collect_flight_checkpoint_candidates, compute_flight_blast_radius, detect_high_autonomy_agents,
+    detect_high_autonomy_flags, evaluate_mcp_firewall, format_statusline_compact,
+    sample_mcp_firewall, scan_agent_tree, scan_agent_usage, scan_agent_usage_at,
+};
+pub use app_groups::{
+    AggregatedAppGroup, aggregate_processes_by_app, aggregate_processes_with_classifier,
 };
 pub use boot_profile::{
     BootPhaseKind, BootPhaseSpan, BootProfileReport, parse_macos_boot_profile,
@@ -24,17 +48,34 @@ pub use boot_profile::{
     parse_systemd_analyze_summary, parse_systemd_duration_ms, parse_windows_boot_events_xml,
     profile_boot_time,
 };
+pub use causal_forensics::{
+    CausalEdge, CausalEdgeKind, CausalForensicsGraph, CausalForensicsInput, CausalNode,
+    CausalNodeKind, CausalSpikeAttribution, ForensicsRemediationAction, TimestampedDirSnapshot,
+    build_causal_forensics_graph, build_causal_forensics_graph_from_input,
+};
 pub use context_guard::{
     LowDiskAlert, SmartCareContextEvaluation, SmartCareDeferReason, SmartCareSchedulePolicy,
     evaluate_smart_care_context, evaluate_smart_care_context_pure, is_in_quiet_hours,
 };
+pub use ecmp::{
+    EcmpFlowPath, EcmpHopFlowSample, EcmpHopSummary, EcmpProbeConfig, EcmpProbeRunner,
+    EcmpTracerouteReport, SystemEcmpProbeRunner, aggregate_ecmp_report, parse_mtr_output,
+    parse_paris_traceroute_output, parse_traceroute_output, parse_tracert_output,
+    run_ecmp_traceroute, run_ecmp_traceroute_with_runner,
+};
 pub use error::MonitorError;
 pub use hardware::{
-    BatteryHealth, DiskSmartHealth, HardwareHealthSnapshot, SmartHealthGrade,
-    SmartPredictiveReport, SmartProtocol, SmartTrendDelta, apply_smart_trend_to_report,
-    compute_smart_trend, grade_smart_report, parse_linux_battery_values, parse_macos_ioreg_battery,
-    parse_nvme_smart_json, parse_smartctl_json, parse_smartctl_predictive_json,
-    sample_hardware_health, sample_smart_predictive_reports,
+    BatteryHealth, BluetoothBatteryDevice, DiskSmartHealth, HardwareHealthSnapshot,
+    SmartAttributeStory, SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartStoryReport,
+    SmartTrendDelta, SsdTrimAndBenchmarkReport, apply_smart_trend_to_report,
+    build_smart_story_report, compute_smart_trend, export_rma_diagnostic_bundle,
+    grade_smart_report, parse_linux_battery_values, parse_linux_sysfs_bluetooth_batteries,
+    parse_linux_trim_sysfs_bytes, parse_linux_upower_bluetooth_batteries, parse_lsblk_discard_json,
+    parse_macos_bluetooth_batteries_json, parse_macos_ioreg_battery,
+    parse_macos_ioreg_bluetooth_batteries, parse_macos_trim_output, parse_nvme_smart_json,
+    parse_smartctl_json, parse_smartctl_predictive_json, parse_windows_bluetooth_batteries_json,
+    parse_windows_fsutil_trim, probe_ssd_trim_and_benchmark, render_rma_markdown,
+    render_rma_pdf_bytes, sample_hardware_health, sample_smart_predictive_reports,
 };
 pub use health::{
     HealthFactor, HealthGrade, SystemHealthScore, apply_smart_predictive_reports,
@@ -46,24 +87,68 @@ pub use junk_radar::{
     build_junk_report, capture_hot_dir_snapshots, install_radar_timer, radar_timer_status,
     uninstall_radar_timer,
 };
-pub use network::{
-    BandwidthCaptureMode, BandwidthRawSample, BandwidthSampler, LinuxSockTrafficRow,
-    ProcSocketEntry, ProcessBandwidthEntry, ProcessBandwidthSnapshot, ProcessSocketSummary,
-    RemoteHostTraffic, SocketProtocol, SocketState, parse_linux_cap_eff_has_net_raw,
-    parse_linux_ss_tcp_info, parse_lsof_network_output, parse_macos_nettop_csv,
-    parse_proc_net_table, parse_windows_net_tcp_json, parse_windows_netstat_ano,
-    sample_process_bandwidth, sample_process_network_connections,
+pub use mmdb::{
+    GeoIpAsnInfo, MmdbMetadata, MmdbReader, discover_local_mmdb_paths, is_local_or_private_ip,
+    is_public_ip, lookup_merged, normalize_ip_for_mmdb, parse_and_lookup_ip,
 };
-pub use resources::{DiskStats, ResourceMonitor, ResourceSnapshot, TopProcessEntry};
+pub use network::{
+    BandwidthCaptureMode, BandwidthRawSample, BandwidthSampler, EnrichedRemoteEndpoint,
+    LinuxSockTrafficRow, ProcSocketEntry, ProcessBandwidthEntry, ProcessBandwidthSnapshot,
+    ProcessSocketSummary, RemoteHostTraffic, SocketProtocol, SocketState, enrich_remote_endpoint,
+    enrich_remote_host_traffic, enrich_socket_remote_endpoints, parse_linux_cap_eff_has_net_raw,
+    parse_linux_ss_tcp_info, parse_lsof_network_output, parse_macos_nettop_csv,
+    parse_proc_net_table, parse_remote_endpoint_host_port, parse_windows_net_tcp_json,
+    parse_windows_netstat_ano, sample_process_bandwidth, sample_process_network_connections,
+};
+pub use network_anomalies::{
+    AlertSeverity, LanNeighborEntry, NetworkAnomalyAlert, NetworkAnomalyDetector,
+    NetworkAnomalyKind, WifiConnectionObservation, detect_silent_focus_mode, parse_bsd_win_arp,
+    parse_ip_neigh, parse_linux_iw_link, parse_linux_proc_arp, parse_macos_airport,
+    parse_nmcli_wifi, parse_windows_netsh_wlan, sample_lan_neighbors, sample_wifi_observations,
+};
+pub use network_intel::{
+    NetworkAppRollupSummary, NetworkAsnRollupSummary, NetworkCountryRollupSummary,
+    NetworkTimelineBucket, NetworkTimelineReport, ServicePortCatalog, ServicePortEntry,
+    aggregate_network_timeline_records, build_flow_rollup_records_from_snapshot,
+    build_network_timeline_summary,
+};
+pub use pcap::{
+    LINKTYPE_ETHERNET, LINKTYPE_RAW, PCAP_DEFAULT_SNAPLEN, PCAP_MAGIC_LE, PCAP_VERSION_MAJOR,
+    PCAP_VERSION_MINOR, PcapCaptureConfig, PcapInspectReport, PcapPacketSummary, PcapWriter,
+    build_synthetic_ip_packet, export_bandwidth_snapshot_to_pcap, inspect_pcap_bytes,
+    inspect_pcap_file,
+};
+pub use probalance::{
+    ProBalancePassReport, ProBalancePolicy, ProBalanceRestraintCandidate,
+    ProBalanceRestraintOutcome, ProBalanceTracker, evaluate_probalance_candidates,
+    evaluate_probalance_candidates_at, run_probalance_pass,
+};
+pub use prometheus::{
+    MAX_PROMETHEUS_REQUEST_BYTES, PrometheusMetricsSnapshot, normalize_prometheus_bind,
+    render_prometheus_metrics, serve_prometheus_metrics, serve_prometheus_metrics_on_listener,
+};
+pub use resources::{
+    DiskStats, EnergyImpactTier, ProcessEnergyImpact, ProcessEnergyInput, ResourceMonitor,
+    ResourceSnapshot, TopProcessEntry, compute_process_energy_impacts,
+    compute_process_energy_score,
+};
 pub use sensors::{
-    AppleSiliconSensors, DeepSensorsSnapshot, GpuDeviceTelemetry, LinuxPsiMetrics, ParsedDrmFdinfo,
-    ProcessGpuUsage, PsiMetricLine, PsiResourceMetrics, ThermalSensorReading,
-    parse_linux_fdinfo_drm, parse_linux_psi_file, parse_macos_ioreg_apple_silicon,
-    parse_macos_memory_pressure, sample_deep_sensors,
+    AppleSiliconSensors, DeepSensorsSnapshot, GpuDeviceTelemetry, LinuxPsiMetrics, NpuTelemetry,
+    ParsedDrmFdinfo, PdhGpuEngineInstance, PdhGpuUtilizationSummary, ProcessGpuUsage,
+    PsiMetricLine, PsiResourceMetrics, ThermalSensorReading, aggregate_pdh_gpu_utilization,
+    build_macos_ane_npu_telemetry, build_windows_npu_from_pdh, parse_linux_accel_npu_sysfs,
+    parse_linux_fdinfo_drm, parse_linux_proc_status_ctxt_switches, parse_linux_psi_file,
+    parse_macos_ioreg_apple_silicon, parse_macos_memory_pressure, parse_pdh_gpu_engine_instance,
+    sample_deep_sensors,
 };
 pub use sentinel::{
     SentinelCandidate, SentinelStatus, SentinelTriggerKind, classify_sentinel_fs_event,
     default_sentinel_watch_paths, existing_sentinel_watch_paths, install_sentinel_service,
     run_sentinel_watcher, send_sentinel_notification, sentinel_service_status,
     uninstall_sentinel_service,
+};
+pub use triggers::{
+    ALLOWED_TRIGGER_HOOK_PRESETS, TriggerActionKind, TriggerAlertEvent, TriggerComparator,
+    TriggerEvaluationContext, TriggerEvaluator, TriggerMetric, ValidatedTriggerHook,
+    default_public_ip_trigger_rule, execute_validated_trigger_hook, validate_trigger_hook_target,
 };

@@ -1,34 +1,51 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
-use broomie_platform::StandardPaths;
+use broomie_monitor::{SmartPredictiveReport, sample_smart_predictive_reports};
+use broomie_platform::{ProcessInspector, StandardPaths};
+use broomie_recovery::drives::partition::{parse_gpt, parse_mbr};
 use broomie_recovery::drives::{detect_encryption_from_header, detect_partition_scheme};
 use broomie_recovery::fs_meta::dir_tree::build_virtual_tree;
-use broomie_recovery::{
-    AuditDeletionRef, AuditUndoSession, DdrescuePhase, DdrescueSummary, DiskImageSummary,
-    DriveEntry, DriveInspection, EmptyTrashSummary, EncryptionStatus, Extent, LostPartitionReport,
-    MediaCategory, PreviewPayload, ReadAt, Recoverability, RecoveryCandidate, RecoveryError,
-    RecoveryExportSummary, RecoveryScanConfig, RecoveryScanSummary, RecoverySourceKind,
-    RecoveryTier, RecoveryTimestamps, ScanCategories, ScanMode, SnapshotEntry, SnapshotInfo,
-    SourceFile, TrashItem, TrashPermissionNotice, TrashScanReport, ValidationLevel,
-    VirtualTreeNode, browse_snapshot_dir, check_destination, correlate_audit_undo_sessions,
-    create_ddrescue_image, create_disk_image, empty_linux_trash_roots, empty_macos_trash_roots,
-    empty_trash, empty_windows_trash_roots, enforce_smart_recovery_gate,
-    export_candidates_from_path, inspect_source, is_raw_block_device_path, list_drives,
-    list_snapshots, portable_name, preview_candidate_from_path, probe_source_smart_status,
-    restore_snapshot_items, restore_trash_items, scan_partition_slice,
-    scan_source_with_smart_override, scan_trash_items, search_lost_partitions,
+use broomie_recovery::fs_meta::{
+    FilesystemKind, FreeExtentMap, detect_filesystem, finalize_metadata_candidates,
+    scan_filesystem_metadata,
 };
 #[cfg(any(test, feature = "test-support"))]
 use broomie_recovery::{
-    DdrescueMapRange, DdrescueMapfile, DdrescueProgress, DdrescueRangeStatus, DestinationCheck,
-    DiskImageProgress, LostPartitionCandidate, LostPartitionStatus, PartitionConfidence,
-    PartitionDiscoverySource, PartitionScheme, PreviewKind, RecoveryExportItemResult,
-    RecoveryScanProgress, SnapshotProvider, build_bad_sector_heatmap,
+    AcrStitchReport, DdrescueMapRange, DdrescueMapfile, DdrescueProgress, DiskImageProgress,
+    FileCorruptionReport, KeywordSearchHit, KeywordSearchReport, LostPartitionCandidate,
+    LostPartitionStatus, MacbEventKind, MacbTimelineCluster, MacbTimelineEntry, MacbTimelineReport,
+    Mp4RepairReport, PartitionConfidence, PartitionDiscoverySource, PreviewKind,
+    RecoveryExportItemResult, SnapperChangeKind, SnapperDiffEntry, SnapperDiffReport,
+    SnapperRollbackResult, SnapshotProvider, VirtualRaidInspection, build_bad_sector_heatmap,
+};
+use broomie_recovery::{
+    AuditDeletionRef, AuditUndoSession, DdrescueOptions, DdrescuePhase, DdrescueRangeStatus,
+    DdrescueSummary, DestinationCheck, DiskImageSummary, DriveEntry, DriveInspection,
+    DriveSmartStatus, EMBEDDED_CARVING_RULES_TOML, EmptyTrashSummary, EncryptionStatus, Extent,
+    ExternalCarvingMatcher, FillModeReport, LostPartitionReport, MediaCategory, MemorySource,
+    NsrlBloomFilter, NsrlFilterReport, PartitionScheme, PreviewPayload, ReadAt, Recoverability,
+    RecoveryCandidate, RecoveryError, RecoveryExportSummary, RecoveryScanConfig,
+    RecoveryScanProgress, RecoveryScanSummary, RecoverySourceKind, RecoveryTier,
+    RecoveryTimestamps, ScanCategories, ScanMode, SliceReadAt, SnapshotEntry, SnapshotInfo,
+    SourceFile, TrashItem, TrashPermissionNotice, TrashScanReport, ValidationLevel,
+    VirtualRaidReader, VirtualTreeNode, analyze_bad_sector_impact, browse_snapshot_dir,
+    build_macb_timeline, carve_source_with_external_matcher, check_destination,
+    correlate_audit_undo_sessions, create_ddrescue_image_with_thermal, create_disk_image,
+    diff_snapper_snapshots, empty_linux_trash_roots, empty_macos_trash_roots, empty_trash,
+    empty_windows_trash_roots, enforce_smart_recovery_gate, export_candidates,
+    export_candidates_from_path, fill_bad_sectors_in_image, filter_known_good_candidates,
+    format_gnu_mapfile, format_mactime_csv, generate_domain_mapfile_from_free_map, inspect_source,
+    is_raw_block_device_path, list_drives, list_snapshots, load_external_carving_rules,
+    parse_external_carving_rules, parse_gnu_mapfile, portable_name, preview_candidate,
+    preview_candidate_from_path, probe_source_smart_status, repair_mp4_streaming,
+    restore_snapshot_items, restore_trash_items, rollback_snapper_snapshot, scan_trash_items,
+    search_lost_partitions_from_reader, search_unallocated_keywords,
+    stitch_camera_video_acr_from_reader,
 };
 use broomie_storage::{
     AuditRecord, RecoveryCandidateFilter, RecoveryCandidateRecord, RecoverySessionRecord, StorageDb,
@@ -38,22 +55,32 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::engine::v14::{
+    DEFAULT_UNLOCK_SESSION_TTL, UnlockedVolumeEntry, insert_unlocked_volume,
+    insert_unlocked_volume_with_id, resolve_unlocked_volume,
+};
 use crate::error::{BroomieError, SafetyError};
 use crate::events::{CoreCommand, CoreEvent, RecoverySessionSummary};
 use crate::safety::SafetyGuard;
 
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(60);
-const CANDIDATE_BATCH_SIZE: usize = 64;
+const CANDIDATE_BATCH_SIZE: usize = 1024;
 const AUDIT_UNDO_QUERY_LIMIT: usize = 2_000;
 const MAX_SOURCE_HEX_BYTES: usize = 64 * 1024;
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(5);
 const MAX_CACHED_INSPECTIONS: usize = 16;
+const DDRESCUE_THERMAL_PROBE_INTERVAL: Duration = Duration::from_secs(2);
+const DEFAULT_NSRL_MAX_HASH_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_DDRESCUE_MAPFILE_BYTES: u64 = 64 * 1024 * 1024;
 
 static RECOVERY_SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 type FileFingerprint = (u64, Option<SystemTime>);
 type SnapshotCacheSlot = Mutex<Option<(Instant, Vec<SnapshotInfo>)>>;
 type InspectionCacheSlot = Mutex<HashMap<PathBuf, CachedInspectionEntry>>;
+type RaidMemberBackingEntry = (Weak<dyn ReadAt>, Vec<PathBuf>);
+type RaidMemberBackingMap = Mutex<HashMap<String, RaidMemberBackingEntry>>;
+type ExternalMatcherSlot = RwLock<Option<Arc<ExternalCarvingMatcher>>>;
 
 struct CachedInspectionEntry {
     captured_at: Instant,
@@ -63,6 +90,8 @@ struct CachedInspectionEntry {
 
 static SNAPSHOT_CACHE: OnceLock<SnapshotCacheSlot> = OnceLock::new();
 static INSPECTION_CACHE: OnceLock<InspectionCacheSlot> = OnceLock::new();
+static ACTIVE_EXTERNAL_MATCHER: OnceLock<ExternalMatcherSlot> = OnceLock::new();
+static RAID_MEMBER_BACKING_PATHS: OnceLock<RaidMemberBackingMap> = OnceLock::new();
 
 fn file_fingerprint(path: &Path) -> Option<(bool, FileFingerprint)> {
     let meta = std::fs::metadata(path).ok()?;
@@ -118,15 +147,74 @@ fn store_cached_inspection(
     }
 }
 
+fn enrich_regular_image_fs_probes(path: &Path, inspection: &mut DriveInspection) {
+    let Ok(source_file) = SourceFile::open(path) else {
+        return;
+    };
+    let Ok(total_bytes) = source_file.len() else {
+        return;
+    };
+    let source: Arc<dyn ReadAt> = Arc::new(source_file);
+
+    if inspection.drive.filesystem.is_none()
+        && let Ok(fs) = detect_filesystem(source.as_ref())
+        && fs != FilesystemKind::Unknown
+    {
+        inspection.drive.filesystem = Some(fs.to_string());
+    }
+
+    for part in &mut inspection.partitions {
+        if part.size_bytes > 0
+            && part.start_offset < total_bytes
+            && let Ok(slice) = SliceReadAt::new(
+                Arc::clone(&source),
+                part.start_offset,
+                part.size_bytes.min(total_bytes - part.start_offset),
+            )
+            && let Ok(fs) = detect_filesystem(&slice)
+            && fs != FilesystemKind::Unknown
+        {
+            part.filesystem_hint = Some(fs.to_string());
+        }
+    }
+
+    if inspection.drive.filesystem.is_none() {
+        inspection.drive.filesystem = if inspection.partitions.len() == 1 {
+            inspection.partitions[0].filesystem_hint.clone()
+        } else {
+            inspection
+                .partitions
+                .iter()
+                .find(|p| p.type_name != "EFI System" && p.filesystem_hint.is_some())
+                .and_then(|p| p.filesystem_hint.clone())
+                .or_else(|| {
+                    inspection
+                        .partitions
+                        .iter()
+                        .find_map(|p| p.filesystem_hint.clone())
+                })
+        };
+    }
+}
+
 fn inspect_source_and_cache(path: &Path) -> Result<DriveInspection, BroomieError> {
-    let fp = file_fingerprint(path).map(|(_, fp)| fp);
-    let inspection = inspect_source(path)?;
+    let fp_info = file_fingerprint(path);
+    let fp = fp_info.map(|(_, fp)| fp);
+    let mut inspection = inspect_source(path)?;
+    let path_str = path.to_string_lossy();
+    let is_regular_image = fp_info.is_some_and(|(is_file, _)| is_file)
+        && !path_str.starts_with(r"\\.\")
+        && !path_str.starts_with("/dev/");
+    if is_regular_image {
+        enrich_regular_image_fs_probes(path, &mut inspection);
+    }
     if inspection.permission_notice.is_none() {
         store_cached_inspection(path, fp, &inspection);
     }
     Ok(inspection)
 }
 
+#[cfg(test)]
 fn read_recovery_source_hex_with<F>(
     source_path: &Path,
     offset: u64,
@@ -163,17 +251,56 @@ fn inspect_for_recovery_scan(path: &Path) -> Result<DriveInspection, BroomieErro
         && !path_str.starts_with("/dev/");
 
     if is_regular_image {
-        // Regular image files never appear in `list_drives()`, so inspect header directly
-        // without triggering a host-wide physical-drive probe.
-        let source = SourceFile::open(path)?;
-        let total_bytes = source.len()?;
-        let sector_size = source.sector_size();
+        // Regular image files never appear in `list_drives()`, so inspect header, partition table,
+        // and filesystem signatures directly without triggering a host-wide physical-drive probe.
+        let source_file = SourceFile::open(path)?;
+        let total_bytes = source_file.len()?;
+        let sector_size = source_file.sector_size();
+        let source: Arc<dyn ReadAt> = Arc::new(source_file);
         let probe_len = usize::try_from(total_bytes.min(256 * 1024)).unwrap_or(256 * 1024);
         let mut buf = vec![0u8; probe_len];
         let n = source.read_at(0, &mut buf)?;
         let header = &buf[..n];
         let encryption = detect_encryption_from_header(header);
         let scheme = detect_partition_scheme(header, sector_size);
+        let mut partitions = match scheme {
+            PartitionScheme::Gpt => parse_gpt(header, sector_size).unwrap_or_default(),
+            PartitionScheme::Mbr => parse_mbr(header).unwrap_or_default(),
+            PartitionScheme::Superfloppy | PartitionScheme::Unknown => Vec::new(),
+        };
+
+        let root_fs = detect_filesystem(source.as_ref())
+            .ok()
+            .filter(|fs| *fs != FilesystemKind::Unknown)
+            .map(|fs| fs.to_string());
+
+        for part in &mut partitions {
+            if part.size_bytes > 0
+                && part.start_offset < total_bytes
+                && let Ok(slice) = SliceReadAt::new(
+                    Arc::clone(&source),
+                    part.start_offset,
+                    part.size_bytes.min(total_bytes - part.start_offset),
+                )
+                && let Ok(fs) = detect_filesystem(&slice)
+                && fs != FilesystemKind::Unknown
+            {
+                part.filesystem_hint = Some(fs.to_string());
+            }
+        }
+
+        let filesystem = root_fs.or_else(|| {
+            if partitions.len() == 1 {
+                partitions[0].filesystem_hint.clone()
+            } else {
+                partitions
+                    .iter()
+                    .find(|p| p.type_name != "EFI System" && p.filesystem_hint.is_some())
+                    .and_then(|p| p.filesystem_hint.clone())
+                    .or_else(|| partitions.iter().find_map(|p| p.filesystem_hint.clone()))
+            }
+        });
+
         let inspection = DriveInspection {
             drive: DriveEntry {
                 id: path
@@ -185,14 +312,14 @@ fn inspect_for_recovery_scan(path: &Path) -> Result<DriveInspection, BroomieErro
                 mount_points: Vec::new(),
                 total_bytes,
                 sector_size,
-                filesystem: None,
+                filesystem,
                 removable: false,
                 is_ssd: None,
                 is_system_volume: false,
                 encryption,
                 scheme,
             },
-            partitions: Vec::new(),
+            partitions,
             header_hex: None,
             warnings: Vec::new(),
             free_bytes_estimate: None,
@@ -299,6 +426,539 @@ struct StoredExtentsPayload {
     extension: Option<String>,
 }
 
+fn extract_synthetic_session_id(source_path: &Path) -> Option<&str> {
+    let raw = source_path.to_str()?;
+    raw.strip_prefix("unlocked://")
+        .or_else(|| raw.strip_prefix("raid://"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn register_raid_member_paths(
+    session_id: &str,
+    reader_weak: Weak<dyn ReadAt>,
+    member_paths: Vec<PathBuf>,
+) {
+    let map = RAID_MEMBER_BACKING_PATHS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard.retain(|_, (weak, _)| weak.strong_count() > 0);
+        guard.insert(session_id.to_string(), (reader_weak, member_paths));
+    }
+}
+
+fn lookup_raid_member_paths(session_id: &str, reader: &Arc<dyn ReadAt>) -> Option<Vec<PathBuf>> {
+    let map = RAID_MEMBER_BACKING_PATHS.get_or_init(|| Mutex::new(HashMap::new()));
+    let guard = map.lock().ok()?;
+    let (weak, paths) = guard.get(session_id)?;
+    let upgraded = weak.upgrade()?;
+    if Arc::ptr_eq(&upgraded, reader) && !paths.is_empty() {
+        Some(paths.clone())
+    } else {
+        None
+    }
+}
+
+struct ResolvedRecoverySource {
+    reader: Arc<dyn ReadAt>,
+    sector_size: u32,
+    backing_paths: Vec<PathBuf>,
+}
+
+fn resolve_recovery_reader(
+    source_path: &Path,
+    unlocked_session_id: Option<&str>,
+    unlocked_volumes: &Mutex<HashMap<String, UnlockedVolumeEntry>>,
+) -> Result<ResolvedRecoverySource, BroomieError> {
+    let explicit_sid = unlocked_session_id.map(str::trim).filter(|s| !s.is_empty());
+    let synthetic_sid = extract_synthetic_session_id(source_path);
+    if let Some(sid) = explicit_sid.or(synthetic_sid) {
+        let (reader, sector_size, orig_path) = resolve_unlocked_volume(unlocked_volumes, sid)?;
+        let backing_paths = lookup_raid_member_paths(sid, &reader).unwrap_or_else(|| {
+            if extract_synthetic_session_id(&orig_path).is_some() {
+                Vec::new()
+            } else {
+                vec![orig_path]
+            }
+        });
+        return Ok(ResolvedRecoverySource {
+            reader,
+            sector_size,
+            backing_paths,
+        });
+    }
+    let source = SourceFile::open(source_path)?;
+    let sector_size = source.sector_size();
+    Ok(ResolvedRecoverySource {
+        reader: Arc::new(source),
+        sector_size,
+        backing_paths: vec![source_path.to_path_buf()],
+    })
+}
+
+fn enforce_destination_separate(
+    backing_paths: &[PathBuf],
+    dest_dir: &Path,
+    allow_unknown_destination: bool,
+) -> Result<(), BroomieError> {
+    if backing_paths.is_empty() {
+        if !allow_unknown_destination {
+            return Err(BroomieError::Recovery(RecoveryError::UnknownDestination {
+                source_path: PathBuf::from("raid://virtual"),
+                dest: dest_dir.to_path_buf(),
+                reason: "no backing physical/image paths recorded for recovery source".to_string(),
+            }));
+        }
+        return Ok(());
+    }
+
+    let mut first_unknown: Option<(PathBuf, String)> = None;
+    for src in backing_paths {
+        match check_destination(src, dest_dir) {
+            DestinationCheck::Separate => {}
+            DestinationCheck::SameDrive { reason } => {
+                return Err(BroomieError::Recovery(
+                    RecoveryError::SameDriveDestination {
+                        source_path: src.clone(),
+                        dest: dest_dir.to_path_buf(),
+                        reason,
+                    },
+                ));
+            }
+            DestinationCheck::Unknown { reason } => {
+                if first_unknown.is_none() {
+                    first_unknown = Some((src.clone(), reason));
+                }
+            }
+        }
+    }
+    if !allow_unknown_destination && let Some((src, reason)) = first_unknown {
+        return Err(BroomieError::Recovery(RecoveryError::UnknownDestination {
+            source_path: src,
+            dest: dest_dir.to_path_buf(),
+            reason,
+        }));
+    }
+    Ok(())
+}
+
+fn check_destination_for_source(
+    source_path: &Path,
+    dest_dir: &Path,
+    unlocked_volumes: &Mutex<HashMap<String, UnlockedVolumeEntry>>,
+) -> DestinationCheck {
+    if let Some(sid) = extract_synthetic_session_id(source_path)
+        && let Ok((reader, _, orig_path)) = resolve_unlocked_volume(unlocked_volumes, sid)
+    {
+        let backing_paths = lookup_raid_member_paths(sid, &reader).unwrap_or_else(|| {
+            if extract_synthetic_session_id(&orig_path).is_some() {
+                Vec::new()
+            } else {
+                vec![orig_path]
+            }
+        });
+        if backing_paths.is_empty() {
+            return check_destination(source_path, dest_dir);
+        }
+        let mut first_unknown: Option<String> = None;
+        for src in &backing_paths {
+            match check_destination(src, dest_dir) {
+                DestinationCheck::Separate => {}
+                same @ DestinationCheck::SameDrive { .. } => return same,
+                DestinationCheck::Unknown { reason } => {
+                    if first_unknown.is_none() {
+                        first_unknown = Some(reason);
+                    }
+                }
+            }
+        }
+        return match first_unknown {
+            Some(reason) => DestinationCheck::Unknown { reason },
+            None => DestinationCheck::Separate,
+        };
+    }
+    check_destination(source_path, dest_dir)
+}
+
+fn reload_active_external_matcher(user_path: Option<&Path>) -> Result<usize, BroomieError> {
+    let rules = load_external_carving_rules(user_path)?;
+    let count = rules.len();
+    let compiled = Arc::new(ExternalCarvingMatcher::compile(rules)?);
+    let slot = ACTIVE_EXTERNAL_MATCHER.get_or_init(|| RwLock::new(None));
+    let mut guard = slot
+        .write()
+        .map_err(|_| BroomieError::Other("external carving matcher lock poisoned".to_string()))?;
+    *guard = Some(compiled);
+    Ok(count)
+}
+
+fn current_external_matcher() -> Result<Arc<ExternalCarvingMatcher>, BroomieError> {
+    let slot = ACTIVE_EXTERNAL_MATCHER.get_or_init(|| RwLock::new(None));
+    {
+        let guard = slot.read().map_err(|_| {
+            BroomieError::Other("external carving matcher lock poisoned".to_string())
+        })?;
+        if let Some(ref matcher) = *guard {
+            return Ok(Arc::clone(matcher));
+        }
+    }
+
+    let rules = match load_external_carving_rules(None) {
+        Ok(r) => r,
+        Err(err) => {
+            tracing::warn!(%err, "failed to load default user carving_rules.toml override; using embedded rules");
+            parse_external_carving_rules(EMBEDDED_CARVING_RULES_TOML).unwrap_or_default()
+        }
+    };
+    let compiled = Arc::new(ExternalCarvingMatcher::compile(rules)?);
+    let mut guard = slot
+        .write()
+        .map_err(|_| BroomieError::Other("external carving matcher lock poisoned".to_string()))?;
+    if let Some(ref existing) = *guard {
+        Ok(Arc::clone(existing))
+    } else {
+        *guard = Some(Arc::clone(&compiled));
+        Ok(compiled)
+    }
+}
+
+fn ensure_unencrypted_header(reader: &dyn ReadAt, is_partition: bool) -> Result<(), RecoveryError> {
+    let mut head = [0u8; 8192];
+    let n = reader.read_exact_or_eof(0, &mut head)?;
+    let scope = if is_partition { "partition" } else { "volume" };
+    match detect_encryption_from_header(&head[..n]) {
+        EncryptionStatus::Luks { version } => Err(RecoveryError::EncryptedVolume {
+            provider: format!("LUKS{version}"),
+            hint: if is_partition {
+                "Unlock the LUKS partition first and scan the unlocked /dev/mapper/<name> device."
+                    .to_string()
+            } else {
+                "Unlock the LUKS container first (e.g. `cryptsetup open`) and scan the unlocked /dev/mapper/<name> device.".to_string()
+            },
+        }),
+        EncryptionStatus::BitLocker => Err(RecoveryError::EncryptedVolume {
+            provider: "BitLocker".to_string(),
+            hint: format!("Unlock the BitLocker {scope} first and scan the decrypted volume."),
+        }),
+        EncryptionStatus::FileVault => Err(RecoveryError::EncryptedVolume {
+            provider: "FileVault".to_string(),
+            hint: "Unlock the APFS FileVault volume before scanning.".to_string(),
+        }),
+        EncryptionStatus::Unencrypted | EncryptionStatus::DmCrypt | EncryptionStatus::Unknown => {
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_reader_with_external_matcher<P, C>(
+    reader: &dyn ReadAt,
+    sector_size: u32,
+    config: &RecoveryScanConfig,
+    start_offset: u64,
+    external_matcher: &ExternalCarvingMatcher,
+    cancel: &CancellationToken,
+    mut on_progress: P,
+    mut on_candidate: C,
+) -> Result<RecoveryScanSummary, RecoveryError>
+where
+    P: FnMut(RecoveryScanProgress),
+    C: FnMut(&RecoveryCandidate),
+{
+    let total_bytes = reader.len()?;
+    let mut next_id = 1u64;
+
+    on_progress(RecoveryScanProgress {
+        phase: "metadata".to_string(),
+        bytes_scanned: 0,
+        total_bytes,
+        candidates_found: 0,
+        bad_sector_ranges: 0,
+    });
+
+    let mut meta_scan =
+        scan_filesystem_metadata(reader, &mut next_id, config.include_resident_data, cancel)?;
+    let virtual_tree = finalize_metadata_candidates(&mut meta_scan, reader);
+
+    let mut candidates: Vec<RecoveryCandidate> = meta_scan
+        .candidates
+        .into_iter()
+        .filter(|c| config.categories.contains(c.category))
+        .collect();
+
+    if let Some(cap) = config.max_candidates {
+        candidates.truncate(cap);
+    }
+
+    let mut existing_offsets = HashSet::with_capacity(candidates.len());
+    for cand in &candidates {
+        if cand.offset > 0 {
+            existing_offsets.insert(cand.offset);
+        }
+        if start_offset == 0 || cand.offset >= start_offset {
+            on_candidate(cand);
+        }
+    }
+
+    if start_offset > 0 {
+        candidates.retain(|c| c.offset >= start_offset);
+    }
+
+    let mut warnings = meta_scan.warnings;
+    if config.mode == ScanMode::UnusedOnly
+        && meta_scan.free_map.is_none()
+        && meta_scan.filesystem != FilesystemKind::Unknown
+    {
+        warnings.push(
+            "Allocation bitmap unavailable; UnusedOnly mode refused to fall back to FullRaw."
+                .to_string(),
+        );
+    } else if config.mode == ScanMode::UnusedOnly && meta_scan.filesystem == FilesystemKind::Unknown
+    {
+        warnings.push(
+            "Raw/unformatted image in UnusedOnly mode: choose ScanMode::FullRaw to carve raw signatures."
+                .to_string(),
+        );
+    }
+
+    let remaining_cap = config
+        .max_candidates
+        .map(|cap| cap.saturating_sub(candidates.len()));
+    let mut carve_config = config.clone();
+    carve_config.max_candidates = remaining_cap;
+
+    let carve_out = carve_source_with_external_matcher(
+        reader,
+        sector_size,
+        &carve_config,
+        meta_scan.free_map.as_ref(),
+        &existing_offsets,
+        &mut next_id,
+        start_offset,
+        external_matcher,
+        cancel,
+        &mut on_progress,
+        &mut on_candidate,
+    )?;
+
+    candidates.extend(carve_out.candidates);
+
+    Ok(RecoveryScanSummary {
+        source_path: config.source_path.clone(),
+        source_kind: config.source_kind,
+        filesystem: meta_scan.filesystem.to_string(),
+        mode: config.mode,
+        total_bytes,
+        bytes_scanned: carve_out.bytes_scanned,
+        candidates,
+        virtual_tree,
+        bad_ranges: carve_out.bad_ranges,
+        warnings,
+        cancelled: cancel.is_cancelled() || carve_out.cancelled,
+    })
+}
+
+fn is_volume_or_raw_block_device(path: &Path, source_kind: RecoverySourceKind) -> bool {
+    if source_kind == RecoverySourceKind::Volume || is_raw_block_device_path(path) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if let Ok(meta) = std::fs::metadata(path)
+            && meta.file_type().is_block_device()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn enforce_smart_gate_with_probe<F>(
+    source_path: &Path,
+    source_kind: RecoverySourceKind,
+    allow_failing_drive: bool,
+    probe_fn: F,
+) -> Result<(), RecoveryError>
+where
+    F: FnOnce(&Path) -> DriveSmartStatus,
+{
+    if is_volume_or_raw_block_device(source_path, source_kind) {
+        let smart_status = probe_fn(source_path);
+        enforce_smart_recovery_gate(source_path, &smart_status, allow_failing_drive)?;
+    }
+    Ok(())
+}
+
+fn map_failing_drive_error(source: PathBuf, reasons: &[String]) -> (String, BroomieError) {
+    let detail = if reasons.is_empty() {
+        "predictive S.M.A.R.T. failure detected".to_string()
+    } else {
+        reasons.join("; ")
+    };
+    let msg = format!(
+        "S.M.A.R.T. safety gate blocked direct recovery scan on failing drive `{}` ({detail}). Create a sector-by-sector .img disk image first (CreateDiskImage), or re-run with explicit override (`allow_failing_drive = true`).",
+        source.display()
+    );
+    let err = BroomieError::SafetyViolation(SafetyError::InvalidPath {
+        path: source,
+        reason: msg.clone(),
+    });
+    (msg, err)
+}
+
+fn read_bounded_mapfile_string(path: &Path) -> Result<String, BroomieError> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(BroomieError::Recovery(RecoveryError::UnsafeTargetPath {
+            path: path.to_path_buf(),
+            reason: "ddrescue mapfile must be a regular non-symlink file".to_string(),
+        }));
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
+    }
+    let file = opts.open(path)?;
+    let opened_meta = file.metadata()?;
+    if !opened_meta.is_file() {
+        return Err(BroomieError::Recovery(RecoveryError::UnsafeTargetPath {
+            path: path.to_path_buf(),
+            reason: "ddrescue mapfile must be a regular file".to_string(),
+        }));
+    }
+    if opened_meta.len() > MAX_DDRESCUE_MAPFILE_BYTES {
+        return Err(BroomieError::Recovery(RecoveryError::InvalidFormat(
+            format!(
+                "ddrescue mapfile `{}` exceeds {MAX_DDRESCUE_MAPFILE_BYTES} byte cap",
+                path.display()
+            ),
+        )));
+    }
+
+    let mut raw = Vec::new();
+    let mut limited = std::io::Read::take(file, MAX_DDRESCUE_MAPFILE_BYTES + 1);
+    std::io::Read::read_to_end(&mut limited, &mut raw)?;
+    if raw.len() as u64 > MAX_DDRESCUE_MAPFILE_BYTES {
+        return Err(BroomieError::Recovery(RecoveryError::InvalidFormat(
+            format!(
+                "ddrescue mapfile `{}` exceeds {MAX_DDRESCUE_MAPFILE_BYTES} byte cap",
+                path.display()
+            ),
+        )));
+    }
+
+    String::from_utf8(raw).map_err(|e| {
+        BroomieError::Recovery(RecoveryError::InvalidFormat(format!(
+            "ddrescue mapfile `{}` is not valid UTF-8: {e}",
+            path.display()
+        )))
+    })
+}
+
+fn load_all_session_candidates(
+    db: &StorageDb,
+    session_id: &str,
+) -> Result<Vec<RecoveryCandidate>, BroomieError> {
+    const PAGE_SIZE: usize = 5_000;
+    let filter = RecoveryCandidateFilter::default();
+    let mut out = Vec::new();
+    let mut after_id: Option<i64> = None;
+    loop {
+        let page = db.list_recovery_candidates_keyset(session_id, &filter, after_id, PAGE_SIZE)?;
+        let count = page.len();
+        let next_after = page.last().and_then(|rec| rec.id);
+        out.extend(page.into_iter().map(record_to_candidate));
+        if count < PAGE_SIZE {
+            break;
+        }
+        match next_after {
+            Some(id) if Some(id) != after_id => after_id = Some(id),
+            _ => break,
+        }
+    }
+    Ok(out)
+}
+
+fn inspect_reader_source(
+    source_path: &Path,
+    source: Arc<dyn ReadAt>,
+    sector_size: u32,
+) -> Result<DriveInspection, BroomieError> {
+    let total_bytes = source.len()?;
+    let probe_len = usize::try_from(total_bytes.min(256 * 1024)).unwrap_or(256 * 1024);
+    let mut buf = vec![0u8; probe_len];
+    let n = source.read_at(0, &mut buf)?;
+    let header = &buf[..n];
+    let encryption = detect_encryption_from_header(header);
+    let scheme = detect_partition_scheme(header, sector_size);
+    let mut partitions = match scheme {
+        PartitionScheme::Gpt => parse_gpt(header, sector_size).unwrap_or_default(),
+        PartitionScheme::Mbr => parse_mbr(header).unwrap_or_default(),
+        PartitionScheme::Superfloppy | PartitionScheme::Unknown => Vec::new(),
+    };
+
+    let root_fs = detect_filesystem(source.as_ref())
+        .ok()
+        .filter(|fs| *fs != FilesystemKind::Unknown)
+        .map(|fs| fs.to_string());
+
+    for part in &mut partitions {
+        if part.size_bytes > 0
+            && part.start_offset < total_bytes
+            && let Ok(slice) = SliceReadAt::new(
+                Arc::clone(&source),
+                part.start_offset,
+                part.size_bytes.min(total_bytes - part.start_offset),
+            )
+            && let Ok(fs) = detect_filesystem(&slice)
+            && fs != FilesystemKind::Unknown
+        {
+            part.filesystem_hint = Some(fs.to_string());
+        }
+    }
+
+    let filesystem = root_fs.or_else(|| {
+        if partitions.len() == 1 {
+            partitions[0].filesystem_hint.clone()
+        } else {
+            partitions
+                .iter()
+                .find(|p| p.type_name != "EFI System" && p.filesystem_hint.is_some())
+                .and_then(|p| p.filesystem_hint.clone())
+                .or_else(|| partitions.iter().find_map(|p| p.filesystem_hint.clone()))
+        }
+    });
+
+    Ok(DriveInspection {
+        drive: DriveEntry {
+            id: source_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| source_path.display().to_string()),
+            name: source_path.display().to_string(),
+            device_path: source_path.to_path_buf(),
+            mount_points: Vec::new(),
+            total_bytes,
+            sector_size,
+            filesystem,
+            removable: false,
+            is_ssd: None,
+            is_system_volume: false,
+            encryption,
+            scheme,
+        },
+        partitions,
+        header_hex: None,
+        warnings: Vec::new(),
+        free_bytes_estimate: None,
+        permission_notice: None,
+    })
+}
+
 /// Executes recovery-domain [`CoreCommand`] variants for [`crate::RealCoreBackend`].
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) async fn execute_real_recovery_command(
@@ -307,6 +967,11 @@ pub(crate) async fn execute_real_recovery_command(
     storage: Option<Arc<StorageDb>>,
     read_only: bool,
     guard: &SafetyGuard,
+    inspector: Arc<dyn ProcessInspector>,
+    helper_opt_in_enabled: bool,
+    config_nsrl_bloom_path: Option<PathBuf>,
+    config_ddrescue_thermal_pause_celsius: Option<i32>,
+    unlocked_volumes: Arc<Mutex<HashMap<String, UnlockedVolumeEntry>>>,
     events: &mpsc::Sender<CoreEvent>,
     cancel: &CancellationToken,
 ) -> Result<(), BroomieError> {
@@ -342,8 +1007,8 @@ pub(crate) async fn execute_real_recovery_command(
             let trash_dirs = paths.trash_dirs.clone();
             let storage_for_audit = storage.clone();
 
-            let summary =
-                tokio::task::spawn_blocking(move || -> Result<EmptyTrashSummary, BroomieError> {
+            let summary = match tokio::task::spawn_blocking(
+                move || -> Result<EmptyTrashSummary, BroomieError> {
                     let mut summary = if is_real_home {
                         #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
                         let mut direct = empty_trash(dry_run)?;
@@ -414,11 +1079,51 @@ pub(crate) async fn execute_real_recovery_command(
                     // Keep response compact yet deterministic.
                     summary.errors.shrink_to_fit();
                     Ok(summary)
-                })
-                .await
-                .map_err(|e| BroomieError::Other(format!("empty trash join error: {e}")))??;
+                },
+            )
+            .await
+            .map_err(|e| BroomieError::Other(format!("empty trash join error: {e}")))?
+            {
+                Ok(summary) => summary,
+                Err(err) => {
+                    let err_str = err.to_string();
+                    crate::engine::v13::maybe_emit_failure_locks(
+                        "EmptyTrash",
+                        paths.trash_dirs.clone(),
+                        &[err_str.as_str()],
+                        events,
+                        inspector.clone(),
+                        helper_opt_in_enabled,
+                        read_only,
+                    )
+                    .await;
+                    return Err(err);
+                }
+            };
+
+            let lock_err_paths: Vec<PathBuf> = summary
+                .errors
+                .iter()
+                .filter(|e| crate::engine::v13::is_lock_related_error_message(&e.error))
+                .map(|e| e.path.clone())
+                .collect();
+            let lock_err_msgs: Vec<String> =
+                summary.errors.iter().map(|e| e.error.clone()).collect();
 
             emit_event(events, CoreEvent::TrashEmptied(summary)).await;
+            if !lock_err_paths.is_empty() {
+                let lock_err_refs: Vec<&str> = lock_err_msgs.iter().map(String::as_str).collect();
+                crate::engine::v13::maybe_emit_failure_locks(
+                    "EmptyTrash",
+                    lock_err_paths,
+                    &lock_err_refs,
+                    events,
+                    inspector,
+                    helper_opt_in_enabled,
+                    read_only,
+                )
+                .await;
+            }
             Ok(())
         }
 
@@ -432,7 +1137,8 @@ pub(crate) async fn execute_real_recovery_command(
                 return Err(BroomieError::Other("backend is read-only".to_string()));
             }
             let guard_owned = guard.clone();
-            let summary = tokio::task::spawn_blocking(
+            let dest_dir_for_locks = dest_dir.clone();
+            let summary = match tokio::task::spawn_blocking(
                 move || -> Result<RecoveryExportSummary, BroomieError> {
                     if let Some(ref dir) = dest_dir {
                         guard_owned.validate_recovery_target(dir)?;
@@ -462,9 +1168,66 @@ pub(crate) async fn execute_real_recovery_command(
                 },
             )
             .await
-            .map_err(|e| BroomieError::Other(format!("restore trash join error: {e}")))??;
+            .map_err(|e| BroomieError::Other(format!("restore trash join error: {e}")))?
+            {
+                Ok(summary) => summary,
+                Err(err) => {
+                    let err_str = err.to_string();
+                    let mut fallback_paths = paths.trash_dirs.clone();
+                    if let Some(ref d) = dest_dir_for_locks {
+                        fallback_paths.push(d.clone());
+                    }
+                    crate::engine::v13::maybe_emit_failure_locks(
+                        "RestoreTrashItems",
+                        fallback_paths,
+                        &[err_str.as_str()],
+                        events,
+                        inspector.clone(),
+                        helper_opt_in_enabled,
+                        read_only,
+                    )
+                    .await;
+                    return Err(err);
+                }
+            };
+
+            let lock_err_paths: Vec<PathBuf> = summary
+                .items
+                .iter()
+                .filter(|item| {
+                    item.error
+                        .as_deref()
+                        .is_some_and(crate::engine::v13::is_lock_related_error_message)
+                })
+                .filter_map(|item| {
+                    item.destination.clone().or_else(|| {
+                        let p = PathBuf::from(&item.source_desc);
+                        p.is_absolute()
+                            .then_some(p)
+                            .or_else(|| dest_dir_for_locks.clone())
+                    })
+                })
+                .collect();
+            let lock_err_msgs: Vec<String> = summary
+                .items
+                .iter()
+                .filter_map(|item| item.error.clone())
+                .collect();
 
             emit_event(events, CoreEvent::RecoveryExportCompleted(summary)).await;
+            if !lock_err_paths.is_empty() {
+                let lock_err_refs: Vec<&str> = lock_err_msgs.iter().map(String::as_str).collect();
+                crate::engine::v13::maybe_emit_failure_locks(
+                    "RestoreTrashItems",
+                    lock_err_paths,
+                    &lock_err_refs,
+                    events,
+                    inspector,
+                    helper_opt_in_enabled,
+                    read_only,
+                )
+                .await;
+            }
             Ok(())
         }
 
@@ -551,13 +1314,25 @@ pub(crate) async fn execute_real_recovery_command(
             Ok(())
         }
 
-        CoreCommand::InspectRecoverySource { source_path } => {
-            let inspection =
-                tokio::task::spawn_blocking(move || inspect_source_and_cache(&source_path))
-                    .await
-                    .map_err(|e| {
-                        BroomieError::Other(format!("inspect source join error: {e}"))
-                    })??;
+        CoreCommand::InspectRecoverySource {
+            source_path,
+            unlocked_session_id,
+        } => {
+            let inspection = tokio::task::spawn_blocking(move || {
+                let explicit_sid = unlocked_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let synthetic_sid = extract_synthetic_session_id(&source_path);
+                if let Some(sid) = explicit_sid.or(synthetic_sid) {
+                    let (reader, sector_size, _) = resolve_unlocked_volume(&unlocked_volumes, sid)?;
+                    inspect_reader_source(&source_path, reader, sector_size)
+                } else {
+                    inspect_source_and_cache(&source_path)
+                }
+            })
+            .await
+            .map_err(|e| BroomieError::Other(format!("inspect source join error: {e}")))??;
             emit_event(
                 events,
                 CoreEvent::DriveInspectionReady(Box::new(inspection)),
@@ -573,17 +1348,33 @@ pub(crate) async fn execute_real_recovery_command(
         } => {
             let src_bg = source_path.clone();
             let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, BroomieError> {
-                read_recovery_source_hex_with(&src_bg, offset, length, |path, off, len| {
-                    let source = SourceFile::open(path)?;
-                    let clamped = len.min(MAX_SOURCE_HEX_BYTES);
-                    if clamped == 0 {
+                let resolved = match resolve_recovery_reader(&src_bg, None, &unlocked_volumes) {
+                    Ok(r) => r,
+                    Err(BroomieError::Recovery(RecoveryError::PermissionDenied { .. }))
+                        if is_raw_block_device_path(&src_bg) =>
+                    {
                         return Ok(Vec::new());
                     }
-                    let mut buf = vec![0u8; clamped];
-                    let n = source.read_exact_or_eof(off, &mut buf)?;
-                    buf.truncate(n);
-                    Ok(buf)
-                })
+                    Err(err) => return Err(err),
+                };
+                let clamped = length.min(MAX_SOURCE_HEX_BYTES);
+                if clamped == 0 {
+                    return Ok(Vec::new());
+                }
+                let mut buf = vec![0u8; clamped];
+                match resolved.reader.read_exact_or_eof(offset, &mut buf) {
+                    Ok(n) => {
+                        buf.truncate(n);
+                        Ok(buf)
+                    }
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::PermissionDenied
+                            && is_raw_block_device_path(&src_bg) =>
+                    {
+                        Ok(Vec::new())
+                    }
+                    Err(err) => Err(err.into()),
+                }
             })
             .await
             .map_err(|e| BroomieError::Other(format!("read source hex join error: {e}")))??;
@@ -606,9 +1397,11 @@ pub(crate) async fn execute_real_recovery_command(
         } => {
             let src_bg = source_path.clone();
             let dst_bg = dest_dir.clone();
-            let check = tokio::task::spawn_blocking(move || check_destination(&src_bg, &dst_bg))
-                .await
-                .map_err(|e| BroomieError::Other(format!("check destination join error: {e}")))?;
+            let check = tokio::task::spawn_blocking(move || {
+                check_destination_for_source(&src_bg, &dst_bg, &unlocked_volumes)
+            })
+            .await
+            .map_err(|e| BroomieError::Other(format!("check destination join error: {e}")))?;
             emit_event(
                 events,
                 CoreEvent::RecoveryDestinationChecked {
@@ -627,6 +1420,8 @@ pub(crate) async fn execute_real_recovery_command(
             categories,
             resume_session_id,
             allow_failing_drive,
+            unlocked_session_id,
+            nsrl_skip_known_good,
         } => {
             let is_resume = resume_session_id.is_some();
             let session_id = resume_session_id.unwrap_or_else(next_recovery_session_id);
@@ -637,36 +1432,72 @@ pub(crate) async fn execute_real_recovery_command(
             };
             let tier_mask = (1u32 << 2) | (1u32 << 3);
 
+            let effective_nsrl_path: Option<PathBuf> = match nsrl_skip_known_good {
+                Some(false) => None,
+                Some(true) => Some(config_nsrl_bloom_path.unwrap_or_else(|| {
+                    let p1 = paths.data_dir.join("data/nsrl_bloom.bin");
+                    if p1.is_file() {
+                        p1
+                    } else {
+                        let p2 = paths.data_dir.join("nsrl_bloom.bin");
+                        if p2.is_file() { p2 } else { p1 }
+                    }
+                })),
+                None => config_nsrl_bloom_path,
+            };
+
             let session_id_bg = session_id.clone();
             let events_bg = events.clone();
             let cancel_bg = cancel.clone();
 
             let outcome = tokio::task::spawn_blocking(
-                move || -> Result<(RecoveryScanSummary, Vec<VirtualTreeNode>), BroomieError> {
-                    let inspection = inspect_for_recovery_scan(&source_path)?;
-                    if let Some(notice) = inspection.permission_notice {
-                        return Err(BroomieError::Recovery(RecoveryError::PermissionDenied {
-                            path: notice.path,
-                            hint: notice.hint,
-                        }));
-                    }
-                    if let Some((provider, hint)) =
-                        locked_encryption_details(inspection.drive.encryption)
+                move || -> Result<(RecoveryScanSummary, Vec<VirtualTreeNode>, Option<NsrlFilterReport>), BroomieError> {
+                    let explicit_sid = unlocked_session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let synthetic_sid = extract_synthetic_session_id(&source_path);
+                    let in_ram_reader = if let Some(sid) = explicit_sid.or(synthetic_sid) {
+                        let (reader, sector_size, _) =
+                            resolve_unlocked_volume(&unlocked_volumes, sid)?;
+                        Some((reader, sector_size))
+                    } else {
+                        None
+                    };
+
+                    let (inspection, source_kind) = if let Some((ref reader, sector_size)) =
+                        in_ram_reader
                     {
-                        return Err(BroomieError::Recovery(RecoveryError::EncryptedVolume {
-                            provider,
-                            hint,
-                        }));
-                    }
-                    let source_kind = detect_source_kind(&source_path, &inspection);
-                    if source_kind == RecoverySourceKind::Volume {
-                        let smart_status = probe_source_smart_status(&source_path);
-                        enforce_smart_recovery_gate(
-                            &source_path,
-                            &smart_status,
-                            allow_failing_drive,
-                        )?;
-                    }
+                        let insp =
+                            inspect_reader_source(&source_path, Arc::clone(reader), sector_size)?;
+                        (insp, RecoverySourceKind::Image)
+                    } else {
+                        let inspection = inspect_for_recovery_scan(&source_path)?;
+                        if let Some(notice) = inspection.permission_notice {
+                            return Err(BroomieError::Recovery(RecoveryError::PermissionDenied {
+                                path: notice.path,
+                                hint: notice.hint,
+                            }));
+                        }
+                        if let Some((provider, hint)) =
+                            locked_encryption_details(inspection.drive.encryption)
+                        {
+                            return Err(BroomieError::Recovery(RecoveryError::EncryptedVolume {
+                                provider,
+                                hint,
+                            }));
+                        }
+                        let source_kind = detect_source_kind(&source_path, &inspection);
+                        if source_kind == RecoverySourceKind::Volume {
+                            let smart_status = probe_source_smart_status(&source_path);
+                            enforce_smart_recovery_gate(
+                                &source_path,
+                                &smart_status,
+                                allow_failing_drive,
+                            )?;
+                        }
+                        (inspection, source_kind)
+                    };
                     run_recovery_scan_blocking(
                         storage,
                         read_only,
@@ -679,6 +1510,8 @@ pub(crate) async fn execute_real_recovery_command(
                         scan_categories,
                         tier_mask,
                         allow_failing_drive,
+                        in_ram_reader,
+                        effective_nsrl_path,
                         events_bg,
                         cancel_bg,
                     )
@@ -687,7 +1520,7 @@ pub(crate) async fn execute_real_recovery_command(
             .await
             .map_err(|e| BroomieError::Other(format!("recovery scan join error: {e}")))?;
 
-            let (summary, virtual_tree) = match outcome {
+            let (summary, virtual_tree, nsrl_report) = match outcome {
                 Ok(res) => res,
                 Err(BroomieError::Recovery(RecoveryError::EncryptedVolume { provider, hint })) => {
                     let msg =
@@ -702,23 +1535,16 @@ pub(crate) async fn execute_real_recovery_command(
                     source,
                     reasons,
                 })) => {
-                    let detail = if reasons.is_empty() {
-                        "predictive S.M.A.R.T. failure detected".to_string()
-                    } else {
-                        reasons.join("; ")
-                    };
-                    let msg = format!(
-                        "S.M.A.R.T. safety gate blocked direct recovery scan on failing drive `{}` ({detail}). Create a sector-by-sector .img disk image first (CreateDiskImage), or re-run with explicit override (`allow_failing_drive = true`).",
-                        source.display()
-                    );
-                    emit_event(events, CoreEvent::Error(msg.clone())).await;
-                    return Err(BroomieError::SafetyViolation(SafetyError::InvalidPath {
-                        path: source,
-                        reason: msg,
-                    }));
+                    let (msg, err) = map_failing_drive_error(source, &reasons);
+                    emit_event(events, CoreEvent::Error(msg)).await;
+                    return Err(err);
                 }
                 Err(err) => return Err(err),
             };
+
+            if let Some(report) = nsrl_report {
+                emit_event(events, CoreEvent::NsrlKnownGoodFiltered(Box::new(report))).await;
+            }
 
             emit_event(
                 events,
@@ -795,13 +1621,48 @@ pub(crate) async fn execute_real_recovery_command(
                     guard_owned.validate_recovery_target(&image_path)?;
                     guard_owned.validate_recovery_target(&mapfile_path)?;
 
+                    let effective_options = resolve_effective_ddrescue_options(
+                        &options,
+                        config_ddrescue_thermal_pause_celsius,
+                    );
+                    let dest_dir = image_path.parent().ok_or_else(|| {
+                        BroomieError::Recovery(RecoveryError::UnsafeTargetPath {
+                            path: image_path.clone(),
+                            reason: "image path has no parent directory".to_string(),
+                        })
+                    })?;
+
+                    let resolved = resolve_recovery_reader(&source_path, None, &unlocked_volumes)?;
+                    enforce_destination_separate(
+                        &resolved.backing_paths,
+                        dest_dir,
+                        effective_options.allow_unknown_destination,
+                    )?;
+                    let backing_paths = resolved.backing_paths;
+
                     let mut last_emit = Instant::now() - PROGRESS_THROTTLE;
-                    let summary = create_ddrescue_image(
+                    let mut last_temp_probe_at: Option<Instant> = None;
+                    let mut cached_temp_c: Option<i32> = None;
+                    let summary = create_ddrescue_image_with_thermal(
+                        resolved.reader.as_ref(),
+                        resolved.sector_size,
                         &source_path,
                         &image_path,
                         &mapfile_path,
-                        &options,
+                        &effective_options,
                         &cancel_bg,
+                        || {
+                            let should_probe = last_temp_probe_at
+                                .is_none_or(|t| t.elapsed() >= DDRESCUE_THERMAL_PROBE_INTERVAL);
+                            if should_probe {
+                                last_temp_probe_at = Some(Instant::now());
+                                cached_temp_c = backing_paths
+                                    .iter()
+                                    .filter_map(|p| probe_source_smart_temperature_c(p))
+                                    .max();
+                            }
+                            cached_temp_c
+                        },
                         |progress| {
                             if progress.phase == DdrescuePhase::Finished
                                 || last_emit.elapsed() >= PROGRESS_THROTTLE
@@ -824,7 +1685,13 @@ pub(crate) async fn execute_real_recovery_command(
             let cancel_bg = cancel.clone();
             let report: LostPartitionReport = tokio::task::spawn_blocking(
                 move || -> Result<LostPartitionReport, BroomieError> {
-                    Ok(search_lost_partitions(&source_path, &cancel_bg)?)
+                    let resolved = resolve_recovery_reader(&source_path, None, &unlocked_volumes)?;
+                    Ok(search_lost_partitions_from_reader(
+                        resolved.reader.as_ref(),
+                        &source_path,
+                        resolved.sector_size,
+                        &cancel_bg,
+                    )?)
                 },
             )
             .await
@@ -841,6 +1708,7 @@ pub(crate) async fn execute_real_recovery_command(
             partition_offset,
             partition_length,
             config,
+            unlocked_session_id,
         } => {
             let session_id = next_recovery_session_id();
             let session_id_bg = session_id.clone();
@@ -848,21 +1716,111 @@ pub(crate) async fn execute_real_recovery_command(
             let cancel_bg = cancel.clone();
 
             let outcome = tokio::task::spawn_blocking(
-                move || -> Result<(RecoveryScanSummary, Vec<VirtualTreeNode>), BroomieError> {
+                move || -> Result<
+                    (
+                        RecoveryScanSummary,
+                        Vec<VirtualTreeNode>,
+                        Option<NsrlFilterReport>,
+                    ),
+                    BroomieError,
+                > {
+                    let explicit_sid = unlocked_session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let synthetic_sid = extract_synthetic_session_id(&source_path);
+                    let is_in_ram = explicit_sid.or(synthetic_sid).is_some();
+
+                    let (base_reader, sector_size) = if let Some(sid) =
+                        explicit_sid.or(synthetic_sid)
+                    {
+                        let (reader, sector_size, _) =
+                            resolve_unlocked_volume(&unlocked_volumes, sid)?;
+                        (reader, sector_size)
+                    } else {
+                        // CORE-25: enforce SMART failing-drive safety gate before opening raw block devices.
+                        enforce_smart_gate_with_probe(
+                            &source_path,
+                            config.source_kind,
+                            false,
+                            probe_source_smart_status,
+                        )?;
+                        let source = SourceFile::open(&source_path)?;
+                        let sector_size = source.sector_size();
+                        let reader: Arc<dyn ReadAt> = Arc::new(source);
+                        (reader, sector_size)
+                    };
+
+                    let total_len = base_reader.len()?;
+                    let slice_len = if is_in_ram {
+                        partition_length.min(total_len.saturating_sub(partition_offset))
+                    } else {
+                        partition_length
+                    };
+                    let slice = SliceReadAt::new(
+                        Arc::clone(&base_reader),
+                        partition_offset,
+                        slice_len,
+                    )?;
+                    if !is_in_ram {
+                        ensure_unencrypted_header(&slice, true)?;
+                    }
+
+                    // CORE-25: honor configured NSRL bloom filter using the un-sliced disk reader
+                    // because candidate offsets/extents are shifted by `partition_offset` before flush.
+                    let mut nsrl_ctx = if let Some(ref bloom_path) = config_nsrl_bloom_path {
+                        let bloom = NsrlBloomFilter::load_from_path(bloom_path)?;
+                        Some(NsrlScanFilterCtx {
+                            bloom,
+                            reader: Arc::clone(&base_reader),
+                            acc: NsrlFilterReport::default(),
+                        })
+                    } else {
+                        None
+                    };
+
+                    let active_matcher = current_external_matcher()?;
+
+                    let persist_db = if read_only { None } else { storage.as_deref() };
+                    let now = Utc::now();
+                    let mut session_rec = RecoverySessionRecord {
+                        id: session_id_bg.clone(),
+                        source_path: source_path.display().to_string(),
+                        source_kind: source_kind_str(config.source_kind).to_string(),
+                        filesystem: "Unknown".to_string(),
+                        scan_mode: scan_mode_str(config.mode).to_string(),
+                        tier_mask: (1u32 << 2) | (1u32 << 3),
+                        total_bytes: partition_length,
+                        scanned_bytes: 0,
+                        status: "Running".to_string(),
+                        bad_ranges_json: "[]".to_string(),
+                        candidate_count: 0,
+                        created_at: now,
+                        updated_at: now,
+                        last_scanned_offset: partition_offset,
+                    };
+                    if let Some(db) = persist_db {
+                        db.upsert_recovery_session(&session_rec)?;
+                    }
+
                     let mut pending_candidates: Vec<RecoveryCandidate> =
                         Vec::with_capacity(CANDIDATE_BATCH_SIZE);
                     let mut id_map: HashMap<u64, u64> = HashMap::new();
+                    let mut kept_raw_ids: HashSet<u64> = HashSet::new();
                     let mut last_progress = Instant::now() - PROGRESS_THROTTLE;
                     let scan_cancel = cancel_bg.child_token();
                     let mut batch_err: Option<BroomieError> = None;
+                    let highest_scanned = Cell::new(0u64);
 
-                    let scan_res = scan_partition_slice(
-                        &source_path,
-                        partition_offset,
-                        partition_length,
+                    let scan_res = scan_reader_with_external_matcher(
+                        &slice,
+                        sector_size,
                         &config,
+                        0,
+                        &active_matcher,
                         &scan_cancel,
                         |progress| {
+                            highest_scanned.set(highest_scanned.get().max(progress.bytes_scanned));
                             if last_progress.elapsed() >= PROGRESS_THROTTLE {
                                 last_progress = Instant::now();
                                 drop(events_bg.try_send(CoreEvent::RecoveryScanProgress {
@@ -875,13 +1833,18 @@ pub(crate) async fn execute_real_recovery_command(
                             if batch_err.is_some() || cancel_bg.is_cancelled() {
                                 return;
                             }
-                            pending_candidates.push(candidate.clone());
+                            kept_raw_ids.insert(candidate.id);
+                            let mut shifted = candidate.clone();
+                            shift_candidate_partition_offset(&mut shifted, partition_offset);
+                            pending_candidates.push(shifted);
                             if pending_candidates.len() >= CANDIDATE_BATCH_SIZE
-                                && let Err(err) = flush_candidate_batch(
-                                    None,
+                                && let Err(err) = flush_and_maybe_filter_candidates(
+                                    &mut nsrl_ctx,
+                                    persist_db,
                                     &session_id_bg,
                                     &mut pending_candidates,
                                     &mut id_map,
+                                    &mut kept_raw_ids,
                                     &events_bg,
                                     &cancel_bg,
                                 )
@@ -893,11 +1856,13 @@ pub(crate) async fn execute_real_recovery_command(
                     );
 
                     if batch_err.is_none()
-                        && let Err(err) = flush_candidate_batch(
-                            None,
+                        && let Err(err) = flush_and_maybe_filter_candidates(
+                            &mut nsrl_ctx,
+                            persist_db,
                             &session_id_bg,
                             &mut pending_candidates,
                             &mut id_map,
+                            &mut kept_raw_ids,
                             &events_bg,
                             &cancel_bg,
                         )
@@ -906,18 +1871,93 @@ pub(crate) async fn execute_real_recovery_command(
                     }
 
                     if let Some(err) = batch_err {
+                        if let Some(db) = persist_db {
+                            drop(db.update_recovery_session_status(
+                                &session_id_bg,
+                                "Failed",
+                                None,
+                                Utc::now().timestamp_millis(),
+                            ));
+                        }
                         return Err(err);
                     }
 
-                    let mut summary = scan_res?;
+                    let mut summary = match scan_res {
+                        Ok(summary) => summary,
+                        Err(err) => {
+                            let is_cancelled =
+                                matches!(err, RecoveryError::Cancelled) || cancel_bg.is_cancelled();
+                            if let Some(db) = persist_db {
+                                let status = if is_cancelled { "Paused" } else { "Failed" };
+                                drop(db.update_recovery_session_status(
+                                    &session_id_bg,
+                                    status,
+                                    Some(partition_offset.saturating_add(highest_scanned.get())),
+                                    Utc::now().timestamp_millis(),
+                                ));
+                            }
+                            return Err(if is_cancelled {
+                                BroomieError::Cancelled
+                            } else {
+                                BroomieError::Recovery(err)
+                            });
+                        }
+                    };
+
+                    let nsrl_report = nsrl_ctx.map(|ctx| ctx.acc);
+
+                    summary.candidates.retain_mut(|cand| {
+                        if !kept_raw_ids.contains(&cand.id) {
+                            return false;
+                        }
+                        shift_candidate_partition_offset(cand, partition_offset);
+                        if let Some(&persisted_id) = id_map.get(&cand.id) {
+                            cand.id = persisted_id;
+                        }
+                        true
+                    });
+                    if nsrl_report
+                        .as_ref()
+                        .is_some_and(|rep| rep.skipped_known_good > 0)
+                    {
+                        summary.virtual_tree =
+                            build_virtual_tree(&[], &mut summary.candidates, &HashMap::new());
+                    } else if let Some(ref mut tree) = summary.virtual_tree {
+                        remap_virtual_tree_ids(tree, &id_map);
+                    }
+
+                    if let Some(db) = persist_db {
+                        let persisted_count = db
+                            .get_recovery_session(&session_id_bg)?
+                            .map(|s| s.candidate_count)
+                            .unwrap_or(0);
+                        session_rec.filesystem = summary.filesystem.clone();
+                        session_rec.total_bytes = summary.total_bytes;
+                        session_rec.scanned_bytes =
+                            highest_scanned.get().max(summary.bytes_scanned);
+                        session_rec.status = if summary.cancelled {
+                            "Paused".to_string()
+                        } else {
+                            "Completed".to_string()
+                        };
+                        session_rec.bad_ranges_json = serde_json::to_string(&summary.bad_ranges)
+                            .unwrap_or_else(|_| "[]".to_string());
+                        session_rec.candidate_count = persisted_count
+                            .max(u64::try_from(summary.candidates.len()).unwrap_or(u64::MAX));
+                        session_rec.last_scanned_offset =
+                            partition_offset.saturating_add(session_rec.scanned_bytes);
+                        session_rec.updated_at = Utc::now();
+                        db.upsert_recovery_session(&session_rec)?;
+                    }
+
                     let virtual_tree = summary.virtual_tree.take().into_iter().collect();
-                    Ok((summary, virtual_tree))
+                    Ok((summary, virtual_tree, nsrl_report))
                 },
             )
             .await
             .map_err(|e| BroomieError::Other(format!("scan lost partition join error: {e}")))?;
 
-            let (summary, virtual_tree) = match outcome {
+            let (summary, virtual_tree, nsrl_report) = match outcome {
                 Ok(res) => res,
                 Err(BroomieError::Recovery(RecoveryError::EncryptedVolume { provider, hint })) => {
                     let msg = format!(
@@ -929,8 +1969,20 @@ pub(crate) async fn execute_real_recovery_command(
                         hint,
                     }));
                 }
+                Err(BroomieError::Recovery(RecoveryError::FailingDriveBlocked {
+                    source,
+                    reasons,
+                })) => {
+                    let (msg, err) = map_failing_drive_error(source, &reasons);
+                    emit_event(events, CoreEvent::Error(msg)).await;
+                    return Err(err);
+                }
                 Err(err) => return Err(err),
             };
+
+            if let Some(report) = nsrl_report {
+                emit_event(events, CoreEvent::NsrlKnownGoodFiltered(Box::new(report))).await;
+            }
 
             emit_event(
                 events,
@@ -947,6 +1999,7 @@ pub(crate) async fn execute_real_recovery_command(
         CoreCommand::PreviewRecoveryCandidate {
             session_id,
             candidate_id,
+            unlocked_session_id,
         } => {
             let sid_bg = session_id.clone();
             let preview =
@@ -967,10 +2020,25 @@ pub(crate) async fn execute_real_recovery_command(
                         ))
                     })?;
                     let candidate = record_to_candidate(rec);
-                    Ok(preview_candidate_from_path(
-                        Path::new(&session.source_path),
-                        &candidate,
-                    )?)
+                    if candidate.resident_data.is_some() {
+                        let empty = MemorySource::new(Vec::new());
+                        return Ok(preview_candidate(&empty, &candidate)?);
+                    }
+                    let explicit_sid = unlocked_session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let synthetic_sid =
+                        extract_synthetic_session_id(Path::new(&session.source_path));
+                    if let Some(usid) = explicit_sid.or(synthetic_sid) {
+                        let (reader, _, _) = resolve_unlocked_volume(&unlocked_volumes, usid)?;
+                        Ok(preview_candidate(reader.as_ref(), &candidate)?)
+                    } else {
+                        Ok(preview_candidate_from_path(
+                            Path::new(&session.source_path),
+                            &candidate,
+                        )?)
+                    }
                 })
                 .await
                 .map_err(|e| BroomieError::Other(format!("preview candidate join error: {e}")))??;
@@ -994,6 +2062,7 @@ pub(crate) async fn execute_real_recovery_command(
             conflict_policy,
             allow_unknown_destination,
             dry_run,
+            unlocked_session_id,
         } => {
             if !dry_run && read_only {
                 return Err(BroomieError::Other("backend is read-only".to_string()));
@@ -1055,15 +2124,49 @@ pub(crate) async fn execute_real_recovery_command(
                     }
 
                     let forbidden = guard_owned.recovery_forbidden_prefixes();
-                    Ok(export_candidates_from_path(
-                        Path::new(&session.source_path),
-                        &candidates,
-                        &dest_dir,
-                        conflict_policy,
-                        allow_unknown_destination,
-                        dry_run,
-                        &forbidden,
-                    )?)
+                    let explicit_sid = unlocked_session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let synthetic_sid =
+                        extract_synthetic_session_id(Path::new(&session.source_path));
+                    if explicit_sid.or(synthetic_sid).is_some() {
+                        let resolved = resolve_recovery_reader(
+                            Path::new(&session.source_path),
+                            explicit_sid,
+                            &unlocked_volumes,
+                        )?;
+                        enforce_destination_separate(
+                            &resolved.backing_paths,
+                            &dest_dir,
+                            allow_unknown_destination,
+                        )?;
+                        let primary_source = resolved
+                            .backing_paths
+                            .first()
+                            .map(PathBuf::as_path)
+                            .unwrap_or_else(|| Path::new(&session.source_path));
+                        Ok(export_candidates(
+                            resolved.reader.as_ref(),
+                            primary_source,
+                            &candidates,
+                            &dest_dir,
+                            conflict_policy,
+                            allow_unknown_destination,
+                            dry_run,
+                            &forbidden,
+                        )?)
+                    } else {
+                        Ok(export_candidates_from_path(
+                            Path::new(&session.source_path),
+                            &candidates,
+                            &dest_dir,
+                            conflict_policy,
+                            allow_unknown_destination,
+                            dry_run,
+                            &forbidden,
+                        )?)
+                    }
                 },
             )
             .await
@@ -1182,6 +2285,519 @@ pub(crate) async fn execute_real_recovery_command(
             Ok(())
         }
 
+        CoreCommand::GenerateDdrescueDomainMapfile {
+            source_path,
+            output_mapfile_path,
+            rescue_allocated_only,
+            unlocked_session_id,
+        } => {
+            if read_only {
+                return Err(BroomieError::ReadOnly(
+                    "GenerateDdrescueDomainMapfile cannot run in read-only mode".to_string(),
+                ));
+            }
+            guard.validate_recovery_target(&output_mapfile_path)?;
+            let cancel_bg = cancel.clone();
+            let out_bg = output_mapfile_path.clone();
+
+            let (range_count, domain_bytes, total_bytes) =
+                tokio::task::spawn_blocking(move || -> Result<(usize, u64, u64), BroomieError> {
+                    let parent = out_bg.parent().ok_or_else(|| {
+                        BroomieError::Other("output mapfile has no parent dir".to_string())
+                    })?;
+                    let resolved = resolve_recovery_reader(
+                        &source_path,
+                        unlocked_session_id.as_deref(),
+                        &unlocked_volumes,
+                    )?;
+                    enforce_destination_separate(&resolved.backing_paths, parent, false)?;
+
+                    let total_bytes = resolved.reader.len()?;
+                    let mut next_id = 1u64;
+                    let meta = scan_filesystem_metadata(
+                        resolved.reader.as_ref(),
+                        &mut next_id,
+                        false,
+                        &cancel_bg,
+                    )?;
+                    let free_map = meta.free_map.unwrap_or(FreeExtentMap {
+                        total_bytes,
+                        free_ranges: Vec::new(),
+                        cluster_size: u64::from(resolved.sector_size.max(512)),
+                    });
+                    let mapfile = generate_domain_mapfile_from_free_map(
+                        total_bytes,
+                        resolved.sector_size,
+                        &free_map,
+                        rescue_allocated_only,
+                    );
+                    let domain_bytes: u64 = mapfile
+                        .ranges
+                        .iter()
+                        .filter(|r| r.status == DdrescueRangeStatus::Finished)
+                        .map(|r| r.length)
+                        .sum();
+                    let range_count = mapfile.ranges.len();
+                    let formatted = format_gnu_mapfile(&mapfile);
+                    std::fs::create_dir_all(parent)?;
+                    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+                    std::io::Write::write_all(&mut tmp, formatted.as_bytes())?;
+                    tmp.as_file().sync_all()?;
+                    tmp.persist(&out_bg)
+                        .map_err(|e| BroomieError::Io(e.error))?;
+                    Ok((range_count, domain_bytes, total_bytes))
+                })
+                .await
+                .map_err(|e| {
+                    BroomieError::Other(format!("generate domain mapfile join error: {e}"))
+                })??;
+
+            emit_event(
+                events,
+                CoreEvent::DdrescueDomainMapfileReady {
+                    output_mapfile_path,
+                    range_count,
+                    domain_bytes,
+                    total_bytes,
+                },
+            )
+            .await;
+            Ok(())
+        }
+
+        CoreCommand::ApplyDdrescueFillMode {
+            image_path,
+            mapfile_path,
+            marker,
+            dry_run,
+        } => {
+            if !dry_run && read_only {
+                return Err(BroomieError::ReadOnly(
+                    "ApplyDdrescueFillMode cannot run in read-only mode".to_string(),
+                ));
+            }
+            guard.validate_recovery_target(&image_path)?;
+            let report =
+                tokio::task::spawn_blocking(move || -> Result<FillModeReport, BroomieError> {
+                    if marker.is_empty() {
+                        return Err(BroomieError::Recovery(RecoveryError::InvalidFormat(
+                            "ddrescue --fill-mode marker must not be empty".to_string(),
+                        )));
+                    }
+                    if is_raw_block_device_path(&image_path) {
+                        return Err(BroomieError::Recovery(RecoveryError::UnsafeTargetPath {
+                            path: image_path,
+                            reason: "refused --fill-mode target on raw block device".to_string(),
+                        }));
+                    }
+                    let img_meta = std::fs::symlink_metadata(&image_path)?;
+                    if img_meta.file_type().is_symlink() || !img_meta.is_file() {
+                        return Err(BroomieError::Recovery(RecoveryError::UnsafeTargetPath {
+                            path: image_path,
+                            reason: "fill-mode target must be a regular non-symlink .img file"
+                                .to_string(),
+                        }));
+                    }
+                    let total_bytes = img_meta.len();
+                    let raw_map = read_bounded_mapfile_string(&mapfile_path)?;
+                    let mapfile = parse_gnu_mapfile(&raw_map, total_bytes, 512)?;
+                    if dry_run {
+                        let bad_ranges_filled = mapfile
+                            .ranges
+                            .iter()
+                            .filter(|r| r.status == DdrescueRangeStatus::BadSector && r.length > 0)
+                            .count();
+                        let bytes_filled = mapfile
+                            .ranges
+                            .iter()
+                            .filter(|r| r.status == DdrescueRangeStatus::BadSector)
+                            .map(|r| r.length)
+                            .sum();
+                        Ok(FillModeReport {
+                            image_path,
+                            bad_ranges_filled,
+                            bytes_filled,
+                            marker: marker.into_bytes(),
+                        })
+                    } else {
+                        Ok(fill_bad_sectors_in_image(
+                            &image_path,
+                            &mapfile,
+                            marker.as_bytes(),
+                        )?)
+                    }
+                })
+                .await
+                .map_err(|e| {
+                    BroomieError::Other(format!("ddrescue fill-mode join error: {e}"))
+                })??;
+
+            emit_event(
+                events,
+                CoreEvent::DdrescueFillModeCompleted(Box::new(report)),
+            )
+            .await;
+            Ok(())
+        }
+
+        CoreCommand::AnalyzeDdrescueBadSectorImpact {
+            mapfile_path,
+            session_id,
+        } => {
+            let reports = tokio::task::spawn_blocking(move || -> Result<_, BroomieError> {
+                let (total_bytes, candidates) = if let Some(db) = storage.as_deref() {
+                    let sess = db.get_recovery_session(&session_id)?;
+                    let total = sess.as_ref().map_or(u64::MAX, |s| {
+                        if s.total_bytes > 0 {
+                            s.total_bytes
+                        } else {
+                            u64::MAX
+                        }
+                    });
+                    let cands = load_all_session_candidates(db, &session_id)?;
+                    (total, cands)
+                } else {
+                    (u64::MAX, Vec::new())
+                };
+                let raw_map = read_bounded_mapfile_string(&mapfile_path)?;
+                let mapfile = parse_gnu_mapfile(&raw_map, total_bytes, 512)?;
+                Ok(analyze_bad_sector_impact(&mapfile, &candidates))
+            })
+            .await
+            .map_err(|e| {
+                BroomieError::Other(format!("analyze bad sector impact join error: {e}"))
+            })??;
+
+            emit_event(events, CoreEvent::DdrescueBadSectorImpactReady(reports)).await;
+            Ok(())
+        }
+
+        CoreCommand::RepairMp4Streaming {
+            broken_path,
+            reference_path,
+            output_path,
+            strategy,
+            dry_run,
+        } => {
+            if !dry_run && read_only {
+                return Err(BroomieError::ReadOnly(
+                    "RepairMp4Streaming cannot run in read-only mode".to_string(),
+                ));
+            }
+            guard.validate_recovery_target(&output_path)?;
+            let forbidden = guard.recovery_forbidden_prefixes();
+            let report = tokio::task::spawn_blocking(move || {
+                repair_mp4_streaming(
+                    &broken_path,
+                    &reference_path,
+                    &output_path,
+                    strategy,
+                    dry_run,
+                    &forbidden,
+                )
+            })
+            .await
+            .map_err(|e| BroomieError::Other(format!("repair mp4 streaming join error: {e}")))??;
+
+            emit_event(events, CoreEvent::Mp4RepairCompleted(Box::new(report))).await;
+            Ok(())
+        }
+
+        CoreCommand::BuildRecoveryMacbTimeline {
+            session_id,
+            cluster_window_secs,
+        } => {
+            let (report, mactime_csv) =
+                tokio::task::spawn_blocking(move || -> Result<_, BroomieError> {
+                    let db = storage.as_deref().ok_or_else(|| {
+                        BroomieError::NotFound(format!("recovery session `{session_id}` not found"))
+                    })?;
+                    let _sess = db.get_recovery_session(&session_id)?.ok_or_else(|| {
+                        BroomieError::NotFound(format!("recovery session `{session_id}` not found"))
+                    })?;
+                    let candidates = load_all_session_candidates(db, &session_id)?;
+                    let report = build_macb_timeline(&candidates, cluster_window_secs);
+                    let csv = format_mactime_csv(&report);
+                    Ok((report, csv))
+                })
+                .await
+                .map_err(|e| {
+                    BroomieError::Other(format!("build MACB timeline join error: {e}"))
+                })??;
+
+            emit_event(
+                events,
+                CoreEvent::RecoveryMacbTimelineReady {
+                    report: Box::new(report),
+                    mactime_csv,
+                },
+            )
+            .await;
+            Ok(())
+        }
+
+        CoreCommand::SearchUnallocatedKeywords {
+            source_path,
+            request,
+            use_free_map,
+            unlocked_session_id,
+        } => {
+            let cancel_bg = cancel.clone();
+            let report = tokio::task::spawn_blocking(move || -> Result<_, BroomieError> {
+                let resolved = resolve_recovery_reader(
+                    &source_path,
+                    unlocked_session_id.as_deref(),
+                    &unlocked_volumes,
+                )?;
+                let free_map = if use_free_map {
+                    let mut next_id = 1u64;
+                    scan_filesystem_metadata(
+                        resolved.reader.as_ref(),
+                        &mut next_id,
+                        false,
+                        &cancel_bg,
+                    )?
+                    .free_map
+                } else {
+                    None
+                };
+                Ok(search_unallocated_keywords(
+                    resolved.reader.as_ref(),
+                    free_map.as_ref(),
+                    &request,
+                    &cancel_bg,
+                )?)
+            })
+            .await
+            .map_err(|e| BroomieError::Other(format!("keyword search join error: {e}")))??;
+
+            emit_event(
+                events,
+                CoreEvent::UnallocatedKeywordSearchReady(Box::new(report)),
+            )
+            .await;
+            Ok(())
+        }
+
+        CoreCommand::DiffSnapperSnapshots {
+            config_name,
+            pre_id,
+            post_id,
+        } => {
+            let report = tokio::task::spawn_blocking(move || {
+                diff_snapper_snapshots(&config_name, pre_id, post_id)
+            })
+            .await
+            .map_err(|e| {
+                BroomieError::Other(format!("diff snapper snapshots join error: {e}"))
+            })??;
+
+            emit_event(events, CoreEvent::SnapperDiffReady(Box::new(report))).await;
+            Ok(())
+        }
+
+        CoreCommand::RollbackSnapperSnapshot {
+            config_name,
+            snapshot_id,
+            dry_run,
+        } => {
+            if !dry_run && read_only {
+                return Err(BroomieError::ReadOnly(
+                    "RollbackSnapperSnapshot cannot run in read-only mode".to_string(),
+                ));
+            }
+            let result = tokio::task::spawn_blocking(move || {
+                rollback_snapper_snapshot(&config_name, snapshot_id, dry_run)
+            })
+            .await
+            .map_err(|e| {
+                BroomieError::Other(format!("rollback snapper snapshot join error: {e}"))
+            })??;
+
+            emit_event(
+                events,
+                CoreEvent::SnapperRollbackCompleted(Box::new(result)),
+            )
+            .await;
+            Ok(())
+        }
+
+        CoreCommand::ReloadExternalCarvingRules { user_path } => {
+            let count = tokio::task::spawn_blocking(move || {
+                reload_active_external_matcher(user_path.as_deref())
+            })
+            .await
+            .map_err(|e| {
+                BroomieError::Other(format!("reload external carving rules join error: {e}"))
+            })??;
+            emit_event(events, CoreEvent::ExternalCarvingRulesReloaded { count }).await;
+            Ok(())
+        }
+
+        CoreCommand::StitchCameraVideoAcr {
+            source_path,
+            output_dir,
+            options,
+            unlocked_session_id,
+        } => {
+            if !options.dry_run && read_only {
+                return Err(BroomieError::ReadOnly(
+                    "StitchCameraVideoAcr cannot run in read-only mode".to_string(),
+                ));
+            }
+            guard.validate_recovery_target(&output_dir)?;
+            let forbidden = guard.recovery_forbidden_prefixes();
+            let report = tokio::task::spawn_blocking(move || -> Result<_, BroomieError> {
+                let resolved = resolve_recovery_reader(
+                    &source_path,
+                    unlocked_session_id.as_deref(),
+                    &unlocked_volumes,
+                )?;
+                enforce_destination_separate(
+                    &resolved.backing_paths,
+                    &output_dir,
+                    options.allow_unknown_destination,
+                )?;
+                let primary_source = resolved
+                    .backing_paths
+                    .first()
+                    .map(PathBuf::as_path)
+                    .unwrap_or(&source_path);
+                Ok(stitch_camera_video_acr_from_reader(
+                    resolved.reader.as_ref(),
+                    primary_source,
+                    &output_dir,
+                    None,
+                    &options,
+                    &forbidden,
+                )?)
+            })
+            .await
+            .map_err(|e| {
+                BroomieError::Other(format!("stitch camera video ACR join error: {e}"))
+            })??;
+
+            emit_event(events, CoreEvent::AcrVideoStitchCompleted(Box::new(report))).await;
+            Ok(())
+        }
+
+        CoreCommand::ScanVirtualRaid {
+            config,
+            mode,
+            categories,
+            unlocked_session_id,
+            run_scan,
+        } => {
+            let events_bg = events.clone();
+            let cancel_bg = cancel.clone();
+            let (raid_session_id, inspection, scan_res) =
+                tokio::task::spawn_blocking(move || -> Result<_, BroomieError> {
+                    let raid = VirtualRaidReader::open(config)?;
+                    let inspection = raid.inspection().clone();
+                    let sector_size = raid.config().sector_size;
+                    let member_paths: Vec<PathBuf> = raid
+                        .config()
+                        .members
+                        .iter()
+                        .filter_map(|m| m.path.clone())
+                        .collect();
+                    let raid_arc: Arc<dyn ReadAt> = Arc::new(raid);
+                    let synthetic_path = PathBuf::from(format!(
+                        "raid://{}",
+                        unlocked_session_id.as_deref().unwrap_or("virtual")
+                    ));
+                    let entry_source_path = member_paths.first().cloned().unwrap_or(synthetic_path);
+                    let entry = UnlockedVolumeEntry {
+                        reader: Arc::clone(&raid_arc),
+                        sector_size,
+                        source_path: entry_source_path,
+                        created_at: Instant::now(),
+                        ttl: DEFAULT_UNLOCK_SESSION_TTL,
+                    };
+                    let raid_session_id = if let Some(sid) = unlocked_session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        register_raid_member_paths(
+                            sid,
+                            Arc::downgrade(&raid_arc),
+                            member_paths.clone(),
+                        );
+                        insert_unlocked_volume_with_id(&unlocked_volumes, sid.to_string(), entry)?;
+                        sid.to_string()
+                    } else {
+                        let sid = insert_unlocked_volume(&unlocked_volumes, "raid", entry)?;
+                        register_raid_member_paths(&sid, Arc::downgrade(&raid_arc), member_paths);
+                        sid
+                    };
+
+                    let scan_out = if run_scan {
+                        let scan_session_id = next_recovery_session_id();
+                        let scan_categories = if categories.is_empty() {
+                            ScanCategories::all()
+                        } else {
+                            ScanCategories::from_slice(&categories)
+                        };
+                        let source_path = PathBuf::from(format!("raid://{raid_session_id}"));
+                        let insp = inspect_reader_source(
+                            &source_path,
+                            Arc::clone(&raid_arc),
+                            sector_size,
+                        )?;
+                        let (summary, virtual_tree, nsrl_report) = run_recovery_scan_blocking(
+                            storage,
+                            read_only,
+                            scan_session_id.clone(),
+                            false,
+                            source_path,
+                            RecoverySourceKind::Image,
+                            insp,
+                            mode.unwrap_or(ScanMode::UnusedOnly),
+                            scan_categories,
+                            (1u32 << 2) | (1u32 << 3),
+                            false,
+                            Some((raid_arc, sector_size)),
+                            config_nsrl_bloom_path,
+                            events_bg,
+                            cancel_bg,
+                        )?;
+                        Some((scan_session_id, summary, virtual_tree, nsrl_report))
+                    } else {
+                        None
+                    };
+
+                    Ok((raid_session_id, inspection, scan_out))
+                })
+                .await
+                .map_err(|e| BroomieError::Other(format!("scan virtual raid join error: {e}")))??;
+
+            emit_event(
+                events,
+                CoreEvent::VirtualRaidReady {
+                    session_id: raid_session_id,
+                    inspection: Box::new(inspection),
+                },
+            )
+            .await;
+
+            if let Some((scan_session_id, summary, virtual_tree, nsrl_report)) = scan_res {
+                if let Some(report) = nsrl_report {
+                    emit_event(events, CoreEvent::NsrlKnownGoodFiltered(Box::new(report))).await;
+                }
+                emit_event(
+                    events,
+                    CoreEvent::RecoveryScanCompleted {
+                        session_id: scan_session_id,
+                        summary: Box::new(summary),
+                        virtual_tree,
+                    },
+                )
+                .await;
+            }
+            Ok(())
+        }
+
         _ => Err(BroomieError::Other(
             "non-recovery command dispatched to recovery bridge".to_string(),
         )),
@@ -1189,31 +2805,302 @@ pub(crate) async fn execute_real_recovery_command(
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
-enum ResumeCandidateKey {
-    Offset {
-        tier: u8,
-        offset: u64,
-    },
-    Resident {
-        kind: String,
-        original_name: Option<String>,
-        size_bytes: u64,
-    },
+struct ResumeCandidateKey {
+    tier: u8,
+    offset: u64,
+    size_bytes: u64,
+    kind: String,
+    original_name: Option<String>,
+    virtual_path: Option<String>,
 }
 
 fn candidate_resume_key(cand: &RecoveryCandidate) -> ResumeCandidateKey {
-    if cand.offset > 0 {
-        ResumeCandidateKey::Offset {
-            tier: cand.tier.tier_number(),
-            offset: cand.offset,
-        }
-    } else {
-        ResumeCandidateKey::Resident {
-            kind: cand.kind.clone(),
-            original_name: cand.original_name.clone(),
-            size_bytes: cand.size_bytes,
+    ResumeCandidateKey {
+        tier: cand.tier.tier_number(),
+        offset: cand.offset,
+        size_bytes: cand.size_bytes,
+        kind: cand.kind.clone(),
+        original_name: cand.original_name.clone(),
+        virtual_path: cand.virtual_path.clone(),
+    }
+}
+
+pub(crate) fn resolve_effective_ddrescue_options(
+    options: &DdrescueOptions,
+    config_thermal_pause_celsius: Option<i32>,
+) -> DdrescueOptions {
+    let mut effective = options.clone();
+    let default_opts = DdrescueOptions::default();
+    if let Some(cfg_pause) = config_thermal_pause_celsius
+        && (effective.thermal_pause_celsius.is_none()
+            || effective.thermal_pause_celsius == default_opts.thermal_pause_celsius)
+    {
+        effective.thermal_pause_celsius = Some(cfg_pause);
+        if effective.thermal_resume_celsius == default_opts.thermal_resume_celsius
+            || effective
+                .thermal_resume_celsius
+                .is_some_and(|r| r > cfg_pause)
+        {
+            effective.thermal_resume_celsius = Some(cfg_pause.saturating_sub(7));
         }
     }
+    effective
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CanonicalDiskIdentity {
+    whole_disk: String,
+    nvme_controller: Option<String>,
+}
+
+fn canonical_disk_identity_from_str(raw: &str, allow_bare: bool) -> Option<CanonicalDiskIdentity> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let is_dev_prefix = trimmed.starts_with("/dev/");
+    let is_win_prefix = trimmed.starts_with(r"\\.\")
+        || trimmed.starts_with(r"\\?\")
+        || trimmed.starts_with("//./")
+        || trimmed.starts_with("//?/");
+    let is_bare = allow_bare && !trimmed.contains('/') && !trimmed.contains('\\');
+
+    if !is_dev_prefix && !is_win_prefix && !is_bare {
+        return None;
+    }
+
+    let leaf = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_ascii_lowercase();
+
+    if let Some(num) = leaf.strip_prefix("physicaldrive")
+        && !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(CanonicalDiskIdentity {
+            whole_disk: format!("physicaldrive{num}"),
+            nvme_controller: None,
+        });
+    }
+
+    let bsd = leaf.strip_prefix('r').unwrap_or(&leaf);
+    if let Some(rest) = bsd.strip_prefix("disk")
+        && !rest.is_empty()
+    {
+        if rest.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(CanonicalDiskIdentity {
+                whole_disk: format!("disk{rest}"),
+                nvme_controller: None,
+            });
+        }
+        if let Some((disk_num, part_num)) = rest.split_once('s')
+            && !disk_num.is_empty()
+            && disk_num.bytes().all(|b| b.is_ascii_digit())
+            && !part_num.is_empty()
+            && part_num.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Some(CanonicalDiskIdentity {
+                whole_disk: format!("disk{disk_num}"),
+                nvme_controller: None,
+            });
+        }
+    }
+
+    if let Some(after_nvme) = leaf.strip_prefix("nvme")
+        && !after_nvme.is_empty()
+    {
+        if after_nvme.bytes().all(|b| b.is_ascii_digit()) {
+            let ctrl = format!("nvme{after_nvme}");
+            return Some(CanonicalDiskIdentity {
+                whole_disk: ctrl.clone(),
+                nvme_controller: Some(ctrl),
+            });
+        }
+        if let Some((ctrl_num, ns_and_part)) = after_nvme.split_once('n')
+            && !ctrl_num.is_empty()
+            && ctrl_num.bytes().all(|b| b.is_ascii_digit())
+        {
+            let ns_num = match ns_and_part.split_once('p') {
+                Some((ns, part))
+                    if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    ns
+                }
+                _ => ns_and_part,
+            };
+            if !ns_num.is_empty() && ns_num.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(CanonicalDiskIdentity {
+                    whole_disk: format!("nvme{ctrl_num}n{ns_num}"),
+                    nvme_controller: Some(format!("nvme{ctrl_num}")),
+                });
+            }
+        }
+    }
+
+    for prefix in ["mmcblk", "loop", "md", "nbd", "ram", "zram"] {
+        if let Some(rest) = leaf.strip_prefix(prefix) {
+            let dev_num = match rest.split_once('p') {
+                Some((d, part)) if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) => {
+                    d
+                }
+                _ => rest,
+            };
+            if !dev_num.is_empty() && dev_num.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(CanonicalDiskIdentity {
+                    whole_disk: format!("{prefix}{dev_num}"),
+                    nvme_controller: None,
+                });
+            }
+        }
+    }
+
+    for prefix in ["xvd", "sd", "hd", "vd"] {
+        if let Some(rest) = leaf.strip_prefix(prefix) {
+            let letters = rest.trim_end_matches(|c: char| c.is_ascii_digit());
+            if !letters.is_empty() && letters.bytes().all(|b| b.is_ascii_lowercase()) {
+                return Some(CanonicalDiskIdentity {
+                    whole_disk: format!("{prefix}{letters}"),
+                    nvme_controller: None,
+                });
+            }
+        }
+    }
+
+    Some(CanonicalDiskIdentity {
+        whole_disk: leaf,
+        nvme_controller: None,
+    })
+}
+
+fn disk_identities_match(src: &CanonicalDiskIdentity, rep: &CanonicalDiskIdentity) -> bool {
+    if src.whole_disk == rep.whole_disk {
+        return true;
+    }
+    if let (Some(src_ctrl), Some(rep_ctrl)) = (&src.nvme_controller, &rep.nvme_controller) {
+        let rep_is_controller = rep.whole_disk == *rep_ctrl;
+        let src_is_controller = src.whole_disk == *src_ctrl;
+        if (rep_is_controller || src_is_controller) && src_ctrl == rep_ctrl {
+            return true;
+        }
+    }
+    false
+}
+
+fn probe_source_smart_temperature_c_with(
+    source_path: &Path,
+    reports: &[SmartPredictiveReport],
+) -> Option<i32> {
+    if std::fs::metadata(source_path).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let mut src_ids = Vec::new();
+    let raw_str = source_path.to_string_lossy();
+    if let Some(id) = canonical_disk_identity_from_str(&raw_str, true) {
+        src_ids.push(id);
+    }
+    if let Ok(canon) = std::fs::canonicalize(source_path) {
+        let canon_str = canon.to_string_lossy();
+        if let Some(id) = canonical_disk_identity_from_str(&canon_str, false)
+            && !src_ids.contains(&id)
+        {
+            src_ids.push(id);
+        }
+    }
+    if src_ids.is_empty() {
+        return None;
+    }
+
+    reports
+        .iter()
+        .filter_map(|rep| {
+            let rep_id = canonical_disk_identity_from_str(&rep.device_id, true)?;
+            let matched = src_ids
+                .iter()
+                .any(|src_id| disk_identities_match(src_id, &rep_id));
+            matched.then_some(rep.temperature_c).flatten()
+        })
+        .max()
+}
+
+fn probe_source_smart_temperature_c(source_path: &Path) -> Option<i32> {
+    let reports = sample_smart_predictive_reports();
+    probe_source_smart_temperature_c_with(source_path, &reports)
+}
+
+struct NsrlScanFilterCtx {
+    bloom: NsrlBloomFilter,
+    reader: Arc<dyn ReadAt>,
+    acc: NsrlFilterReport,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_and_maybe_filter_candidates(
+    nsrl_ctx: &mut Option<NsrlScanFilterCtx>,
+    persist_db: Option<&StorageDb>,
+    session_id: &str,
+    pending: &mut Vec<RecoveryCandidate>,
+    id_map: &mut HashMap<u64, u64>,
+    kept_raw_ids: &mut HashSet<u64>,
+    events: &mpsc::Sender<CoreEvent>,
+    cancel: &CancellationToken,
+) -> Result<(), BroomieError> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    if let Some(ctx) = nsrl_ctx.as_mut() {
+        let batch = std::mem::take(pending);
+        let before_ids: Vec<u64> = batch.iter().map(|c| c.id).collect();
+        let (retained, rep) = filter_known_good_candidates(
+            ctx.reader.as_ref(),
+            batch,
+            &ctx.bloom,
+            DEFAULT_NSRL_MAX_HASH_BYTES,
+        );
+        if rep.skipped_known_good > 0 {
+            let retained_ids: HashSet<u64> = retained.iter().map(|c| c.id).collect();
+            for raw_id in before_ids {
+                if !retained_ids.contains(&raw_id) {
+                    kept_raw_ids.remove(&raw_id);
+                }
+            }
+        }
+        ctx.acc.total_candidates = ctx
+            .acc
+            .total_candidates
+            .saturating_add(rep.total_candidates);
+        ctx.acc.skipped_known_good = ctx
+            .acc
+            .skipped_known_good
+            .saturating_add(rep.skipped_known_good);
+        ctx.acc.retained_candidates = ctx
+            .acc
+            .retained_candidates
+            .saturating_add(rep.retained_candidates);
+        ctx.acc.bytes_hashed = ctx.acc.bytes_hashed.saturating_add(rep.bytes_hashed);
+        ctx.acc.skipped_oversize = ctx
+            .acc
+            .skipped_oversize
+            .saturating_add(rep.skipped_oversize);
+        *pending = retained;
+    }
+    flush_candidate_batch(persist_db, session_id, pending, id_map, events, cancel)
+}
+
+struct ScanFlushState {
+    pending_candidates: Vec<RecoveryCandidate>,
+    id_map: HashMap<u64, u64>,
+    kept_raw_ids: HashSet<u64>,
+    nsrl_ctx: Option<NsrlScanFilterCtx>,
+    db_error: Option<BroomieError>,
+    highest_offset: u64,
+    last_persisted_offset: u64,
+    last_offset_persist_at: Instant,
+    last_progress_emit: Instant,
+    new_candidates_count: usize,
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1229,40 +3116,39 @@ fn run_recovery_scan_blocking(
     categories: ScanCategories,
     tier_mask: u32,
     allow_failing_drive: bool,
+    in_ram_reader: Option<(Arc<dyn ReadAt>, u32)>,
+    nsrl_bloom_path: Option<PathBuf>,
     events: mpsc::Sender<CoreEvent>,
     cancel: CancellationToken,
-) -> Result<(RecoveryScanSummary, Vec<VirtualTreeNode>), BroomieError> {
+) -> Result<
+    (
+        RecoveryScanSummary,
+        Vec<VirtualTreeNode>,
+        Option<NsrlFilterReport>,
+    ),
+    BroomieError,
+> {
     let persist_db = if read_only { None } else { storage.as_deref() };
     let now = Utc::now();
 
     let mut existing_candidates: Vec<RecoveryCandidate> = Vec::new();
-    let mut seen_keys: HashSet<ResumeCandidateKey> = HashSet::new();
+    let mut existing_resume_key_counts: HashMap<ResumeCandidateKey, usize> = HashMap::new();
     let mut resume_offset: u64 = 0;
 
     let mut session_rec = if let (true, Some(db)) = (is_resume, persist_db)
         && let Some(existing) = db.get_recovery_session(&session_id)?
     {
-        const PAGE_SIZE: usize = 1000;
-        let mut page_offset = 0usize;
-        loop {
-            let page = db.list_recovery_candidates(
-                &session_id,
-                &RecoveryCandidateFilter::default(),
-                PAGE_SIZE,
-                page_offset,
-            )?;
-            let count = page.len();
-            for rec in page {
-                let cand = record_to_candidate(rec);
-                seen_keys.insert(candidate_resume_key(&cand));
-                existing_candidates.push(cand);
-            }
-            if count < PAGE_SIZE {
-                break;
-            }
-            page_offset += count;
+        existing_candidates = load_all_session_candidates(db, &session_id)?;
+        for cand in &existing_candidates {
+            *existing_resume_key_counts
+                .entry(candidate_resume_key(cand))
+                .or_insert(0) += 1;
         }
-        resume_offset = existing.last_scanned_offset.max(existing.scanned_bytes);
+        resume_offset = if existing.last_scanned_offset > 0 {
+            existing.last_scanned_offset
+        } else {
+            existing.scanned_bytes
+        };
         db.update_recovery_session_status(
             &session_id,
             "Running",
@@ -1301,6 +3187,33 @@ fn run_recovery_scan_blocking(
         rec
     };
 
+    let (scan_reader, scan_sector_size): (Arc<dyn ReadAt>, u32) =
+        if let Some((reader, sector_size)) = in_ram_reader {
+            (reader, sector_size)
+        } else {
+            if source_kind == RecoverySourceKind::Volume {
+                let smart_status = probe_source_smart_status(&source_path);
+                enforce_smart_recovery_gate(&source_path, &smart_status, allow_failing_drive)?;
+            }
+            let source = SourceFile::open(&source_path)?;
+            let sector_size = source.sector_size();
+            ensure_unencrypted_header(&source, false)?;
+            (Arc::new(source), sector_size)
+        };
+
+    let nsrl_ctx: Option<NsrlScanFilterCtx> = if let Some(ref bloom_path) = nsrl_bloom_path {
+        let bloom = NsrlBloomFilter::load_from_path(bloom_path)?;
+        Some(NsrlScanFilterCtx {
+            bloom,
+            reader: Arc::clone(&scan_reader),
+            acc: NsrlFilterReport::default(),
+        })
+    } else {
+        None
+    };
+
+    let active_matcher = current_external_matcher()?;
+
     let config = RecoveryScanConfig {
         source_path,
         source_kind,
@@ -1314,46 +3227,89 @@ fn run_recovery_scan_blocking(
     let has_existing_candidates = !existing_candidates.is_empty();
     let existing_count = existing_candidates.len();
     let scan_cancel = cancel.child_token();
-    let mut pending_candidates: Vec<RecoveryCandidate> = Vec::with_capacity(CANDIDATE_BATCH_SIZE);
-    let mut id_map: HashMap<u64, u64> = HashMap::new();
-    let mut kept_raw_ids: HashSet<u64> = HashSet::new();
-    let mut db_error: Option<BroomieError> = None;
-    let mut last_progress = Instant::now() - PROGRESS_THROTTLE;
-    let highest_offset = Cell::new(resume_offset);
-    let last_persisted_offset = Cell::new(resume_offset);
-    let last_offset_persist_at = Cell::new(Instant::now());
-    let new_candidates_count = Cell::new(0usize);
+    let state = RefCell::new(ScanFlushState {
+        pending_candidates: Vec::with_capacity(CANDIDATE_BATCH_SIZE),
+        id_map: HashMap::new(),
+        kept_raw_ids: HashSet::new(),
+        nsrl_ctx,
+        db_error: None,
+        highest_offset: resume_offset,
+        last_persisted_offset: resume_offset,
+        last_offset_persist_at: Instant::now(),
+        last_progress_emit: Instant::now() - PROGRESS_THROTTLE,
+        new_candidates_count: 0,
+    });
 
-    let scan_res = scan_source_with_smart_override(
+    let scan_res = scan_reader_with_external_matcher(
+        scan_reader.as_ref(),
+        scan_sector_size,
         &config,
-        allow_failing_drive,
+        resume_offset,
+        &active_matcher,
         &scan_cancel,
         |mut progress| {
-            let new_highest = highest_offset.get().max(progress.bytes_scanned);
-            highest_offset.set(new_highest);
+            let mut st = state.borrow_mut();
+            let new_highest = st.highest_offset.max(progress.bytes_scanned);
+            st.highest_offset = new_highest;
             if progress.bytes_scanned < resume_offset {
                 progress.bytes_scanned = resume_offset;
             }
-            progress.candidates_found = existing_count.saturating_add(new_candidates_count.get());
+            progress.candidates_found = existing_count.saturating_add(st.new_candidates_count);
 
             if let Some(db) = persist_db
-                && new_highest > last_persisted_offset.get()
-                && last_offset_persist_at.get().elapsed() >= Duration::from_millis(500)
-                && db
-                    .update_recovery_session_status(
-                        &session_id,
-                        "Running",
-                        Some(new_highest),
-                        Utc::now().timestamp_millis(),
-                    )
-                    .is_ok()
+                && st.db_error.is_none()
+                && !cancel.is_cancelled()
+                && new_highest > st.last_persisted_offset
+                && st.last_offset_persist_at.elapsed() >= Duration::from_millis(500)
             {
-                last_persisted_offset.set(new_highest);
-                last_offset_persist_at.set(Instant::now());
+                // CORE-23: never advance `last_scanned_offset` ahead of unflushed candidates.
+                let flush_ok = if st.pending_candidates.is_empty() {
+                    true
+                } else {
+                    let ScanFlushState {
+                        nsrl_ctx,
+                        pending_candidates,
+                        id_map,
+                        kept_raw_ids,
+                        db_error,
+                        ..
+                    } = &mut *st;
+                    match flush_and_maybe_filter_candidates(
+                        nsrl_ctx,
+                        Some(db),
+                        &session_id,
+                        pending_candidates,
+                        id_map,
+                        kept_raw_ids,
+                        &events,
+                        &cancel,
+                    ) {
+                        Ok(()) => true,
+                        Err(err) => {
+                            *db_error = Some(err);
+                            scan_cancel.cancel();
+                            false
+                        }
+                    }
+                };
+                if flush_ok
+                    && st.pending_candidates.is_empty()
+                    && db
+                        .update_recovery_session_status(
+                            &session_id,
+                            "Running",
+                            Some(new_highest),
+                            Utc::now().timestamp_millis(),
+                        )
+                        .is_ok()
+                {
+                    st.last_persisted_offset = new_highest;
+                    st.last_offset_persist_at = Instant::now();
+                }
             }
 
-            if last_progress.elapsed() >= PROGRESS_THROTTLE {
-                last_progress = Instant::now();
+            if st.last_progress_emit.elapsed() >= PROGRESS_THROTTLE {
+                st.last_progress_emit = Instant::now();
                 drop(events.try_send(CoreEvent::RecoveryScanProgress {
                     session_id: session_id.clone(),
                     progress,
@@ -1361,63 +3317,88 @@ fn run_recovery_scan_blocking(
             }
         },
         |candidate| {
-            if db_error.is_some() || cancel.is_cancelled() {
+            let mut st = state.borrow_mut();
+            if st.db_error.is_some() || cancel.is_cancelled() {
                 return;
             }
-            if !seen_keys.insert(candidate_resume_key(candidate)) {
-                return;
+            // CORE-24: deduplicate against pre-existing DB rows only on resume.
+            if is_resume {
+                let key = candidate_resume_key(candidate);
+                if let Some(count) = existing_resume_key_counts.get_mut(&key)
+                    && *count > 0
+                {
+                    *count -= 1;
+                    return;
+                }
             }
-            kept_raw_ids.insert(candidate.id);
-            new_candidates_count.set(new_candidates_count.get().saturating_add(1));
-            pending_candidates.push(candidate.clone());
-            if pending_candidates.len() >= CANDIDATE_BATCH_SIZE {
-                if let Err(err) = flush_candidate_batch(
-                    persist_db,
-                    &session_id,
-                    &mut pending_candidates,
-                    &mut id_map,
-                    &events,
-                    &cancel,
-                ) {
-                    db_error = Some(err);
+            st.kept_raw_ids.insert(candidate.id);
+            st.new_candidates_count = st.new_candidates_count.saturating_add(1);
+            st.pending_candidates.push(candidate.clone());
+            if st.pending_candidates.len() >= CANDIDATE_BATCH_SIZE {
+                let flush_res = {
+                    let ScanFlushState {
+                        nsrl_ctx,
+                        pending_candidates,
+                        id_map,
+                        kept_raw_ids,
+                        ..
+                    } = &mut *st;
+                    flush_and_maybe_filter_candidates(
+                        nsrl_ctx,
+                        persist_db,
+                        &session_id,
+                        pending_candidates,
+                        id_map,
+                        kept_raw_ids,
+                        &events,
+                        &cancel,
+                    )
+                };
+                if let Err(err) = flush_res {
+                    st.db_error = Some(err);
                     scan_cancel.cancel();
                 } else if let Some(db) = persist_db
-                    && highest_offset.get() > last_persisted_offset.get()
+                    && st.pending_candidates.is_empty()
+                    && st.highest_offset > st.last_persisted_offset
                     && db
                         .update_recovery_session_status(
                             &session_id,
                             "Running",
-                            Some(highest_offset.get()),
+                            Some(st.highest_offset),
                             Utc::now().timestamp_millis(),
                         )
                         .is_ok()
                 {
-                    last_persisted_offset.set(highest_offset.get());
-                    last_offset_persist_at.set(Instant::now());
+                    let highest = st.highest_offset;
+                    st.last_persisted_offset = highest;
+                    st.last_offset_persist_at = Instant::now();
                 }
             }
         },
     );
 
-    if db_error.is_none()
-        && let Err(err) = flush_candidate_batch(
+    let mut st = state.into_inner();
+    if st.db_error.is_none()
+        && let Err(err) = flush_and_maybe_filter_candidates(
+            &mut st.nsrl_ctx,
             persist_db,
             &session_id,
-            &mut pending_candidates,
-            &mut id_map,
+            &mut st.pending_candidates,
+            &mut st.id_map,
+            &mut st.kept_raw_ids,
             &events,
             &cancel,
         )
     {
-        db_error = Some(err);
+        st.db_error = Some(err);
     }
 
-    if let Some(err) = db_error {
+    if let Some(err) = st.db_error {
         if let Some(db) = persist_db {
             drop(db.update_recovery_session_status(
                 &session_id,
                 "Failed",
-                Some(highest_offset.get()),
+                None,
                 Utc::now().timestamp_millis(),
             ));
         }
@@ -1433,7 +3414,7 @@ fn run_recovery_scan_blocking(
                 drop(db.update_recovery_session_status(
                     &session_id,
                     status,
-                    Some(highest_offset.get()),
+                    Some(st.highest_offset),
                     Utc::now().timestamp_millis(),
                 ));
             }
@@ -1445,14 +3426,16 @@ fn run_recovery_scan_blocking(
         }
     };
 
-    let final_highest_offset = highest_offset.get().max(summary.bytes_scanned);
+    let final_highest_offset = st.highest_offset.max(summary.bytes_scanned);
     summary.bytes_scanned = final_highest_offset;
 
+    let nsrl_report = st.nsrl_ctx.map(|ctx| ctx.acc);
+
     if has_existing_candidates {
-        existing_candidates.reserve(kept_raw_ids.len());
+        existing_candidates.reserve(st.kept_raw_ids.len());
         for mut cand in summary.candidates.drain(..) {
-            if kept_raw_ids.contains(&cand.id) {
-                if let Some(&persisted_id) = id_map.get(&cand.id) {
+            if st.kept_raw_ids.contains(&cand.id) {
+                if let Some(&persisted_id) = st.id_map.get(&cand.id) {
                     cand.id = persisted_id;
                 }
                 existing_candidates.push(cand);
@@ -1462,16 +3445,22 @@ fn run_recovery_scan_blocking(
         summary.virtual_tree = build_virtual_tree(&[], &mut summary.candidates, &HashMap::new());
     } else {
         summary.candidates.retain_mut(|cand| {
-            if !kept_raw_ids.contains(&cand.id) {
+            if !st.kept_raw_ids.contains(&cand.id) {
                 return false;
             }
-            if let Some(&persisted_id) = id_map.get(&cand.id) {
+            if let Some(&persisted_id) = st.id_map.get(&cand.id) {
                 cand.id = persisted_id;
             }
             true
         });
-        if let Some(ref mut tree) = summary.virtual_tree {
-            remap_virtual_tree_ids(tree, &id_map);
+        if nsrl_report
+            .as_ref()
+            .is_some_and(|rep| rep.skipped_known_good > 0)
+        {
+            summary.virtual_tree =
+                build_virtual_tree(&[], &mut summary.candidates, &HashMap::new());
+        } else if let Some(ref mut tree) = summary.virtual_tree {
+            remap_virtual_tree_ids(tree, &st.id_map);
         }
     }
 
@@ -1500,7 +3489,7 @@ fn run_recovery_scan_blocking(
     }
 
     let virtual_tree = summary.virtual_tree.take().into_iter().collect();
-    Ok((summary, virtual_tree))
+    Ok((summary, virtual_tree, nsrl_report))
 }
 
 fn send_event_respecting_cancel(
@@ -1565,6 +3554,18 @@ fn flush_candidate_batch(
     }
 
     Ok(())
+}
+
+fn shift_candidate_partition_offset(cand: &mut RecoveryCandidate, partition_offset: u64) {
+    if partition_offset == 0 {
+        return;
+    }
+    if cand.offset > 0 || !cand.extents.is_empty() {
+        cand.offset = cand.offset.saturating_add(partition_offset);
+    }
+    for ext in &mut cand.extents {
+        ext.offset = ext.offset.saturating_add(partition_offset);
+    }
 }
 
 fn remap_virtual_tree_ids(node: &mut VirtualTreeNode, id_map: &HashMap<u64, u64>) {
@@ -1868,6 +3869,7 @@ fn recoverability_from_parts(s: &str, intact_pct: Option<u8>) -> Recoverability 
 pub(crate) async fn execute_mock_recovery_command(
     cmd: CoreCommand,
     home: &Path,
+    unlocked_volumes: Arc<Mutex<HashMap<String, UnlockedVolumeEntry>>>,
     events: &mpsc::Sender<CoreEvent>,
     cancel: &CancellationToken,
 ) -> Result<(), BroomieError> {
@@ -2064,7 +4066,18 @@ pub(crate) async fn execute_mock_recovery_command(
             Ok(())
         }
 
-        CoreCommand::InspectRecoverySource { source_path } => {
+        CoreCommand::InspectRecoverySource {
+            source_path,
+            unlocked_session_id,
+        } => {
+            if let Some(sid) = unlocked_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| extract_synthetic_session_id(&source_path))
+            {
+                let _ = resolve_unlocked_volume(&unlocked_volumes, sid)?;
+            }
             let mut drive = mock_drive_entries()
                 .into_iter()
                 .nth(1)
@@ -2155,7 +4168,17 @@ pub(crate) async fn execute_mock_recovery_command(
             categories: _,
             resume_session_id,
             allow_failing_drive,
+            unlocked_session_id,
+            nsrl_skip_known_good,
         } => {
+            if let Some(sid) = unlocked_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| extract_synthetic_session_id(&source_path))
+            {
+                let _ = resolve_unlocked_volume(&unlocked_volumes, sid)?;
+            }
             if !allow_failing_drive
                 && source_path
                     .to_string_lossy()
@@ -2198,6 +4221,20 @@ pub(crate) async fn execute_mock_recovery_command(
                         session_id: session_id.clone(),
                         candidate: Box::new(cand.clone()),
                     },
+                )
+                .await;
+            }
+
+            if nsrl_skip_known_good == Some(true) {
+                emit_event(
+                    events,
+                    CoreEvent::NsrlKnownGoodFiltered(Box::new(NsrlFilterReport {
+                        total_candidates: candidates.len(),
+                        skipped_known_good: 0,
+                        retained_candidates: candidates.len(),
+                        bytes_hashed: 0,
+                        skipped_oversize: 0,
+                    })),
                 )
                 .await;
             }
@@ -2300,6 +4337,8 @@ pub(crate) async fn execute_mock_recovery_command(
                     bytes_bad: 0,
                     total_bytes: total,
                     current_offset: total,
+                    thermal_paused: false,
+                    temperature_c: None,
                 }),
             )
             .await;
@@ -2370,7 +4409,16 @@ pub(crate) async fn execute_mock_recovery_command(
             partition_offset: _,
             partition_length,
             config,
+            unlocked_session_id,
         } => {
+            if let Some(sid) = unlocked_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| extract_synthetic_session_id(&source_path))
+            {
+                let _ = resolve_unlocked_volume(&unlocked_volumes, sid)?;
+            }
             let session_id = "mock-partition-scan-1".to_string();
             let mut candidates = mock_candidates();
             let total_bytes = partition_length.max(1024 * 1024);
@@ -2431,7 +4479,15 @@ pub(crate) async fn execute_mock_recovery_command(
         CoreCommand::PreviewRecoveryCandidate {
             session_id,
             candidate_id,
+            unlocked_session_id,
         } => {
+            if let Some(sid) = unlocked_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let _ = resolve_unlocked_volume(&unlocked_volumes, sid)?;
+            }
             let snippet = b"Recovered mock preview snippet".to_vec();
             let text = String::from_utf8_lossy(&snippet).into_owned();
             emit_event(
@@ -2462,7 +4518,15 @@ pub(crate) async fn execute_mock_recovery_command(
             conflict_policy: _,
             allow_unknown_destination: _,
             dry_run,
+            unlocked_session_id,
         } => {
+            if let Some(sid) = unlocked_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let _ = resolve_unlocked_volume(&unlocked_volumes, sid)?;
+            }
             let items: Vec<RecoveryExportItemResult> = candidate_ids
                 .iter()
                 .map(|&id| RecoveryExportItemResult {
@@ -2538,6 +4602,331 @@ pub(crate) async fn execute_mock_recovery_command(
                 },
             )
             .await;
+            Ok(())
+        }
+
+        CoreCommand::GenerateDdrescueDomainMapfile {
+            output_mapfile_path,
+            ..
+        } => {
+            emit_event(
+                events,
+                CoreEvent::DdrescueDomainMapfileReady {
+                    output_mapfile_path,
+                    range_count: 2,
+                    domain_bytes: 2 * 1024 * 1024,
+                    total_bytes: 4 * 1024 * 1024,
+                },
+            )
+            .await;
+            Ok(())
+        }
+
+        CoreCommand::ApplyDdrescueFillMode {
+            image_path, marker, ..
+        } => {
+            emit_event(
+                events,
+                CoreEvent::DdrescueFillModeCompleted(Box::new(FillModeReport {
+                    image_path,
+                    bad_ranges_filled: 1,
+                    bytes_filled: 4096,
+                    marker: marker.into_bytes(),
+                })),
+            )
+            .await;
+            Ok(())
+        }
+
+        CoreCommand::AnalyzeDdrescueBadSectorImpact { .. } => {
+            emit_event(
+                events,
+                CoreEvent::DdrescueBadSectorImpactReady(Vec::<FileCorruptionReport>::new()),
+            )
+            .await;
+            Ok(())
+        }
+
+        CoreCommand::RepairMp4Streaming {
+            broken_path,
+            reference_path,
+            output_path,
+            strategy,
+            dry_run,
+        } => {
+            emit_event(
+                events,
+                CoreEvent::Mp4RepairCompleted(Box::new(Mp4RepairReport {
+                    broken_path,
+                    reference_path,
+                    output_path,
+                    reference_tracks: 2,
+                    mdat_offset: 32,
+                    mdat_size: 1_048_576,
+                    reconstructed_video_samples: 180,
+                    reconstructed_audio_samples: 240,
+                    estimated_duration_secs: 6.0,
+                    bytes_written: 1_052_672,
+                    dry_run,
+                    drift_compensated_ms: 0,
+                    strategy_used: strategy,
+                    notes: vec!["Mock streaming MP4 repair".to_string()],
+                })),
+            )
+            .await;
+            Ok(())
+        }
+
+        CoreCommand::BuildRecoveryMacbTimeline {
+            cluster_window_secs,
+            ..
+        } => {
+            let entry = MacbTimelineEntry {
+                timestamp: Utc::now(),
+                event_flags: "m.cb".to_string(),
+                kinds: vec![MacbEventKind::Modified, MacbEventKind::Born],
+                size_bytes: 4096,
+                virtual_path: "<Deleted Root>/Docs/readme.txt".to_string(),
+                candidate_id: Some(1),
+                kind_label: "NTFS Deleted File".to_string(),
+                offset: 1024,
+            };
+            let report = MacbTimelineReport {
+                total_events: 1,
+                cluster_window_secs: cluster_window_secs.max(1),
+                entries: vec![entry.clone()],
+                clusters: vec![MacbTimelineCluster {
+                    window_start: entry.timestamp,
+                    window_end: entry.timestamp,
+                    event_count: 1,
+                    summary: "1 event(s) across 1 path(s)".to_string(),
+                    entries: vec![entry],
+                }],
+            };
+            let csv = format_mactime_csv(&report);
+            emit_event(
+                events,
+                CoreEvent::RecoveryMacbTimelineReady {
+                    report: Box::new(report),
+                    mactime_csv: csv,
+                },
+            )
+            .await;
+            Ok(())
+        }
+
+        CoreCommand::SearchUnallocatedKeywords {
+            source_path,
+            request,
+            unlocked_session_id,
+            ..
+        } => {
+            if let Some(sid) = unlocked_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| extract_synthetic_session_id(&source_path))
+            {
+                let _ = resolve_unlocked_volume(&unlocked_volumes, sid)?;
+            }
+            let pat = request.patterns.first().cloned().unwrap_or_default();
+            let hits = if pat.is_empty() {
+                Vec::new()
+            } else {
+                vec![KeywordSearchHit {
+                    offset: 4096,
+                    pattern_index: 0,
+                    pattern: pat.clone(),
+                    matched_text: pat.clone(),
+                    context_preview: pat,
+                    is_unallocated: true,
+                }]
+            };
+            emit_event(
+                events,
+                CoreEvent::UnallocatedKeywordSearchReady(Box::new(KeywordSearchReport {
+                    bytes_searched: 4 * 1024 * 1024,
+                    hits,
+                    truncated: false,
+                    cancelled: false,
+                })),
+            )
+            .await;
+            Ok(())
+        }
+
+        CoreCommand::DiffSnapperSnapshots {
+            config_name,
+            pre_id,
+            post_id,
+        } => {
+            emit_event(
+                events,
+                CoreEvent::SnapperDiffReady(Box::new(SnapperDiffReport {
+                    config_name,
+                    pre_id,
+                    post_id,
+                    entries: vec![SnapperDiffEntry {
+                        status_code: "c.....".to_string(),
+                        kind: SnapperChangeKind::Modified,
+                        rel_path: PathBuf::from("etc/hosts"),
+                    }],
+                    created_count: 0,
+                    deleted_count: 0,
+                    modified_count: 1,
+                })),
+            )
+            .await;
+            Ok(())
+        }
+
+        CoreCommand::RollbackSnapperSnapshot {
+            config_name,
+            snapshot_id,
+            dry_run,
+        } => {
+            emit_event(
+                events,
+                CoreEvent::SnapperRollbackCompleted(Box::new(SnapperRollbackResult {
+                    config_name: config_name.clone(),
+                    snapshot_id,
+                    dry_run,
+                    command_preview: format!("snapper -c {config_name} rollback {snapshot_id}"),
+                    succeeded: true,
+                    detail: if dry_run {
+                        "Mock dry-run snapper rollback preview".to_string()
+                    } else {
+                        "Mock snapper rollback completed".to_string()
+                    },
+                })),
+            )
+            .await;
+            Ok(())
+        }
+
+        CoreCommand::ReloadExternalCarvingRules { .. } => {
+            emit_event(events, CoreEvent::ExternalCarvingRulesReloaded { count: 4 }).await;
+            Ok(())
+        }
+
+        CoreCommand::StitchCameraVideoAcr {
+            source_path,
+            output_dir,
+            options,
+            unlocked_session_id,
+        } => {
+            if let Some(sid) = unlocked_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| extract_synthetic_session_id(&source_path))
+            {
+                let _ = resolve_unlocked_volume(&unlocked_volumes, sid)?;
+            }
+            emit_event(
+                events,
+                CoreEvent::AcrVideoStitchCompleted(Box::new(AcrStitchReport {
+                    source_path,
+                    output_dir: output_dir.clone(),
+                    output_files: vec![output_dir.join("stitched_001.mp4")],
+                    video_frames_stitched: 120,
+                    audio_frames_stitched: 160,
+                    telemetry_packets_found: 12,
+                    gop_clusters_linked: 3,
+                    lrv_proxies_skipped: 1,
+                    bytes_written: 2_097_152,
+                    dry_run: options.dry_run,
+                    notes: vec!["Mock ACR camera video stitch".to_string()],
+                })),
+            )
+            .await;
+            Ok(())
+        }
+
+        CoreCommand::ScanVirtualRaid {
+            config,
+            unlocked_session_id,
+            run_scan,
+            mode,
+            ..
+        } => {
+            let sid = if let Some(existing) = unlocked_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                existing.to_string()
+            } else {
+                "mock-raid-1".to_string()
+            };
+            let mock_reader: Arc<dyn ReadAt> = Arc::new(MemorySource::new(vec![0u8; 64 * 1024]));
+            insert_unlocked_volume_with_id(
+                &unlocked_volumes,
+                sid.clone(),
+                UnlockedVolumeEntry {
+                    reader: mock_reader,
+                    sector_size: config.sector_size.max(512),
+                    source_path: PathBuf::from(format!("raid://{sid}")),
+                    created_at: Instant::now(),
+                    ttl: DEFAULT_UNLOCK_SESSION_TTL,
+                },
+            )?;
+            let missing: Vec<usize> = config
+                .members
+                .iter()
+                .filter(|m| m.path.is_none())
+                .map(|m| m.slot_index)
+                .collect();
+            let inspection = VirtualRaidInspection {
+                level: config.level,
+                layout: config.layout,
+                chunk_size_bytes: config.chunk_size_bytes,
+                total_members: config.members.len(),
+                present_members: config.members.len().saturating_sub(missing.len()),
+                degraded: !missing.is_empty(),
+                reconstructable: true,
+                missing_member_slots: missing,
+                logical_size_bytes: 64 * 1024,
+                mdadm_uuid: None,
+                mdadm_name: None,
+                is_synology_shr: false,
+                shr_bands_count: 0,
+                warnings: Vec::new(),
+            };
+            emit_event(
+                events,
+                CoreEvent::VirtualRaidReady {
+                    session_id: sid.clone(),
+                    inspection: Box::new(inspection),
+                },
+            )
+            .await;
+            if run_scan {
+                let mut cands = mock_candidates();
+                let tree = build_virtual_tree(&[], &mut cands, &HashMap::new());
+                let virtual_tree = tree.clone().into_iter().collect();
+                emit_event(
+                    events,
+                    CoreEvent::RecoveryScanCompleted {
+                        session_id: "mock-raid-scan-1".to_string(),
+                        summary: Box::new(RecoveryScanSummary {
+                            source_path: PathBuf::from(format!("raid://{sid}")),
+                            source_kind: RecoverySourceKind::Image,
+                            filesystem: "NTFS".to_string(),
+                            mode: mode.unwrap_or(ScanMode::UnusedOnly),
+                            total_bytes: 64 * 1024,
+                            bytes_scanned: 64 * 1024,
+                            candidates: cands,
+                            virtual_tree: tree,
+                            bad_ranges: Vec::new(),
+                            warnings: Vec::new(),
+                            cancelled: false,
+                        }),
+                        virtual_tree,
+                    },
+                )
+                .await;
+            }
             Ok(())
         }
 
@@ -2857,6 +5246,417 @@ mod tests {
             img_err,
             BroomieError::Recovery(RecoveryError::PermissionDenied { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_effective_ddrescue_options_honors_config_pause_threshold() {
+        let none_opts = DdrescueOptions {
+            thermal_pause_celsius: None,
+            ..Default::default()
+        };
+        let resolved_none = resolve_effective_ddrescue_options(&none_opts, Some(42));
+        assert_eq!(resolved_none.thermal_pause_celsius, Some(42));
+        assert_eq!(resolved_none.thermal_resume_celsius, Some(35));
+
+        let def_opts = DdrescueOptions::default();
+        let resolved_def = resolve_effective_ddrescue_options(&def_opts, Some(43));
+        assert_eq!(resolved_def.thermal_pause_celsius, Some(43));
+        assert_eq!(resolved_def.thermal_resume_celsius, Some(36));
+
+        let custom_opts = DdrescueOptions {
+            thermal_pause_celsius: Some(62),
+            thermal_resume_celsius: Some(50),
+            ..Default::default()
+        };
+        let resolved_custom = resolve_effective_ddrescue_options(&custom_opts, Some(43));
+        assert_eq!(resolved_custom.thermal_pause_celsius, Some(62));
+        assert_eq!(resolved_custom.thermal_resume_celsius, Some(50));
+    }
+
+    fn build_unit_test_png() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let img: image::ImageBuffer<image::Rgb<u8>, Vec<u8>> =
+            image::ImageBuffer::from_fn(24, 24, |x, y| {
+                image::Rgb([(x * 9) as u8, (y * 9) as u8, 180])
+            });
+        let mut cur = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut cur, image::ImageFormat::Png)?;
+        Ok(cur.into_inner())
+    }
+
+    fn make_smart_report(device_id: &str, temp_c: Option<i32>) -> SmartPredictiveReport {
+        SmartPredictiveReport {
+            device_id: device_id.to_string(),
+            model: "Test Drive".to_string(),
+            protocol: broomie_monitor::SmartProtocol::Sata,
+            grade: broomie_monitor::SmartHealthGrade::Healthy,
+            temperature_c: temp_c,
+            wear_percent: None,
+            reallocated_sectors: None,
+            reported_uncorrect: None,
+            command_timeouts: None,
+            pending_sectors: None,
+            uncorrectable_sectors: None,
+            nvme_critical_warning: None,
+            nvme_available_spare: None,
+            nvme_media_errors: None,
+            power_on_hours: Some(100),
+            data_units_written_tb: None,
+            reasons: Vec::new(),
+            recommend_image_first: false,
+        }
+    }
+
+    #[test]
+    fn core36_smart_temperature_matching_avoids_prefix_collisions_and_cross_drive_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let reports = vec![
+            make_smart_report("/dev/sda", Some(38)),
+            make_smart_report("/dev/nvme0", Some(74)),
+            make_smart_report("/dev/nvme1", Some(45)),
+            make_smart_report("PhysicalDrive1", Some(41)),
+            make_smart_report("/dev/disk1", Some(39)),
+            make_smart_report("/dev/mmcblk1", Some(44)),
+        ];
+
+        // Exact & partition-stripped matches succeed, including /dev/-less IDs.
+        assert_eq!(
+            probe_source_smart_temperature_c_with(Path::new("/dev/sda"), &reports),
+            Some(38)
+        );
+        assert_eq!(
+            probe_source_smart_temperature_c_with(Path::new("/dev/sda12"), &reports),
+            Some(38)
+        );
+        assert_eq!(
+            probe_source_smart_temperature_c_with(Path::new("sda"), &reports),
+            Some(38)
+        );
+        assert_eq!(
+            probe_source_smart_temperature_c_with(Path::new("/dev/nvme0n1p2"), &reports),
+            Some(74)
+        );
+        assert_eq!(
+            probe_source_smart_temperature_c_with(Path::new(r"\\.\PhysicalDrive1"), &reports),
+            Some(41)
+        );
+        assert_eq!(
+            probe_source_smart_temperature_c_with(Path::new("/dev/rdisk1s2"), &reports),
+            Some(39)
+        );
+        assert_eq!(
+            probe_source_smart_temperature_c_with(Path::new("/dev/mmcblk1p2"), &reports),
+            Some(44)
+        );
+
+        // Prefix collisions MUST NOT match.
+        assert_eq!(
+            probe_source_smart_temperature_c_with(Path::new("/dev/sdaa"), &reports),
+            None
+        );
+        assert_eq!(
+            probe_source_smart_temperature_c_with(Path::new("/dev/sdaa1"), &reports),
+            None
+        );
+        assert_eq!(
+            probe_source_smart_temperature_c_with(Path::new(r"\\.\PhysicalDrive10"), &reports),
+            None
+        );
+        assert_eq!(
+            probe_source_smart_temperature_c_with(Path::new("/dev/nvme10n1"), &reports),
+            None
+        );
+        assert_eq!(
+            probe_source_smart_temperature_c_with(Path::new("/dev/disk10s1"), &reports),
+            None
+        );
+        assert_eq!(
+            probe_source_smart_temperature_c_with(Path::new("/dev/mmcblk10p1"), &reports),
+            None
+        );
+
+        // Unmatched raw device MUST return None (no cross-drive max fallback to 74C NVMe).
+        assert_eq!(
+            probe_source_smart_temperature_c_with(Path::new("/dev/sdb"), &reports),
+            None
+        );
+
+        // Non-device regular file path MUST return None even if named like a device.
+        let tmp = TempDir::new()?;
+        let fake_img = tmp.path().join("sda");
+        std::fs::write(&fake_img, b"img")?;
+        assert_eq!(
+            probe_source_smart_temperature_c_with(&fake_img, &reports),
+            None
+        );
+        assert_eq!(
+            probe_source_smart_temperature_c_with(&tmp.path().join("nonexistent_sda"), &reports),
+            None
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn core25_smart_gate_enforced_for_raw_block_device_and_volume_kind()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let res = enforce_smart_gate_with_probe(
+            Path::new("/dev/sda"),
+            RecoverySourceKind::Image,
+            false,
+            |_| DriveSmartStatus::Failing {
+                reasons: vec!["Reallocated sectors = 64".to_string()],
+            },
+        );
+        assert!(matches!(
+            res,
+            Err(RecoveryError::FailingDriveBlocked { .. })
+        ));
+
+        let vol_res = enforce_smart_gate_with_probe(
+            Path::new("/mnt/usb_vol"),
+            RecoverySourceKind::Volume,
+            false,
+            |_| DriveSmartStatus::Failing {
+                reasons: vec!["Pending sectors = 8".to_string()],
+            },
+        );
+        assert!(matches!(
+            vol_res,
+            Err(RecoveryError::FailingDriveBlocked { .. })
+        ));
+
+        // Explicit override permits failing drive scan.
+        enforce_smart_gate_with_probe(
+            Path::new("/dev/sda"),
+            RecoverySourceKind::Volume,
+            true,
+            |_| DriveSmartStatus::Failing {
+                reasons: vec!["Pending sectors = 8".to_string()],
+            },
+        )?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn core37_bounded_mapfile_reader_rejects_oversize_symlink_and_dir()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let small = tmp.path().join("ok.map");
+        std::fs::write(&small, "0x00000000 0x00001000 +\n")?;
+        let read_ok = read_bounded_mapfile_string(&small)?;
+        assert!(read_ok.contains("0x00001000"));
+
+        let oversize = tmp.path().join("huge.map");
+        let f = std::fs::File::create(&oversize)?;
+        f.set_len(MAX_DDRESCUE_MAPFILE_BYTES + 1)?;
+        let oversize_err = read_bounded_mapfile_string(&oversize)
+            .expect_err("mapfile larger than 64 MiB must be rejected");
+        assert!(matches!(
+            oversize_err,
+            BroomieError::Recovery(RecoveryError::InvalidFormat(_))
+        ));
+
+        let dir_err = read_bounded_mapfile_string(tmp.path())
+            .expect_err("directory mapfile path must be rejected");
+        assert!(matches!(
+            dir_err,
+            BroomieError::Recovery(RecoveryError::UnsafeTargetPath { .. })
+        ));
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link.map");
+            std::os::unix::fs::symlink(&small, &link)?;
+            let link_err =
+                read_bounded_mapfile_string(&link).expect_err("symlink mapfile must be rejected");
+            assert!(matches!(
+                link_err,
+                BroomieError::Recovery(RecoveryError::UnsafeTargetPath { .. })
+            ));
+        }
+        Ok(())
+    }
+
+    struct CrashCheckReader {
+        inner: MemorySource,
+        db: Arc<StorageDb>,
+        session_id: String,
+        png_offsets: Vec<u64>,
+        cancel_after_advance: Option<CancellationToken>,
+        slept_once: std::sync::atomic::AtomicBool,
+        saw_persisted_advance: std::sync::atomic::AtomicBool,
+        violation: Mutex<Option<String>>,
+    }
+
+    impl ReadAt for CrashCheckReader {
+        fn len(&self) -> std::io::Result<u64> {
+            self.inner.len()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            // Delay prefetch of window 1 (> 8 MiB) by > 500ms once so the time-based
+            // checkpoint fires on window 1's progress callback after buffering off0/off1.
+            if offset >= 8 * 1024 * 1024
+                && !self
+                    .slept_once
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                std::thread::sleep(Duration::from_millis(600));
+            }
+            if let Ok(Some(sess)) = self.db.get_recovery_session(&self.session_id)
+                && sess.last_scanned_offset > 0
+            {
+                self.saw_persisted_advance
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                if let Ok(cands) = load_all_session_candidates(&self.db, &self.session_id) {
+                    for &expected_off in &self.png_offsets {
+                        if expected_off + 1024 <= sess.last_scanned_offset
+                            && !cands.iter().any(|c| c.offset == expected_off)
+                            && let Ok(mut v) = self.violation.lock()
+                        {
+                            *v = Some(format!(
+                                "last_scanned_offset={} advanced ahead of unflushed candidate at offset {}",
+                                sess.last_scanned_offset, expected_off
+                            ));
+                        }
+                    }
+                }
+                if let Some(ref cancel) = self.cancel_after_advance
+                    && offset >= 24 * 1024 * 1024
+                {
+                    cancel.cancel();
+                }
+            }
+            self.inner.read_at(offset, buf)
+        }
+    }
+
+    #[test]
+    fn core23_and_core24_checkpoint_flushes_pending_candidates_before_advancing_offset_and_resumes_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let db = Arc::new(StorageDb::open(&tmp.path().join("core23.db"))?);
+        let png = build_unit_test_png()?;
+
+        let off0 = 4096u64;
+        let off1 = 9 * 1024 * 1024u64;
+        let off2 = 26 * 1024 * 1024u64;
+        let mut disk = vec![0u8; 33 * 1024 * 1024];
+        disk[off0 as usize..off0 as usize + png.len()].copy_from_slice(&png);
+        disk[off1 as usize..off1 as usize + png.len()].copy_from_slice(&png);
+        disk[off2 as usize..off2 as usize + png.len()].copy_from_slice(&png);
+
+        let session_id = "core23-resume-sess".to_string();
+        let cancel1 = CancellationToken::new();
+        let reader = Arc::new(CrashCheckReader {
+            inner: MemorySource::new(disk.clone()),
+            db: Arc::clone(&db),
+            session_id: session_id.clone(),
+            png_offsets: vec![off0, off1, off2],
+            cancel_after_advance: Some(cancel1.clone()),
+            slept_once: std::sync::atomic::AtomicBool::new(false),
+            saw_persisted_advance: std::sync::atomic::AtomicBool::new(false),
+            violation: Mutex::new(None),
+        });
+        let reader_trait: Arc<dyn ReadAt> = reader.clone();
+
+        let inspection = inspect_reader_source(
+            Path::new("virtual://core23.img"),
+            Arc::clone(&reader_trait),
+            512,
+        )?;
+        let (tx1, _rx1) = mpsc::channel(256);
+        let first_res = run_recovery_scan_blocking(
+            Some(Arc::clone(&db)),
+            false,
+            session_id.clone(),
+            false,
+            PathBuf::from("virtual://core23.img"),
+            RecoverySourceKind::Image,
+            inspection.clone(),
+            ScanMode::FullRaw,
+            ScanCategories::all(),
+            (1u32 << 2) | (1u32 << 3),
+            false,
+            Some((reader_trait, 512)),
+            None,
+            tx1,
+            cancel1,
+        );
+        // Cancelled mid-scan or paused cleanly.
+        assert!(
+            matches!(first_res, Err(BroomieError::Cancelled))
+                || matches!(first_res, Ok((ref s, _, _)) if s.cancelled)
+        );
+        if let Ok(guard) = reader.violation.lock()
+            && let Some(ref msg) = *guard
+        {
+            return Err(msg.clone().into());
+        }
+        assert!(
+            reader
+                .saw_persisted_advance
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "expected mid-scan checkpoint to advance last_scanned_offset after flush"
+        );
+
+        let paused_sess = db
+            .get_recovery_session(&session_id)?
+            .ok_or("missing paused session")?;
+        let pre_resume_cands = load_all_session_candidates(&db, &session_id)?;
+        for &expected_off in &[off0, off1] {
+            if expected_off + 1024 <= paused_sess.last_scanned_offset {
+                assert!(
+                    pre_resume_cands.iter().any(|c| c.offset == expected_off),
+                    "candidate at {expected_off} must be persisted before last_scanned_offset {}",
+                    paused_sess.last_scanned_offset
+                );
+            }
+        }
+
+        // Resume from checkpoint without losing off0/off1 and picking up off2 with zero duplicates.
+        let full_reader: Arc<dyn ReadAt> = Arc::new(MemorySource::new(disk));
+        let (tx2, _rx2) = mpsc::channel(256);
+        let (summary, _, _) = run_recovery_scan_blocking(
+            Some(Arc::clone(&db)),
+            false,
+            session_id.clone(),
+            true,
+            PathBuf::from("virtual://core23.img"),
+            RecoverySourceKind::Image,
+            inspection,
+            ScanMode::FullRaw,
+            ScanCategories::all(),
+            (1u32 << 2) | (1u32 << 3),
+            false,
+            Some((full_reader, 512)),
+            None,
+            tx2,
+            CancellationToken::new(),
+        )?;
+
+        let final_db_cands = load_all_session_candidates(&db, &session_id)?;
+        for &expected_off in &[off0, off1, off2] {
+            assert_eq!(
+                final_db_cands
+                    .iter()
+                    .filter(|c| c.offset == expected_off)
+                    .count(),
+                1,
+                "expected exactly 1 persisted candidate at offset {expected_off}"
+            );
+            assert_eq!(
+                summary
+                    .candidates
+                    .iter()
+                    .filter(|c| c.offset == expected_off)
+                    .count(),
+                1,
+                "expected exactly 1 summary candidate at offset {expected_off}"
+            );
+        }
         Ok(())
     }
 }

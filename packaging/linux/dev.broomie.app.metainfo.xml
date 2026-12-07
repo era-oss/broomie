@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.broomie.app</id>
+  <name>Broomie</name>
+  <summary>Cross-platform system cleaner, resource monitor, and coding-agent manager</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+
+  <description>
+    <p>
+      Broomie is a safe, local-first system and developer-cache cleaner, live resource monitor,
+      coding-agent process reaper, disk space analyzer, read-only data recovery toolkit, and
+      read-only Model Context Protocol (MCP) server.
+    </p>
+    <p>
+      All cleanup operations pass through SafetyGuard with symlink checks, protected path
+      blocks, mount-boundary isolation, and Trash-by-default semantics.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">broomie.desktop</launchable>
+
+  <url type="homepage">https://github.com/era-oss/broomie</url>
+  <url type="bugtracker">https://github.com/era-oss/broomie/issues</url>
+  <url type="vcs-browser">https://github.com/era-oss/broomie</url>
+
+  <developer id="io.github.era-oss">
+    <name>Broomie Contributors</name>
+  </developer>
+
+  <provides>
+    <binary>broomie</binary>
+    <binary>broomie-gui</binary>
+  </provides>
+
+  <categories>
+    <category>System</category>
+    <category>Utility</category>
+    <category>Monitor</category>
+  </categories>
+
+  <keywords>
+    <keyword>cleaner</keyword>
+    <keyword>disk</keyword>
+    <keyword>monitor</keyword>
+    <keyword>recovery</keyword>
+    <keyword>developer</keyword>
+  </keywords>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="1.0.0" date="2026-12-07">
+      <description>
+        <p>Broomie v1.0.0 GA release with 6-Hub GUI, 10-tab TUI, 41 read-only MCP tools, opt-in broomie-helper, Pro Recovery Stages A/B/C, and cross-OS packaging.</p>
+      </description>
+    </release>
+  </releases>
+</component>

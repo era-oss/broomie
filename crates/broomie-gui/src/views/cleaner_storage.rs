@@ -10,7 +10,7 @@
 use broomie_core::Language;
 use broomie_core::cleaners::{CleanItem, CleanMethod, DomainStorageEntry};
 use broomie_core::platform::CloudProvider;
-use broomie_i18n::tr;
+use broomie_i18n::{tr, tr_args, tr_fmt};
 use rune::{Color, El, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, TextInput, glyphs,
@@ -37,10 +37,7 @@ fn format_cloud_provider(lang: Language, provider: CloudProvider) -> &'static st
         CloudProvider::OneDrive => "OneDrive",
         CloudProvider::Dropbox => "Dropbox",
         CloudProvider::GoogleDrive => "Google Drive",
-        CloudProvider::Other => match lang {
-            Language::En => "Cloud Storage",
-            Language::Vi => "Lưu trữ đám mây",
-        },
+        CloudProvider::Other => tr(lang, "gui.cleaner.sub_cloud_storage"),
     }
 }
 
@@ -291,34 +288,24 @@ fn render_cloud_storage_body<S: GuiHost>(
 
     // 2. Hero Summary KPI Strip (unified MetricTile Compact + RollingText)
     let provider_count = summary.providers.len();
-    let hydrated_detail = match lang {
-        Language::En => format!(
-            "{} file(s) • {} provider(s)",
-            summary.total_hydrated_files, provider_count
-        ),
-        Language::Vi => format!(
-            "{} tệp • {} dịch vụ",
-            summary.total_hydrated_files, provider_count
-        ),
-    };
-    let cache_detail = match lang {
-        Language::En => "Sync temp & content caches".to_string(),
-        Language::Vi => "Cache đồng bộ nội bộ".to_string(),
-    };
-    let placeholder_detail = match lang {
-        Language::En => "0 B local SSD used".to_string(),
-        Language::Vi => "0 B dung lượng SSD cục bộ".to_string(),
-    };
-    let selected_detail = match lang {
-        Language::En => format!(
-            "{} / {} item(s)",
-            cloud_stats.section_selected_count, cloud_stats.section_count
-        ),
-        Language::Vi => format!(
-            "{} / {} mục",
-            cloud_stats.section_selected_count, cloud_stats.section_count
-        ),
-    };
+    let hydrated_detail = tr_args(
+        lang,
+        "gui.cleaner_storage.file_s_provider_s",
+        &[
+            &summary.total_hydrated_files.to_string(),
+            &provider_count.to_string(),
+        ],
+    );
+    let cache_detail = tr(lang, "gui.cleaner_storage.sync_temp_content_caches").to_string();
+    let placeholder_detail = tr(lang, "gui.cleaner_storage.0_b_local_ssd_used").to_string();
+    let selected_detail = tr_args(
+        lang,
+        "gui.cleaner_storage.item_s",
+        &[
+            &cloud_stats.section_selected_count.to_string(),
+            &cloud_stats.section_count.to_string(),
+        ],
+    );
 
     content = content.child(
         row()
@@ -456,10 +443,7 @@ fn render_cloud_storage_body<S: GuiHost>(
                 );
 
             if prov.hydrated_bytes > 0 {
-                let evict_label = match lang {
-                    Language::En => "Evict Local Copies (Safe)",
-                    Language::Vi => "Giải phóng bản cục bộ (An toàn)",
-                };
+                let evict_label = tr(lang, "gui.cleaner_storage.evict_local_copies_safe");
                 let prov_filter = prov_kind;
                 header_row = header_row.child(
                     Button::new(evict_label)
@@ -539,22 +523,17 @@ fn render_cloud_storage_body<S: GuiHost>(
             let card = col()
                 .key(format!("cloud-provider-row-{idx}"))
                 .role("button")
-                .label(match lang {
-                    Language::En => format!(
-                        "{name}: {} hydrated ({} files), {} dataless placeholders, {} cache",
-                        format_bytes(prov.hydrated_bytes),
-                        prov.hydrated_files,
-                        prov.dataless_placeholders,
-                        format_bytes(prov.cache_bytes)
-                    ),
-                    Language::Vi => format!(
-                        "{name}: {} bản cục bộ ({} tệp), {} tệp chỉ trên đám mây, {} bộ nhớ đệm",
-                        format_bytes(prov.hydrated_bytes),
-                        prov.hydrated_files,
-                        prov.dataless_placeholders,
-                        format_bytes(prov.cache_bytes)
-                    ),
-                })
+                .label(tr_fmt(
+                    lang,
+                    "gui.cleaner_storage.hydrated_files_dataless_placeholders",
+                    &[
+                        ("name", name),
+                        ("0", &format_bytes(prov.hydrated_bytes)),
+                        ("1", &prov.hydrated_files.to_string()),
+                        ("2", &prov.dataless_placeholders.to_string()),
+                        ("3", &format_bytes(prov.cache_bytes)),
+                    ],
+                ))
                 .w_full()
                 .min_w(0.0)
                 .padding(10.0)
@@ -911,10 +890,14 @@ fn render_cloud_item_row<S: GuiHost>(
         )
     } else {
         (
-            match lang {
-                Language::En => format!("{} file(s) · {}", item.file_count, item.path.display()),
-                Language::Vi => format!("{} tệp · {}", item.file_count, item.path.display()),
-            },
+            tr_args(
+                lang,
+                "gui.cleaner.file_s_3",
+                &[
+                    &item.file_count.to_string(),
+                    &item.path.display().to_string(),
+                ],
+            ),
             k.c.text_muted,
         )
     };
@@ -943,14 +926,8 @@ fn render_cloud_item_row<S: GuiHost>(
                 .w_full(),
         );
 
-    let reveal_lbl = match lang {
-        Language::En => "Reveal",
-        Language::Vi => "Mở thư mục",
-    };
-    let copy_lbl = match lang {
-        Language::En => "Copy",
-        Language::Vi => "Chép",
-    };
+    let reveal_lbl = tr(lang, "gui.cleaner_storage.reveal");
+    let copy_lbl = tr(lang, "key.copy");
 
     InteractiveRow::new(
         format!("cloud-item-row-{idx}"),
@@ -1086,28 +1063,30 @@ fn render_browser_domains_body<S: GuiHost>(
     let all_selected = state.are_all_filtered_domains_selected();
 
     // 1. Hero Overview Summary Strip (unified MetricTile Compact + RollingText)
-    let total_detail = match lang {
-        Language::En => format!(
-            "{} domain(s) • {} cookies • {} history",
-            stats.total_domains, stats.total_cookies, stats.total_history
-        ),
-        Language::Vi => format!(
-            "{} tên miền • {} cookie • {} lịch sử",
-            stats.total_domains, stats.total_cookies, stats.total_history
-        ),
-    };
-    let protected_detail = match lang {
-        Language::En => format!("{} domain(s) allowlisted", stats.protected_count),
-        Language::Vi => format!("{} tên miền giữ lại", stats.protected_count),
-    };
-    let unprotected_detail = match lang {
-        Language::En => format!("{} domain(s) prunable", stats.unprotected_count),
-        Language::Vi => format!("{} tên miền có thể dọn", stats.unprotected_count),
-    };
-    let selected_detail = match lang {
-        Language::En => format!("{} domain(s)", stats.selected_count),
-        Language::Vi => format!("{} tên miền", stats.selected_count),
-    };
+    let total_detail = tr_args(
+        lang,
+        "gui.cleaner_storage.domain_s_cookies_history",
+        &[
+            &stats.total_domains.to_string(),
+            &stats.total_cookies.to_string(),
+            &stats.total_history.to_string(),
+        ],
+    );
+    let protected_detail = tr_args(
+        lang,
+        "gui.cleaner_storage.domain_s_allowlisted",
+        &[&stats.protected_count.to_string()],
+    );
+    let unprotected_detail = tr_args(
+        lang,
+        "gui.cleaner_storage.domain_s_prunable",
+        &[&stats.unprotected_count.to_string()],
+    );
+    let selected_detail = tr_args(
+        lang,
+        "gui.cleaner_storage.domain_s",
+        &[&stats.selected_count.to_string()],
+    );
 
     let kpi_strip = row()
         .key("browser-domain-kpi-strip")
@@ -1629,22 +1608,16 @@ fn render_domain_row<S: GuiHost>(
 
     let center_col = col()
         .role("button")
-        .label(match lang {
-            Language::En => format!(
-                "{} ({}) — {} cookies, {}",
-                entry.domain,
-                entry.browsers.join(", "),
-                entry.cookie_count,
-                format_bytes(entry.total_bytes)
-            ),
-            Language::Vi => format!(
-                "{} ({}) — {} cookie, {}",
-                entry.domain,
-                entry.browsers.join(", "),
-                entry.cookie_count,
-                format_bytes(entry.total_bytes)
-            ),
-        })
+        .label(tr_args(
+            lang,
+            "gui.cleaner_storage.cookies",
+            &[
+                &entry.domain,
+                &entry.browsers.join(", "),
+                &entry.cookie_count.to_string(),
+                &format_bytes(entry.total_bytes),
+            ],
+        ))
         .w_full()
         .min_w(0.0)
         .gap(6.0)
@@ -1722,22 +1695,16 @@ fn render_domain_row<S: GuiHost>(
 
     InteractiveRow::new(
         format!("browser-domain-row-{idx}"),
-        match lang {
-            Language::En => format!(
-                "{} ({}) — {} cookies, {}",
-                entry.domain,
-                entry.browsers.join(", "),
-                entry.cookie_count,
-                format_bytes(entry.total_bytes)
-            ),
-            Language::Vi => format!(
-                "{} ({}) — {} cookie, {}",
-                entry.domain,
-                entry.browsers.join(", "),
-                entry.cookie_count,
-                format_bytes(entry.total_bytes)
-            ),
-        },
+        tr_args(
+            lang,
+            "gui.cleaner_storage.cookies",
+            &[
+                &entry.domain,
+                &entry.browsers.join(", "),
+                &entry.cookie_count.to_string(),
+                &format_bytes(entry.total_bytes),
+            ],
+        ),
         center_col,
     )
     .selected(focused || allowlisted)

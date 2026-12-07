@@ -263,14 +263,16 @@ impl OptimizationRule for MacosDnsFlushRule {
 pub(super) struct MacosSqliteVacuumRule;
 
 impl MacosSqliteVacuumRule {
-    fn candidate_dbs(home: &Path) -> Vec<(&'static str, &'static [&'static str], PathBuf)> {
+    fn candidate_dbs(home: &Path) -> Vec<(String, &'static str, &'static [&'static str], PathBuf)> {
         let mut dbs = vec![
             (
+                "safari_history".to_string(),
                 "Safari History",
                 ["Safari", "com.apple.Safari"].as_slice(),
                 home.join("Library/Safari/History.db"),
             ),
             (
+                "messages_database".to_string(),
                 "Messages Database",
                 ["Messages", "imagent"].as_slice(),
                 home.join("Library/Messages/chat.db"),
@@ -282,7 +284,7 @@ impl MacosSqliteVacuumRule {
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| {
-                    p.is_dir()
+                    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
                         && p.file_name()
                             .and_then(|n| n.to_str())
                             .is_some_and(|n| n.starts_with('V'))
@@ -290,7 +292,21 @@ impl MacosSqliteVacuumRule {
                 .collect();
             version_dirs.sort();
             for vdir in version_dirs {
+                let ver_slug: String = vdir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("v")
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                            c.to_ascii_lowercase()
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
                 dbs.push((
+                    format!("apple_mail_envelope_index_{ver_slug}"),
                     "Apple Mail Envelope Index",
                     ["Mail"].as_slice(),
                     vdir.join("MailData/Envelope Index"),
@@ -358,7 +374,7 @@ impl OptimizationRule for MacosSqliteVacuumRule {
         let guard = SafetyGuard::new(ctx.paths, ctx.profile.privilege);
         let mut recs = Vec::new();
 
-        for (idx, (label, proc_names, db_path)) in
+        for (idx, (id_slug, label, proc_names, db_path)) in
             Self::candidate_dbs(&ctx.paths.home).into_iter().enumerate()
         {
             let app_running = procs.iter().any(|p| {
@@ -376,11 +392,7 @@ impl OptimizationRule for MacosSqliteVacuumRule {
             let id = if idx == 0 {
                 self.id().to_string()
             } else {
-                format!(
-                    "{}:{}",
-                    self.id(),
-                    label.to_ascii_lowercase().replace(' ', "_")
-                )
+                format!("{}:{id_slug}", self.id())
             };
             let db_str = db_path.to_string_lossy().into_owned();
             let pct = ratio * 100.0;

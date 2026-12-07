@@ -1,8 +1,11 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
@@ -15,7 +18,91 @@ pub use crate::reflink::{
 };
 
 const PREFIX_HASH_BYTES: usize = 4096;
+const SAMPLE_CHUNK_BYTES: usize = PREFIX_HASH_BYTES;
+const THREE_POINT_MIN_BYTES: u64 = (SAMPLE_CHUNK_BYTES as u64) * 3;
 const FULL_HASH_BUF_BYTES: usize = 65536;
+
+thread_local! {
+    static HASH_BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; FULL_HASH_BUF_BYTES]);
+}
+
+fn open_file_for_hashing(path: &Path) -> std::io::Result<File> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true)
+            .custom_flags(libc::O_NOATIME | libc::O_NOFOLLOW);
+        match opts.open(path) {
+            Ok(file) => Ok(file),
+            Err(err) if err.raw_os_error() == Some(libc::EPERM) => {
+                let mut fallback = std::fs::OpenOptions::new();
+                fallback.read(true).custom_flags(libc::O_NOFOLLOW);
+                fallback.open(path)
+            }
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).custom_flags(libc::O_NOFOLLOW);
+        opts.open(path)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        opts.open(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        File::open(path)
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct FadviseGuard {
+    file: File,
+}
+
+#[cfg(target_os = "linux")]
+impl FadviseGuard {
+    fn new(file: File, sequential: bool) -> Self {
+        if sequential {
+            // SAFETY: `file.as_raw_fd()` is an open file descriptor owned by `self.file`.
+            let _ =
+                unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
+        }
+        Self { file }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for FadviseGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.file.as_raw_fd()` is an open file descriptor owned by `self.file`;
+        // `POSIX_FADV_DONTNEED` hints the kernel to drop clean page-cache pages after hashing.
+        let _ =
+            unsafe { libc::posix_fadvise(self.file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    }
+}
+
+fn read_up_to(file: &mut File, dst: &mut [u8]) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    while total < dst.len() {
+        match file.read(&mut dst[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(total)
+}
 
 /// A group of files sharing identical size and full BLAKE3 content hash.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,9 +140,28 @@ pub struct HygieneScanReport {
 fn is_virtual_pseudo_fs_root(path: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
-        matches!(path.to_str(), Some("/proc" | "/sys" | "/dev"))
+        matches!(path.to_str(), Some("/proc" | "/sys" | "/dev" | "/run"))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        matches!(
+            path.to_str(),
+            Some(
+                "/dev"
+                    | "/net"
+                    | "/home"
+                    | "/System/Volumes/Data"
+                    | "/System/Volumes/Preboot"
+                    | "/System/Volumes/VM"
+                    | "/System/Volumes/Recovery"
+                    | "/System/Volumes/Update"
+                    | "/System/Volumes/iSCPreboot"
+                    | "/System/Volumes/Hardware"
+                    | "/System/Volumes/xarts"
+            )
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = path;
         false
@@ -108,6 +214,11 @@ fn collect_dup_candidates_parallel(
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
+            if meta.file_type().is_symlink()
+                || crate::disk_tree::is_windows_reparse_point_metadata(&meta)
+            {
+                continue;
+            }
             if meta.is_dir() {
                 if is_virtual_pseudo_fs_root(&path)
                     || broomie_platform::is_cloud_placeholder_metadata(&meta)
@@ -176,56 +287,147 @@ fn hash_prefix(
     if cancel.is_cancelled() {
         return Err(AnalyzerError::Cancelled);
     }
-    if broomie_platform::is_cloud_placeholder(path) {
+    if cfg!(any(target_os = "macos", target_os = "windows"))
+        && broomie_platform::is_cloud_placeholder(path)
+    {
         return Err(AnalyzerError::Unsupported(format!(
             "skipping cloud-only placeholder '{}'",
             path.display()
         )));
     }
-    let mut file = File::open(path)?;
+    let mut file = open_file_for_hashing(path)?;
     if let Ok(meta) = file.metadata()
-        && meta.len() != expected_size
+        && (!meta.is_file() || meta.len() != expected_size)
     {
         return Err(AnalyzerError::Io(std::io::Error::other(
             "file size changed during duplicate scan",
         )));
     }
-    let mut buf = [0u8; PREFIX_HASH_BYTES];
-    let mut total_read = 0usize;
-    while total_read < PREFIX_HASH_BYTES {
-        let n = file.read(&mut buf[total_read..])?;
-        if n == 0 {
-            break;
+    HASH_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < PREFIX_HASH_BYTES {
+            buf.resize(PREFIX_HASH_BYTES, 0);
         }
-        total_read += n;
-    }
-    Ok(blake3::hash(&buf[..total_read]))
+        let n = read_up_to(&mut file, &mut buf[..PREFIX_HASH_BYTES])?;
+        Ok(blake3::hash(&buf[..n]))
+    })
 }
 
-fn hash_full(path: &Path, cancel: &CancellationToken) -> Result<blake3::Hash, AnalyzerError> {
+fn hash_sample_3pt(
+    path: &Path,
+    expected_size: u64,
+    cancel: &CancellationToken,
+) -> Result<blake3::Hash, AnalyzerError> {
     if cancel.is_cancelled() {
         return Err(AnalyzerError::Cancelled);
     }
-    if broomie_platform::is_cloud_placeholder(path) {
+    if cfg!(any(target_os = "macos", target_os = "windows"))
+        && broomie_platform::is_cloud_placeholder(path)
+    {
         return Err(AnalyzerError::Unsupported(format!(
             "skipping cloud-only placeholder '{}'",
             path.display()
         )));
     }
-    let mut file = File::open(path)?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; FULL_HASH_BUF_BYTES];
-    loop {
-        if cancel.is_cancelled() {
-            return Err(AnalyzerError::Cancelled);
-        }
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
+    let file = open_file_for_hashing(path)?;
+    if let Ok(meta) = file.metadata()
+        && (!meta.is_file() || meta.len() != expected_size)
+    {
+        return Err(AnalyzerError::Io(std::io::Error::other(
+            "file size changed during duplicate scan",
+        )));
     }
-    Ok(hasher.finalize())
+    #[cfg(target_os = "linux")]
+    let mut guard = FadviseGuard::new(file, false);
+    #[cfg(target_os = "linux")]
+    let file_ref = &mut guard.file;
+    #[cfg(not(target_os = "linux"))]
+    let mut file = file;
+    #[cfg(not(target_os = "linux"))]
+    let file_ref = &mut file;
+
+    let mid_offset = (expected_size / 2).saturating_sub((SAMPLE_CHUNK_BYTES / 2) as u64);
+    let suffix_offset = expected_size.saturating_sub(SAMPLE_CHUNK_BYTES as u64);
+    let offsets = [0u64, mid_offset, suffix_offset];
+
+    HASH_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < SAMPLE_CHUNK_BYTES {
+            buf.resize(SAMPLE_CHUNK_BYTES, 0);
+        }
+        let mut hasher = blake3::Hasher::new();
+        for offset in offsets {
+            if cancel.is_cancelled() {
+                return Err(AnalyzerError::Cancelled);
+            }
+            file_ref.seek(SeekFrom::Start(offset))?;
+            let n = read_up_to(file_ref, &mut buf[..SAMPLE_CHUNK_BYTES])?;
+            hasher.update(&buf[..n]);
+        }
+        Ok(hasher.finalize())
+    })
+}
+
+fn hash_full(
+    path: &Path,
+    expected_size: u64,
+    cancel: &CancellationToken,
+) -> Result<blake3::Hash, AnalyzerError> {
+    if cancel.is_cancelled() {
+        return Err(AnalyzerError::Cancelled);
+    }
+    if cfg!(any(target_os = "macos", target_os = "windows"))
+        && broomie_platform::is_cloud_placeholder(path)
+    {
+        return Err(AnalyzerError::Unsupported(format!(
+            "skipping cloud-only placeholder '{}'",
+            path.display()
+        )));
+    }
+    let file = open_file_for_hashing(path)?;
+    if let Ok(meta) = file.metadata()
+        && (!meta.is_file() || meta.len() != expected_size)
+    {
+        return Err(AnalyzerError::Io(std::io::Error::other(
+            "file size changed during duplicate scan",
+        )));
+    }
+    #[cfg(target_os = "linux")]
+    let mut guard = FadviseGuard::new(file, true);
+    #[cfg(target_os = "linux")]
+    let file_ref = &mut guard.file;
+    #[cfg(not(target_os = "linux"))]
+    let mut file = file;
+    #[cfg(not(target_os = "linux"))]
+    let file_ref = &mut file;
+
+    HASH_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < FULL_HASH_BUF_BYTES {
+            buf.resize(FULL_HASH_BUF_BYTES, 0);
+        }
+        let mut hasher = blake3::Hasher::new();
+        let mut total_read = 0u64;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(AnalyzerError::Cancelled);
+            }
+            let n = match file_ref.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(AnalyzerError::Io(err)),
+            };
+            total_read = total_read.saturating_add(n as u64);
+            hasher.update(&buf[..n]);
+        }
+        if total_read != expected_size {
+            return Err(AnalyzerError::Io(std::io::Error::other(
+                "file size changed during full hash",
+            )));
+        }
+        Ok(hasher.finalize())
+    })
 }
 
 /// Performs 2-phase BLAKE3 duplicate file detection under `root`:
@@ -287,6 +489,32 @@ pub fn find_duplicates(
         phase1
     };
 
+    #[cfg(windows)]
+    let phase1 = {
+        let mut phase1 = phase1;
+        let mut seen_win_ids: HashSet<(u32, u32, u32)> = HashSet::new();
+        for paths in phase1.by_size.values_mut() {
+            if paths.len() < 2 {
+                continue;
+            }
+            paths.sort();
+            let mut deduped = Vec::with_capacity(paths.len());
+            for path in std::mem::take(paths) {
+                if let Some(id) = crate::reflink::windows_file_identity(&path) {
+                    if seen_win_ids.insert(id) {
+                        deduped.push(path);
+                    } else {
+                        phase1.scanned_files = phase1.scanned_files.saturating_sub(1);
+                    }
+                } else {
+                    deduped.push(path);
+                }
+            }
+            *paths = deduped;
+        }
+        phase1
+    };
+
     let scanned_files = phase1.scanned_files;
     let by_size = phase1.by_size;
 
@@ -323,8 +551,10 @@ pub fn find_duplicates(
         by_prefix.entry((item.0, item.1)).or_default().push(item.2);
     }
 
-    // Phase 2b: full parallel BLAKE3 hash only for size+prefix collisions.
+    // Phase 2b: 3-point sample hash (prefix + middle + suffix) for large prefix collisions,
+    // followed by full parallel BLAKE3 hash only on surviving collisions.
     let mut groups: Vec<DuplicateGroup> = Vec::new();
+    let mut sample_candidates: Vec<(u64, PathBuf)> = Vec::new();
     let mut full_candidates: Vec<(u64, PathBuf)> = Vec::new();
 
     for ((size, prefix_hash), mut paths) in by_prefix {
@@ -341,9 +571,48 @@ pub fn find_duplicates(
                 paths,
                 wasted_bytes,
             });
-        } else {
+        } else if size <= THREE_POINT_MIN_BYTES {
             for p in paths {
                 full_candidates.push((size, p));
+            }
+        } else {
+            for p in paths {
+                sample_candidates.push((size, p));
+            }
+        }
+    }
+
+    if !sample_candidates.is_empty() {
+        let sample_results: Vec<Option<(u64, blake3::Hash, PathBuf)>> = sample_candidates
+            .into_par_iter()
+            .map(|(size, path)| {
+                if cancel.is_cancelled() {
+                    return None;
+                }
+                match hash_sample_3pt(&path, size, cancel) {
+                    Ok(h) => Some((size, h, path)),
+                    Err(AnalyzerError::Cancelled) => None,
+                    Err(err) => {
+                        tracing::debug!(path = %path.display(), error = %err, "3-point sample hash skipped");
+                        None
+                    }
+                }
+            })
+            .collect();
+
+        if cancel.is_cancelled() {
+            return Err(AnalyzerError::Cancelled);
+        }
+
+        let mut by_sample: HashMap<(u64, blake3::Hash), Vec<PathBuf>> = HashMap::new();
+        for item in sample_results.into_iter().flatten() {
+            by_sample.entry((item.0, item.1)).or_default().push(item.2);
+        }
+        for ((size, _sample_hash), paths) in by_sample {
+            if paths.len() >= 2 {
+                for p in paths {
+                    full_candidates.push((size, p));
+                }
             }
         }
     }
@@ -356,7 +625,7 @@ pub fn find_duplicates(
             if cancel.is_cancelled() {
                 return None;
             }
-            match hash_full(&path, cancel) {
+            match hash_full(&path, size, cancel) {
                 Ok(h) => Some((size, h, path)),
                 Err(AnalyzerError::Cancelled) => None,
                 Err(err) => {
@@ -483,7 +752,7 @@ pub fn find_empty_and_broken(
                     continue;
                 };
                 let ft = meta.file_type();
-                if ft.is_symlink() {
+                if ft.is_symlink() || crate::disk_tree::is_windows_reparse_point_metadata(&meta) {
                     if !path.exists() {
                         acc.broken_symlinks.push(path);
                     }

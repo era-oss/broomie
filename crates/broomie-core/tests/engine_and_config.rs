@@ -283,7 +283,13 @@ async fn mock_core_backend_executes_all_commands() {
         },
     )
     .await;
-    assert!(matches!(disk_evs.as_slice(), [CoreEvent::DiskTreeReady(_)]));
+    assert!(matches!(
+        disk_evs.as_slice(),
+        [
+            CoreEvent::DiskTreeReady(_),
+            CoreEvent::DiskTreeExtrasReady(_)
+        ]
+    ));
 
     let large_evs = dispatch(
         &mock,
@@ -600,7 +606,10 @@ async fn real_core_backend_isolated_end_to_end_flows() {
     .await;
     assert!(matches!(
         disk_evs.as_slice(),
-        [CoreEvent::DiskTreeReady(node)] if node.file_count == 2
+        [
+            CoreEvent::DiskTreeReady(node),
+            CoreEvent::DiskTreeExtrasReady(_)
+        ] if node.file_count == 2
     ));
 
     let large_evs = dispatch(

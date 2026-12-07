@@ -3,7 +3,7 @@
 //! Includes `portable_name` sanitization adapted from `sudo-py-dev/reclaim` (MIT).
 
 use std::ffi::OsStr;
-use std::fs::File;
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -183,14 +183,9 @@ pub fn default_forbidden_prefixes() -> Vec<PathBuf> {
 
     #[cfg(windows)]
     {
-        for win_dir in [
-            r"C:\Windows",
-            r"C:\Program Files",
-            r"C:\Program Files (x86)",
-            r"C:\ProgramData",
-        ] {
-            prefixes.push(PathBuf::from(win_dir));
-        }
+        prefixes.extend(collect_windows_forbidden_prefixes_with(|key| {
+            std::env::var(key).ok()
+        }));
     }
 
     if let Some(base) = directories::BaseDirs::new() {
@@ -518,12 +513,61 @@ pub fn available_space_bytes(path: &Path) -> Result<u64, RecoveryError> {
 fn find_existing_ancestor(path: &Path) -> Option<PathBuf> {
     let mut cur = Some(path);
     while let Some(p) = cur {
-        if p.exists() {
+        if std::fs::symlink_metadata(p).is_ok() {
             return Some(p.to_path_buf());
         }
         cur = p.parent();
     }
     None
+}
+
+/// Collects protected Windows system prefixes dynamically from `%SystemRoot%`, `%WINDIR%`,
+/// `%ProgramFiles%`, `%ProgramFiles(x86)%`, `%ProgramW6432%`, and `%ProgramData%` (with
+/// standard `C:\...` fallbacks when environment variables are unset).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn collect_windows_forbidden_prefixes_with<F>(mut get_env: F) -> Vec<PathBuf>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    const VARS_AND_FALLBACKS: &[(&[&str], Option<&str>)] = &[
+        (&["SystemRoot", "WINDIR"], Some(r"C:\Windows")),
+        (&["ProgramFiles"], Some(r"C:\Program Files")),
+        (&["ProgramFiles(x86)"], Some(r"C:\Program Files (x86)")),
+        (&["ProgramW6432"], None),
+        (&["ProgramData"], Some(r"C:\ProgramData")),
+    ];
+
+    let mut out = Vec::new();
+    let mut seen_lower = Vec::<String>::new();
+
+    let mut push_unique = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if !seen_lower.contains(&key) {
+            seen_lower.push(key);
+            out.push(PathBuf::from(trimmed));
+        }
+    };
+
+    for &(vars, fallback) in VARS_AND_FALLBACKS {
+        let mut found_any = false;
+        for var in vars {
+            if let Some(val) = get_env(var)
+                && !val.trim().is_empty()
+            {
+                push_unique(&val);
+                found_any = true;
+            }
+        }
+        if !found_any && let Some(fb) = fallback {
+            push_unique(fb);
+        }
+    }
+
+    out
 }
 
 fn sync_dir_best_effort(dir: &Path) {
@@ -540,4 +584,87 @@ fn sync_dir_best_effort(dir: &Path) {
     {
         let _ = dir;
     }
+}
+
+/// Opens a regular file read-only with `O_NOFOLLOW` on Unix to prevent symlink swaps.
+pub(crate) fn open_readonly_nofollow(path: &Path) -> Result<File, RecoveryError> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(RecoveryError::UnsafeTargetPath {
+            path: path.to_path_buf(),
+            reason: "source path must be a regular non-symlink file".to_string(),
+        });
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    Ok(opts.open(path)?)
+}
+
+/// Sanitizes ONLY the terminal normal filename component via [`portable_name`] prior to
+/// [`validate_safe_restore_target`], preserving traversal/prefix checks for all other path forms.
+#[must_use]
+pub(crate) fn sanitize_restore_target_leaf(raw_target: &Path) -> PathBuf {
+    if let Some(Component::Normal(leaf)) = raw_target.components().next_back()
+        && let Some(parent) = raw_target.parent()
+    {
+        let safe_leaf = portable_name(&leaf.to_string_lossy());
+        return parent.join(safe_leaf);
+    }
+    raw_target.to_path_buf()
+}
+
+/// Incrementally walks/creates `target` verifying with `symlink_metadata` at every directory
+/// component that no segment is a pre-existing symlink or non-directory.
+pub(crate) fn create_dir_all_nofollow(target: &Path) -> Result<(), RecoveryError> {
+    let mut cur = PathBuf::new();
+    for comp in target.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                return Err(RecoveryError::UnsafeTargetPath {
+                    path: target.to_path_buf(),
+                    reason: "destination directory contains parent traversal".to_string(),
+                });
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(RecoveryError::UnsafeTargetPath {
+                                path: cur,
+                                reason:
+                                    "destination traverses a pre-existing symlink or non-directory"
+                                        .to_string(),
+                            });
+                        }
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => match fs::create_dir(&cur) {
+                        Ok(()) => {}
+                        Err(race_err) if race_err.kind() == ErrorKind::AlreadyExists => {
+                            let meta = fs::symlink_metadata(&cur)?;
+                            if meta.file_type().is_symlink() || !meta.is_dir() {
+                                return Err(RecoveryError::UnsafeTargetPath {
+                                    path: cur,
+                                    reason:
+                                        "destination component became a symlink or non-directory"
+                                            .to_string(),
+                                });
+                            }
+                        }
+                        Err(other) => return Err(other.into()),
+                    },
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
+    }
+    Ok(())
 }

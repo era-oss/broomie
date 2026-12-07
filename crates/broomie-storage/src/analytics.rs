@@ -1,11 +1,10 @@
-use std::collections::{BTreeMap, HashMap};
-
-use chrono::{DateTime, Duration, Utc};
+use chrono::{Duration, Utc};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::StorageError;
 use crate::is_missing_table_error;
+use crate::snapshots::value_ref_to_u64;
 
 /// Daily aggregated space reclaimed from `audit_logs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,12 +58,18 @@ pub(crate) fn query_reclaimed_space_analytics(
         .and_then(|dur| Utc::now().checked_sub_signed(dur))
         .map_or(i64::MIN, |dt| dt.timestamp_millis());
 
-    let mut stmt = match conn.prepare_cached(
-        "SELECT timestamp_ms, cleaner_id, size_bytes
+    let _snapshot_tx = DeferredReadTx::begin(conn)?;
+
+    let mut daily_stmt = match conn.prepare_cached(
+        "SELECT strftime('%Y-%m-%d', timestamp_ms / 1000, 'unixepoch') AS day,
+                TOTAL(CASE WHEN size_bytes > 0 THEN size_bytes ELSE 0 END) AS total_bytes,
+                COUNT(*) AS item_count
          FROM audit_logs
          WHERE timestamp_ms >= ?1
            AND outcome IN ('Trashed', 'Deleted', 'Shredded')
-           AND deletion_mode != 'DryRun'",
+           AND deletion_mode != 'DryRun'
+         GROUP BY day
+         ORDER BY day ASC",
     ) {
         Ok(stmt) => stmt,
         Err(err) if is_missing_table_error(&err) => {
@@ -76,53 +81,63 @@ pub(crate) fn query_reclaimed_space_analytics(
         Err(err) => return Err(StorageError::Sqlite(err)),
     };
 
-    let rows = stmt.query_map(params![cutoff_ms], |row| {
-        let ts_ms: i64 = row.get(0)?;
-        let cleaner_id: String = row.get(1)?;
-        let size_i64: i64 = row.get(2)?;
-        Ok((ts_ms, cleaner_id, u64::try_from(size_i64).unwrap_or(0)))
+    let daily_rows = daily_stmt.query_map(params![cutoff_ms], |row| {
+        let date: Option<String> = row.get(0)?;
+        let bytes = value_ref_to_u64(row.get_ref(1)?, 1, "total_bytes")?;
+        let count_i64: i64 = row.get(2)?;
+        Ok(DailyReclaimedBucket {
+            date: date.unwrap_or_else(|| "1970-01-01".to_string()),
+            bytes,
+            item_count: u64::try_from(count_i64).unwrap_or(0),
+        })
     })?;
 
     let mut total_bytes = 0_u64;
     let mut total_items = 0_u64;
-    let mut daily_map: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-    let mut cleaner_map: HashMap<String, (u64, u64)> = HashMap::new();
-
-    for row in rows {
-        let (ts_ms, cleaner_id, size_bytes) = row?;
-        total_bytes = total_bytes.saturating_add(size_bytes);
-        total_items = total_items.saturating_add(1);
-
-        let date_str = DateTime::from_timestamp_millis(ts_ms)
-            .unwrap_or(DateTime::UNIX_EPOCH)
-            .format("%Y-%m-%d")
-            .to_string();
-        let daily_entry = daily_map.entry(date_str).or_insert((0, 0));
-        daily_entry.0 = daily_entry.0.saturating_add(size_bytes);
-        daily_entry.1 = daily_entry.1.saturating_add(1);
-
-        let cleaner_entry = cleaner_map.entry(cleaner_id).or_insert((0, 0));
-        cleaner_entry.0 = cleaner_entry.0.saturating_add(size_bytes);
-        cleaner_entry.1 = cleaner_entry.1.saturating_add(1);
+    let mut daily = Vec::new();
+    for row in daily_rows {
+        let bucket = row?;
+        total_bytes = total_bytes.saturating_add(bucket.bytes);
+        total_items = total_items.saturating_add(bucket.item_count);
+        daily.push(bucket);
     }
 
-    let daily = daily_map
-        .into_iter()
-        .map(|(date, (bytes, item_count))| DailyReclaimedBucket {
-            date,
-            bytes,
-            item_count,
-        })
-        .collect();
+    let mut cleaner_stmt = match conn.prepare_cached(
+        "SELECT cleaner_id,
+                TOTAL(CASE WHEN size_bytes > 0 THEN size_bytes ELSE 0 END) AS total_bytes,
+                COUNT(*) AS item_count
+         FROM audit_logs
+         WHERE timestamp_ms >= ?1
+           AND outcome IN ('Trashed', 'Deleted', 'Shredded')
+           AND deletion_mode != 'DryRun'
+         GROUP BY cleaner_id
+         ORDER BY total_bytes DESC, item_count DESC, cleaner_id ASC",
+    ) {
+        Ok(stmt) => stmt,
+        Err(err) if is_missing_table_error(&err) => {
+            return Ok(SpaceReclaimedAnalytics {
+                days,
+                ..SpaceReclaimedAnalytics::default()
+            });
+        }
+        Err(err) => return Err(StorageError::Sqlite(err)),
+    };
 
-    let mut by_cleaner: Vec<CleanerReclaimedBucket> = cleaner_map
-        .into_iter()
-        .map(|(cleaner_id, (bytes, item_count))| CleanerReclaimedBucket {
+    let cleaner_rows = cleaner_stmt.query_map(params![cutoff_ms], |row| {
+        let cleaner_id: String = row.get(0)?;
+        let bytes = value_ref_to_u64(row.get_ref(1)?, 1, "total_bytes")?;
+        let count_i64: i64 = row.get(2)?;
+        Ok(CleanerReclaimedBucket {
             cleaner_id,
             bytes,
-            item_count,
+            item_count: u64::try_from(count_i64).unwrap_or(0),
         })
-        .collect();
+    })?;
+
+    let mut by_cleaner = Vec::new();
+    for row in cleaner_rows {
+        by_cleaner.push(row?);
+    }
     by_cleaner.sort_by(|a, b| {
         b.bytes
             .cmp(&a.bytes)
@@ -137,4 +152,69 @@ pub(crate) fn query_reclaimed_space_analytics(
         daily,
         by_cleaner,
     })
+}
+
+struct DeferredReadTx<'a> {
+    conn: &'a Connection,
+    active: bool,
+}
+
+impl<'a> DeferredReadTx<'a> {
+    fn begin(conn: &'a Connection) -> Result<Self, StorageError> {
+        conn.execute_batch("BEGIN DEFERRED")?;
+        Ok(Self { conn, active: true })
+    }
+}
+
+impl Drop for DeferredReadTx<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.conn.execute_batch("ROLLBACK").ok();
+            self.active = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn analytics_uses_total_without_i64_sum_overflow() {
+        let conn = Connection::open_in_memory().expect("open in-memory");
+        conn.execute_batch(
+            "CREATE TABLE audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                timestamp_ms INTEGER NOT NULL,
+                cleaner_id TEXT NOT NULL,
+                path TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                deletion_mode TEXT NOT NULL,
+                risk_level TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                error_msg TEXT
+            );",
+        )
+        .expect("create audit_logs");
+
+        let now_ms = Utc::now().timestamp_millis();
+        let half_over = (i64::MAX / 2) + 4_096;
+        for idx in 0..2 {
+            conn.execute(
+                "INSERT INTO audit_logs (
+                    session_id, timestamp_ms, cleaner_id, path, size_bytes,
+                    deletion_mode, risk_level, outcome, error_msg
+                 ) VALUES (?1, ?2, 'cache.big', '/tmp/big', ?3, 'Delete', 'Safe', 'Deleted', NULL)",
+                params![format!("s-{idx}"), now_ms, half_over],
+            )
+            .expect("insert large size row");
+        }
+
+        let res = query_reclaimed_space_analytics(&conn, 7).expect("TOTAL must avoid i64 overflow");
+        assert_eq!(res.total_items, 2);
+        assert!(res.total_bytes > i64::MAX as u64);
+        assert_eq!(res.by_cleaner.len(), 1);
+        assert!(res.by_cleaner[0].bytes > i64::MAX as u64);
+    }
 }

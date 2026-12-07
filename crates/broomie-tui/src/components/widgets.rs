@@ -10,10 +10,13 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Sparkline, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Borders, List, ListItem, ListState, Paragraph, Sparkline, Table, TableState,
+    Wrap,
+};
 
 use crate::action::Action;
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_args, tr_fmt, tr_pick};
 use crate::theme::ThemePalette;
 
 /// Three-tier responsive layout classification based on terminal width.
@@ -56,11 +59,12 @@ impl LayoutTier {
 /// Fixed-width icon glyph set for tabs, status indicators, and checkboxes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Glyphs {
-    // 11 tabs
+    // 10 tabs + overlay/subviews
     pub dashboard: &'static str,
     pub cleaner: &'static str,
     pub dev: &'static str,
     pub disk: &'static str,
+    pub dupes: &'static str,
     pub monitor: &'static str,
     pub agents: &'static str,
     pub radar: &'static str,
@@ -94,6 +98,7 @@ const NERD_FONT_GLYPHS: Glyphs = Glyphs {
     cleaner: "󰃢",
     dev: "󰆧",
     disk: "󰋊",
+    dupes: "󰆏",
     monitor: "󰍛",
     agents: "󰚩",
     radar: "󰐷",
@@ -125,6 +130,7 @@ const UNICODE_SAFE_GLYPHS: Glyphs = Glyphs {
     cleaner: "✦",
     dev: "⌘",
     disk: "◔",
+    dupes: "⧉",
     monitor: "▤",
     agents: "◎",
     radar: "◉",
@@ -156,6 +162,7 @@ const ASCII_GLYPHS: Glyphs = Glyphs {
     cleaner: "*",
     dev: ">",
     disk: "%",
+    dupes: "=",
     monitor: "=",
     agents: "@",
     radar: "~",
@@ -315,22 +322,22 @@ pub fn format_rate(bytes_per_sec: f64) -> String {
 }
 
 /// Returns a styled [`Span`] badge for a [`RiskLevel`].
-pub fn risk_badge(risk: RiskLevel, palette: &ThemePalette) -> Span<'static> {
+pub fn risk_badge(risk: RiskLevel, lang: Language, palette: &ThemePalette) -> Span<'static> {
     match risk {
         RiskLevel::Safe => Span::styled(
-            "[Safe]",
+            tr(lang, "tui.badge.safe"),
             Style::default()
                 .fg(palette.success)
                 .add_modifier(Modifier::BOLD),
         ),
         RiskLevel::Moderate => Span::styled(
-            "[Moderate]",
+            tr(lang, "tui.badge.moderate"),
             Style::default()
                 .fg(palette.warning)
                 .add_modifier(Modifier::BOLD),
         ),
         RiskLevel::Caution => Span::styled(
-            "[Caution]",
+            tr(lang, "tui.badge.caution"),
             Style::default()
                 .fg(palette.danger)
                 .add_modifier(Modifier::BOLD),
@@ -339,28 +346,32 @@ pub fn risk_badge(risk: RiskLevel, palette: &ThemePalette) -> Span<'static> {
 }
 
 /// Returns a styled [`Span`] badge for an [`AgentState`].
-pub fn agent_state_badge(state: AgentState, palette: &ThemePalette) -> Span<'static> {
+pub fn agent_state_badge(
+    state: AgentState,
+    lang: Language,
+    palette: &ThemePalette,
+) -> Span<'static> {
     match state {
         AgentState::Active => Span::styled(
-            "[Active]",
+            tr(lang, "tui.badge.active"),
             Style::default()
                 .fg(palette.success)
                 .add_modifier(Modifier::BOLD),
         ),
         AgentState::TrueZombie => Span::styled(
-            "[TrueZombie]",
+            tr(lang, "tui.badge.true_zombie"),
             Style::default()
                 .fg(palette.danger)
                 .add_modifier(Modifier::BOLD),
         ),
         AgentState::OrphanedHelper => Span::styled(
-            "[Orphan]",
+            tr(lang, "tui.badge.orphan"),
             Style::default()
                 .fg(palette.warning)
                 .add_modifier(Modifier::BOLD),
         ),
         AgentState::Runaway => Span::styled(
-            "[Runaway]",
+            tr(lang, "tui.badge.runaway"),
             Style::default()
                 .fg(palette.danger)
                 .add_modifier(Modifier::BOLD),
@@ -391,7 +402,10 @@ pub fn activity_badge(
                 .fg(palette.danger)
                 .add_modifier(Modifier::BOLD),
         ),
-        None => Span::styled("[Global]", Style::default().fg(palette.fg_muted)),
+        None => Span::styled(
+            tr(lang, "tui.badge.global"),
+            Style::default().fg(palette.fg_muted),
+        ),
     }
 }
 
@@ -654,81 +668,61 @@ pub fn format_os_label(os: &OsKind) -> String {
 }
 
 pub fn format_privilege_label(priv_level: PrivilegeLevel, lang: Language) -> &'static str {
-    match (priv_level, lang) {
-        (PrivilegeLevel::User, Language::En) => "Standard User",
-        (PrivilegeLevel::User, Language::Vi) => "Người dùng thường",
-        (PrivilegeLevel::Root, Language::En) => "Root (Elevated)",
-        (PrivilegeLevel::Root, Language::Vi) => "Root (Quản trị)",
-        (PrivilegeLevel::Administrator, Language::En) => "Administrator",
-        (PrivilegeLevel::Administrator, Language::Vi) => "Quản trị viên",
+    match priv_level {
+        PrivilegeLevel::User => tr_pick(lang, "Standard User", "Người dùng thường"),
+        PrivilegeLevel::Root => tr_pick(lang, "Root (Elevated)", "Root (Quản trị)"),
+        PrivilegeLevel::Administrator => tr_pick(lang, "Administrator", "Quản trị viên"),
     }
 }
 
 pub fn format_category_label(cat: CleanerCategory, lang: Language) -> &'static str {
-    match (cat, lang) {
-        (CleanerCategory::System, Language::En) => "System",
-        (CleanerCategory::System, Language::Vi) => "Hệ thống",
-        (CleanerCategory::Browser, Language::En) => "Browser",
-        (CleanerCategory::Browser, Language::Vi) => "Trình duyệt",
-        (CleanerCategory::App, Language::En) => "Application",
-        (CleanerCategory::App, Language::Vi) => "Ứng dụng",
-        (CleanerCategory::DevGlobal, Language::En) => "Dev Toolchain",
-        (CleanerCategory::DevGlobal, Language::Vi) => "Công cụ Dev",
-        (CleanerCategory::DevProject, Language::En) => "Project Artifact",
-        (CleanerCategory::DevProject, Language::Vi) => "Thư mục dự án",
-        (CleanerCategory::Privacy, Language::En) => "Privacy",
-        (CleanerCategory::Privacy, Language::Vi) => "Riêng tư",
-        (CleanerCategory::AiAgent, Language::En) => "AI Agent",
-        (CleanerCategory::AiAgent, Language::Vi) => "AI Agent",
-        (CleanerCategory::Remnant, Language::En) => "App Remnant",
-        (CleanerCategory::Remnant, Language::Vi) => "Dữ liệu thừa",
-        (CleanerCategory::Duplicate, Language::En) => "Duplicate",
-        (CleanerCategory::Duplicate, Language::Vi) => "Trùng lặp",
-        (CleanerCategory::Disk, Language::En) => "Disk",
-        (CleanerCategory::Disk, Language::Vi) => "Ổ đĩa",
+    match cat {
+        CleanerCategory::System => tr_pick(lang, "System", "Hệ thống"),
+        CleanerCategory::Browser => tr_pick(lang, "Browser", "Trình duyệt"),
+        CleanerCategory::App => tr_pick(lang, "Application", "Ứng dụng"),
+        CleanerCategory::DevGlobal => tr_pick(lang, "Dev Toolchain", "Công cụ Dev"),
+        CleanerCategory::DevProject => tr_pick(lang, "Project Artifact", "Thư mục dự án"),
+        CleanerCategory::Privacy => tr_pick(lang, "Privacy", "Riêng tư"),
+        CleanerCategory::AiAgent => tr_pick(lang, "AI Agent", "AI Agent"),
+        CleanerCategory::Remnant => tr_pick(lang, "App Remnant", "Dữ liệu thừa"),
+        CleanerCategory::Duplicate => tr_pick(lang, "Duplicate", "Trùng lặp"),
+        CleanerCategory::Disk => tr_pick(lang, "Disk", "Ổ đĩa"),
     }
 }
 
 pub fn format_method_label(method: &CleanMethod, lang: Language) -> String {
     match method {
-        CleanMethod::FileDelete => match lang {
-            Language::En => "Move to Trash / Delete".to_string(),
-            Language::Vi => "Chuyển Thùng rác / Xóa".to_string(),
-        },
-        CleanMethod::CliCommand { program, .. } => match lang {
-            Language::En => format!("CLI command ({program})"),
-            Language::Vi => format!("Lệnh CLI ({program})"),
-        },
+        CleanMethod::FileDelete => {
+            tr_pick(lang, "Move to Trash / Delete", "Chuyển Thùng rác / Xóa").to_string()
+        }
+        CleanMethod::CliCommand { program, .. } => {
+            tr_fmt(lang, "tui.widget.cli_command", &[("program", program)])
+        }
         CleanMethod::SqliteVacuum => "SQLite VACUUM".to_string(),
-        CleanMethod::SqliteDomainPrune { tables, .. } => match lang {
-            Language::En => format!("SQLite domain prune ({} tables)", tables.len()),
-            Language::Vi => format!("Lọc miền SQLite ({} bảng)", tables.len()),
-        },
+        CleanMethod::SqliteDomainPrune { tables, .. } => tr_args(
+            lang,
+            "tui.widget.sqlite_domain_prune_tables",
+            &[&tables.len().to_string()],
+        ),
         CleanMethod::CloudDehydrate => tr(lang, "cloud.dehydrate").to_string(),
+        CleanMethod::NativeRecycleBin => tr(lang, "cleaner.method.native_recycle_bin").to_string(),
     }
 }
 
 pub fn format_profile_label(profile: ScanProfile, lang: Language) -> &'static str {
-    match (profile, lang) {
-        (ScanProfile::Quick, Language::En) => "Quick",
-        (ScanProfile::Quick, Language::Vi) => "Nhanh",
-        (ScanProfile::Dev, Language::En) => "Developer",
-        (ScanProfile::Dev, Language::Vi) => "Nhà phát triển",
-        (ScanProfile::Deep, Language::En) => "Deep",
-        (ScanProfile::Deep, Language::Vi) => "Quét sâu",
+    match profile {
+        ScanProfile::Quick => tr_pick(lang, "Quick", "Nhanh"),
+        ScanProfile::Dev => tr_pick(lang, "Developer", "Nhà phát triển"),
+        ScanProfile::Deep => tr_pick(lang, "Deep", "Quét sâu"),
     }
 }
 
 pub fn format_mode_label(mode: DeletionMode, lang: Language) -> &'static str {
-    match (mode, lang) {
-        (DeletionMode::DryRun, Language::En) => "Dry Run",
-        (DeletionMode::DryRun, Language::Vi) => "Chạy thử",
-        (DeletionMode::Trash, Language::En) => "Trash",
-        (DeletionMode::Trash, Language::Vi) => "Thùng rác",
-        (DeletionMode::Permanent, Language::En) => "Permanent",
-        (DeletionMode::Permanent, Language::Vi) => "Xóa vĩnh viễn",
-        (DeletionMode::Shred, Language::En) => "Shred",
-        (DeletionMode::Shred, Language::Vi) => "Hủy an toàn",
+    match mode {
+        DeletionMode::DryRun => tr_pick(lang, "Dry Run", "Chạy thử"),
+        DeletionMode::Trash => tr_pick(lang, "Trash", "Thùng rác"),
+        DeletionMode::Permanent => tr_pick(lang, "Permanent", "Xóa vĩnh viễn"),
+        DeletionMode::Shred => tr_pick(lang, "Shred", "Hủy an toàn"),
     }
 }
 
@@ -778,32 +772,22 @@ pub fn format_app_source_label(source: AppSource) -> &'static str {
 }
 
 pub fn format_remnant_kind_label(kind: RemnantKind, lang: Language) -> &'static str {
-    match (kind, lang) {
-        (RemnantKind::Config, Language::En) => "Config",
-        (RemnantKind::Config, Language::Vi) => "Cấu hình",
-        (RemnantKind::Cache, Language::En) => "Cache",
-        (RemnantKind::Cache, Language::Vi) => "Bộ nhớ đệm",
-        (RemnantKind::Data, Language::En) => "Data",
-        (RemnantKind::Data, Language::Vi) => "Dữ liệu",
-        (RemnantKind::Log, Language::En) => "Log",
-        (RemnantKind::Log, Language::Vi) => "Nhật ký",
-        (RemnantKind::LaunchAgent, Language::En) => "LaunchAgent",
-        (RemnantKind::LaunchAgent, Language::Vi) => "LaunchAgent",
+    match kind {
+        RemnantKind::Config => tr_pick(lang, "Config", "Cấu hình"),
+        RemnantKind::Cache => tr_pick(lang, "Cache", "Bộ nhớ đệm"),
+        RemnantKind::Data => tr_pick(lang, "Data", "Dữ liệu"),
+        RemnantKind::Log => tr_pick(lang, "Log", "Nhật ký"),
+        RemnantKind::LaunchAgent => "LaunchAgent",
     }
 }
 
 pub fn format_startup_backend_label(backend: StartupBackend, lang: Language) -> &'static str {
-    match (backend, lang) {
-        (StartupBackend::SystemdUser, Language::En) => "systemd --user",
-        (StartupBackend::SystemdUser, Language::Vi) => "systemd --user",
-        (StartupBackend::XdgAutostart, Language::En) => "XDG Autostart",
-        (StartupBackend::XdgAutostart, Language::Vi) => "XDG Tự khởi động",
-        (StartupBackend::LaunchAgent, Language::En) => "LaunchAgent",
-        (StartupBackend::LaunchAgent, Language::Vi) => "LaunchAgent",
-        (StartupBackend::WindowsRunKey, Language::En) => "Windows Run Key",
-        (StartupBackend::WindowsRunKey, Language::Vi) => "Khóa Run Windows",
-        (StartupBackend::WindowsStartupFolder, Language::En) => "Startup Folder",
-        (StartupBackend::WindowsStartupFolder, Language::Vi) => "Thư mục Startup",
+    match backend {
+        StartupBackend::SystemdUser => "systemd --user",
+        StartupBackend::XdgAutostart => tr_pick(lang, "XDG Autostart", "XDG Tự khởi động"),
+        StartupBackend::LaunchAgent => "LaunchAgent",
+        StartupBackend::WindowsRunKey => tr_pick(lang, "Windows Run Key", "Khóa Run Windows"),
+        StartupBackend::WindowsStartupFolder => tr_pick(lang, "Startup Folder", "Thư mục Startup"),
     }
 }
 
@@ -818,25 +802,24 @@ pub fn format_autostart_backend_label(backend: AutoStartBackend) -> &'static str
 
 /// Human-readable localized label for [`InstallPackaging`] (zero `{:?}` leaks).
 pub fn format_install_packaging_label(packaging: InstallPackaging, lang: Language) -> &'static str {
-    match (packaging, lang) {
-        (InstallPackaging::StandaloneBinary, Language::En) => {
-            "Standalone Binary (in-place atomic swap)"
+    match packaging {
+        InstallPackaging::StandaloneBinary => tr_pick(
+            lang,
+            "Standalone Binary (in-place atomic swap)",
+            "Nhị phân độc lập (thay thế nguyên tử)",
+        ),
+        InstallPackaging::PackagedBundle => {
+            tr_pick(lang, "Packaged Bundle", "Gói ứng dụng đóng gói")
         }
-        (InstallPackaging::StandaloneBinary, Language::Vi) => {
-            "Nhị phân độc lập (thay thế nguyên tử)"
-        }
-        (InstallPackaging::PackagedBundle, Language::En) => "Packaged Bundle",
-        (InstallPackaging::PackagedBundle, Language::Vi) => "Gói ứng dụng đóng gói",
     }
 }
 
 /// Human-readable localized label for [`AutoStartMode`] (zero `{:?}` leaks).
 pub fn format_autostart_mode_label(mode: AutoStartMode, lang: Language) -> &'static str {
-    match (mode, lang) {
-        (AutoStartMode::Daemon, Language::En) => "Daemon (Background)",
-        (AutoStartMode::Daemon, Language::Vi) => "Daemon (Chạy nền)",
-        (AutoStartMode::Gui, _) => "GUI",
-        (AutoStartMode::Sentinel, _) => "Sentinel",
+    match mode {
+        AutoStartMode::Daemon => tr_pick(lang, "Daemon (Background)", "Daemon (Chạy nền)"),
+        AutoStartMode::Gui => "GUI",
+        AutoStartMode::Sentinel => "Sentinel",
     }
 }
 
@@ -850,22 +833,16 @@ pub fn format_default_autostart_backend_label(os: &OsKind) -> &'static str {
 }
 
 pub fn format_agent_role_label(role: AgentRole, lang: Language) -> &'static str {
-    match (role, lang) {
-        (AgentRole::Harness, Language::En) => "Agent Harness",
-        (AgentRole::Harness, Language::Vi) => "Agent chính",
-        (AgentRole::McpServer, Language::En) => "MCP Server",
-        (AgentRole::McpServer, Language::Vi) => "Máy chủ MCP",
-        (AgentRole::HeadlessBrowser, Language::En) => "Headless Browser",
-        (AgentRole::HeadlessBrowser, Language::Vi) => "Trình duyệt ẩn",
-        (AgentRole::Lsp, Language::En) => "Language Server",
-        (AgentRole::Lsp, Language::Vi) => "Máy chủ LSP",
-        (AgentRole::DevServer, Language::En) => "Dev Server",
-        (AgentRole::DevServer, Language::Vi) => "Máy chủ Dev",
-        (AgentRole::AcpAdapter, _) => tr(lang, "agents.role_acp"),
-        (AgentRole::SandboxRuntime, _) => tr(lang, "agents.role_sandbox"),
-        (AgentRole::AgentDaemon, _) => tr(lang, "agents.role_daemon"),
-        (AgentRole::Helper, Language::En) => "Helper",
-        (AgentRole::Helper, Language::Vi) => "Tiến trình phụ",
+    match role {
+        AgentRole::Harness => tr_pick(lang, "Agent Harness", "Agent chính"),
+        AgentRole::McpServer => tr_pick(lang, "MCP Server", "Máy chủ MCP"),
+        AgentRole::HeadlessBrowser => tr_pick(lang, "Headless Browser", "Trình duyệt ẩn"),
+        AgentRole::Lsp => tr_pick(lang, "Language Server", "Máy chủ LSP"),
+        AgentRole::DevServer => tr_pick(lang, "Dev Server", "Máy chủ Dev"),
+        AgentRole::AcpAdapter => tr(lang, "agents.role_acp"),
+        AgentRole::SandboxRuntime => tr(lang, "agents.role_sandbox"),
+        AgentRole::AgentDaemon => tr(lang, "agents.role_daemon"),
+        AgentRole::Helper => tr_pick(lang, "Helper", "Tiến trình phụ"),
     }
 }
 
@@ -874,33 +851,23 @@ pub fn format_optimization_category_label(
     cat: OptimizationCategory,
     lang: Language,
 ) -> &'static str {
-    match (cat, lang) {
-        (OptimizationCategory::Storage, Language::En) => "Storage",
-        (OptimizationCategory::Storage, Language::Vi) => "Lưu trữ",
-        (OptimizationCategory::Filesystem, Language::En) => "Filesystem",
-        (OptimizationCategory::Filesystem, Language::Vi) => "Hệ thống tệp",
-        (OptimizationCategory::Virtualization, Language::En) => "Virtualization",
-        (OptimizationCategory::Virtualization, Language::Vi) => "Ảo hóa",
-        (OptimizationCategory::System, Language::En) => "System",
-        (OptimizationCategory::System, Language::Vi) => "Hệ thống",
-        (OptimizationCategory::Memory, Language::En) => "Memory",
-        (OptimizationCategory::Memory, Language::Vi) => "Bộ nhớ",
-        (OptimizationCategory::Container, Language::En) => "Container",
-        (OptimizationCategory::Container, Language::Vi) => "Container",
-        (OptimizationCategory::Developer, Language::En) => "Developer",
-        (OptimizationCategory::Developer, Language::Vi) => "Lập trình",
+    match cat {
+        OptimizationCategory::Storage => tr_pick(lang, "Storage", "Lưu trữ"),
+        OptimizationCategory::Filesystem => tr_pick(lang, "Filesystem", "Hệ thống tệp"),
+        OptimizationCategory::Virtualization => tr_pick(lang, "Virtualization", "Ảo hóa"),
+        OptimizationCategory::System => tr_pick(lang, "System", "Hệ thống"),
+        OptimizationCategory::Memory => tr_pick(lang, "Memory", "Bộ nhớ"),
+        OptimizationCategory::Container => "Container",
+        OptimizationCategory::Developer => tr_pick(lang, "Developer", "Lập trình"),
     }
 }
 
 /// Human-readable localized label for [`OptimizationRisk`].
 pub fn format_optimization_risk_label(risk: OptimizationRisk, lang: Language) -> &'static str {
-    match (risk, lang) {
-        (OptimizationRisk::Safe, Language::En) => "Safe",
-        (OptimizationRisk::Safe, Language::Vi) => "An toàn",
-        (OptimizationRisk::Moderate, Language::En) => "Moderate",
-        (OptimizationRisk::Moderate, Language::Vi) => "Trung bình",
-        (OptimizationRisk::Caution, Language::En) => "Caution",
-        (OptimizationRisk::Caution, Language::Vi) => "Thận trọng",
+    match risk {
+        OptimizationRisk::Safe => tr_pick(lang, "Safe", "An toàn"),
+        OptimizationRisk::Moderate => tr_pick(lang, "Moderate", "Trung bình"),
+        OptimizationRisk::Caution => tr_pick(lang, "Caution", "Thận trọng"),
     }
 }
 
@@ -1098,10 +1065,7 @@ pub(crate) fn render_filter_and_sort_strip(
 
     let max_w = area.width as usize;
     let arrow = if sort.desc { "↓" } else { "↑" };
-    let sort_word = match lang {
-        Language::En => "Sort",
-        Language::Vi => "Sắp xếp",
-    };
+    let sort_word = tr(lang, "key.sort");
     let use_full_sort = max_w >= 54 || (filters.is_empty() && max_w >= 34);
     let sort_pill = if use_full_sort {
         format!(" [{}] {sort_word}: {} ", sort.cycle_key, sort.sort_label)
@@ -1236,10 +1200,7 @@ pub(crate) fn render_sort_options_strip(
     }
 
     let arrow = if desc { "↓" } else { "↑" };
-    let sort_word = match lang {
-        Language::En => "Sort",
-        Language::Vi => "Sắp xếp",
-    };
+    let sort_word = tr(lang, "key.sort");
     let prefix = format!("[{cycle_key}] {sort_word}: ");
     let prefix_w = display_width(&prefix);
     let dir_pill = format!(" [O] {arrow} ");
@@ -1308,6 +1269,75 @@ pub(crate) fn render_sort_options_strip(
         palette,
         action_areas_out,
     );
+}
+
+/// Computes the visible `[start, end)` row window for a 1-line-per-row `List` or `Table`
+/// so only `end - start <= viewport_height` rows are materialized on each draw.
+pub fn compute_viewport_window(
+    selected: Option<usize>,
+    prev_offset: usize,
+    viewport_height: usize,
+    total_rows: usize,
+) -> (usize, usize) {
+    if total_rows == 0 || viewport_height == 0 {
+        return (0, 0);
+    }
+    let max_offset = total_rows.saturating_sub(viewport_height);
+    let mut offset = prev_offset.min(max_offset);
+    if let Some(sel) = selected {
+        let sel = sel.min(total_rows - 1);
+        if sel < offset {
+            offset = sel;
+        } else if sel >= offset.saturating_add(viewport_height) {
+            offset = sel.saturating_add(1).saturating_sub(viewport_height);
+        }
+    }
+    let end = offset.saturating_add(viewport_height).min(total_rows);
+    (offset, end)
+}
+
+/// Renders a windowed `List` containing only `end - start` materialized rows while preserving
+/// logical selection and scroll offset on `persisted_state`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_windowed_list<'a>(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    items: Vec<ListItem<'a>>,
+    start: usize,
+    selected: Option<usize>,
+    persisted_state: &mut ListState,
+    highlight_style: Style,
+    highlight_symbol: &'a str,
+) {
+    let mut render_state = ListState::default();
+    let rel_sel = selected.and_then(|s| s.checked_sub(start).filter(|&r| r < items.len()));
+    render_state.select(rel_sel);
+    let list = List::new(items)
+        .highlight_style(highlight_style)
+        .highlight_symbol(highlight_symbol);
+    frame.render_stateful_widget(list, area, &mut render_state);
+    *persisted_state.offset_mut() = start;
+    persisted_state.select(selected);
+}
+
+/// Renders a windowed `Table` containing only `end - start` materialized rows while preserving
+/// logical selection and scroll offset on `persisted_state`.
+pub fn render_windowed_table<'a>(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    table: Table<'a>,
+    materialized_row_count: usize,
+    start: usize,
+    selected: Option<usize>,
+    persisted_state: &mut TableState,
+) {
+    let mut render_state = TableState::default();
+    let rel_sel =
+        selected.and_then(|s| s.checked_sub(start).filter(|&r| r < materialized_row_count));
+    render_state.select(rel_sel);
+    frame.render_stateful_widget(table, area, &mut render_state);
+    *persisted_state.offset_mut() = start;
+    persisted_state.select(selected);
 }
 
 #[cfg(test)]

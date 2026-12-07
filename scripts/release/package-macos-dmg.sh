@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -ne 6 ]]; then
-  echo "Usage: $0 <tag> <target> <gui_bin> <cli_bin> <icns_path> <out_dir>" >&2
+if [[ $# -lt 6 || $# -gt 7 ]]; then
+  echo "Usage: $0 <tag> <target> <gui_bin> <cli_bin> <icns_path> <out_dir> [helper_bin]" >&2
   exit 2
 fi
 
@@ -12,6 +12,7 @@ GUI_BIN="$3"
 CLI_BIN="$4"
 ICNS_PATH="$5"
 OUT_DIR="$6"
+HELPER_BIN="${7:-${HELPER_BIN:-}}"
 
 for required_file in "$GUI_BIN" "$CLI_BIN" "$ICNS_PATH"; do
   if [[ ! -f "$required_file" ]]; then
@@ -19,6 +20,10 @@ for required_file in "$GUI_BIN" "$CLI_BIN" "$ICNS_PATH"; do
     exit 1
   fi
 done
+if [[ -n "$HELPER_BIN" && ! -f "$HELPER_BIN" ]]; then
+  echo "error: helper binary not found: $HELPER_BIN" >&2
+  exit 1
+fi
 
 mkdir -p "$OUT_DIR"
 
@@ -47,11 +52,18 @@ trap cleanup EXIT
 APP_DIR="$WORK_DIR/Broomie.app"
 MACOS_DIR="$APP_DIR/Contents/MacOS"
 RESOURCES_DIR="$APP_DIR/Contents/Resources"
+LAUNCH_SERVICES_DIR="$APP_DIR/Contents/Library/LaunchServices"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 cp "$GUI_BIN" "$MACOS_DIR/broomie-gui"
 cp "$CLI_BIN" "$MACOS_DIR/broomie"
 chmod +x "$MACOS_DIR/broomie-gui" "$MACOS_DIR/broomie"
+if [[ -n "$HELPER_BIN" ]]; then
+  mkdir -p "$LAUNCH_SERVICES_DIR"
+  cp "$HELPER_BIN" "$LAUNCH_SERVICES_DIR/dev.broomie.helper"
+  cp "$HELPER_BIN" "$MACOS_DIR/broomie-helper"
+  chmod +x "$LAUNCH_SERVICES_DIR/dev.broomie.helper" "$MACOS_DIR/broomie-helper"
+fi
 cp "$ICNS_PATH" "$RESOURCES_DIR/Broomie.icns"
 
 cat > "$APP_DIR/Contents/Info.plist" <<EOF
@@ -130,6 +142,12 @@ if [[ -n "${APPLE_CERTIFICATE_BASE64:-}" && -n "${APPLE_CERTIFICATE_PASSWORD:-}"
     security list-keychains -d user -s "$KEYCHAIN_PATH"
   fi
 
+  if [[ -f "$LAUNCH_SERVICES_DIR/dev.broomie.helper" ]]; then
+    codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$LAUNCH_SERVICES_DIR/dev.broomie.helper"
+  fi
+  if [[ -f "$MACOS_DIR/broomie-helper" ]]; then
+    codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$MACOS_DIR/broomie-helper"
+  fi
   codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$MACOS_DIR/broomie"
   codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$MACOS_DIR/broomie-gui"
   codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP_DIR"
@@ -160,6 +178,12 @@ if [[ -n "${APPLE_CERTIFICATE_BASE64:-}" && -n "${APPLE_CERTIFICATE_PASSWORD:-}"
   fi
 else
   echo "info: Apple signing secrets unset; applying ad-hoc codesign to Broomie.app."
+  if [[ -f "$LAUNCH_SERVICES_DIR/dev.broomie.helper" ]]; then
+    codesign --force --sign - "$LAUNCH_SERVICES_DIR/dev.broomie.helper"
+  fi
+  if [[ -f "$MACOS_DIR/broomie-helper" ]]; then
+    codesign --force --sign - "$MACOS_DIR/broomie-helper"
+  fi
   codesign --force --sign - "$MACOS_DIR/broomie"
   codesign --force --sign - "$MACOS_DIR/broomie-gui"
   codesign --force --deep --sign - "$APP_DIR"

@@ -6,6 +6,10 @@ cli-e2e = { max-threads = 2 }
 [profile.default]
 fail-fast = true
 
+[[profile.default.overrides]]
+filter = "package(broomie-monitor) & binary(v12_usage_perf)"
+threads-required = "num-cpus"
+
 [profile.ci]
 fail-fast = false
 # Terminate any single hung test after 180s (3 * 60s) so CI prints the exact
@@ -17,3 +21,7 @@ final-status-level = "slow"
 [[profile.ci.overrides]]
 filter = "package(broomie-cli) & (binary(cli_integration) | binary(challenger_cli_probes))"
 test-group = "cli-e2e"
+
+[[profile.ci.overrides]]
+filter = "package(broomie-monitor) & binary(v12_usage_perf)"
+threads-required = "num-cpus"

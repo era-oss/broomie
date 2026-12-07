@@ -7,9 +7,9 @@ os = ["linux", "macos", "windows"]
 process_names = ["claude", "claude-code", "claude-desktop", "Claude"]
 
 [[targets]]
-label = "Claude Code Debug Logs, Telemetry & Scratch Caches"
+label = "Claude Code Telemetry & Scratch Caches"
+# Note: ~/.claude/debug is governed by ai.agent_storage (7-day age gate).
 paths = [
-  "~/.claude/debug",
   "~/.claude/shell-snapshots",
   "~/.claude/statsig",
   "~/.claude/telemetry",

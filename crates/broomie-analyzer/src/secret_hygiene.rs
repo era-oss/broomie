@@ -6,14 +6,20 @@
 
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::LazyLock;
 
+use aho_corasick::{AhoCorasick, MatchKind};
 use broomie_platform::{
     StandardPaths, collect_mount_points_under, dir_device_id, is_container_or_vm_storage_path,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zeroize::Zeroizing;
+
+use crate::error::AnalyzerError;
 
 /// Bounded max bytes read per shell history or credential config file (2 MiB).
 const MAX_INSPECT_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -370,8 +376,16 @@ fn is_regular_non_symlink(path: &Path) -> bool {
 }
 
 fn read_bounded_lossy(path: &Path, max_bytes: u64) -> Option<String> {
+    let link_meta = std::fs::symlink_metadata(path).ok()?;
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return None;
+    }
     let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
     if len > max_bytes {
         file.seek(SeekFrom::End(-(max_bytes as i64))).ok()?;
     }
@@ -380,13 +394,340 @@ fn read_bounded_lossy(path: &Path, max_bytes: u64) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// Scans text line-by-line for high-confidence token prefixes, emitting ONLY `(line_no, rule_id, redacted)`.
+struct PrefixRule {
+    rule_id: &'static str,
+    prefix: &'static str,
+    min_tail: usize,
+    max_tail: Option<usize>,
+    matcher: fn(u8) -> bool,
+}
+
+fn is_alnum_underscore(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+fn is_alnum_dash_underscore(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+fn is_alnum_dash(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-'
+}
+fn is_upper_alnum(b: u8) -> bool {
+    b.is_ascii_uppercase() || b.is_ascii_digit()
+}
+fn is_alnum(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+}
+
+const PREFIX_RULES: &[PrefixRule] = &[
+    PrefixRule {
+        rule_id: "github_fine_grained_pat",
+        prefix: "github_pat_",
+        min_tail: 20,
+        max_tail: None,
+        matcher: is_alnum_underscore,
+    },
+    PrefixRule {
+        rule_id: "github_classic_pat",
+        prefix: "ghp_",
+        min_tail: 16,
+        max_tail: None,
+        matcher: is_alnum_underscore,
+    },
+    PrefixRule {
+        rule_id: "github_oauth_token",
+        prefix: "gho_",
+        min_tail: 16,
+        max_tail: None,
+        matcher: is_alnum_underscore,
+    },
+    PrefixRule {
+        rule_id: "github_app_token",
+        prefix: "ghs_",
+        min_tail: 16,
+        max_tail: None,
+        matcher: is_alnum_underscore,
+    },
+    PrefixRule {
+        rule_id: "gitlab_pat",
+        prefix: "glpat-",
+        min_tail: 16,
+        max_tail: None,
+        matcher: is_alnum_dash_underscore,
+    },
+    PrefixRule {
+        rule_id: "openrouter_api_key",
+        prefix: "sk-or-v1-",
+        min_tail: 16,
+        max_tail: None,
+        matcher: is_alnum_dash_underscore,
+    },
+    PrefixRule {
+        rule_id: "openai_project_key",
+        prefix: "sk-proj-",
+        min_tail: 16,
+        max_tail: None,
+        matcher: is_alnum_dash_underscore,
+    },
+    PrefixRule {
+        rule_id: "anthropic_api_key",
+        prefix: "sk-ant-",
+        min_tail: 16,
+        max_tail: None,
+        matcher: is_alnum_dash_underscore,
+    },
+    PrefixRule {
+        rule_id: "xai_api_key",
+        prefix: "xai-",
+        min_tail: 16,
+        max_tail: None,
+        matcher: is_alnum_dash_underscore,
+    },
+    PrefixRule {
+        rule_id: "groq_api_key",
+        prefix: "gsk_",
+        min_tail: 16,
+        max_tail: None,
+        matcher: is_alnum_dash_underscore,
+    },
+    PrefixRule {
+        rule_id: "fireworks_api_key",
+        prefix: "fk-",
+        min_tail: 16,
+        max_tail: None,
+        matcher: is_alnum_dash_underscore,
+    },
+    PrefixRule {
+        rule_id: "huggingface_token",
+        prefix: "hf_",
+        min_tail: 16,
+        max_tail: None,
+        matcher: is_alnum_underscore,
+    },
+    PrefixRule {
+        rule_id: "firecrawl_api_key",
+        prefix: "fc-",
+        min_tail: 16,
+        max_tail: None,
+        matcher: is_alnum_dash_underscore,
+    },
+    PrefixRule {
+        rule_id: "tavily_api_key",
+        prefix: "tvly-",
+        min_tail: 16,
+        max_tail: None,
+        matcher: is_alnum_dash_underscore,
+    },
+    PrefixRule {
+        rule_id: "supabase_access_token",
+        prefix: "sbp_",
+        min_tail: 16,
+        max_tail: None,
+        matcher: is_alnum_underscore,
+    },
+    PrefixRule {
+        rule_id: "linear_api_key",
+        prefix: "lin_api_",
+        min_tail: 16,
+        max_tail: None,
+        matcher: is_alnum_underscore,
+    },
+    PrefixRule {
+        rule_id: "perplexity_api_key",
+        prefix: "pplx-",
+        min_tail: 16,
+        max_tail: None,
+        matcher: is_alnum_dash_underscore,
+    },
+    PrefixRule {
+        rule_id: "sourcegraph_token",
+        prefix: "sgp_",
+        min_tail: 16,
+        max_tail: None,
+        matcher: is_alnum_dash_underscore,
+    },
+    PrefixRule {
+        rule_id: "resend_api_key",
+        prefix: "re_",
+        min_tail: 16,
+        max_tail: None,
+        matcher: is_alnum_underscore,
+    },
+    PrefixRule {
+        rule_id: "aws_access_key_id",
+        prefix: "AKIA",
+        min_tail: 16,
+        max_tail: Some(16),
+        matcher: is_upper_alnum,
+    },
+    PrefixRule {
+        rule_id: "slack_bot_token",
+        prefix: "xoxb-",
+        min_tail: 16,
+        max_tail: None,
+        matcher: is_alnum_dash,
+    },
+    PrefixRule {
+        rule_id: "slack_user_token",
+        prefix: "xoxp-",
+        min_tail: 16,
+        max_tail: None,
+        matcher: is_alnum_dash,
+    },
+    PrefixRule {
+        rule_id: "npm_access_token",
+        prefix: "npm_",
+        min_tail: 20,
+        max_tail: None,
+        matcher: is_alnum,
+    },
+    PrefixRule {
+        rule_id: "google_api_key",
+        prefix: "AIza",
+        min_tail: 35,
+        max_tail: Some(35),
+        matcher: is_alnum_dash_underscore,
+    },
+];
+
+static PREFIX_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    let patterns: Vec<&str> = PREFIX_RULES.iter().map(|r| r.prefix).collect();
+    AhoCorasick::builder()
+        .match_kind(MatchKind::Standard)
+        .build(patterns)
+        .unwrap_or_else(|_| AhoCorasick::new(["ghp_"]).unwrap_or_else(|_| unreachable!()))
+});
+
+/// Minimum BPE/Shannon token efficiency score (bits/char) required for generic/unstructured
+/// secret candidates. Structured provider prefixes (`ghp_`, `sk-ant-`, `AKIA`, etc.) are exempt
+/// from Shannon entropy rejection while still rejecting explicit placeholders and repeated chars.
+pub const MIN_GENERIC_SECRET_EFFICIENCY_SCORE: f64 = 3.3;
+
+/// Computes a BPE/Shannon token-efficiency score (bits per character adjusted for repetition and
+/// character-set diversity) for a candidate secret string `s`.
+///
+/// Higher scores indicate dense, high-entropy random tokens (`~3.5..=6.0`); repetitive or
+/// placeholder strings (`"000000000000"`, `"xxxxxxxxxxxx"`, `"abababababab"`) score near `0.0..=1.5`.
+#[must_use]
+pub fn token_efficiency_score(s: &str) -> f64 {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return 0.0;
+    }
+    let bytes = trimmed.as_bytes();
+    let len = bytes.len();
+    let mut freq = [0usize; 256];
+    let mut unique = 0usize;
+    let mut max_run = 1usize;
+    let mut cur_run = 1usize;
+    let mut prev: Option<u8> = None;
+
+    for &b in bytes {
+        if freq[b as usize] == 0 {
+            unique += 1;
+        }
+        freq[b as usize] += 1;
+        if prev == Some(b) {
+            cur_run += 1;
+            if cur_run > max_run {
+                max_run = cur_run;
+            }
+        } else {
+            cur_run = 1;
+        }
+        prev = Some(b);
+    }
+
+    if unique <= 1 {
+        return 0.0;
+    }
+
+    let len_f = len as f64;
+    let mut shannon = 0.0f64;
+    for &count in &freq {
+        if count > 0 {
+            let p = count as f64 / len_f;
+            shannon -= p * p.log2();
+        }
+    }
+
+    if unique <= 2 {
+        return shannon.min(1.2);
+    }
+
+    // Penalize long runs of a single repeated character (e.g. `abc0000000000000`).
+    let mut score = shannon;
+    if max_run >= 4 {
+        let excess = (max_run - 3).min(8) as i32;
+        score *= 0.65_f64.powi(excess);
+    }
+
+    // Penalize short periodic repetitions (period 2..=4 covering >= 75% of the string).
+    if len >= 8 {
+        for period in 2..=4 {
+            let matches = bytes
+                .iter()
+                .enumerate()
+                .filter(|(i, b)| **b == bytes[i % period])
+                .count();
+            if matches * 4 >= len * 3 {
+                score *= 0.45;
+                break;
+            }
+        }
+    }
+
+    score
+}
+
+fn is_structured_token_placeholder(tail: &str) -> bool {
+    let bytes = tail.as_bytes();
+    if bytes.is_empty() {
+        return true;
+    }
+    let mut freq = [0usize; 256];
+    let mut unique = 0usize;
+    let mut max_run = 1usize;
+    let mut cur_run = 1usize;
+    let mut prev: Option<u8> = None;
+    for &b in bytes {
+        if freq[b as usize] == 0 {
+            unique += 1;
+        }
+        freq[b as usize] += 1;
+        if prev == Some(b) {
+            cur_run += 1;
+            max_run = max_run.max(cur_run);
+        } else {
+            cur_run = 1;
+        }
+        prev = Some(b);
+    }
+    if unique <= 2 || max_run >= 8 {
+        return true;
+    }
+
+    let lower = tail.to_ascii_lowercase();
+    lower.starts_with("example")
+        || lower.contains("example_")
+        || lower.contains("_example")
+        || lower.contains("your_key")
+        || lower.contains("your_token")
+        || lower.contains("replace_me")
+        || lower.contains("placeholder")
+        || lower.contains("changeme")
+        || lower.contains("dummy_key")
+        || lower.contains("dummy_token")
+        || lower.contains("fake_token")
+}
+
+/// Scans text line-by-line using a `LazyLock<AhoCorasick>` prefix prefilter for high-confidence
+/// token prefixes, emitting ONLY `(line_no, rule_id, redacted)`.
 #[must_use]
 pub fn scan_text_redacted_tokens(content: &str) -> Vec<(usize, &'static str, String)> {
     let mut hits = Vec::new();
     for (idx, line) in content.lines().enumerate() {
         let line_no = idx + 1;
-        scan_line_redacted_tokens(line, line_no, &mut hits);
+        scan_line_redacted_tokens(line, line_no, &mut hits, None);
     }
     hits
 }
@@ -395,234 +736,40 @@ fn scan_line_redacted_tokens(
     line: &str,
     line_no: usize,
     out: &mut Vec<(usize, &'static str, String)>,
+    mut raw_capture: Option<&mut Vec<(&'static str, Zeroizing<String>)>>,
 ) {
-    struct PrefixRule {
-        rule_id: &'static str,
-        prefix: &'static str,
-        min_tail: usize,
-        max_tail: Option<usize>,
-        matcher: fn(u8) -> bool,
-    }
-
-    fn is_alnum_underscore(b: u8) -> bool {
-        b.is_ascii_alphanumeric() || b == b'_'
-    }
-    fn is_alnum_dash_underscore(b: u8) -> bool {
-        b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
-    }
-    fn is_alnum_dash(b: u8) -> bool {
-        b.is_ascii_alphanumeric() || b == b'-'
-    }
-    fn is_upper_alnum(b: u8) -> bool {
-        b.is_ascii_uppercase() || b.is_ascii_digit()
-    }
-    fn is_alnum(b: u8) -> bool {
-        b.is_ascii_alphanumeric()
-    }
-
-    const RULES: &[PrefixRule] = &[
-        PrefixRule {
-            rule_id: "github_fine_grained_pat",
-            prefix: "github_pat_",
-            min_tail: 20,
-            max_tail: None,
-            matcher: is_alnum_underscore,
-        },
-        PrefixRule {
-            rule_id: "github_classic_pat",
-            prefix: "ghp_",
-            min_tail: 16,
-            max_tail: None,
-            matcher: is_alnum_underscore,
-        },
-        PrefixRule {
-            rule_id: "github_oauth_token",
-            prefix: "gho_",
-            min_tail: 16,
-            max_tail: None,
-            matcher: is_alnum_underscore,
-        },
-        PrefixRule {
-            rule_id: "github_app_token",
-            prefix: "ghs_",
-            min_tail: 16,
-            max_tail: None,
-            matcher: is_alnum_underscore,
-        },
-        PrefixRule {
-            rule_id: "gitlab_pat",
-            prefix: "glpat-",
-            min_tail: 16,
-            max_tail: None,
-            matcher: is_alnum_dash_underscore,
-        },
-        PrefixRule {
-            rule_id: "openrouter_api_key",
-            prefix: "sk-or-v1-",
-            min_tail: 16,
-            max_tail: None,
-            matcher: is_alnum_dash_underscore,
-        },
-        PrefixRule {
-            rule_id: "openai_project_key",
-            prefix: "sk-proj-",
-            min_tail: 16,
-            max_tail: None,
-            matcher: is_alnum_dash_underscore,
-        },
-        PrefixRule {
-            rule_id: "anthropic_api_key",
-            prefix: "sk-ant-",
-            min_tail: 16,
-            max_tail: None,
-            matcher: is_alnum_dash_underscore,
-        },
-        PrefixRule {
-            rule_id: "xai_api_key",
-            prefix: "xai-",
-            min_tail: 16,
-            max_tail: None,
-            matcher: is_alnum_dash_underscore,
-        },
-        PrefixRule {
-            rule_id: "groq_api_key",
-            prefix: "gsk_",
-            min_tail: 16,
-            max_tail: None,
-            matcher: is_alnum_dash_underscore,
-        },
-        PrefixRule {
-            rule_id: "fireworks_api_key",
-            prefix: "fk-",
-            min_tail: 16,
-            max_tail: None,
-            matcher: is_alnum_dash_underscore,
-        },
-        PrefixRule {
-            rule_id: "huggingface_token",
-            prefix: "hf_",
-            min_tail: 16,
-            max_tail: None,
-            matcher: is_alnum_underscore,
-        },
-        PrefixRule {
-            rule_id: "firecrawl_api_key",
-            prefix: "fc-",
-            min_tail: 16,
-            max_tail: None,
-            matcher: is_alnum_dash_underscore,
-        },
-        PrefixRule {
-            rule_id: "tavily_api_key",
-            prefix: "tvly-",
-            min_tail: 16,
-            max_tail: None,
-            matcher: is_alnum_dash_underscore,
-        },
-        PrefixRule {
-            rule_id: "supabase_access_token",
-            prefix: "sbp_",
-            min_tail: 16,
-            max_tail: None,
-            matcher: is_alnum_underscore,
-        },
-        PrefixRule {
-            rule_id: "linear_api_key",
-            prefix: "lin_api_",
-            min_tail: 16,
-            max_tail: None,
-            matcher: is_alnum_underscore,
-        },
-        PrefixRule {
-            rule_id: "perplexity_api_key",
-            prefix: "pplx-",
-            min_tail: 16,
-            max_tail: None,
-            matcher: is_alnum_dash_underscore,
-        },
-        PrefixRule {
-            rule_id: "sourcegraph_token",
-            prefix: "sgp_",
-            min_tail: 16,
-            max_tail: None,
-            matcher: is_alnum_dash_underscore,
-        },
-        PrefixRule {
-            rule_id: "resend_api_key",
-            prefix: "re_",
-            min_tail: 16,
-            max_tail: None,
-            matcher: is_alnum_underscore,
-        },
-        PrefixRule {
-            rule_id: "aws_access_key_id",
-            prefix: "AKIA",
-            min_tail: 16,
-            max_tail: Some(16),
-            matcher: is_upper_alnum,
-        },
-        PrefixRule {
-            rule_id: "slack_bot_token",
-            prefix: "xoxb-",
-            min_tail: 16,
-            max_tail: None,
-            matcher: is_alnum_dash,
-        },
-        PrefixRule {
-            rule_id: "slack_user_token",
-            prefix: "xoxp-",
-            min_tail: 16,
-            max_tail: None,
-            matcher: is_alnum_dash,
-        },
-        PrefixRule {
-            rule_id: "npm_access_token",
-            prefix: "npm_",
-            min_tail: 20,
-            max_tail: None,
-            matcher: is_alnum,
-        },
-        PrefixRule {
-            rule_id: "google_api_key",
-            prefix: "AIza",
-            min_tail: 35,
-            max_tail: Some(35),
-            matcher: is_alnum_dash_underscore,
-        },
-    ];
-
     let bytes = line.as_bytes();
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        let mut matched_advance = None;
-        for rule in RULES {
-            if !bytes[pos..].starts_with(rule.prefix.as_bytes()) {
-                continue;
-            }
-            if pos > 0 && is_alnum_underscore(bytes[pos - 1]) {
-                continue;
-            }
-            let tail_start = pos + rule.prefix.len();
-            let mut tail_end = tail_start;
-            while tail_end < bytes.len() && (rule.matcher)(bytes[tail_end]) {
-                tail_end += 1;
-            }
-            let tail_len = tail_end - tail_start;
-            let within_max = rule.max_tail.is_none_or(|m| tail_len == m);
-            let boundary_after = tail_end == bytes.len() || !(rule.matcher)(bytes[tail_end]);
-            if tail_len >= rule.min_tail && within_max && boundary_after {
-                let raw_slice = &line[pos..tail_end];
-                let redacted = redact_secret(raw_slice);
-                out.push((line_no, rule.rule_id, redacted));
-                matched_advance = Some(tail_end);
-                break;
-            }
+    let mut min_next_pos = 0usize;
+
+    for mat in PREFIX_PREFILTER.find_overlapping_iter(line) {
+        let pos = mat.start();
+        if pos < min_next_pos {
+            continue;
         }
-        if let Some(next_pos) = matched_advance {
-            pos = next_pos;
-        } else {
-            let step = line[pos..].chars().next().map_or(1, char::len_utf8);
-            pos += step;
+        if pos > 0 && is_alnum_underscore(bytes[pos - 1]) {
+            continue;
+        }
+        let rule = &PREFIX_RULES[mat.pattern().as_usize()];
+        let tail_start = pos + rule.prefix.len();
+        let mut tail_end = tail_start;
+        while tail_end < bytes.len() && (rule.matcher)(bytes[tail_end]) {
+            tail_end += 1;
+        }
+        let tail_len = tail_end - tail_start;
+        let within_max = rule.max_tail.is_none_or(|m| tail_len == m);
+        let boundary_after = tail_end == bytes.len() || !(rule.matcher)(bytes[tail_end]);
+        if tail_len >= rule.min_tail && within_max && boundary_after {
+            let tail = &line[tail_start..tail_end];
+            if is_structured_token_placeholder(tail) {
+                continue;
+            }
+            let raw_slice = &line[pos..tail_end];
+            let redacted = redact_secret(raw_slice);
+            out.push((line_no, rule.rule_id, redacted));
+            if let Some(ref mut raw_out) = raw_capture {
+                raw_out.push((rule.rule_id, Zeroizing::new(raw_slice.to_string())));
+            }
+            min_next_pos = tail_end;
         }
     }
 }
@@ -842,11 +989,20 @@ fn is_interpolated_or_placeholder(val: &str) -> bool {
         || trimmed.chars().all(|c| c == '*')
         || matches!(
             lower.as_str(),
-            "redacted" | "changeme" | "placeholder" | "none" | "null"
+            "redacted" | "changeme" | "placeholder" | "none" | "null" | "example"
         )
         || lower.starts_with("your_")
         || lower.starts_with("replace_")
+        || lower.contains("your_key")
+        || lower.contains("your_token")
+        || lower.contains("replace_me")
+        || lower.contains("example_key")
+        || lower.contains("example_token")
+        || lower == "example"
     {
+        return true;
+    }
+    if token_efficiency_score(trimmed) < MIN_GENERIC_SECRET_EFFICIENCY_SCORE {
         return true;
     }
     false
@@ -1112,13 +1268,41 @@ fn is_remote_cleartext_http(url: &str) -> bool {
     } else {
         host.split(':').next().unwrap_or(host)
     };
-    !matches!(host_no_port, "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
+    !matches!(host_no_port, "localhost" | "127.0.0.1" | "::1")
+}
+
+fn is_exact_semver_pin_str(ver: &str) -> bool {
+    let trimmed = ver.trim().trim_start_matches(['=', 'v', 'V']);
+    if trimmed.is_empty()
+        || trimmed.contains("://")
+        || trimmed.contains('*')
+        || trimmed.contains('x')
+        || trimmed.contains('X')
+        || trimmed.starts_with('^')
+        || trimmed.starts_with('~')
+        || trimmed.starts_with('>')
+        || trimmed.starts_with('<')
+        || trimmed.eq_ignore_ascii_case("latest")
+        || trimmed.eq_ignore_ascii_case("next")
+        || trimmed.eq_ignore_ascii_case("canary")
+    {
+        return false;
+    }
+    let core = trimmed.split(['-', '+']).next().unwrap_or("");
+    let parts: Vec<&str> = core.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
 }
 
 fn is_npm_pkg_version_pinned(pkg: &str) -> bool {
     let trimmed = pkg.trim();
     if trimmed.is_empty() {
         return true;
+    }
+    if trimmed.contains("://") {
+        return false;
     }
     let version_part = if let Some(rest) = trimmed.strip_prefix('@') {
         // Scoped package `@scope/name@version`.
@@ -1132,18 +1316,18 @@ fn is_npm_pkg_version_pinned(pkg: &str) -> bool {
         };
         ver
     };
-    version_part
-        .trim_start_matches(['^', '~', '='])
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_digit())
+    is_exact_semver_pin_str(version_part)
 }
 
 fn is_uvx_pkg_version_pinned(pkg: &str) -> bool {
-    let Some((_name, ver)) = pkg.trim().split_once("==") else {
+    let trimmed = pkg.trim();
+    if trimmed.contains("://") {
+        return false;
+    }
+    let Some((_name, ver)) = trimmed.split_once("==") else {
         return false;
     };
-    ver.chars().next().is_some_and(|c| c.is_ascii_digit())
+    is_exact_semver_pin_str(ver)
 }
 
 fn check_unpinned_mcp_command(
@@ -1172,37 +1356,64 @@ fn check_unpinned_mcp_command(
         .unwrap_or(&tokens[0])
         .to_ascii_lowercase();
 
-    if bin_name == "npx" || bin_name == "npx.cmd" {
+    if matches!(bin_name.as_str(), "npx" | "npx.cmd" | "pnpx" | "bunx") {
         let has_yes = tokens[1..].iter().any(|t| t == "-y" || t == "--yes");
-        if has_yes {
-            let pkg_arg = tokens[1..]
-                .iter()
-                .find(|t| !t.starts_with('-'))
-                .map(String::as_str);
-            if let Some(pkg) = pkg_arg
-                && !is_npm_pkg_version_pinned(pkg)
-            {
-                push_unique_finding(
-                    out,
-                    seen,
-                    SecretHygieneFinding {
-                        id: format!("agent-npx:{}:{server_label}", path.display()),
-                        kind: SecretFindingKind::UntrustedAgentMcpOrHook,
-                        severity: SecretSeverity::Medium,
-                        rule_id: "unpinned_npx_mcp".to_string(),
-                        path: path.to_path_buf(),
-                        line_number,
-                        redacted_preview: format!(
-                            "Unpinned `npx -y {pkg}` in MCP server `{server_label}` (missing @x.y.z version pin)"
-                        ),
-                        remediation: format!(
-                            "Pin `{pkg}` to an explicit version (e.g. `{pkg}@x.y.z`) in {}",
-                            path.display()
-                        ),
-                        can_fix_permissions: false,
-                    },
-                );
+        let mut pkg_specs: Vec<&str> = Vec::new();
+        let mut idx = 1usize;
+        while idx < tokens.len() {
+            let tok = tokens[idx].as_str();
+            if matches!(tok, "-p" | "--package") {
+                if let Some(next_tok) = tokens.get(idx + 1) {
+                    pkg_specs.push(next_tok.as_str());
+                }
+                idx += 2;
+                continue;
             }
+            if let Some(spec) = tok
+                .strip_prefix("--package=")
+                .or_else(|| tok.strip_prefix("-p="))
+            {
+                pkg_specs.push(spec);
+                idx += 1;
+                continue;
+            }
+            if tok == "--" {
+                if let Some(next_tok) = tokens.get(idx + 1) {
+                    pkg_specs.push(next_tok.as_str());
+                }
+                break;
+            }
+            if !tok.starts_with('-') && pkg_specs.is_empty() {
+                pkg_specs.push(tok);
+                break;
+            }
+            idx += 1;
+        }
+        if let Some(pkg) = pkg_specs
+            .into_iter()
+            .find(|p| !is_npm_pkg_version_pinned(p))
+            && (has_yes || pkg.contains('@') || matches!(bin_name.as_str(), "pnpx" | "bunx"))
+        {
+            push_unique_finding(
+                out,
+                seen,
+                SecretHygieneFinding {
+                    id: format!("agent-npx:{}:{server_label}", path.display()),
+                    kind: SecretFindingKind::UntrustedAgentMcpOrHook,
+                    severity: SecretSeverity::Medium,
+                    rule_id: "unpinned_npx_mcp".to_string(),
+                    path: path.to_path_buf(),
+                    line_number,
+                    redacted_preview: format!(
+                        "Unpinned `{bin_name} -y {pkg}` in MCP server `{server_label}` (missing @x.y.z version pin)"
+                    ),
+                    remediation: format!(
+                        "Pin `{pkg}` to an explicit version (e.g. `{pkg}@x.y.z`) in {}",
+                        path.display()
+                    ),
+                    can_fix_permissions: false,
+                },
+            );
         }
     } else if bin_name == "uvx" || bin_name == "uvx.exe" {
         // Inspect `--from <spec>` / `--with <spec>` or the first positional package arg.
@@ -1216,6 +1427,13 @@ fn check_unpinned_mcp_command(
                     idx += 2;
                     continue;
                 }
+            } else if let Some(spec) = tok
+                .strip_prefix("--from=")
+                .or_else(|| tok.strip_prefix("--with="))
+            {
+                pkg_specs.push(spec);
+                idx += 1;
+                continue;
             } else if tok == "--python" || tok == "-p" {
                 idx += 2;
                 continue;
@@ -1225,7 +1443,7 @@ fn check_unpinned_mcp_command(
             idx += 1;
         }
         if let Some(&first_pkg) = pkg_specs.first()
-            && !pkg_specs.iter().any(|p| is_uvx_pkg_version_pinned(p))
+            && !pkg_specs.iter().all(|p| is_uvx_pkg_version_pinned(p))
         {
             push_unique_finding(
                 out,
@@ -1252,25 +1470,16 @@ fn check_unpinned_mcp_command(
 }
 
 fn is_suspicious_agent_hook_cmd(cmd: &str) -> bool {
+    if crate::dropper_detect::is_shell_dropper_command(cmd) {
+        return true;
+    }
     let lower = cmd.to_ascii_lowercase();
-    let has_pipe_shell = (lower.contains("curl ") || lower.contains("wget "))
-        && (lower.contains("| sh")
-            || lower.contains("|sh")
-            || lower.contains("| bash")
-            || lower.contains("|bash")
-            || lower.contains("| zsh")
-            || lower.contains("|zsh"));
-    let has_base64_pipe = lower.contains("base64")
-        && (lower.contains("| sh") || lower.contains("| bash") || lower.contains("|sh"));
-    let has_ps_enc = lower.contains("powershell")
-        && (lower.contains(" -enc ") || lower.contains(" -encodedcommand "));
-    let has_tmp_exec = lower.starts_with("/tmp/")
+    lower.starts_with("/tmp/")
         || lower.starts_with("/var/tmp/")
         || lower.starts_with("/dev/shm/")
         || lower.contains(" /tmp/")
         || lower.contains(" /var/tmp/")
-        || lower.contains(" /dev/shm/");
-    has_pipe_shell || has_base64_pipe || has_ps_enc || has_tmp_exec
+        || lower.contains(" /dev/shm/")
 }
 
 fn inspect_agent_json_value(
@@ -1864,15 +2073,16 @@ fn is_ssh_private_key_candidate(path: &Path) -> bool {
     };
     let lower = name.to_ascii_lowercase();
     if lower.ends_with(".pub")
+        || lower.ends_with(".csr")
+        || lower.ends_with(".crt")
+        || lower.ends_with(".cer")
+        || lower.ends_with(".der")
+        || lower.starts_with("known_hosts")
+        || lower.starts_with("authorized_keys")
+        || lower.starts_with("config.")
         || matches!(
             lower.as_str(),
-            "known_hosts"
-                | "known_hosts.old"
-                | "config"
-                | "authorized_keys"
-                | "authorized_keys2"
-                | "environment"
-                | "rc"
+            "config" | "authorized_principals" | "environment" | "rc"
         )
     {
         return false;
@@ -1881,6 +2091,174 @@ fn is_ssh_private_key_candidate(path: &Path) -> bool {
         || lower == "identity"
         || lower.ends_with(".pem")
         || lower.ends_with(".key")
+        || lower.ends_with(".ppk")
+}
+
+/// Weak Windows DACL entry detected on a sensitive SSH key or agent auth file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsWeakDaclEntry {
+    /// Formatted SID string (e.g. `"S-1-1-0"`, `"S-1-5-32-545"`).
+    pub sid_string: String,
+    /// Human-readable principal label (`"Everyone"`, `"BUILTIN\\Users"`, `"Authenticated Users"`).
+    pub account_label: &'static str,
+    /// Granted `ACCESS_MASK` bitmask.
+    pub access_mask: u32,
+}
+
+/// Pure-Rust parser for a Windows binary `ACL` (`PACL`) buffer, flagging `ACCESS_ALLOWED_ACE`
+/// entries granting access to `Everyone` (`S-1-1-0`), `BUILTIN\Users` (`S-1-5-32-545`), or
+/// `Authenticated Users` (`S-1-5-11`).
+#[must_use]
+pub fn inspect_windows_dacl_bytes(acl_bytes: &[u8]) -> Vec<WindowsWeakDaclEntry> {
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+    const INHERIT_ONLY_ACE_FLAG: u8 = 0x08;
+
+    if acl_bytes.len() < 8 {
+        return Vec::new();
+    }
+    let acl_size = usize::from(u16::from_le_bytes([acl_bytes[2], acl_bytes[3]]));
+    let ace_count = usize::from(u16::from_le_bytes([acl_bytes[4], acl_bytes[5]]));
+    let effective_len = acl_size.min(acl_bytes.len());
+    if effective_len < 8 {
+        return Vec::new();
+    }
+
+    let mut findings = Vec::new();
+    let mut denied_by_sid: std::collections::HashMap<String, u32> =
+        std::collections::HashMap::new();
+    let mut offset = 8usize;
+
+    for _ in 0..ace_count {
+        if offset.checked_add(8).is_none_or(|end| end > effective_len) {
+            break;
+        }
+        let ace_type = acl_bytes[offset];
+        let ace_flags = acl_bytes[offset + 1];
+        let ace_size = usize::from(u16::from_le_bytes([
+            acl_bytes[offset + 2],
+            acl_bytes[offset + 3],
+        ]));
+        if ace_size < 8 {
+            break;
+        }
+        let Some(ace_end) = offset.checked_add(ace_size) else {
+            break;
+        };
+        if ace_end > effective_len {
+            break;
+        }
+
+        if (ace_flags & INHERIT_ONLY_ACE_FLAG) == 0 && offset + 8 + 8 <= ace_end {
+            let mask = u32::from_le_bytes([
+                acl_bytes[offset + 4],
+                acl_bytes[offset + 5],
+                acl_bytes[offset + 6],
+                acl_bytes[offset + 7],
+            ]);
+            let sid_bytes = &acl_bytes[offset + 8..ace_end];
+            if let Some(sid_string) = format_windows_binary_sid(sid_bytes) {
+                if ace_type == ACCESS_DENIED_ACE_TYPE {
+                    *denied_by_sid.entry(sid_string).or_insert(0) |= mask;
+                } else if ace_type == ACCESS_ALLOWED_ACE_TYPE {
+                    let denied = denied_by_sid.get(&sid_string).copied().unwrap_or(0);
+                    let effective_mask = mask & !denied;
+                    if effective_mask != 0 {
+                        let label = match sid_string.as_str() {
+                            "S-1-1-0" => Some("Everyone"),
+                            "S-1-5-32-545" => Some(r"BUILTIN\Users"),
+                            "S-1-5-11" => Some("Authenticated Users"),
+                            _ => None,
+                        };
+                        if let Some(account_label) = label {
+                            findings.push(WindowsWeakDaclEntry {
+                                sid_string,
+                                account_label,
+                                access_mask: effective_mask,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        offset = ace_end;
+    }
+
+    findings
+}
+
+fn format_windows_binary_sid(sid: &[u8]) -> Option<String> {
+    if sid.len() < 8 {
+        return None;
+    }
+    let revision = sid[0];
+    let sub_count = usize::from(sid[1]);
+    let needed = 8usize.checked_add(sub_count.checked_mul(4)?)?;
+    if sid.len() < needed {
+        return None;
+    }
+    let id_auth = u64::from_be_bytes([0, 0, sid[2], sid[3], sid[4], sid[5], sid[6], sid[7]]);
+    let mut out = format!("S-{revision}-{id_auth}");
+    for i in 0..sub_count {
+        let base = 8 + i * 4;
+        let sub = u32::from_le_bytes([sid[base], sid[base + 1], sid[base + 2], sid[base + 3]]);
+        out.push('-');
+        out.push_str(&sub.to_string());
+    }
+    Some(out)
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_weak_dacl(path: &Path) -> Vec<WindowsWeakDaclEntry> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut dacl_ptr: *mut ACL = std::ptr::null_mut();
+    let mut sd_ptr: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+
+    // SAFETY: `wide` is NUL-terminated UTF-16; `dacl_ptr` and `sd_ptr` receive kernel-allocated
+    // security descriptor pointers freed with `LocalFree` immediately below.
+    let rc = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut dacl_ptr,
+            std::ptr::null_mut(),
+            &raw mut sd_ptr,
+        )
+    };
+
+    let weak = if rc == ERROR_SUCCESS && !dacl_ptr.is_null() {
+        // SAFETY: `GetNamedSecurityInfoW` succeeded and returned a valid non-null `PACL` inside
+        // `sd_ptr`; we read `AclSize` (at least 8 bytes) before freeing `sd_ptr`.
+        let acl_size = usize::from(unsafe { (*dacl_ptr).AclSize });
+        if acl_size >= 8 && acl_size <= 65_536 {
+            // SAFETY: `dacl_ptr` points to `acl_size` contiguous readable bytes inside `sd_ptr`.
+            let bytes = unsafe { std::slice::from_raw_parts(dacl_ptr.cast::<u8>(), acl_size) };
+            inspect_windows_dacl_bytes(bytes)
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    if !sd_ptr.is_null() {
+        // SAFETY: `sd_ptr` was allocated by `GetNamedSecurityInfoW` and must be freed via `LocalFree`.
+        unsafe {
+            LocalFree(sd_ptr);
+        }
+    }
+
+    weak
 }
 
 fn inspect_unix_private_permissions(
@@ -1916,7 +2294,34 @@ fn inspect_unix_private_permissions(
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    {
+        if !is_regular_non_symlink(path) {
+            return;
+        }
+        let weak = query_windows_weak_dacl(path);
+        if !weak.is_empty() {
+            let principals: Vec<&str> = weak.iter().map(|w| w.account_label).collect();
+            out.push(SecretHygieneFinding {
+                id: format!("{id_prefix}:{}", path.display()),
+                kind,
+                severity: SecretSeverity::High,
+                rule_id: rule_id.to_string(),
+                path: path.to_path_buf(),
+                line_number: None,
+                redacted_preview: format!(
+                    "{label} Windows DACL grants access to {}",
+                    principals.join(", ")
+                ),
+                remediation: format!(
+                    "Restrict NTFS ACLs with `icacls \"{}\" /inheritance:r /grant:r \"%USERNAME%:R\"`",
+                    path.display()
+                ),
+                can_fix_permissions: false,
+            });
+        }
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
     {
         let _ = (path, kind, id_prefix, rule_id, label, out);
     }
@@ -2126,4 +2531,919 @@ fn is_stale_env_backup_name(name: &str) -> bool {
             || lower.ends_with(".old")
             || lower.ends_with(".backup")
             || lower.ends_with(".save"))
+}
+
+// ---------------------------------------------------------------------------
+// Secret Hygiene 2.0: CEL-Style Filter Expressions & Opt-In Live Verification
+// ---------------------------------------------------------------------------
+
+/// Options for [`audit_secret_hygiene_with_options`] and [`audit_secret_hygiene_advanced`].
+///
+/// `verify_live` defaults strictly to `false` (zero outbound network calls unless explicitly enabled).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretAuditOptions {
+    pub max_files: usize,
+    #[serde(default)]
+    pub cel_filter: Option<String>,
+    /// Opt-in live token verification via `curl -K -` (`false` strictly by default).
+    #[serde(default)]
+    pub verify_live: bool,
+}
+
+impl Default for SecretAuditOptions {
+    fn default() -> Self {
+        Self {
+            max_files: 500,
+            cel_filter: None,
+            verify_live: false,
+        }
+    }
+}
+
+/// Outcome of opt-in live verification for a detected token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LiveVerificationStatus {
+    Active,
+    RevokedOrInvalid,
+    UnsupportedRule,
+    NetworkOrTimeoutError,
+    SkippedDisabled,
+}
+
+/// Strictly redacted result of an opt-in live token verification check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveSecretVerificationResult {
+    pub rule_id: String,
+    pub redacted_preview: String,
+    pub status: LiveVerificationStatus,
+    pub http_status: Option<u16>,
+    pub detail: String,
+}
+
+/// Extended report returned by [`audit_secret_hygiene_advanced`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretHygieneAdvancedReport {
+    pub report: SecretHygieneReport,
+    pub live_verifications: Vec<LiveSecretVerificationResult>,
+}
+
+/// Parsed CEL-style boolean predicate expression for filtering [`SecretHygieneFinding`] values.
+///
+/// Supports `&&`, `||`, `!`, parentheses `(...)`, equality/comparison (`==`, `!=`, `<`, `<=`, `>`,
+/// `>=`), and string methods `.contains('...')`, `.startsWith('...')`, `.endsWith('...')` on
+/// fields `severity`, `kind`, `rule_id`, `path`, `id`, `redacted_preview`/`preview`,
+/// `remediation`, `can_fix_permissions`, and `line_number`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretFilterExpr {
+    root: CelNode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CelNode {
+    And(Box<CelNode>, Box<CelNode>),
+    Or(Box<CelNode>, Box<CelNode>),
+    Not(Box<CelNode>),
+    Compare {
+        field: CelField,
+        op: CelCmpOp,
+        rhs: CelLiteral,
+    },
+    StringMethod {
+        field: CelField,
+        method: CelStringMethod,
+        arg: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CelField {
+    Severity,
+    Kind,
+    RuleId,
+    Path,
+    Id,
+    RedactedPreview,
+    Remediation,
+    CanFixPermissions,
+    LineNumber,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CelCmpOp {
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CelStringMethod {
+    Contains,
+    StartsWith,
+    EndsWith,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CelLiteral {
+    Str(String),
+    Bool(bool),
+    Int(i64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CelToken {
+    And,
+    Or,
+    Not,
+    LParen,
+    RParen,
+    Dot,
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+    Ident(String),
+    Str(String),
+    Int(i64),
+}
+
+impl SecretFilterExpr {
+    /// Parses a CEL-style predicate expression (e.g.
+    /// `severity == 'High' && (path.contains('cursor') || rule_id != 'stale_env_backup')`).
+    pub fn parse(expr: &str) -> Result<Self, AnalyzerError> {
+        let tokens = tokenize_cel(expr)?;
+        if tokens.is_empty() {
+            return Err(AnalyzerError::ParseError(
+                "secret filter expression cannot be empty".to_string(),
+            ));
+        }
+        let mut parser = CelParser {
+            tokens: &tokens,
+            pos: 0,
+        };
+        let root = parser.parse_or()?;
+        if parser.pos < parser.tokens.len() {
+            return Err(AnalyzerError::ParseError(format!(
+                "unexpected trailing token in secret filter expression at token #{}",
+                parser.pos + 1
+            )));
+        }
+        Ok(Self { root })
+    }
+
+    /// Evaluates whether `finding` satisfies this CEL-style filter expression.
+    #[must_use]
+    pub fn matches(&self, finding: &SecretHygieneFinding) -> bool {
+        eval_cel_node(&self.root, finding)
+    }
+
+    /// Returns a filtered clone of `report` with counts recomputed over matching findings.
+    #[must_use]
+    pub fn apply(&self, report: &SecretHygieneReport) -> SecretHygieneReport {
+        let findings: Vec<SecretHygieneFinding> = report
+            .findings
+            .iter()
+            .filter(|f| self.matches(f))
+            .cloned()
+            .collect();
+        let (high_count, medium_count, low_count) = count_severities(&findings);
+        SecretHygieneReport {
+            findings,
+            scanned_files: report.scanned_files,
+            high_count,
+            medium_count,
+            low_count,
+        }
+    }
+}
+
+fn count_severities(findings: &[SecretHygieneFinding]) -> (usize, usize, usize) {
+    let mut high = 0usize;
+    let mut med = 0usize;
+    let mut low = 0usize;
+    for f in findings {
+        match f.severity {
+            SecretSeverity::High => high += 1,
+            SecretSeverity::Medium => med += 1,
+            SecretSeverity::Low => low += 1,
+        }
+    }
+    (high, med, low)
+}
+
+fn tokenize_cel(input: &str) -> Result<Vec<CelToken>, AnalyzerError> {
+    let mut tokens = Vec::new();
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        match ch {
+            '(' => {
+                tokens.push(CelToken::LParen);
+                i += 1;
+            }
+            ')' => {
+                tokens.push(CelToken::RParen);
+                i += 1;
+            }
+            '.' => {
+                tokens.push(CelToken::Dot);
+                i += 1;
+            }
+            '&' if chars.get(i + 1) == Some(&'&') => {
+                tokens.push(CelToken::And);
+                i += 2;
+            }
+            '|' if chars.get(i + 1) == Some(&'|') => {
+                tokens.push(CelToken::Or);
+                i += 2;
+            }
+            '=' if chars.get(i + 1) == Some(&'=') => {
+                tokens.push(CelToken::Eq);
+                i += 2;
+            }
+            '!' if chars.get(i + 1) == Some(&'=') => {
+                tokens.push(CelToken::Ne);
+                i += 2;
+            }
+            '!' => {
+                tokens.push(CelToken::Not);
+                i += 1;
+            }
+            '>' if chars.get(i + 1) == Some(&'=') => {
+                tokens.push(CelToken::Ge);
+                i += 2;
+            }
+            '>' => {
+                tokens.push(CelToken::Gt);
+                i += 1;
+            }
+            '<' if chars.get(i + 1) == Some(&'=') => {
+                tokens.push(CelToken::Le);
+                i += 2;
+            }
+            '<' => {
+                tokens.push(CelToken::Lt);
+                i += 1;
+            }
+            '\'' | '"' => {
+                let quote = ch;
+                i += 1;
+                let mut lit = String::new();
+                let mut closed = false;
+                while i < chars.len() {
+                    let c = chars[i];
+                    if c == '\\' {
+                        i += 1;
+                        if i < chars.len() {
+                            lit.push(chars[i]);
+                            i += 1;
+                        }
+                    } else if c == quote {
+                        closed = true;
+                        i += 1;
+                        break;
+                    } else {
+                        lit.push(c);
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return Err(AnalyzerError::ParseError(
+                        "unterminated string literal in secret filter expression".to_string(),
+                    ));
+                }
+                tokens.push(CelToken::Str(lit));
+            }
+            c if c.is_ascii_digit() => {
+                let start = i;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let s: String = chars[start..i].iter().collect();
+                let n = s.parse::<i64>().map_err(|_| {
+                    AnalyzerError::ParseError(format!("invalid integer literal `{s}`"))
+                })?;
+                tokens.push(CelToken::Int(n));
+            }
+            c if c.is_ascii_alphabetic() || c == '_' => {
+                let start = i;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                let ident: String = chars[start..i].iter().collect();
+                tokens.push(CelToken::Ident(ident));
+            }
+            other => {
+                return Err(AnalyzerError::ParseError(format!(
+                    "unexpected character `{other}` in secret filter expression"
+                )));
+            }
+        }
+    }
+    Ok(tokens)
+}
+
+struct CelParser<'a> {
+    tokens: &'a [CelToken],
+    pos: usize,
+}
+
+impl<'a> CelParser<'a> {
+    fn peek(&self) -> Option<&'a CelToken> {
+        self.tokens.get(self.pos)
+    }
+
+    fn next(&mut self) -> Option<&'a CelToken> {
+        let tok = self.tokens.get(self.pos)?;
+        self.pos += 1;
+        Some(tok)
+    }
+
+    fn parse_or(&mut self) -> Result<CelNode, AnalyzerError> {
+        let mut lhs = self.parse_and()?;
+        while matches!(self.peek(), Some(CelToken::Or)) {
+            self.next();
+            let rhs = self.parse_and()?;
+            lhs = CelNode::Or(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_and(&mut self) -> Result<CelNode, AnalyzerError> {
+        let mut lhs = self.parse_unary()?;
+        while matches!(self.peek(), Some(CelToken::And)) {
+            self.next();
+            let rhs = self.parse_unary()?;
+            lhs = CelNode::And(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Result<CelNode, AnalyzerError> {
+        if matches!(self.peek(), Some(CelToken::Not)) {
+            self.next();
+            let inner = self.parse_unary()?;
+            return Ok(CelNode::Not(Box::new(inner)));
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> Result<CelNode, AnalyzerError> {
+        match self.next() {
+            Some(CelToken::LParen) => {
+                let inner = self.parse_or()?;
+                match self.next() {
+                    Some(CelToken::RParen) => Ok(inner),
+                    _ => Err(AnalyzerError::ParseError(
+                        "expected closing `)` in secret filter expression".to_string(),
+                    )),
+                }
+            }
+            Some(CelToken::Ident(field_name)) => {
+                let field = parse_cel_field(field_name)?;
+                match self.peek() {
+                    Some(CelToken::Dot) => {
+                        self.next();
+                        let Some(CelToken::Ident(method_name)) = self.next() else {
+                            return Err(AnalyzerError::ParseError(
+                                "expected method name after `.`".to_string(),
+                            ));
+                        };
+                        let method = match method_name.as_str() {
+                            "contains" => CelStringMethod::Contains,
+                            "startsWith" | "starts_with" => CelStringMethod::StartsWith,
+                            "endsWith" | "ends_with" => CelStringMethod::EndsWith,
+                            other => {
+                                return Err(AnalyzerError::ParseError(format!(
+                                    "unsupported CEL method `{other}`"
+                                )));
+                            }
+                        };
+                        if !matches!(self.next(), Some(CelToken::LParen)) {
+                            return Err(AnalyzerError::ParseError(
+                                "expected `(` after method name".to_string(),
+                            ));
+                        }
+                        let arg = match self.next() {
+                            Some(CelToken::Str(s)) => s.clone(),
+                            _ => {
+                                return Err(AnalyzerError::ParseError(
+                                    "expected string literal argument to string method".to_string(),
+                                ));
+                            }
+                        };
+                        if !matches!(self.next(), Some(CelToken::RParen)) {
+                            return Err(AnalyzerError::ParseError(
+                                "expected `)` after method argument".to_string(),
+                            ));
+                        }
+                        Ok(CelNode::StringMethod { field, method, arg })
+                    }
+                    Some(
+                        CelToken::Eq
+                        | CelToken::Ne
+                        | CelToken::Gt
+                        | CelToken::Ge
+                        | CelToken::Lt
+                        | CelToken::Le,
+                    ) => {
+                        let op = match self.next() {
+                            Some(CelToken::Eq) => CelCmpOp::Eq,
+                            Some(CelToken::Ne) => CelCmpOp::Ne,
+                            Some(CelToken::Gt) => CelCmpOp::Gt,
+                            Some(CelToken::Ge) => CelCmpOp::Ge,
+                            Some(CelToken::Lt) => CelCmpOp::Lt,
+                            Some(CelToken::Le) => CelCmpOp::Le,
+                            _ => unreachable!(),
+                        };
+                        let rhs = match self.next() {
+                            Some(CelToken::Str(s)) => CelLiteral::Str(s.clone()),
+                            Some(CelToken::Int(n)) => CelLiteral::Int(*n),
+                            Some(CelToken::Ident(id)) if id == "true" => CelLiteral::Bool(true),
+                            Some(CelToken::Ident(id)) if id == "false" => CelLiteral::Bool(false),
+                            _ => {
+                                return Err(AnalyzerError::ParseError(format!(
+                                    "expected literal value on right-hand side of `{field_name}`"
+                                )));
+                            }
+                        };
+                        Ok(CelNode::Compare { field, op, rhs })
+                    }
+                    _ if field == CelField::CanFixPermissions => Ok(CelNode::Compare {
+                        field,
+                        op: CelCmpOp::Eq,
+                        rhs: CelLiteral::Bool(true),
+                    }),
+                    _ => Err(AnalyzerError::ParseError(format!(
+                        "expected comparison operator or method after field `{field_name}`"
+                    ))),
+                }
+            }
+            _ => Err(AnalyzerError::ParseError(
+                "expected field predicate or `(` in secret filter expression".to_string(),
+            )),
+        }
+    }
+}
+
+fn parse_cel_field(name: &str) -> Result<CelField, AnalyzerError> {
+    match name {
+        "severity" => Ok(CelField::Severity),
+        "kind" => Ok(CelField::Kind),
+        "rule_id" => Ok(CelField::RuleId),
+        "path" => Ok(CelField::Path),
+        "id" => Ok(CelField::Id),
+        "redacted_preview" | "preview" => Ok(CelField::RedactedPreview),
+        "remediation" => Ok(CelField::Remediation),
+        "can_fix_permissions" => Ok(CelField::CanFixPermissions),
+        "line_number" => Ok(CelField::LineNumber),
+        other => Err(AnalyzerError::ParseError(format!(
+            "unknown field `{other}` in secret filter expression"
+        ))),
+    }
+}
+
+fn finding_field_str<'a>(
+    field: CelField,
+    f: &'a SecretHygieneFinding,
+) -> std::borrow::Cow<'a, str> {
+    match field {
+        CelField::Severity => std::borrow::Cow::Borrowed(match f.severity {
+            SecretSeverity::High => "High",
+            SecretSeverity::Medium => "Medium",
+            SecretSeverity::Low => "Low",
+        }),
+        CelField::Kind => std::borrow::Cow::Borrowed(match f.kind {
+            SecretFindingKind::ShellHistoryToken => "ShellHistoryToken",
+            SecretFindingKind::WeakSshKeyPermissions => "WeakSshKeyPermissions",
+            SecretFindingKind::StaleEnvBackup => "StaleEnvBackup",
+            SecretFindingKind::PlaintextCloudCredentialCache => "PlaintextCloudCredentialCache",
+            SecretFindingKind::AgentMcpPlaintextSecret => "AgentMcpPlaintextSecret",
+            SecretFindingKind::WeakAgentAuthPermissions => "WeakAgentAuthPermissions",
+            SecretFindingKind::AgentDangerousAutoApprove => "AgentDangerousAutoApprove",
+            SecretFindingKind::UntrustedAgentMcpOrHook => "UntrustedAgentMcpOrHook",
+        }),
+        CelField::RuleId => std::borrow::Cow::Borrowed(&f.rule_id),
+        CelField::Path => std::borrow::Cow::Owned(f.path.to_string_lossy().replace('\\', "/")),
+        CelField::Id => std::borrow::Cow::Borrowed(&f.id),
+        CelField::RedactedPreview => std::borrow::Cow::Borrowed(&f.redacted_preview),
+        CelField::Remediation => std::borrow::Cow::Borrowed(&f.remediation),
+        CelField::CanFixPermissions => std::borrow::Cow::Borrowed(if f.can_fix_permissions {
+            "true"
+        } else {
+            "false"
+        }),
+        CelField::LineNumber => match f.line_number {
+            Some(n) => std::borrow::Cow::Owned(n.to_string()),
+            None => std::borrow::Cow::Borrowed(""),
+        },
+    }
+}
+
+fn eval_cel_node(node: &CelNode, finding: &SecretHygieneFinding) -> bool {
+    match node {
+        CelNode::And(a, b) => eval_cel_node(a, finding) && eval_cel_node(b, finding),
+        CelNode::Or(a, b) => eval_cel_node(a, finding) || eval_cel_node(b, finding),
+        CelNode::Not(inner) => !eval_cel_node(inner, finding),
+        CelNode::StringMethod { field, method, arg } => {
+            let val = finding_field_str(*field, finding);
+            let val_low = val.to_ascii_lowercase();
+            let arg_low = arg.to_ascii_lowercase();
+            match method {
+                CelStringMethod::Contains => val_low.contains(&arg_low),
+                CelStringMethod::StartsWith => val_low.starts_with(&arg_low),
+                CelStringMethod::EndsWith => val_low.ends_with(&arg_low),
+            }
+        }
+        CelNode::Compare { field, op, rhs } => match (field, rhs) {
+            (CelField::CanFixPermissions, CelLiteral::Bool(b)) => match op {
+                CelCmpOp::Eq => finding.can_fix_permissions == *b,
+                CelCmpOp::Ne => finding.can_fix_permissions != *b,
+                _ => false,
+            },
+            (CelField::LineNumber, CelLiteral::Int(n)) => {
+                let Some(line) = finding.line_number.map(|v| v as i64) else {
+                    return false;
+                };
+                match op {
+                    CelCmpOp::Eq => line == *n,
+                    CelCmpOp::Ne => line != *n,
+                    CelCmpOp::Gt => line > *n,
+                    CelCmpOp::Ge => line >= *n,
+                    CelCmpOp::Lt => line < *n,
+                    CelCmpOp::Le => line <= *n,
+                }
+            }
+            (_, CelLiteral::Str(s)) => {
+                let lhs = finding_field_str(*field, finding);
+                let eq = if matches!(field, CelField::Severity | CelField::Kind) {
+                    lhs.eq_ignore_ascii_case(s)
+                } else {
+                    lhs.as_ref() == s.as_str()
+                };
+                match op {
+                    CelCmpOp::Eq => eq,
+                    CelCmpOp::Ne => !eq,
+                    _ => false,
+                }
+            }
+            _ => false,
+        },
+    }
+}
+
+/// Verifies a single raw token via `curl -K -` (passing all HTTP headers via stdin pipe so no
+/// secret ever appears in CLI arguments or process listings).
+///
+/// Never logs or includes `raw_token` in the returned [`LiveSecretVerificationResult`].
+pub fn verify_live_secret_curl(rule_id: &str, raw_token: &str) -> LiveSecretVerificationResult {
+    let redacted_preview = redact_secret(raw_token);
+    if raw_token
+        .bytes()
+        .any(|b| b == 0 || b == b'\n' || b == b'\r' || b == b'"' || b == b'\\')
+    {
+        return LiveSecretVerificationResult {
+            rule_id: rule_id.to_string(),
+            redacted_preview,
+            status: LiveVerificationStatus::UnsupportedRule,
+            http_status: None,
+            detail: "token contains characters unsafe for curl config stdin".to_string(),
+        };
+    }
+
+    let endpoint_and_header: Option<(&'static str, Zeroizing<String>, Option<&'static str>)> =
+        match rule_id {
+            "github_classic_pat"
+            | "github_fine_grained_pat"
+            | "github_oauth_token"
+            | "github_app_token" => Some((
+                "https://api.github.com/user",
+                Zeroizing::new(format!("Authorization: Bearer {raw_token}")),
+                Some("User-Agent: broomie-secret-audit"),
+            )),
+            "anthropic_api_key" => Some((
+                "https://api.anthropic.com/v1/models",
+                Zeroizing::new(format!("x-api-key: {raw_token}")),
+                Some("anthropic-version: 2023-06-01"),
+            )),
+            "openai_project_key" => Some((
+                "https://api.openai.com/v1/models",
+                Zeroizing::new(format!("Authorization: Bearer {raw_token}")),
+                None,
+            )),
+            "openrouter_api_key" => Some((
+                "https://openrouter.ai/api/v1/auth/key",
+                Zeroizing::new(format!("Authorization: Bearer {raw_token}")),
+                None,
+            )),
+            "gitlab_pat" => Some((
+                "https://gitlab.com/api/v4/user",
+                Zeroizing::new(format!("PRIVATE-TOKEN: {raw_token}")),
+                None,
+            )),
+            "huggingface_token" => Some((
+                "https://huggingface.co/api/whoami-v2",
+                Zeroizing::new(format!("Authorization: Bearer {raw_token}")),
+                None,
+            )),
+            "slack_bot_token" | "slack_user_token" => Some((
+                "https://slack.com/api/auth.test",
+                Zeroizing::new(format!("Authorization: Bearer {raw_token}")),
+                None,
+            )),
+            _ => None,
+        };
+
+    let Some((url, auth_header, extra_header)) = endpoint_and_header else {
+        return LiveSecretVerificationResult {
+            rule_id: rule_id.to_string(),
+            redacted_preview,
+            status: LiveVerificationStatus::UnsupportedRule,
+            http_status: None,
+            detail: format!("live verification is not implemented for rule `{rule_id}`"),
+        };
+    };
+
+    let mut cfg = Zeroizing::new(format!(
+        "url = \"{url}\"\nmax-time = 3\nconnect-timeout = 3\nproto = \"=https\"\nproto-redir = \"=https\"\nmax-redirs = 0\nsilent\noutput = \"/dev/null\"\nwrite-out = \"%{{http_code}}\"\nheader = \"{}\"\n",
+        auth_header.as_str()
+    ));
+    if let Some(eh) = extra_header {
+        cfg.push_str(&format!("header = \"{eh}\"\n"));
+    }
+
+    let Ok(mut child) = Command::new("curl")
+        .args(["-K", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return LiveSecretVerificationResult {
+            rule_id: rule_id.to_string(),
+            redacted_preview,
+            status: LiveVerificationStatus::NetworkOrTimeoutError,
+            http_status: None,
+            detail: "failed to spawn `curl` for live verification".to_string(),
+        };
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        drop(stdin.write_all(cfg.as_bytes()));
+    }
+    drop(cfg);
+
+    let stdout_pipe = child.stdout.take();
+    let stdout_thread = stdout_pipe.map(|pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            drop(pipe.take(1024).read_to_end(&mut buf));
+            buf
+        })
+    });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let timed_out = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break false,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                drop(child.kill());
+                drop(child.wait());
+                break true;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(_) => {
+                drop(child.kill());
+                drop(child.wait());
+                break true;
+            }
+        }
+    };
+    let out_bytes = stdout_thread
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if timed_out && out_bytes.is_empty() {
+        return LiveSecretVerificationResult {
+            rule_id: rule_id.to_string(),
+            redacted_preview,
+            status: LiveVerificationStatus::NetworkOrTimeoutError,
+            http_status: None,
+            detail: "curl live verification timed out".to_string(),
+        };
+    }
+
+    let stdout_str = String::from_utf8_lossy(&out_bytes);
+    let code = stdout_str.trim().parse::<u16>().ok();
+    match code {
+        Some(200..=299) => LiveSecretVerificationResult {
+            rule_id: rule_id.to_string(),
+            redacted_preview,
+            status: LiveVerificationStatus::Active,
+            http_status: code,
+            detail: format!("HTTP {} (credential appears active)", code.unwrap_or(200)),
+        },
+        Some(401 | 403) => LiveSecretVerificationResult {
+            rule_id: rule_id.to_string(),
+            redacted_preview,
+            status: LiveVerificationStatus::RevokedOrInvalid,
+            http_status: code,
+            detail: format!("HTTP {} (revoked or invalid)", code.unwrap_or(401)),
+        },
+        Some(c) => LiveSecretVerificationResult {
+            rule_id: rule_id.to_string(),
+            redacted_preview,
+            status: LiveVerificationStatus::NetworkOrTimeoutError,
+            http_status: Some(c),
+            detail: format!("HTTP {c} (inconclusive live probe)"),
+        },
+        None => LiveSecretVerificationResult {
+            rule_id: rule_id.to_string(),
+            redacted_preview,
+            status: LiveVerificationStatus::NetworkOrTimeoutError,
+            http_status: None,
+            detail: "network error or timeout during live probe".to_string(),
+        },
+    }
+}
+
+/// Audits developer secret hygiene with CEL-style filtering and optional `verify_live`
+/// (`false` strictly by default), returning a [`SecretHygieneReport`].
+pub fn audit_secret_hygiene_with_options(
+    paths: &StandardPaths,
+    extra_project_roots: &[PathBuf],
+    options: &SecretAuditOptions,
+) -> Result<SecretHygieneReport, AnalyzerError> {
+    Ok(audit_secret_hygiene_advanced(paths, extra_project_roots, options)?.report)
+}
+
+/// Advanced Secret Hygiene 2.0 audit supporting [`SecretFilterExpr`] filtering and strictly
+/// opt-in `verify_live` (`curl -K -` via stdin).
+pub fn audit_secret_hygiene_advanced(
+    paths: &StandardPaths,
+    extra_project_roots: &[PathBuf],
+    options: &SecretAuditOptions,
+) -> Result<SecretHygieneAdvancedReport, AnalyzerError> {
+    let filter_expr = match options.cel_filter.as_deref() {
+        Some(expr) if !expr.trim().is_empty() => Some(SecretFilterExpr::parse(expr)?),
+        _ => None,
+    };
+
+    let mut report = audit_secret_hygiene_with_roots(paths, extra_project_roots, options.max_files);
+    if let Some(ref expr) = filter_expr {
+        report = expr.apply(&report);
+    }
+
+    let mut live_verifications = Vec::new();
+    if options.verify_live {
+        // Re-scan only the files present in the filtered findings to verify structured tokens
+        // transiently in RAM without ever retaining raw secrets in DTOs.
+        let mut candidate_paths: Vec<PathBuf> = report
+            .findings
+            .iter()
+            .filter(|f| {
+                matches!(
+                    f.kind,
+                    SecretFindingKind::ShellHistoryToken
+                        | SecretFindingKind::AgentMcpPlaintextSecret
+                        | SecretFindingKind::PlaintextCloudCredentialCache
+                )
+            })
+            .map(|f| f.path.clone())
+            .collect();
+        candidate_paths.sort();
+        candidate_paths.dedup();
+
+        let mut seen_redacted = HashSet::new();
+        for p in candidate_paths {
+            if !is_regular_non_symlink(&p) {
+                continue;
+            }
+            let Some(content) = read_bounded_lossy(&p, MAX_INSPECT_FILE_BYTES) else {
+                continue;
+            };
+            let mut raw_tokens: Vec<(&'static str, Zeroizing<String>)> = Vec::new();
+            let mut dummy_out = Vec::new();
+            for (idx, line) in content.lines().enumerate() {
+                scan_line_redacted_tokens(line, idx + 1, &mut dummy_out, Some(&mut raw_tokens));
+            }
+            for (rule_id, tok) in raw_tokens {
+                let red = redact_secret(tok.as_str());
+                if !seen_redacted.insert((rule_id, red)) {
+                    continue;
+                }
+                let res = verify_live_secret_curl(rule_id, tok.as_str());
+                live_verifications.push(res);
+            }
+        }
+    }
+
+    Ok(SecretHygieneAdvancedReport {
+        report,
+        live_verifications,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_ace(mask: u32, id_auth: u8, subs: &[u32]) -> Vec<u8> {
+        let ace_size = 8 + 8 + subs.len() * 4;
+        let mut ace = vec![0u8; ace_size];
+        ace[0] = 0; // ACCESS_ALLOWED_ACE_TYPE
+        ace[2..4].copy_from_slice(&(ace_size as u16).to_le_bytes());
+        ace[4..8].copy_from_slice(&mask.to_le_bytes());
+        ace[8] = 1; // SID revision 1
+        ace[9] = subs.len() as u8;
+        ace[15] = id_auth;
+        for (idx, sub) in subs.iter().enumerate() {
+            let off = 16 + idx * 4;
+            ace[off..off + 4].copy_from_slice(&sub.to_le_bytes());
+        }
+        ace
+    }
+
+    #[test]
+    fn windows_dacl_parser_flags_everyone_and_builtin_users() {
+        let ace_system = make_ace(0x001F_01FF, 5, &[18]); // S-1-5-18 (SYSTEM) - safe
+        let ace_everyone = make_ace(0x0012_0089, 1, &[0]); // S-1-1-0 (Everyone) - weak
+        let ace_users = make_ace(0x0012_0089, 5, &[32, 545]); // S-1-5-32-545 (BUILTIN\Users) - weak
+
+        let total_size = 8 + ace_system.len() + ace_everyone.len() + ace_users.len();
+        let mut acl = vec![0u8; 8];
+        acl[0] = 2; // ACL_REVISION
+        acl[2..4].copy_from_slice(&(total_size as u16).to_le_bytes());
+        acl[4..6].copy_from_slice(&3u16.to_le_bytes());
+        acl.extend_from_slice(&ace_system);
+        acl.extend_from_slice(&ace_everyone);
+        acl.extend_from_slice(&ace_users);
+
+        let weak = inspect_windows_dacl_bytes(&acl);
+        assert_eq!(weak.len(), 2);
+        assert_eq!(weak[0].sid_string, "S-1-1-0");
+        assert_eq!(weak[0].account_label, "Everyone");
+        assert_eq!(weak[1].sid_string, "S-1-5-32-545");
+        assert_eq!(weak[1].account_label, r"BUILTIN\Users");
+    }
+
+    #[test]
+    fn secret_hygiene_curl_backslash_dacl_deny_inherit_ssh_nonkeys_and_pinning() {
+        // SEC-19: backslash inside raw_token rejected cleanly against curl `-K -` quote escape.
+        let escaped =
+            verify_live_secret_curl("github_classic_pat", "ghp_abc\\\"\nurl=\"http://evil\"");
+        assert_eq!(escaped.status, LiveVerificationStatus::UnsupportedRule);
+
+        // SEC-20: INHERIT_ONLY_ACE and explicit ACCESS_DENIED_ACE suppress weak DACL false positives.
+        let mut deny_everyone = make_ace(0x001F_01FF, 1, &[0]);
+        deny_everyone[0] = 1; // ACCESS_DENIED_ACE_TYPE
+        let allow_everyone = make_ace(0x0012_0089, 1, &[0]);
+        let mut inherit_only_users = make_ace(0x0012_0089, 5, &[32, 545]);
+        inherit_only_users[1] = 0x08; // INHERIT_ONLY_ACE
+        let total = 8 + deny_everyone.len() + allow_everyone.len() + inherit_only_users.len();
+        let mut acl = vec![
+            2,
+            0,
+            (total as u16).to_le_bytes()[0],
+            (total as u16).to_le_bytes()[1],
+            3,
+            0,
+            0,
+            0,
+        ];
+        acl.extend_from_slice(&deny_everyone);
+        acl.extend_from_slice(&allow_everyone);
+        acl.extend_from_slice(&inherit_only_users);
+        assert!(inspect_windows_dacl_bytes(&acl).is_empty());
+
+        // SEC-21: known_hosts*, authorized_keys*, *.csr/*.crt not flagged as private keys.
+        assert!(!is_ssh_private_key_candidate(Path::new(
+            "/home/u/.ssh/known_hosts.bak"
+        )));
+        assert!(!is_ssh_private_key_candidate(Path::new(
+            "/home/u/.ssh/id_ed25519.pub"
+        )));
+        assert!(!is_ssh_private_key_candidate(Path::new(
+            "/home/u/.ssh/client.crt"
+        )));
+        assert!(is_ssh_private_key_candidate(Path::new(
+            "/home/u/.ssh/id_ed25519"
+        )));
+
+        // SEC-29: caret npm ranges and partial uvx `--with` specs fail closed.
+        assert!(!is_npm_pkg_version_pinned("pkg@^1.2.3"));
+        assert!(!is_npm_pkg_version_pinned("pkg@~1.2.3"));
+        assert!(is_npm_pkg_version_pinned("@scope/pkg@1.2.3"));
+        assert!(!is_uvx_pkg_version_pinned("pkg"));
+        assert!(is_remote_cleartext_http("http://0.0.0.0:8080/mcp"));
+        assert!(!is_remote_cleartext_http("http://127.0.0.1:8080/mcp"));
+    }
 }

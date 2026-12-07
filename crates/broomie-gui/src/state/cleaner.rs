@@ -23,7 +23,9 @@ use super::modals::{
     ElevationTarget, GuiCleanAction, GuiConfirmAction, GuiElevationPrompt, GuiToastLevel,
     build_clean_items_confirm_modal, build_smart_care_confirm_modal,
 };
-use super::{GuiSection, GuiState, format_bytes, format_cleaner_category, format_deletion_mode};
+use super::{
+    GuiSection, GuiState, format_bytes, format_cleaner_category, format_deletion_mode_localized,
+};
 
 /// Sub-tabs inside the System & Junk Cleaner view, including Domain Privacy & Cloud Storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -959,29 +961,72 @@ pub struct DomainStorageStats {
 }
 
 impl GuiState {
-    /// Returns items belonging to general cleaner categories (System, Browser, App, Privacy, etc.).
-    pub fn cleaner_items(&self) -> Vec<&CleanItem> {
+    /// Rebuilds cached cleaner & filtered cleaner item indices on [`GuiState`].
+    pub fn rebuild_cleaner_cache(&mut self) {
+        let base = self.compute_cleaner_item_indices();
+        let user_count = self
+            .scan_summary
+            .as_ref()
+            .map(|summary| {
+                base.iter()
+                    .filter(|&&idx| is_user_cache_clean_item(&summary.items[idx]))
+                    .count()
+            })
+            .unwrap_or(0);
+        let filtered = self.compute_filtered_cleaner_indices(&base);
+        let src_len = self.scan_summary.as_ref().map_or(0, |s| s.items.len());
+        self.cached_cleaner_item_indices = base;
+        self.cached_user_cache_count = user_count;
+        self.cached_filtered_cleaner_indices = filtered;
+        self.cached_cleaner_filter_key = (
+            src_len,
+            self.search_query.clone(),
+            self.cleaner_subview,
+            self.cleaner_category_filter,
+            self.cleaner_risk_filter,
+            self.cleaner_admin_only,
+            self.cleaner_sort_by,
+            self.cleaner_sort_desc,
+        );
+    }
+
+    fn is_cleaner_cache_valid(&self) -> bool {
+        let src_len = self.scan_summary.as_ref().map_or(0, |s| s.items.len());
+        self.cached_cleaner_filter_key.0 == src_len
+            && self.cached_cleaner_filter_key.1 == self.search_query
+            && self.cached_cleaner_filter_key.2 == self.cleaner_subview
+            && self.cached_cleaner_filter_key.3 == self.cleaner_category_filter
+            && self.cached_cleaner_filter_key.4 == self.cleaner_risk_filter
+            && self.cached_cleaner_filter_key.5 == self.cleaner_admin_only
+            && self.cached_cleaner_filter_key.6 == self.cleaner_sort_by
+            && self.cached_cleaner_filter_key.7 == self.cleaner_sort_desc
+    }
+
+    fn compute_cleaner_item_indices(&self) -> Vec<usize> {
         self.scan_summary
             .as_ref()
             .map(|summary| {
                 summary
                     .items
                     .iter()
-                    .filter(|item| !is_dev_category(item.category))
+                    .enumerate()
+                    .filter_map(|(idx, item)| (!is_dev_category(item.category)).then_some(idx))
                     .collect()
             })
             .unwrap_or_default()
     }
 
-    /// Returns items belonging to general cleaner categories filtered by active Cleaner controls
-    /// and sorted by [`Self::cleaner_sort_by`] and [`Self::cleaner_sort_desc`].
-    pub fn filtered_cleaner_items(&self) -> Vec<&CleanItem> {
+    fn compute_filtered_cleaner_indices(&self, base_indices: &[usize]) -> Vec<usize> {
+        let Some(summary) = &self.scan_summary else {
+            return Vec::new();
+        };
         let query = self.search_query.trim().to_ascii_lowercase();
         let force_user_cache = self.cleaner_subview == CleanerSubView::UserCache;
-        let mut items: Vec<&CleanItem> = self
-            .cleaner_items()
-            .into_iter()
-            .filter(|item| {
+        let mut indices: Vec<usize> = base_indices
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                let item = &summary.items[idx];
                 if self.cleaner_admin_only && item.requires_elevation.is_none() {
                     return false;
                 }
@@ -1023,7 +1068,9 @@ impl GuiState {
             .collect();
 
         let desc = self.cleaner_sort_desc;
-        items.sort_by(|a, b| {
+        indices.sort_by(|&ia, &ib| {
+            let a = &summary.items[ia];
+            let b = &summary.items[ib];
             let primary = match self.cleaner_sort_by {
                 CleanerSortBy::Size => {
                     let o = a.size_bytes.cmp(&b.size_bytes);
@@ -1076,7 +1123,90 @@ impl GuiState {
             };
             primary.then(tie)
         });
-        items
+        indices
+    }
+
+    /// Returns count of general cleaner items in `O(1)` when cache is warm.
+    pub fn cleaner_items_len(&self) -> usize {
+        if self.is_cleaner_cache_valid() {
+            self.cached_cleaner_item_indices.len()
+        } else {
+            self.compute_cleaner_item_indices().len()
+        }
+    }
+
+    /// Returns count of user-cache clean items in `O(1)` when cache is warm.
+    pub fn cleaner_user_cache_count(&self) -> usize {
+        if self.is_cleaner_cache_valid() {
+            self.cached_user_cache_count
+        } else {
+            self.cleaner_items()
+                .into_iter()
+                .filter(|i| is_user_cache_clean_item(i))
+                .count()
+        }
+    }
+
+    /// Returns count of filtered cleaner items in `O(1)` when cache is warm.
+    pub fn filtered_cleaner_items_len(&self) -> usize {
+        if self.is_cleaner_cache_valid() {
+            self.cached_filtered_cleaner_indices.len()
+        } else {
+            let base = self.compute_cleaner_item_indices();
+            self.compute_filtered_cleaner_indices(&base).len()
+        }
+    }
+
+    /// Returns filtered cleaner item at `idx` in `O(1)` when cache is warm.
+    pub fn filtered_cleaner_item_at(&self, idx: usize) -> Option<&CleanItem> {
+        let summary = self.scan_summary.as_ref()?;
+        if self.is_cleaner_cache_valid() {
+            self.cached_filtered_cleaner_indices
+                .get(idx)
+                .and_then(|&src| summary.items.get(src))
+        } else {
+            let base = self.compute_cleaner_item_indices();
+            let indices = self.compute_filtered_cleaner_indices(&base);
+            indices.get(idx).and_then(|&src| summary.items.get(src))
+        }
+    }
+
+    /// Returns items belonging to general cleaner categories (System, Browser, App, Privacy, etc.).
+    pub fn cleaner_items(&self) -> Vec<&CleanItem> {
+        let Some(summary) = &self.scan_summary else {
+            return Vec::new();
+        };
+        if self.is_cleaner_cache_valid() {
+            return self
+                .cached_cleaner_item_indices
+                .iter()
+                .filter_map(|&idx| summary.items.get(idx))
+                .collect();
+        }
+        self.compute_cleaner_item_indices()
+            .into_iter()
+            .filter_map(|idx| summary.items.get(idx))
+            .collect()
+    }
+
+    /// Returns items belonging to general cleaner categories filtered by active Cleaner controls
+    /// and sorted by [`Self::cleaner_sort_by`] and [`Self::cleaner_sort_desc`].
+    pub fn filtered_cleaner_items(&self) -> Vec<&CleanItem> {
+        let Some(summary) = &self.scan_summary else {
+            return Vec::new();
+        };
+        if self.is_cleaner_cache_valid() {
+            return self
+                .cached_filtered_cleaner_indices
+                .iter()
+                .filter_map(|&idx| summary.items.get(idx))
+                .collect();
+        }
+        let base = self.compute_cleaner_item_indices();
+        self.compute_filtered_cleaner_indices(&base)
+            .into_iter()
+            .filter_map(|idx| summary.items.get(idx))
+            .collect()
     }
 
     /// Returns items belonging to developer caches and AI agent caches.
@@ -1464,6 +1594,7 @@ impl GuiState {
 
         recompute_scan_bytes(&mut incoming, &self.selected_clean_ids);
         self.scan_summary = Some(incoming);
+        self.rebuild_cleaner_cache();
     }
 
     /// Toggles selection of `item_id`, enforcing Docker/Podman Full-vs-Granular mutual exclusion.
@@ -1579,35 +1710,45 @@ impl GuiState {
         if self.backend_read_only {
             let msg = tr(lang, "gui.dash.smart_care_readonly").to_string();
             self.status_message = msg.clone();
-            self.push_toast(GuiToastLevel::Warn, "Smart Care", msg, None);
+            self.push_toast(
+                GuiToastLevel::Warn,
+                tr(lang, "dash.smart_care_label"),
+                msg,
+                None,
+            );
             return false;
         }
         let Some(report) = &self.smart_care_report else {
             let msg = tr(lang, "gui.dash.smart_care_unscanned_hint").to_string();
             self.status_message = msg.clone();
-            self.push_toast(GuiToastLevel::Info, "Smart Care", msg, None);
+            self.push_toast(
+                GuiToastLevel::Info,
+                tr(lang, "dash.smart_care_label"),
+                msg,
+                None,
+            );
             return false;
         };
         if report.safe_clean_items.is_empty() {
             let msg = tr(lang, "gui.dash.smart_care_empty_msg").to_string();
             self.status_message = msg.clone();
-            self.push_toast(GuiToastLevel::Info, "Smart Care", msg, None);
+            self.push_toast(
+                GuiToastLevel::Info,
+                tr(lang, "dash.smart_care_label"),
+                msg,
+                None,
+            );
             return false;
         }
         let items = report.safe_clean_items.clone();
         let total_bytes = report.safe_reclaimable_bytes;
-        self.status_message = match lang {
-            Language::En => format!(
-                "Smart Care: review {} safe item(s) ({}) before applying fixes.",
-                items.len(),
-                format_bytes(total_bytes)
-            ),
-            Language::Vi => format!(
-                "Smart Care: kiểm tra {} mục an toàn ({}) trước khi dọn.",
-                items.len(),
-                format_bytes(total_bytes)
-            ),
-        };
+        let count_str = items.len().to_string();
+        let size_str = format_bytes(total_bytes);
+        self.status_message = broomie_i18n::tr_args(
+            lang,
+            "gui.cleaner.smart_care_review_safe_item",
+            &[&count_str, &size_str],
+        );
         self.confirm_modal = Some(build_smart_care_confirm_modal(
             lang,
             items,
@@ -1667,18 +1808,13 @@ impl GuiState {
             .iter()
             .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
         let mode = self.deletion_mode;
-        self.status_message = match lang {
-            Language::En => format!(
-                "Review {} safe item(s) ({}) before cleaning.",
-                items.len(),
-                format_bytes(total_bytes)
-            ),
-            Language::Vi => format!(
-                "Kiểm tra {} mục an toàn ({}) trước khi dọn.",
-                items.len(),
-                format_bytes(total_bytes)
-            ),
-        };
+        let count_str = items.len().to_string();
+        let size_str = format_bytes(total_bytes);
+        self.status_message = broomie_i18n::tr_args(
+            lang,
+            "gui.cleaner.review_safe_item_s_before",
+            &[&count_str, &size_str],
+        );
         self.confirm_modal = Some(build_clean_items_confirm_modal(
             lang,
             items.clone(),
@@ -1952,7 +2088,6 @@ impl GuiState {
             | GuiSection::AppsStartup
             | GuiSection::Optimize
             | GuiSection::Settings
-            | GuiSection::Update
             | GuiSection::Logs
             | GuiSection::Recovery => Vec::new(),
         };
@@ -2266,6 +2401,7 @@ impl GuiState {
             self.git_worktree_deletion_mode = DeletionMode::Trash;
         }
         if summary.failed_count > 0 {
+            let lang = self.active_lang();
             self.record_clean_failures(
                 "broomie_gui::clean",
                 &format!("Clean completed with {} failure(s)", summary.failed_count),
@@ -2273,10 +2409,14 @@ impl GuiState {
             );
             self.push_toast(
                 GuiToastLevel::Error,
-                "Cleaner",
-                format!(
-                    "Clean completed with {} failure(s) ({} succeeded)",
-                    summary.failed_count, summary.succeeded_count
+                tr(lang, "nav.section.cleaner"),
+                broomie_i18n::tr_fmt(
+                    lang,
+                    "toast.cleaner.failed_summary",
+                    &[
+                        ("failed", &summary.failed_count.to_string()),
+                        ("succeeded", &summary.succeeded_count.to_string()),
+                    ],
                 ),
                 None,
             );
@@ -2325,7 +2465,7 @@ impl GuiState {
         }
         self.status_message = format!(
             "Clean complete ({}): {} freed, {} succeeded, {} skipped, {} failed",
-            format_deletion_mode(summary.mode),
+            format_deletion_mode_localized(self.active_lang(), summary.mode),
             super::format_bytes(summary.freed_bytes),
             summary.succeeded_count,
             summary.skipped_count,
@@ -2363,6 +2503,7 @@ impl GuiState {
                 scan.items.retain(|item| !pruned_ids.contains(&item.id));
                 recompute_scan_bytes(scan, &self.selected_clean_ids);
             }
+            self.rebuild_cleaner_cache();
             if let Some(report) = &mut self.agent_storage {
                 let freed_by_id: BTreeMap<&str, u64> = summary
                     .outcomes
@@ -3825,47 +3966,32 @@ pub fn format_selection_summary(
     stats: CleanSelectionStats,
 ) -> String {
     if !scanned {
-        return match lang {
-            Language::En => "Not scanned yet".to_string(),
-            Language::Vi => "Chưa quét".to_string(),
-        };
+        return tr(lang, "gui.cleaner.not_scanned_yet").to_string();
     }
+    let vis_sel_cnt = stats.visible_selected_count.to_string();
+    let vis_cnt = stats.visible_count.to_string();
+    let vis_sel_bytes = format_bytes(stats.visible_selected_bytes);
     if stats.visible_count == stats.section_count {
-        match lang {
-            Language::En => format!(
-                "{} / {} selected · {} / {} reclaimable",
-                stats.visible_selected_count,
-                stats.visible_count,
-                format_bytes(stats.visible_selected_bytes),
-                format_bytes(stats.visible_total_bytes),
-            ),
-            Language::Vi => format!(
-                "Đã chọn {} / {} · {} / {} có thể dọn",
-                stats.visible_selected_count,
-                stats.visible_count,
-                format_bytes(stats.visible_selected_bytes),
-                format_bytes(stats.visible_total_bytes),
-            ),
-        }
+        let vis_tot_bytes = format_bytes(stats.visible_total_bytes);
+        broomie_i18n::tr_args(
+            lang,
+            "gui.cleaner.selected_reclaimable",
+            &[&vis_sel_cnt, &vis_cnt, &vis_sel_bytes, &vis_tot_bytes],
+        )
     } else {
-        match lang {
-            Language::En => format!(
-                "Shown: {} / {} selected ({}) · Total selected: {} ({})",
-                stats.visible_selected_count,
-                stats.visible_count,
-                format_bytes(stats.visible_selected_bytes),
-                stats.section_selected_count,
-                format_bytes(stats.section_selected_bytes),
-            ),
-            Language::Vi => format!(
-                "Đang hiện: {} / {} đã chọn ({}) · Tổng đã chọn: {} ({})",
-                stats.visible_selected_count,
-                stats.visible_count,
-                format_bytes(stats.visible_selected_bytes),
-                stats.section_selected_count,
-                format_bytes(stats.section_selected_bytes),
-            ),
-        }
+        let sec_sel_cnt = stats.section_selected_count.to_string();
+        let sec_sel_bytes = format_bytes(stats.section_selected_bytes);
+        broomie_i18n::tr_args(
+            lang,
+            "gui.cleaner.shown_selected_total_selected",
+            &[
+                &vis_sel_cnt,
+                &vis_cnt,
+                &vis_sel_bytes,
+                &sec_sel_cnt,
+                &sec_sel_bytes,
+            ],
+        )
     }
 }
 

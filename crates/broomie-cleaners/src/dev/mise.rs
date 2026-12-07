@@ -1,12 +1,13 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use broomie_platform::{PlatformProfile, ProcessInfo, StandardPaths, SupportStatus};
+use broomie_platform::{
+    BoundedCommandError, PlatformProfile, ProcessInfo, StandardPaths, SupportStatus,
+    run_command_bounded_in_dir_with_cancel,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::dev::{DevTargetSpec, resolve_env_override_paths, scan_dev_targets};
@@ -68,6 +69,7 @@ impl CleanerModule for MiseDevCleaner {
                 templates: &[
                     "$XDG_DATA_HOME/mise/downloads",
                     "~/.local/share/mise/downloads",
+                    "%LOCALAPPDATA%/mise/downloads",
                 ],
                 risk: RiskLevel::Safe,
                 notes: Some("Downloaded toolchain archives only; installed tools are kept"),
@@ -79,7 +81,7 @@ impl CleanerModule for MiseDevCleaner {
                     "$XDG_CACHE_HOME/mise",
                     "~/.cache/mise",
                     "~/Library/Caches/mise",
-                    "%LOCALAPPDATA%/mise",
+                    "%LOCALAPPDATA%/mise/cache",
                 ],
                 risk: RiskLevel::Safe,
                 notes: None,
@@ -265,6 +267,7 @@ fn collect_mise_installs_dirs(paths: &StandardPaths) -> Vec<PathBuf> {
     for tmpl in [
         "$XDG_DATA_HOME/mise/installs",
         "~/.local/share/mise/installs",
+        "%LOCALAPPDATA%/mise/installs",
     ] {
         if let Some(p) = paths.expand_template(tmpl) {
             dirs.push(p);
@@ -289,12 +292,12 @@ fn probe_mise_prunable_via_cli(
     installs_dirs: &[PathBuf],
     cancel: &CancellationToken,
 ) -> Result<Option<Vec<MisePrunableInstall>>, CleanerError> {
-    let Some(dry_run_out) = run_mise_cmd(&["prune", "--tools", "--dry-run"], cancel)? else {
+    let Some(dry_run_out) = run_mise_cmd(&["prune", "--tools", "--dry-run"], true, cancel)? else {
         return Ok(None);
     };
     let mut targets = parse_mise_prune_dry_run_output(&dry_run_out, &paths.home, installs_dirs);
 
-    if let Some(json_out) = run_mise_cmd(&["ls", "--prunable", "--json"], cancel)? {
+    if let Some(json_out) = run_mise_cmd(&["ls", "--prunable", "--json"], false, cancel)? {
         let mut seen: HashSet<PathBuf> = targets.iter().map(|t| t.install_path.clone()).collect();
         for entry in parse_mise_ls_prunable_json(&json_out, installs_dirs) {
             if seen.insert(entry.install_path.clone()) {
@@ -306,69 +309,40 @@ fn probe_mise_prunable_via_cli(
     Ok(Some(targets))
 }
 
-fn kill_and_reap(child: &mut std::process::Child) {
-    if let Err(err) = child.kill() {
-        tracing::debug!(error = %err, "failed to kill mise probe child");
-    }
-    if let Err(err) = child.wait() {
-        tracing::debug!(error = %err, "failed to reap mise probe child");
-    }
-}
-
-fn run_mise_cmd(args: &[&str], cancel: &CancellationToken) -> Result<Option<String>, CleanerError> {
-    let Ok(mut child) = Command::new("mise")
-        .args(args)
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    else {
-        return Ok(None);
+fn run_mise_cmd(
+    args: &[&str],
+    include_stderr: bool,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, CleanerError> {
+    let should_cancel = || cancel.is_cancelled();
+    let output = match run_command_bounded_in_dir_with_cancel(
+        "mise",
+        args,
+        &[("NO_COLOR", "1")],
+        None,
+        MISE_PROBE_TIMEOUT,
+        1024 * 1024,
+        Some(&should_cancel),
+    ) {
+        Ok(out) => out,
+        Err(BoundedCommandError::Cancelled) => return Err(CleanerError::Cancelled),
+        Err(_) => return Ok(None),
     };
-
-    let start = Instant::now();
-    let status = loop {
-        if cancel.is_cancelled() {
-            kill_and_reap(&mut child);
-            return Err(CleanerError::Cancelled);
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if start.elapsed() >= MISE_PROBE_TIMEOUT {
-                    kill_and_reap(&mut child);
-                    return Ok(None);
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => {
-                kill_and_reap(&mut child);
-                return Ok(None);
-            }
-        }
-    };
-
-    if !status.success() {
+    if !output.status.success() {
         return Ok(None);
     }
 
-    let mut combined = String::new();
-    if let Some(mut stdout) = child.stdout.take()
-        && let Err(err) = stdout.read_to_string(&mut combined)
-    {
-        tracing::debug!(error = %err, "failed reading mise stdout");
-    }
-    if let Some(mut stderr) = child.stderr.take() {
-        let mut err_buf = String::new();
-        if stderr.read_to_string(&mut err_buf).is_ok() && !err_buf.is_empty() {
-            if !combined.is_empty() && !combined.ends_with('\n') {
-                combined.push('\n');
+    let mut out_str = String::from_utf8_lossy(&output.stdout).into_owned();
+    if include_stderr {
+        let err_str = String::from_utf8_lossy(&output.stderr);
+        if !err_str.is_empty() {
+            if !out_str.is_empty() && !out_str.ends_with('\n') {
+                out_str.push('\n');
             }
-            combined.push_str(&err_buf);
+            out_str.push_str(&err_str);
         }
     }
-    Ok(Some(combined))
+    Ok(Some(out_str))
 }
 
 /// Parses `mise prune --dry-run` output into prunable `installs/<tool>/<version>` targets.

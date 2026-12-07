@@ -49,7 +49,7 @@ pub fn lint_rule_definition(rule: &RuleDefinition) -> Result<Vec<String>, String
     if rule.name.trim().is_empty() {
         return Err(format!("rule '{}' name cannot be empty", rule.id));
     }
-    if rule.targets.is_empty() {
+    if rule.targets.is_empty() && !rule.disabled {
         return Err(format!(
             "rule '{}' must define at least one target",
             rule.id
@@ -187,6 +187,35 @@ pub fn install_validated_rule_toml(
     Ok((dest_path, rule, warnings))
 }
 
+/// Verifies `bytes` against a 64-hex-character SHA-256 digest using `broomie_platform::sha256_hex`.
+pub fn verify_sha256_bytes(bytes: &[u8], expected_sha256: &str) -> Result<String, CleanerError> {
+    let expected = expected_sha256.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CleanerError::InvalidRule(format!(
+            "invalid expected SHA-256 digest '{}': must be 64 hexadecimal characters",
+            expected_sha256.trim()
+        )));
+    }
+    let actual = broomie_platform::sha256_hex(bytes);
+    if actual != expected {
+        return Err(CleanerError::InvalidRule(format!(
+            "SHA-256 verification failed: expected {expected}, got {actual}"
+        )));
+    }
+    Ok(actual)
+}
+
+/// Verifies optional SHA-256 pinning, transpiles and strictly lints a `Winapp2.ini` pack, and
+/// persists it to `paths.data_dir.join("data/Winapp2.ini")` when `dry_run` is `false`.
+pub fn install_validated_winapp2_pack(
+    paths: &StandardPaths,
+    ini_content: &str,
+    expected_sha256: Option<&str>,
+    dry_run: bool,
+) -> Result<crate::winapp2::Winapp2ImportReport, CleanerError> {
+    crate::winapp2::verify_and_install_winapp2_pack(paths, ini_content, expected_sha256, dry_run)
+}
+
 /// Parses a BleachBit-compatible `CleanerML` XML document into Broomie [`RuleDefinition`]s,
 /// validating every `<action>` through the static safety linter.
 pub fn import_cleanerml_xml(source_label: &str, xml: &str) -> CleanerMlImportReport {
@@ -306,7 +335,13 @@ fn import_single_cleaner(cleaner: &XmlElement, report: &mut CleanerMlImportRepor
             let raw_path = action.attr("path").map(str::trim).unwrap_or("");
 
             match command.as_str() {
-                "delete" | "truncate" | "vacuum" => {}
+                "delete" | "truncate" => {}
+                "vacuum" => {
+                    report.rejected_entries.push(format!(
+                        "{rule_id}/{opt_id}: rejected action command='vacuum' (RuleCleaner uses FileDelete; SQLite vacuum must use SqliteVacuumCleaner) (path='{raw_path}')"
+                    ));
+                    continue;
+                }
                 "" => {
                     report
                         .rejected_entries
@@ -371,19 +406,6 @@ fn import_single_cleaner(cleaner: &XmlElement, report: &mut CleanerMlImportRepor
                 report.warnings.push(format!(
                     "{rule_id}/{opt_id}: CleanerML command='truncate' on '{converted_path}' requires review (RuleCleaner deletes matched target)"
                 ));
-            } else if command == "vacuum" {
-                if target_risk < RiskLevel::Caution {
-                    target_risk = RiskLevel::Caution;
-                }
-                let note = format!(
-                    "CleanerML command=vacuum for '{converted_path}' (review before enabling FileDelete)"
-                );
-                if !action_notes.contains(&note) {
-                    action_notes.push(note);
-                }
-                report.warnings.push(format!(
-                    "{rule_id}/{opt_id}: CleanerML command='vacuum' on '{converted_path}' downgraded to Caution (RuleCleaner uses FileDelete)"
-                ));
             }
 
             safe_paths.push(converted_path);
@@ -402,6 +424,9 @@ fn import_single_cleaner(cleaner: &XmlElement, report: &mut CleanerMlImportRepor
             paths: safe_paths,
             risk: Some(target_risk),
             notes: (!action_notes.is_empty()).then(|| action_notes.join("; ")),
+            excludes: Vec::new(),
+            process_names: Vec::new(),
+            files_only: false,
         });
     }
 
@@ -419,6 +444,9 @@ fn import_single_cleaner(cleaner: &XmlElement, report: &mut CleanerMlImportRepor
         process_names,
         disabled: false,
         targets,
+        detect_files: Vec::new(),
+        detect_os: None,
+        detect_registry: Vec::new(),
     };
 
     match lint_rule_definition(&candidate) {
@@ -529,7 +557,7 @@ fn infer_cleanerml_category(rule_id: &str) -> CleanerCategory {
     }
 }
 
-fn apply_high_blast_radius_downgrade(rule: &mut RuleDefinition) {
+pub(crate) fn apply_high_blast_radius_downgrade(rule: &mut RuleDefinition) {
     let mut any_caution = false;
     for target in &mut rule.targets {
         let has_high_blast = target
@@ -546,7 +574,7 @@ fn apply_high_blast_radius_downgrade(rule: &mut RuleDefinition) {
     }
 }
 
-fn is_high_blast_radius_glob(template: &str) -> bool {
+pub(crate) fn is_high_blast_radius_glob(template: &str) -> bool {
     let norm = template.trim().replace('\\', "/");
     if !has_glob_meta(&norm) {
         return false;
@@ -565,7 +593,53 @@ fn is_high_blast_radius_glob(template: &str) -> bool {
     false
 }
 
-fn validate_rule_path_template(raw: &str) -> Result<(), String> {
+pub(crate) fn normalize_template_curdir_and_slashes(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("path template cannot be empty".to_string());
+    }
+    if trimmed.contains('\0') {
+        return Err("path contains NUL byte".to_string());
+    }
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err(format!("UNC or device-namespace path '{raw}' is forbidden"));
+    }
+    if trimmed.contains("://") {
+        return Err(format!("URI path '{raw}' is forbidden"));
+    }
+
+    let replaced = trimmed.replace('\\', "/");
+    let is_unix_abs = replaced.starts_with('/');
+    let mut out_segs: Vec<&str> = Vec::new();
+
+    for seg in replaced.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(format!(
+                "relative '..' path traversal is forbidden in '{raw}'"
+            ));
+        }
+        out_segs.push(seg);
+    }
+
+    if is_unix_abs {
+        if out_segs.is_empty() {
+            Ok("/".to_string())
+        } else {
+            Ok(format!("/{}", out_segs.join("/")))
+        }
+    } else if out_segs.is_empty() {
+        Err(format!(
+            "path '{raw}' collapses to an empty relative target"
+        ))
+    } else {
+        Ok(out_segs.join("/"))
+    }
+}
+
+pub(crate) fn validate_rule_path_template(raw: &str) -> Result<(), String> {
     if raw.is_empty() {
         return Err("path template cannot be empty".to_string());
     }
@@ -576,15 +650,8 @@ fn validate_rule_path_template(raw: &str) -> Result<(), String> {
         return Err(format!("path contains forbidden shell command ({reason})"));
     }
 
-    let norm = raw.replace('\\', "/");
+    let norm = normalize_template_curdir_and_slashes(raw)?;
     let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
-
-    // Reject any `..` traversal segment.
-    if segs.contains(&"..") {
-        return Err(format!(
-            "relative '..' path traversal is forbidden in '{raw}'"
-        ));
-    }
 
     // Must be anchored at an absolute prefix or supported Broomie path variable.
     if !has_anchored_root(&norm) {
@@ -604,7 +671,8 @@ fn validate_rule_path_template(raw: &str) -> Result<(), String> {
         return Err(format!("unbounded root/home glob '{raw}' is forbidden"));
     }
 
-    // Reject sensitive credential & system segments anywhere in the path.
+    // Reject sensitive credential & system segments anywhere in the path (including trailing-dot/space
+    // Windows equivalence and glob wildcards like `.ss?` or `.aws.`).
     const FORBIDDEN_SEGMENTS: &[&str] = &[
         ".ssh",
         ".gnupg",
@@ -613,11 +681,44 @@ fn validate_rule_path_template(raw: &str) -> Result<(), String> {
         ".claude.json",
         ".credentials.json",
     ];
-    for seg in &segs {
-        let lower = seg.to_ascii_lowercase();
-        if FORBIDDEN_SEGMENTS.contains(&lower.as_str()) {
+    const PROTECTED_AGENT_SUBSEGS: &[&str] = &[
+        "projects",
+        "plans",
+        "tasks",
+        "plugins",
+        "skills",
+        "commands",
+        "agents",
+        "hooks",
+        "auth.json",
+        "config.toml",
+        "sessions",
+        "sqlite",
+        "memories",
+        "brain",
+        "antigravity",
+        "antigravity-cli",
+        "cli",
+        "oauth_creds.json",
+        "google_accounts.json",
+    ];
+    for (idx, seg) in segs.iter().enumerate() {
+        let stripped = seg.trim_end_matches(['.', ' ']);
+        if segment_matches_any_exact_or_obfuscated_glob(stripped, FORBIDDEN_SEGMENTS) {
             return Err(format!(
                 "path '{raw}' targets forbidden sensitive segment '{seg}'"
+            ));
+        }
+        if idx > 0
+            && segment_matches_any_exact_or_obfuscated_glob(
+                segs[idx - 1].trim_end_matches(['.', ' ']),
+                &[".claude", ".codex", ".gemini", "devin"],
+            )
+            && has_glob_meta(stripped)
+            && segment_matches_any_exact_or_glob(stripped, PROTECTED_AGENT_SUBSEGS)
+        {
+            return Err(format!(
+                "path '{raw}' uses wildcard matching protected agent state segment '{seg}'"
             ));
         }
     }
@@ -630,12 +731,46 @@ fn validate_rule_path_template(raw: &str) -> Result<(), String> {
         ));
     }
 
-    // Reject core OS system roots when targeted directly or at depth 1.
+    // Reject core OS system roots (and wildcard segments matching them) when targeted directly or underneath.
     if is_critical_system_path(&norm) {
         return Err(format!("path '{raw}' targets critical OS directory"));
     }
 
     Ok(())
+}
+
+fn is_generic_wildcard_or_ext_glob(seg_stripped: &str) -> bool {
+    if matches!(seg_stripped, "*" | "**" | "*.*") {
+        return true;
+    }
+    if let Some(ext) = seg_stripped.strip_prefix("*.") {
+        return !has_glob_meta(ext) && !ext.is_empty();
+    }
+    false
+}
+
+fn segment_matches_any_exact_or_obfuscated_glob(seg_stripped: &str, targets: &[&str]) -> bool {
+    if has_glob_meta(seg_stripped) && is_generic_wildcard_or_ext_glob(seg_stripped) {
+        return false;
+    }
+    segment_matches_any_exact_or_glob(seg_stripped, targets)
+}
+
+fn segment_matches_any_exact_or_glob(seg_stripped: &str, targets: &[&str]) -> bool {
+    if seg_stripped.is_empty() {
+        return false;
+    }
+    if !has_glob_meta(seg_stripped) {
+        return targets.iter().any(|t| seg_stripped.eq_ignore_ascii_case(t));
+    }
+    let Ok(glob) = globset::GlobBuilder::new(seg_stripped)
+        .case_insensitive(true)
+        .build()
+    else {
+        return true;
+    };
+    let matcher = glob.compile_matcher();
+    targets.iter().any(|t| matcher.is_match(t))
 }
 
 fn has_anchored_root(norm: &str) -> bool {
@@ -667,10 +802,15 @@ fn has_anchored_root(norm: &str) -> bool {
         "%USERPROFILE%",
         "%LOCALAPPDATA%",
         "%APPDATA%",
+        "%PROGRAMDATA%",
         "%TEMP%",
         "%TMP%",
     ] {
-        if norm == prefix || norm.starts_with(&format!("{prefix}/")) {
+        if norm == prefix
+            || (norm.len() > prefix.len()
+                && norm[..prefix.len()].eq_ignore_ascii_case(prefix)
+                && norm.as_bytes()[prefix.len()] == b'/')
+        {
             return true;
         }
     }
@@ -703,7 +843,7 @@ fn is_root_or_home_anchor(trimmed_no_trail: &str) -> bool {
             | "${TMPDIR}"
     ) || matches!(
         upper.as_str(),
-        "%USERPROFILE%" | "%LOCALAPPDATA%" | "%APPDATA%" | "%TEMP%" | "%TMP%"
+        "%USERPROFILE%" | "%LOCALAPPDATA%" | "%APPDATA%" | "%PROGRAMDATA%" | "%TEMP%" | "%TMP%"
     )
 }
 
@@ -720,6 +860,19 @@ fn is_unbounded_root_glob(norm: &str) -> bool {
         let rest = &trimmed[3..];
         let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
         if parts.is_empty() || parts.iter().all(|p| has_glob_meta(p)) {
+            return true;
+        }
+        let first_clean = parts[0].trim_end_matches(['.', ' ']);
+        if first_clean.eq_ignore_ascii_case("programdata")
+            && (parts.len() < 2 || parts[1..].iter().all(|p| has_glob_meta(p)))
+        {
+            return true;
+        }
+        if first_clean.eq_ignore_ascii_case("users")
+            && (parts.len() < 2
+                || has_glob_meta(parts[1])
+                || parts[1..].iter().all(|p| has_glob_meta(p)))
+        {
             return true;
         }
     }
@@ -739,6 +892,7 @@ fn is_unbounded_root_glob(norm: &str) -> bool {
         "%USERPROFILE%",
         "%LOCALAPPDATA%",
         "%APPDATA%",
+        "%PROGRAMDATA%",
     ] {
         let prefix = format!("{anchor}/");
         if norm.len() >= prefix.len() && norm[..prefix.len()].eq_ignore_ascii_case(&prefix) {
@@ -775,6 +929,7 @@ fn synthetic_expand_for_lint(norm: &str) -> String {
         ("%USERPROFILE%", "/home/broomie-lint"),
         ("%APPDATA%", "/home/broomie-lint/AppData/Roaming"),
         ("%LOCALAPPDATA%", "/home/broomie-lint/AppData/Local"),
+        ("%PROGRAMDATA%", "C:/ProgramData"),
     ] {
         if s.contains(var) {
             s = s.replace(var, rep);
@@ -784,33 +939,64 @@ fn synthetic_expand_for_lint(norm: &str) -> String {
 }
 
 fn is_critical_system_path(norm: &str) -> bool {
-    let lower = norm.trim_end_matches('/').to_ascii_lowercase();
-    const EXACT_SYSTEM_DIRS: &[&str] = &[
-        "/etc",
-        "/bin",
-        "/sbin",
-        "/usr",
-        "/boot",
-        "/dev",
-        "/proc",
-        "/sys",
-        "/lib",
-        "/lib64",
-        "/system",
-        "/library/keychains",
-        "c:/windows",
-        "c:/program files",
-        "c:/program files (x86)",
-        "c:/users",
-    ];
-    EXACT_SYSTEM_DIRS.contains(&lower.as_str())
-        || lower.starts_with("/etc/")
-        || lower.starts_with("/system/")
-        || lower.starts_with("/library/keychains/")
-        || lower.starts_with("c:/windows/system32")
+    let trimmed = norm.trim_end_matches('/');
+    let segs: Vec<&str> = trimmed
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches(['.', ' ']))
+        .collect();
+    if segs.is_empty() {
+        return false;
+    }
+
+    if trimmed.starts_with('/') {
+        const CRITICAL_UNIX_ROOTS: &[&str] = &[
+            "etc", "bin", "sbin", "usr", "boot", "dev", "proc", "sys", "lib", "lib64", "system",
+        ];
+        if segment_matches_any_exact_or_glob(segs[0], CRITICAL_UNIX_ROOTS) {
+            return true;
+        }
+        if segment_matches_any_exact_or_glob(segs[0], &["var"])
+            && (segs.len() == 1
+                || segs
+                    .get(1)
+                    .is_some_and(|s| segment_matches_any_exact_or_glob(s, &["lib"])))
+        {
+            return true;
+        }
+        if segment_matches_any_exact_or_glob(segs[0], &["library"])
+            && segs
+                .get(1)
+                .is_some_and(|s| segment_matches_any_exact_or_glob(s, &["keychains"]))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    // Any Windows drive letter `<drive>:/...`
+    if segs[0].len() == 2
+        && segs[0].as_bytes()[0].is_ascii_alphabetic()
+        && segs[0].as_bytes()[1] == b':'
+    {
+        if segs.len() == 1 {
+            return true;
+        }
+        if segment_matches_any_exact_or_glob(
+            segs[1],
+            &["windows", "program files", "program files (x86)"],
+        ) {
+            return true;
+        }
+        if segs.len() == 2 && segment_matches_any_exact_or_glob(segs[1], &["users", "programdata"])
+        {
+            return true;
+        }
+    }
+    false
 }
 
-fn detect_shell_command_injection(text: &str) -> Option<&'static str> {
+pub(crate) fn detect_shell_command_injection(text: &str) -> Option<&'static str> {
     let lower = text.to_ascii_lowercase();
     for (needle, label) in [
         ("command=\"exec\"", "command=\"exec\""),
@@ -836,10 +1022,20 @@ fn detect_shell_command_injection(text: &str) -> Option<&'static str> {
 }
 
 fn validate_rule_filename(filename: &str) -> Result<(), CleanerError> {
-    if filename == "signatures.toml" {
-        return Err(CleanerError::InvalidTarget(
-            "filename 'signatures.toml' is reserved for broomie-monitor".to_string(),
-        ));
+    if matches!(
+        filename,
+        "signatures.toml"
+            | "pricing.toml"
+            | "mcp_poisoning.toml"
+            | "app_blueprints.toml"
+            | "explainer.toml"
+            | "pup_signatures.toml"
+            | "triggers.toml"
+            | "carving_rules.toml"
+    ) {
+        return Err(CleanerError::InvalidTarget(format!(
+            "filename '{filename}' is reserved for internal datasets"
+        )));
     }
     let Some(stem) = filename.strip_suffix(".toml") else {
         return Err(CleanerError::InvalidTarget(format!(
@@ -858,7 +1054,7 @@ fn validate_rule_filename(filename: &str) -> Result<(), CleanerError> {
     Ok(())
 }
 
-fn write_file_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<(), CleanerError> {
+pub(crate) fn write_file_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<(), CleanerError> {
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -919,13 +1115,15 @@ impl XmlElement {
     }
 }
 
+const MAX_XML_DEPTH: usize = 64;
+
 fn parse_xml_elements(input: &str) -> Result<Vec<XmlElement>, String> {
     let trimmed = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut parser = XmlParser {
         src: trimmed,
         pos: 0,
     };
-    parser.parse_children(None)
+    parser.parse_children(None, 0)
 }
 
 struct XmlParser<'a> {
@@ -948,7 +1146,16 @@ impl<'a> XmlParser<'a> {
         }
     }
 
-    fn parse_children(&mut self, closing_tag: Option<&str>) -> Result<Vec<XmlElement>, String> {
+    fn parse_children(
+        &mut self,
+        closing_tag: Option<&str>,
+        depth: usize,
+    ) -> Result<Vec<XmlElement>, String> {
+        if depth > MAX_XML_DEPTH {
+            return Err(format!(
+                "XML nesting depth exceeds maximum limit ({MAX_XML_DEPTH})"
+            ));
+        }
         let mut elements = Vec::new();
         while self.pos < self.src.len() {
             let Some(lt_rel) = self.rest().find('<') else {
@@ -1007,7 +1214,7 @@ impl<'a> XmlParser<'a> {
                 return Ok(elements);
             }
 
-            let elem = self.parse_element()?;
+            let elem = self.parse_element(depth)?;
             elements.push(elem);
         }
 
@@ -1017,7 +1224,12 @@ impl<'a> XmlParser<'a> {
         Ok(elements)
     }
 
-    fn parse_element(&mut self) -> Result<XmlElement, String> {
+    fn parse_element(&mut self, depth: usize) -> Result<XmlElement, String> {
+        if depth > MAX_XML_DEPTH {
+            return Err(format!(
+                "XML nesting depth exceeds maximum limit ({MAX_XML_DEPTH})"
+            ));
+        }
         if !self.rest().starts_with('<') {
             return Err("expected '<'".to_string());
         }
@@ -1090,7 +1302,7 @@ impl<'a> XmlParser<'a> {
                     }
                     break;
                 } else {
-                    children.push(self.parse_element()?);
+                    children.push(self.parse_element(depth + 1)?);
                 }
             } else {
                 let next_lt = self.rest().find('<').unwrap_or(self.rest().len());

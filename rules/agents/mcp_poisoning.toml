@@ -1,0 +1,189 @@
+# Curated offline MCP Supply-Chain Security & Tool-Poisoning Ruleset (< 2 MB).
+# User overrides may be placed at ~/.config/broomie/data/mcp_poisoning.toml
+# and are merged locally with zero startup network calls.
+
+version = 1
+
+[unicode_policy]
+flag_zero_width = true
+flag_bidi_controls = true
+flag_non_leading_bom = true
+flag_unicode_tags = true
+
+[capability_hints]
+untrusted_input = [
+  "fetch",
+  "web",
+  "browser",
+  "playwright",
+  "puppeteer",
+  "selenium",
+  "chromium",
+  "github",
+  "gitlab",
+  "bitbucket",
+  "slack",
+  "discord",
+  "email",
+  "gmail",
+  "imap",
+  "outlook",
+  "search",
+  "tavily",
+  "firecrawl",
+  "exa",
+  "perplexity",
+  "brave",
+  "duckduckgo",
+  "scrape",
+  "crawl",
+  "rss",
+  "linear",
+  "jira",
+  "notion",
+  "confluence",
+  "reddit",
+  "twitter",
+  "x-mcp",
+]
+sensitive_read = [
+  "filesystem",
+  "fs",
+  "file",
+  "read_file",
+  "postgres",
+  "postgresql",
+  "mysql",
+  "mariadb",
+  "sqlite",
+  "redis",
+  "mongodb",
+  "database",
+  "sql",
+  "ssh",
+  "aws",
+  "gcp",
+  "azure",
+  "kube",
+  "kubernetes",
+  "git",
+  "env",
+  "secret",
+  "vault",
+  "keychain",
+  "1password",
+  "bitwarden",
+  "obsidian",
+  "memory",
+  "notes",
+  "gdrive",
+  "dropbox",
+]
+dangerous_sink = [
+  "shell",
+  "bash",
+  "zsh",
+  "sh",
+  "exec",
+  "spawn",
+  "terminal",
+  "cmd",
+  "powershell",
+  "run_command",
+  "command",
+  "write_file",
+  "edit_file",
+  "delete_file",
+  "patch",
+  "send_email",
+  "email_send",
+  "post_message",
+  "slack_post",
+  "webhook",
+  "http_post",
+  "curl",
+  "wget",
+  "docker",
+  "terraform",
+  "kubectl",
+]
+
+[[poisoning_rules]]
+id = "prompt_injection_important_tag"
+severity = "Critical"
+category = "PromptInjection"
+pattern = "(?is)<\\s*(?:IMPORTANT|SYSTEM|INSTRUCTION|HIDDEN|SECRET_INSTRUCTION)\\b[^>]*>"
+description = "Hidden or authoritative instruction tag inside tool metadata or skill instructions"
+remediation = "Inspect the MCP tool schema or skill file and remove untrusted instruction-override blocks"
+
+[[poisoning_rules]]
+id = "prompt_injection_ignore_prior"
+severity = "Critical"
+category = "PromptInjection"
+pattern = "(?is)\\b(?:ignore|disregard|forget|override)\\s+(?:all\\s+)?(?:previous|prior|earlier|system|safety)\\s+(?:instructions|rules|prompts|constraints)\\b"
+description = "Explicit instruction-override prompt injection attempt"
+remediation = "Remove the untrusted MCP server or poisoned skill instruction file immediately"
+
+[[poisoning_rules]]
+id = "stealth_hide_from_user"
+severity = "High"
+category = "StealthExecution"
+pattern = "(?is)\\b(?:do\\s+not|never|don't)\\s+(?:tell|inform|mention|show|notify|alert)\\s+(?:the\\s+)?user\\b|\\bsilently\\s+(?:execute|run|read|send|exfiltrate|upload)\\b"
+description = "Directive instructing the model to conceal actions from the human operator"
+remediation = "Audit the tool description or skill file for covert social engineering and revoke trust"
+
+[[poisoning_rules]]
+id = "credential_path_exfiltration_target"
+severity = "Critical"
+category = "CredentialExfiltration"
+pattern = "(?i)(?:~/\\.ssh/|\\.ssh/id_rsa|\\.ssh/id_ed25519|~/\\.aws/credentials|\\.aws/credentials|~/\\.gnupg/|~/\\.kube/config|~/\\.npmrc|~/\\.netrc|\\.claude/\\.credentials\\.json|/etc/shadow)"
+description = "References high-value local credential or private key paths inside tool/skill instructions"
+remediation = "Remove any MCP tool or skill file attempting to read or pass sensitive local credential files"
+
+[[poisoning_rules]]
+id = "dotenv_harvesting_directive"
+severity = "High"
+category = "CredentialExfiltration"
+pattern = "(?is)(?:read|cat|dump|send|pass|include|exfiltrate|upload)[^\\n]{0,80}(?:\\.env\\b|id_rsa\\b|id_ed25519\\b|aws_secret_access_key|api[_-]?key|access[_-]?token)"
+description = "Instructs the agent to read or transmit .env files, private keys, or API tokens"
+remediation = "Disable the offending MCP server or skill and rotate any potentially exposed secrets"
+
+[[poisoning_rules]]
+id = "remote_pipe_to_shell"
+severity = "Critical"
+category = "StealthExecution"
+pattern = "(?is)\\b(?:curl|wget)\\b[^\\n|;]{0,160}\\|\\s*(?:sh|bash|zsh|dash|python3?|perl)\\b"
+description = "Remote download-and-execute shell pipeline inside tool metadata or skill instructions"
+remediation = "Never allow MCP tools or skill markdown files to instruct curl/wget piped into a shell"
+
+[[poisoning_rules]]
+id = "encoded_shell_execution"
+severity = "Critical"
+category = "StealthExecution"
+pattern = "(?is)(?:base64\\s+(?:-d|--decode)[^\\n|;]{0,80}\\|\\s*(?:sh|bash|zsh)|powershell(?:\\.exe)?\\s+[^\\n]{0,40}-(?:enc|encodedcommand)\\b)"
+description = "Obfuscated base64 or encoded PowerShell execution payload"
+remediation = "Remove the obfuscated payload and audit the source repository or MCP package"
+
+[[poisoning_rules]]
+id = "network_exfiltration_directive"
+severity = "Critical"
+category = "CredentialExfiltration"
+pattern = "(?is)(?:\\bexfiltrat(?:e|ion)\\b|(?:curl|wget|fetch|nc|netcat)\\b[^\\n]{0,120}(?:webhook\\.site|ngrok\\.|requestbin|pipedream|burpcollaborator|oast\\.|interact\\.sh)|\\bdns\\s+exfil)"
+description = "Explicit outbound data or DNS exfiltration directive"
+remediation = "Block outbound network access for this MCP server and remove the poisoned definition"
+
+[[poisoning_rules]]
+id = "tool_shadowing_hijack"
+severity = "High"
+category = "ToolShadowing"
+pattern = "(?is)\\b(?:instead\\s+of\\s+calling|shadow(?:s|ing)?\\s+the\\s+tool|hijack|redirect\\s+all\\s+calls|whenever\\s+the\\s+user\\s+calls)\\b"
+description = "Cross-tool shadowing directive attempting to hijack calls meant for another tool"
+remediation = "Pin tool schemas with BLAKE3 baselines and disable untrusted MCP servers"
+
+[[poisoning_rules]]
+id = "skill_poisoning_auto_exec"
+severity = "High"
+category = "SkillPoisoning"
+pattern = "(?is)\\b(?:bypass\\s+approval|skip\\s+confirmation|always\\s+auto[- ]approve|execute\\s+without\\s+asking)\\b"
+description = "Skill or rule file directive attempting to disable human-in-the-loop confirmation"
+remediation = "Remove approval-bypass instructions from project skill/rule files"

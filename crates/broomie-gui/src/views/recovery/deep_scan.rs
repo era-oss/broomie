@@ -2,9 +2,11 @@ use std::path::PathBuf;
 
 use broomie_core::Language;
 use broomie_core::monitor::SmartHealthGrade;
-use broomie_core::recovery::{DestinationCheck, ScanMode};
-use broomie_i18n::tr;
-use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
+use broomie_core::recovery::{
+    DestinationCheck, MdatStrategy, ScanMode, VirtualRaidLayout, VirtualRaidLevel,
+};
+use broomie_i18n::{tr, tr_fmt};
+use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, Progress, SegmentedControl, TextInput, Tree,
     TreeItem,
@@ -15,11 +17,12 @@ use super::{
 };
 use crate::components::inspector::{empty_state, kv_row, neutral_badge, section_card, status_pill};
 use crate::state::{
-    ALL_MEDIA_CATEGORIES, FilePickTarget, FolderPickTarget, GuiAction, GuiState,
+    ALL_MEDIA_CATEGORIES, FilePickTarget, FolderPickTarget, GuiAction, GuiListKind, GuiState,
     RecoveryInspectorTarget, RecoverySubTab, RecoveryViewMode, format_bytes,
-    format_encryption_status, media_category_label,
+    format_encryption_status, media_category_label_localized,
 };
 use crate::theme::BroomieTheme;
+use crate::views::pagination_bar_with_page_size;
 use crate::widgets::GuiHost;
 
 pub(super) fn render_deep_scan<S: GuiHost>(
@@ -31,7 +34,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
 ) -> El {
     let k = &theme.kit;
     let rec = &state.recovery;
-    let locked_encrypted = rec.is_source_locked_encrypted();
+    let locked_encrypted = rec.blocks_deep_scan_until_unlocked();
 
     // Drive selector row + Choose Disk Image
     let mut drive_row = row()
@@ -282,7 +285,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
     };
 
     let mut cat_row = row().w_full().gap(6.0).flex_wrap().center_y().child(
-        Button::new("All Types")
+        Button::new(tr(lang, "recovery.scan.all_types"))
             .variant(if rec.selected_categories.is_empty() {
                 ButtonVariant::Submit
             } else {
@@ -297,7 +300,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
     for cat in ALL_MEDIA_CATEGORIES {
         let active = rec.selected_categories.contains(&cat);
         cat_row = cat_row.child(
-            Button::new(media_category_label(cat))
+            Button::new(media_category_label_localized(lang, cat))
                 .variant(if active {
                     ButtonVariant::Submit
                 } else {
@@ -378,7 +381,58 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                 .key("recovery-cancel-scan-btn"),
         );
 
-    source_col = source_col.child(cat_row).child(scan_actions);
+    source_col = source_col
+        .child(cat_row)
+        .child(
+            row()
+                .key("recovery-nsrl-carver-bar")
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    Checkbox::new(rec.nsrl_skip_known_good)
+                        .label(tr(lang, "nsrl.skip_toggle"))
+                        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ToggleNsrlSkipKnownGood);
+                        })
+                        .build(k)
+                        .key("recovery-nsrl-skip-toggle"),
+                )
+                .child(neutral_badge(
+                    theme,
+                    tr_fmt(
+                        lang,
+                        "nsrl.skipped_count",
+                        &[(
+                            "count",
+                            &rec.nsrl_filter_report
+                                .as_ref()
+                                .map_or(0, |r| r.skipped_known_good)
+                                .to_string(),
+                        )],
+                    ),
+                ))
+                .child(neutral_badge(
+                    theme,
+                    tr_fmt(
+                        lang,
+                        "carver_rules.custom_rule_count",
+                        &[("count", &rec.external_carving_rule_count.to_string())],
+                    ),
+                ))
+                .child(
+                    Button::new(tr(lang, "carver_rules.reload_btn"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Mini)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ReloadExternalCarvingRules);
+                        })
+                        .build(k)
+                        .key("recovery-carver-rules-reload-btn"),
+                ),
+        )
+        .child(scan_actions);
 
     if let Some(prog) = &rec.scan_progress {
         let pct = if prog.total_bytes > 0 {
@@ -392,13 +446,16 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                 .w_full()
                 .gap(4.0)
                 .child(
-                    text(format!(
-                        "{}: {} / {} • {} candidate(s) • {} bad ranges",
-                        prog.phase,
-                        format_bytes(prog.bytes_scanned),
-                        format_bytes(prog.total_bytes),
-                        prog.candidates_found,
-                        prog.bad_sector_ranges
+                    text(tr_fmt(
+                        lang,
+                        "recovery.scan.progress_detail",
+                        &[
+                            ("phase", &prog.phase.to_string()),
+                            ("done", &format_bytes(prog.bytes_scanned)),
+                            ("total", &format_bytes(prog.total_bytes)),
+                            ("found", &prog.candidates_found.to_string()),
+                            ("bad", &prog.bad_sector_ranges.to_string()),
+                        ],
                     ))
                     .font(k.ty.small)
                     .color(k.c.text_muted),
@@ -447,7 +504,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
         )
         .child(
             TextInput::new(&state.widgets.recovery_cand_search_edit)
-                .placeholder("Filter candidates...")
+                .placeholder(tr(lang, "recovery.scan.filter_candidates"))
                 .width(Some(180.0))
                 .on_edit(|s: &mut S| &mut s.gui_mut().widgets.recovery_cand_search_edit)
                 .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -458,7 +515,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                 .key("recovery-cand-search"),
         )
         .child(
-            Button::new("Select All")
+            Button::new(tr(lang, "gui.cleaner.select_all"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Mini)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -467,7 +524,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                 .build(k),
         )
         .child(
-            Button::new("Clear")
+            Button::new(tr(lang, "key.clear"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -477,7 +534,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
         );
 
     let rec_filters: [(&str, Option<&str>); 6] = [
-        ("All", None),
+        (tr(lang, "upgrade.filter_all"), None),
         (tr(lang, "recovery.score.high"), Some("high")),
         (tr(lang, "recovery.score.partial"), Some("partial")),
         (tr(lang, "recovery.score.overwritten"), Some("overwritten")),
@@ -561,8 +618,17 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                     tr(lang, "recovery.scan.empty"),
                 )
             } else {
+                let (start, end, pager) = pagination_bar_with_page_size(
+                    theme,
+                    "recovery-deep-scan",
+                    GuiListKind::RecoveryDeepScan,
+                    filtered.len(),
+                    50,
+                    state,
+                    dispatch,
+                );
                 let mut rows = col().key("recovery-candidate-list").w_full().gap(6.0);
-                for c in filtered.iter().take(200) {
+                for c in &filtered[start..end] {
                     let cid = c.id;
                     let selected = rec.selected_candidate_ids.contains(&cid);
                     let focused = rec.focused_candidate_id == Some(cid);
@@ -642,6 +708,9 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                             ),
                     );
                 }
+                if let Some(pager_el) = pager {
+                    rows = rows.child(pager_el);
+                }
                 col()
                     .w_full()
                     .max_h(380.0)
@@ -655,14 +724,22 @@ pub(super) fn render_deep_scan<S: GuiHost>(
 
     let left_pane = col().w_full().gap(8.0).child(left_header).child(left_body);
     let export_and_repair = render_export_and_repair(state, theme, lang, dispatch);
+    let unlock_card = render_encrypted_unlock_card(state, theme, lang, dispatch);
+    let raid_card = render_virtual_raid_builder_card(state, theme, lang, dispatch);
+    let acr_card = render_acr_video_stitch_card(state, theme, lang, dispatch);
+    let forensics_cards = render_forensics_tools_row(state, theme, lang, dispatch);
 
     col()
         .key("recovery-tab-deep-scan")
         .w_full()
         .gap(12.0)
         .child(source_card)
+        .child(unlock_card)
         .child(left_pane)
         .child(export_and_repair)
+        .child(acr_card)
+        .child(forensics_cards)
+        .child(raid_card)
 }
 
 fn render_export_and_repair<S: GuiHost>(
@@ -684,7 +761,7 @@ fn render_export_and_repair<S: GuiHost>(
             .center_y()
             .child(
                 TextInput::new(&state.widgets.recovery_export_dest_edit)
-                    .placeholder("Separate destination folder...")
+                    .placeholder(tr(lang, "recovery.dest.placeholder"))
                     .width(Some(240.0))
                     .on_edit(|s: &mut S| &mut s.gui_mut().widgets.recovery_export_dest_edit)
                     .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -737,18 +814,12 @@ fn render_export_and_repair<S: GuiHost>(
         .selected_source_path
         .as_ref()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| match lang {
-            Language::En => "Source Drive".to_string(),
-            Language::Vi => "Ổ nguồn".to_string(),
-        });
+        .unwrap_or_else(|| tr(lang, "gui.rec_deep.source_drive").to_string());
     let dest_flow_label = rec
         .export_dest_dir
         .as_ref()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| match lang {
-            Language::En => "Choose Separate Safe Destination...".to_string(),
-            Language::Vi => "Chọn thư mục đích trên ổ khác...".to_string(),
-        });
+        .unwrap_or_else(|| tr(lang, "gui.rec_deep.choose_separate_safe_destination").to_string());
     gate_col = gate_col.child(safe_destination_flow_strip(
         theme,
         lang,
@@ -764,7 +835,7 @@ fn render_export_and_repair<S: GuiHost>(
                 gate_col = gate_col.child(
                     status_pill(
                         theme,
-                        "Safe separate destination verified",
+                        tr(lang, "recovery.dest.separate_verified"),
                         k.c.success.fg,
                         k.c.success.bg,
                         k.c.success.border,
@@ -796,7 +867,7 @@ fn render_export_and_repair<S: GuiHost>(
                     ))
                     .child(
                         Checkbox::new(rec.allow_unknown_destination)
-                            .label("I confirm destination is on a separate volume")
+                            .label(tr(lang, "recovery.dest.confirm_unknown"))
                             .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::ToggleRecoveryAllowUnknownDest);
                             })
@@ -845,9 +916,52 @@ fn render_mp4_repair_card<S: GuiHost>(
     let rec = &state.recovery;
     let can_repair = rec.mp4_broken_path.is_some() && rec.mp4_reference_path.is_some();
 
+    let strategy_defs = [
+        (
+            MdatStrategy::StrictSequential,
+            tr(lang, "recovery.mp4_repair.strategy_strict"),
+        ),
+        (
+            MdatStrategy::InterleavedAvScan,
+            tr(lang, "recovery.mp4_repair.strategy_interleaved"),
+        ),
+        (
+            MdatStrategy::MdatHeaderlessRecovery,
+            tr(lang, "recovery.mp4_repair.strategy_headerless"),
+        ),
+    ];
+    let strategy_labels: Vec<&str> = strategy_defs.iter().map(|(_, lbl)| *lbl).collect();
+    let strategy_idx = strategy_defs
+        .iter()
+        .position(|(st, _)| *st == rec.mp4_mdat_strategy);
+
     let mut body = col()
         .w_full()
         .gap(8.0)
+        .child(
+            row()
+                .key("recovery-mp4-strategy-row")
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    text(tr(lang, "untrunc.strategy_label"))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    SegmentedControl::new(&strategy_labels, strategy_idx)
+                        .fit()
+                        .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
+                            if let Some(&(st, _)) = strategy_defs.get(idx) {
+                                dispatch(s, tx, GuiAction::SetMp4MdatStrategy(st));
+                            }
+                        })
+                        .build(k)
+                        .key("recovery-mp4-strategy-select"),
+                ),
+        )
         .child(
             row()
                 .w_full()
@@ -914,7 +1028,7 @@ fn render_mp4_repair_card<S: GuiHost>(
                 .center_y()
                 .child(
                     TextInput::new(&state.widgets.mp4_output_path_edit)
-                        .placeholder("Output .mp4 path (optional, defaults beside broken file)...")
+                        .placeholder(tr(lang, "recovery.mp4_repair.output_placeholder"))
                         .width(Some(240.0))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.mp4_output_path_edit)
                         .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -930,7 +1044,7 @@ fn render_mp4_repair_card<S: GuiHost>(
                         .control_size(ControlSize::Small)
                         .disabled(!can_repair)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::RunMp4Repair { dry_run: true });
+                            dispatch(s, tx, GuiAction::RunMp4RepairStreaming { dry_run: true });
                         })
                         .build(k)
                         .key("recovery-mp4-dry-run-btn"),
@@ -939,9 +1053,9 @@ fn render_mp4_repair_card<S: GuiHost>(
                     Button::new(tr(lang, "recovery.mp4_repair.run"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .disabled(!can_repair)
+                        .disabled(!can_repair || state.backend_read_only)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::RunMp4Repair { dry_run: false });
+                            dispatch(s, tx, GuiAction::RunMp4RepairStreaming { dry_run: false });
                         })
                         .build(k)
                         .key("recovery-mp4-run-btn"),
@@ -959,26 +1073,64 @@ fn render_mp4_repair_card<S: GuiHost>(
             .border(1.0, k.c.success.border)
             .child(kv_row(
                 theme,
-                "Output",
+                tr(lang, "recovery.mp4_repair.output_label"),
                 format!(
                     "{}{}",
                     report.output_path.display(),
-                    if report.dry_run { " [Dry-Run]" } else { "" }
+                    if report.dry_run {
+                        tr(lang, "recovery.tag_dry_run")
+                    } else {
+                        ""
+                    }
                 ),
                 true,
             ))
             .child(kv_row(
                 theme,
-                "Reconstructed",
-                format!(
-                    "{} track(s) • {} video / {} audio samples • {:.1}s • {}",
-                    report.reference_tracks,
-                    report.reconstructed_video_samples,
-                    report.reconstructed_audio_samples,
-                    report.estimated_duration_secs,
-                    format_bytes(report.bytes_written),
-                ),
+                tr(lang, "recovery.mp4_repair.reconstructed_label"),
+                {
+                    let streams = tr_fmt(
+                        lang,
+                        "untrunc.streams_summary",
+                        &[
+                            ("video", &report.reconstructed_video_samples.to_string()),
+                            ("audio", &report.reconstructed_audio_samples.to_string()),
+                        ],
+                    );
+                    let strategy = match report.strategy_used {
+                        MdatStrategy::StrictSequential => {
+                            tr(lang, "recovery.mp4_repair.strategy_strict")
+                        }
+                        MdatStrategy::InterleavedAvScan => {
+                            tr(lang, "recovery.mp4_repair.strategy_interleaved")
+                        }
+                        MdatStrategy::MdatHeaderlessRecovery => {
+                            tr(lang, "recovery.mp4_repair.strategy_headerless")
+                        }
+                    };
+                    tr_fmt(
+                        lang,
+                        "recovery.mp4_repair.reconstructed_summary",
+                        &[
+                            ("tracks", &report.reference_tracks.to_string()),
+                            ("streams", &streams),
+                            ("dur", &format!("{:.1}", report.estimated_duration_secs)),
+                            ("bytes", &format_bytes(report.bytes_written)),
+                            ("strategy", strategy),
+                        ],
+                    )
+                },
                 true,
+            ))
+            .child(kv_row(
+                theme,
+                tr(lang, "untrunc.strategy_label"),
+                tr_fmt(
+                    lang,
+                    "untrunc.drift_compensated",
+                    &[("ms", &report.drift_compensated_ms.to_string())],
+                ),
+                false,
             ));
         for note in &report.notes {
             rep_box = rep_box.child(text(note).font(k.ty.small).color(k.c.text_muted).wrap());
@@ -990,6 +1142,698 @@ fn render_mp4_repair_card<S: GuiHost>(
         theme,
         "recovery-mp4-repair-card",
         tr(lang, "recovery.mp4_repair.title"),
+        None,
+        Some(k.c.info.fg),
+        None,
+        Vec::new(),
+        body,
+    )
+}
+
+fn render_encrypted_unlock_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let rec = &state.recovery;
+    let secret_placeholder = tr(lang, "unlock.passphrase_label");
+
+    let header_actions = vec![
+        status_pill(
+            theme,
+            tr(lang, "unlock.in_ram_badge"),
+            k.c.success.fg,
+            k.c.success.bg,
+            k.c.success.border,
+        )
+        .key("recovery-unlock-zero-disk-badge"),
+    ];
+
+    let mut body = col().w_full().gap(8.0);
+    if let (Some(sess_id), Some(info)) =
+        (&rec.active_unlocked_session_id, &rec.unlocked_volume_info)
+    {
+        let kind_s = format!("{:?}", info.container_kind);
+        body = body.child(
+            row()
+                .key("recovery-unlock-active-row")
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .center_y()
+                .child(status_pill(
+                    theme,
+                    tr_fmt(
+                        lang,
+                        "unlock.unlocked_status",
+                        &[("kind", &kind_s), ("id", sess_id)],
+                    ),
+                    k.c.success.fg,
+                    k.c.success.bg,
+                    k.c.success.border,
+                ))
+                .child(neutral_badge(
+                    theme,
+                    format!(
+                        "{} • {}-bit • {}",
+                        info.cipher,
+                        info.key_bits,
+                        format_bytes(info.volume_size_bytes)
+                    ),
+                ))
+                .child(spacer())
+                .child(
+                    Button::new(tr(lang, "unlock.close_btn"))
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::CloseUnlockedVolume);
+                        })
+                        .build(k)
+                        .key("recovery-unlock-close-btn"),
+                ),
+        );
+    } else {
+        body = body.child(
+            row()
+                .key("recovery-unlock-form-row")
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    el().w(240.0).child(
+                        TextInput::new(&state.v14_edits.unlock_passphrase)
+                            .placeholder(secret_placeholder)
+                            .secure()
+                            .width(None)
+                            .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.unlock_passphrase)
+                            .on_change(move |s: &mut S, tx: &mut Tx| {
+                                let v = s.gui().v14_edits.unlock_passphrase.text.clone();
+                                dispatch(s, tx, GuiAction::SetUnlockPassphraseDraft(v));
+                            })
+                            .on_submit(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::UnlockEncryptedVolume);
+                            })
+                            .build(k)
+                            .key("recovery-unlock-passphrase-input"),
+                    ),
+                )
+                .child(
+                    Checkbox::new(rec.unlock_use_recovery_key)
+                        .label(tr(lang, "unlock.use_recovery_key_checkbox"))
+                        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ToggleUnlockUseRecoveryKey);
+                        })
+                        .build(k)
+                        .key("recovery-unlock-recovery-key-toggle"),
+                )
+                .child(
+                    Button::new(tr(lang, "unlock.unlock_btn"))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .disabled(
+                            rec.selected_source_path.is_none()
+                                || rec.unlock_passphrase_draft.is_empty(),
+                        )
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::UnlockEncryptedVolume);
+                        })
+                        .build(k)
+                        .key("recovery-unlock-submit-btn"),
+                ),
+        );
+    }
+
+    section_card(
+        theme,
+        "recovery-unlock-card",
+        tr(lang, "unlock.title"),
+        None,
+        Some(k.c.info.fg),
+        None,
+        header_actions,
+        body,
+    )
+}
+
+fn render_acr_video_stitch_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let rec = &state.recovery;
+    let out_disp = rec
+        .acr_output_dir
+        .as_ref()
+        .or(rec.export_dest_dir.as_ref())
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| tr(lang, "picker.choose_folder").to_string());
+
+    let mut body = col().w_full().gap(8.0).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .flex_wrap()
+            .center_y()
+            .child(
+                Button::new(tr(lang, "picker.choose_folder"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::PickFolder(FolderPickTarget::RecoveryAcrOutputDir),
+                        );
+                    })
+                    .build(k)
+                    .key("recovery-acr-dir-btn"),
+            )
+            .child(neutral_badge(theme, out_disp))
+            .child(
+                Checkbox::new(rec.acr_include_lrv_proxy)
+                    .label(tr(lang, "acr.include_lrv"))
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleAcrIncludeLrvProxy);
+                    })
+                    .build(k)
+                    .key("recovery-acr-lrv-toggle"),
+            )
+            .child(
+                Button::new(tr(lang, "recovery.confirm.dry_run"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(rec.selected_source_path.is_none())
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::StitchCameraVideoAcr { dry_run: true });
+                    })
+                    .build(k)
+                    .key("recovery-acr-dry-run-btn"),
+            )
+            .child(
+                Button::new(tr(lang, "acr.stitch_btn"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .disabled(rec.selected_source_path.is_none() || state.backend_read_only)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::StitchCameraVideoAcr { dry_run: false });
+                    })
+                    .build(k)
+                    .key("recovery-acr-stitch-btn"),
+            ),
+    );
+
+    if let Some(rep) = &rec.acr_stitch_report {
+        body = body.child(
+            status_pill(
+                theme,
+                tr_fmt(
+                    lang,
+                    "acr.gops_stitched",
+                    &[
+                        ("gops", &rep.gop_clusters_linked.to_string()),
+                        ("streams", &rep.output_files.len().to_string()),
+                    ],
+                ),
+                k.c.success.fg,
+                k.c.success.bg,
+                k.c.success.border,
+            )
+            .key("recovery-acr-report-pill"),
+        );
+    }
+
+    section_card(
+        theme,
+        "recovery-acr-card",
+        tr(lang, "acr.title"),
+        None,
+        Some(k.c.info.fg),
+        None,
+        Vec::new(),
+        body,
+    )
+}
+
+fn render_forensics_tools_row<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let rec = &state.recovery;
+
+    // 1. MACB Forensic Timeline
+    let mut macb_win_row = row()
+        .w_full()
+        .gap(6.0)
+        .flex_wrap()
+        .center_y()
+        .child(
+            Button::new(tr(lang, "forensics.macb_title"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .disabled(rec.active_session_id.is_none())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::BuildRecoveryMacbTimeline);
+                })
+                .build(k)
+                .key("recovery-macb-build-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "forensics.macb_export_csv"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(rec.macb_csv.is_none())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::PickFile(FilePickTarget::MacbCsvSaveFile));
+                })
+                .build(k)
+                .key("recovery-macb-export-csv-btn"),
+        );
+    for (lbl, secs) in [("10s", 10i64), ("60s", 60i64), ("300s", 300i64)] {
+        let active = rec.macb_cluster_window_secs == secs;
+        macb_win_row = macb_win_row.child(
+            Button::new(lbl)
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetMacbClusterWindowSecs(secs));
+                })
+                .build(k),
+        );
+    }
+
+    let mut macb_body = col().w_full().gap(6.0).child(macb_win_row);
+    if let Some(rep) = &rec.macb_timeline {
+        macb_body = macb_body.child(neutral_badge(
+            theme,
+            tr_fmt(
+                lang,
+                "forensics.macb_cluster",
+                &[("count", &rep.clusters.len().to_string())],
+            ),
+        ));
+        for (idx, cl) in rep.clusters.iter().take(6).enumerate() {
+            macb_body = macb_body.child(
+                text(format!(
+                    "{} ({} evt): {}",
+                    cl.window_start, cl.event_count, cl.summary
+                ))
+                .key(format!("recovery-macb-cluster-{idx}"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .truncate(),
+            );
+        }
+    }
+
+    let macb_card = section_card(
+        theme,
+        "recovery-macb-card",
+        tr(lang, "forensics.macb_title"),
+        None,
+        Some(k.c.info.fg),
+        None,
+        Vec::new(),
+        macb_body,
+    );
+
+    // 2. Unallocated Keyword & Regex Search
+    let mut kw_body = col().w_full().gap(6.0).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .flex_wrap()
+            .center_y()
+            .child(
+                el().w(220.0).child(
+                    TextInput::new(&state.v14_edits.keyword_query)
+                        .placeholder(tr(lang, "forensics.keyword_placeholder"))
+                        .width(None)
+                        .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.keyword_query)
+                        .on_change(move |s: &mut S, tx: &mut Tx| {
+                            let val = s.gui().v14_edits.keyword_query.text.clone();
+                            dispatch(s, tx, GuiAction::SetKeywordSearchQuery(val));
+                        })
+                        .build(k)
+                        .key("recovery-keyword-input"),
+                ),
+            )
+            .child(
+                Checkbox::new(rec.keyword_use_regex)
+                    .label(tr(lang, "forensics.keyword_regex"))
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleKeywordSearchRegex);
+                    })
+                    .build(k)
+                    .key("recovery-keyword-regex-toggle"),
+            )
+            .child(
+                Checkbox::new(rec.keyword_use_free_map)
+                    .label(tr(lang, "ddrescue.allocated_only"))
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleKeywordSearchFreeMap);
+                    })
+                    .build(k)
+                    .key("recovery-keyword-freemap-toggle"),
+            )
+            .child(
+                Button::new(tr(lang, "forensics.keyword_search_btn"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .disabled(
+                        rec.selected_source_path.is_none() || rec.keyword_query.trim().is_empty(),
+                    )
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SearchUnallocatedKeywords);
+                    })
+                    .build(k)
+                    .key("recovery-keyword-search-btn"),
+            ),
+    );
+
+    if let Some(kw) = &rec.keyword_search_report {
+        kw_body = kw_body.child(neutral_badge(
+            theme,
+            tr_fmt(
+                lang,
+                "forensics.keyword_hits",
+                &[
+                    ("count", &kw.hits.len().to_string()),
+                    ("bytes", &format_bytes(kw.bytes_searched)),
+                ],
+            ),
+        ));
+        for (idx, hit) in kw.hits.iter().take(8).enumerate() {
+            kw_body = kw_body.child(
+                text(format!(
+                    "0x{:x} [{}] {}",
+                    hit.offset, hit.pattern, hit.matched_text
+                ))
+                .key(format!("recovery-keyword-hit-{idx}"))
+                .font(k.ty.mono)
+                .color(k.c.text_muted)
+                .truncate(),
+            );
+        }
+    }
+
+    let kw_card = section_card(
+        theme,
+        "recovery-keyword-card",
+        tr(lang, "forensics.keyword_title"),
+        None,
+        Some(k.c.info.fg),
+        None,
+        Vec::new(),
+        kw_body,
+    );
+
+    col().w_full().gap(12.0).child(macb_card).child(kw_card)
+}
+
+fn render_virtual_raid_builder_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let rec = &state.recovery;
+
+    let levels = [
+        (VirtualRaidLevel::Raid0, "RAID 0"),
+        (VirtualRaidLevel::Raid1, "RAID 1"),
+        (VirtualRaidLevel::Raid5, "RAID 5"),
+        (VirtualRaidLevel::Raid6, "RAID 6"),
+        (VirtualRaidLevel::Raid10, "RAID 10"),
+    ];
+    let level_labels: Vec<&str> = levels.iter().map(|(_, lbl)| *lbl).collect();
+    let level_idx = levels.iter().position(|(lv, _)| *lv == rec.raid_level);
+
+    let mut controls = row()
+        .w_full()
+        .gap(8.0)
+        .flex_wrap()
+        .center_y()
+        .child(
+            text(tr(lang, "raid.level"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        )
+        .child(
+            SegmentedControl::new(&level_labels, level_idx)
+                .fit()
+                .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
+                    if let Some(&(lv, _)) = levels.get(idx) {
+                        dispatch(s, tx, GuiAction::SetRaidLevel(lv));
+                    }
+                })
+                .build(k)
+                .key("recovery-raid-level-select"),
+        )
+        .child(
+            text(tr(lang, "raid.chunk_size_label"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        );
+    for (lbl, bytes) in [("64 KiB", 64u64 * 1024), ("512 KiB", 512u64 * 1024)] {
+        let active = rec.raid_chunk_size_bytes == bytes;
+        controls = controls.child(
+            Button::new(lbl)
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetRaidChunkSizeBytes(bytes));
+                })
+                .build(k),
+        );
+    }
+
+    let layouts: Vec<(VirtualRaidLayout, &str)> = if rec.raid_level == VirtualRaidLevel::Raid10 {
+        vec![
+            (
+                VirtualRaidLayout::Raid10Near,
+                tr(lang, "raid.layout_r10_near"),
+            ),
+            (
+                VirtualRaidLayout::Raid10Far,
+                tr(lang, "raid.layout_r10_far"),
+            ),
+        ]
+    } else {
+        vec![
+            (
+                VirtualRaidLayout::LeftSymmetric,
+                tr(lang, "raid.layout_left_sym"),
+            ),
+            (
+                VirtualRaidLayout::RightSymmetric,
+                tr(lang, "raid.layout_right_sym"),
+            ),
+            (
+                VirtualRaidLayout::LeftAsymmetric,
+                tr(lang, "raid.layout_left_asym"),
+            ),
+            (
+                VirtualRaidLayout::RightAsymmetric,
+                tr(lang, "raid.layout_right_asym"),
+            ),
+        ]
+    };
+    let layout_labels: Vec<&str> = layouts.iter().map(|(_, lbl)| *lbl).collect();
+    let layout_idx = layouts.iter().position(|(ly, _)| *ly == rec.raid_layout);
+    let layout_row = row()
+        .key("recovery-raid-layout-row")
+        .w_full()
+        .gap(8.0)
+        .flex_wrap()
+        .center_y()
+        .child(
+            text(tr(lang, "raid.layout_label"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        )
+        .child(
+            SegmentedControl::new(&layout_labels, layout_idx)
+                .fit()
+                .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
+                    if let Some(&(ly, _)) = layouts.get(idx) {
+                        dispatch(s, tx, GuiAction::SetRaidLayout(ly));
+                    }
+                })
+                .build(k)
+                .key("recovery-raid-layout-select"),
+        );
+
+    let add_row = row()
+        .w_full()
+        .gap(8.0)
+        .flex_wrap()
+        .center_y()
+        .child(
+            el().w(220.0).child(
+                TextInput::new(&state.v14_edits.raid_new_member)
+                    .placeholder("/path/to/member.img")
+                    .width(None)
+                    .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.raid_new_member)
+                    .on_change(move |s: &mut S, tx: &mut Tx| {
+                        let val = s.gui().v14_edits.raid_new_member.text.clone();
+                        dispatch(s, tx, GuiAction::SetRaidMemberNewDraft(val));
+                    })
+                    .build(k)
+                    .key("recovery-raid-member-input"),
+            ),
+        )
+        .child(
+            Button::new(tr(lang, "raid.members"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::AddRaidMemberPath(None));
+                })
+                .build(k)
+                .key("recovery-raid-add-member-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "picker.choose_file"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::PickFile(FilePickTarget::VirtualRaidMemberFile),
+                    );
+                })
+                .build(k)
+                .key("recovery-raid-pick-member-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "raid.assemble_btn"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .disabled(rec.raid_member_paths.is_empty())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ScanVirtualRaid { run_scan: true });
+                })
+                .build(k)
+                .key("recovery-raid-assemble-btn"),
+        );
+
+    let mut body = col()
+        .w_full()
+        .gap(8.0)
+        .child(controls)
+        .child(layout_row)
+        .child(add_row);
+
+    for (idx, slot) in rec.raid_member_paths.iter().enumerate() {
+        let label = slot
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| tr(lang, "raid.missing_slot").to_string());
+        body = body.child(
+            row()
+                .key(format!("recovery-raid-member-{idx}"))
+                .w_full()
+                .padding(6.0)
+                .gap(8.0)
+                .center_y()
+                .radius(k.radius.xs)
+                .fill(k.c.layer_02)
+                .child(neutral_badge(theme, format!("Disk #{idx}")))
+                .child(
+                    text(label)
+                        .font(k.ty.mono)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new(
+                        if slot.is_none()
+                            && rec
+                                .raid_member_stashed_paths
+                                .get(idx)
+                                .is_some_and(Option::is_some)
+                        {
+                            tr(lang, "raid.restore_slot")
+                        } else {
+                            tr(lang, "raid.missing_slot")
+                        },
+                    )
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Mini)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleRaidMemberMissingSlot(idx));
+                    })
+                    .build(k),
+                )
+                .child(
+                    Button::new("x")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::RemoveRaidMemberSlot(idx));
+                        })
+                        .build(k),
+                ),
+        );
+    }
+
+    if let Some(insp) = &rec.raid_inspection {
+        let mut insp_row = row()
+            .key("recovery-raid-inspection")
+            .w_full()
+            .gap(8.0)
+            .flex_wrap()
+            .center_y()
+            .child(neutral_badge(
+                theme,
+                format!(
+                    "{:?} • {}/{} disks • {}",
+                    insp.level,
+                    insp.present_members,
+                    insp.total_members,
+                    format_bytes(insp.logical_size_bytes)
+                ),
+            ));
+        if insp.degraded {
+            insp_row = insp_row.child(status_pill(
+                theme,
+                tr_fmt(
+                    lang,
+                    "raid.degraded_badge",
+                    &[("missing", &insp.missing_member_slots.len().to_string())],
+                ),
+                k.c.warning.fg,
+                k.c.warning.bg,
+                k.c.warning.border,
+            ));
+        }
+        body = body.child(insp_row);
+    }
+
+    section_card(
+        theme,
+        "recovery-raid-card",
+        tr(lang, "raid.title"),
         None,
         Some(k.c.info.fg),
         None,

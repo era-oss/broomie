@@ -1,0 +1,444 @@
+# Broomie Plain-English Explainer Dictionary (v0.13.0)
+# Offline zero-network reference database for processes, persistence entries, and cleaners.
+# Users can override or extend any entry at `<config_dir>/data/explainer.toml`.
+
+[processes."systemd"]
+title = "systemd Init & Service Manager"
+category = "system_daemon"
+safe_to_disable_or_clean = false
+summary = "Core Linux PID 1 init system and service supervisor that boots user space, manages daemons, mounts filesystems, and supervises session units."
+safety_notes = "Critical system process. Never terminate or suspend."
+
+[processes."kworker"]
+title = "Linux Kernel Worker Thread"
+category = "kernel_thread"
+safe_to_disable_or_clean = false
+summary = "Kernel-space background worker thread handling deferred I/O, workqueues, ACPI events, and device driver housekeeping."
+safety_notes = "Managed internally by the Linux kernel; cannot and must not be killed."
+
+[processes."kthreadd"]
+title = "Linux Kernel Thread Daemon"
+category = "kernel_thread"
+safe_to_disable_or_clean = false
+summary = "Root parent process (PID 2) for all Linux kernel threads."
+safety_notes = "Kernel core thread. Cannot be killed or suspended."
+
+[processes."dbus-daemon"]
+title = "D-Bus Message Bus Daemon"
+category = "system_ipc"
+safe_to_disable_or_clean = false
+summary = "Inter-process communication broker connecting desktop apps, portals, notifications, and system services."
+safety_notes = "Stopping D-Bus breaks desktop sessions and system IPC."
+
+[processes."pipewire"]
+title = "PipeWire Multimedia Router"
+category = "audio_video"
+safe_to_disable_or_clean = false
+summary = "Low-latency audio and video routing server powering desktop sound, screen sharing, and Bluetooth headsets."
+safety_notes = "Critical audio/session service; pausing will mute audio and break media capture."
+
+[processes."wireplumber"]
+title = "WirePlumber Session & Policy Manager"
+category = "audio_video"
+safe_to_disable_or_clean = false
+summary = "Policy controller for PipeWire that selects default audio/video devices and profiles automatically."
+safety_notes = "Critical audio/session service; keep running during active desktop sessions."
+
+[processes."pulseaudio"]
+title = "PulseAudio Sound Server"
+category = "audio_video"
+safe_to_disable_or_clean = false
+summary = "Desktop audio mixing and routing daemon used natively or via PipeWire compatibility."
+safety_notes = "Critical audio daemon; stopping interrupts active sound streams."
+
+[processes."xdg-desktop-portal"]
+title = "XDG Desktop Portal"
+category = "desktop_security"
+safe_to_disable_or_clean = false
+summary = "Sandboxed desktop integration broker providing file choosers, screenshot/screencast permissions, and Flatpak/Snap portals."
+safety_notes = "Needed for sandboxed app file dialogs and Wayland screen sharing."
+
+[processes."hyprland"]
+title = "Hyprland Wayland Compositor"
+category = "compositor"
+safe_to_disable_or_clean = false
+summary = "Dynamic tiling Wayland display compositor rendering your desktop windows, workspaces, and input events."
+safety_notes = "Terminating or suspending the compositor freezes or closes your entire graphical session."
+
+[processes."gnome-shell"]
+title = "GNOME Shell Compositor"
+category = "compositor"
+safe_to_disable_or_clean = false
+summary = "Core GNOME Wayland/X11 compositor and desktop shell managing windows, top bar, and overview."
+safety_notes = "Terminating or suspending ends or freezes the GNOME desktop session."
+
+[processes."kwin_wayland"]
+title = "KDE KWin Wayland Compositor"
+category = "compositor"
+safe_to_disable_or_clean = false
+summary = "KDE Plasma window manager and Wayland compositor handling rendering, shortcuts, and displays."
+safety_notes = "Terminating or suspending freezes or closes your Plasma session."
+
+[processes."xorg"]
+title = "X.Org Display Server"
+category = "compositor"
+safe_to_disable_or_clean = false
+summary = "X11 graphical display server managing legacy GUI windows, graphics drivers, and input."
+safety_notes = "Stopping Xorg immediately closes all X11 GUI applications."
+
+[processes."xwayland"]
+title = "Xwayland Compatibility Server"
+category = "compositor"
+safe_to_disable_or_clean = false
+summary = "Rootless X11 server inside a Wayland compositor allowing older X11 apps to render seamlessly."
+safety_notes = "Closing it kills any running X11-backed apps."
+
+[processes."networkmanager"]
+title = "NetworkManager Daemon"
+category = "networking"
+safe_to_disable_or_clean = false
+summary = "Manages Wi-Fi, Ethernet, VPN profiles, and DNS configuration across network state changes."
+safety_notes = "Stopping disconnects active Wi-Fi/Ethernet interfaces managed by NetworkManager."
+
+[processes."sshd"]
+title = "OpenSSH Server Daemon"
+category = "networking"
+safe_to_disable_or_clean = true
+summary = "Listens for incoming encrypted SSH remote login and SFTP file transfer connections."
+safety_notes = "Safe to disable on personal workstations if remote SSH access is not needed; never disable while logged in remotely via SSH."
+
+[processes."dockerd"]
+title = "Docker Engine Daemon"
+category = "developer_tool"
+safe_to_disable_or_clean = true
+summary = "Container runtime daemon managing Docker containers, images, volumes, and virtual networks."
+safety_notes = "Safe to stop or sleep when not running containers; active containers will stop."
+
+[processes."containerd"]
+title = "containerd Runtime"
+category = "developer_tool"
+safe_to_disable_or_clean = true
+summary = "Industry-standard container lifecycle supervisor backing Docker and Kubernetes workloads."
+safety_notes = "Do not kill while containers are actively performing writes."
+
+[processes."rust-analyzer"]
+title = "rust-analyzer Language Server"
+category = "developer_tool"
+safe_to_disable_or_clean = true
+summary = "Rust IDE language server indexing workspace crates, macros, and type hints; often holds significant RAM in large repos."
+safety_notes = "Safe to sleep or restart; your editor will re-spawn it automatically on demand."
+
+[processes."cargo"]
+title = "Rust Cargo Build Tool"
+category = "developer_tool"
+safe_to_disable_or_clean = true
+summary = "Rust package manager and compiler orchestrator executing builds, tests, and crate resolution."
+safety_notes = "Safe to restrain priority during heavy builds; avoid killing mid-link if you want incremental artifacts intact."
+
+[processes."node"]
+title = "Node.js JavaScript Runtime"
+category = "developer_tool"
+safe_to_disable_or_clean = true
+summary = "V8-based JavaScript/TypeScript runtime used by dev servers, language servers, Electron apps, and CLI tools."
+safety_notes = "Check command line before terminating so active build watchers or dev servers aren't interrupted unexpectedly."
+
+[processes."python3"]
+title = "Python 3 Interpreter"
+category = "developer_tool"
+safe_to_disable_or_clean = true
+summary = "Python runtime running user scripts, ML notebooks, system utilities, or background virtual environments."
+safety_notes = "Inspect command-line arguments to distinguish user scripts from system helpers."
+
+[processes."ollama"]
+title = "Ollama Local LLM Runner"
+category = "ai_runtime"
+safe_to_disable_or_clean = true
+summary = "Local large language model inference server holding model weights in system RAM or GPU VRAM."
+safety_notes = "Safe to sleep or stop when no local AI inference is in progress; frees substantial RAM/VRAM."
+
+[processes."firefox"]
+title = "Mozilla Firefox Browser"
+category = "browser"
+safe_to_disable_or_clean = true
+summary = "Web browser process or content sandbox tab holding web tabs, media buffers, and WebAssembly heaps."
+safety_notes = "Safe to pause/sleep background windows; unsaved form entries or active calls may pause."
+
+[processes."chromium"]
+title = "Chromium / Chrome Renderer"
+category = "browser"
+safe_to_disable_or_clean = true
+summary = "Blink/V8 browser main, GPU, or tab process powering Chromium, Google Chrome, or Electron desktop apps."
+safety_notes = "Can safely be restrained by ProBalance or slept when backgrounded; active audio/video calls will pause."
+
+[processes."chrome"]
+title = "Google Chrome Browser"
+category = "browser"
+safe_to_disable_or_clean = true
+summary = "Google Chrome browser process or isolated site renderer process."
+safety_notes = "Safe to sleep when idle; verify no downloads or meetings are active."
+
+[processes."code"]
+title = "Visual Studio Code"
+category = "developer_tool"
+safe_to_disable_or_clean = true
+summary = "Electron-based code editor main, renderer, or extension host process."
+safety_notes = "Save unsaved editor buffers before suspending or terminating."
+
+[processes."tailscaled"]
+title = "Tailscale Mesh VPN Daemon"
+category = "networking"
+safe_to_disable_or_clean = true
+summary = "Encrypted WireGuard mesh VPN daemon maintaining peer tunnels and MagicDNS routing."
+safety_notes = "Safe to stop when VPN connectivity isn't needed; stopping drops Tailnet connections."
+
+[processes."launchd"]
+title = "macOS launchd Service Manager"
+category = "system_daemon"
+safe_to_disable_or_clean = false
+summary = "Core macOS PID 1 process launcher managing system daemons, LaunchAgents, and XPC services."
+safety_notes = "Critical OS process. Never terminate or suspend."
+
+[processes."windowserver"]
+title = "macOS WindowServer"
+category = "compositor"
+safe_to_disable_or_clean = false
+summary = "macOS CoreGraphics compositor drawing every application window, menu bar, and display buffer."
+safety_notes = "Critical graphical session process; killing it logs out your session immediately."
+
+[processes."mds"]
+title = "macOS Spotlight Metadata Server"
+category = "system_daemon"
+safe_to_disable_or_clean = true
+summary = "Indexes local files for macOS Spotlight search. Occasional CPU/I/O spikes are normal after large file changes."
+safety_notes = "Can be priority-throttled cleanly; force-killing causes launchd to restart indexing."
+
+[processes."mds_stores"]
+title = "Spotlight Index Worker"
+category = "system_daemon"
+safe_to_disable_or_clean = true
+summary = "Spotlight worker maintaining full-text and metadata index stores."
+safety_notes = "Safe to restrain priority during heavy builds; launchd manages restarts."
+
+[processes."kernel_task"]
+title = "macOS XNU Kernel Task"
+category = "kernel_thread"
+safe_to_disable_or_clean = false
+summary = "Represents kernel threads and thermal throttling guardrails on macOS; high CPU percentage often indicates thermal mitigation."
+safety_notes = "Kernel process. Cannot be killed or suspended."
+
+[processes."svchost.exe"]
+title = "Windows Service Host"
+category = "system_daemon"
+safe_to_disable_or_clean = false
+summary = "Windows host process running one or more DLL-based system services in shared service groups."
+safety_notes = "Do not terminate blindly; inspect the hosted service name first."
+
+[processes."explorer.exe"]
+title = "Windows Explorer Shell"
+category = "compositor"
+safe_to_disable_or_clean = false
+summary = "Provides the Windows desktop, taskbar, Start menu, notification tray, and File Explorer windows."
+safety_notes = "Critical interactive shell; terminating removes taskbar/desktop until restarted."
+
+[processes."dwm.exe"]
+title = "Desktop Window Manager"
+category = "compositor"
+safe_to_disable_or_clean = false
+summary = "Hardware-accelerated Windows compositor rendering window borders, transparency, and animations."
+safety_notes = "Critical OS compositor; do not terminate or suspend."
+
+[processes."searchindexer.exe"]
+title = "Windows Search Indexer"
+category = "system_daemon"
+safe_to_disable_or_clean = true
+summary = "Background service building Windows file content and property search indexes."
+safety_notes = "Safe to lower priority when CPU/disk I/O is needed elsewhere."
+
+[processes."broomie"]
+title = "Broomie CLI & Engine"
+category = "broomie"
+safe_to_disable_or_clean = false
+summary = "Broomie's own CLI/TUI/daemon system maintenance and monitoring binary."
+safety_notes = "Protected self-process; never pause or terminate Broomie itself."
+
+[persistence."systemd-user"]
+title = "systemd User Service Unit"
+category = "persistence_unit"
+safe_to_disable_or_clean = true
+summary = "A user-scoped background service configured under ~/.config/systemd/user or /usr/lib/systemd/user that runs at login."
+safety_notes = "Review unit ExecStart binary and vendor before disabling; core desktop audio/portal units should stay enabled."
+
+[persistence."crontab"]
+title = "Scheduled Cron Job"
+category = "persistence_schedule"
+safe_to_disable_or_clean = true
+summary = "Recurring command scheduled via user or system crontab on a time expression."
+safety_notes = "Check whether backup or certificate renewal scripts depend on this entry before removing."
+
+[persistence."launchagent"]
+title = "macOS LaunchAgent Property List"
+category = "persistence_unit"
+safe_to_disable_or_clean = true
+summary = "macOS per-user background agent (.plist) launched on login via launchd."
+safety_notes = "Inspect ProgramArguments and code signature; Apple system agents in /System/Library are SIP-protected."
+
+[persistence."launchdaemon"]
+title = "macOS System LaunchDaemon"
+category = "persistence_unit"
+safe_to_disable_or_clean = false
+summary = "System-wide root daemon loaded at boot before any user logs in."
+safety_notes = "Disabling vendor helpers or VPN/security daemons may break dependent apps or require elevation."
+
+[persistence."xdg-autostart"]
+title = "XDG Desktop Autostart Entry"
+category = "persistence_autostart"
+safe_to_disable_or_clean = true
+summary = "A .desktop launcher in ~/.config/autostart that starts automatically when your graphical desktop opens."
+safety_notes = "Generally safe to disable for third-party tray apps or updaters to speed up login."
+
+[persistence."shell-profile"]
+title = "Shell Startup Script Hook"
+category = "persistence_shell"
+safe_to_disable_or_clean = true
+summary = "Command or environment export sourced when bash, zsh, or fish starts."
+safety_notes = "Unexpected background commands or obfuscated curl/eval lines in shell RC files warrant investigation."
+
+[persistence."ssh-authorized-keys"]
+title = "SSH Authorized Public Key"
+category = "persistence_access"
+safe_to_disable_or_clean = true
+summary = "Public key granting passwordless SSH login to this account."
+safety_notes = "Remove immediately if unfamiliar; confirm it is not your active deployment/admin key before deleting."
+
+[persistence."ld-preload"]
+title = "LD_PRELOAD / DYLD Library Injection"
+category = "persistence_hook"
+safe_to_disable_or_clean = false
+summary = "Dynamic linker preload hook that injects a shared library into spawned executables before normal symbols resolve."
+safety_notes = "Rarely needed outside profiling/overlay tools; unexpected entries are a strong persistence/tampering signal."
+
+[persistence."win-run-key"]
+title = "Windows Registry Run Key"
+category = "persistence_autostart"
+safe_to_disable_or_clean = true
+summary = "HKCU/HKLM Run registry entry starting a program automatically when a user signs in."
+safety_notes = "Safe to disable non-essential third-party tray utilities and updaters."
+
+[persistence."scheduled-task"]
+title = "Windows Scheduled Task"
+category = "persistence_schedule"
+safe_to_disable_or_clean = true
+summary = "Task Scheduler job triggered on login, idle, boot, or timer intervals."
+safety_notes = "Verify task action binary path and publisher before disabling."
+
+[cleaners."browser-caches"]
+title = "Web Browser Caches"
+category = "cache_cleaner"
+safe_to_disable_or_clean = true
+summary = "HTTP disk caches, shader caches, and code caches stored by Firefox, Chromium, Chrome, Safari, Brave, or Edge. Browsers rebuild them automatically."
+safety_notes = "Cookies, saved passwords, bookmarks, and extensions are untouched."
+
+[cleaners."user-caches"]
+title = "User Application Caches"
+category = "cache_cleaner"
+safe_to_disable_or_clean = true
+summary = "Rebuildable cache directories in XDG_CACHE_HOME / ~/Library/Caches / AppData\\Local\\Temp."
+safety_notes = "Safe to clean; closed apps simply re-download thumbnails or recompile local caches on next launch."
+
+[cleaners."temp-files"]
+title = "Stale Temporary Files"
+category = "temp_cleaner"
+safe_to_disable_or_clean = true
+summary = "Aged temporary scratch files and directories past the configured retention threshold."
+safety_notes = "Broomie enforces minimum file age and open-handle safety checks so active files are skipped."
+
+[cleaners."package-caches"]
+title = "Package Manager Download Caches"
+category = "dev_cleaner"
+safe_to_disable_or_clean = true
+summary = "Cached tarballs, wheels, crates, npm tarballs, and apt/pacman/brew downloaded archives already installed or obsolete."
+safety_notes = "Installed packages keep working normally; re-installing offline may require re-downloading."
+
+[cleaners."dev-caches"]
+title = "Developer Build & Toolchain Caches"
+category = "dev_cleaner"
+safe_to_disable_or_clean = true
+summary = "Stale Cargo target directories, Gradle/Maven caches, Xcode DerivedData, and Node build artifacts older than idle_days."
+safety_notes = "Source files are untouched; the next build for an affected project will recompile cleanly."
+
+[cleaners."system-logs"]
+title = "Rotated System & Journal Logs"
+category = "log_cleaner"
+safe_to_disable_or_clean = true
+summary = "Compressed/rotated historical log archives and stale diagnostic journals."
+safety_notes = "Active live log handles are preserved; clean only if you do not need older forensic logs."
+
+[cleaners."app-logs"]
+title = "Application Diagnostic Logs"
+category = "log_cleaner"
+safe_to_disable_or_clean = true
+summary = "Older per-application text logs and telemetry rotate files."
+safety_notes = "Safe to clean unless debugging a recent crash."
+
+[cleaners."crash-reports"]
+title = "Crash Dumps & Diagnostic Reports"
+category = "log_cleaner"
+safe_to_disable_or_clean = true
+summary = "Historical core dumps, minidumps, and crash diagnostic reports left by exited applications."
+safety_notes = "Safe to remove once you no longer need them for bug reporting."
+
+[cleaners."trash"]
+title = "OS Trash / Recycle Bin"
+category = "trash_cleaner"
+safe_to_disable_or_clean = true
+summary = "Files already moved to the system Trash or Recycle Bin by the user or Broomie's trash deletion mode."
+safety_notes = "Permanently deletes items inside Trash unless protected by excludes."
+
+[cleaners."docker-artifacts"]
+title = "Unused Docker Images & Build Cache"
+category = "dev_cleaner"
+safe_to_disable_or_clean = true
+summary = "Dangling container images, exited container layers, and buildx cache data."
+safety_notes = "Running containers and active named volumes are preserved unless explicitly targeted."
+
+[cleaners."old-kernels"]
+title = "Superseded OS Kernel Packages"
+category = "system_cleaner"
+safe_to_disable_or_clean = true
+summary = "Previous kernel versions kept after updates once a newer kernel has booted cleanly."
+safety_notes = "Always keeps the currently running kernel and latest fallback kernel untouched."
+
+[cleaners."sdk-retention"]
+title = "Old SDK / Runtime Versions"
+category = "dev_cleaner"
+safe_to_disable_or_clean = true
+summary = "Deprecated toolchains (Node/nvm, rustup toolchains, Python/pyenv, Java/SDKMAN, iOS Simulator runtimes) beyond keep_latest_sdk_count."
+safety_notes = "Retains the configured N newest versions per provider; verify legacy projects do not pin an older version."
+
+[cleaners."winapp2"]
+title = "Winapp2 Community Cleaner Pack"
+category = "community_rules"
+safe_to_disable_or_clean = true
+summary = "Opt-in community-maintained cleanup patterns transpiled from verified Winapp2.ini entries."
+safety_notes = "All imported entries undergo strict Broomie SafetyGuard path validation and exclude critical system/auth paths."
+
+[cleaners."filename-sanitize"]
+title = "Filename Normalization & Sanitization"
+category = "hygiene"
+safe_to_disable_or_clean = true
+summary = "Non-destructive rename planner converting spaces, invisible control/zero-width chars, or non-ASCII edge cases into clean filenames."
+safety_notes = "Checks for destination collisions first and never deletes file content."
+
+[cleaners."media-elf-hygiene"]
+title = "Corrupted Video & Zero-Byte ELF Scanner"
+category = "hygiene"
+safe_to_disable_or_clean = true
+summary = "Detects truncated/header-corrupt video containers and broken tiny/corrupted ELF binaries."
+safety_notes = "Read-only inspection by default; verify findings before moving to Trash or deleting."
+
+[cleaners."pup-scan"]
+title = "Adware & PUP Heuristic Scanner"
+category = "security"
+safe_to_disable_or_clean = true
+summary = "Scans user download, temp, and autostart locations for potentially unwanted programs, fake updaters, and adware patterns."
+safety_notes = "Suspicious files can be sealed reversibly into the encrypted ChaCha20-Poly1305 Quarantine Vault."

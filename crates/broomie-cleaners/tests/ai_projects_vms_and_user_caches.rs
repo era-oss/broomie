@@ -208,13 +208,11 @@ async fn ai_dev_cleaner_separates_caution_weights_from_safe_temp_caches_and_guar
         assert!(item.active_pids.is_empty());
     }
 
-    // Check Safe inference / temp caches
+    // Check Safe inference / temp caches vs Moderate model caches (`llama.cpp`, `mlx`)
     for cache_dir in [
         root.join(".cache/lm-studio/tmp"),
         root.join(".lmstudio/.internal/cache"),
         root.join(".cache/gpt4all"),
-        root.join(".cache/llama.cpp"),
-        root.join(".cache/mlx"),
         root.join("ComfyUI/temp"),
     ] {
         let item = items
@@ -223,6 +221,14 @@ async fn ai_dev_cleaner_separates_caution_weights_from_safe_temp_caches_and_guar
             .unwrap_or_else(|| panic!("missing cache item {}", cache_dir.display()));
         assert_eq!(item.risk, RiskLevel::Safe);
         assert!(item.selected_by_default);
+    }
+    for moderate_dir in [root.join(".cache/llama.cpp"), root.join(".cache/mlx")] {
+        let item = items
+            .iter()
+            .find(|i| i.path == moderate_dir)
+            .unwrap_or_else(|| panic!("missing moderate AI cache item {}", moderate_dir.display()));
+        assert_eq!(item.risk, RiskLevel::Moderate);
+        assert!(!item.selected_by_default);
     }
 
     // Active process guard (`llama-server`, `lms`, `comfyui`, `gpt4all`) prevents default selection

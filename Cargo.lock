@@ -588,32 +588,41 @@ dependencies = [
 
 [[package]]
 name = "broomie-analyzer"
-version = "0.9.1"
+version = "1.0.0"
 dependencies = [
+ "aho-corasick",
  "blake3",
  "broomie-platform",
  "chrono",
  "image",
  "infer",
  "jwalk",
+ "libc",
  "lofty",
+ "nix 0.32.0",
  "rayon",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio-util",
+ "toml",
  "tracing",
  "windows-sys 0.101.0",
+ "zeroize",
+ "zune-jpeg",
 ]
 
 [[package]]
 name = "broomie-cleaners"
-version = "0.9.1"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "broomie-platform",
  "chrono",
+ "flate2",
+ "futures-util",
  "globset",
  "include_dir",
  "jwalk",
@@ -633,7 +642,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-cli"
-version = "0.9.1"
+version = "1.0.0"
 dependencies = [
  "broomie-core",
  "broomie-mcp",
@@ -655,11 +664,13 @@ dependencies = [
 
 [[package]]
 name = "broomie-core"
-version = "0.9.1"
+version = "1.0.0"
 dependencies = [
  "async-trait",
+ "blake3",
  "broomie-analyzer",
  "broomie-cleaners",
+ "broomie-helper",
  "broomie-i18n",
  "broomie-monitor",
  "broomie-platform",
@@ -684,12 +695,13 @@ dependencies = [
  "tracing-subscriber",
  "trash",
  "windows-sys 0.101.0",
+ "zeroize",
  "zip",
 ]
 
 [[package]]
 name = "broomie-gui"
-version = "0.9.1"
+version = "1.0.0"
 dependencies = [
  "broomie-core",
  "broomie-i18n",
@@ -710,15 +722,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "broomie-helper"
+version = "1.0.0"
+dependencies = [
+ "broomie-platform",
+ "libc",
+ "nix 0.32.0",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "broomie-i18n"
-version = "0.9.1"
+version = "1.0.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "broomie-mcp"
-version = "0.9.1"
+version = "1.0.0"
 dependencies = [
  "broomie-core",
  "serde",
@@ -732,27 +761,33 @@ dependencies = [
 
 [[package]]
 name = "broomie-monitor"
-version = "0.9.1"
+version = "1.0.0"
 dependencies = [
  "broomie-platform",
  "broomie-storage",
  "chrono",
+ "include_dir",
+ "libc",
  "notify",
+ "rusqlite",
  "serde",
  "serde_json",
  "sysinfo",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "tokio-util",
  "toml",
  "tracing",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "broomie-platform"
-version = "0.9.1"
+version = "1.0.0"
 dependencies = [
  "directories",
+ "libc",
  "nix 0.32.0",
  "serde",
  "serde_json",
@@ -766,29 +801,38 @@ dependencies = [
 
 [[package]]
 name = "broomie-recovery"
-version = "0.9.1"
+version = "1.0.0"
 dependencies = [
+ "aho-corasick",
+ "blake3",
  "broomie-platform",
  "chrono",
  "crc32fast",
  "directories",
  "flate2",
  "image",
+ "libc",
+ "memchr",
  "nix 0.32.0",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio-util",
+ "toml",
  "tracing",
  "windows-sys 0.101.0",
+ "zeroize",
 ]
 
 [[package]]
 name = "broomie-storage"
-version = "0.9.1"
+version = "1.0.0"
 dependencies = [
+ "broomie-platform",
  "chrono",
+ "flate2",
  "rusqlite",
  "serde",
  "serde_json",
@@ -799,7 +843,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-tui"
-version = "0.9.1"
+version = "1.0.0"
 dependencies = [
  "arboard",
  "broomie-core",
@@ -4749,9 +4793,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

@@ -1,3 +1,5 @@
+pub mod batch_queue;
+pub mod blueprints;
 mod linux;
 mod macos;
 mod orphans;
@@ -15,6 +17,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AnalyzerError;
 
+pub use batch_queue::{
+    BatchUninstallItem, BatchUninstallItemResult, BatchUninstallQueuePlan, BatchUninstallReport,
+    BatchUninstallStatus, execute_batch_uninstall_queue,
+    execute_batch_uninstall_queue_with_progress, plan_batch_uninstall_queue,
+};
+pub use blueprints::{
+    AppBlueprintCatalog, AppBlueprintEntry, classify_remnant_kind, expand_blueprint_template,
+};
 pub use linux::{
     parse_desktop_file, parse_dpkg_query, parse_flatpak_list, parse_pacman_qi, parse_rpm_qa,
     resolve_linux_icon_in_roots,
@@ -24,17 +34,62 @@ pub use macos::{
     parse_brew_versions, parse_info_plist_strings_name, parse_lsbom_paths, parse_macos_info_plist,
     resolve_macos_bundle_icon_path,
 };
-pub use orphans::find_orphaned_app_data;
+pub use orphans::{find_orphaned_app_data, find_orphaned_app_data_with_traces};
 pub use remnants::{
-    find_app_factory_reset_remnants, find_app_leftovers, find_app_remnants,
-    find_forced_uninstall_remnants, is_personal_user_data_remnant, official_uninstaller_warning,
-    scan_config_references,
+    find_app_factory_reset_remnants, find_forced_uninstall_remnants, is_personal_user_data_remnant,
+    official_uninstaller_warning, scan_config_references,
 };
+pub(crate) use windows::expand_windows_env_vars;
 pub use windows::{
     SilentUninstallPlan, build_windows_reg_backup_command, find_orphaned_windows_entries,
-    infer_windows_silent_uninstall_plan, parse_windows_display_icon_path,
-    parse_windows_silent_uninstall_plan, parse_windows_uninstall_entries,
+    find_orphaned_windows_entries_with_traces, infer_windows_silent_uninstall_plan,
+    parse_windows_appx_json, parse_windows_display_icon_path, parse_windows_silent_uninstall_plan,
+    parse_windows_uninstall_entries,
 };
+
+/// Scans standard OS locations and curated app blueprints for directories/files matching
+/// `app_filter` or unmatched by `installed` apps.
+pub fn find_app_remnants(
+    paths: &StandardPaths,
+    installed: &[InstalledApp],
+    app_filter: Option<&str>,
+) -> Result<Vec<AppRemnant>, AnalyzerError> {
+    let mut results = remnants::find_app_remnants(paths, installed, app_filter)?;
+    if let Ok(catalog) = blueprints::AppBlueprintCatalog::for_paths(paths) {
+        let existing: HashSet<PathBuf> = results.iter().map(|r| r.path.clone()).collect();
+        results.extend(blueprints::discover_blueprint_remnants_for_filter(
+            &catalog, paths, installed, app_filter, &existing,
+        ));
+        results.sort_by(|a, b| {
+            b.size_bytes
+                .cmp(&a.size_bytes)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+    }
+    Ok(results)
+}
+
+/// Discovers leftover config, cache, data, log, and LaunchAgent/LaunchDaemon files belonging to
+/// `app` across OS locations and curated app blueprints while respecting sibling-app protections.
+pub fn find_app_leftovers(
+    paths: &StandardPaths,
+    installed: &[InstalledApp],
+    app: &InstalledApp,
+) -> Result<Vec<AppRemnant>, AnalyzerError> {
+    let mut results = remnants::find_app_leftovers(paths, installed, app)?;
+    if let Ok(catalog) = blueprints::AppBlueprintCatalog::for_paths(paths) {
+        let existing: HashSet<PathBuf> = results.iter().map(|r| r.path.clone()).collect();
+        results.extend(blueprints::discover_blueprint_remnants_for_app(
+            &catalog, paths, installed, app, &existing,
+        ));
+        results.sort_by(|a, b| {
+            b.size_bytes
+                .cmp(&a.size_bytes)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+    }
+    Ok(results)
+}
 
 /// Package or bundle source of an installed application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -58,7 +113,7 @@ pub enum AppSource {
 }
 
 /// Metadata describing an installed application.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstalledApp {
     /// Human-readable application name.
     pub name: String,
@@ -97,7 +152,7 @@ pub enum RemnantKind {
 }
 
 /// Detected leftover application directory or file.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppRemnant {
     /// Inferred application name for this remnant.
     pub app_name: String,
@@ -232,7 +287,8 @@ pub fn system_app_reason(app: &InstalledApp) -> Option<&'static str> {
 }
 
 fn is_windows_inbox_package_token(token: &str) -> bool {
-    let t = token.trim().to_ascii_lowercase();
+    let trimmed = token.trim().to_ascii_lowercase();
+    let t = trimmed.strip_prefix("msix:").unwrap_or(&trimmed);
     t.starts_with("microsoftwindows.")
         || t.starts_with("microsoft.windows.")
         || t.starts_with("microsoft.windowsstore")
@@ -395,14 +451,19 @@ pub struct ConfigReference {
 }
 
 /// Confidence level assigned to an orphaned application data entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum RemnantConfidence {
     /// Ambiguous, short, or vendor-umbrella folder.
     Low,
     /// Standalone app-named folder with no matching installed app.
+    #[serde(alias = "Questionable")]
     Medium,
     /// Reverse-DNS bundle ID or stale (>30 days) uninstalled app folder with no installed match/sibling.
     High,
+    /// Backed by an Install-Trace diff or Curated App Blueprint + exact Bundle-ID/GUID match
+    /// with zero active references.
+    #[serde(alias = "VeryGood")]
+    Definite,
 }
 
 /// Orphaned application data directory, file, or registry/service leftover with confidence scoring.
@@ -422,7 +483,7 @@ pub struct OrphanedAppEntry {
     pub confidence: RemnantConfidence,
     /// Human-readable explanation for the confidence score.
     pub reason: String,
-    /// Whether this entry should be pre-selected (`true` ONLY for `High` confidence).
+    /// Whether this entry should be pre-selected (`true` ONLY for `Definite` or `High` confidence).
     pub selected_by_default: bool,
 }
 
@@ -1331,6 +1392,94 @@ mod tests {
             windows::expand_windows_env_vars("%%literal%%"),
             "%%literal%%"
         );
+        assert_eq!(
+            windows::expand_windows_env_vars_with_lookup(r"%LOCALAPPDATA%\Apps\tool.exe", |k| (k
+                .eq_ignore_ascii_case("localappdata"))
+            .then(|| r"C:\Users\Dev\AppData\Local".to_string()),),
+            r"C:\Users\Dev\AppData\Local\Apps\tool.exe"
+        );
+    }
+
+    #[test]
+    fn find_orphaned_windows_entries_expands_env_vars_before_protected_and_existence_checks() {
+        let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
+        let existing_manifest = PathBuf::from(&manifest_dir).join("Cargo.toml");
+        assert!(existing_manifest.is_file());
+
+        let entries = vec![
+            // Present executable referenced via %CARGO_MANIFEST_DIR% -> must NOT be orphaned.
+            WindowsUninstallEntry {
+                registry_key:
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\LiveEnvApp"
+                        .to_string(),
+                display_name: "Live Env App".to_string(),
+                install_location: Some(PathBuf::from("%CARGO_MANIFEST_DIR%")),
+                executable_path: Some(PathBuf::from("%CARGO_MANIFEST_DIR%/Cargo.toml")),
+                uninstall_string: None,
+                kind: WindowsEntryKind::UninstallKey,
+            },
+            // Present executable referenced via %CARGO_MANIFEST_DIR% inside uninstall_string -> must NOT be orphaned.
+            WindowsUninstallEntry {
+                registry_key:
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\LiveCmdEnvApp"
+                        .to_string(),
+                display_name: "Live Cmd Env App".to_string(),
+                install_location: None,
+                executable_path: None,
+                uninstall_string: Some("\"%CARGO_MANIFEST_DIR%/Cargo.toml\" /S".to_string()),
+                kind: WindowsEntryKind::UninstallKey,
+            },
+            // Missing exe via %CARGO_MANIFEST_DIR%, while install_location via %CARGO_MANIFEST_DIR% exists -> Medium.
+            WindowsUninstallEntry {
+                registry_key:
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\PartialEnvApp"
+                        .to_string(),
+                display_name: "Partial Env App".to_string(),
+                install_location: Some(PathBuf::from("%CARGO_MANIFEST_DIR%/src")),
+                executable_path: Some(PathBuf::from(
+                    "%CARGO_MANIFEST_DIR%/src/__missing_app__.exe",
+                )),
+                uninstall_string: None,
+                kind: WindowsEntryKind::UninstallKey,
+            },
+            // Both exe and install_location missing via %CARGO_MANIFEST_DIR% -> High with expanded path.
+            WindowsUninstallEntry {
+                registry_key:
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\GoneEnvApp"
+                        .to_string(),
+                display_name: "Gone Env App".to_string(),
+                install_location: Some(PathBuf::from("%CARGO_MANIFEST_DIR%/__missing_dir__")),
+                executable_path: Some(PathBuf::from(
+                    "%CARGO_MANIFEST_DIR%/__missing_dir__/gone.exe",
+                )),
+                uninstall_string: None,
+                kind: WindowsEntryKind::UninstallKey,
+            },
+        ];
+
+        let orphaned = find_orphaned_windows_entries(&entries);
+        assert!(!orphaned.iter().any(|o| o.app_guess == "Live Env App"));
+        assert!(!orphaned.iter().any(|o| o.app_guess == "Live Cmd Env App"));
+
+        let partial = orphaned
+            .iter()
+            .find(|o| o.app_guess == "Partial Env App")
+            .expect("Partial Env App should be detected");
+        assert_eq!(partial.confidence, RemnantConfidence::Medium);
+        assert_eq!(
+            partial.path,
+            PathBuf::from(format!("{manifest_dir}/src/__missing_app__.exe"))
+        );
+
+        let gone = orphaned
+            .iter()
+            .find(|o| o.app_guess == "Gone Env App")
+            .expect("Gone Env App should be detected");
+        assert_eq!(gone.confidence, RemnantConfidence::High);
+        assert_eq!(
+            gone.path,
+            PathBuf::from(format!("{manifest_dir}/__missing_dir__/gone.exe"))
+        );
     }
 
     #[test]
@@ -1893,5 +2042,176 @@ mod tests {
         );
         assert_eq!(parse_windows_display_icon_path("rundll32.exe,1"), None);
         assert_eq!(parse_windows_display_icon_path("   "), None);
+    }
+
+    #[test]
+    fn uninstaller_sec01_sec02_sec06_sec07_sec08_sec09_sec30_regression_suite() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path();
+        std::fs::create_dir_all(home.join(".aws")).unwrap();
+        std::fs::write(home.join(".aws/credentials"), b"key").unwrap();
+        std::fs::create_dir_all(home.join(".kube")).unwrap();
+        std::fs::write(home.join(".kube/config"), b"cfg").unwrap();
+        std::fs::create_dir_all(home.join(".config/nvim")).unwrap();
+        let tb_profile = home.join(".thunderbird/default");
+        std::fs::create_dir_all(&tb_profile).unwrap();
+        let paths = StandardPaths::for_home(home.to_path_buf());
+
+        // SEC-01: unfiltered blueprint remnant scan must NEVER flag ~/.aws, ~/.kube, ~/.config/nvim,
+        // nor ~/.thunderbird when Thunderbird is installed, nor match single-segment `notepad` IDs.
+        let installed = vec![InstalledApp {
+            name: "Thunderbird".into(),
+            identifier: "org.mozilla.thunderbird".into(),
+            version: None,
+            install_path: None,
+            estimated_size_bytes: None,
+            installed_at: None,
+            source: AppSource::Flatpak,
+            icon_path: None,
+        }];
+        let remnants = find_app_remnants(&paths, &installed, None).unwrap();
+        assert!(
+            !remnants.iter().any(|r| {
+                let s = r.path.to_string_lossy();
+                s.contains(".aws")
+                    || s.contains(".kube")
+                    || s.contains("nvim")
+                    || s.contains(".thunderbird")
+            }),
+            "protected/shared directory leaked into remnants: {remnants:?}"
+        );
+
+        // SEC-02: orphan detector ignores installed traces, symlinks, and parent-dir promotion.
+        let orphan_root = paths.config_dir.clone();
+        let sibling_app_dir = orphan_root.join("ThunderbirdDemo");
+        let extra_trace_file = home.join("outside.dat");
+        std::fs::create_dir_all(&sibling_app_dir).unwrap();
+        std::fs::write(&extra_trace_file, b"keep").unwrap();
+        #[cfg(unix)]
+        {
+            let link_trace = home.join("linked_orphan");
+            std::os::unix::fs::symlink(&extra_trace_file, &link_trace).unwrap();
+            let traces = vec![crate::InstallDiffReport {
+                trace_id: "t1".into(),
+                app_name: "Thunderbird".into(),
+                baseline_at: chrono::Utc::now(),
+                completed_at: chrono::Utc::now(),
+                roots: Vec::new(),
+                added_paths: vec![
+                    crate::TracedPathEntry {
+                        path: orphan_root.clone(),
+                        size_bytes: 100,
+                        is_dir: true,
+                    },
+                    crate::TracedPathEntry {
+                        path: link_trace,
+                        size_bytes: 4,
+                        is_dir: false,
+                    },
+                ],
+                modified_paths: Vec::new(),
+                total_added_bytes: 104,
+            }];
+            let profile = PlatformProfile {
+                os: OsKind::Linux(broomie_platform::LinuxDistro::Arch),
+                arch: "x86_64".to_string(),
+                hostname: "linux-test".to_string(),
+                is_wsl: false,
+                is_container: false,
+                desktop_env: None,
+                privilege: broomie_platform::PrivilegeLevel::User,
+                package_managers: Vec::new(),
+                toolchains: Vec::new(),
+                elevation_tools: Vec::new(),
+            };
+            let orphans =
+                find_orphaned_app_data_with_traces(&profile, &paths, &installed, &traces, None);
+            assert!(
+                !orphans
+                    .iter()
+                    .any(|o| o.path == orphan_root || o.path.ends_with("linked_orphan")),
+                "installed/parent/symlink orphan leaked: {orphans:?}"
+            );
+        }
+
+        // SEC-06: batch queue blocks raw shells & script interpreters; Windows parser ignores
+        // generic "burn" paths and preserves arguments.
+        let blocked_app = InstalledApp {
+            name: "BadUninst".into(),
+            identifier: "bad.uninst".into(),
+            version: None,
+            install_path: None,
+            estimated_size_bytes: None,
+            installed_at: None,
+            source: AppSource::Other,
+            icon_path: None,
+        };
+        let queue_plan = plan_batch_uninstall_queue(
+            vec![BatchUninstallItem {
+                app: blocked_app,
+                uninstall_program: Some("/bin/sh".into()),
+                uninstall_args: vec!["-c".into(), "echo evil".into()],
+                silent_plan: None,
+                include_remnants: true,
+                keep_personal_data: true,
+            }],
+            true,
+        );
+        assert_eq!(queue_plan.manual_required_count, 1);
+
+        assert!(
+            parse_windows_silent_uninstall_plan(
+                "BurnTool",
+                Some(r#""C:\Program Files\BurnTool\burner.exe" /SILENT"#),
+                None,
+                None,
+                None,
+            )
+            .is_none(),
+            "substring 'burn' in path must not falsely classify as WiX/Burn"
+        );
+        let custom_plan = parse_windows_silent_uninstall_plan(
+            "BurnTool",
+            None,
+            Some(r#""C:\Program Files\BurnTool\burner.exe" /QUIET /NOCANCEL"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(custom_plan.framework, "QuietUninstall");
+        assert!(custom_plan.args.iter().any(|a| a == "/QUIET"));
+        assert!(custom_plan.args.iter().any(|a| a == "/NOCANCEL"));
+
+        // SEC-07: nested dict key inside Info.plist does not override top-level key.
+        let nested_plist = r#"<plist><dict>
+            <key>Sub</key><dict><key>CFBundleName</key><string>NestedName</string></dict>
+            <key>CFBundleName</key><string>Outer &amp; True</string>
+        </dict></plist>"#;
+        assert_eq!(
+            extract_plist_string(nested_plist, "CFBundleName").as_deref(),
+            Some("Outer & True")
+        );
+
+        // SEC-08: Linux icon theme Inherits traversal rejected.
+        let themes = home.join("themes");
+        std::fs::create_dir_all(themes.join("bad")).unwrap();
+        std::fs::write(
+            themes.join("bad/index.theme"),
+            "[Icon Theme]\nInherits=../../etc\n",
+        )
+        .unwrap();
+        std::fs::write(home.join("index.theme"), "not_reachable").unwrap();
+        assert!(linux::read_theme_inherits(&[themes], "bad").is_empty());
+
+        // SEC-09 + SEC-30: case-insensitive Windows blueprint vars, multi-drive Windows protection,
+        // and msix: prefix handling on Windows inbox apps.
+        assert!(expand_blueprint_template("%appdata%/Foo", &paths).is_some());
+        assert!(remnants::is_protected_parent_or_personal_dir(
+            Path::new(r"D:\Windows"),
+            &paths
+        ));
+        assert!(is_windows_inbox_package_token(
+            "msix:Microsoft.WindowsStore"
+        ));
     }
 }

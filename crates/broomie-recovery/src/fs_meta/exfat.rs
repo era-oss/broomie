@@ -19,6 +19,10 @@ use crate::model::{
 };
 use crate::safety::portable_name;
 
+const MAX_EXFAT_DIRECTORIES: usize = 50_000;
+const MAX_EXFAT_FILES: usize = 500_000;
+const MAX_EXFAT_DIRECTORY_BYTES: usize = 128 * 1024 * 1024;
+
 struct ExFatHeader {
     fat_offset: u64,
     fat_bytes: u64,
@@ -126,6 +130,8 @@ pub fn scan_exfat(
     }];
     let mut candidates = Vec::new();
     let mut visited = HashSet::new();
+    let mut dirs_scanned = 0usize;
+    let mut dir_bytes_scanned = root_bytes.len();
     let mut queue = vec![(
         "<Deleted Root>".to_string(),
         hdr.root_cluster,
@@ -135,13 +141,19 @@ pub fn scan_exfat(
     )];
 
     while let Some((dir_path, cluster, depth, dir_no_fat_chain, dir_data_len)) = queue.pop() {
-        if cancel.is_cancelled() || depth > 32 || !visited.insert(cluster) {
+        if cancel.is_cancelled()
+            || depth > 32
+            || dirs_scanned >= MAX_EXFAT_DIRECTORIES
+            || dir_bytes_scanned >= MAX_EXFAT_DIRECTORY_BYTES
+            || candidates.len() >= MAX_EXFAT_FILES
+            || !visited.insert(cluster)
+        {
             continue;
         }
         let dir_bytes = if cluster == hdr.root_cluster {
             root_bytes.clone()
         } else {
-            read_exfat_chain(
+            let bytes = read_exfat_chain(
                 reader,
                 &hdr,
                 &fat,
@@ -149,8 +161,11 @@ pub fn scan_exfat(
                 8 * 1024 * 1024,
                 dir_no_fat_chain,
                 dir_data_len,
-            )?
+            )?;
+            dir_bytes_scanned = dir_bytes_scanned.saturating_add(bytes.len());
+            bytes
         };
+        dirs_scanned += 1;
 
         let entries: Vec<&[u8]> = dir_bytes
             .as_chunks::<32>()
@@ -219,7 +234,10 @@ pub fn scan_exfat(
 
             let max_cluster_excl = u64::from(hdr.cluster_count) + 2;
             if is_dir {
-                if first_cluster >= 2 && u64::from(first_cluster) < max_cluster_excl {
+                if first_cluster >= 2
+                    && u64::from(first_cluster) < max_cluster_excl
+                    && dir_nodes.len() < MAX_EXFAT_DIRECTORIES
+                {
                     dir_nodes.push(DirNodeInput {
                         id: u64::from(first_cluster),
                         parent_id: u64::from(cluster),
@@ -255,7 +273,7 @@ pub fn scan_exfat(
                 recover_exfat_extents(&hdr, &fat, first_cluster, data_length)
             };
 
-            if extents.is_empty() {
+            if extents.is_empty() || candidates.len() >= MAX_EXFAT_FILES {
                 continue;
             }
 
@@ -328,20 +346,20 @@ fn read_exfat_chain(
     let max_cluster_excl = u64::from(hdr.cluster_count) + 2;
 
     if no_fat_chain {
-        let mut cur_u64 = u64::from(start_cluster);
-        while cur_u64 >= 2 && cur_u64 < max_cluster_excl && out.len() < target_bytes {
-            let off = hdr
-                .cluster_heap_offset
-                .saturating_add((cur_u64 - 2).saturating_mul(hdr.cluster_size));
-            let take = csize.min(target_bytes - out.len());
-            let old = out.len();
-            out.resize(old + take, 0);
-            let got = reader.read_exact_or_eof(off, &mut out[old..old + take])?;
-            out.truncate(old + got);
-            if got < take {
-                break;
+        let start_u64 = u64::from(start_cluster);
+        if start_u64 >= 2 && start_u64 < max_cluster_excl {
+            let avail_clusters = max_cluster_excl - start_u64;
+            let avail_bytes = avail_clusters.saturating_mul(hdr.cluster_size);
+            let take =
+                usize::try_from(avail_bytes.min(target_bytes as u64)).unwrap_or(target_bytes);
+            if take > 0 {
+                let off = hdr
+                    .cluster_heap_offset
+                    .saturating_add((start_u64 - 2).saturating_mul(hdr.cluster_size));
+                out.resize(take, 0);
+                let got = reader.read_exact_or_eof(off, &mut out[..take])?;
+                out.truncate(got);
             }
-            cur_u64 = cur_u64.saturating_add(1);
         }
         return Ok(out);
     }
@@ -354,18 +372,46 @@ fn read_exfat_chain(
         && visited.insert(cur)
         && out.len() < target_bytes
     {
-        let off = cluster_to_offset(hdr, cur);
-        let take = csize.min(target_bytes - out.len());
+        let run_start = cur;
+        let mut run_clusters = 1usize;
+        let mut tail = cur;
+        let mut next_after_run: Option<u32> = None;
+
+        while run_clusters.saturating_mul(csize) < target_bytes - out.len() {
+            let next = read_exfat_fat(fat, tail).unwrap_or(0xFFFF_FFFF);
+            if !(2..0xFFFF_FFF8).contains(&next) || u64::from(next) >= max_cluster_excl {
+                break;
+            }
+            if next == tail.saturating_add(1) && visited.insert(next) {
+                tail = next;
+                run_clusters += 1;
+            } else {
+                next_after_run = Some(next);
+                break;
+            }
+        }
+
+        let off = cluster_to_offset(hdr, run_start);
+        let take = run_clusters
+            .saturating_mul(csize)
+            .min(target_bytes - out.len());
         let old = out.len();
         out.resize(old + take, 0);
         let got = reader.read_exact_or_eof(off, &mut out[old..old + take])?;
         out.truncate(old + got);
-
-        let next = read_exfat_fat(fat, cur).unwrap_or(0xFFFF_FFFF);
-        if !(2..0xFFFF_FFF8).contains(&next) {
+        if got < take {
             break;
         }
-        cur = next;
+
+        if let Some(next) = next_after_run {
+            cur = next;
+        } else {
+            let next = read_exfat_fat(fat, tail).unwrap_or(0xFFFF_FFFF);
+            if !(2..0xFFFF_FFF8).contains(&next) {
+                break;
+            }
+            cur = next;
+        }
     }
     Ok(out)
 }

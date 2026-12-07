@@ -37,10 +37,23 @@ pub fn has_go_cache_readme_signature(dir: &Path) -> bool {
     text.contains(GO_CACHE_README_SIGNATURE)
 }
 
-/// Returns `true` if `dir` is a verified Go build cache directory containing both the official
-/// `README` signature and at least one 2-character hex bucket subdirectory (`00`..`ff`).
+/// Returns `true` if `dir` is a verified non-symlink Go build cache directory containing both
+/// the official non-symlink `README` signature and at least one 2-character hex bucket subdir.
 pub fn is_verified_go_build_cache(dir: &Path) -> bool {
-    if !dir.is_dir() || !has_go_cache_readme_signature(dir) {
+    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if crate::fs_util::is_symlink_or_reparse_point(&dir_meta) || !dir_meta.is_dir() {
+        return false;
+    }
+    let readme = dir.join("README");
+    let Ok(readme_meta) = std::fs::symlink_metadata(&readme) else {
+        return false;
+    };
+    if crate::fs_util::is_symlink_or_reparse_point(&readme_meta)
+        || !readme_meta.is_file()
+        || !has_go_cache_readme_signature(dir)
+    {
         return false;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -51,7 +64,7 @@ pub fn is_verified_go_build_cache(dir: &Path) -> bool {
         let name_str = name.to_string_lossy();
         name_str.len() == 2
             && name_str.bytes().all(|b| b.is_ascii_hexdigit())
-            && entry.file_type().is_ok_and(|ft| ft.is_dir())
+            && crate::fs_util::is_real_dir(&entry.path())
     })
 }
 
@@ -59,7 +72,7 @@ fn collect_scattered_go_caches(paths: &broomie_platform::StandardPaths) -> Vec<P
     let mut cache_parents = Vec::new();
     for tmpl in ["$XDG_CACHE_HOME", "~/.cache", "~/Library/Caches"] {
         if let Some(p) = paths.expand_template(tmpl)
-            && p.is_dir()
+            && crate::fs_util::is_real_dir(&p)
             && !cache_parents.contains(&p)
         {
             cache_parents.push(p);
@@ -224,18 +237,25 @@ impl CleanerModule for GoDevCleaner {
                 });
             }
 
-            // 2. GOMODCACHE cleaned via `go clean -modcache` so read-only module dirs clean cleanly.
+            // 2. Active GOMODCACHE only (precedence: GOMODCACHE > GOPATH/pkg/mod > ~/go/pkg/mod)
+            // because `go clean -modcache` operates only on the single active Go module cache.
             if has_go {
                 let mut mod_candidates = Vec::new();
                 mod_candidates.extend(resolve_env_override_paths("GOMODCACHE", "", &paths.home));
-                mod_candidates.extend(resolve_env_override_paths("GOPATH", "pkg/mod", &paths.home));
+                if mod_candidates.is_empty() {
+                    mod_candidates.extend(resolve_env_override_paths(
+                        "GOPATH",
+                        "pkg/mod",
+                        &paths.home,
+                    ));
+                }
                 if let Some(default_mod) = paths.expand_template("~/go/pkg/mod")
-                    && std::fs::symlink_metadata(&default_mod).is_ok()
+                    && crate::fs_util::is_real_dir(&default_mod)
                 {
                     mod_candidates.push(default_mod);
                 }
 
-                for mod_dir in mod_candidates {
+                for mod_dir in mod_candidates.into_iter().filter(|d| crate::fs_util::is_real_dir(d)).take(1) {
                     if cancel_bg.is_cancelled() {
                         return Err(CleanerError::Cancelled);
                     }

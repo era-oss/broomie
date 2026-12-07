@@ -8,18 +8,29 @@ pub mod cloud;
 pub mod daemon;
 pub mod dev_v04;
 pub mod doctor;
+pub mod helper;
 pub mod history;
+pub mod hygiene_deep;
+pub mod manpage;
+pub mod monitor;
+pub mod network;
 pub mod optimize;
+pub mod plan;
+pub mod quarantine;
 pub mod radar;
 pub mod recover;
 pub mod rules;
 pub mod scan_clean;
+pub mod secret_run;
 pub mod sentinel;
+pub mod sleep;
 pub mod slim;
+pub mod smart;
 pub mod status;
 pub mod telemetry;
 pub mod tools;
 pub mod touchid;
+pub mod triggers;
 pub mod upgrade;
 pub mod vault;
 
@@ -42,11 +53,12 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::cli::{
     AgentsSubcommand, AuditSubcommand, AutostartSubcommand, BundleSubcommand, Cli, CloudSubcommand,
-    Commands, DaemonSubcommand, DevSubcommand, ExtensionsSubcommand, HygieneSubcommand,
-    OptimizeSubcommand, PrivacySubcommand, RadarSubcommand, RecoverSessionsSubcommand,
-    RecoverSnapshotsSubcommand, RecoverSubcommand, ReportFormatArg, RulesSubcommand,
-    SanitizeSubcommand, SentinelSubcommand, StartupSubcommand, TelemetrySubcommand,
-    UninstallSubcommand, UninstallTraceSubcommand, VaultSubcommand,
+    Commands, DaemonSubcommand, DevSubcommand, ExtensionsSubcommand, HelperSubcommand,
+    HygieneSubcommand, OptimizeSubcommand, PlanSubcommand, PrivacySubcommand, RadarSubcommand,
+    RecoverSessionsSubcommand, RecoverSnapperSubcommand, RecoverSnapshotsSubcommand,
+    RecoverSubcommand, ReportFormatArg, RulesSubcommand, SanitizeSubcommand, SentinelSubcommand,
+    StartupSubcommand, TelemetrySubcommand, UninstallSubcommand, UninstallTraceSubcommand,
+    VaultSubcommand,
 };
 
 /// Policy governing interactive confirmation prompts for destructive operations.
@@ -394,13 +406,23 @@ fn read_password_from_stdin() -> miette::Result<ElevationPassword> {
 
 /// Returns `true` when `cmd` is a human-readable interactive CLI command eligible for
 /// emitting the post-command `stderr` update banner (excludes TUI, MCP, Completions,
-/// Update, Monitor, Daemon `Run`/`Schema`, Sentinel `Run`, and all `--json` outputs).
+/// Manpage, Update, Monitor, Daemon `Run`/`Schema`, Sentinel `Run`, and all `--json` outputs).
 pub(crate) fn command_supports_update_notice(cmd: &Option<Commands>) -> bool {
     match cmd {
         None
         | Some(
-            Commands::Mcp | Commands::Completions(_) | Commands::Update(_) | Commands::Monitor,
+            Commands::Mcp
+            | Commands::SecretRun(_)
+            | Commands::Completions(_)
+            | Commands::Manpage
+            | Commands::Update(_),
         ) => false,
+        Some(Commands::Monitor(m)) => !m.locks.is_empty() && !m.json,
+        Some(Commands::Network(a)) => !a.json,
+        Some(Commands::Quarantine(a)) => !a.json,
+        Some(Commands::Sleep(a)) => !a.json,
+        Some(Commands::Triggers(a)) => !a.json,
+        Some(Commands::HygieneDeep(a)) => !a.json,
         Some(Commands::Care(a)) => !a.json,
         Some(Commands::Analytics(a)) => !a.json,
         Some(Commands::Hygiene(a)) => match &a.command {
@@ -412,7 +434,8 @@ pub(crate) fn command_supports_update_notice(cmd: &Option<Commands>) -> bool {
         },
         Some(Commands::Rules(a)) => match &a.command {
             RulesSubcommand::ImportCleanerml { json, .. }
-            | RulesSubcommand::Install { json, .. } => !*json,
+            | RulesSubcommand::Install { json, .. }
+            | RulesSubcommand::ImportWinapp2 { json, .. } => !*json,
         },
         Some(Commands::Doctor(a)) => !a.json,
         Some(Commands::Scan(a)) => !a.json,
@@ -422,18 +445,32 @@ pub(crate) fn command_supports_update_notice(cmd: &Option<Commands>) -> bool {
             Some(DevSubcommand::Models { json })
             | Some(DevSubcommand::AgentStorage { json, .. })
             | Some(DevSubcommand::Git { json, .. })
-            | Some(DevSubcommand::Infra { json }) => !*json,
+            | Some(DevSubcommand::Infra { json })
+            | Some(DevSubcommand::WorktreeDedupe { json, .. })
+            | Some(DevSubcommand::WorktreeCreate { json, .. })
+            | Some(DevSubcommand::WorktreePrune { json, .. }) => !*json,
         },
         Some(Commands::Audit(a)) => match &a.command {
             AuditSubcommand::Persistence { json, .. }
             | AuditSubcommand::Secrets { json, .. }
+            | AuditSubcommand::Mcp { json, .. }
             | AuditSubcommand::Permissions { json } => !*json,
         },
         Some(Commands::Scrub(a)) => !a.json,
         Some(Commands::Sanitize(a)) => match &a.command {
             SanitizeSubcommand::Probe { json, .. } => !*json,
         },
-        Some(Commands::Plan(a)) => !a.json,
+        Some(Commands::Plan(a)) => match &a.subcommand {
+            None => !a.json,
+            Some(PlanSubcommand::Verify { json, .. } | PlanSubcommand::Apply { json, .. }) => {
+                !*json
+            }
+        },
+        Some(Commands::Helper(h)) => match &h.command {
+            HelperSubcommand::Install { json, .. }
+            | HelperSubcommand::Uninstall { json, .. }
+            | HelperSubcommand::Status { json } => !*json,
+        },
         Some(Commands::Installers(a)) => !a.json,
         Some(Commands::Touchid(a)) => !a.json,
         Some(Commands::Slim(a)) => !a.json,
@@ -441,6 +478,10 @@ pub(crate) fn command_supports_update_notice(cmd: &Option<Commands>) -> bool {
         Some(Commands::Dupes(a)) => !a.json,
         Some(Commands::Agents(a)) => match &a.command {
             AgentsSubcommand::List { json, .. } | AgentsSubcommand::Reap { json, .. } => !*json,
+            AgentsSubcommand::Usage {
+                json, statusline, ..
+            } => !*json && !*statusline,
+            AgentsSubcommand::Flight(f) => !f.json,
         },
         Some(Commands::Report(a)) => !matches!(a.format, ReportFormatArg::Json),
         Some(Commands::Radar(a)) => match &a.command {
@@ -475,7 +516,7 @@ pub(crate) fn command_supports_update_notice(cmd: &Option<Commands>) -> bool {
                 | UninstallTraceSubcommand::Delete { json, .. } => !*json,
             },
         },
-        Some(Commands::Status(a)) => !a.json,
+        Some(Commands::Status(a)) => !a.json && a.prometheus.is_none(),
         Some(Commands::Telemetry(a)) => match &a.command {
             TelemetrySubcommand::Bandwidth { json, .. }
             | TelemetrySubcommand::Sensors { json }
@@ -494,10 +535,20 @@ pub(crate) fn command_supports_update_notice(cmd: &Option<Commands>) -> bool {
         Some(Commands::Outdated(a)) => !a.json,
         Some(Commands::Upgrade(a)) => !a.json,
         Some(Commands::Bundle(a)) => match &a.command {
-            BundleSubcommand::Export { json, .. } | BundleSubcommand::Diff { json, .. } => !*json,
+            BundleSubcommand::Export { json, .. }
+            | BundleSubcommand::Diff { json, .. }
+            | BundleSubcommand::Verify { json, .. } => !*json,
         },
         Some(Commands::Optimize(a)) => {
-            !a.json && !matches!(&a.command, Some(OptimizeSubcommand::Apply(sub)) if sub.json)
+            !a.json
+                && !matches!(
+                    &a.command,
+                    Some(OptimizeSubcommand::Apply(sub)) if sub.json
+                )
+                && !matches!(
+                    &a.command,
+                    Some(OptimizeSubcommand::WslCompact(sub)) if sub.json
+                )
         }
         Some(Commands::History(a)) => !a.json,
         Some(Commands::Vault(a)) => match &a.command {
@@ -525,6 +576,16 @@ pub(crate) fn command_supports_update_notice(cmd: &Option<Commands>) -> bool {
                 | RecoverSessionsSubcommand::Delete { json, .. } => !*json,
             },
             RecoverSubcommand::RepairMp4(r) => !r.json,
+            RecoverSubcommand::Ddrescue(i) => !i.json,
+            RecoverSubcommand::Macb(m) => !m.json && !m.csv,
+            RecoverSubcommand::Search(s) => !s.json,
+            RecoverSubcommand::Snapper(s) => match &s.command {
+                RecoverSnapperSubcommand::Diff { json, .. }
+                | RecoverSnapperSubcommand::Rollback { json, .. } => !*json,
+            },
+            RecoverSubcommand::Unlock(u) => !u.json,
+            RecoverSubcommand::AcrStitch(s) => !s.json,
+            RecoverSubcommand::RaidScan(r) => !r.json,
         },
         Some(Commands::Daemon(a)) => match &a.command {
             DaemonSubcommand::Run { .. } | DaemonSubcommand::Schema { .. } => false,
@@ -585,85 +646,180 @@ pub async fn execute_cli_with_policies(
     password: &PasswordPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
+    Box::pin(execute_cli_with_policies_inner(
+        cli, backend, confirm, password, out,
+    ))
+    .await
+}
+
+async fn execute_cli_with_policies_inner(
+    cli: Cli,
+    backend: Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    password: &PasswordPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
     let standalone = cli.standalone;
     match cli.command {
         None => broomie_tui::run_tui(backend, None)
             .await
             .map_err(|e| miette!("{e}")),
-        Some(Commands::Monitor) => broomie_tui::run_tui(backend, Some(TabId::Monitor))
-            .await
-            .map_err(|e| miette!("{e}")),
+        Some(Commands::Monitor(args)) => {
+            if args.locks.is_empty() {
+                broomie_tui::run_tui(backend, Some(TabId::Monitor))
+                    .await
+                    .map_err(|e| miette!("{e}"))
+            } else {
+                Box::pin(monitor::run_monitor_locks(args, &backend, out)).await
+            }
+        }
+        Some(Commands::Network(args)) => Box::pin(network::run_network(args, &backend, out)).await,
+        Some(Commands::Quarantine(args)) => {
+            Box::pin(quarantine::run_quarantine(args, &backend, confirm, out)).await
+        }
+        Some(Commands::Sleep(args)) => {
+            Box::pin(sleep::run_sleep(args, &backend, confirm, out)).await
+        }
+        Some(Commands::Triggers(args)) => {
+            Box::pin(triggers::run_triggers(args, &backend, out)).await
+        }
+        Some(Commands::HygieneDeep(args)) => {
+            Box::pin(hygiene_deep::run_hygiene_deep(args, &backend, confirm, out)).await
+        }
         Some(Commands::Mcp) => broomie_mcp::run_stdio_server(backend)
             .await
             .map_err(|e| miette!("{e}")),
-        Some(Commands::Daemon(args)) => daemon::run_daemon_command(args, out).await,
+        Some(Commands::SecretRun(args)) => {
+            let status = secret_run::run_secret_run(args)?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(miette!(
+                    "wrapped command exited with status {}",
+                    status
+                        .code()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "signal".to_string())
+                ))
+            }
+        }
+        Some(Commands::Helper(args)) => {
+            Box::pin(helper::run_helper(args, &backend, confirm, out)).await
+        }
+        Some(Commands::Daemon(args)) => Box::pin(daemon::run_daemon_command(args, out)).await,
         Some(Commands::Completions(args)) => {
             let mut cmd = Cli::command();
             clap_complete::generate(args.shell, &mut cmd, "broomie", out);
             Ok(())
         }
-        Some(Commands::Care(args)) => care::run_care(args, &backend, confirm, out).await,
-        Some(Commands::Analytics(args)) => analytics::run_analytics(args, &backend, out).await,
-        Some(Commands::Hygiene(args)) => care::run_hygiene(args, &backend, out).await,
-        Some(Commands::Rules(args)) => rules::run_rules(args, &backend, confirm, out).await,
-        Some(Commands::Doctor(args)) => doctor::run(args, &backend, out).await,
-        Some(Commands::Scan(args)) => scan_clean::run_scan(args, &backend, standalone, out).await,
+        Some(Commands::Manpage) => manpage::write_manpage(out),
+        Some(Commands::Care(args)) => Box::pin(care::run_care(args, &backend, confirm, out)).await,
+        Some(Commands::Analytics(args)) => {
+            Box::pin(analytics::run_analytics(args, &backend, out)).await
+        }
+        Some(Commands::Hygiene(args)) => Box::pin(care::run_hygiene(args, &backend, out)).await,
+        Some(Commands::Rules(args)) => {
+            Box::pin(rules::run_rules(args, &backend, confirm, out)).await
+        }
+        Some(Commands::Doctor(args)) => Box::pin(doctor::run(args, &backend, out)).await,
+        Some(Commands::Scan(args)) => {
+            Box::pin(scan_clean::run_scan(args, &backend, standalone, out)).await
+        }
         Some(Commands::Clean(args)) => {
-            scan_clean::run_clean(args, &backend, confirm, password, out).await
+            Box::pin(scan_clean::run_clean(
+                args, &backend, confirm, password, out,
+            ))
+            .await
         }
         Some(Commands::Dev(args)) => match args.subcommand {
-            None => scan_clean::run_dev(args, &backend, confirm, out).await,
-            Some(sub) => dev_v04::run_dev_subcommand(sub, &backend, confirm, out).await,
+            None => Box::pin(scan_clean::run_dev(args, &backend, confirm, out)).await,
+            Some(sub) => Box::pin(dev_v04::run_dev_subcommand(sub, &backend, confirm, out)).await,
         },
-        Some(Commands::Audit(args)) => audit::run_audit(args, &backend, confirm, out).await,
-        Some(Commands::Scrub(args)) => tools::run_scrub(args, &backend, confirm, out).await,
-        Some(Commands::Sanitize(args)) => tools::run_sanitize(args, &backend, out).await,
-        Some(Commands::Plan(args)) => scan_clean::run_plan(args, &backend, out).await,
+        Some(Commands::Audit(args)) => {
+            Box::pin(audit::run_audit(args, &backend, confirm, out)).await
+        }
+        Some(Commands::Scrub(args)) => {
+            Box::pin(tools::run_scrub(args, &backend, confirm, out)).await
+        }
+        Some(Commands::Sanitize(args)) => Box::pin(tools::run_sanitize(args, &backend, out)).await,
+        Some(Commands::Plan(args)) => match args.subcommand {
+            None => Box::pin(scan_clean::run_plan(args, &backend, out)).await,
+            Some(sub) => Box::pin(plan::run_plan_subcommand(sub, &backend, confirm, out)).await,
+        },
         Some(Commands::Installers(args)) => {
-            scan_clean::run_installers(args, &backend, confirm, out).await
+            Box::pin(scan_clean::run_installers(args, &backend, confirm, out)).await
         }
         Some(Commands::Touchid(args)) => {
             let runner: Arc<dyn broomie_core::platform::ElevationRunner> =
                 Arc::new(SystemElevationRunner);
-            touchid::run_touchid(args, &backend, confirm, password, &runner, out).await
+            Box::pin(touchid::run_touchid(
+                args, &backend, confirm, password, &runner, out,
+            ))
+            .await
         }
         Some(Commands::Slim(args)) => {
             let runner: Arc<dyn broomie_core::platform::ElevationRunner> =
                 Arc::new(SystemElevationRunner);
-            slim::run_slim_with_policies(args, &backend, confirm, password, &runner, out).await
+            Box::pin(slim::run_slim_with_policies(
+                args, &backend, confirm, password, &runner, out,
+            ))
+            .await
         }
         Some(Commands::Analyze(args)) => {
-            analyze::run_analyze(args, &backend, standalone, out).await
+            Box::pin(analyze::run_analyze(args, &backend, standalone, out)).await
         }
         Some(Commands::Dupes(args)) => {
-            analyze::run_dupes(args, &backend, standalone, confirm, out).await
+            Box::pin(analyze::run_dupes(args, &backend, standalone, confirm, out)).await
         }
-        Some(Commands::Agents(args)) => agents::run(args, &backend, confirm, out).await,
-        Some(Commands::Report(args)) => radar::run_report(args, &backend, out).await,
-        Some(Commands::Radar(args)) => radar::run_radar(args, &backend, out).await,
+        Some(Commands::Agents(args)) => Box::pin(agents::run(args, &backend, confirm, out)).await,
+        Some(Commands::Report(args)) => Box::pin(radar::run_report(args, &backend, out)).await,
+        Some(Commands::Radar(args)) => Box::pin(radar::run_radar(args, &backend, out)).await,
         Some(Commands::Sentinel(args)) => {
-            sentinel::run_sentinel(args, &backend, confirm, out).await
+            Box::pin(sentinel::run_sentinel(args, &backend, confirm, out)).await
         }
-        Some(Commands::Startup(args)) => tools::run_startup(args, &backend, out).await,
-        Some(Commands::Autostart(args)) => autostart::run_autostart(args, &backend, out).await,
-        Some(Commands::Uninstall(args)) => tools::run_uninstall(args, &backend, confirm, out).await,
-        Some(Commands::Status(args)) => status::run_status(args, &backend, out).await,
-        Some(Commands::Telemetry(args)) => telemetry::run_telemetry(args, &backend, out).await,
-        Some(Commands::Smart(args)) => status::run_smart(args, &backend, out).await,
-        Some(Commands::Cloud(args)) => cloud::run_cloud(args, &backend, confirm, out).await,
-        Some(Commands::Privacy(args)) => tools::run_privacy(args, &backend, confirm, out).await,
-        Some(Commands::Extensions(args)) => tools::run_extensions(args, &backend, out).await,
-        Some(Commands::Update(args)) => status::run_update(args, &backend, confirm, out).await,
-        Some(Commands::Outdated(args)) => status::run_outdated(args, &backend, out).await,
-        Some(Commands::Upgrade(args)) => upgrade::run_upgrade(args, &backend, confirm, out).await,
-        Some(Commands::Bundle(args)) => upgrade::run_bundle(args, &backend, out).await,
+        Some(Commands::Startup(args)) => Box::pin(tools::run_startup(args, &backend, out)).await,
+        Some(Commands::Autostart(args)) => {
+            Box::pin(autostart::run_autostart(args, &backend, out)).await
+        }
+        Some(Commands::Uninstall(args)) => {
+            Box::pin(tools::run_uninstall(args, &backend, confirm, out)).await
+        }
+        Some(Commands::Status(args)) => Box::pin(status::run_status(args, &backend, out)).await,
+        Some(Commands::Telemetry(args)) => {
+            Box::pin(telemetry::run_telemetry(args, &backend, out)).await
+        }
+        Some(Commands::Smart(args)) => {
+            Box::pin(smart::run_smart(args, &backend, confirm, out)).await
+        }
+        Some(Commands::Cloud(args)) => {
+            Box::pin(cloud::run_cloud(args, &backend, confirm, out)).await
+        }
+        Some(Commands::Privacy(args)) => {
+            Box::pin(tools::run_privacy(args, &backend, confirm, out)).await
+        }
+        Some(Commands::Extensions(args)) => {
+            Box::pin(tools::run_extensions(args, &backend, out)).await
+        }
+        Some(Commands::Update(args)) => {
+            Box::pin(status::run_update(args, &backend, confirm, out)).await
+        }
+        Some(Commands::Outdated(args)) => Box::pin(status::run_outdated(args, &backend, out)).await,
+        Some(Commands::Upgrade(args)) => {
+            Box::pin(upgrade::run_upgrade(args, &backend, confirm, out)).await
+        }
+        Some(Commands::Bundle(args)) => Box::pin(upgrade::run_bundle(args, &backend, out)).await,
         Some(Commands::Optimize(args)) => {
-            optimize::run(args, &backend, confirm, password, out).await
+            Box::pin(optimize::run(args, &backend, confirm, password, out)).await
         }
-        Some(Commands::History(args)) => history::run(args, &backend, out).await,
-        Some(Commands::Vault(args)) => vault::run_vault(args, &backend, confirm, out).await,
+        Some(Commands::History(args)) => Box::pin(history::run(args, &backend, out)).await,
+        Some(Commands::Vault(args)) => {
+            Box::pin(vault::run_vault(args, &backend, confirm, out)).await
+        }
         Some(Commands::Recover(args)) => {
-            recover::run_recover(args, &backend, standalone, confirm, out).await
+            Box::pin(recover::run_recover(
+                args, &backend, standalone, confirm, password, out,
+            ))
+            .await
         }
     }
 }

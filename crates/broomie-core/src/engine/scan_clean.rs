@@ -6,7 +6,7 @@ use broomie_analyzer::find_empty_and_broken;
 use broomie_cleaners::dev::docker::{
     DOCKER_SYSTEM_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID, conflicting_prune_item_ids,
 };
-use broomie_cleaners::fs_util::measure_path;
+use broomie_cleaners::fs_util::{is_excluded, measure_path};
 use broomie_cleaners::privacy::{
     inspect_file_metadata, scan_os_activity_traces, scrub_file_metadata,
 };
@@ -14,10 +14,11 @@ use broomie_cleaners::{
     CleanItem, CleanerCategory, CleanerProgress, GitOptimizeSummary, GitRepoOptimizeOutcome,
     GitRepoOptimizeRequest, ProjectActivityStatus, ScanContext, ScanFilter,
     cargo_sweep_items_for_target, inspect_browser_domain_storage_with_cancel,
-    inspect_single_git_repo, plan_git_repo_optimize_commands, probe_container_inventory,
-    scan_agent_storage_with_inspector, scan_ai_models, scan_android_gradle_inventory,
-    scan_cloud_storage_summary, scan_external_volume, scan_git_hygiene_with_processes,
-    scan_toolchains_inventory, scan_vm_disk_inventory, scan_xcode_inventory,
+    inspect_single_git_repo, merge_whitelist_excludes, plan_git_repo_optimize_commands,
+    probe_container_inventory, scan_agent_storage_with_inspector, scan_ai_models,
+    scan_android_gradle_inventory, scan_cloud_storage_summary, scan_external_volume,
+    scan_git_hygiene_with_processes, scan_toolchains_inventory, scan_vm_disk_inventory,
+    scan_xcode_inventory,
 };
 use broomie_platform::{ElevationCredential, is_read_only_filesystem};
 use broomie_storage::AuditRecord;
@@ -100,7 +101,7 @@ impl RealCoreBackend {
     ) -> Result<CleanSummary, BroomieError> {
         let guard = self.guard.clone();
         let inspector = self.inspector.clone();
-        let storage = self.storage.clone();
+        let storage = self.storage_arc();
         let cancel_bg = cancel.clone();
         let events_bg = events.clone();
 
@@ -161,13 +162,14 @@ impl RealCoreBackend {
             }
         });
 
+        let effective_excludes = merge_whitelist_excludes(&self.paths, &cfg.excludes);
         let mut items = {
             let ctx = ScanContext {
                 profile: &self.profile,
                 paths: &self.paths,
                 inspector: self.inspector.as_ref(),
                 idle_days_threshold: idle_days,
-                excludes: &cfg.excludes,
+                excludes: &effective_excludes,
                 whitelist_domains: &cfg.whitelist_domains,
                 scan_home_projects,
                 include_recent_projects,
@@ -187,13 +189,13 @@ impl RealCoreBackend {
             items.retain(|i| i.cleaner_id != "dev.rust.sweep");
             if !rust_roots.is_empty() {
                 let guard = self.guard.clone();
-                let excludes = cfg.excludes.clone();
+                let excludes = effective_excludes.clone();
                 let sweep_items = tokio::task::spawn_blocking(move || {
                     let mut collected = Vec::new();
                     for (root, active_pids) in rust_roots {
                         for mut sweep_item in cargo_sweep_items_for_target(&root, max_age_days) {
                             if guard.is_protected_path(&sweep_item.path)
-                                || is_path_excluded(&sweep_item.path, &excludes)
+                                || is_excluded(&sweep_item.path, &excludes)
                             {
                                 continue;
                             }
@@ -260,13 +262,60 @@ impl RealCoreBackend {
         if self.read_only {
             return Err(BroomieError::Other("backend is read-only".to_string()));
         }
-        let summary = self
+        let item_paths: Vec<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
+        let helper_opt_in = self.read_config().helper_opt_in_enabled;
+        let summary = match self
             .run_clean_with_progress(items, mode, allow_active, &events, &cancel)
-            .await?;
+            .await
+        {
+            Ok(summary) => summary,
+            Err(err) => {
+                let err_str = err.to_string();
+                super::v13::maybe_emit_failure_locks(
+                    "CleanItems",
+                    item_paths,
+                    &[err_str.as_str()],
+                    &events,
+                    self.inspector.clone(),
+                    helper_opt_in,
+                    self.read_only,
+                )
+                .await;
+                return Err(err);
+            }
+        };
+        let lock_err_paths: Vec<PathBuf> = summary
+            .outcomes
+            .iter()
+            .filter(|o| {
+                o.error
+                    .as_deref()
+                    .is_some_and(super::v13::is_lock_related_error_message)
+            })
+            .map(|o| o.path.clone())
+            .collect();
+        let lock_err_msgs: Vec<String> = summary
+            .outcomes
+            .iter()
+            .filter_map(|o| o.error.clone())
+            .collect();
         if mode != DeletionMode::DryRun && summary.succeeded_count > 0 {
             self.invalidate_disk_scan_metrics();
         }
         Self::emit(&events, CoreEvent::CleanCompleted(summary)).await;
+        if !lock_err_paths.is_empty() {
+            let lock_err_refs: Vec<&str> = lock_err_msgs.iter().map(String::as_str).collect();
+            super::v13::maybe_emit_failure_locks(
+                "CleanItems",
+                lock_err_paths,
+                &lock_err_refs,
+                &events,
+                self.inspector.clone(),
+                helper_opt_in,
+                self.read_only,
+            )
+            .await;
+        }
         Ok(())
     }
 
@@ -453,13 +502,14 @@ impl RealCoreBackend {
                 }
             }
         });
+        let effective_excludes = merge_whitelist_excludes(&self.paths, &cfg.excludes);
         let all_items = {
             let ctx = ScanContext {
                 profile: &self.profile,
                 paths: &self.paths,
                 inspector: self.inspector.as_ref(),
                 idle_days_threshold: cfg.idle_days,
-                excludes: &cfg.excludes,
+                excludes: &effective_excludes,
                 whitelist_domains: &cfg.whitelist_domains,
                 scan_home_projects: false,
                 include_recent_projects: false,
@@ -614,13 +664,14 @@ impl RealCoreBackend {
             only_ids: None,
             include_elevation_locked: false,
         };
+        let effective_excludes = merge_whitelist_excludes(&self.paths, &cfg.excludes);
         let scanned = {
             let ctx = ScanContext {
                 profile: &self.profile,
                 paths: &self.paths,
                 inspector: self.inspector.as_ref(),
                 idle_days_threshold: cfg.idle_days,
-                excludes: &cfg.excludes,
+                excludes: &effective_excludes,
                 whitelist_domains: &cfg.whitelist_domains,
                 scan_home_projects,
                 include_recent_projects,
@@ -636,6 +687,7 @@ impl RealCoreBackend {
             let cli_runner = self.hygiene_cli_runner.clone();
             let allow_live_cli = self.allow_live_host_hygiene_cli;
             let cfg_clone = cfg.clone();
+            let effective_excludes_clone = effective_excludes.clone();
             let hp_clone = hygiene_profile.clone();
             let cancel_bg = cancel.clone();
 
@@ -646,7 +698,7 @@ impl RealCoreBackend {
                     &paths,
                     &hp_clone,
                     cfg_clone.idle_days,
-                    &cfg_clone.excludes,
+                    &effective_excludes_clone,
                     &guard,
                     &procs,
                     cli_runner.as_ref(),
@@ -663,7 +715,7 @@ impl RealCoreBackend {
 
             if !plan.cli_steps.is_empty() {
                 let cli_runner = self.hygiene_cli_runner.clone();
-                let storage = self.storage.clone();
+                let storage = self.storage_arc();
                 let session_id = file_summary.session_id.clone();
                 let cancel_bg = cancel.clone();
                 let cli_steps = plan.cli_steps;
@@ -1180,13 +1232,14 @@ impl RealCoreBackend {
         }
         let cfg = self.read_config();
         let (effective_filter, scan_home_projects) = Self::scan_params(profile, filter);
+        let effective_excludes = merge_whitelist_excludes(&self.paths, &cfg.excludes);
         let items = {
             let ctx = ScanContext {
                 profile: &self.profile,
                 paths: &self.paths,
                 inspector: self.inspector.as_ref(),
                 idle_days_threshold: cfg.idle_days,
-                excludes: &cfg.excludes,
+                excludes: &effective_excludes,
                 whitelist_domains: &cfg.whitelist_domains,
                 scan_home_projects,
                 include_recent_projects: false,
@@ -1314,55 +1367,39 @@ impl RealCoreBackend {
                 if cancel_bg.is_cancelled() {
                     return Err(BroomieError::Cancelled);
                 }
-                let canonical_key =
-                    std::fs::canonicalize(&req.repo_root).unwrap_or_else(|_| req.repo_root.clone());
-                if !seen.insert(canonical_key) {
+                let validated_root = validate_git_optimize_root(&req.repo_root, &guard);
+                let dedup_key = validated_root
+                    .as_ref()
+                    .map_or_else(|_| req.repo_root.clone(), Clone::clone);
+                if !seen.insert(dedup_key) {
                     continue;
                 }
                 summary.attempted += 1;
 
-                let git_dir = req.repo_root.join(".git");
-                if !req.repo_root.is_absolute()
-                    || req
-                        .repo_root
-                        .components()
-                        .any(|c| matches!(c, std::path::Component::ParentDir))
-                    || guard.is_protected_path(&req.repo_root)
-                    || !git_dir.is_dir()
-                    || is_read_only_filesystem(&req.repo_root)
-                    || is_read_only_filesystem(&git_dir)
-                {
-                    let err_msg = if guard.is_protected_path(&req.repo_root)
-                        || !req.repo_root.is_absolute()
-                    {
-                        "invalid or protected repository root".to_string()
-                    } else if is_read_only_filesystem(&req.repo_root)
-                        || is_read_only_filesystem(&git_dir)
-                    {
-                        "repository resides on a read-only filesystem".to_string()
-                    } else {
-                        "target directory is not a valid Git repository".to_string()
-                    };
-                    summary.failed += 1;
-                    summary.outcomes.push(GitRepoOptimizeOutcome {
-                        repo_root: req.repo_root,
-                        preset: req.preset,
-                        succeeded: false,
-                        skipped_reason: None,
-                        error: Some(err_msg),
-                        before_git_bytes: 0,
-                        after_git_bytes: 0,
-                        reclaimed_bytes: 0,
-                        loose_before: 0,
-                        loose_after: 0,
-                        commands_run: Vec::new(),
-                    });
-                    continue;
-                }
+                let canonical_root = match validated_root {
+                    Ok(path) => path,
+                    Err(err_msg) => {
+                        summary.failed += 1;
+                        summary.outcomes.push(GitRepoOptimizeOutcome {
+                            repo_root: req.repo_root,
+                            preset: req.preset,
+                            succeeded: false,
+                            skipped_reason: None,
+                            error: Some(err_msg),
+                            before_git_bytes: 0,
+                            after_git_bytes: 0,
+                            reclaimed_bytes: 0,
+                            loose_before: 0,
+                            loose_after: 0,
+                            commands_run: Vec::new(),
+                        });
+                        continue;
+                    }
+                };
 
                 let processes = inspector.list_processes().unwrap_or_default();
                 let Some(before_info) =
-                    inspect_single_git_repo(&req.repo_root, &processes, &cancel_bg)
+                    inspect_single_git_repo(&canonical_root, &processes, &cancel_bg)
                 else {
                     summary.failed += 1;
                     summary.outcomes.push(GitRepoOptimizeOutcome {
@@ -1420,7 +1457,7 @@ impl RealCoreBackend {
                 for cmd_args in &planned_cmds {
                     if let Err(err) = crate::safety::validate_git_optimize_args(
                         &guard,
-                        Some(&req.repo_root),
+                        Some(&canonical_root),
                         cmd_args,
                     ) {
                         validation_error = Some(err.to_string());
@@ -1486,7 +1523,7 @@ impl RealCoreBackend {
                         "git",
                         cmd_args,
                         crate::safety::DEFAULT_CLI_TIMEOUT,
-                        Some(&req.repo_root),
+                        Some(&canonical_root),
                         &cancel_bg,
                     ) {
                         Ok(_) => completed_cmds.push(commands_run[idx].clone()),
@@ -1498,7 +1535,7 @@ impl RealCoreBackend {
                 }
 
                 let after_info =
-                    inspect_single_git_repo(&req.repo_root, &[], &cancel_bg);
+                    inspect_single_git_repo(&canonical_root, &[], &cancel_bg);
                 let after_git_bytes = after_info
                     .as_ref()
                     .map(|i| i.git_dir_bytes)
@@ -1744,7 +1781,9 @@ impl RealCoreBackend {
     }
 }
 
-fn resolve_cli_exe_or_current() -> PathBuf {
+/// Resolves the CLI executable to register in services/timers/autostart entries, mapping a
+/// `broomie-gui` host binary to its sibling `broomie` CLI when available.
+pub(super) fn resolve_cli_exe_or_current() -> PathBuf {
     let current = crate::daemon::startup_exe();
     if current
         .file_stem()
@@ -1806,12 +1845,43 @@ fn collect_rust_roots_with_active_pids(items: &[CleanItem]) -> Vec<(PathBuf, Vec
     out
 }
 
-fn is_path_excluded(path: &Path, excludes: &[String]) -> bool {
-    let path_str = path.to_string_lossy();
-    excludes.iter().any(|pattern| {
-        let trimmed = pattern.trim();
-        !trimmed.is_empty() && (path.starts_with(Path::new(trimmed)) || path_str.contains(trimmed))
-    })
+fn validate_git_optimize_root(
+    repo_root: &Path,
+    guard: &crate::safety::SafetyGuard,
+) -> Result<PathBuf, String> {
+    if !repo_root.is_absolute()
+        || repo_root
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        || guard.is_protected_path(repo_root)
+    {
+        return Err("invalid or protected repository root".to_string());
+    }
+    let root_meta = std::fs::symlink_metadata(repo_root)
+        .map_err(|_| "target directory is not a valid Git repository".to_string())?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err("refusing symlinked or non-directory repository root".to_string());
+    }
+    let canonical_root = std::fs::canonicalize(repo_root)
+        .map_err(|_| "target directory is not a valid Git repository".to_string())?;
+    if guard.is_protected_path(&canonical_root) {
+        return Err("invalid or protected repository root".to_string());
+    }
+    let git_dir = canonical_root.join(".git");
+    let git_meta = std::fs::symlink_metadata(&git_dir)
+        .map_err(|_| "target directory is not a valid Git repository".to_string())?;
+    if git_meta.file_type().is_symlink() || !git_meta.is_dir() {
+        return Err("refusing symlinked or non-directory `.git` metadata".to_string());
+    }
+    let canonical_git = std::fs::canonicalize(&git_dir)
+        .map_err(|_| "target directory is not a valid Git repository".to_string())?;
+    if !canonical_git.starts_with(&canonical_root) {
+        return Err("refusing `.git` metadata escaping repository root".to_string());
+    }
+    if is_read_only_filesystem(&canonical_root) || is_read_only_filesystem(&canonical_git) {
+        return Err("repository resides on a read-only filesystem".to_string());
+    }
+    Ok(canonical_root)
 }
 
 pub(crate) fn compute_scan_totals(items: &[CleanItem]) -> (u64, u64) {
@@ -1881,6 +1951,7 @@ mod tests {
                 captured_at: Instant::now(),
                 scanned_bytes: 1234,
                 cloud_apparent_bytes: 0,
+                permission_denied_count: 0,
             });
         backend
     }
@@ -1926,6 +1997,7 @@ mod tests {
                 captured_at: Instant::now(),
                 scanned_bytes: 5678,
                 cloud_apparent_bytes: 0,
+                permission_denied_count: 0,
             });
 
         let (tx, _rx) = mpsc::channel(16);

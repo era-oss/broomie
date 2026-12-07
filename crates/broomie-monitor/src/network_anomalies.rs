@@ -1,0 +1,980 @@
+//! Read-only network anomaly detection & Silent/Focus mode suppression (`v0.13.0`).
+//!
+//! Detects:
+//! - First-seen outbound binaries (`FirstSeenBinaryOutbound`)
+//! - Wi-Fi Evil-Twin / security downgrades (`WifiEvilTwinOrDowngrade`)
+//! - Newly discovered LAN ARP/neighbor devices (`NewLanDevice`)
+//!
+//! Includes cross-OS pure parsers (`parse_linux_iw_link`, `parse_nmcli_wifi`,
+//! `parse_macos_airport`, `parse_windows_netsh_wlan`, `parse_linux_proc_arp`,
+//! `parse_ip_neigh`, `parse_bsd_win_arp`) and `detect_silent_focus_mode`.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+use std::time::Duration;
+
+use broomie_platform::ProcessInfo;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+use crate::cmd::run_command_bounded;
+use crate::network::ProcessSocketSummary;
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+const ANOMALY_CMD_TIMEOUT: Duration = Duration::from_millis(1200);
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+const ANOMALY_CMD_MAX_BYTES: u64 = 512 * 1024;
+
+const SILENT_MODE_PROCESS_NAMES: &[&str] = &[
+    "zoom",
+    "zoom.us",
+    "teams",
+    "ms-teams",
+    "webex",
+    "obs",
+    "obs64",
+    "obs-studio",
+    "loom",
+    "skype",
+    "facetime",
+    "keynote",
+    "powerpnt",
+    "impress",
+    "soffice.bin",
+    "vlc",
+    "mpv",
+    "screenstudio",
+];
+
+/// Severity level assigned to a [`NetworkAnomalyAlert`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertSeverity {
+    Info,
+    Warning,
+    Critical,
+}
+
+/// Classification of detected local/LAN/Wi-Fi network anomalies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkAnomalyKind {
+    FirstSeenBinaryOutbound,
+    WifiEvilTwinOrDowngrade,
+    NewLanDevice,
+}
+
+/// Alert emitted when a network anomaly is detected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkAnomalyAlert {
+    /// Deterministic alert identifier.
+    pub id: String,
+    /// Anomaly kind.
+    pub kind: NetworkAnomalyKind,
+    /// Alert severity.
+    pub severity: AlertSeverity,
+    /// UTC detection timestamp.
+    pub detected_at: DateTime<Utc>,
+    /// Concise human-readable title.
+    pub title: String,
+    /// Detailed explanation.
+    pub detail: String,
+    /// `true` when Silent/Focus mode was active so UI toast notifications should be suppressed.
+    pub suppressed_by_silent_mode: bool,
+    /// Binary path when `kind == FirstSeenBinaryOutbound`.
+    pub binary_path: Option<PathBuf>,
+    /// Remote endpoint (`ip:port`) when applicable.
+    pub remote_endpoint: Option<String>,
+    /// Wi-Fi SSID when `kind == WifiEvilTwinOrDowngrade`.
+    pub ssid: Option<String>,
+    /// Wi-Fi BSSID (AP MAC) when `kind == WifiEvilTwinOrDowngrade`.
+    pub bssid: Option<String>,
+    /// LAN device MAC address when `kind == NewLanDevice`.
+    pub mac_addr: Option<String>,
+}
+
+/// Parsed Wi-Fi link or scan observation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WifiConnectionObservation {
+    /// Network SSID.
+    pub ssid: String,
+    /// Access point BSSID (normalized lowercase MAC if available).
+    pub bssid: Option<String>,
+    /// Reported security string (`"WPA3"`, `"WPA2"`, `"WPA"`, `"WEP"`, `"Open"`, etc.).
+    pub security: Option<String>,
+    /// Signal strength in dBm, if reported.
+    pub signal_dbm: Option<i32>,
+    /// Wireless channel or frequency MHz, if reported.
+    pub channel: Option<u32>,
+    /// Wireless interface name, if reported.
+    pub interface: Option<String>,
+    /// `true` when this entry represents the currently active/connected AP.
+    pub is_connected: bool,
+}
+
+/// Parsed LAN ARP / neighbor table entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanNeighborEntry {
+    /// Neighbor IPv4/IPv6 address.
+    pub ip: String,
+    /// Normalized lowercase MAC address (`aa:bb:cc:dd:ee:ff`).
+    pub mac: String,
+    /// Network interface name, if available.
+    pub interface: Option<String>,
+    /// Neighbor state (`REACHABLE`, `STALE`, `complete`, etc.).
+    pub state: Option<String>,
+}
+
+/// Returns `true` when manual silent mode is enabled or a known presentation/meeting/media
+/// fullscreen application is actively running.
+pub fn detect_silent_focus_mode(procs: &[ProcessInfo], manual_silent: bool) -> bool {
+    if manual_silent {
+        return true;
+    }
+    procs.iter().any(|p| {
+        let lower = p.name.to_ascii_lowercase();
+        let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+        SILENT_MODE_PROCESS_NAMES.contains(&stem)
+    })
+}
+
+fn normalize_mac(raw: &str) -> Option<String> {
+    let cleaned = raw.trim().replace('-', ":").to_ascii_lowercase();
+    let parts: Vec<&str> = cleaned.split(':').collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    let mut normalized = Vec::with_capacity(6);
+    for part in parts {
+        if part.is_empty() || part.len() > 2 || !part.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        normalized.push(format!("{part:0>2}"));
+    }
+    let mac = normalized.join(":");
+    if mac == "00:00:00:00:00:00" || mac == "ff:ff:ff:ff:ff:ff" {
+        return None;
+    }
+    Some(mac)
+}
+
+fn wifi_security_rank(sec: Option<&str>) -> u8 {
+    let Some(s) = sec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 0;
+    };
+    let lower = s.to_ascii_lowercase();
+    if lower == "--" || lower == "none" || lower == "open" {
+        0
+    } else if lower.contains("wep") {
+        1
+    } else if lower.contains("wpa3") || lower.contains("sae") {
+        4
+    } else if lower.contains("wpa2") || lower.contains("rsn") || lower.contains("ccmp") {
+        3
+    } else {
+        2
+    }
+}
+
+/// Parses Linux `iw dev <iface> link` output into a [`WifiConnectionObservation`].
+pub fn parse_linux_iw_link(raw: &str) -> Option<WifiConnectionObservation> {
+    if raw.contains("Not connected.") {
+        return None;
+    }
+    let mut bssid = None;
+    let mut ssid = None;
+    let mut signal_dbm = None;
+    let mut freq = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Connected to ") {
+            let tok = rest.split_whitespace().next().unwrap_or("");
+            bssid = normalize_mac(tok);
+        } else if let Some(rest) = trimmed.strip_prefix("SSID:") {
+            let val = rest.trim();
+            if !val.is_empty() {
+                ssid = Some(val.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("signal:") {
+            signal_dbm = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<i32>().ok());
+        } else if let Some(rest) = trimmed.strip_prefix("freq:") {
+            freq = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u32>().ok());
+        }
+    }
+
+    let ssid = ssid?;
+    Some(WifiConnectionObservation {
+        ssid,
+        bssid,
+        security: None,
+        signal_dbm,
+        channel: freq,
+        interface: None,
+        is_connected: true,
+    })
+}
+
+/// Parses `nmcli -t -f ACTIVE,SSID,BSSID,SECURITY,SIGNAL dev wifi list` output.
+///
+/// Escaped colons (`\:`) inside BSSIDs or SSIDs are decoded properly.
+pub fn parse_nmcli_wifi(raw: &str) -> Vec<WifiConnectionObservation> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let fields = split_nmcli_terse_fields(trimmed);
+        if fields.len() < 4 {
+            continue;
+        }
+        let active = fields[0].eq_ignore_ascii_case("yes") || fields[0] == "*";
+        let ssid = fields[1].trim();
+        if ssid.is_empty() {
+            continue;
+        }
+        let bssid = normalize_mac(&fields[2]);
+        let sec_raw = fields[3].trim();
+        let security = if sec_raw.is_empty() {
+            None
+        } else {
+            Some(sec_raw.to_string())
+        };
+        let signal_dbm = fields.get(4).and_then(|s| s.trim().parse::<i32>().ok());
+
+        out.push(WifiConnectionObservation {
+            ssid: ssid.to_string(),
+            bssid,
+            security,
+            signal_dbm,
+            channel: None,
+            interface: None,
+            is_connected: active,
+        });
+    }
+    out
+}
+
+fn split_nmcli_terse_fields(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut escaped = false;
+    for ch in line.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == ':' {
+            fields.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    fields.push(cur);
+    fields
+}
+
+/// Parses macOS `airport -I` key-value output into a [`WifiConnectionObservation`].
+pub fn parse_macos_airport(raw: &str) -> Option<WifiConnectionObservation> {
+    let mut ssid = None;
+    let mut bssid = None;
+    let mut security = None;
+    let mut signal_dbm = None;
+    let mut channel = None;
+
+    for line in raw.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        match key.as_str() {
+            "ssid" if !val.is_empty() => ssid = Some(val.to_string()),
+            "bssid" => bssid = normalize_mac(val),
+            "link auth" if !val.is_empty() => security = Some(val.to_string()),
+            "agrctlrssi" => signal_dbm = val.parse::<i32>().ok(),
+            "channel" => {
+                channel = val
+                    .split(',')
+                    .next()
+                    .and_then(|c| c.trim().parse::<u32>().ok());
+            }
+            _ => {}
+        }
+    }
+
+    Some(WifiConnectionObservation {
+        ssid: ssid?,
+        bssid,
+        security,
+        signal_dbm,
+        channel,
+        interface: None,
+        is_connected: true,
+    })
+}
+
+/// Parses Windows `netsh wlan show interfaces` output into a [`WifiConnectionObservation`].
+pub fn parse_windows_netsh_wlan(raw: &str) -> Option<WifiConnectionObservation> {
+    let mut ssid = None;
+    let mut bssid = None;
+    let mut security = None;
+    let mut channel = None;
+    let mut iface = None;
+    let mut connected = false;
+
+    for line in raw.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if key == "name" && !val.is_empty() {
+            iface = Some(val.to_string());
+        } else if key == "state" {
+            connected = val.eq_ignore_ascii_case("connected");
+        } else if key == "ssid" && !val.is_empty() {
+            ssid = Some(val.to_string());
+        } else if key == "bssid" || key == "ap bssid" {
+            bssid = normalize_mac(val);
+        } else if key == "authentication" && !val.is_empty() {
+            security = Some(val.to_string());
+        } else if key == "channel" {
+            channel = val.parse::<u32>().ok();
+        }
+    }
+
+    let ssid = ssid?;
+    if !connected && bssid.is_none() {
+        return None;
+    }
+
+    Some(WifiConnectionObservation {
+        ssid,
+        bssid,
+        security,
+        signal_dbm: None,
+        channel,
+        interface: iface,
+        is_connected: connected,
+    })
+}
+
+/// Parses Linux `/proc/net/arp` lines into [`LanNeighborEntry`] items.
+pub fn parse_linux_proc_arp(raw: &str) -> Vec<LanNeighborEntry> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 6 || cols[0].eq_ignore_ascii_case("IP") {
+            continue;
+        }
+        let ip = cols[0].trim();
+        let Some(mac) = normalize_mac(cols[3]) else {
+            continue;
+        };
+        let iface = cols[5].trim();
+        out.push(LanNeighborEntry {
+            ip: ip.to_string(),
+            mac,
+            interface: (!iface.is_empty()).then(|| iface.to_string()),
+            state: Some(cols[2].to_string()),
+        });
+    }
+    out
+}
+
+/// Parses Linux `ip neigh show` output into [`LanNeighborEntry`] items.
+pub fn parse_ip_neigh(raw: &str) -> Vec<LanNeighborEntry> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let ip = cols[0].trim();
+        let mut iface = None;
+        let mut mac = None;
+        let mut idx = 1;
+        while idx < cols.len() {
+            if cols[idx] == "dev" && idx + 1 < cols.len() {
+                iface = Some(cols[idx + 1].to_string());
+                idx += 2;
+            } else if cols[idx] == "lladdr" && idx + 1 < cols.len() {
+                mac = normalize_mac(cols[idx + 1]);
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+        }
+        let Some(mac) = mac else {
+            continue;
+        };
+        let state = cols.last().map(|s| (*s).to_string());
+        out.push(LanNeighborEntry {
+            ip: ip.to_string(),
+            mac,
+            interface: iface,
+            state,
+        });
+    }
+    out
+}
+
+/// Parses macOS/BSD `arp -an` or Windows `arp -a` output into [`LanNeighborEntry`] items.
+pub fn parse_bsd_win_arp(raw: &str) -> Vec<LanNeighborEntry> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // BSD/macOS: `? (192.168.1.1) at aa:bb:cc:dd:ee:ff on en0 ifscope [ethernet]`
+        if let Some(after_paren) = trimmed.strip_prefix("? (")
+            && let Some((ip, rest)) = after_paren.split_once(')')
+        {
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            let mac = tokens
+                .windows(2)
+                .find(|w| w[0] == "at")
+                .and_then(|w| normalize_mac(w[1]));
+            let iface = tokens
+                .windows(2)
+                .find(|w| w[0] == "on")
+                .map(|w| w[1].to_string());
+            if let Some(mac) = mac {
+                out.push(LanNeighborEntry {
+                    ip: ip.trim().to_string(),
+                    mac,
+                    interface: iface,
+                    state: None,
+                });
+            }
+            continue;
+        }
+
+        // Windows: `  192.168.1.1           aa-bb-cc-dd-ee-ff     dynamic`
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() >= 3
+            && cols[0].parse::<std::net::IpAddr>().is_ok()
+            && let Some(mac) = normalize_mac(cols[1])
+        {
+            out.push(LanNeighborEntry {
+                ip: cols[0].to_string(),
+                mac,
+                interface: None,
+                state: Some(cols[2].to_string()),
+            });
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+struct WifiBaseline {
+    known_bssids: HashSet<String>,
+    max_security_rank: u8,
+    last_security_label: Option<String>,
+}
+
+/// Stateful anomaly detector tracking baseline outbound binaries, Wi-Fi APs, and LAN MACs.
+#[derive(Debug, Default)]
+pub struct NetworkAnomalyDetector {
+    binaries_initialized: bool,
+    known_binaries: HashSet<String>,
+    wifi_baselines: HashMap<String, WifiBaseline>,
+    lan_initialized: bool,
+    known_lan_macs: HashMap<String, String>,
+}
+
+impl NetworkAnomalyDetector {
+    /// Creates an empty [`NetworkAnomalyDetector`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Marks binary baseline as initialized and seeds a known executable path or name.
+    pub fn seed_known_binary(&mut self, binary_key: &str) {
+        self.binaries_initialized = true;
+        let norm = binary_key.trim().to_ascii_lowercase();
+        if !norm.is_empty() {
+            self.known_binaries.insert(norm);
+        }
+    }
+
+    /// Marks LAN baseline as initialized and seeds a known MAC address.
+    pub fn seed_lan_mac(&mut self, mac: &str, ip: &str) {
+        self.lan_initialized = true;
+        if let Some(norm) = normalize_mac(mac) {
+            self.known_lan_macs.insert(norm, ip.to_string());
+        }
+    }
+
+    /// Detects previously unseen binaries opening outbound remote endpoints.
+    ///
+    /// On the very first call (when no baseline was seeded yet), records current outbound
+    /// binaries cleanly as the baseline with zero false startup alerts.
+    pub fn detect_first_seen_binaries(
+        &mut self,
+        procs: &[ProcessInfo],
+        sockets: &[ProcessSocketSummary],
+        silent_mode: bool,
+        now: DateTime<Utc>,
+    ) -> Vec<NetworkAnomalyAlert> {
+        let proc_by_pid: HashMap<u32, &ProcessInfo> = procs.iter().map(|p| (p.pid, p)).collect();
+        let mut observed: Vec<(String, Option<PathBuf>, String)> = Vec::new();
+
+        for sock in sockets {
+            if sock.remote_endpoints.is_empty() {
+                continue;
+            }
+            let proc_info = proc_by_pid.get(&sock.pid).copied();
+            let exe_path = proc_info.and_then(|p| p.exe.clone());
+            let key = exe_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_else(|| sock.process_name.to_ascii_lowercase());
+            if key.is_empty() {
+                continue;
+            }
+            observed.push((key, exe_path, sock.remote_endpoints[0].clone()));
+        }
+
+        if !self.binaries_initialized {
+            for (key, _, _) in observed {
+                self.known_binaries.insert(key);
+            }
+            self.binaries_initialized = true;
+            return Vec::new();
+        }
+
+        let mut alerts = Vec::new();
+        for (key, exe_path, endpoint) in observed {
+            if self.known_binaries.insert(key.clone()) {
+                let display = exe_path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&key)
+                    .to_string();
+                alerts.push(NetworkAnomalyAlert {
+                    id: format!("first-seen:{display}:{}", now.timestamp_millis()),
+                    kind: NetworkAnomalyKind::FirstSeenBinaryOutbound,
+                    severity: AlertSeverity::Info,
+                    detected_at: now,
+                    title: format!("First-seen outbound binary: {display}"),
+                    detail: format!(
+                        "Binary '{key}' initiated an outbound connection to {endpoint}."
+                    ),
+                    suppressed_by_silent_mode: silent_mode,
+                    binary_path: exe_path,
+                    remote_endpoint: Some(endpoint),
+                    ssid: None,
+                    bssid: None,
+                    mac_addr: None,
+                });
+            }
+        }
+        alerts
+    }
+
+    /// Evaluates Wi-Fi link/scan observations for Evil-Twin APs or security downgrades.
+    pub fn evaluate_wifi_observations(
+        &mut self,
+        observations: &[WifiConnectionObservation],
+        silent_mode: bool,
+        now: DateTime<Utc>,
+    ) -> Vec<NetworkAnomalyAlert> {
+        let mut alerts = Vec::new();
+
+        // Check simultaneous multi-AP conflict within a single scan (e.g. WPA2/WPA3 vs Open).
+        let mut by_ssid: HashMap<&str, Vec<&WifiConnectionObservation>> = HashMap::new();
+        for obs in observations {
+            by_ssid.entry(obs.ssid.as_str()).or_default().push(obs);
+        }
+        let mut flagged_ssids: HashSet<String> = HashSet::new();
+        for (ssid, group) in &by_ssid {
+            let max_rank = group
+                .iter()
+                .map(|o| wifi_security_rank(o.security.as_deref()))
+                .max()
+                .unwrap_or(0);
+            let min_rank = group
+                .iter()
+                .map(|o| wifi_security_rank(o.security.as_deref()))
+                .min()
+                .unwrap_or(0);
+            if max_rank >= 3 && min_rank <= 1 {
+                let weak = group
+                    .iter()
+                    .find(|o| wifi_security_rank(o.security.as_deref()) == min_rank);
+                flagged_ssids.insert((*ssid).to_string());
+                alerts.push(NetworkAnomalyAlert {
+                    id: format!("wifi-evil-twin:{ssid}:{}", now.timestamp_millis()),
+                    kind: NetworkAnomalyKind::WifiEvilTwinOrDowngrade,
+                    severity: AlertSeverity::Critical,
+                    detected_at: now,
+                    title: format!("Potential Wi-Fi Evil Twin for '{ssid}'"),
+                    detail: format!(
+                        "Detected weaker/open AP ({}) advertising the same SSID '{ssid}' alongside WPA2/WPA3.",
+                        weak.and_then(|w| w.security.as_deref()).unwrap_or("Open")
+                    ),
+                    suppressed_by_silent_mode: silent_mode,
+                    binary_path: None,
+                    remote_endpoint: None,
+                    ssid: Some((*ssid).to_string()),
+                    bssid: weak.and_then(|w| w.bssid.clone()),
+                    mac_addr: None,
+                });
+            }
+        }
+
+        for obs in observations {
+            let sec_rank = wifi_security_rank(obs.security.as_deref());
+            match self.wifi_baselines.get_mut(&obs.ssid) {
+                None => {
+                    if obs.is_connected {
+                        let mut bssids = HashSet::new();
+                        if let Some(ref b) = obs.bssid {
+                            bssids.insert(b.clone());
+                        }
+                        self.wifi_baselines.insert(
+                            obs.ssid.clone(),
+                            WifiBaseline {
+                                known_bssids: bssids,
+                                max_security_rank: sec_rank,
+                                last_security_label: obs.security.clone(),
+                            },
+                        );
+                    }
+                }
+                Some(base) => {
+                    let downgraded =
+                        base.max_security_rank >= 3 && sec_rank < base.max_security_rank;
+                    let new_bssid = obs.bssid.as_ref().is_some_and(|b| {
+                        !base.known_bssids.is_empty() && !base.known_bssids.contains(b)
+                    });
+                    let is_anomaly = downgraded || (new_bssid && sec_rank <= 1);
+
+                    if is_anomaly {
+                        if flagged_ssids.insert(obs.ssid.clone()) {
+                            alerts.push(NetworkAnomalyAlert {
+                                id: format!(
+                                    "wifi-downgrade:{}:{}",
+                                    obs.ssid,
+                                    now.timestamp_millis()
+                                ),
+                                kind: NetworkAnomalyKind::WifiEvilTwinOrDowngrade,
+                                severity: AlertSeverity::Critical,
+                                detected_at: now,
+                                title: format!("Wi-Fi security downgrade on '{}'", obs.ssid),
+                                detail: format!(
+                                    "Security changed from {} to {} (BSSID {}).",
+                                    base.last_security_label.as_deref().unwrap_or("WPA2/WPA3"),
+                                    obs.security.as_deref().unwrap_or("Open/Unknown"),
+                                    obs.bssid.as_deref().unwrap_or("unknown")
+                                ),
+                                suppressed_by_silent_mode: silent_mode,
+                                binary_path: None,
+                                remote_endpoint: None,
+                                ssid: Some(obs.ssid.clone()),
+                                bssid: obs.bssid.clone(),
+                                mac_addr: None,
+                            });
+                        }
+                        // Never poison baseline known_bssids or last_security_label on Evil Twin / downgrade!
+                    } else if obs.is_connected {
+                        if let Some(ref b) = obs.bssid {
+                            base.known_bssids.insert(b.clone());
+                        }
+                        if sec_rank > base.max_security_rank {
+                            base.max_security_rank = sec_rank;
+                        }
+                        if obs.security.is_some() {
+                            base.last_security_label = obs.security.clone();
+                        }
+                    }
+                }
+            }
+        }
+
+        alerts
+    }
+
+    /// Evaluates LAN ARP/neighbor entries for newly observed hardware MAC addresses.
+    pub fn evaluate_lan_neighbors(
+        &mut self,
+        entries: &[LanNeighborEntry],
+        silent_mode: bool,
+        now: DateTime<Utc>,
+    ) -> Vec<NetworkAnomalyAlert> {
+        if !self.lan_initialized {
+            for e in entries {
+                self.known_lan_macs.insert(e.mac.clone(), e.ip.clone());
+            }
+            self.lan_initialized = true;
+            return Vec::new();
+        }
+
+        let mut alerts = Vec::new();
+        for entry in entries {
+            if !self.known_lan_macs.contains_key(&entry.mac) {
+                self.known_lan_macs
+                    .insert(entry.mac.clone(), entry.ip.clone());
+                alerts.push(NetworkAnomalyAlert {
+                    id: format!("lan-device:{}:{}", entry.mac, now.timestamp_millis()),
+                    kind: NetworkAnomalyKind::NewLanDevice,
+                    severity: AlertSeverity::Warning,
+                    detected_at: now,
+                    title: format!("New LAN device discovered ({})", entry.ip),
+                    detail: format!(
+                        "Observed new LAN neighbor {} at MAC {}{}.",
+                        entry.ip,
+                        entry.mac,
+                        entry
+                            .interface
+                            .as_deref()
+                            .map(|i| format!(" on {i}"))
+                            .unwrap_or_default()
+                    ),
+                    suppressed_by_silent_mode: silent_mode,
+                    binary_path: None,
+                    remote_endpoint: None,
+                    ssid: None,
+                    bssid: None,
+                    mac_addr: Some(entry.mac.clone()),
+                });
+            }
+        }
+        alerts
+    }
+}
+
+/// Samples current Wi-Fi link/scan state using read-only bounded OS queries.
+pub fn sample_wifi_observations() -> Vec<WifiConnectionObservation> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(raw) = run_command_bounded(
+            "nmcli",
+            &[
+                "-t",
+                "-f",
+                "ACTIVE,SSID,BSSID,SECURITY,SIGNAL",
+                "dev",
+                "wifi",
+                "list",
+            ],
+            ANOMALY_CMD_TIMEOUT,
+            ANOMALY_CMD_MAX_BYTES,
+        ) {
+            let parsed = parse_nmcli_wifi(&raw);
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+        if let Some(raw) =
+            run_command_bounded("iw", &["dev"], ANOMALY_CMD_TIMEOUT, ANOMALY_CMD_MAX_BYTES)
+        {
+            let mut out = Vec::new();
+            for line in raw.lines() {
+                if let Some(iface) = line.trim().strip_prefix("Interface ")
+                    && let Some(link_raw) = run_command_bounded(
+                        "iw",
+                        &["dev", iface.trim(), "link"],
+                        ANOMALY_CMD_TIMEOUT,
+                        ANOMALY_CMD_MAX_BYTES,
+                    )
+                    && let Some(mut obs) = parse_linux_iw_link(&link_raw)
+                {
+                    obs.interface = Some(iface.trim().to_string());
+                    out.push(obs);
+                }
+            }
+            return out;
+        }
+        Vec::new()
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let airport = "/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport";
+        if let Some(raw) =
+            run_command_bounded(airport, &["-I"], ANOMALY_CMD_TIMEOUT, ANOMALY_CMD_MAX_BYTES)
+            && let Some(obs) = parse_macos_airport(&raw)
+        {
+            return vec![obs];
+        }
+        Vec::new()
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(raw) = run_command_bounded(
+            "netsh",
+            &["wlan", "show", "interfaces"],
+            ANOMALY_CMD_TIMEOUT,
+            ANOMALY_CMD_MAX_BYTES,
+        ) && let Some(obs) = parse_windows_netsh_wlan(&raw)
+        {
+            return vec![obs];
+        }
+        Vec::new()
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Samples local LAN ARP/neighbor table entries using read-only OS interfaces.
+pub fn sample_lan_neighbors() -> Vec<LanNeighborEntry> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = std::fs::read_to_string("/proc/net/arp") {
+            let entries = parse_linux_proc_arp(&raw);
+            if !entries.is_empty() {
+                return entries;
+            }
+        }
+        if let Some(raw) = run_command_bounded(
+            "ip",
+            &["neigh", "show"],
+            ANOMALY_CMD_TIMEOUT,
+            ANOMALY_CMD_MAX_BYTES,
+        ) {
+            return parse_ip_neigh(&raw);
+        }
+        Vec::new()
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(raw) =
+            run_command_bounded("arp", &["-an"], ANOMALY_CMD_TIMEOUT, ANOMALY_CMD_MAX_BYTES)
+        {
+            return parse_bsd_win_arp(&raw);
+        }
+        Vec::new()
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(raw) =
+            run_command_bounded("arp", &["-a"], ANOMALY_CMD_TIMEOUT, ANOMALY_CMD_MAX_BYTES)
+        {
+            return parse_bsd_win_arp(&raw);
+        }
+        Vec::new()
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parsers_cover_linux_macos_and_windows_wifi_and_arp() {
+        let iw = "\
+Connected to aa:bb:cc:dd:ee:ff (on wlan0)
+\tSSID: HomeNet
+\tfreq: 5180
+\tsignal: -54 dBm
+";
+        let obs = parse_linux_iw_link(iw).expect("iw link");
+        assert_eq!(obs.ssid, "HomeNet");
+        assert_eq!(obs.bssid.as_deref(), Some("aa:bb:cc:dd:ee:ff"));
+        assert_eq!(obs.signal_dbm, Some(-54));
+
+        let nmcli = "yes:CorpWiFi:11\\:22\\:33\\:44\\:55\\:66:WPA2:78\nno:CorpWiFi:aa\\:bb\\:cc\\:dd\\:ee\\:00:--:90\n";
+        let list = parse_nmcli_wifi(nmcli);
+        assert_eq!(list.len(), 2);
+        assert!(list[0].is_connected);
+        assert_eq!(list[0].bssid.as_deref(), Some("11:22:33:44:55:66"));
+        assert_eq!(list[1].security.as_deref(), Some("--"));
+
+        let airport = "     agrCtlRSSI: -48\n     link auth: wpa2-psk\n     BSSID: aa:bb:cc:11:22:33\n     SSID: Studio\n     channel: 36,1\n";
+        let mac = parse_macos_airport(airport).expect("airport");
+        assert_eq!(mac.ssid, "Studio");
+        assert_eq!(mac.security.as_deref(), Some("wpa2-psk"));
+
+        let netsh = "    Name                   : Wi-Fi\n    State                  : connected\n    SSID                   : Office\n    BSSID                  : 00:11:22:33:44:55\n    Authentication         : WPA3-Personal\n    Channel                : 149\n";
+        let win = parse_windows_netsh_wlan(netsh).expect("netsh");
+        assert_eq!(win.ssid, "Office");
+        assert_eq!(win.security.as_deref(), Some("WPA3-Personal"));
+
+        let proc_arp = "IP address HW type Flags HW address Mask Device\n192.168.1.1 0x1 0x2 aa:bb:cc:dd:ee:ff * eth0\n192.168.1.2 0x1 0x0 00:00:00:00:00:00 * eth0\n";
+        assert_eq!(parse_linux_proc_arp(proc_arp).len(), 1);
+
+        let ip_n = "192.168.1.50 dev wlan0 lladdr 10:20:30:40:50:60 REACHABLE\n";
+        assert_eq!(parse_ip_neigh(ip_n)[0].mac, "10:20:30:40:50:60");
+
+        let bsd_win = "? (192.168.1.1) at aa:bb:cc:dd:ee:01 on en0 ifscope [ethernet]\n  192.168.1.2           aa-bb-cc-dd-ee-02     dynamic\n";
+        assert_eq!(parse_bsd_win_arp(bsd_win).len(), 2);
+    }
+
+    #[test]
+    fn mon09_evil_twin_does_not_poison_baseline_and_catches_unconnected_rogue() {
+        let mut detector = NetworkAnomalyDetector::new();
+        let now = Utc::now();
+        let legit = WifiConnectionObservation {
+            ssid: "OfficeSecure".into(),
+            bssid: Some("11:22:33:44:55:66".into()),
+            security: Some("WPA3-Personal".into()),
+            signal_dbm: Some(-50),
+            channel: None,
+            interface: None,
+            is_connected: true,
+        };
+        assert!(
+            detector
+                .evaluate_wifi_observations(&[legit], false, now)
+                .is_empty()
+        );
+
+        // Standalone unconnected Evil Twin while legit AP is out of range.
+        let rogue_unconnected = WifiConnectionObservation {
+            ssid: "OfficeSecure".into(),
+            bssid: Some("de:ad:be:ef:00:01".into()),
+            security: Some("Open".into()),
+            signal_dbm: Some(-35),
+            channel: None,
+            interface: None,
+            is_connected: false,
+        };
+        let a1 = detector.evaluate_wifi_observations(
+            std::slice::from_ref(&rogue_unconnected),
+            false,
+            now,
+        );
+        assert_eq!(a1.len(), 1);
+        assert_eq!(a1[0].kind, NetworkAnomalyKind::WifiEvilTwinOrDowngrade);
+
+        // Even if the client later connects to the attacker's downgraded AP twice, baseline must
+        // keep alerting (`WPA3-Personal` label & `known_bssids` untouched).
+        let rogue_connected = WifiConnectionObservation {
+            is_connected: true,
+            ..rogue_unconnected
+        };
+        let a2 =
+            detector.evaluate_wifi_observations(std::slice::from_ref(&rogue_connected), false, now);
+        let a3 = detector.evaluate_wifi_observations(&[rogue_connected], false, now);
+        assert_eq!(a2.len(), 1);
+        assert_eq!(a3.len(), 1);
+        assert!(a3[0].detail.contains("WPA3-Personal"));
+    }
+}

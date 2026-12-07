@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -85,6 +85,7 @@ pub fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::FindDuplicates { .. }
         | CoreCommand::FindMediaDuplicates { .. }
         | CoreCommand::ScanBrokenFiles { .. }
+        | CoreCommand::ScanHygiene { .. }
         | CoreCommand::ListSentinelEvents { .. }
         | CoreCommand::SentinelStatus
         | CoreCommand::GenerateJunkReport { .. }
@@ -153,7 +154,69 @@ pub fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::EvaluateSmartCareContext { .. }
         | CoreCommand::ImportCleanerMlXml { .. }
         | CoreCommand::InspectPackageDiskOwnership { .. }
-        | CoreCommand::InspectActiveCleanBlockers { .. } => true,
+        | CoreCommand::InspectActiveCleanBlockers { .. }
+        | CoreCommand::LoadMediaThumbnail { .. }
+        | CoreCommand::InspectBtrfsCompsize { .. }
+        | CoreCommand::ScanAgentUsage {
+            persist_offsets: false,
+        }
+        | CoreCommand::AuditMcpSecurity { .. }
+        | CoreCommand::AuditSecretHygieneAdvanced {
+            verify_live: false, ..
+        }
+        | CoreCommand::MigrateMcpSecretToKeychain { dry_run: true, .. }
+        | CoreCommand::SampleMcpFirewall
+        | CoreCommand::ListAgentFlightSessions { .. }
+        | CoreCommand::RewindAgentFlightSession { dry_run: true, .. }
+        | CoreCommand::DeduplicateWorktreeReflinks { dry_run: true, .. }
+        | CoreCommand::ProposeSignedCleanupPlan { persist: false, .. }
+        | CoreCommand::VerifySignedCleanupProposal { .. }
+        | CoreCommand::ApplySignedCleanupProposal { dry_run: true, .. }
+        | CoreCommand::BuildCausalForensicsGraph { .. }
+        | CoreCommand::GetHelperStatus
+        | CoreCommand::InstallHelperService { dry_run: true }
+        | CoreCommand::UninstallHelperService { dry_run: true }
+        | CoreCommand::InspectFileLocks { .. }
+        | CoreCommand::SampleAggregatedApps { .. }
+        | CoreCommand::ListTriggerRules
+        | CoreCommand::ListAppSleepStates
+        | CoreCommand::SampleNetworkTimeline { .. }
+        | CoreCommand::SampleNetworkAnomalies
+        | CoreCommand::InspectNetworkPcap { .. }
+        | CoreCommand::ExplainEntity { .. }
+        | CoreCommand::PickWindowTarget
+        | CoreCommand::ScanFilenameSanitize { .. }
+        | CoreCommand::ScanCorruptedVideosAndElf { .. }
+        | CoreCommand::ScanPupThreats { .. }
+        | CoreCommand::ListQuarantineEntries { .. }
+        | CoreCommand::VerifyMachineBundle { .. }
+        | CoreCommand::ListDatasetStatuses
+        | CoreCommand::AnalyzeDdrescueBadSectorImpact { .. }
+        | CoreCommand::BuildRecoveryMacbTimeline { .. }
+        | CoreCommand::SearchUnallocatedKeywords { .. }
+        | CoreCommand::DiffSnapperSnapshots { .. }
+        | CoreCommand::ReloadExternalCarvingRules { .. }
+        | CoreCommand::ProbeSmartStoryAndBenchmark {
+            run_benchmark: false,
+            ..
+        }
+        | CoreCommand::PlanEmergencyEvacuation { .. }
+        | CoreCommand::ScanVirtualRaid {
+            run_scan: false, ..
+        }
+        | CoreCommand::ScanRemoteDiskSsh { .. }
+        | CoreCommand::PlanRemoteUpgrade { .. }
+        | CoreCommand::RunEcmpTraceroute { .. }
+        | CoreCommand::RenderPrometheusMetrics
+        | CoreCommand::ApplyDdrescueFillMode { dry_run: true, .. }
+        | CoreCommand::RollbackSnapperSnapshot { dry_run: true, .. }
+        | CoreCommand::ExecuteEmergencyEvacuation { dry_run: true, .. }
+        | CoreCommand::StitchCameraVideoAcr {
+            options: broomie_recovery::AcrStitchOptions { dry_run: true, .. },
+            ..
+        }
+        | CoreCommand::RepairMp4Streaming { dry_run: true, .. }
+        | CoreCommand::ApplyRemoteUpgrade { dry_run: true, .. } => true,
 
         CoreCommand::ExportMachineBundle { out_path } => out_path.is_none(),
 
@@ -207,7 +270,58 @@ pub fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::PruneVaultExpired
         | CoreCommand::RepairMp4WithReference { .. }
         | CoreCommand::InstallCommunityRulePack { .. }
-        | CoreCommand::OptimizeGitRepos { .. } => false,
+        | CoreCommand::OptimizeGitRepos { .. }
+        | CoreCommand::RunCustomDiskHook { .. }
+        | CoreCommand::CompactWslVhdx { .. }
+        | CoreCommand::ExportDiskSnapshotNcdu2 { .. }
+        | CoreCommand::ScanAgentUsage {
+            persist_offsets: true,
+        }
+        | CoreCommand::AuditSecretHygieneAdvanced {
+            verify_live: true, ..
+        }
+        | CoreCommand::PinMcpBaseline { .. }
+        | CoreCommand::MigrateMcpSecretToKeychain { dry_run: false, .. }
+        | CoreCommand::CaptureAgentFlightCheckpoint { .. }
+        | CoreCommand::RewindAgentFlightSession { dry_run: false, .. }
+        | CoreCommand::DeduplicateWorktreeReflinks { dry_run: false, .. }
+        | CoreCommand::ProposeSignedCleanupPlan { persist: true, .. }
+        | CoreCommand::ApplySignedCleanupProposal { dry_run: false, .. }
+        | CoreCommand::InstallHelperService { dry_run: false }
+        | CoreCommand::UninstallHelperService { dry_run: false }
+        | CoreCommand::UpsertTriggerRule { .. }
+        | CoreCommand::DeleteTriggerRule { .. }
+        | CoreCommand::EvaluateTriggersNow
+        | CoreCommand::SleepApp { .. }
+        | CoreCommand::WakeApp { .. }
+        | CoreCommand::RunProBalancePass { .. }
+        | CoreCommand::ExportNetworkPcap { .. }
+        | CoreCommand::ImportWinapp2Ini { .. }
+        | CoreCommand::RunBatchSilentUninstall { .. }
+        | CoreCommand::ApplyFilenameSanitize { .. }
+        | CoreCommand::WipeFreeSpace { .. }
+        | CoreCommand::QuarantineFile { .. }
+        | CoreCommand::RestoreQuarantinedFile { .. }
+        | CoreCommand::PurgeQuarantinedFile { .. }
+        | CoreCommand::InstallDatasetPack { .. }
+        | CoreCommand::UnlockEncryptedVolume { .. }
+        | CoreCommand::CloseUnlockedVolume { .. }
+        | CoreCommand::GenerateDdrescueDomainMapfile { .. }
+        | CoreCommand::ApplyDdrescueFillMode { dry_run: false, .. }
+        | CoreCommand::RepairMp4Streaming { dry_run: false, .. }
+        | CoreCommand::RollbackSnapperSnapshot { dry_run: false, .. }
+        | CoreCommand::ProbeSmartStoryAndBenchmark {
+            run_benchmark: true,
+            ..
+        }
+        | CoreCommand::ExportRmaDiagnosticBundle { .. }
+        | CoreCommand::ExecuteEmergencyEvacuation { dry_run: false, .. }
+        | CoreCommand::StitchCameraVideoAcr {
+            options: broomie_recovery::AcrStitchOptions { dry_run: false, .. },
+            ..
+        }
+        | CoreCommand::ScanVirtualRaid { run_scan: true, .. }
+        | CoreCommand::ApplyRemoteUpgrade { dry_run: false, .. } => false,
     }
 }
 
@@ -514,7 +628,8 @@ struct DaemonSessionManager {
     throttle: StdMutex<ReconnectThrottle>,
     reconnect_join: StdMutex<Option<ReconnectJoinRx>>,
     reconnect_exec_lock: Mutex<()>,
-    local_elevation_backend: OnceCell<(Arc<RealCoreBackend>, bool, bool)>,
+    local_elevation_backend: Arc<OnceCell<(Arc<RealCoreBackend>, bool, bool)>>,
+    local_in_ram_recovery_sessions: Arc<StdMutex<HashSet<String>>>,
 }
 
 struct RawStreamHandshake {
@@ -562,7 +677,8 @@ impl DaemonSessionManager {
             throttle: StdMutex::new(ReconnectThrottle::new(RecoveryTimings::default())),
             reconnect_join: StdMutex::new(None),
             reconnect_exec_lock: Mutex::new(()),
-            local_elevation_backend: OnceCell::new(),
+            local_elevation_backend: Arc::new(OnceCell::new()),
+            local_in_ram_recovery_sessions: Arc::new(StdMutex::new(HashSet::new())),
         });
         let conn = session.install_handshake_connection(raw);
         if let Ok(mut guard) = session.slot.write() {
@@ -635,6 +751,8 @@ impl DaemonSessionManager {
         let reader_pending = Arc::clone(&pending);
         let reader_cfg = Arc::clone(&self.config);
         let reader_jobs = Arc::clone(&known_active_jobs);
+        let reader_in_ram = Arc::clone(&self.local_in_ram_recovery_sessions);
+        let reader_local_backend = Arc::clone(&self.local_elevation_backend);
         let reader_shutdown = closed.clone();
         let reader_slot = Arc::downgrade(&self.slot);
         tokio::spawn(async move {
@@ -645,8 +763,15 @@ impl DaemonSessionManager {
                 };
                 match frame_res {
                     Ok(Some(frame)) => {
-                        dispatch_server_frame(frame, &reader_pending, &reader_cfg, &reader_jobs)
-                            .await;
+                        dispatch_server_frame(
+                            frame,
+                            &reader_pending,
+                            &reader_cfg,
+                            &reader_jobs,
+                            &reader_in_ram,
+                            &reader_local_backend,
+                        )
+                        .await;
                     }
                     Ok(None) => {
                         tracing::debug!(generation, "daemon IPC connection closed (EOF)");
@@ -668,7 +793,10 @@ impl DaemonSessionManager {
             *b = snapshot.build_id.clone();
         }
         if let Ok(mut cfg_w) = self.config.write() {
-            *cfg_w = snapshot.config;
+            *cfg_w = snapshot.config.clone();
+        }
+        if let Some((local, _, _)) = self.local_elevation_backend.get() {
+            local.update_config_in_memory(snapshot.config);
         }
 
         Arc::new(DaemonConnection {
@@ -1005,7 +1133,8 @@ impl DaemonSessionManager {
     async fn get_or_init_local_elevation_backend(
         &self,
     ) -> Result<&(Arc<RealCoreBackend>, bool, bool), BroomieError> {
-        self.local_elevation_backend
+        let entry = self
+            .local_elevation_backend
             .get_or_try_init(|| async {
                 let db_path = self.paths.broomie_telemetry_db();
                 let blocked = Arc::new(AtomicBool::new(false));
@@ -1040,9 +1169,63 @@ impl DaemonSessionManager {
                 )?
                 .with_storage_newer_schema_blocked(blocked)
                 .with_daemon_endpoint(self.policy.client_config.endpoint.clone());
-                Ok((Arc::new(local), db_existed_before, has_local_storage))
+                Ok::<_, BroomieError>((Arc::new(local), db_existed_before, has_local_storage))
             })
-            .await
+            .await?;
+        // Re-sync in case a ConfigUpdated event updated `self.config` while `OnceCell` was initializing.
+        if let Ok(cfg) = self.config.read() {
+            entry.0.update_config_in_memory(cfg.clone());
+        }
+        Ok(entry)
+    }
+
+    fn is_local_in_ram_session(&self, session_id: &str) -> bool {
+        self.local_in_ram_recovery_sessions
+            .lock()
+            .is_ok_and(|g| g.contains(session_id))
+    }
+
+    async fn execute_on_local_backend(
+        &self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+        track_in_ram_session: bool,
+        capture_clean_summary: bool,
+    ) -> Result<(bool, bool, Option<crate::events::CleanSummary>), BroomieError> {
+        let (local, db_existed_before, has_local_storage) =
+            self.get_or_init_local_elevation_backend().await?;
+        let db_existed_before = *db_existed_before;
+        let has_local_storage = *has_local_storage;
+
+        let (local_tx, mut local_rx) = mpsc::channel::<CoreEvent>(64);
+        let fwd_events = events;
+        let summary_slot = Arc::new(Mutex::new(None));
+        let summary_capture = Arc::clone(&summary_slot);
+        let cfg_lock = Arc::clone(&self.config);
+        let in_ram_lock = Arc::clone(&self.local_in_ram_recovery_sessions);
+
+        let fwd_task = tokio::spawn(async move {
+            while let Some(ev) = local_rx.recv().await {
+                if capture_clean_summary && let CoreEvent::CleanCompleted(ref summary) = ev {
+                    *summary_capture.lock().await = Some(summary.clone());
+                }
+                observe_core_event_state(&ev, &cfg_lock, &in_ram_lock, None, track_in_ram_session);
+                if fwd_events.send(ev).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let res = local.execute(cmd, local_tx, cancel).await;
+        drop(fwd_task.await);
+        res?;
+        let summary = if capture_clean_summary {
+            summary_slot.lock().await.take()
+        } else {
+            None
+        };
+        Ok((db_existed_before, has_local_storage, summary))
     }
 
     async fn execute_local_fallback(
@@ -1051,8 +1234,10 @@ impl DaemonSessionManager {
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
-        let (local, _, _) = self.get_or_init_local_elevation_backend().await?;
-        local.execute(cmd, events, cancel).await
+        let track_in_ram = is_in_ram_recovery_command(&cmd, self);
+        self.execute_on_local_backend(cmd, events, cancel, track_in_ram, false)
+            .await
+            .map(|_| ())
     }
 
     async fn send_execute_once_on_conn(
@@ -1180,31 +1365,16 @@ impl DaemonSessionManager {
                 }
 
                 if was_dispatched && !is_idempotent_retryable_command(&cmd) {
-                    // Recover connection in the background/for subsequent requests without ever
-                    // re-executing a mid-flight mutating or session-creating command.
+                    // Recover connection for subsequent requests without ever re-executing
+                    // a mid-flight mutating or session-creating command, while honoring `&cancel`.
+                    if let Err(BroomieError::Cancelled) = self
+                        .ensure_connected(Some(first_conn.generation), true, &cancel)
+                        .await
+                    {
+                        return Err(BroomieError::Cancelled);
+                    }
                     if cancel.is_cancelled() {
-                        let session_bg = Arc::clone(self);
-                        let failed_gen = first_conn.generation;
-                        tokio::spawn(async move {
-                            drop(
-                                session_bg
-                                    .ensure_connected(
-                                        Some(failed_gen),
-                                        true,
-                                        &CancellationToken::new(),
-                                    )
-                                    .await,
-                            );
-                        });
-                    } else {
-                        drop(
-                            self.ensure_connected(
-                                Some(first_conn.generation),
-                                true,
-                                &CancellationToken::new(),
-                            )
-                            .await,
-                        );
+                        return Err(BroomieError::Cancelled);
                     }
                     return Err(BroomieError::Other(
                         "daemon IPC connection dropped while mutating command was in flight; state may be partially applied — inspect before retrying"
@@ -1959,39 +2129,20 @@ impl DaemonCoreBackend {
         cmd: CoreCommand,
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
+        track_in_ram_session: bool,
     ) -> Result<(), BroomieError> {
-        let (local, db_existed_before, has_local_storage) =
-            self.session.get_or_init_local_elevation_backend().await?;
         let is_clean_elevated = matches!(cmd, CoreCommand::CleanItemsElevated { .. });
-        if !is_clean_elevated {
-            return local.execute(cmd, events, cancel).await;
-        }
-
         let clean_items = match &cmd {
             CoreCommand::CleanItemsElevated { items, .. } => items.clone(),
             _ => Vec::new(),
         };
-        let (local_tx, mut local_rx) = mpsc::channel::<CoreEvent>(64);
-        let fwd_events = events.clone();
-        let summary_slot = Arc::new(Mutex::new(None));
-        let summary_capture = Arc::clone(&summary_slot);
+        let (db_existed_before, has_local_storage, summary_opt) = self
+            .session
+            .execute_on_local_backend(cmd, events, cancel, track_in_ram_session, is_clean_elevated)
+            .await?;
 
-        let fwd_task = tokio::spawn(async move {
-            while let Some(ev) = local_rx.recv().await {
-                if let CoreEvent::CleanCompleted(ref summary) = ev {
-                    *summary_capture.lock().await = Some(summary.clone());
-                }
-                if fwd_events.send(ev).await.is_err() {
-                    break;
-                }
-            }
-        });
-
-        let res = local.execute(cmd, local_tx, cancel).await;
-        drop(fwd_task.await);
-
-        let need_ipc_audit = !*db_existed_before || !*has_local_storage;
-        if need_ipc_audit && let Some(summary) = summary_slot.lock().await.take() {
+        let need_ipc_audit = !db_existed_before || !has_local_storage;
+        if need_ipc_audit && let Some(summary) = summary_opt {
             let item_map: HashMap<String, _> =
                 clean_items.into_iter().map(|i| (i.id.clone(), i)).collect();
             for outcome in summary.outcomes {
@@ -2020,7 +2171,7 @@ impl DaemonCoreBackend {
             }
         }
 
-        res
+        Ok(())
     }
 
     async fn send_execute_over_ipc(
@@ -2105,7 +2256,7 @@ impl DaemonCoreBackend {
             buffered
         };
         let (local_res, local_events) = tokio::join!(
-            self.execute_local_elevated(cmd.clone(), local_tx, cancel),
+            self.execute_local_elevated(cmd.clone(), local_tx, cancel, false),
             drain_local
         );
 
@@ -2282,14 +2433,17 @@ impl CoreBackend for DaemonCoreBackend {
         let needs_local_elevation = match &cmd {
             CoreCommand::CleanItemsElevated { .. }
             | CoreCommand::SetTouchId { .. }
-            | CoreCommand::SlimUniversalApps { .. } => true,
-            CoreCommand::ApplyOptimization { recommendation, .. } => matches!(
-                recommendation.action,
-                OptimizationAction::Command {
-                    requires_elevation: Some(_),
-                    ..
-                }
-            ),
+            | CoreCommand::SlimUniversalApps { .. }
+            | CoreCommand::InstallHelperService { dry_run: false }
+            | CoreCommand::UninstallHelperService { dry_run: false }
+            | CoreCommand::CompactWslVhdx { .. }
+            | CoreCommand::UninstallApp {
+                remnants_only: false,
+                ..
+            } => true,
+            CoreCommand::ApplyOptimization { recommendation, .. } => {
+                matches!(recommendation.action, OptimizationAction::Command { .. })
+            }
             _ => false,
         };
 
@@ -2306,12 +2460,18 @@ impl CoreBackend for DaemonCoreBackend {
             && self.session.policy.client_config.client_kind == ClientKind::Gui
             && is_macos_tcc_cmd;
 
-        if matches!(&cmd, CoreCommand::ApplyUpdate { .. }) {
-            return self.execute_local_elevated(cmd, events, cancel).await;
+        let needs_in_ram_session_local = is_in_ram_recovery_command(&cmd, &self.session);
+
+        if matches!(&cmd, CoreCommand::ApplyUpdate { .. }) || needs_in_ram_session_local {
+            return self
+                .execute_local_elevated(cmd, events, cancel, needs_in_ram_session_local)
+                .await;
         }
 
         if needs_local_elevation || needs_local_macos_tcc {
-            return self.execute_local_elevated(cmd, events, cancel).await;
+            return self
+                .execute_local_elevated(cmd, events, cancel, false)
+                .await;
         }
 
         if cfg!(target_os = "macos") && is_macos_tcc_cmd {
@@ -2372,19 +2532,157 @@ struct WelcomeSnapshot {
     paths: StandardPaths,
 }
 
+fn is_in_ram_source_uri(s: &str) -> bool {
+    s.starts_with("unlocked://") || s.starts_with("raid://")
+}
+
+fn is_in_ram_recovery_command(cmd: &CoreCommand, session: &DaemonSessionManager) -> bool {
+    match cmd {
+        CoreCommand::UnlockEncryptedVolume { .. }
+        | CoreCommand::CloseUnlockedVolume { .. }
+        | CoreCommand::ScanVirtualRaid { .. } => true,
+        CoreCommand::ReadRecoverySourceHex { source_path, .. }
+        | CoreCommand::SearchLostPartitions { source_path } => {
+            source_path.to_str().is_some_and(is_in_ram_source_uri)
+        }
+        CoreCommand::StartRecoveryScan {
+            source_path,
+            resume_session_id,
+            unlocked_session_id,
+            ..
+        } => {
+            unlocked_session_id.is_some()
+                || source_path.to_str().is_some_and(is_in_ram_source_uri)
+                || resume_session_id
+                    .as_deref()
+                    .is_some_and(|sid| session.is_local_in_ram_session(sid))
+        }
+        CoreCommand::InspectRecoverySource {
+            source_path,
+            unlocked_session_id,
+        }
+        | CoreCommand::ScanLostPartition {
+            source_path,
+            unlocked_session_id,
+            ..
+        }
+        | CoreCommand::GenerateDdrescueDomainMapfile {
+            source_path,
+            unlocked_session_id,
+            ..
+        }
+        | CoreCommand::SearchUnallocatedKeywords {
+            source_path,
+            unlocked_session_id,
+            ..
+        }
+        | CoreCommand::StitchCameraVideoAcr {
+            source_path,
+            unlocked_session_id,
+            ..
+        } => {
+            unlocked_session_id.is_some() || source_path.to_str().is_some_and(is_in_ram_source_uri)
+        }
+        CoreCommand::PreviewRecoveryCandidate {
+            session_id,
+            unlocked_session_id,
+            ..
+        }
+        | CoreCommand::ExportRecoveryCandidates {
+            session_id,
+            unlocked_session_id,
+            ..
+        } => unlocked_session_id.is_some() || session.is_local_in_ram_session(session_id),
+        _ => false,
+    }
+}
+
+fn observe_core_event_state(
+    event: &CoreEvent,
+    config_lock: &RwLock<BroomieConfig>,
+    local_in_ram_sessions: &StdMutex<HashSet<String>>,
+    local_elevation_backend: Option<&OnceCell<(Arc<RealCoreBackend>, bool, bool)>>,
+    from_in_ram_local: bool,
+) {
+    match event {
+        CoreEvent::ConfigUpdated(new_cfg) => {
+            if let Ok(mut w) = config_lock.write() {
+                *w = new_cfg.clone();
+            }
+            if let Some(cell) = local_elevation_backend
+                && let Some((local, _, _)) = cell.get()
+            {
+                local.update_config_in_memory(new_cfg.clone());
+            }
+        }
+        CoreEvent::RecoveryScanProgress { session_id, .. }
+        | CoreEvent::RecoveryCandidateFound { session_id, .. }
+            if from_in_ram_local =>
+        {
+            if let Ok(mut guard) = local_in_ram_sessions.lock() {
+                guard.insert(session_id.clone());
+            }
+        }
+        CoreEvent::RecoveryScanCompleted {
+            session_id,
+            summary,
+            ..
+        } => {
+            if (from_in_ram_local
+                || summary
+                    .source_path
+                    .to_str()
+                    .is_some_and(is_in_ram_source_uri))
+                && let Ok(mut guard) = local_in_ram_sessions.lock()
+            {
+                guard.insert(session_id.clone());
+            }
+        }
+        CoreEvent::RecoverySessionLoaded { session, .. } => {
+            if is_in_ram_source_uri(&session.source_path)
+                && let Ok(mut guard) = local_in_ram_sessions.lock()
+            {
+                guard.insert(session.id.clone());
+            }
+        }
+        CoreEvent::RecoverySessionsReady(sessions) => {
+            if let Ok(mut guard) = local_in_ram_sessions.lock() {
+                for s in sessions {
+                    if is_in_ram_source_uri(&s.source_path) {
+                        guard.insert(s.id.clone());
+                    }
+                }
+            }
+        }
+        CoreEvent::RecoverySessionDeleted {
+            session_id,
+            deleted: true,
+        } => {
+            if let Ok(mut guard) = local_in_ram_sessions.lock() {
+                guard.remove(session_id);
+            }
+        }
+        _ => {}
+    }
+}
+
 async fn dispatch_server_frame(
     frame: ServerFrame,
     pending: &Mutex<HashMap<u64, PendingRequest>>,
     config_lock: &RwLock<BroomieConfig>,
     active_jobs_counter: &AtomicUsize,
+    local_in_ram_sessions: &StdMutex<HashSet<String>>,
+    local_elevation_backend: &OnceCell<(Arc<RealCoreBackend>, bool, bool)>,
 ) {
     match frame {
         ServerFrame::Event { req_id, event } => {
-            if let CoreEvent::ConfigUpdated(ref new_cfg) = *event
-                && let Ok(mut w) = config_lock.write()
-            {
-                *w = new_cfg.clone();
-            }
+            observe_core_event_state(
+                &event,
+                config_lock,
+                local_in_ram_sessions,
+                Some(local_elevation_backend),
+                false,
+            );
             let sender = {
                 let guard = pending.lock().await;
                 match guard.get(&req_id) {
@@ -2433,6 +2731,13 @@ async fn dispatch_server_frame(
             }
         }
         ServerFrame::JobEvent { req_id, event, .. } => {
+            observe_core_event_state(
+                &event,
+                config_lock,
+                local_in_ram_sessions,
+                Some(local_elevation_backend),
+                false,
+            );
             let sender = {
                 let guard = pending.lock().await;
                 match guard.get(&req_id) {
@@ -2636,7 +2941,7 @@ pub async fn prepare_daemon_for_self_update(
     signaler: Option<&dyn ProcessSignaler>,
     inspector: Option<&dyn ProcessInspector>,
 ) -> Result<DaemonUpdatePrepOutcome, BroomieError> {
-    let (client, welcome, _proto, mut active_jobs, mut active_mutating_tasks) =
+    let (client, welcome, proto, mut active_jobs, mut active_mutating_tasks) =
         match tokio::time::timeout(
             Duration::from_secs(3),
             DaemonCoreBackend::connect_raw(endpoint, ClientKind::Cli, build_id()),
@@ -2676,6 +2981,23 @@ pub async fn prepare_daemon_for_self_update(
         };
 
     let pid = welcome.pid;
+    if proto != DAEMON_PROTOCOL_VERSION {
+        drop(client);
+        if force {
+            if pid != 0
+                && pid != std::process::id()
+                && (probe_socket_open(endpoint).await
+                    || inspector.is_some_and(|insp| insp.is_process_alive(pid)))
+            {
+                force_terminate_daemon_pid(pid, Some(endpoint), signaler, inspector).await;
+            }
+            remove_stale_socket_if_dead(endpoint);
+            return Ok(DaemonUpdatePrepOutcome::ForceStopped { pid });
+        }
+        return Err(BroomieError::Other(format!(
+            "daemon protocol version mismatch: server reports {proto}, client expects {DAEMON_PROTOCOL_VERSION}"
+        )));
+    }
     if let Ok(status) = tokio::time::timeout(Duration::from_secs(2), client.daemon_status()).await
         && let Ok(status) = status
     {
@@ -2887,7 +3209,15 @@ pub async fn connect_existing(
     client_kind: ClientKind,
 ) -> Result<Option<DaemonCoreBackend>, BroomieError> {
     match DaemonCoreBackend::connect_raw(endpoint, client_kind, build_id()).await {
-        Ok((backend, _, _, _, _)) => Ok(Some(backend)),
+        Ok((backend, _, proto, _, _)) => {
+            if proto != DAEMON_PROTOCOL_VERSION {
+                drop(backend);
+                return Err(BroomieError::Other(format!(
+                    "daemon protocol version mismatch: server reports {proto}, client expects {DAEMON_PROTOCOL_VERSION}"
+                )));
+            }
+            Ok(Some(backend))
+        }
         Err(ConnectAttemptError::Transport(err)) if is_connect_missing_or_refused(&err) => Ok(None),
         Err(ConnectAttemptError::Transport(err)) => Err(BroomieError::Io(err)),
         Err(ConnectAttemptError::HandshakeClosed(err)) | Err(ConnectAttemptError::Other(err)) => {
@@ -3228,8 +3558,9 @@ async fn try_connect_checked_raw(
         daemon_reports_newer_schema(&welcome.binary_version, welcome.storage_schema_version);
     let daemon_is_newer_version =
         crate::update::is_newer_version(env!("CARGO_PKG_VERSION"), &welcome.binary_version);
+    let daemon_has_newer_protocol = protocol_version > DAEMON_PROTOCOL_VERSION;
 
-    if daemon_has_newer_schema || daemon_is_newer_version {
+    if daemon_has_newer_schema || daemon_is_newer_version || daemon_has_newer_protocol {
         tracing::warn!(
             running_build_id = %welcome.build_id,
             running_version = %welcome.binary_version,
@@ -3658,6 +3989,8 @@ mod tests {
                 categories: Vec::new(),
                 resume_session_id: None,
                 allow_failing_drive: false,
+                unlocked_session_id: None,
+                nsrl_skip_known_good: None,
             }
         ));
         assert!(!is_idempotent_retryable_command(
@@ -3674,7 +4007,64 @@ mod tests {
                     max_file_size: None,
                     include_resident_data: false,
                 }),
+                unlocked_session_id: None,
             }
         ));
+    }
+
+    #[allow(clippy::expect_used)]
+    #[tokio::test]
+    async fn core38_dispatch_config_updated_syncs_local_elevation_backend() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        let paths = StandardPaths::for_home(home);
+        let profile = PlatformProfile {
+            os: broomie_platform::OsKind::Linux(broomie_platform::LinuxDistro::Arch),
+            arch: "x86_64".to_string(),
+            hostname: "client-unit-test".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: broomie_platform::PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: Vec::new(),
+        };
+        let local = Arc::new(
+            RealCoreBackend::with_context(profile, paths, BroomieConfig::default(), None)
+                .expect("local backend"),
+        );
+        let local_cell = OnceCell::new();
+        local_cell
+            .set((Arc::clone(&local), false, false))
+            .ok()
+            .expect("set local cell");
+
+        let config_lock = RwLock::new(BroomieConfig::default());
+        let pending = Mutex::new(HashMap::new());
+        let jobs = AtomicUsize::new(0);
+        let in_ram = StdMutex::new(HashSet::new());
+
+        let updated_cfg = BroomieConfig {
+            keep_latest_sdk_count: 19,
+            ..Default::default()
+        };
+
+        dispatch_server_frame(
+            ServerFrame::Event {
+                req_id: 1,
+                event: Box::new(CoreEvent::ConfigUpdated(updated_cfg)),
+            },
+            &pending,
+            &config_lock,
+            &jobs,
+            &in_ram,
+            &local_cell,
+        )
+        .await;
+
+        assert_eq!(config_lock.read().expect("read").keep_latest_sdk_count, 19);
+        assert_eq!(local.config().keep_latest_sdk_count, 19);
     }
 }

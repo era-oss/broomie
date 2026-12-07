@@ -8,10 +8,7 @@ process_names = ["opencode"]
 
 [[targets]]
 label = "OpenCode Caches"
-paths = [
-  "$XDG_CACHE_HOME/opencode",
-  "~/.cache/opencode",
-  "~/Library/Caches/opencode",
-  "%LOCALAPPDATA%/opencode/cache",
-]
+# Age-gated (7d) via ai.agent_storage so fresh caches are never deleted immediately.
+paths = []
 risk = "Safe"
+notes = "7-day age gate enforced by ai.agent_storage"

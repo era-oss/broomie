@@ -11,19 +11,28 @@ description = "Disk space analyzer, BLAKE3 duplicate finder, uninstaller remnant
 workspace = true
 
 [dependencies]
+aho-corasick = { workspace = true }
 blake3 = { workspace = true }
 broomie-platform = { workspace = true }
 chrono = { workspace = true }
 image = { workspace = true }
 infer = { workspace = true }
 jwalk = { workspace = true }
+libc = { workspace = true }
 lofty = { workspace = true }
 rayon = { workspace = true }
+regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio-util = { workspace = true }
+toml = { workspace = true }
 tracing = { workspace = true }
+zeroize = { workspace = true }
+zune-jpeg = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }

@@ -1527,7 +1527,7 @@ async fn create_disk_image_is_mutating_and_disconnect_fails_pending_and_new_rpcs
         resume_map_path: None,
         allow_unknown_destination: true,
     };
-    assert!(is_background_job_allowed(&disk_img_cmd));
+    assert!(!is_background_job_allowed(&disk_img_cmd));
     assert!(is_mutating_command(&disk_img_cmd));
 
     let shutdown = CancellationToken::new();

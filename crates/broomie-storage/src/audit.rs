@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::StorageError;
@@ -47,7 +47,7 @@ pub(crate) fn insert_audits_batch(
     if records.is_empty() {
         return Ok(Vec::new());
     }
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut ids = Vec::with_capacity(records.len());
     {
         let mut stmt = tx.prepare_cached(INSERT_AUDIT_SQL)?;

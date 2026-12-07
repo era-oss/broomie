@@ -25,13 +25,14 @@ pub use app::{
 pub use error::GuiError;
 pub use state::{
     AgentStorageSortBy, AiModelSortBy, AppSortBy, CleanerSortBy, CleanerSubView, CloudSortBy,
-    DevSortBy, DomainSortBy, ExternalSortBy, FlatAgentRow, GUI_LARGE_FILE_THRESHOLDS_MB,
-    GitHygieneSortBy, GuiAction, GuiCleanAction, GuiConfirmAction, GuiConfirmModal,
-    GuiElevationPrompt, GuiHub, GuiLogFilter, GuiLogSessionFilter, GuiNavGroup, GuiOptimizeAction,
-    GuiOptimizeConfirmOutcome, GuiSection, GuiState, GuiToast, GuiToastLevel, MonitorChartKind,
-    MonitorSubView, PermissionEntry, PermissionId, PermissionRequirement, PermissionStatus,
-    RecoveryInspectorTarget, SettingsTab, SystemPermissionsSnapshot, TrayMenuSummary,
-    UninstallLeftoverChoice, UninstallReviewState, format_autostart_backend, format_autostart_mode,
+    CommandPaletteDeepLink, DevSortBy, DomainSortBy, ElevationTarget, ExternalSortBy, FlatAgentRow,
+    GUI_LARGE_FILE_THRESHOLDS_MB, GitHygieneSortBy, GuiAction, GuiCleanAction, GuiConfirmAction,
+    GuiConfirmModal, GuiElevationPrompt, GuiHub, GuiLogFilter, GuiLogSessionFilter,
+    GuiOptimizeAction, GuiOptimizeConfirmOutcome, GuiSection, GuiState, GuiToast, GuiToastLevel,
+    GuiUiEphemeral, GuiUiMode, MonitorChartKind, MonitorSubView, PermissionEntry, PermissionId,
+    PermissionRequirement, PermissionStatus, RecoveryInspectorTarget, SectionCacheMeta,
+    SettingsTab, SystemPermissionsSnapshot, TrayMenuSummary, UninstallLeftoverChoice,
+    UninstallReviewState, format_autostart_backend, format_autostart_mode,
     format_runtime_mode_badge, format_tray_menu_summary, format_tray_tooltip,
     next_autostart_toggle_target,
 };

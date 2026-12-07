@@ -183,6 +183,14 @@ fn vault_entries_crud_ordering_and_expiration_pruning() {
     assert_eq!(listed[1].id, "v-expired-exact");
     assert_eq!(listed[2].id, "v-expired-1");
 
+    // Vault total bytes and eviction candidate ordering (oldest first).
+    assert_eq!(ok(db.sum_vault_bytes(), "sum vault bytes"), 262_144);
+    let eviction_top2 = ok(db.list_vault_eviction_candidates(2), "eviction top 2");
+    assert_eq!(eviction_top2.len(), 2);
+    assert_eq!(eviction_top2[0].id, "v-expired-1");
+    assert_eq!(eviction_top2[1].id, "v-expired-exact");
+    assert!(ok(db.list_vault_eviction_candidates(0), "eviction limit 0").is_empty());
+
     // Prune expired entries (expires_at <= now) returns the 2 expired records and leaves active_updated.
     let pruned = ok(db.prune_expired_vault_entries(now), "prune expired");
     assert_eq!(pruned.len(), 2);
@@ -198,6 +206,7 @@ fn vault_entries_crud_ordering_and_expiration_pruning() {
 
     assert!(ok(db.delete_vault_entry("v-active"), "delete active"));
     assert!(!ok(db.delete_vault_entry("v-active"), "delete missing"));
+    assert_eq!(ok(db.sum_vault_bytes(), "sum empty vault bytes"), 0);
 }
 
 #[test]
@@ -288,7 +297,7 @@ fn read_only_v7_reads_cleanly_and_blocks_all_f12_f18_writes() {
 
     {
         let rw = ok(StorageDb::open(&db_path), "open rw");
-        assert_eq!(LATEST_SCHEMA_VERSION, 8);
+        assert_eq!(LATEST_SCHEMA_VERSION, 11);
         ok(rw.save_install_trace(&trace), "seed trace");
         ok(rw.insert_vault_entry(&vault), "seed vault");
         ok(

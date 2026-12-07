@@ -3,26 +3,32 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use broomie_core::recovery::{
-    AuditUndoSession, BadSectorHeatmap, DdrescueOptions, DdrescuePhase, DdrescueSummary,
-    DiskImageSummary, DriveEntry, DriveInspection, EmptyTrashSummary, EncryptionStatus,
-    LostPartitionCandidate, LostPartitionReport, LostPartitionStatus, MediaCategory,
-    Mp4RepairReport, PartitionConfidence, PartitionDiscoverySource, PartitionScheme,
+    AcrStitchOptions, AcrStitchReport, AuditUndoSession, BadSectorHeatmap, DdrescueOptions,
+    DdrescuePhase, DdrescueSummary, DiskImageSummary, DriveEntry, DriveInspection,
+    EmptyTrashSummary, EncryptedContainerKind, EncryptionStatus, KeywordSearchRequest,
+    LostPartitionCandidate, LostPartitionReport, LostPartitionStatus, MacbTimelineReport,
+    MediaCategory, Mp4RepairReport, PartitionConfidence, PartitionDiscoverySource, PartitionScheme,
     Recoverability, RecoveryCandidate, RecoveryExportSummary, RecoveryScanConfig,
-    RecoveryScanSummary, RecoverySourceKind, ScanCategories, SnapshotEntry, SnapshotInfo,
-    SnapshotProvider, TrashItem, TrashPermissionNotice, VirtualTreeNode,
+    RecoveryScanSummary, RecoverySourceKind, ScanCategories, ScanMode, SecretRecoveryKey,
+    SnapperChangeKind, SnapperDiffReport, SnapperRollbackResult, SnapshotEntry, SnapshotInfo,
+    SnapshotProvider, TrashItem, TrashPermissionNotice, UnlockCredential, UnlockVolumeInfo,
+    VirtualRaidConfig, VirtualRaidInspection, VirtualRaidMemberSpec, VirtualTreeNode,
     supported_carving_format_count,
 };
 use broomie_core::{CoreBackend, CoreCommand, CoreEvent, DeletionMode, RecoverySessionSummary};
 use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::cli::{
-    RecoverArgs, RecoverDrivesArgs, RecoverExportArgs, RecoverImageArgs, RecoverPartitionsArgs,
-    RecoverRepairMp4Args, RecoverScanArgs, RecoverSessionsSubcommand, RecoverSnapshotsSubcommand,
-    RecoverSubcommand, RecoverTrashArgs, RecoverUndoArgs,
+    RecoverAcrStitchArgs, RecoverArgs, RecoverDrivesArgs, RecoverExportArgs, RecoverImageArgs,
+    RecoverMacbArgs, RecoverPartitionsArgs, RecoverRaidScanArgs, RecoverRepairMp4Args,
+    RecoverScanArgs, RecoverSearchArgs, RecoverSessionsSubcommand, RecoverSnapperSubcommand,
+    RecoverSnapshotsSubcommand, RecoverSubcommand, RecoverTrashArgs, RecoverUndoArgs,
+    RecoverUnlockArgs,
 };
 use crate::commands::daemon::submit_detached_job;
-use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
+use crate::commands::{ConfirmPolicy, PasswordPolicy, resolve_cwd_path, run_command};
 use crate::output::{format_bytes, pad_display, write_json};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,7 +98,64 @@ pub struct RecoverPartitionsOutput {
     pub scan_result: Option<RecoverScanOutput>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoverMacbOutput {
+    pub report: MacbTimelineReport,
+    pub mactime_csv: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoverUnlockOutput {
+    pub session_id: String,
+    pub info: UnlockVolumeInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_result: Option<RecoverScanOutput>,
+    #[serde(default)]
+    pub session_closed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoverRaidScanOutput {
+    pub session_id: String,
+    pub inspection: VirtualRaidInspection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_result: Option<RecoverScanOutput>,
+}
+
 const EXPORT_LOAD_PAGE_SIZE: usize = 500;
+
+fn resolve_recovery_source_path(path: PathBuf) -> miette::Result<PathBuf> {
+    if let Some(s) = path.to_str()
+        && (s.starts_with("unlocked://") || s.starts_with("raid://"))
+    {
+        return Ok(path);
+    }
+    resolve_cwd_path(path)
+}
+
+fn build_ddrescue_options(img_args: &RecoverImageArgs) -> miette::Result<DdrescueOptions> {
+    if let Some(ref marker) = img_args.fill_mode
+        && marker.is_empty()
+    {
+        return Err(miette!("--fill-mode marker must not be empty"));
+    }
+    let domain_mapfile_path = img_args
+        .domain_map
+        .clone()
+        .map(resolve_cwd_path)
+        .transpose()?;
+    Ok(DdrescueOptions {
+        block_size: img_args.block_size,
+        skip_size: img_args.skip_size,
+        max_retries: img_args.retries,
+        allow_unknown_destination: img_args.allow_unknown_dest,
+        domain_mapfile_path,
+        use_allocated_domain_from_fs: img_args.allocated_only,
+        fill_mode_marker: img_args.fill_mode.clone(),
+        thermal_pause_celsius: img_args.thermal_pause.or(Some(55)),
+        thermal_resume_celsius: img_args.thermal_resume.or(Some(48)),
+    })
+}
 
 fn default_image_map_path(image_path: &Path) -> PathBuf {
     let mut os = image_path.as_os_str().to_os_string();
@@ -141,6 +204,131 @@ fn write_image_dry_run_output(
     Ok(())
 }
 
+struct PreparedImageRequest {
+    is_ddrescue: bool,
+    source_path: PathBuf,
+    out_path: PathBuf,
+    map_path: Option<PathBuf>,
+    ddrescue_options: Option<DdrescueOptions>,
+}
+
+fn prepare_image_request(
+    img_args: &RecoverImageArgs,
+    force_ddrescue: bool,
+) -> miette::Result<PreparedImageRequest> {
+    let is_ddrescue = force_ddrescue
+        || img_args.ddrescue
+        || img_args.domain_map.is_some()
+        || img_args.allocated_only
+        || img_args.fill_mode.is_some()
+        || img_args.thermal_pause.is_some()
+        || img_args.thermal_resume.is_some();
+    let source_path = resolve_recovery_source_path(img_args.source.clone())?;
+    let out_path = resolve_cwd_path(img_args.out.clone())?;
+    let map_path = img_args.map.clone().map(resolve_cwd_path).transpose()?;
+
+    check_image_overwrite_guard(&out_path, map_path.as_deref(), img_args.force)?;
+    let ddrescue_options = is_ddrescue
+        .then(|| build_ddrescue_options(img_args))
+        .transpose()?;
+
+    Ok(PreparedImageRequest {
+        is_ddrescue,
+        source_path,
+        out_path,
+        map_path,
+        ddrescue_options,
+    })
+}
+
+fn image_dry_run_plan(
+    req: &PreparedImageRequest,
+    img_args: &RecoverImageArgs,
+) -> RecoverImageDryRunOutput {
+    let effective_map = req.map_path.clone().unwrap_or_else(|| {
+        if req.is_ddrescue {
+            default_ddrescue_mapfile_path(&req.out_path)
+        } else {
+            default_image_map_path(&req.out_path)
+        }
+    });
+    RecoverImageDryRunOutput {
+        dry_run: true,
+        ddrescue: req.is_ddrescue,
+        source_path: req.source_path.clone(),
+        image_path: req.out_path.clone(),
+        map_path: effective_map,
+        resume: req.map_path.is_some(),
+        force: img_args.force,
+        allow_unknown_destination: img_args.allow_unknown_dest,
+        options: req.ddrescue_options.clone(),
+    }
+}
+
+fn confirm_image_creation(
+    req: &PreparedImageRequest,
+    img_args: &RecoverImageArgs,
+    confirm: &ConfirmPolicy,
+) -> miette::Result<()> {
+    if img_args.yes {
+        return Ok(());
+    }
+    let note = if req.map_path.is_some() {
+        " (resuming with map)"
+    } else if img_args.force {
+        " (--force overwrite)"
+    } else {
+        ""
+    };
+    let mode_label = if req.is_ddrescue {
+        "4-phase ddrescue disk image"
+    } else {
+        "disk image"
+    };
+    let prompt = format!(
+        "Create {mode_label} `{}` -> `{}`{note}?",
+        req.source_path.display(),
+        req.out_path.display()
+    );
+    if !confirm.confirm_action(&prompt, "disk image")? {
+        return Err(miette!("disk image aborted by user"));
+    }
+    Ok(())
+}
+
+fn build_detached_image_command(
+    img_args: &RecoverImageArgs,
+    force_ddrescue: bool,
+) -> miette::Result<(PreparedImageRequest, Option<CoreCommand>)> {
+    let req = prepare_image_request(img_args, force_ddrescue)?;
+    if img_args.dry_run {
+        return Ok((req, None));
+    }
+    let cmd = if req.is_ddrescue {
+        let mapfile_path = req
+            .map_path
+            .clone()
+            .unwrap_or_else(|| default_ddrescue_mapfile_path(&req.out_path));
+        CoreCommand::CreateDdrescueImage {
+            source_path: req.source_path.clone(),
+            image_path: req.out_path.clone(),
+            mapfile_path,
+            options: req
+                .ddrescue_options
+                .clone()
+                .ok_or_else(|| miette!("missing ddrescue options"))?,
+        }
+    } else {
+        CoreCommand::CreateDiskImage {
+            source_path: req.source_path.clone(),
+            dest_img_path: req.out_path.clone(),
+            resume_map_path: req.map_path.clone(),
+            allow_unknown_destination: img_args.allow_unknown_dest,
+        }
+    };
+    Ok((req, Some(cmd)))
+}
+
 pub async fn run_recover_detached(
     args: RecoverArgs,
     standalone: bool,
@@ -157,7 +345,7 @@ async fn run_recover_detached_with_confirm(
 ) -> miette::Result<()> {
     match args.command {
         RecoverSubcommand::Scan(scan_args) => {
-            let source_path = resolve_cwd_path(scan_args.source)?;
+            let source_path = resolve_recovery_source_path(scan_args.source)?;
             let categories: Vec<MediaCategory> =
                 scan_args.types.into_iter().map(Into::into).collect();
             let label = format!("recover scan {}", source_path.display());
@@ -167,90 +355,29 @@ async fn run_recover_detached_with_confirm(
                 categories,
                 resume_session_id: scan_args.resume,
                 allow_failing_drive: scan_args.allow_failing_drive,
+                unlocked_session_id: scan_args.unlocked_session,
+                nsrl_skip_known_good: None,
             };
             submit_detached_job(standalone, label, cmd, scan_args.json, out).await
         }
         RecoverSubcommand::Image(img_args) => {
-            let source_path = resolve_cwd_path(img_args.source)?;
-            let out_path = resolve_cwd_path(img_args.out)?;
-            let map_path = img_args.map.map(resolve_cwd_path).transpose()?;
-
-            check_image_overwrite_guard(&out_path, map_path.as_deref(), img_args.force)?;
-
-            if img_args.dry_run {
-                let effective_map = map_path.clone().unwrap_or_else(|| {
-                    if img_args.ddrescue {
-                        default_ddrescue_mapfile_path(&out_path)
-                    } else {
-                        default_image_map_path(&out_path)
-                    }
-                });
-                let options = img_args.ddrescue.then_some(DdrescueOptions {
-                    block_size: img_args.block_size,
-                    skip_size: img_args.skip_size,
-                    max_retries: img_args.retries,
-                    allow_unknown_destination: img_args.allow_unknown_dest,
-                });
-                let plan = RecoverImageDryRunOutput {
-                    dry_run: true,
-                    ddrescue: img_args.ddrescue,
-                    source_path,
-                    image_path: out_path,
-                    map_path: effective_map,
-                    resume: map_path.is_some(),
-                    force: img_args.force,
-                    allow_unknown_destination: img_args.allow_unknown_dest,
-                    options,
-                };
+            let (req, cmd_opt) = build_detached_image_command(&img_args, false)?;
+            let Some(cmd) = cmd_opt else {
+                let plan = image_dry_run_plan(&req, &img_args);
                 return write_image_dry_run_output(&plan, img_args.json, out);
-            }
-
-            if !img_args.yes {
-                let note = if map_path.is_some() {
-                    " (resuming with map)"
-                } else if img_args.force {
-                    " (--force overwrite)"
-                } else {
-                    ""
-                };
-                let mode_label = if img_args.ddrescue {
-                    "4-phase ddrescue disk image"
-                } else {
-                    "disk image"
-                };
-                let prompt = format!(
-                    "Create {mode_label} `{}` -> `{}`{note}?",
-                    source_path.display(),
-                    out_path.display()
-                );
-                if !confirm.confirm_action(&prompt, "disk image")? {
-                    return Err(miette!("disk image aborted by user"));
-                }
-            }
-
-            let label = format!("recover image {}", source_path.display());
-            let cmd = if img_args.ddrescue {
-                let mapfile_path =
-                    map_path.unwrap_or_else(|| default_ddrescue_mapfile_path(&out_path));
-                CoreCommand::CreateDdrescueImage {
-                    source_path,
-                    image_path: out_path,
-                    mapfile_path,
-                    options: DdrescueOptions {
-                        block_size: img_args.block_size,
-                        skip_size: img_args.skip_size,
-                        max_retries: img_args.retries,
-                        allow_unknown_destination: img_args.allow_unknown_dest,
-                    },
-                }
-            } else {
-                CoreCommand::CreateDiskImage {
-                    source_path,
-                    dest_img_path: out_path,
-                    resume_map_path: map_path,
-                    allow_unknown_destination: img_args.allow_unknown_dest,
-                }
             };
+            confirm_image_creation(&req, &img_args, confirm)?;
+            let label = format!("recover image {}", req.source_path.display());
+            submit_detached_job(standalone, label, cmd, img_args.json, out).await
+        }
+        RecoverSubcommand::Ddrescue(img_args) => {
+            let (req, cmd_opt) = build_detached_image_command(&img_args, true)?;
+            let Some(cmd) = cmd_opt else {
+                let plan = image_dry_run_plan(&req, &img_args);
+                return write_image_dry_run_output(&plan, img_args.json, out);
+            };
+            confirm_image_creation(&req, &img_args, confirm)?;
+            let label = format!("recover ddrescue {}", req.source_path.display());
             submit_detached_job(standalone, label, cmd, img_args.json, out).await
         }
         _ => Err(miette!("command does not support --detach")),
@@ -262,6 +389,7 @@ pub async fn run_recover(
     backend: &Arc<dyn CoreBackend>,
     standalone: bool,
     confirm: &ConfirmPolicy,
+    password: &PasswordPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     match args.command {
@@ -373,6 +501,27 @@ pub async fn run_recover(
             } => run_sessions_delete(session_id, dry_run, yes, json, backend, confirm, out).await,
         },
         RecoverSubcommand::RepairMp4(a) => run_repair_mp4(a, backend, confirm, out).await,
+        RecoverSubcommand::Ddrescue(mut a) => {
+            a.ddrescue = true;
+            if a.detach {
+                return run_recover_detached_with_confirm(
+                    RecoverArgs {
+                        command: RecoverSubcommand::Ddrescue(a),
+                    },
+                    standalone,
+                    confirm,
+                    out,
+                )
+                .await;
+            }
+            run_image(a, backend, confirm, out).await
+        }
+        RecoverSubcommand::Macb(a) => run_macb(a, backend, out).await,
+        RecoverSubcommand::Search(a) => run_search(a, backend, out).await,
+        RecoverSubcommand::Snapper(a) => run_snapper(a.command, backend, confirm, out).await,
+        RecoverSubcommand::Unlock(a) => run_unlock(a, backend, password, out).await,
+        RecoverSubcommand::AcrStitch(a) => run_acr_stitch(a, backend, confirm, out).await,
+        RecoverSubcommand::RaidScan(a) => run_raid_scan(a, backend, out).await,
     }
 }
 
@@ -732,9 +881,15 @@ async fn run_drives(
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     if let Some(source_path) = args.inspect {
-        let source_path = resolve_cwd_path(source_path)?;
-        let events =
-            run_command(backend, CoreCommand::InspectRecoverySource { source_path }).await?;
+        let source_path = resolve_recovery_source_path(source_path)?;
+        let events = run_command(
+            backend,
+            CoreCommand::InspectRecoverySource {
+                source_path,
+                unlocked_session_id: args.unlocked_session,
+            },
+        )
+        .await?;
         let inspection: DriveInspection = events
             .into_iter()
             .find_map(|ev| match ev {
@@ -845,7 +1000,7 @@ async fn run_scan(
     backend: &Arc<dyn CoreBackend>,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    let source_path = resolve_cwd_path(args.source)?;
+    let source_path = resolve_recovery_source_path(args.source)?;
     let categories: Vec<MediaCategory> = args.types.into_iter().map(Into::into).collect();
     let events = run_command(
         backend,
@@ -855,6 +1010,8 @@ async fn run_scan(
             categories,
             resume_session_id: args.resume,
             allow_failing_drive: args.allow_failing_drive,
+            unlocked_session_id: args.unlocked_session,
+            nsrl_skip_known_good: None,
         },
     )
     .await?;
@@ -990,6 +1147,7 @@ async fn run_export(
             conflict_policy: args.conflict.into(),
             allow_unknown_destination: args.allow_unknown_dest,
             dry_run: args.dry_run,
+            unlocked_session_id: args.unlocked_session,
         },
     )
     .await?;
@@ -1006,76 +1164,25 @@ async fn run_image(
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    let source_path = resolve_cwd_path(args.source)?;
-    let out_path = resolve_cwd_path(args.out)?;
-    let map_path = args.map.map(resolve_cwd_path).transpose()?;
-
-    check_image_overwrite_guard(&out_path, map_path.as_deref(), args.force)?;
-
+    let req = prepare_image_request(&args, false)?;
     if args.dry_run {
-        let effective_map = map_path.clone().unwrap_or_else(|| {
-            if args.ddrescue {
-                default_ddrescue_mapfile_path(&out_path)
-            } else {
-                default_image_map_path(&out_path)
-            }
-        });
-        let options = args.ddrescue.then_some(DdrescueOptions {
-            block_size: args.block_size,
-            skip_size: args.skip_size,
-            max_retries: args.retries,
-            allow_unknown_destination: args.allow_unknown_dest,
-        });
-        let plan = RecoverImageDryRunOutput {
-            dry_run: true,
-            ddrescue: args.ddrescue,
-            source_path,
-            image_path: out_path,
-            map_path: effective_map,
-            resume: map_path.is_some(),
-            force: args.force,
-            allow_unknown_destination: args.allow_unknown_dest,
-            options,
-        };
+        let plan = image_dry_run_plan(&req, &args);
         return write_image_dry_run_output(&plan, args.json, out);
     }
+    confirm_image_creation(&req, &args, confirm)?;
 
-    if !args.yes {
-        let note = if map_path.is_some() {
-            " (resuming with map)"
-        } else if args.force {
-            " (--force overwrite)"
-        } else {
-            ""
-        };
-        let mode_label = if args.ddrescue {
-            "4-phase ddrescue disk image"
-        } else {
-            "disk image"
-        };
-        let prompt = format!(
-            "Create {mode_label} `{}` -> `{}`{note}?",
-            source_path.display(),
-            out_path.display()
-        );
-        if !confirm.confirm_action(&prompt, "disk image")? {
-            return Err(miette!("disk image aborted by user"));
-        }
-    }
-
-    if args.ddrescue {
-        let mapfile_path = map_path.unwrap_or_else(|| default_ddrescue_mapfile_path(&out_path));
-        let options = DdrescueOptions {
-            block_size: args.block_size,
-            skip_size: args.skip_size,
-            max_retries: args.retries,
-            allow_unknown_destination: args.allow_unknown_dest,
-        };
+    if req.is_ddrescue {
+        let mapfile_path = req
+            .map_path
+            .unwrap_or_else(|| default_ddrescue_mapfile_path(&req.out_path));
+        let options = req
+            .ddrescue_options
+            .ok_or_else(|| miette!("missing ddrescue options"))?;
         let events = run_command(
             backend,
             CoreCommand::CreateDdrescueImage {
-                source_path,
-                image_path: out_path,
+                source_path: req.source_path,
+                image_path: req.out_path,
                 mapfile_path,
                 options,
             },
@@ -1098,9 +1205,9 @@ async fn run_image(
     let events = run_command(
         backend,
         CoreCommand::CreateDiskImage {
-            source_path,
-            dest_img_path: out_path,
-            resume_map_path: map_path,
+            source_path: req.source_path,
+            dest_img_path: req.out_path,
+            resume_map_path: req.map_path,
             allow_unknown_destination: args.allow_unknown_dest,
         },
     )
@@ -1263,7 +1370,7 @@ async fn run_partitions(
     backend: &Arc<dyn CoreBackend>,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    let source_path = resolve_cwd_path(args.source)?;
+    let source_path = resolve_recovery_source_path(args.source)?;
     let events = run_command(
         backend,
         CoreCommand::SearchLostPartitions {
@@ -1318,6 +1425,7 @@ async fn run_partitions(
                 partition_offset: candidate.start_offset,
                 partition_length: candidate.size_bytes,
                 config: Box::new(config),
+                unlocked_session_id: args.unlocked_session,
             },
         )
         .await?;
@@ -1641,10 +1749,11 @@ async fn run_repair_mp4(
 
     let events = run_command(
         backend,
-        CoreCommand::RepairMp4WithReference {
+        CoreCommand::RepairMp4Streaming {
             broken_path,
             reference_path,
             output_path,
+            strategy: args.strategy.into(),
             dry_run: args.dry_run,
         },
     )
@@ -1665,6 +1774,636 @@ async fn run_repair_mp4(
     write_mp4_repair_human(out, &report)
 }
 
+async fn run_macb(
+    args: RecoverMacbArgs,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let treat_as_source = args.unlocked_session.is_some()
+        || args.source.starts_with("unlocked://")
+        || args.source.starts_with("raid://")
+        || std::fs::symlink_metadata(&args.source).is_ok();
+
+    let session_id = if treat_as_source {
+        let source_path = resolve_recovery_source_path(PathBuf::from(&args.source))?;
+        let scan_events = run_command(
+            backend,
+            CoreCommand::StartRecoveryScan {
+                source_path,
+                mode: ScanMode::UnusedOnly,
+                categories: Vec::new(),
+                resume_session_id: None,
+                allow_failing_drive: args.allow_failing_drive,
+                unlocked_session_id: args.unlocked_session,
+                nsrl_skip_known_good: None,
+            },
+        )
+        .await?;
+        scan_events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::RecoveryScanCompleted { session_id, .. } => Some(session_id),
+                _ => None,
+            })
+            .ok_or_else(|| miette!("backend did not emit RecoveryScanCompleted event"))?
+    } else {
+        args.source
+    };
+
+    let events = run_command(
+        backend,
+        CoreCommand::BuildRecoveryMacbTimeline {
+            session_id,
+            cluster_window_secs: args.cluster_window_secs,
+        },
+    )
+    .await?;
+    let (report, mactime_csv) = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::RecoveryMacbTimelineReady {
+                report,
+                mactime_csv,
+            } => Some((*report, mactime_csv)),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit RecoveryMacbTimelineReady event"))?;
+
+    if args.json {
+        return write_json(
+            out,
+            &RecoverMacbOutput {
+                report,
+                mactime_csv,
+            },
+        );
+    }
+    if args.csv {
+        write!(out, "{mactime_csv}").into_diagnostic()?;
+        return Ok(());
+    }
+    write_macb_human(out, &report)
+}
+
+fn write_macb_human(out: &mut dyn Write, report: &MacbTimelineReport) -> miette::Result<()> {
+    writeln!(
+        out,
+        "Forensic MACB Timeline: {} event(s), {} cluster(s) (window: {}s)",
+        report.total_events,
+        report.clusters.len(),
+        report.cluster_window_secs
+    )
+    .into_diagnostic()?;
+    if report.entries.is_empty() {
+        writeln!(out, "(no timestamped recovery entries)").into_diagnostic()?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "\n{:<22} {:<6} {:>10} {:<16} PATH",
+        "TIMESTAMP (UTC)", "MACB", "SIZE", "KIND"
+    )
+    .into_diagnostic()?;
+    for e in report.entries.iter().take(100) {
+        writeln!(
+            out,
+            "{:<22} {:<6} {:>10} {} {}",
+            e.timestamp.format("%Y-%m-%d %H:%M:%S"),
+            e.event_flags,
+            format_bytes(e.size_bytes),
+            pad_display(&e.kind_label, 16),
+            e.virtual_path
+        )
+        .into_diagnostic()?;
+    }
+    Ok(())
+}
+
+async fn run_search(
+    args: RecoverSearchArgs,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    if args.patterns.is_empty() || args.patterns.iter().all(|p| p.is_empty()) {
+        return Err(miette!("at least one non-empty --pattern must be provided"));
+    }
+    let source_path = resolve_recovery_source_path(args.source)?;
+    let events = run_command(
+        backend,
+        CoreCommand::SearchUnallocatedKeywords {
+            source_path,
+            request: KeywordSearchRequest {
+                patterns: args.patterns,
+                is_regex: args.regex,
+                case_insensitive: args.ignore_case,
+                context_bytes: args.context_bytes,
+                max_hits: args.max_hits,
+            },
+            use_free_map: !args.raw,
+            unlocked_session_id: args.unlocked_session,
+        },
+    )
+    .await?;
+    let report = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::UnallocatedKeywordSearchReady(r) => Some(*r),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit UnallocatedKeywordSearchReady event"))?;
+
+    if args.json {
+        return write_json(out, &report);
+    }
+
+    writeln!(
+        out,
+        "Keyword Search: scanned {} | hits: {} (truncated: {}, cancelled: {})",
+        format_bytes(report.bytes_searched),
+        report.hits.len(),
+        report.truncated,
+        report.cancelled
+    )
+    .into_diagnostic()?;
+    for hit in &report.hits {
+        let zone = if hit.is_unallocated { "unalloc" } else { "raw" };
+        writeln!(
+            out,
+            "  @0x{:x} [{}] pattern='{}' match='{}' preview='{}'",
+            hit.offset, zone, hit.pattern, hit.matched_text, hit.context_preview
+        )
+        .into_diagnostic()?;
+    }
+    Ok(())
+}
+
+async fn run_snapper(
+    cmd: RecoverSnapperSubcommand,
+    backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    match cmd {
+        RecoverSnapperSubcommand::Diff {
+            config,
+            pre_id,
+            post_id,
+            json,
+        } => {
+            let events = run_command(
+                backend,
+                CoreCommand::DiffSnapperSnapshots {
+                    config_name: config,
+                    pre_id,
+                    post_id,
+                },
+            )
+            .await?;
+            let report: SnapperDiffReport = events
+                .into_iter()
+                .find_map(|ev| match ev {
+                    CoreEvent::SnapperDiffReady(r) => Some(*r),
+                    _ => None,
+                })
+                .ok_or_else(|| miette!("backend did not emit SnapperDiffReady event"))?;
+            if json {
+                return write_json(out, &report);
+            }
+            writeln!(
+                out,
+                "Snapper Diff ({} {}..{}): created={}, deleted={}, modified={}",
+                report.config_name,
+                report.pre_id,
+                report.post_id,
+                report.created_count,
+                report.deleted_count,
+                report.modified_count
+            )
+            .into_diagnostic()?;
+            for e in &report.entries {
+                let tag = match e.kind {
+                    SnapperChangeKind::Created => "+",
+                    SnapperChangeKind::Deleted => "-",
+                    SnapperChangeKind::Modified => "M",
+                    SnapperChangeKind::PermissionsChanged => "P",
+                    SnapperChangeKind::TypeChanged => "T",
+                };
+                writeln!(
+                    out,
+                    "  [{tag}] ({}) {}",
+                    e.status_code,
+                    e.rel_path.display()
+                )
+                .into_diagnostic()?;
+            }
+            Ok(())
+        }
+        RecoverSnapperSubcommand::Rollback {
+            config,
+            snapshot_id,
+            dry_run,
+            yes,
+            json,
+        } => {
+            if !dry_run && !yes {
+                let prompt =
+                    format!("Roll back Snapper config `{config}` to snapshot #{snapshot_id}?");
+                if !confirm.confirm_action(&prompt, "snapper rollback")? {
+                    return Err(miette!("snapper rollback aborted by user"));
+                }
+            }
+            let events = run_command(
+                backend,
+                CoreCommand::RollbackSnapperSnapshot {
+                    config_name: config,
+                    snapshot_id,
+                    dry_run,
+                },
+            )
+            .await?;
+            let result: SnapperRollbackResult = events
+                .into_iter()
+                .find_map(|ev| match ev {
+                    CoreEvent::SnapperRollbackCompleted(r) => Some(*r),
+                    _ => None,
+                })
+                .ok_or_else(|| miette!("backend did not emit SnapperRollbackCompleted event"))?;
+            if json {
+                return write_json(out, &result);
+            }
+            let mode_tag = if result.dry_run { " [DRY-RUN]" } else { "" };
+            writeln!(
+                out,
+                "Snapper Rollback{mode_tag} ({} -> #{}): succeeded={} | cmd: `{}`",
+                result.config_name, result.snapshot_id, result.succeeded, result.command_preview
+            )
+            .into_diagnostic()?;
+            writeln!(out, "  {}", result.detail).into_diagnostic()?;
+            Ok(())
+        }
+    }
+}
+
+fn read_unlock_credential(
+    args: &RecoverUnlockArgs,
+    password: &PasswordPolicy,
+) -> miette::Result<UnlockCredential> {
+    if !args.passphrase_stdin && !args.recovery_key_stdin {
+        return Err(miette!(
+            "unlock secrets are accepted via stdin only: pass --passphrase-stdin or --recovery-key-stdin"
+        ));
+    }
+
+    let elev_secret = password.read_stdin_password()?;
+    let mut raw = Zeroizing::new(elev_secret.expose().to_string());
+    drop(elev_secret);
+    while raw.ends_with('\n') || raw.ends_with('\r') {
+        raw.pop();
+    }
+    if raw.is_empty() {
+        return Err(miette!("unlock secret read from stdin must not be empty"));
+    }
+    let key = SecretRecoveryKey::new(std::mem::take(&mut *raw));
+    if args.recovery_key_stdin {
+        Ok(UnlockCredential::RecoveryPassword(key))
+    } else {
+        Ok(UnlockCredential::Passphrase(key))
+    }
+}
+
+async fn run_unlock(
+    args: RecoverUnlockArgs,
+    backend: &Arc<dyn CoreBackend>,
+    password: &PasswordPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let source_path = resolve_cwd_path(args.source.clone())?;
+    let credential = read_unlock_credential(&args, password)?;
+
+    let unlock_events = run_command(
+        backend,
+        CoreCommand::UnlockEncryptedVolume {
+            source_path,
+            partition_offset: args.offset,
+            partition_length: args.length,
+            credential,
+        },
+    )
+    .await?;
+
+    let (session_id, info) = unlock_events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::EncryptedVolumeUnlocked { session_id, info } => Some((session_id, *info)),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit EncryptedVolumeUnlocked event"))?;
+
+    if let Some(requested_kind) = args.kind {
+        let requested: EncryptedContainerKind = requested_kind.into();
+        if info.container_kind != requested {
+            if let Err(close_err) = run_command(
+                backend,
+                CoreCommand::CloseUnlockedVolume {
+                    session_id: session_id.clone(),
+                },
+            )
+            .await
+            {
+                tracing::warn!(%close_err, "failed to close unlocked volume after container kind mismatch");
+            }
+            return Err(miette!(
+                "unlocked container kind mismatch: requested {requested:?} via --kind, but detected {:?}",
+                info.container_kind
+            ));
+        }
+    }
+
+    let (scan_result, session_closed) = if args.scan {
+        let scan_res = run_command(
+            backend,
+            CoreCommand::StartRecoveryScan {
+                source_path: PathBuf::from(format!("unlocked://{session_id}")),
+                mode: args.mode.into(),
+                categories: Vec::new(),
+                resume_session_id: None,
+                allow_failing_drive: false,
+                unlocked_session_id: Some(session_id.clone()),
+                nsrl_skip_known_good: None,
+            },
+        )
+        .await;
+        let close_res = run_command(
+            backend,
+            CoreCommand::CloseUnlockedVolume {
+                session_id: session_id.clone(),
+            },
+        )
+        .await;
+        let scan_events = scan_res?;
+        close_res?;
+        let scan_out = scan_events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::RecoveryScanCompleted {
+                    session_id,
+                    summary,
+                    virtual_tree,
+                } => Some(RecoverScanOutput {
+                    session_id,
+                    summary: *summary,
+                    virtual_tree,
+                }),
+                _ => None,
+            })
+            .ok_or_else(|| miette!("backend did not emit RecoveryScanCompleted event"))?;
+        (Some(scan_out), true)
+    } else {
+        run_command(
+            backend,
+            CoreCommand::CloseUnlockedVolume {
+                session_id: session_id.clone(),
+            },
+        )
+        .await?;
+        (None, true)
+    };
+
+    let payload = RecoverUnlockOutput {
+        session_id,
+        info,
+        scan_result,
+        session_closed,
+    };
+
+    if args.json {
+        return write_json(out, &payload);
+    }
+
+    writeln!(
+        out,
+        "Unlocked in RAM [READ-ONLY]: session={} | kind={:?} | cipher={} ({}-bit) | sector={} B | size={} | session_closed={}",
+        payload.session_id,
+        payload.info.container_kind,
+        payload.info.cipher,
+        payload.info.key_bits,
+        payload.info.sector_size,
+        format_bytes(payload.info.volume_size_bytes),
+        payload.session_closed,
+    )
+    .into_diagnostic()?;
+    if let Some(ref lbl) = payload.info.label {
+        writeln!(out, "  Label: {lbl}").into_diagnostic()?;
+    }
+    if let Some(ref uuid) = payload.info.volume_uuid {
+        writeln!(out, "  UUID:  {uuid}").into_diagnostic()?;
+    }
+    for w in &payload.info.warnings {
+        writeln!(out, "  WARNING: {w}").into_diagnostic()?;
+    }
+    if let Some(ref scan) = payload.scan_result {
+        writeln!(out).into_diagnostic()?;
+        write_scan_summary_human(out, scan)?;
+    } else {
+        writeln!(
+            out,
+            "  Note: In-RAM unlocked sessions exist only for the lifetime of this process and have now been closed. Pass `--scan` (or use the interactive TUI/GUI) to scan or export the unlocked volume without persisting keys."
+        )
+        .into_diagnostic()?;
+    }
+    Ok(())
+}
+
+async fn run_acr_stitch(
+    args: RecoverAcrStitchArgs,
+    backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let source_path = resolve_recovery_source_path(args.source)?;
+    let output_dir = resolve_cwd_path(args.out)?;
+
+    if !args.dry_run && !args.yes {
+        let prompt = format!(
+            "Stitch fragmented camera video from `{}` into `{}`?",
+            source_path.display(),
+            output_dir.display()
+        );
+        if !confirm.confirm_action(&prompt, "ACR camera video stitch")? {
+            return Err(miette!("ACR camera video stitch aborted by user"));
+        }
+    }
+
+    let events = run_command(
+        backend,
+        CoreCommand::StitchCameraVideoAcr {
+            source_path,
+            output_dir,
+            options: AcrStitchOptions {
+                dry_run: args.dry_run,
+                include_lrv_proxy: args.include_lrv,
+                allow_unknown_destination: args.allow_unknown_dest,
+                max_gap_bytes: args.max_gap_bytes,
+                min_gop_frames: 2,
+                default_fps: args.fps,
+            },
+            unlocked_session_id: args.unlocked_session,
+        },
+    )
+    .await?;
+
+    let report: AcrStitchReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::AcrVideoStitchCompleted(r) => Some(*r),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit AcrVideoStitchCompleted event"))?;
+
+    if args.json {
+        return write_json(out, &report);
+    }
+
+    let mode_tag = if report.dry_run { " [DRY-RUN]" } else { "" };
+    writeln!(
+        out,
+        "ACR Camera Video Stitch{mode_tag}: {} -> {}",
+        report.source_path.display(),
+        report.output_dir.display()
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "  Video frames: {} | Audio frames: {} | GOP clusters: {} | LRV skipped: {} | Telemetry packets: {} | Written: {}",
+        report.video_frames_stitched,
+        report.audio_frames_stitched,
+        report.gop_clusters_linked,
+        report.lrv_proxies_skipped,
+        report.telemetry_packets_found,
+        format_bytes(report.bytes_written)
+    )
+    .into_diagnostic()?;
+    for f in &report.output_files {
+        writeln!(out, "  Output: {}", f.display()).into_diagnostic()?;
+    }
+    for note in &report.notes {
+        writeln!(out, "  Note: {note}").into_diagnostic()?;
+    }
+    Ok(())
+}
+
+async fn run_raid_scan(
+    args: RecoverRaidScanArgs,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let mut members = Vec::with_capacity(args.disks.len());
+    for (slot_index, disk_raw) in args.disks.into_iter().enumerate() {
+        let trimmed = disk_raw.trim();
+        let path = if trimmed.eq_ignore_ascii_case("missing")
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed == "-"
+        {
+            None
+        } else {
+            Some(resolve_cwd_path(PathBuf::from(trimmed))?)
+        };
+        members.push(VirtualRaidMemberSpec {
+            slot_index,
+            path,
+            data_offset_bytes: args.data_offset,
+            member_size_bytes: None,
+        });
+    }
+
+    let config = VirtualRaidConfig {
+        level: args.level.into(),
+        layout: args.layout.into(),
+        chunk_size_bytes: args.chunk_size,
+        sector_size: args.sector_size,
+        members,
+        raid10_copies: args.raid10_copies,
+        array_size_bytes: None,
+    };
+
+    let categories: Vec<MediaCategory> = args.types.into_iter().map(Into::into).collect();
+    let run_scan = !args.inspect_only;
+    let events = run_command(
+        backend,
+        CoreCommand::ScanVirtualRaid {
+            config,
+            mode: Some(args.mode.into()),
+            categories,
+            unlocked_session_id: args.unlocked_session,
+            run_scan,
+        },
+    )
+    .await?;
+
+    let mut raid_ready: Option<(String, VirtualRaidInspection)> = None;
+    let mut scan_result: Option<RecoverScanOutput> = None;
+    for ev in events {
+        match ev {
+            CoreEvent::VirtualRaidReady {
+                session_id,
+                inspection,
+            } => raid_ready = Some((session_id, *inspection)),
+            CoreEvent::RecoveryScanCompleted {
+                session_id,
+                summary,
+                virtual_tree,
+            } => {
+                scan_result = Some(RecoverScanOutput {
+                    session_id,
+                    summary: *summary,
+                    virtual_tree,
+                })
+            }
+            _ => {}
+        }
+    }
+
+    let (session_id, inspection) =
+        raid_ready.ok_or_else(|| miette!("backend did not emit VirtualRaidReady event"))?;
+
+    let payload = RecoverRaidScanOutput {
+        session_id,
+        inspection,
+        scan_result,
+    };
+
+    if args.json {
+        return write_json(out, &payload);
+    }
+
+    let insp = &payload.inspection;
+    writeln!(
+        out,
+        "Virtual RAID [READ-ONLY]: session={} | level={:?} | layout={:?} | chunk={} | members={}/{} | degraded={} | reconstructable={} | logical={}",
+        payload.session_id,
+        insp.level,
+        insp.layout,
+        format_bytes(insp.chunk_size_bytes),
+        insp.present_members,
+        insp.total_members,
+        insp.degraded,
+        insp.reconstructable,
+        format_bytes(insp.logical_size_bytes)
+    )
+    .into_diagnostic()?;
+    if !insp.missing_member_slots.is_empty() {
+        writeln!(out, "  Missing slots: {:?}", insp.missing_member_slots).into_diagnostic()?;
+    }
+    for w in &insp.warnings {
+        writeln!(out, "  WARNING: {w}").into_diagnostic()?;
+    }
+    if let Some(ref scan) = payload.scan_result {
+        writeln!(out).into_diagnostic()?;
+        write_scan_summary_human(out, scan)?;
+    }
+    Ok(())
+}
+
 fn write_mp4_repair_human(out: &mut dyn Write, report: &Mp4RepairReport) -> miette::Result<()> {
     let mode_tag = if report.dry_run { " [DRY-RUN]" } else { "" };
     writeln!(
@@ -1683,10 +2422,12 @@ fn write_mp4_repair_human(out: &mut dyn Write, report: &Mp4RepairReport) -> miet
     .into_diagnostic()?;
     writeln!(
         out,
-        "  Samples:   video={} | audio={} | est. duration={:.2}s",
+        "  Samples:   video={} | audio={} | est. duration={:.2}s | strategy={:?} | drift_comp={}ms",
         report.reconstructed_video_samples,
         report.reconstructed_audio_samples,
-        report.estimated_duration_secs
+        report.estimated_duration_secs,
+        report.strategy_used,
+        report.drift_compensated_ms,
     )
     .into_diagnostic()?;
     writeln!(
@@ -2021,6 +2762,7 @@ mod tests {
                 ids: Vec::new(),
                 conflict: ConflictPolicyArg::Rename,
                 allow_unknown_dest: false,
+                unlocked_session: None,
                 dry_run: false,
                 yes: true,
                 json: true,
@@ -2061,6 +2803,7 @@ mod tests {
                 ids: Vec::new(),
                 conflict: ConflictPolicyArg::Rename,
                 allow_unknown_dest: false,
+                unlocked_session: None,
                 dry_run: true,
                 yes: false,
                 json: true,
@@ -2096,6 +2839,11 @@ mod tests {
                 out: existing_out.clone(),
                 map: None,
                 ddrescue: false,
+                domain_map: None,
+                allocated_only: false,
+                fill_mode: None,
+                thermal_pause: None,
+                thermal_resume: None,
                 retries: 2,
                 skip_size: 65_536,
                 block_size: 65_536,
@@ -2122,6 +2870,11 @@ mod tests {
                 out: fresh_out.clone(),
                 map: None,
                 ddrescue: false,
+                domain_map: None,
+                allocated_only: false,
+                fill_mode: None,
+                thermal_pause: None,
+                thermal_resume: None,
                 retries: 2,
                 skip_size: 65_536,
                 block_size: 65_536,
@@ -2148,6 +2901,11 @@ mod tests {
                 out: fresh_out.clone(),
                 map: None,
                 ddrescue: false,
+                domain_map: None,
+                allocated_only: false,
+                fill_mode: None,
+                thermal_pause: None,
+                thermal_resume: None,
                 retries: 2,
                 skip_size: 65_536,
                 block_size: 65_536,
@@ -2176,6 +2934,11 @@ mod tests {
                 out: existing_out.clone(),
                 map: Some(PathBuf::from("./resume.map")),
                 ddrescue: false,
+                domain_map: None,
+                allocated_only: false,
+                fill_mode: None,
+                thermal_pause: None,
+                thermal_resume: None,
                 retries: 2,
                 skip_size: 65_536,
                 block_size: 65_536,
@@ -2200,5 +2963,53 @@ mod tests {
         assert!(src.is_absolute());
         assert_eq!(dst, existing_out);
         assert!(map.expect("map").is_absolute());
+    }
+
+    #[test]
+    fn ddrescue_detach_preserves_ddrescue_engine_and_options() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let img_out = tmp.path().join("rescued.img");
+        let args = RecoverImageArgs {
+            source: PathBuf::from("/dev/loop99"),
+            out: img_out.clone(),
+            map: None,
+            ddrescue: false, // CLI `recover ddrescue` leaves --ddrescue flag false and passes force_ddrescue=true
+            domain_map: None,
+            allocated_only: true,
+            fill_mode: None,
+            thermal_pause: Some(71),
+            thermal_resume: Some(59),
+            retries: 5,
+            skip_size: 65_536,
+            block_size: 65_536,
+            allow_unknown_dest: false,
+            force: false,
+            dry_run: false,
+            yes: true,
+            detach: true,
+            json: true,
+        };
+        let (req, cmd_opt) =
+            build_detached_image_command(&args, true).expect("build detached ddrescue cmd");
+        assert!(
+            req.is_ddrescue,
+            "recover ddrescue --detach must force is_ddrescue=true"
+        );
+        match cmd_opt {
+            Some(CoreCommand::CreateDdrescueImage {
+                source_path,
+                image_path,
+                options,
+                ..
+            }) => {
+                assert_eq!(source_path, PathBuf::from("/dev/loop99"));
+                assert_eq!(image_path, img_out);
+                assert_eq!(options.max_retries, 5);
+                assert!(options.use_allocated_domain_from_fs);
+                assert_eq!(options.thermal_pause_celsius, Some(71));
+                assert_eq!(options.thermal_resume_celsius, Some(59));
+            }
+            other => panic!("expected CreateDdrescueImage for ddrescue --detach, got {other:?}"),
+        }
     }
 }

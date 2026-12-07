@@ -2,15 +2,25 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use broomie_core::cleaners::{
-    AgentStorageReport, AiModelInventory, GitHygieneReport, agent_storage_to_clean_items,
+use broomie_core::analyzer::WorktreeReflinkReport;
+use broomie_core::cleaners::dev::git_hygiene::{
+    AgentWorktreeCreateOutcome, AgentWorktreeCreateRequest, AgentWorktreePrunePlan,
+    create_agent_worktree_plan, execute_create_agent_worktree, prune_stale_agent_worktrees_plan,
 };
-use broomie_core::{CoreBackend, CoreCommand, CoreEvent, DeletionMode, DevInfraInventory};
+use broomie_core::cleaners::{
+    AgentStorageReport, AiModelInventory, CleanItem, GitHygieneReport, agent_storage_to_clean_items,
+};
+use broomie_core::platform::{ProcessInspector, SysProcessBackend};
+use broomie_core::{
+    CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode, DevInfraInventory,
+};
 use miette::{IntoDiagnostic, miette};
+use serde::Serialize;
+use tokio_util::sync::CancellationToken;
 
 use crate::cli::DevSubcommand;
 use crate::commands::scan_clean::{
-    build_dry_run_clean_summary, ensure_clean_did_not_fail_all, extract_clean_summary,
+    ensure_clean_did_not_fail_all, evaluate_dry_run_with_safety, extract_clean_summary,
     write_clean_human,
 };
 use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
@@ -33,6 +43,30 @@ pub async fn run_dev_subcommand(
         } => run_dev_agent_storage(clean, dry_run, yes, json, backend, confirm, out).await,
         DevSubcommand::Git { root, json } => run_dev_git(root, json, backend, out).await,
         DevSubcommand::Infra { json } => run_dev_infra(json, backend, out).await,
+        DevSubcommand::WorktreeDedupe {
+            repo,
+            dry_run,
+            yes,
+            json,
+        } => run_dev_worktree_dedupe(repo, dry_run, yes, json, backend, confirm, out).await,
+        DevSubcommand::WorktreeCreate {
+            repo,
+            branch,
+            path,
+            base,
+            existing_branch,
+            no_cow,
+            json,
+        } => {
+            run_dev_worktree_create(repo, branch, path, base, existing_branch, no_cow, json, out)
+                .await
+        }
+        DevSubcommand::WorktreePrune {
+            repo,
+            dry_run,
+            yes,
+            json,
+        } => run_dev_worktree_prune(repo, dry_run, yes, json, backend, confirm, out).await,
     }
 }
 
@@ -203,7 +237,7 @@ async fn run_dev_agent_storage(
     }
 
     let clean_summary = if mode == DeletionMode::DryRun {
-        build_dry_run_clean_summary(items)
+        evaluate_dry_run_with_safety(backend, items, false)?.summary
     } else {
         let clean_events = run_command(
             backend,
@@ -574,6 +608,297 @@ pub(crate) fn write_dev_infra_human(
     }
     for adv in &inv.vm_disks.advisories {
         writeln!(out, "  Advisory: {adv}").into_diagnostic()?;
+    }
+
+    Ok(())
+}
+
+async fn run_dev_worktree_dedupe(
+    repo: Option<PathBuf>,
+    dry_run: bool,
+    yes: bool,
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let repo_root = repo.map(resolve_cwd_path).transpose()?;
+
+    if !dry_run && !yes {
+        let scope = repo_root
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "discovered Git repositories".to_string());
+        let prompt = format!(
+            "CoW-reflink deduplicate identical node_modules/.venv/target files across sibling worktrees in {scope}?"
+        );
+        if !confirm.confirm_action(&prompt, "dev worktree-dedupe")? {
+            return Err(miette!("worktree-dedupe aborted by user"));
+        }
+    }
+
+    let events = run_command(
+        backend,
+        CoreCommand::DeduplicateWorktreeReflinks { repo_root, dry_run },
+    )
+    .await?;
+    let report = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::WorktreeReflinkDedupeCompleted(r) => Some(*r),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit WorktreeReflinkDedupeCompleted event"))?;
+
+    if json {
+        return write_json(out, &report);
+    }
+    write_worktree_dedupe_human(out, &report)
+}
+
+fn write_worktree_dedupe_human(
+    out: &mut dyn Write,
+    report: &WorktreeReflinkReport,
+) -> miette::Result<()> {
+    writeln!(
+        out,
+        "Worktree CoW Reflink Deduplication (dry_run: {}, worktrees_scanned: {}, deduped_files: {}, already_shared: {}, unsupported: {}, failed: {}, reclaimed: {})",
+        report.dry_run,
+        report.scanned_worktrees,
+        report.files_deduplicated,
+        report.files_already_shared,
+        report.files_skipped_unsupported,
+        report.files_failed,
+        format_bytes(report.total_reclaimed_bytes)
+    )
+    .into_diagnostic()?;
+
+    for cluster in &report.clusters {
+        writeln!(
+            out,
+            "  Repo: {} (worktrees: {}, eligible: {}, deduped: {}, reclaimed: {})",
+            cluster.repo_root.display(),
+            cluster.worktrees_inspected,
+            cluster.eligible_worktrees.len(),
+            cluster.files_deduplicated,
+            format_bytes(cluster.reclaimed_bytes)
+        )
+        .into_diagnostic()?;
+        for (wt, reason) in &cluster.skipped_worktrees {
+            writeln!(out, "    skipped {}: {reason}", wt.display()).into_diagnostic()?;
+        }
+    }
+
+    for (wt, reason) in &report.skipped_reasons {
+        if report
+            .clusters
+            .iter()
+            .all(|c| !c.skipped_worktrees.iter().any(|(p, _)| p == wt))
+        {
+            writeln!(out, "  skipped {}: {reason}", wt.display()).into_diagnostic()?;
+        }
+    }
+
+    for warn in &report.warnings {
+        writeln!(out, "  warning: {warn}").into_diagnostic()?;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_dev_worktree_create(
+    repo: PathBuf,
+    branch: String,
+    path: Option<PathBuf>,
+    base: Option<String>,
+    existing_branch: bool,
+    no_cow: bool,
+    json: bool,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let repo_root = resolve_cwd_path(repo)?;
+    let target_path = path.map(resolve_cwd_path).transpose()?;
+
+    let req = AgentWorktreeCreateRequest {
+        repo_root,
+        branch,
+        target_path,
+        base_ref: base,
+        create_branch: !existing_branch,
+        cow_seed_dependencies: !no_cow,
+    };
+
+    let outcome: AgentWorktreeCreateOutcome = tokio::task::spawn_blocking(move || {
+        let plan = create_agent_worktree_plan(&req);
+        execute_create_agent_worktree(&plan)
+    })
+    .await
+    .into_diagnostic()?
+    .map_err(|e| miette!("{e}"))?;
+
+    if json {
+        write_json(out, &outcome)?;
+    } else {
+        write_worktree_create_human(out, &outcome)?;
+    }
+
+    if !outcome.succeeded {
+        return Err(miette!(
+            "{}",
+            outcome
+                .error
+                .unwrap_or_else(|| "worktree creation failed".to_string())
+        ));
+    }
+    Ok(())
+}
+
+fn write_worktree_create_human(
+    out: &mut dyn Write,
+    outcome: &AgentWorktreeCreateOutcome,
+) -> miette::Result<()> {
+    writeln!(
+        out,
+        "Agent Git Worktree Create (succeeded: {}, branch: {})",
+        outcome.succeeded, outcome.plan.branch
+    )
+    .into_diagnostic()?;
+    writeln!(out, "  Repo:        {}", outcome.plan.repo_root.display()).into_diagnostic()?;
+    writeln!(out, "  Target:      {}", outcome.plan.target_path.display()).into_diagnostic()?;
+    writeln!(
+        out,
+        "  CoW seeded:  {} file(s), {}",
+        outcome.cow_seeded_files,
+        format_bytes(outcome.cow_seeded_bytes)
+    )
+    .into_diagnostic()?;
+    if let Some(ref err) = outcome.error {
+        writeln!(out, "  Error:       {err}").into_diagnostic()?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct WorktreePruneOutput {
+    #[serde(flatten)]
+    plan: AgentWorktreePrunePlan,
+    dry_run: bool,
+    clean_summary: Option<CleanSummary>,
+}
+
+async fn run_dev_worktree_prune(
+    repo: PathBuf,
+    dry_run: bool,
+    yes: bool,
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let repo_root = resolve_cwd_path(repo)?;
+    let plan = tokio::task::spawn_blocking(move || {
+        let inspector = SysProcessBackend::new();
+        let procs = inspector.list_processes().unwrap_or_default();
+        prune_stale_agent_worktrees_plan(&repo_root, &procs, &CancellationToken::new())
+    })
+    .await
+    .into_diagnostic()?;
+
+    let clean_items: Vec<CleanItem> = plan
+        .candidates
+        .iter()
+        .filter_map(|c| c.clean_item.clone())
+        .collect();
+
+    if dry_run || clean_items.is_empty() {
+        let output = WorktreePruneOutput {
+            clean_summary: Some(evaluate_dry_run_with_safety(backend, clean_items, false)?.summary),
+            plan,
+            dry_run,
+        };
+        if json {
+            return write_json(out, &output);
+        }
+        return write_worktree_prune_human(out, &output);
+    }
+
+    if !yes {
+        let prompt = format!(
+            "Prune {} stale/orphaned Git worktree(s) ({})?",
+            clean_items.len(),
+            format_bytes(plan.reclaimable_bytes)
+        );
+        if !confirm.confirm_destructive(&prompt, DeletionMode::Trash)? {
+            return Err(miette!("worktree-prune aborted by user"));
+        }
+    }
+
+    let events = run_command(
+        backend,
+        CoreCommand::CleanItems {
+            items: clean_items,
+            mode: DeletionMode::Trash,
+            allow_active: false,
+        },
+    )
+    .await?;
+    let summary = extract_clean_summary(events)?;
+    let output = WorktreePruneOutput {
+        plan,
+        dry_run: false,
+        clean_summary: Some(summary.clone()),
+    };
+
+    if json {
+        write_json(out, &output)?;
+    } else {
+        write_worktree_prune_human(out, &output)?;
+    }
+    ensure_clean_did_not_fail_all(&summary)
+}
+
+fn write_worktree_prune_human(
+    out: &mut dyn Write,
+    output: &WorktreePruneOutput,
+) -> miette::Result<()> {
+    writeln!(
+        out,
+        "Agent Git Worktree Prune (repo: {}, dry_run: {}, prunable: {}, protected: {}, reclaimable: {})",
+        output.plan.repo_root.display(),
+        output.dry_run,
+        output.plan.prunable_count,
+        output.plan.protected_count,
+        format_bytes(output.plan.reclaimable_bytes)
+    )
+    .into_diagnostic()?;
+
+    for cand in &output.plan.candidates {
+        let tag = if cand.prune_eligible {
+            "[PRUNE]"
+        } else {
+            "[KEEP]"
+        };
+        let note = if cand.protection_reasons.is_empty() {
+            "eligible".to_string()
+        } else {
+            cand.protection_reasons.join("; ")
+        };
+        writeln!(
+            out,
+            "  {tag:<7} {} ({}) — {note}",
+            cand.worktree.worktree_name,
+            cand.worktree.worktree_path.display()
+        )
+        .into_diagnostic()?;
+    }
+
+    if let Some(ref summary) = output.clean_summary
+        && !output.dry_run
+        && (summary.succeeded_count > 0 || summary.failed_count > 0)
+    {
+        writeln!(out).into_diagnostic()?;
+        write_clean_human(out, summary)?;
     }
 
     Ok(())

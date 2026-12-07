@@ -816,3 +816,337 @@ fn data02_sandbox_provenance_fail_closed_reaper_and_linux_zombie_check() {
         vec![SignalKind::SigTerm]
     );
 }
+
+#[test]
+fn signatures_exclude_shells_and_inspection_build_tools() {
+    let sigs = AgentSignatures::default();
+
+    let non_agent_cmds: &[(&str, &[&str])] = &[
+        (
+            "bash",
+            &["bash", "-c", "echo '... claude ...' && claude-code --help"],
+        ),
+        ("sh", &["sh", "-c", "pgrep claude-code"]),
+        ("zsh", &["zsh", "-c", "aider -- --version"]),
+        ("fish", &["fish", "-c", "codex-cli status"]),
+        ("dash", &["dash", "-c", "opencode-ai"]),
+        ("ksh", &["ksh", "-c", "claude-code"]),
+        ("pwsh", &["pwsh", "-Command", "claude-code"]),
+        ("cmd.exe", &["cmd.exe", "/c", "claude-code"]),
+        ("ps", &["ps", "aux"]),
+        ("top", &["top", "-b", "-n", "1"]),
+        ("htop", &["htop"]),
+        ("btop", &["btop"]),
+        ("pgrep", &["pgrep", "-f", "claude-code"]),
+        ("pkill", &["pkill", "-f", "claude-code"]),
+        ("lsof", &["lsof", "-c", "claude-code"]),
+        ("cargo", &["cargo", "test", "claude-code"]),
+        ("rustc", &["rustc", "--crate-name", "claude-code"]),
+    ];
+
+    for (name, cmd) in non_agent_cmds {
+        let mut proc = make_proc(750, Some(1), Some(750), name);
+        proc.cmd = cmd.iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(
+            sigs.match_process(&proc),
+            None,
+            "non-agent tool `{name}` with cmd `{cmd:?}` must not match an agent signature"
+        );
+    }
+}
+
+#[test]
+fn reaper_wait_loop_uses_inspect_process_light_with_zero_full_list_calls_and_reaps_reparented_pids()
+{
+    use broomie_platform::{PlatformError, ProcessSignaler};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SpyReapBackend {
+        proc_info: Mutex<Option<ProcessInfo>>,
+        exit_after_polls: Option<usize>,
+        list_calls_total: AtomicUsize,
+        list_calls_after_sigterm: AtomicUsize,
+        light_list_calls_after_sigterm: AtomicUsize,
+        inspect_light_calls_after_sigterm: AtomicUsize,
+        sigterm_sent: std::sync::atomic::AtomicBool,
+        signals: Mutex<Vec<SignalKind>>,
+    }
+
+    impl SpyReapBackend {
+        fn new(proc_info: ProcessInfo, exit_after_polls: Option<usize>) -> Self {
+            Self {
+                proc_info: Mutex::new(Some(proc_info)),
+                exit_after_polls,
+                list_calls_total: AtomicUsize::new(0),
+                list_calls_after_sigterm: AtomicUsize::new(0),
+                light_list_calls_after_sigterm: AtomicUsize::new(0),
+                inspect_light_calls_after_sigterm: AtomicUsize::new(0),
+                sigterm_sent: std::sync::atomic::AtomicBool::new(false),
+                signals: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ProcessInspector for SpyReapBackend {
+        fn list_processes(&self) -> Result<Vec<ProcessInfo>, PlatformError> {
+            self.list_calls_total.fetch_add(1, Ordering::SeqCst);
+            if self.sigterm_sent.load(Ordering::SeqCst) {
+                self.list_calls_after_sigterm.fetch_add(1, Ordering::SeqCst);
+            }
+            let mut procs = vec![
+                make_proc(1, None, Some(1), "systemd"),
+                make_proc(300, Some(1), Some(300), "broomie"),
+            ];
+            if let Some(p) = self.proc_info.lock().unwrap().clone() {
+                procs.push(p);
+            }
+            Ok(procs)
+        }
+
+        fn list_processes_light(&self) -> Result<Vec<ProcessInfo>, PlatformError> {
+            if self.sigterm_sent.load(Ordering::SeqCst) {
+                self.light_list_calls_after_sigterm
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+            self.list_processes()
+        }
+
+        fn inspect_process_light(&self, pid: u32) -> Result<Option<ProcessInfo>, PlatformError> {
+            if self.sigterm_sent.load(Ordering::SeqCst) {
+                let n = self
+                    .inspect_light_calls_after_sigterm
+                    .fetch_add(1, Ordering::SeqCst)
+                    + 1;
+                if let Some(limit) = self.exit_after_polls
+                    && n >= limit
+                {
+                    *self.proc_info.lock().unwrap() = None;
+                    return Ok(None);
+                }
+            }
+            let guard = self.proc_info.lock().unwrap();
+            Ok(guard.as_ref().filter(|p| p.pid == pid).cloned())
+        }
+
+        fn is_process_alive(&self, pid: u32) -> bool {
+            if pid == 1 || pid == 300 {
+                return true;
+            }
+            self.proc_info
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|p| p.pid == pid)
+        }
+
+        fn current_pid(&self) -> u32 {
+            300
+        }
+
+        fn protected_ancestor_pids(&self) -> Vec<u32> {
+            vec![0, 1, 300]
+        }
+    }
+
+    impl ProcessSignaler for SpyReapBackend {
+        fn send_signal(&self, _pid: u32, signal: SignalKind) -> Result<(), PlatformError> {
+            self.signals.lock().unwrap().push(signal);
+            if signal == SignalKind::SigTerm {
+                self.sigterm_sent.store(true, Ordering::SeqCst);
+            } else if signal == SignalKind::SigKill {
+                *self.proc_info.lock().unwrap() = None;
+            }
+            Ok(())
+        }
+
+        fn send_signal_pgid(&self, _pgid: u32, _signal: SignalKind) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn terminate_tree(&self, _root_pid: u32, _force: bool) -> Result<Vec<u32>, PlatformError> {
+            Ok(Vec::new())
+        }
+    }
+
+    let sigs = AgentSignatures::default();
+
+    // Case 1: Process exits on poll #3 -> 0 list_processes / list_processes_light calls after SIGTERM
+    let exiting_backend =
+        SpyReapBackend::new(make_proc(910, Some(1), Some(910), "mcp-server"), Some(3));
+    let exiting_snap =
+        scan_agent_tree(&exiting_backend, &sigs, &ClassifierThresholds::default()).unwrap();
+    let reaper = AgentReaper::new(Duration::from_millis(120));
+    let exit_rep = reaper
+        .execute(
+            &ReapAction::GracefulKill { pid: 910 },
+            &exiting_snap,
+            &exiting_backend,
+            &exiting_backend,
+            false,
+        )
+        .unwrap();
+    assert_eq!(exit_rep.reaped_pids, vec![910]);
+    assert_eq!(
+        exiting_backend
+            .list_calls_after_sigterm
+            .load(Ordering::SeqCst),
+        0,
+        "graceful_terminate_pid must make 0 list_processes() calls"
+    );
+    assert_eq!(
+        exiting_backend
+            .light_list_calls_after_sigterm
+            .load(Ordering::SeqCst),
+        0,
+        "graceful_terminate_pid must make 0 list_processes_light() calls"
+    );
+    assert!(
+        exiting_backend
+            .inspect_light_calls_after_sigterm
+            .load(Ordering::SeqCst)
+            >= 3
+    );
+    assert_eq!(
+        *exiting_backend.signals.lock().unwrap(),
+        vec![SignalKind::SigTerm]
+    );
+
+    // Case 2: Stubborn process escalates to SIGKILL -> 0 full-table calls in loop or pre-SIGKILL check
+    let stubborn_backend =
+        SpyReapBackend::new(make_proc(920, Some(1), Some(920), "mcp-server"), None);
+    let stubborn_snap =
+        scan_agent_tree(&stubborn_backend, &sigs, &ClassifierThresholds::default()).unwrap();
+    let short_reaper = AgentReaper::new(Duration::from_millis(60));
+    let stubborn_rep = short_reaper
+        .execute(
+            &ReapAction::GracefulKill { pid: 920 },
+            &stubborn_snap,
+            &stubborn_backend,
+            &stubborn_backend,
+            false,
+        )
+        .unwrap();
+    assert_eq!(stubborn_rep.reaped_pids, vec![920]);
+    assert_eq!(
+        stubborn_backend
+            .list_calls_after_sigterm
+            .load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(
+        stubborn_backend
+            .light_list_calls_after_sigterm
+            .load(Ordering::SeqCst),
+        0
+    );
+    assert!(
+        stubborn_backend
+            .inspect_light_calls_after_sigterm
+            .load(Ordering::SeqCst)
+            >= 2
+    );
+    assert_eq!(
+        *stubborn_backend.signals.lock().unwrap(),
+        vec![SignalKind::SigTerm, SignalKind::SigKill]
+    );
+
+    // Case 3: Reparented helper with 1s start_time tolerance is reaped safely, while 2s skew is rejected
+    let claude = make_proc(400, Some(200), Some(400), "claude");
+    let helper_attached = make_proc(401, Some(400), Some(400), "mcp-server");
+    let reparent_backend = MockProcessBackend::new(
+        vec![
+            make_proc(1, None, Some(1), "systemd"),
+            make_proc(200, Some(1), Some(200), "zsh"),
+            make_proc(300, Some(200), Some(300), "broomie"),
+            claude,
+            helper_attached,
+        ],
+        300,
+    );
+    let reparent_snap =
+        scan_agent_tree(&reparent_backend, &sigs, &ClassifierThresholds::default()).unwrap();
+
+    // Parent 400 exits and helper 401 is reparented to PID 1 with +1s start_time jitter.
+    let mut helper_reparented = make_proc(401, Some(1), Some(400), "mcp-server");
+    helper_reparented.start_time_secs = 1_700_000_001;
+    reparent_backend.set_processes(vec![
+        make_proc(1, None, Some(1), "systemd"),
+        make_proc(200, Some(1), Some(200), "zsh"),
+        make_proc(300, Some(200), Some(300), "broomie"),
+        helper_reparented,
+    ]);
+
+    let reparent_rep = short_reaper
+        .execute(
+            &ReapAction::GracefulKill { pid: 401 },
+            &reparent_snap,
+            &reparent_backend,
+            &reparent_backend,
+            false,
+        )
+        .unwrap();
+    assert_eq!(reparent_rep.reaped_pids, vec![401]);
+    assert!(reparent_rep.failed.is_empty());
+    assert!(!reparent_backend.is_process_alive(401));
+
+    // If start_time differs by 2s, identity check still flags PID reuse and refuses to signal.
+    let mut reused_helper = make_proc(401, Some(1), Some(401), "mcp-server");
+    reused_helper.start_time_secs = 1_700_000_002;
+    reparent_backend.set_processes(vec![
+        make_proc(1, None, Some(1), "systemd"),
+        make_proc(200, Some(1), Some(200), "zsh"),
+        make_proc(300, Some(200), Some(300), "broomie"),
+        reused_helper,
+    ]);
+    let reused_rep = short_reaper
+        .execute(
+            &ReapAction::GracefulKill { pid: 401 },
+            &reparent_snap,
+            &reparent_backend,
+            &reparent_backend,
+            false,
+        )
+        .unwrap();
+    assert!(reused_rep.reaped_pids.is_empty());
+    assert_eq!(reused_rep.failed.len(), 1);
+    assert!(reparent_backend.is_process_alive(401));
+}
+
+#[test]
+fn tree_parent_link_allows_one_second_clock_skew_but_rejects_two_seconds() {
+    let mut parent = make_proc(400, Some(200), Some(400), "claude");
+    parent.start_time_secs = 1_000;
+
+    let mut child_within_1s = make_proc(401, Some(400), Some(400), "mcp-server");
+    child_within_1s.start_time_secs = 999;
+
+    let mut stale_2s_earlier = make_proc(402, Some(400), Some(402), "mcp-server");
+    stale_2s_earlier.start_time_secs = 998;
+
+    let backend = MockProcessBackend::new(
+        vec![
+            make_proc(1, None, Some(1), "systemd"),
+            make_proc(200, Some(1), Some(200), "zsh"),
+            make_proc(300, Some(200), Some(300), "broomie"),
+            parent,
+            child_within_1s,
+            stale_2s_earlier,
+        ],
+        300,
+    );
+    let sigs = AgentSignatures::default();
+    let snap = scan_agent_tree(&backend, &sigs, &ClassifierThresholds::default()).unwrap();
+
+    let claude_node = snap.roots.iter().find(|n| n.pid == 400).unwrap();
+    assert!(
+        claude_node.children.iter().any(|c| c.pid == 401),
+        "child with 1s start_time skew must stay attached to parent"
+    );
+    assert!(
+        !claude_node.children.iter().any(|c| c.pid == 402),
+        "process started 2s before parent must not attach as child"
+    );
+    let orphan_402 = snap.roots.iter().find(|n| n.pid == 402).unwrap();
+    assert_eq!(orphan_402.state, AgentState::OrphanedHelper);
+}

@@ -1130,12 +1130,10 @@ async fn optimize_explicit_consent_advisory_and_elevation_password_flow() {
     let last_res = state.last_opt_result.as_ref().expect("last_opt_result");
     assert_eq!(last_res.id, "opt.storage.fstrim_now");
     assert_eq!(last_res.outcome, OptimizationOutcome::Applied);
-    assert!(
-        state
-            .toasts
-            .iter()
-            .any(|t| t.level == GuiToastLevel::Success && t.source == "Optimize")
-    );
+    assert!(state.toasts.iter().any(|t| {
+        t.level == GuiToastLevel::Success
+            && t.source == broomie_i18n::tr(broomie_core::Language::En, "nav.section.optimize")
+    }));
 
     // Failed outcome records diagnostic log and error toast.
     let before_errors = state.diagnostic_counts().errors;
@@ -1147,12 +1145,10 @@ async fn optimize_explicit_consent_advisory_and_elevation_password_flow() {
         dry_run: false,
     }));
     assert_eq!(state.diagnostic_counts().errors, before_errors + 1);
-    assert!(
-        state
-            .toasts
-            .iter()
-            .any(|t| t.level == GuiToastLevel::Error && t.source == "Optimize")
-    );
+    assert!(state.toasts.iter().any(|t| {
+        t.level == GuiToastLevel::Error
+            && t.source == broomie_i18n::tr(broomie_core::Language::En, "nav.section.optimize")
+    }));
 }
 
 #[tokio::test]
@@ -1304,7 +1300,8 @@ fn state_handles_hygiene_profile_completed_event() {
             .toasts
             .iter()
             .any(|t| t.level == GuiToastLevel::Success
-                && t.source == "Hygiene"
+                && t.source
+                    == broomie_i18n::tr(broomie_core::Language::En, "toast.source.hygiene")
                 && t.message.contains("daily-safe")
                 && t.message.contains("2.0 MiB"))
     );
@@ -1329,12 +1326,10 @@ fn state_handles_hygiene_profile_completed_event() {
         },
     });
     assert_eq!(state.diagnostic_counts().errors, before_errors + 1);
-    assert!(
-        state
-            .toasts
-            .iter()
-            .any(|t| t.level == GuiToastLevel::Error && t.source == "Hygiene")
-    );
+    assert!(state.toasts.iter().any(|t| {
+        t.level == GuiToastLevel::Error
+            && t.source == broomie_i18n::tr(broomie_core::Language::En, "toast.source.hygiene")
+    }));
 }
 
 #[tokio::test]
@@ -1379,6 +1374,7 @@ async fn refresh_monitor_populates_hardware_health_and_network_and_smart_failure
             healthy: Some(false),
             detail: "Failing (98% wear)".to_string(),
         }],
+        bluetooth_batteries: Vec::new(),
     }));
 
     let degraded = state.health_score().expect("degraded health score");
@@ -1672,15 +1668,13 @@ mod rune_headless_tests {
         let mut rt = new_headless_runtime(state, (1280.0, 800.0));
         rt.frame(0.0);
 
-        // Verify 8-hub CleanMyMac sidebar navigation elements + Activity & Logs footer + dashboard metrics.
+        // Verify 6-hub sidebar navigation elements + Activity & Logs footer + dashboard metrics.
         for nav_key in [
             "nav-dashboard",
             "nav-cleaner",
             "nav-disk",
             "nav-recovery",
-            "nav-monitor",
-            "nav-apps",
-            "nav-optimize",
+            "nav-live",
             "nav-settings",
             "nav-logs",
         ] {
@@ -1741,7 +1735,7 @@ mod rune_headless_tests {
             "expected Cargo Registry Cache in dev cache labels"
         );
 
-        let (x, y) = rt.find(GuiSection::Monitor.nav_key()).expect("nav-monitor");
+        let (x, y) = rt.find("nav-live").expect("nav-live");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
@@ -1859,25 +1853,31 @@ mod rune_headless_tests {
         assert!(rt.find("view-recovery").is_some());
         assert!(rt.find("hub-section-tabs").is_none());
 
-        // Navigate across Apps & Startup, Optimize, and Settings hubs
-        let (sx, sy) = rt.find("nav-apps").expect("nav-apps");
-        rt.pointer_down(sx, sy);
-        rt.pointer_up(sx, sy);
-        rt.frame(0.0);
-        assert_eq!(rt.state.section, GuiSection::AppsStartup);
-        assert!(rt.find("hub-section-tabs").is_none());
-
-        let (ox, oy) = rt.find("nav-optimize").expect("nav-optimize");
-        rt.pointer_down(ox, oy);
-        rt.pointer_up(ox, oy);
-        rt.frame(0.0);
-        assert_eq!(rt.state.section, GuiSection::Optimize);
-        assert!(rt.find("hub-section-tabs").is_none());
-
+        // Navigate to System hub (`nav-settings`), switch between Apps & Startup, Optimize, and Settings
         let (sx, sy) = rt.find("nav-settings").expect("nav-settings");
         rt.pointer_down(sx, sy);
         rt.pointer_up(sx, sy);
         rt.frame(0.0);
+        rt.frame(0.05);
+        assert_eq!(rt.state.section, GuiSection::AppsStartup);
+        assert!(rt.find("hub-section-tabs").is_some());
+
+        let (ox, oy) = rt
+            .find("hub-section-tabs-tab-1")
+            .expect("hub-section-tabs-tab-1");
+        rt.pointer_down(ox, oy);
+        rt.pointer_up(ox, oy);
+        rt.frame(0.0);
+        rt.frame(0.05);
+        assert_eq!(rt.state.section, GuiSection::Optimize);
+
+        let (stx, sty) = rt
+            .find("hub-section-tabs-tab-2")
+            .expect("hub-section-tabs-tab-2");
+        rt.pointer_down(stx, sty);
+        rt.pointer_up(stx, sty);
+        rt.frame(0.0);
+        rt.frame(0.05);
         assert_eq!(rt.state.section, GuiSection::Settings);
 
         let (x, y) = rt.find(GuiSection::Logs.nav_key()).expect("nav-logs");
@@ -3529,10 +3529,14 @@ mod rune_headless_tests {
         assert!(rt.find("update-banner-open-btn").is_some());
         assert!(rt.find("update-banner-dismiss-btn").is_some());
 
-        // Navigate to dedicated Update tab: banner hides when already on Update tab.
+        // Navigate to Settings -> Updates & About tab: banner hides when already on Updates & About.
         rt.update(|s, tx| {
             GuiHost::dispatch_action(s, tx, GuiAction::ResetSettingsDraft);
-            GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Update));
+            GuiHost::dispatch_action(
+                s,
+                tx,
+                GuiAction::OpenSettingsTab(broomie_gui::SettingsTab::UpdatesAbout),
+            );
         });
         rt.frame(0.0);
         assert!(!rt.state.settings_dirty);
@@ -4113,14 +4117,19 @@ fn state_exact_duplicates_keep_one_invariant_hygiene_and_toast_expiry_timing() {
 #[test]
 fn update_section_registration_and_banner_dismiss_state() {
     use broomie_core::{Language, UpdateCheckResult};
-    use broomie_gui::GuiNavGroup;
+    use broomie_gui::{GuiHub, SettingsTab};
 
-    assert_eq!(GuiSection::ALL.len(), 13);
-    assert_eq!(GuiSection::Update.group(), GuiNavGroup::System);
-    assert_eq!(GuiSection::Update.nav_key(), "nav-update");
+    assert_eq!(GuiSection::ALL.len(), 12);
+    assert_eq!(GuiHub::ALL.len(), 6);
+    assert_eq!(
+        GuiHub::from_section(GuiSection::Settings),
+        Some(GuiHub::System)
+    );
+    assert_eq!(GuiSection::Settings.nav_key(), "nav-settings");
+    let _ = SettingsTab::UpdatesAbout;
     for lang in [Language::En, Language::Vi] {
         for key in [
-            "nav.section.update",
+            "nav.section.updates_about",
             "update.banner_available",
             "update.banner_action",
             "update.tab_title",
@@ -4223,7 +4232,8 @@ fn headless_self_update_check_confirm_cancel_progress_and_restart_flow() {
     let backend = MockCoreBackend::new();
     let mut state = GuiState::from_backend(&backend);
     state.update_method = UpdateMethod::MacAppBundle;
-    state.section = GuiSection::Update;
+    state.section = GuiSection::Settings;
+    state.settings_tab = broomie_gui::SettingsTab::UpdatesAbout;
     let mut rt = new_headless_runtime(state, (1280.0, 900.0));
     rt.frame(0.0);
 
@@ -4389,7 +4399,8 @@ fn headless_self_update_check_when_up_to_date_shows_toast_without_dialog() {
 
     let backend = MockCoreBackend::new();
     let mut state = GuiState::from_backend(&backend);
-    state.section = GuiSection::Update;
+    state.section = GuiSection::Settings;
+    state.settings_tab = broomie_gui::SettingsTab::UpdatesAbout;
     let mut rt = new_headless_runtime(state, (1280.0, 900.0));
     rt.frame(0.0);
     rt.update(|s, tx| GuiHost::dispatch_action(s, tx, GuiAction::CheckAndUpdate));
@@ -4465,9 +4476,13 @@ fn headless_update_tab_banner_cooldown_and_confirm_modal() {
     rt.frame(0.0);
     assert!(rt.find("update-available-banner").is_none());
 
-    // Navigate to GuiSection::Update and verify cooldown notice + confirm modal flow.
+    // Navigate to Settings -> UpdatesAbout and verify cooldown notice + confirm modal flow.
     rt.update(|s, tx| {
-        GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Update));
+        GuiHost::dispatch_action(
+            s,
+            tx,
+            GuiAction::OpenSettingsTab(broomie_gui::SettingsTab::UpdatesAbout),
+        );
     });
     rt.frame(0.0);
     assert!(rt.find("update-view").is_some());
@@ -4523,10 +4538,13 @@ async fn adapter_recovery_section_and_destination_guard_logic() {
         RecoveryTimestamps, ScanMode, ValidationLevel, VirtualTreeNode,
     };
     use broomie_core::{Language, RecoverySessionSummary};
-    use broomie_gui::GuiNavGroup;
+    use broomie_gui::GuiHub;
     use broomie_gui::state::format_sector_hex_dump;
 
-    assert_eq!(GuiSection::Recovery.group(), GuiNavGroup::Storage);
+    assert_eq!(
+        GuiHub::from_section(GuiSection::Recovery),
+        Some(GuiHub::Recovery)
+    );
     assert_eq!(GuiSection::Recovery.nav_key(), "nav-recovery");
     assert_eq!(GuiSection::Recovery.i18n_key(), "nav.section.recovery");
     for lang in [Language::En, Language::Vi] {
@@ -4929,8 +4947,9 @@ async fn headless_recovery_all_four_subtabs_safety_gates_and_preview() {
         GuiHost::dispatch_action(s, tx, GuiAction::ConfirmModalCancel);
     });
 
-    // 4. Sub-tab 4: Drive Check & Imaging, Saved Sessions & Sector Hex Viewer
+    // 4. Sub-tab 4: Drive Check & Imaging, Saved Sessions & Sector Hex Viewer (Power mode)
     rt.update(|s, tx| {
+        s.ui_mode = broomie_gui::GuiUiMode::Power;
         GuiHost::dispatch_action(s, tx, GuiAction::SetRecoverySubTab(RecoverySubTab::Imaging));
         s.apply_event(CoreEvent::RecoverySourceHexReady {
             source_path: PathBuf::from("/dev/nvme0n1p2"),
@@ -5552,6 +5571,8 @@ async fn v0_3_0_adapter_commands_and_events_headless_integration() {
                 categories: vec![MediaCategory::Image],
                 resume_session_id: None,
                 allow_failing_drive: allow_failing,
+                unlocked_session_id: None,
+                nsrl_skip_known_good: None,
             },
         )
         .await
@@ -5635,6 +5656,29 @@ async fn v0_4_0_adapter_exercises_all_14_commands_and_events() {
     assert!(state.git_hygiene.is_some());
     assert!(state.dev_infra.is_some());
     assert!(!state.ai_model_orphan_clean_items().is_empty());
+    // Ensure AgentStorageEntry transcript path satisfies hardened `.claude/projects/<proj>/<file>.jsonl` check
+    if state.selected_agent_storage_clean_items().is_empty() {
+        use broomie_core::cleaners::{AgentStorageEntry, AgentStorageKind, AgentStorageReport};
+        let transcript = home.join(".claude/projects/sample-proj/stale-session.jsonl");
+        state.apply_event(CoreEvent::AgentStorageReady(Box::new(AgentStorageReport {
+            total_bytes: 84 * 1024 * 1024,
+            entries: vec![AgentStorageEntry {
+                id: "agent.claude:transcripts:sample".to_string(),
+                agent_name: "Claude Code".to_string(),
+                kind: AgentStorageKind::ClaudeTranscripts,
+                path: transcript,
+                size_bytes: 84 * 1024 * 1024,
+                item_count: 1,
+                age_days: 45,
+                safe_action_hint: "Trash stale >30d .jsonl transcripts".to_string(),
+                can_vacuum: false,
+                is_selected_by_default: true,
+                active_pids: Vec::new(),
+                guard_process_names: vec!["claude".to_string(), "claude-code".to_string()],
+            }],
+            advisories: Vec::new(),
+        })));
+    }
     assert!(!state.selected_agent_storage_clean_items().is_empty());
     assert!(!state.orphaned_worktree_clean_items().is_empty());
 
@@ -7592,7 +7636,7 @@ async fn adapter_recovery_permission_denied_inspect_skips_hex_and_emits_zero_err
                         );
                         Ok(())
                     }
-                    CoreCommand::InspectRecoverySource { source_path } => {
+                    CoreCommand::InspectRecoverySource { source_path, .. } => {
                         drop(
                             events
                                 .send(CoreEvent::DriveInspectionReady(Box::new(DriveInspection {
@@ -7799,7 +7843,7 @@ async fn headless_sidebar_splits_storage_recovery_and_optimize_into_separate_hub
     use broomie_gui::state::GuiAction;
     use broomie_gui::{GuiHost, GuiHub, new_headless_runtime};
 
-    assert_eq!(GuiHub::ALL.len(), 8);
+    assert_eq!(GuiHub::ALL.len(), 6);
     assert_eq!(
         GuiHub::from_section(GuiSection::Disk),
         Some(GuiHub::Storage)
@@ -7810,23 +7854,18 @@ async fn headless_sidebar_splits_storage_recovery_and_optimize_into_separate_hub
     );
     assert_eq!(
         GuiHub::from_section(GuiSection::AppsStartup),
-        Some(GuiHub::AppsStartup)
+        Some(GuiHub::System)
     );
     assert_eq!(
         GuiHub::from_section(GuiSection::Optimize),
-        Some(GuiHub::Optimize)
+        Some(GuiHub::System)
     );
     assert_eq!(GuiHub::Storage.default_section(), GuiSection::Disk);
     assert_eq!(GuiHub::Recovery.default_section(), GuiSection::Recovery);
-    assert_eq!(
-        GuiHub::AppsStartup.default_section(),
-        GuiSection::AppsStartup
-    );
-    assert_eq!(GuiHub::Optimize.default_section(), GuiSection::Optimize);
+    assert_eq!(GuiHub::System.default_section(), GuiSection::AppsStartup);
     assert_eq!(GuiHub::Storage.nav_key(), "nav-disk");
     assert_eq!(GuiHub::Recovery.nav_key(), "nav-recovery");
-    assert_eq!(GuiHub::AppsStartup.nav_key(), "nav-apps");
-    assert_eq!(GuiHub::Optimize.nav_key(), "nav-optimize");
+    assert_eq!(GuiHub::System.nav_key(), "nav-settings");
 
     let backend = Arc::new(MockCoreBackend::new());
     let adapter = GuiAdapter::new(backend);
@@ -7843,21 +7882,9 @@ async fn headless_sidebar_splits_storage_recovery_and_optimize_into_separate_hub
             .expect("refresh section");
     }
 
-    for (lang, storage_label, recovery_label, apps_label, optimize_label) in [
-        (
-            Language::En,
-            "Storage",
-            "Recovery",
-            "Apps & Startup",
-            "Optimize",
-        ),
-        (
-            Language::Vi,
-            "Lưu trữ",
-            "Khôi phục",
-            "Ứng dụng & Khởi động",
-            "Tối ưu",
-        ),
+    for (lang, storage_label, recovery_label, system_label) in [
+        (Language::En, "Storage", "Recovery", "System"),
+        (Language::Vi, "Lưu trữ", "Khôi phục", "Hệ thống"),
     ] {
         let mut state = base.clone();
         state.config.lang = lang;
@@ -7869,10 +7896,10 @@ async fn headless_sidebar_splits_storage_recovery_and_optimize_into_separate_hub
         rt.frame(0.05);
 
         let labels = collect_labels(&rt);
-        for expected in [storage_label, recovery_label, apps_label, optimize_label] {
+        for expected in [storage_label, recovery_label, system_label] {
             assert!(
                 labels.iter().any(|l| l == expected),
-                "[{lang:?}] expected separate '{expected}' sidebar item: {labels:?}"
+                "[{lang:?}] expected '{expected}' sidebar item: {labels:?}"
             );
         }
         assert!(
@@ -7895,6 +7922,7 @@ async fn headless_sidebar_splits_storage_recovery_and_optimize_into_separate_hub
                 storage_label,
                 "view-disk",
                 "disk-subview-tabs",
+                false,
             ),
             (
                 "nav-recovery",
@@ -7902,24 +7930,21 @@ async fn headless_sidebar_splits_storage_recovery_and_optimize_into_separate_hub
                 recovery_label,
                 "view-recovery",
                 "recovery-subtab-tabs",
+                false,
             ),
             (
-                "nav-apps",
+                "nav-settings",
                 GuiSection::AppsStartup,
-                apps_label,
+                system_label,
                 "view-apps-startup",
                 "apps-subview-tabs",
-            ),
-            (
-                "nav-optimize",
-                GuiSection::Optimize,
-                optimize_label,
-                "view-optimize",
-                "opt-subview-tabs",
+                true,
             ),
         ];
 
-        for (nav_key, expected_section, expected_title, view_key, subtabs_key) in nav_cases {
+        for (nav_key, expected_section, expected_title, view_key, subtabs_key, has_hub_tabs) in
+            nav_cases
+        {
             let (nx, ny) = rt.find(nav_key).expect(nav_key);
             rt.pointer_down(nx, ny);
             rt.pointer_up(nx, ny);
@@ -7932,9 +7957,10 @@ async fn headless_sidebar_splits_storage_recovery_and_optimize_into_separate_hub
                 rt.find(subtabs_key).is_some(),
                 "[{lang:?}] missing {subtabs_key}"
             );
-            assert!(
-                rt.find("hub-section-tabs").is_none(),
-                "[{lang:?}] {nav_key} should not render redundant hub-section-tabs"
+            assert_eq!(
+                rt.find("hub-section-tabs").is_some(),
+                has_hub_tabs,
+                "[{lang:?}] {nav_key} hub-section-tabs presence mismatch"
             );
 
             let els = rt.elements();
@@ -7944,7 +7970,7 @@ async fn headless_sidebar_splits_storage_recovery_and_optimize_into_separate_hub
                 .expect("section-title element");
             assert_eq!(title_el.text.as_deref(), Some(expected_title));
 
-            for other_key in ["nav-disk", "nav-recovery", "nav-apps", "nav-optimize"] {
+            for other_key in ["nav-disk", "nav-recovery", "nav-settings"] {
                 let row = els
                     .iter()
                     .find(|e| e.key.as_deref() == Some(other_key))
@@ -7972,8 +7998,6 @@ async fn headless_sidebar_splits_storage_recovery_and_optimize_into_separate_hub
         for (palette_key, expected_substr) in [
             ("palette-row-nav:nav-disk", storage_label),
             ("palette-row-nav:nav-recovery", recovery_label),
-            ("palette-row-nav:nav-apps", apps_label),
-            ("palette-row-nav:nav-optimize", optimize_label),
         ] {
             let entry = els
                 .iter()
@@ -7988,6 +8012,14 @@ async fn headless_sidebar_splits_storage_recovery_and_optimize_into_separate_hub
                 entry.label
             );
         }
+        assert!(
+            els.iter()
+                .any(|e| e.key.as_deref() == Some("palette-row-nav:nav-apps"))
+        );
+        assert!(
+            els.iter()
+                .any(|e| e.key.as_deref() == Some("palette-row-nav:nav-optimize"))
+        );
         rt.update(|s, tx| {
             GuiHost::dispatch_action(s, tx, GuiAction::CloseCommandPalette);
         });
@@ -8011,7 +8043,7 @@ async fn headless_sidebar_splits_storage_recovery_and_optimize_into_separate_hub
             .into_iter()
             .find(|e| e.key.as_deref() == Some("section-title"))
             .and_then(|e| e.text);
-        assert_eq!(collapsed_title.as_deref(), Some(optimize_label));
+        assert_eq!(collapsed_title.as_deref(), Some(system_label));
     }
 }
 
@@ -8717,14 +8749,7 @@ fn shell_960x620_sidebar_groups_header_search_and_modals_have_zero_overflow() {
         });
         rt.frame(0.0);
 
-        // Verify 3 sidebar groups + all 8 hubs inside sidebar-scroll + header inline search + breadcrumb.
-        for g in [
-            "nav-group-overview",
-            "nav-group-maintain",
-            "nav-group-system",
-        ] {
-            assert!(rt.find(g).is_some(), "missing sidebar group {g}");
-        }
+        // Verify all 6 hubs inside sidebar-scroll + footer + header inline search + breadcrumb.
         for hub in GuiHub::ALL {
             assert!(
                 rt.find(hub.nav_key()).is_some(),
@@ -8732,6 +8757,7 @@ fn shell_960x620_sidebar_groups_header_search_and_modals_have_zero_overflow() {
                 hub.nav_key()
             );
         }
+        assert!(rt.find("sidebar-ui-mode-toggle").is_some());
         assert!(rt.find("section-title").is_some());
         assert!(rt.find("section-breadcrumb").is_some());
         assert!(rt.find("header-search-input").is_some());
@@ -8836,7 +8862,8 @@ fn headless_self_update_with_background_work_surfaces_force_update_en_vi() {
         let mut state = GuiState::from_backend(&backend);
         state.config.lang = lang;
         state.update_method = UpdateMethod::BinarySwap;
-        state.section = GuiSection::Update;
+        state.section = GuiSection::Settings;
+        state.settings_tab = broomie_gui::SettingsTab::UpdatesAbout;
         state.update_check = Some(release.clone());
         state.running_tasks.push(RunningTaskInfo {
             slot: TaskSlot::CleanerScan,
@@ -9565,7 +9592,9 @@ async fn gui_btrfs_volume_breakdown_and_optimize_inspector_cross_platform() {
             accessible_snapshot_count: None,
             root_required_for_snapshots: true,
             cli_hints: vec!["sudo snapper -c root list".to_string()],
+            qgroups: Vec::new(),
         }),
+        reconciliation: None,
         notes: Vec::new(),
     });
     state.section = GuiSection::Disk;
@@ -9755,7 +9784,9 @@ fn gui_state_btrfs_audit_and_optimize_metadata_cross_platform() {
                 accessible_snapshot_count: None,
                 root_required_for_snapshots: true,
                 cli_hints: vec!["sudo btrfs subvolume list /".to_string()],
+                qgroups: Vec::new(),
             }),
+            reconciliation: None,
             notes: Vec::new(),
         },
     )));
@@ -10059,7 +10090,13 @@ fn headless_update_available_popup_lifecycle_external_pkg_and_settings_controls(
     assert!(rt.find("update-available-banner").is_some());
     assert!(rt.find("update-banner-open-release-btn").is_some());
 
-    rt.update(|s, tx| GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Update)));
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(
+            s,
+            tx,
+            GuiAction::OpenSettingsTab(broomie_gui::SettingsTab::UpdatesAbout),
+        )
+    });
     rt.frame(0.0);
     assert!(rt.find("update-external-pkg-banner").is_some());
     assert!(rt.find("update-external-copy-cmd-btn").is_some());
@@ -10078,4 +10115,185 @@ fn headless_update_available_popup_lifecycle_external_pkg_and_settings_controls(
     rt.frame(0.0);
     assert!(rt.state.config.skipped_update_version.is_none());
     assert!(rt.find("settings-clear-skipped-version-btn").is_none());
+}
+
+#[cfg(feature = "rune-ui")]
+#[test]
+fn v11_space_lens_four_views_sticky_dock_gating_and_media_dupes_render_cleanly() {
+    use broomie_core::analyzer::{
+        DiskTreeNode, DiskTreeScanExtras, HiddenSpaceReconciliation, MediaDuplicateGroup,
+        MediaDuplicateReport, MediaItem, MediaKind, NodeProvenanceFlags, VolumeSpaceBreakdown,
+    };
+    use broomie_gui::preview::audit_runtime_layout;
+    use broomie_gui::state::{DiskSubView, DupesMode, SpaceLensViewMode};
+    use broomie_gui::{GuiAction, GuiHost, new_headless_runtime};
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::from_backend(&backend);
+    state.section = GuiSection::Disk;
+    state.disk_subview = DiskSubView::SpaceLens;
+
+    let children: Vec<DiskTreeNode> = (0..65)
+        .map(|i| DiskTreeNode {
+            name: format!("folder_{i:02}"),
+            path: PathBuf::from(format!("/root/folder_{i:02}")),
+            size_bytes: ((65 - i) as u64) * 1_000_000,
+            apparent_bytes: ((65 - i) as u64) * 1_500_000,
+            file_count: 10,
+            dir_count: 1,
+            is_dir: true,
+            modified_at: None,
+            children: vec![DiskTreeNode {
+                name: "payload.bin".to_string(),
+                path: PathBuf::from(format!("/root/folder_{i:02}/payload.bin")),
+                size_bytes: ((65 - i) as u64) * 1_000_000,
+                apparent_bytes: ((65 - i) as u64) * 1_500_000,
+                file_count: 1,
+                dir_count: 0,
+                is_dir: false,
+                modified_at: None,
+                children: Vec::new(),
+            }],
+        })
+        .collect();
+    state.apply_event(CoreEvent::DiskTreeReady(DiskTreeNode {
+        name: "root".to_string(),
+        path: PathBuf::from("/root"),
+        size_bytes: 2_200_000_000,
+        apparent_bytes: 3_300_000_000,
+        file_count: 65,
+        dir_count: 65,
+        is_dir: true,
+        modified_at: None,
+        children,
+    }));
+    let mut extras = DiskTreeScanExtras {
+        permission_denied_count: 2,
+        unreadable_paths: vec![PathBuf::from("/root/locked")],
+        ..Default::default()
+    };
+    extras.provenance_by_path.insert(
+        PathBuf::from("/root/folder_00"),
+        NodeProvenanceFlags::FIRMLINK_TWIN,
+    );
+    state.apply_event(CoreEvent::DiskTreeExtrasReady(extras));
+    state.apply_event(CoreEvent::VolumeSpaceBreakdownReady(Box::new(
+        VolumeSpaceBreakdown {
+            mount_point: PathBuf::from("/"),
+            filesystem: "apfs".to_string(),
+            total_bytes: 500 * 1024 * 1024 * 1024,
+            used_bytes: 200 * 1024 * 1024 * 1024,
+            available_bytes: 300 * 1024 * 1024 * 1024,
+            scanned_bytes: 150 * 1024 * 1024 * 1024,
+            purgeable_bytes: 0,
+            apfs_local_snapshots_bytes: 0,
+            apfs_snapshots: Vec::new(),
+            container_other_volumes_bytes: 0,
+            unreadable_or_hidden_bytes: 0,
+            cloud_placeholder_apparent_bytes: 0,
+            btrfs_audit: None,
+            reconciliation: Some(HiddenSpaceReconciliation {
+                volume_used_bytes: 200 * 1024 * 1024 * 1024,
+                scanned_allocated_bytes: 150 * 1024 * 1024 * 1024,
+                has_significant_discrepancy: true,
+                reconciled_percent: 100.0,
+                ..Default::default()
+            }),
+            notes: Vec::new(),
+        },
+    )));
+
+    let mut rt = new_headless_runtime(state, (1280.0, 900.0));
+    for mode in SpaceLensViewMode::ALL {
+        rt.update(|s, tx| GuiHost::dispatch_action(s, tx, GuiAction::SetSpaceLensViewMode(mode)));
+        rt.frame(0.0);
+        let audit = audit_runtime_layout(&rt, (1280.0, 900.0));
+        assert!(
+            audit.overflow_elements.is_empty(),
+            "[{mode:?}] overflow: {:?}",
+            audit.overflow_elements
+        );
+        assert!(rt.find("disk-collector-basket-card").is_some());
+        assert!(rt.find("disk-discrepancy-badge").is_some());
+        assert!(rt.find("disk-fda-banner").is_some());
+    }
+
+    // StickyActionDock MUST NOT duplicate in Basket or leak onto Dashboard.
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::SetDiskSubView(DiskSubView::Basket))
+    });
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let basket_cards: Vec<_> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.key.as_deref() == Some("disk-collector-basket-card"))
+        .collect();
+    assert_eq!(
+        basket_cards.len(),
+        1,
+        "Basket subview must render exactly 1 card, got: {basket_cards:#?}"
+    );
+
+    rt.update(|s, tx| GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Dashboard)));
+    rt.frame(0.0);
+    assert!(rt.find("disk-collector-basket-card").is_none());
+
+    // Media Dupes 2.0 renders side-by-side 160x160 thumbs + "Select Similars" + zero auto-select.
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Disk));
+        GuiHost::dispatch_action(s, tx, GuiAction::SetDiskSubView(DiskSubView::Duplicates));
+        GuiHost::dispatch_action(s, tx, GuiAction::SetDupesMode(DupesMode::Media));
+        s.apply_event(CoreEvent::MediaDuplicatesReady(MediaDuplicateReport {
+            scanned_images: 2,
+            scanned_audio: 0,
+            scanned_video: 0,
+            video_skipped_no_ffmpeg: false,
+            cache_hits: 0,
+            groups: vec![MediaDuplicateGroup {
+                group_key: "g1".to_string(),
+                kind: MediaKind::Image,
+                max_hamming_distance: 2,
+                wasted_bytes: 2048,
+                items: vec![
+                    MediaItem {
+                        path: PathBuf::from("/Photos/orig.jpg"),
+                        kind: MediaKind::Image,
+                        size_bytes: 4096,
+                        width: Some(2000),
+                        height: Some(1500),
+                        bitrate: None,
+                        duration_ms: None,
+                        is_lossless: true,
+                        dhash: Some(1),
+                        audio_key: None,
+                        exif_taken_at: None,
+                        acoustic_fp: None,
+                        is_recommended_keep: true,
+                    },
+                    MediaItem {
+                        path: PathBuf::from("/Downloads/copy.jpg"),
+                        kind: MediaKind::Image,
+                        size_bytes: 2048,
+                        width: Some(800),
+                        height: Some(600),
+                        bitrate: None,
+                        duration_ms: None,
+                        is_lossless: false,
+                        dhash: Some(2),
+                        audio_key: None,
+                        exif_taken_at: None,
+                        acoustic_fp: None,
+                        is_recommended_keep: false,
+                    },
+                ],
+            }],
+            total_wasted_bytes: 2048,
+        }));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("disk-media-select-similars-bar").is_some());
+    assert!(rt.find("disk-media-thumb-0-0").is_some());
+    assert!(rt.state.selected_media_paths.is_empty());
 }

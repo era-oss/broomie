@@ -668,6 +668,23 @@ fn is_non_agent_inspection_tool(proc_names: &[String]) -> bool {
                 | "find"
                 | "fd"
                 | "git"
+                | "sh"
+                | "bash"
+                | "zsh"
+                | "fish"
+                | "dash"
+                | "ksh"
+                | "pwsh"
+                | "cmd"
+                | "ps"
+                | "top"
+                | "htop"
+                | "btop"
+                | "pgrep"
+                | "pkill"
+                | "lsof"
+                | "cargo"
+                | "rustc"
         )
     })
 }

@@ -3,28 +3,48 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use broomie_analyzer::{
-    AppRemnant, BasketItem, BrokenFilesReport, BrowserExtensionInfo, ConfigReference, DedupeAction,
-    DiskSnapshotDiff, DiskTreeNode, DuplicateReport, HiddenSpaceInsight, HygieneScanReport,
-    InstalledApp, LargeFileEntry, LargeOldFilter, MachineBundle, MachineBundleDiff,
-    MediaDuplicateReport, OrphanedAppEntry, OutdatedReport, StartupEntry, UpgradePlan,
-    UpgradePolicy, VolumeSpaceBreakdown, ZeroLossDedupeReport,
+    AppRemnant, BasketItem, BatchUninstallItem, BatchUninstallReport, BrokenFilesReport,
+    BrowserExtensionInfo, BtrfsCompsizeReport, ConfigReference, DedupeAction, DiskSnapshotDiff,
+    DiskTreeNode, DiskTreeScanExtras, DuplicateReport, FilenameSanitizeApplyResult,
+    FilenameSanitizeReport, HiddenSpaceInsight, HygieneScanReport, InstalledApp, LargeFileEntry,
+    LargeOldFilter, MachineBundle, MachineBundleDiff, McpSecretMigrationResult, McpSecurityReport,
+    MediaDuplicateReport, MediaElfHygieneReport, OrphanedAppEntry, OutdatedReport, PupScanReport,
+    RemoteSshScanReport, StartupEntry, UpgradePlan, UpgradePolicy, VolumeSpaceBreakdown,
+    WorktreeReflinkReport, ZeroLossDedupeReport,
 };
-use broomie_cleaners::{CleanItem, CloudStorageSummary, DomainStorageEntry, ScanFilter};
+use broomie_cleaners::{
+    CleanItem, CloudStorageSummary, DomainStorageEntry, ScanFilter, Winapp2ImportReport,
+    WipeFreeSpaceOptions, WipeFreeSpaceReport,
+};
+use broomie_helper::HelperCapabilities;
 use broomie_monitor::{
-    AgentTreeSnapshot, BootProfileReport, DeepSensorsSnapshot, HardwareHealthSnapshot, JunkReport,
-    ProcessBandwidthSnapshot, ProcessSocketSummary, ReapAction, ReapReport, ResourceSnapshot,
-    SentinelStatus, SmartPredictiveReport, SmartTrendDelta, TimerStatus,
+    AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup, BootProfileReport,
+    CausalForensicsGraph, DeepSensorsSnapshot, EcmpProbeConfig, EcmpTracerouteReport,
+    HardwareHealthSnapshot, JunkReport, McpFirewallReport, NetworkAnomalyAlert,
+    NetworkTimelineReport, PcapInspectReport, ProBalancePassReport, ProcessBandwidthSnapshot,
+    ProcessSocketSummary, ReapAction, ReapReport, ResourceSnapshot, SentinelStatus,
+    SmartHealthGrade, SmartPredictiveReport, SmartStoryReport, SmartTrendDelta,
+    SsdTrimAndBenchmarkReport, TimerStatus, TriggerAlertEvent,
 };
-use broomie_platform::{ElevationCredential, PlatformProfile, StandardPaths};
+use broomie_platform::{
+    ElevationCredential, FileLockReport, PickedWindowTarget, PlatformProfile, StandardPaths,
+};
 use broomie_recovery::{
-    AuditUndoSession, ConflictPolicy, DdrescueOptions, DdrescueProgress, DdrescueSummary,
-    DestinationCheck, DiskImageProgress, DiskImageSummary, DriveEntry, DriveInspection,
-    EmptyTrashSummary, Extent, LostPartitionReport, MediaCategory, PreviewPayload,
-    RecoveryCandidate, RecoveryExportSummary, RecoveryScanConfig, RecoveryScanProgress,
-    RecoveryScanSummary, ScanMode, SnapshotEntry, SnapshotInfo, TrashItem, TrashPermissionNotice,
-    VirtualTreeNode,
+    AcrStitchOptions, AcrStitchReport, AuditUndoSession, ConflictPolicy, DdrescueOptions,
+    DdrescueProgress, DdrescueSummary, DestinationCheck, DiskImageProgress, DiskImageSummary,
+    DriveEntry, DriveInspection, EmergencyEvacuationPlan, EmergencyEvacuationSummary,
+    EmptyTrashSummary, Extent, FileCorruptionReport, FillModeReport, KeywordSearchReport,
+    KeywordSearchRequest, LostPartitionReport, MacbTimelineReport, MdatStrategy, MediaCategory,
+    NsrlFilterReport, PreviewPayload, QuarantineRestoreOutcome, RecoveryCandidate,
+    RecoveryExportSummary, RecoveryScanConfig, RecoveryScanProgress, RecoveryScanSummary, ScanMode,
+    SnapperDiffReport, SnapperRollbackResult, SnapshotEntry, SnapshotInfo, TrashItem,
+    TrashPermissionNotice, UnlockCredential, UnlockVolumeInfo, VirtualRaidConfig,
+    VirtualRaidInspection, VirtualTreeNode,
 };
-use broomie_storage::{AuditRecord, DiskSnapshotSummary, SentinelEventRecord};
+use broomie_storage::{
+    AppSleepStateRecord, AuditRecord, DiskSnapshotSummary, QuarantineEntryRecord,
+    SentinelEventRecord, TriggerRuleRecord,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -36,9 +56,12 @@ use crate::daemon::DaemonEndpoint;
 use crate::daemon::protocol::{BackgroundJobInfo, DaemonStatusInfo};
 use crate::diagnostics::DiagnosticEntry;
 use crate::error::BroomieError;
+use crate::explainer::{ExplainerKind, PlainEnglishExplanation};
 use crate::hidden_insights::{HiddenSpaceInsightAction, HiddenSpaceInsightCleanResult};
 use crate::optimizer::{OptimizationApplyResult, OptimizationRecommendation, OptimizationReport};
 use crate::plan::CleanupPlan;
+use crate::proposal::{SignedCleanupProposal, VerifiedProposalInspection};
+use crate::remote_upgrade::{RemoteUpgradePlan, RemoteUpgradeReport};
 use crate::slim::{SlimCandidate, SlimExecutionOutcome};
 use crate::smart_care::{SmartCareApplyResult, SmartCareReport};
 use crate::touchid::TouchIdStatus;
@@ -106,6 +129,17 @@ pub struct DevInfraInventory {
     pub vm_disks: broomie_cleaners::VmDiskInventory,
 }
 
+/// Summary report emitted after compacting WSL2 / Docker `.vhdx` virtual disks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WslVhdxCompactReport {
+    pub pruned_docker: bool,
+    pub wsl_shutdown: bool,
+    pub compacted_vhdx_paths: Vec<PathBuf>,
+    pub bytes_reclaimed_estimate: u64,
+    pub sparse_vhd_enabled: bool,
+    pub notes: Vec<String>,
+}
+
 /// Opt-in VirusTotal v3 SHA-256 file reputation verdict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VirusTotalHashVerdict {
@@ -118,8 +152,59 @@ pub struct VirusTotalHashVerdict {
     pub detail: String,
 }
 
+/// Summary DTO for a recorded Agent Flight Recorder session (`agent_flight_sessions`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentFlightSessionSummary {
+    pub session_id: String,
+    pub pid: u32,
+    pub harness_id: String,
+    pub autonomy_flags: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: Option<DateTime<Utc>>,
+    pub status: String,
+    pub checkpoint_file_count: usize,
+    pub checkpoint_total_bytes: u64,
+    pub total_tokens: u64,
+    pub estimated_usd: f64,
+    pub disk_written_bytes: u64,
+    pub outbound_sockets: u64,
+    pub files_mutated: u64,
+    pub summary: String,
+}
+
+/// Summary report emitted after rewinding (or dry-run previewing) an Agent Flight Recorder session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlightRewindReport {
+    pub session_id: String,
+    pub dry_run: bool,
+    pub terminated_agent: bool,
+    pub restored_count: usize,
+    pub skipped_count: usize,
+    pub restored_paths: Vec<PathBuf>,
+    pub blocked_paths: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+/// Status and lifecycle metadata for the opt-in `broomie-helper` privileged system service.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelperServiceStatus {
+    pub opt_in_enabled: bool,
+    pub binary_path: Option<PathBuf>,
+    pub socket_endpoint: String,
+    pub service_name: String,
+    pub installed: bool,
+    pub running: bool,
+    pub protocol_version: Option<u32>,
+    pub ebpf_mode: String,
+    pub capabilities: Option<HelperCapabilities>,
+    pub rendered_service_template: Option<String>,
+    pub notes: Vec<String>,
+}
+
 /// Commands dispatched by UI/CLI/MCP frontends to a [`CoreBackend`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum CoreCommand {
     DetectPlatform,
     ScanCleaners {
@@ -179,6 +264,9 @@ pub enum CoreCommand {
     ScanBrokenFiles {
         root: PathBuf,
         check_bad_extensions: bool,
+    },
+    ScanHygiene {
+        root: PathBuf,
     },
     ListSentinelEvents {
         limit: usize,
@@ -333,6 +421,8 @@ pub enum CoreCommand {
     ListRecoveryDrives,
     InspectRecoverySource {
         source_path: PathBuf,
+        #[serde(default)]
+        unlocked_session_id: Option<String>,
     },
     ReadRecoverySourceHex {
         source_path: PathBuf,
@@ -350,6 +440,10 @@ pub enum CoreCommand {
         resume_session_id: Option<String>,
         #[serde(default)]
         allow_failing_drive: bool,
+        #[serde(default)]
+        unlocked_session_id: Option<String>,
+        #[serde(default)]
+        nsrl_skip_known_good: Option<bool>,
     },
     CreateDiskImage {
         source_path: PathBuf,
@@ -360,6 +454,8 @@ pub enum CoreCommand {
     PreviewRecoveryCandidate {
         session_id: String,
         candidate_id: u64,
+        #[serde(default)]
+        unlocked_session_id: Option<String>,
     },
     ExportRecoveryCandidates {
         session_id: String,
@@ -368,6 +464,8 @@ pub enum CoreCommand {
         conflict_policy: ConflictPolicy,
         allow_unknown_destination: bool,
         dry_run: bool,
+        #[serde(default)]
+        unlocked_session_id: Option<String>,
     },
     ListRecoverySessions {
         limit: usize,
@@ -510,6 +608,8 @@ pub enum CoreCommand {
         partition_offset: u64,
         partition_length: u64,
         config: Box<RecoveryScanConfig>,
+        #[serde(default)]
+        unlocked_session_id: Option<String>,
     },
     SampleProcessBandwidth {
         enable_packet_probe: Option<bool>,
@@ -577,6 +677,381 @@ pub enum CoreCommand {
         targets: Vec<crate::process_quit::QuitProcessTarget>,
         force: bool,
     },
+    // v0.11.0 commands
+    RunCustomDiskHook {
+        hook_id: String,
+        command_template: String,
+        target_path: PathBuf,
+    },
+    LoadMediaThumbnail {
+        path: PathBuf,
+        max_dim: u32,
+    },
+    CompactWslVhdx {
+        prune_docker: bool,
+        distros: Vec<String>,
+    },
+    ExportDiskSnapshotNcdu2 {
+        root: PathBuf,
+        out_path: PathBuf,
+    },
+    InspectBtrfsCompsize {
+        path: PathBuf,
+    },
+    // v0.12.0 commands
+    ScanAgentUsage {
+        persist_offsets: bool,
+    },
+    AuditMcpSecurity {
+        probe_live_schemas: bool,
+        #[serde(default)]
+        project_roots: Vec<PathBuf>,
+    },
+    AuditSecretHygieneAdvanced {
+        max_files: usize,
+        #[serde(default)]
+        cel_filter: Option<String>,
+        #[serde(default)]
+        verify_live: bool,
+    },
+    PinMcpBaseline {
+        server_id: String,
+        approve: bool,
+    },
+    MigrateMcpSecretToKeychain {
+        config_path: PathBuf,
+        server_name: String,
+        env_var: String,
+        dry_run: bool,
+    },
+    SampleMcpFirewall,
+    ListAgentFlightSessions {
+        limit: usize,
+    },
+    CaptureAgentFlightCheckpoint {
+        pid: u32,
+    },
+    RewindAgentFlightSession {
+        session_id: String,
+        terminate_agent: bool,
+        dry_run: bool,
+    },
+    DeduplicateWorktreeReflinks {
+        #[serde(default)]
+        repo_root: Option<PathBuf>,
+        dry_run: bool,
+    },
+    ProposeSignedCleanupPlan {
+        profile: ScanProfile,
+        deletion_mode: DeletionMode,
+        summary: String,
+        persist: bool,
+    },
+    VerifySignedCleanupProposal {
+        uri_or_hash: String,
+        #[serde(default)]
+        raw_json: Option<String>,
+    },
+    ApplySignedCleanupProposal {
+        proposal_hash: String,
+        dry_run: bool,
+    },
+    BuildCausalForensicsGraph {
+        since_hours: i64,
+    },
+    GetHelperStatus,
+    InstallHelperService {
+        dry_run: bool,
+    },
+    UninstallHelperService {
+        dry_run: bool,
+    },
+    // v0.13.0 commands
+    InspectFileLocks {
+        target_paths: Vec<PathBuf>,
+    },
+    SampleAggregatedApps {
+        include_background_services: bool,
+    },
+    ListTriggerRules,
+    UpsertTriggerRule {
+        rule: TriggerRuleRecord,
+    },
+    DeleteTriggerRule {
+        id: String,
+    },
+    EvaluateTriggersNow,
+    SleepApp {
+        app_id: String,
+        display_name: String,
+        pids: Vec<u32>,
+        unit_names: Vec<String>,
+        dry_run: bool,
+    },
+    WakeApp {
+        app_id: String,
+        dry_run: bool,
+    },
+    ListAppSleepStates,
+    RunProBalancePass {
+        dry_run: bool,
+    },
+    SampleNetworkTimeline {
+        since_hours: i64,
+        bucket_secs: u32,
+        process_filter: Option<String>,
+        country_filter: Option<String>,
+    },
+    SampleNetworkAnomalies,
+    ExportNetworkPcap {
+        out_path: PathBuf,
+        max_packets: usize,
+    },
+    InspectNetworkPcap {
+        path: PathBuf,
+        limit: usize,
+    },
+    ImportWinapp2Ini {
+        source_label: String,
+        ini_content: String,
+        expected_sha256: Option<String>,
+        dry_run: bool,
+    },
+    ExplainEntity {
+        kind: ExplainerKind,
+        identifier: String,
+        detail: Option<String>,
+        #[serde(default)]
+        use_ai_fallback: bool,
+    },
+    PickWindowTarget,
+    RunBatchSilentUninstall {
+        items: Vec<BatchUninstallItem>,
+        dry_run: bool,
+    },
+    ScanFilenameSanitize {
+        root: PathBuf,
+    },
+    ApplyFilenameSanitize {
+        report: Box<FilenameSanitizeReport>,
+        dry_run: bool,
+    },
+    ScanCorruptedVideosAndElf {
+        root: PathBuf,
+        min_elf_bytes: u64,
+    },
+    WipeFreeSpace {
+        options: WipeFreeSpaceOptions,
+    },
+    ScanPupThreats {
+        custom_roots: Vec<PathBuf>,
+    },
+    QuarantineFile {
+        path: PathBuf,
+        reason: String,
+        rule_id: String,
+        severity: String,
+    },
+    ListQuarantineEntries {
+        status_filter: Option<String>,
+        limit: usize,
+    },
+    RestoreQuarantinedFile {
+        entry_id: String,
+        dest_override: Option<PathBuf>,
+        conflict_policy: ConflictPolicy,
+        dry_run: bool,
+    },
+    PurgeQuarantinedFile {
+        entry_id: String,
+    },
+    VerifyMachineBundle {
+        baseline_path: PathBuf,
+    },
+    InstallDatasetPack {
+        kind: DatasetPackKind,
+        local_path: Option<PathBuf>,
+        url: Option<String>,
+        expected_sha256: Option<String>,
+    },
+    ListDatasetStatuses,
+    // v0.14.0 commands
+    UnlockEncryptedVolume {
+        source_path: PathBuf,
+        #[serde(default)]
+        partition_offset: Option<u64>,
+        #[serde(default)]
+        partition_length: Option<u64>,
+        #[serde(skip)]
+        credential: UnlockCredential,
+    },
+    CloseUnlockedVolume {
+        session_id: String,
+    },
+    GenerateDdrescueDomainMapfile {
+        source_path: PathBuf,
+        output_mapfile_path: PathBuf,
+        #[serde(default = "default_true")]
+        rescue_allocated_only: bool,
+        #[serde(default)]
+        unlocked_session_id: Option<String>,
+    },
+    ApplyDdrescueFillMode {
+        image_path: PathBuf,
+        mapfile_path: PathBuf,
+        marker: String,
+        dry_run: bool,
+    },
+    AnalyzeDdrescueBadSectorImpact {
+        mapfile_path: PathBuf,
+        session_id: String,
+    },
+    RepairMp4Streaming {
+        broken_path: PathBuf,
+        reference_path: PathBuf,
+        output_path: PathBuf,
+        #[serde(default)]
+        strategy: MdatStrategy,
+        dry_run: bool,
+    },
+    BuildRecoveryMacbTimeline {
+        session_id: String,
+        #[serde(default = "default_macb_cluster_window_secs")]
+        cluster_window_secs: i64,
+    },
+    SearchUnallocatedKeywords {
+        source_path: PathBuf,
+        request: KeywordSearchRequest,
+        #[serde(default = "default_true")]
+        use_free_map: bool,
+        #[serde(default)]
+        unlocked_session_id: Option<String>,
+    },
+    DiffSnapperSnapshots {
+        config_name: String,
+        pre_id: u64,
+        post_id: u64,
+    },
+    RollbackSnapperSnapshot {
+        config_name: String,
+        snapshot_id: u64,
+        dry_run: bool,
+    },
+    ReloadExternalCarvingRules {
+        #[serde(default)]
+        user_path: Option<PathBuf>,
+    },
+    ProbeSmartStoryAndBenchmark {
+        #[serde(default)]
+        device_id: Option<String>,
+        #[serde(default)]
+        run_benchmark: bool,
+        #[serde(default)]
+        benchmark_dir: Option<PathBuf>,
+    },
+    ExportRmaDiagnosticBundle {
+        out_path: PathBuf,
+        #[serde(default)]
+        device_id: Option<String>,
+    },
+    PlanEmergencyEvacuation {
+        device_id: String,
+        source_mount: PathBuf,
+        #[serde(default)]
+        dest_dir: Option<PathBuf>,
+    },
+    ExecuteEmergencyEvacuation {
+        plan: Box<EmergencyEvacuationPlan>,
+        dest_dir: PathBuf,
+        #[serde(default)]
+        allow_unknown_destination: bool,
+        #[serde(default)]
+        include_disk_image_fallback: bool,
+        dry_run: bool,
+    },
+    StitchCameraVideoAcr {
+        source_path: PathBuf,
+        output_dir: PathBuf,
+        options: AcrStitchOptions,
+        #[serde(default)]
+        unlocked_session_id: Option<String>,
+    },
+    ScanVirtualRaid {
+        config: VirtualRaidConfig,
+        #[serde(default)]
+        mode: Option<ScanMode>,
+        #[serde(default)]
+        categories: Vec<MediaCategory>,
+        #[serde(default)]
+        unlocked_session_id: Option<String>,
+        #[serde(default)]
+        run_scan: bool,
+    },
+    ScanRemoteDiskSsh {
+        target_uri: String,
+    },
+    PlanRemoteUpgrade {
+        hosts: Vec<String>,
+        #[serde(default)]
+        pre_hook: Option<String>,
+        #[serde(default)]
+        post_hook: Option<String>,
+    },
+    ApplyRemoteUpgrade {
+        hosts: Vec<String>,
+        #[serde(default)]
+        pre_hook: Option<String>,
+        #[serde(default)]
+        post_hook: Option<String>,
+        #[serde(default)]
+        confirmed: bool,
+        dry_run: bool,
+    },
+    RunEcmpTraceroute {
+        config: EcmpProbeConfig,
+    },
+    RenderPrometheusMetrics,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_macb_cluster_window_secs() -> i64 {
+    300
+}
+
+/// Optional offline dataset packs installable on-demand via `InstallDatasetPack`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DatasetPackKind {
+    GeoIpCountryMmdb,
+    GeoIpAsnMmdb,
+    Winapp2Ini,
+    NsrlBloomFilter,
+}
+
+impl DatasetPackKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::GeoIpCountryMmdb => "geoip_country_mmdb",
+            Self::GeoIpAsnMmdb => "geoip_asn_mmdb",
+            Self::Winapp2Ini => "winapp2_ini",
+            Self::NsrlBloomFilter => "nsrl_bloom_filter",
+        }
+    }
+}
+
+/// Local availability status for an optional v0.13.0 offline dataset pack.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatasetStatusEntry {
+    pub kind: DatasetPackKind,
+    pub name: String,
+    pub installed: bool,
+    pub path: Option<PathBuf>,
+    pub size_bytes: Option<u64>,
+    pub sha256: Option<String>,
+    pub note: Option<String>,
 }
 
 impl CoreCommand {
@@ -621,6 +1096,7 @@ impl CoreCommand {
             Self::ScanBrokenFiles { .. } => {
                 ("broomie_analyzer::hygiene_deep", "Disk -> ScanBrokenFiles")
             }
+            Self::ScanHygiene { .. } => ("broomie_analyzer::duplicates", "Disk -> ScanHygiene"),
             Self::ListSentinelEvents { .. } => (
                 "broomie_storage::sentinel",
                 "Sentinel -> ListSentinelEvents",
@@ -1048,12 +1524,302 @@ impl CoreCommand {
                 "broomie_core::process_quit",
                 "Cleaner -> QuitBlockingProcesses",
             ),
+            Self::RunCustomDiskHook { .. } => (
+                "broomie_core::safety",
+                "Disk / Space Lens -> RunCustomDiskHook",
+            ),
+            Self::LoadMediaThumbnail { .. } => (
+                "broomie_analyzer::media_dedupe",
+                "Disk / Media Dupes -> LoadMediaThumbnail",
+            ),
+            Self::CompactWslVhdx { .. } => (
+                "broomie_core::optimizer::windows",
+                "Optimize -> CompactWslVhdx",
+            ),
+            Self::ExportDiskSnapshotNcdu2 { .. } => (
+                "broomie_analyzer::disk_snapshot",
+                "Disk / Snapshots -> ExportDiskSnapshotNcdu2",
+            ),
+            Self::InspectBtrfsCompsize { .. } => (
+                "broomie_analyzer::btrfs",
+                "Disk / Btrfs -> InspectBtrfsCompsize",
+            ),
+            Self::ScanAgentUsage { .. } => {
+                ("broomie_monitor::agents::usage", "Agents -> ScanAgentUsage")
+            }
+            Self::AuditMcpSecurity { .. } => (
+                "broomie_analyzer::mcp_security",
+                "Agents / Security -> AuditMcpSecurity",
+            ),
+            Self::AuditSecretHygieneAdvanced { .. } => (
+                "broomie_analyzer::secret_hygiene",
+                "Privacy / Security -> AuditSecretHygieneAdvanced",
+            ),
+            Self::PinMcpBaseline { .. } => (
+                "broomie_storage::mcp_baselines",
+                "Agents / Security -> PinMcpBaseline",
+            ),
+            Self::MigrateMcpSecretToKeychain { .. } => (
+                "broomie_analyzer::mcp_security",
+                "Agents / Security -> MigrateMcpSecretToKeychain",
+            ),
+            Self::SampleMcpFirewall => (
+                "broomie_monitor::agents::mcp_firewall",
+                "Agents / Security -> SampleMcpFirewall",
+            ),
+            Self::ListAgentFlightSessions { .. } => (
+                "broomie_core::engine::flight_recorder",
+                "Agents / Flight Recorder -> ListAgentFlightSessions",
+            ),
+            Self::CaptureAgentFlightCheckpoint { .. } => (
+                "broomie_core::engine::flight_recorder",
+                "Agents / Flight Recorder -> CaptureAgentFlightCheckpoint",
+            ),
+            Self::RewindAgentFlightSession { .. } => (
+                "broomie_core::engine::flight_recorder",
+                "Agents / Flight Recorder -> RewindAgentFlightSession",
+            ),
+            Self::DeduplicateWorktreeReflinks { .. } => (
+                "broomie_analyzer::reflink",
+                "Dev / Worktrees -> DeduplicateWorktreeReflinks",
+            ),
+            Self::ProposeSignedCleanupPlan { .. } => (
+                "broomie_core::proposal",
+                "Plan / Proposals -> ProposeSignedCleanupPlan",
+            ),
+            Self::VerifySignedCleanupProposal { .. } => (
+                "broomie_core::proposal",
+                "Plan / Proposals -> VerifySignedCleanupProposal",
+            ),
+            Self::ApplySignedCleanupProposal { .. } => (
+                "broomie_core::proposal",
+                "Plan / Proposals -> ApplySignedCleanupProposal",
+            ),
+            Self::BuildCausalForensicsGraph { .. } => (
+                "broomie_monitor::causal_forensics",
+                "Radar / Forensics -> BuildCausalForensicsGraph",
+            ),
+            Self::GetHelperStatus => (
+                "broomie_helper::client",
+                "Settings / Helper -> GetHelperStatus",
+            ),
+            Self::InstallHelperService { .. } => (
+                "broomie_helper::templates",
+                "Settings / Helper -> InstallHelperService",
+            ),
+            Self::UninstallHelperService { .. } => (
+                "broomie_helper::templates",
+                "Settings / Helper -> UninstallHelperService",
+            ),
+            Self::InspectFileLocks { .. } => (
+                "broomie_platform::locks",
+                "Tools / Locksmith -> InspectFileLocks",
+            ),
+            Self::SampleAggregatedApps { .. } => (
+                "broomie_monitor::app_groups",
+                "Monitor / Apps -> SampleAggregatedApps",
+            ),
+            Self::ListTriggerRules => (
+                "broomie_storage::trigger_rules",
+                "Radar / Triggers -> ListTriggerRules",
+            ),
+            Self::UpsertTriggerRule { .. } => (
+                "broomie_storage::trigger_rules",
+                "Radar / Triggers -> UpsertTriggerRule",
+            ),
+            Self::DeleteTriggerRule { .. } => (
+                "broomie_storage::trigger_rules",
+                "Radar / Triggers -> DeleteTriggerRule",
+            ),
+            Self::EvaluateTriggersNow => (
+                "broomie_monitor::triggers",
+                "Radar / Triggers -> EvaluateTriggersNow",
+            ),
+            Self::SleepApp { .. } => ("broomie_core::sleep_mode", "Monitor / Sleep -> SleepApp"),
+            Self::WakeApp { .. } => ("broomie_core::sleep_mode", "Monitor / Sleep -> WakeApp"),
+            Self::ListAppSleepStates => (
+                "broomie_core::sleep_mode",
+                "Monitor / Sleep -> ListAppSleepStates",
+            ),
+            Self::RunProBalancePass { .. } => (
+                "broomie_monitor::probalance",
+                "Monitor / ProBalance -> RunProBalancePass",
+            ),
+            Self::SampleNetworkTimeline { .. } => (
+                "broomie_monitor::network_intel",
+                "Monitor / Network -> SampleNetworkTimeline",
+            ),
+            Self::SampleNetworkAnomalies => (
+                "broomie_monitor::network_anomalies",
+                "Monitor / Network -> SampleNetworkAnomalies",
+            ),
+            Self::ExportNetworkPcap { .. } => (
+                "broomie_monitor::pcap",
+                "Monitor / Network -> ExportNetworkPcap",
+            ),
+            Self::InspectNetworkPcap { .. } => (
+                "broomie_monitor::pcap",
+                "Monitor / Network -> InspectNetworkPcap",
+            ),
+            Self::ImportWinapp2Ini { .. } => (
+                "broomie_cleaners::winapp2",
+                "Clean / Rules -> ImportWinapp2Ini",
+            ),
+            Self::ExplainEntity { .. } => (
+                "broomie_core::explainer",
+                "Tools / Explainer -> ExplainEntity",
+            ),
+            Self::PickWindowTarget => (
+                "broomie_platform::window_pick",
+                "Monitor / WindowPicker -> PickWindowTarget",
+            ),
+            Self::RunBatchSilentUninstall { .. } => (
+                "broomie_analyzer::uninstaller",
+                "Apps / BatchUninstall -> RunBatchSilentUninstall",
+            ),
+            Self::ScanFilenameSanitize { .. } => (
+                "broomie_analyzer::hygiene_deep",
+                "Hygiene / Sanitize -> ScanFilenameSanitize",
+            ),
+            Self::ApplyFilenameSanitize { .. } => (
+                "broomie_analyzer::hygiene_deep",
+                "Hygiene / Sanitize -> ApplyFilenameSanitize",
+            ),
+            Self::ScanCorruptedVideosAndElf { .. } => (
+                "broomie_analyzer::hygiene_deep",
+                "Hygiene / MediaElf -> ScanCorruptedVideosAndElf",
+            ),
+            Self::WipeFreeSpace { .. } => (
+                "broomie_cleaners::wipe_free",
+                "Tools / WipeFreeSpace -> WipeFreeSpace",
+            ),
+            Self::ScanPupThreats { .. } => (
+                "broomie_analyzer::malware_scan",
+                "Security / PupScan -> ScanPupThreats",
+            ),
+            Self::QuarantineFile { .. } => (
+                "broomie_recovery::quarantine",
+                "Security / Quarantine -> QuarantineFile",
+            ),
+            Self::ListQuarantineEntries { .. } => (
+                "broomie_recovery::quarantine",
+                "Security / Quarantine -> ListQuarantineEntries",
+            ),
+            Self::RestoreQuarantinedFile { .. } => (
+                "broomie_recovery::quarantine",
+                "Security / Quarantine -> RestoreQuarantinedFile",
+            ),
+            Self::PurgeQuarantinedFile { .. } => (
+                "broomie_recovery::quarantine",
+                "Security / Quarantine -> PurgeQuarantinedFile",
+            ),
+            Self::VerifyMachineBundle { .. } => (
+                "broomie_analyzer::upgrade",
+                "Tools / Bundle -> VerifyMachineBundle",
+            ),
+            Self::InstallDatasetPack { .. } => (
+                "broomie_core::v13",
+                "Settings / Datasets -> InstallDatasetPack",
+            ),
+            Self::ListDatasetStatuses => (
+                "broomie_core::v13",
+                "Settings / Datasets -> ListDatasetStatuses",
+            ),
+            Self::UnlockEncryptedVolume { .. } => (
+                "broomie_recovery::crypto_unlock",
+                "Recovery / Encrypted Unlock -> UnlockEncryptedVolume",
+            ),
+            Self::CloseUnlockedVolume { .. } => (
+                "broomie_recovery::crypto_unlock",
+                "Recovery / Encrypted Unlock -> CloseUnlockedVolume",
+            ),
+            Self::GenerateDdrescueDomainMapfile { .. } => (
+                "broomie_recovery::io_engine",
+                "Recovery / ddrescue Domain -> GenerateDdrescueDomainMapfile",
+            ),
+            Self::ApplyDdrescueFillMode { .. } => (
+                "broomie_recovery::io_engine",
+                "Recovery / ddrescue Fill -> ApplyDdrescueFillMode",
+            ),
+            Self::AnalyzeDdrescueBadSectorImpact { .. } => (
+                "broomie_recovery::io_engine",
+                "Recovery / ddrescue Impact -> AnalyzeDdrescueBadSectorImpact",
+            ),
+            Self::RepairMp4Streaming { .. } => (
+                "broomie_recovery::mp4_repair",
+                "Recovery / Streaming MP4 Repair -> RepairMp4Streaming",
+            ),
+            Self::BuildRecoveryMacbTimeline { .. } => (
+                "broomie_recovery::forensics",
+                "Recovery / MACB Timeline -> BuildRecoveryMacbTimeline",
+            ),
+            Self::SearchUnallocatedKeywords { .. } => (
+                "broomie_recovery::forensics",
+                "Recovery / Keyword Search -> SearchUnallocatedKeywords",
+            ),
+            Self::DiffSnapperSnapshots { .. } => (
+                "broomie_recovery::snapshots",
+                "Recovery / Snapshots -> DiffSnapperSnapshots",
+            ),
+            Self::RollbackSnapperSnapshot { .. } => (
+                "broomie_recovery::snapshots",
+                "Recovery / Snapshots -> RollbackSnapperSnapshot",
+            ),
+            Self::ReloadExternalCarvingRules { .. } => (
+                "broomie_recovery::carver",
+                "Recovery / Carving Rules -> ReloadExternalCarvingRules",
+            ),
+            Self::ProbeSmartStoryAndBenchmark { .. } => (
+                "broomie_monitor::hardware",
+                "Monitor / SMART Story -> ProbeSmartStoryAndBenchmark",
+            ),
+            Self::ExportRmaDiagnosticBundle { .. } => (
+                "broomie_monitor::hardware",
+                "Monitor / RMA Bundle -> ExportRmaDiagnosticBundle",
+            ),
+            Self::PlanEmergencyEvacuation { .. } => (
+                "broomie_core::v14",
+                "Recovery / Evacuation -> PlanEmergencyEvacuation",
+            ),
+            Self::ExecuteEmergencyEvacuation { .. } => (
+                "broomie_core::v14",
+                "Recovery / Evacuation -> ExecuteEmergencyEvacuation",
+            ),
+            Self::StitchCameraVideoAcr { .. } => (
+                "broomie_recovery::acr_stitcher",
+                "Recovery / ACR Video Stitch -> StitchCameraVideoAcr",
+            ),
+            Self::ScanVirtualRaid { .. } => (
+                "broomie_recovery::virtual_raid",
+                "Recovery / Virtual RAID -> ScanVirtualRaid",
+            ),
+            Self::ScanRemoteDiskSsh { .. } => (
+                "broomie_analyzer::remote_ssh",
+                "Disk / Remote SSH -> ScanRemoteDiskSsh",
+            ),
+            Self::PlanRemoteUpgrade { .. } => (
+                "broomie_core::remote_upgrade",
+                "Apps / Remote Upgrade -> PlanRemoteUpgrade",
+            ),
+            Self::ApplyRemoteUpgrade { .. } => (
+                "broomie_core::remote_upgrade",
+                "Apps / Remote Upgrade -> ApplyRemoteUpgrade",
+            ),
+            Self::RunEcmpTraceroute { .. } => (
+                "broomie_monitor::ecmp",
+                "Monitor / ECMP Traceroute -> RunEcmpTraceroute",
+            ),
+            Self::RenderPrometheusMetrics => (
+                "broomie_monitor::prometheus",
+                "Monitor / Prometheus -> RenderPrometheusMetrics",
+            ),
         }
     }
 }
 
 /// Asynchronous events emitted by a [`CoreBackend`] in response to [`CoreCommand`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum CoreEvent {
     PlatformDetected(Box<PlatformProfile>),
     ScanProgress {
@@ -1082,6 +1848,7 @@ pub enum CoreEvent {
     },
     MediaDuplicatesReady(MediaDuplicateReport),
     BrokenFilesReady(BrokenFilesReport),
+    HygieneReady(HygieneScanReport),
     SentinelEventsReady(Vec<SentinelEventRecord>),
     SentinelStatusReady(SentinelStatus),
     JunkSnapshotSaved {
@@ -1299,6 +2066,133 @@ pub enum CoreEvent {
     CollectorBasketRisksReady(Vec<crate::safety::BasketItemRiskReport>),
     ActiveCleanBlockers(crate::process_quit::ActiveCleanBlockersReport),
     QuitBlockingProcessesCompleted(crate::process_quit::QuitBlockingReport),
+    // v0.11.0 events
+    DiskTreeExtrasReady(DiskTreeScanExtras),
+    CustomDiskHookCompleted {
+        hook_id: String,
+        target_path: PathBuf,
+        exit_code: i32,
+        stdout: String,
+        stderr: String,
+        truncated: bool,
+    },
+    MediaThumbnailReady {
+        path: PathBuf,
+        png_bytes: Vec<u8>,
+    },
+    WslVhdxCompacted(WslVhdxCompactReport),
+    BtrfsCompsizeReady(BtrfsCompsizeReport),
+    // v0.12.0 events
+    AgentUsageReady(Box<AgentUsageReport>),
+    McpSecurityAuditReady(Box<McpSecurityReport>),
+    McpBaselineUpdated {
+        server_id: String,
+        pinned: bool,
+    },
+    McpSecretMigrated(Box<McpSecretMigrationResult>),
+    McpFirewallReady(Box<McpFirewallReport>),
+    AgentFlightSessionsReady(Vec<AgentFlightSessionSummary>),
+    AgentFlightSessionUpdated(Box<AgentFlightSessionSummary>),
+    AgentFlightRewound(Box<FlightRewindReport>),
+    WorktreeReflinkDedupeCompleted(Box<WorktreeReflinkReport>),
+    SignedCleanupProposalReady(Box<SignedCleanupProposal>),
+    SignedCleanupProposalVerified(Box<VerifiedProposalInspection>),
+    SignedCleanupProposalApplied(Box<CleanSummary>),
+    CausalForensicsReady(Box<CausalForensicsGraph>),
+    HelperStatusReady(Box<HelperServiceStatus>),
+    // v0.13.0 events
+    FileLocksReady(Box<FileLockReport>),
+    FileLocksDetectedForFailure {
+        failed_operation: String,
+        target_paths: Vec<PathBuf>,
+        lock_report: Box<FileLockReport>,
+    },
+    AggregatedAppsReady(Vec<AggregatedAppGroup>),
+    TriggerRulesReady(Vec<TriggerRuleRecord>),
+    TriggersEvaluated(Vec<TriggerAlertEvent>),
+    AppSleepUpdated(Box<AppSleepStateRecord>),
+    AppSleepStatesReady(Vec<AppSleepStateRecord>),
+    ProBalancePassReady(Box<ProBalancePassReport>),
+    NetworkTimelineReady(Box<NetworkTimelineReport>),
+    NetworkAnomaliesReady(Vec<NetworkAnomalyAlert>),
+    NetworkPcapExported {
+        out_path: PathBuf,
+        packet_count: usize,
+        bytes_written: u64,
+    },
+    NetworkPcapInspected(Box<PcapInspectReport>),
+    Winapp2ImportReady(Box<Winapp2ImportReport>),
+    EntityExplained(Box<PlainEnglishExplanation>),
+    WindowTargetPicked(Box<Option<PickedWindowTarget>>),
+    BatchUninstallCompleted(Box<BatchUninstallReport>),
+    FilenameSanitizeReady(Box<FilenameSanitizeReport>),
+    FilenameSanitizeApplied(Box<FilenameSanitizeApplyResult>),
+    MediaElfHygieneReady(Box<MediaElfHygieneReport>),
+    WipeFreeSpaceCompleted(Box<WipeFreeSpaceReport>),
+    PupScanReady(Box<PupScanReport>),
+    QuarantineUpdated(Box<QuarantineEntryRecord>),
+    QuarantineEntriesReady(Vec<QuarantineEntryRecord>),
+    QuarantineRestored(Box<QuarantineRestoreOutcome>),
+    QuarantinePurged {
+        entry_id: String,
+    },
+    MachineBundleVerified(Box<MachineBundleDiff>),
+    DatasetStatusReady(Vec<DatasetStatusEntry>),
+    // v0.14.0 events
+    EncryptedVolumeUnlocked {
+        session_id: String,
+        info: Box<UnlockVolumeInfo>,
+    },
+    UnlockedVolumeClosed {
+        session_id: String,
+    },
+    DdrescueDomainMapfileReady {
+        output_mapfile_path: PathBuf,
+        range_count: usize,
+        domain_bytes: u64,
+        total_bytes: u64,
+    },
+    DdrescueFillModeCompleted(Box<FillModeReport>),
+    DdrescueBadSectorImpactReady(Vec<FileCorruptionReport>),
+    RecoveryMacbTimelineReady {
+        report: Box<MacbTimelineReport>,
+        mactime_csv: String,
+    },
+    UnallocatedKeywordSearchReady(Box<KeywordSearchReport>),
+    SnapperDiffReady(Box<SnapperDiffReport>),
+    SnapperRollbackCompleted(Box<SnapperRollbackResult>),
+    ExternalCarvingRulesReloaded {
+        count: usize,
+    },
+    SmartStoryAndBenchmarkReady {
+        stories: Vec<SmartStoryReport>,
+        benchmark: Option<SsdTrimAndBenchmarkReport>,
+    },
+    SmartFailureTransitionAlert {
+        device_id: String,
+        previous_grade: SmartHealthGrade,
+        new_grade: SmartHealthGrade,
+        reasons: Vec<String>,
+    },
+    RmaDiagnosticBundleExported {
+        out_path: PathBuf,
+        device_count: usize,
+    },
+    EmergencyEvacuationPlanReady(Box<EmergencyEvacuationPlan>),
+    EmergencyEvacuationCompleted(Box<EmergencyEvacuationSummary>),
+    AcrVideoStitchCompleted(Box<AcrStitchReport>),
+    VirtualRaidReady {
+        session_id: String,
+        inspection: Box<VirtualRaidInspection>,
+    },
+    RemoteDiskSshReady(Box<RemoteSshScanReport>),
+    RemoteUpgradePlanReady(Box<RemoteUpgradePlan>),
+    RemoteUpgradeApplied(Box<RemoteUpgradeReport>),
+    EcmpTracerouteReady(Box<EcmpTracerouteReport>),
+    PrometheusMetricsReady {
+        metrics_text: String,
+    },
+    NsrlKnownGoodFiltered(Box<NsrlFilterReport>),
     Error(String),
 }
 

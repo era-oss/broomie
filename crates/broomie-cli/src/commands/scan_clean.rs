@@ -1,20 +1,24 @@
 use std::collections::HashSet;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use broomie_core::cleaners::dev::docker::deduplicate_overlapping_prune_items;
 use broomie_core::cleaners::{
-    CleanItem, CleanerCategory, ProjectActivityStatus, RiskLevel, ScanFilter, scan_external_volume,
+    CleanItem, CleanMethod, CleanerCategory, ProjectActivityStatus, RiskLevel, ScanFilter,
+    scan_external_volume,
 };
 use broomie_core::platform::{
-    ElevationCredential, ElevationPassword, PlatformProfile, PrivilegeLevel,
+    ElevationCredential, ElevationPassword, PlatformProfile, PrivilegeLevel, SysProcessBackend,
+    is_cloud_placeholder,
 };
 use broomie_core::{
     BroomieError, CleanItemOutcome, CleanSummary, CleanupPlan, CoreBackend, CoreCommand, CoreEvent,
-    DeletionMode, ScanProfile, ScanSummary, verify_cleanup_plan, write_clean_report_ledger,
+    DeletionMode, SafetyError, SafetyGuard, ScanProfile, ScanSummary, ScriptFormat,
+    clean_items_to_script_actions, emit_script, verify_cleanup_plan, write_clean_report_ledger,
 };
 use miette::{IntoDiagnostic, miette};
+use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::{CleanArgs, DevArgs, InstallersArgs, PlanArgs, ScanArgs};
@@ -131,7 +135,28 @@ pub async fn run_plan(
     write_plan_human(out, &plan, saved_path.as_deref())
 }
 
-fn write_file_atomic(target: &std::path::Path, bytes: &[u8]) -> miette::Result<()> {
+pub(crate) fn script_format_for_path(path: &Path) -> ScriptFormat {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("ps1") => ScriptFormat::Ps1,
+        _ => ScriptFormat::Sh,
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CleanEmitScriptOutput {
+    pub emitted_script: PathBuf,
+    pub format: ScriptFormat,
+    pub action_count: usize,
+    #[serde(flatten)]
+    pub summary: CleanSummary,
+}
+
+pub(crate) fn write_file_atomic(target: &std::path::Path, bytes: &[u8]) -> miette::Result<()> {
     if let Some(parent) = target.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -397,6 +422,60 @@ pub async fn run_clean(
 
     let items_for_report = args.report_file.as_ref().map(|_| selected_items.clone());
 
+    let wants_elevation = args.elevate || args.password_stdin || has_only;
+    let allow_elevated_dry_run = args.elevate || args.password_stdin;
+
+    if let Some(ref raw_script_path) = args.emit_script {
+        let script_path = resolve_cwd_path(raw_script_path.clone())?;
+        let script_mode = if args.shred {
+            DeletionMode::Shred
+        } else if args.permanent {
+            DeletionMode::Permanent
+        } else if args.apply_plan.is_some() {
+            mode
+        } else if args.dry_run {
+            DeletionMode::DryRun
+        } else {
+            DeletionMode::Trash
+        };
+        let eval = evaluate_dry_run_with_safety(backend, selected_items, allow_elevated_dry_run)?;
+        let actions = clean_items_to_script_actions(&eval.scriptable_items, script_mode);
+        let format = script_format_for_path(&script_path);
+        let script_text =
+            emit_script(format, "broomie clean", &actions).map_err(miette::Report::new)?;
+        write_file_atomic(&script_path, script_text.as_bytes())?;
+
+        let clean_summary = eval.summary;
+        if let Some(ref report_path) = args.report_file {
+            let items_snapshot = items_for_report.as_deref().unwrap_or(&[]);
+            write_clean_report_ledger(report_path, &clean_summary, items_snapshot)
+                .map_err(miette::Report::new)?;
+        }
+
+        if args.json {
+            return write_json(
+                out,
+                &CleanEmitScriptOutput {
+                    emitted_script: script_path,
+                    format,
+                    action_count: actions.len(),
+                    summary: clean_summary,
+                },
+            );
+        }
+
+        write_clean_human(out, &clean_summary)?;
+        writeln!(
+            out,
+            "Emitted auditable cleanup script (no deletions executed): {} ({} action(s), format: {:?})",
+            script_path.display(),
+            actions.len(),
+            format
+        )
+        .into_diagnostic()?;
+        return Ok(());
+    }
+
     let elevated_count = selected_items
         .iter()
         .filter(|item| item.requires_elevation.is_some())
@@ -423,9 +502,8 @@ pub async fn run_clean(
     }
 
     let profile_info = backend.profile();
-    let wants_elevation = args.elevate || args.password_stdin || has_only;
     let clean_summary = if mode == DeletionMode::DryRun {
-        build_dry_run_clean_summary(selected_items)
+        evaluate_dry_run_with_safety(backend, selected_items, allow_elevated_dry_run)?.summary
     } else if profile_info.privilege == PrivilegeLevel::User
         && elevated_count > 0
         && wants_elevation
@@ -689,7 +767,7 @@ pub async fn run_dev(
     }
 
     let clean_summary = if mode == DeletionMode::DryRun {
-        build_dry_run_clean_summary(selected_items)
+        evaluate_dry_run_with_safety(backend, selected_items, false)?.summary
     } else {
         let clean_events = run_command(
             backend,
@@ -764,7 +842,7 @@ pub async fn run_installers(
     }
 
     let clean_summary = if mode == DeletionMode::DryRun {
-        build_dry_run_clean_summary(selected_items)
+        evaluate_dry_run_with_safety(backend, selected_items, false)?.summary
     } else {
         let clean_events = run_command(
             backend,
@@ -786,21 +864,95 @@ pub async fn run_installers(
     ensure_clean_did_not_fail_all(&clean_summary)
 }
 
-pub(crate) fn build_dry_run_clean_summary(items: Vec<CleanItem>) -> CleanSummary {
+pub(crate) struct DryRunEvaluation {
+    pub(crate) summary: CleanSummary,
+    pub(crate) scriptable_items: Vec<CleanItem>,
+}
+
+/// Evaluates `items` in dry-run mode through [`SafetyGuard`] and active-process checks without
+/// mutating files or SQLite audit logs, returning both the summary and the subset safe to emit.
+pub(crate) fn evaluate_dry_run_with_safety(
+    backend: &Arc<dyn CoreBackend>,
+    items: Vec<CleanItem>,
+    allow_elevated: bool,
+) -> miette::Result<DryRunEvaluation> {
     let ts_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let session_id = format!("dry-run-{ts_ms}");
+    let paths = backend.paths();
+    let profile = backend.profile();
+    let guard = SafetyGuard::new(&paths, profile.privilege);
+    let inspector = SysProcessBackend::new();
+    let is_synthetic_mock_env = profile.hostname == "broomie-mock" && !paths.home.exists();
+
     let mut freed_bytes = 0u64;
     let mut succeeded_count = 0usize;
+    let mut failed_count = 0usize;
     let mut skipped_count = 0usize;
     let mut outcomes = Vec::with_capacity(items.len());
+    let mut scriptable_items = Vec::with_capacity(items.len());
+    let mut first_safety_violation: Option<SafetyError> = None;
 
     for item in items {
-        let is_active = !item.active_pids.is_empty()
-            || matches!(item.activity, Some(ProjectActivityStatus::Active { .. }));
-        if is_active {
+        if item.requires_elevation.is_some()
+            && profile.privilege == PrivilegeLevel::User
+            && !allow_elevated
+        {
+            skipped_count += 1;
+            outcomes.push(CleanItemOutcome {
+                item_id: item.id,
+                path: item.path,
+                size_bytes: item.size_bytes,
+                outcome: "Skipped".to_string(),
+                error: Some("Requires elevation".to_string()),
+            });
+            continue;
+        }
+
+        match guard.check_active_process(&item, &inspector, false) {
+            Ok(()) => {}
+            Err(SafetyError::ActiveProcess { pids, .. }) => {
+                skipped_count += 1;
+                outcomes.push(CleanItemOutcome {
+                    item_id: item.id,
+                    path: item.path,
+                    size_bytes: item.size_bytes,
+                    outcome: "Skipped".to_string(),
+                    error: Some(format!("Active process running (PIDs: {pids:?})")),
+                });
+                continue;
+            }
+            Err(SafetyError::ProcessProbeInconclusive { .. }) => {
+                skipped_count += 1;
+                outcomes.push(CleanItemOutcome {
+                    item_id: item.id,
+                    path: item.path,
+                    size_bytes: item.size_bytes,
+                    outcome: "Skipped".to_string(),
+                    error: Some("Process probe inconclusive (fail-closed)".to_string()),
+                });
+                continue;
+            }
+            Err(err) => {
+                skipped_count += 1;
+                outcomes.push(CleanItemOutcome {
+                    item_id: item.id,
+                    path: item.path,
+                    size_bytes: item.size_bytes,
+                    outcome: "Skipped".to_string(),
+                    error: Some(err.to_string()),
+                });
+                continue;
+            }
+        }
+
+        // Preserve static active markers reported by scanners if present on synthetic items.
+        if is_synthetic_mock_env
+            && (!item.active_pids.is_empty()
+                || matches!(item.activity, Some(ProjectActivityStatus::Active { .. })))
+        {
             skipped_count += 1;
             outcomes.push(CleanItemOutcome {
                 item_id: item.id,
@@ -809,28 +961,128 @@ pub(crate) fn build_dry_run_clean_summary(items: Vec<CleanItem>) -> CleanSummary
                 outcome: "Skipped".to_string(),
                 error: Some("Active process running".to_string()),
             });
-        } else {
-            succeeded_count += 1;
-            freed_bytes = freed_bytes.saturating_add(item.size_bytes);
+            continue;
+        }
+
+        let needs_path_validation = matches!(
+            item.method,
+            CleanMethod::FileDelete
+                | CleanMethod::CloudDehydrate
+                | CleanMethod::SqliteVacuum
+                | CleanMethod::SqliteDomainPrune { .. }
+        );
+        if needs_path_validation {
+            match guard.validate_path(&item.path, item.allowed_root.as_deref()) {
+                Ok(()) => {}
+                Err(SafetyError::Io { ref source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    if !is_synthetic_mock_env {
+                        skipped_count += 1;
+                        outcomes.push(CleanItemOutcome {
+                            item_id: item.id,
+                            path: item.path,
+                            size_bytes: item.size_bytes,
+                            outcome: "Skipped".to_string(),
+                            error: Some(
+                                "Target no longer exists (vanished after scan)".to_string(),
+                            ),
+                        });
+                        continue;
+                    }
+                }
+                Err(
+                    err @ (SafetyError::ProtectedPath { .. } | SafetyError::SymlinkEscape { .. }),
+                ) => {
+                    failed_count += 1;
+                    outcomes.push(CleanItemOutcome {
+                        item_id: item.id,
+                        path: item.path,
+                        size_bytes: item.size_bytes,
+                        outcome: "Failed".to_string(),
+                        error: Some(format!("safety violation: {err}")),
+                    });
+                    if first_safety_violation.is_none() {
+                        first_safety_violation = Some(err);
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    failed_count += 1;
+                    outcomes.push(CleanItemOutcome {
+                        item_id: item.id,
+                        path: item.path,
+                        size_bytes: item.size_bytes,
+                        outcome: "Failed".to_string(),
+                        error: Some(err.to_string()),
+                    });
+                    continue;
+                }
+            }
+        }
+
+        if matches!(item.method, CleanMethod::FileDelete)
+            && !is_synthetic_mock_env
+            && is_cloud_placeholder(&item.path)
+        {
+            skipped_count += 1;
             outcomes.push(CleanItemOutcome {
                 item_id: item.id,
                 path: item.path,
                 size_bytes: item.size_bytes,
-                outcome: "DryRun".to_string(),
-                error: None,
+                outcome: "Skipped".to_string(),
+                error: Some("Cloud-only dataless placeholder skipped (0 local bytes)".to_string()),
             });
+            continue;
         }
+
+        if matches!(
+            item.method,
+            CleanMethod::SqliteVacuum | CleanMethod::SqliteDomainPrune { .. }
+        ) && let Err(err) = guard.check_sqlite_wal_in_use(&item.path, false)
+        {
+            skipped_count += 1;
+            outcomes.push(CleanItemOutcome {
+                item_id: item.id,
+                path: item.path,
+                size_bytes: item.size_bytes,
+                outcome: "Skipped".to_string(),
+                error: Some(err.to_string()),
+            });
+            continue;
+        }
+
+        succeeded_count += 1;
+        freed_bytes = freed_bytes.saturating_add(item.size_bytes);
+        outcomes.push(CleanItemOutcome {
+            item_id: item.id.clone(),
+            path: item.path.clone(),
+            size_bytes: item.size_bytes,
+            outcome: "DryRun".to_string(),
+            error: None,
+        });
+        scriptable_items.push(item);
     }
 
-    CleanSummary {
-        session_id,
-        mode: DeletionMode::DryRun,
-        freed_bytes,
-        succeeded_count,
-        failed_count: 0,
-        skipped_count,
-        outcomes,
+    if succeeded_count == 0
+        && skipped_count == 0
+        && let Some(err) = first_safety_violation
+    {
+        return Err(miette::Report::new(BroomieError::SafetyViolation(err)));
     }
+
+    Ok(DryRunEvaluation {
+        summary: CleanSummary {
+            session_id,
+            mode: DeletionMode::DryRun,
+            freed_bytes,
+            succeeded_count,
+            failed_count,
+            skipped_count,
+            outcomes,
+        },
+        scriptable_items,
+    })
 }
 
 pub(crate) fn ensure_clean_did_not_fail_all(summary: &CleanSummary) -> miette::Result<()> {

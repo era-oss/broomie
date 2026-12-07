@@ -1,4 +1,3 @@
-use broomie_core::Language;
 use broomie_core::cleaners::CleanerCategory;
 use broomie_core::monitor::{HealthGrade, SmartCareDeferReason};
 use ratatui::Frame;
@@ -14,7 +13,7 @@ use crate::components::widgets::{
     format_profile_label, format_rate, fractional_bar, glyphs, health_grade_style,
     render_sparkline_card, truncate_display,
 };
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_pick};
 
 /// Renders `[1] Dashboard`: responsive multi-tier overview with multi-disk bars,
 /// reclaimable category breakdown, live telemetry, agent health, and interactive Quick Actions.
@@ -67,22 +66,23 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                     Span::raw(" "),
                     Span::styled(
                         truncate_display(
-                            &match state.language {
-                                Language::En => format!(
+                            tr_pick(
+                                state.language,
+                                &format!(
                                     "{} ({:.1}% free <= {}%, {} free){extra}",
                                     alert.mount_point,
                                     alert.free_percent,
                                     alert.threshold_percent,
                                     format_compact_bytes(alert.available_bytes)
                                 ),
-                                Language::Vi => format!(
+                                &format!(
                                     "{} ({:.1}% trống <= {}%, còn {}){extra}",
                                     alert.mount_point,
                                     alert.free_percent,
                                     alert.threshold_percent,
                                     format_compact_bytes(alert.available_bytes)
                                 ),
-                            },
+                            ),
                             area.width.saturating_sub(26) as usize,
                         ),
                         Style::default()
@@ -335,10 +335,7 @@ fn render_disk_overview(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             let mount = disk.mount_point.display().to_string();
             let mount_w = if inner.width >= 44 { 10 } else { 6 };
             let mount_trim = truncate_display(&mount, mount_w);
-            let free_word = match state.language {
-                Language::En => "free",
-                Language::Vi => "trống",
-            };
+            let free_word = tr_pick(state.language, "free", "trống");
             let size_info = if inner.width >= 48 {
                 format!(
                     "{} {free_word} / {}",
@@ -617,13 +614,15 @@ fn render_ram_card(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 format_bytes(res.mem_total_bytes),
             )
         };
-        let s = match state.language {
-            Language::En => format!("Swap: {}", format_compact_bytes(res.swap_used_bytes)),
-            Language::Vi => format!(
+        let s = tr_pick(
+            state.language,
+            &format!("Swap: {}", format_compact_bytes(res.swap_used_bytes)),
+            &format!(
                 "Bộ nhớ đệm Swap: {}",
                 format_compact_bytes(res.swap_used_bytes)
             ),
-        };
+        )
+        .to_string();
         (t, r, s)
     } else {
         (
@@ -937,7 +936,7 @@ fn render_quick_actions_card(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
         (tr(state.language, "dash.action_quick_scan"), "[s]"),
         (tr(state.language, "dash.action_dev_scan"), "[3]"),
         (tr(state.language, "dash.action_disk"), "[4]"),
-        (tr(state.language, "dash.action_agents"), "[6]"),
+        (tr(state.language, "dash.action_agents"), "[8]"),
     ];
 
     let selected = state.dashboard_action_selected.min(actions.len() - 1);
@@ -1058,10 +1057,11 @@ fn render_quick_actions_card(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
     }
 
     if next_y < inner.bottom() {
-        let safe_fix_hint = match state.language {
-            Language::En => "[F] Run Safe Fixes (instant safe cache & log clean)",
-            Language::Vi => "[F] Dọn mục an toàn (dọn nhanh bộ nhớ đệm & nhật ký)",
-        };
+        let safe_fix_hint = tr_pick(
+            state.language,
+            "[F] Run Safe Fixes (instant safe cache & log clean)",
+            "[F] Dọn mục an toàn (dọn nhanh bộ nhớ đệm & nhật ký)",
+        );
         let row_rect = Rect::new(inner.x, next_y, inner.width, 1);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(

@@ -1,14 +1,16 @@
 use broomie_core::Language;
-use broomie_i18n::tr;
-use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize};
+use broomie_core::recovery::SnapperChangeKind;
+use broomie_i18n::{tr, tr_fmt};
+use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, TextInput};
 
-use crate::components::inspector::{empty_state, kv_row, neutral_badge, section_card};
+use crate::components::inspector::{empty_state, kv_row, neutral_badge, section_card, status_pill};
 use crate::state::{
-    FolderPickTarget, GuiAction, GuiState, RecoveryInspectorTarget, format_bytes,
+    FolderPickTarget, GuiAction, GuiListKind, GuiState, RecoveryInspectorTarget, format_bytes,
     format_snapshot_provider,
 };
 use crate::theme::BroomieTheme;
+use crate::views::pagination_bar_with_page_size;
 use crate::widgets::GuiHost;
 
 pub(super) fn render_snapshots<S: GuiHost>(
@@ -117,7 +119,10 @@ pub(super) fn render_snapshots<S: GuiHost>(
                                 .truncate(),
                             ),
                     )
-                    .child(neutral_badge(theme, "Read-Only")),
+                    .child(neutral_badge(
+                        theme,
+                        tr(lang, "recovery.snapshots.read_only_badge"),
+                    )),
             );
         }
     }
@@ -131,7 +136,7 @@ pub(super) fn render_snapshots<S: GuiHost>(
                 .gap(8.0)
                 .center_y()
                 .child(
-                    Button::new(".. Up")
+                    Button::new(tr(lang, "recovery.snapshots.up_btn"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Mini)
                         .disabled(rec.snapshot_rel_path.as_os_str().is_empty())
@@ -148,7 +153,16 @@ pub(super) fn render_snapshots<S: GuiHost>(
                         .truncate(),
                 ),
         );
-        for (idx, entry) in rec.snapshot_entries.iter().take(120).enumerate() {
+        let (start, end, pager) = pagination_bar_with_page_size(
+            theme,
+            "recovery-snapshots",
+            GuiListKind::RecoverySnapshots,
+            rec.snapshot_entries.len(),
+            50,
+            state,
+            dispatch,
+        );
+        for (idx, entry) in rec.snapshot_entries[start..end].iter().enumerate() {
             let rel = entry.rel_path.clone();
             let rel_toggle = entry.rel_path.clone();
             let selected = rec.selected_snapshot_paths.contains(&entry.rel_path);
@@ -190,7 +204,7 @@ pub(super) fn render_snapshots<S: GuiHost>(
             }
             item_row = item_row.child(spacer()).child(
                 text(if entry.is_dir {
-                    "DIR".to_string()
+                    tr(lang, "recovery.snapshots.dir_tag").to_string()
                 } else {
                     format_bytes(entry.size_bytes)
                 })
@@ -198,6 +212,9 @@ pub(super) fn render_snapshots<S: GuiHost>(
                 .color(k.c.text_muted),
             );
             dir_list = dir_list.child(item_row);
+        }
+        if let Some(pager_el) = pager {
+            dir_list = dir_list.child(pager_el);
         }
         left_col = left_col.child(section_card(
             theme,
@@ -216,7 +233,7 @@ pub(super) fn render_snapshots<S: GuiHost>(
         .snapshot_restore_dest
         .as_ref()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "Select safe destination folder...".to_string());
+        .unwrap_or_else(|| tr(lang, "recovery.snapshots.select_dest").to_string());
     let snap_sel = rec
         .selected_snapshot_id
         .as_ref()
@@ -225,26 +242,38 @@ pub(super) fn render_snapshots<S: GuiHost>(
     let mut insp_col = col().w_full().gap(8.0);
     if let Some(snap) = snap_sel {
         insp_col = insp_col
-            .child(kv_row(theme, "Snapshot", &snap.name, false))
             .child(kv_row(
                 theme,
-                match lang {
-                    Language::En => "Provider",
-                    Language::Vi => "Nhà cung cấp",
-                },
+                tr(lang, "recovery.snapshots.snapshot_label"),
+                &snap.name,
+                false,
+            ))
+            .child(kv_row(
+                theme,
+                tr(lang, "gui.sort.provider"),
                 format_snapshot_provider(snap.provider),
                 false,
             ))
             .child(kv_row(
                 theme,
-                "Root",
+                tr(lang, "gui.detail.root"),
                 snap.root_path.display().to_string(),
                 true,
             ))
-            .child(kv_row(theme, "Volume", &snap.volume, true));
+            .child(kv_row(
+                theme,
+                tr(lang, "gui.detail.volume"),
+                &snap.volume,
+                true,
+            ));
     }
     insp_col = insp_col
-        .child(kv_row(theme, "Destination", dest_text, true))
+        .child(kv_row(
+            theme,
+            tr(lang, "recovery.snapshots.dest_label"),
+            dest_text,
+            true,
+        ))
         .child(
             row()
                 .w_full()
@@ -289,6 +318,8 @@ pub(super) fn render_snapshots<S: GuiHost>(
         insp_col,
     );
 
+    let snapper_card = render_snapper_diff_rollback_card(state, theme, lang, dispatch);
+
     col()
         .key("recovery-tab-snapshots")
         .w_full()
@@ -304,4 +335,222 @@ pub(super) fn render_snapshots<S: GuiHost>(
                 .child(left_col),
         )
         .child(insp_card)
+        .child(snapper_card)
+}
+
+fn render_snapper_diff_rollback_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let rec = &state.recovery;
+    let rollback_target_id = rec
+        .snapper_post_id_draft
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .or_else(|| rec.snapper_pre_id_draft.trim().parse::<u64>().ok());
+    let can_diff = !rec.snapper_config_name.trim().is_empty()
+        && rec.snapper_pre_id_draft.trim().parse::<u64>().is_ok()
+        && rec.snapper_post_id_draft.trim().parse::<u64>().is_ok();
+
+    let cfg_name = rec.snapper_config_name.clone();
+    let cfg_name_dry = rec.snapper_config_name.clone();
+
+    let mut body = col().w_full().gap(8.0).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .flex_wrap()
+            .center_y()
+            .child(
+                el().w(140.0).child(
+                    TextInput::new(&state.v14_edits.snapper_config)
+                        .placeholder(tr(lang, "recovery.snapper.config_placeholder"))
+                        .width(None)
+                        .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.snapper_config)
+                        .on_change(move |s: &mut S, tx: &mut Tx| {
+                            let val = s.gui().v14_edits.snapper_config.text.clone();
+                            dispatch(s, tx, GuiAction::SetSnapperConfigName(val));
+                        })
+                        .build(k)
+                        .key("recovery-snapper-config-input"),
+                ),
+            )
+            .child(
+                el().w(90.0).child(
+                    TextInput::new(&state.v14_edits.snapper_pre_id)
+                        .placeholder(tr(lang, "recovery.snapper.pre_id_placeholder"))
+                        .width(None)
+                        .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.snapper_pre_id)
+                        .on_change(move |s: &mut S, tx: &mut Tx| {
+                            let val = s.gui().v14_edits.snapper_pre_id.text.clone();
+                            dispatch(s, tx, GuiAction::SetSnapperPreIdDraft(val));
+                        })
+                        .build(k)
+                        .key("recovery-snapper-pre-input"),
+                ),
+            )
+            .child(
+                el().w(90.0).child(
+                    TextInput::new(&state.v14_edits.snapper_post_id)
+                        .placeholder(tr(lang, "recovery.snapper.post_id_placeholder"))
+                        .width(None)
+                        .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.snapper_post_id)
+                        .on_change(move |s: &mut S, tx: &mut Tx| {
+                            let val = s.gui().v14_edits.snapper_post_id.text.clone();
+                            dispatch(s, tx, GuiAction::SetSnapperPostIdDraft(val));
+                        })
+                        .build(k)
+                        .key("recovery-snapper-post-input"),
+                ),
+            )
+            .child(
+                Button::new(tr(lang, "snapper.diff_btn"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(!can_diff)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::DiffSnapperSnapshots);
+                    })
+                    .build(k)
+                    .key("recovery-snapper-diff-btn"),
+            )
+            .child(
+                Button::new(tr(lang, "recovery.confirm.dry_run"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(rollback_target_id.is_none())
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        if let Some(id) = rollback_target_id {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::RequestRollbackSnapperSnapshot {
+                                    config_name: cfg_name_dry.clone(),
+                                    snapshot_id: id,
+                                    dry_run: true,
+                                },
+                            );
+                        }
+                    })
+                    .build(k)
+                    .key("recovery-snapper-rollback-dry-btn"),
+            )
+            .child(
+                Button::new(tr(lang, "snapper.rollback_btn"))
+                    .variant(ButtonVariant::Danger)
+                    .control_size(ControlSize::Small)
+                    .disabled(rollback_target_id.is_none())
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        if let Some(id) = rollback_target_id {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::RequestRollbackSnapperSnapshot {
+                                    config_name: cfg_name.clone(),
+                                    snapshot_id: id,
+                                    dry_run: false,
+                                },
+                            );
+                        }
+                    })
+                    .build(k)
+                    .key("recovery-snapper-rollback-btn"),
+            ),
+    );
+
+    if let Some(diff) = &rec.snapper_diff_report {
+        let mut diff_box = col()
+            .key("recovery-snapper-diff-report")
+            .w_full()
+            .padding(8.0)
+            .gap(6.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.border_muted)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .flex_wrap()
+                    .child(status_pill(
+                        theme,
+                        tr_fmt(
+                            lang,
+                            "snapper.created",
+                            &[("count", &diff.created_count.to_string())],
+                        ),
+                        k.c.success.fg,
+                        k.c.success.bg,
+                        k.c.success.border,
+                    ))
+                    .child(status_pill(
+                        theme,
+                        tr_fmt(
+                            lang,
+                            "snapper.deleted",
+                            &[("count", &diff.deleted_count.to_string())],
+                        ),
+                        k.c.danger.fg,
+                        k.c.danger.bg,
+                        k.c.danger.border,
+                    ))
+                    .child(status_pill(
+                        theme,
+                        tr_fmt(
+                            lang,
+                            "snapper.modified",
+                            &[("count", &diff.modified_count.to_string())],
+                        ),
+                        k.c.warning.fg,
+                        k.c.warning.bg,
+                        k.c.warning.border,
+                    )),
+            );
+
+        for (idx, entry) in diff.entries.iter().take(20).enumerate() {
+            let tag = match entry.kind {
+                SnapperChangeKind::Created => "+",
+                SnapperChangeKind::Deleted => "-",
+                SnapperChangeKind::Modified => "~",
+                SnapperChangeKind::PermissionsChanged => "p",
+                SnapperChangeKind::TypeChanged => "t",
+            };
+            diff_box = diff_box.child(
+                text(format!("{tag} {}", entry.rel_path.display()))
+                    .key(format!("snapper-diff-entry-{idx}"))
+                    .font(k.ty.mono)
+                    .color(k.c.text_muted)
+                    .truncate(),
+            );
+        }
+        body = body.child(diff_box);
+    }
+
+    if let Some(res) = &rec.snapper_rollback_result {
+        body = body.child(kv_row(
+            theme,
+            tr(lang, "snapper.rollback_btn"),
+            tr_fmt(
+                lang,
+                "snapper.dry_run_preview",
+                &[("cmd", &res.command_preview)],
+            ),
+            true,
+        ));
+    }
+
+    section_card(
+        theme,
+        "recovery-snapper-card",
+        tr(lang, "snapper.title"),
+        None,
+        Some(k.c.info.fg),
+        None,
+        Vec::new(),
+        body,
+    )
 }

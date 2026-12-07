@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 
 use broomie_core::Language;
-use broomie_core::monitor::JunkReport;
+use broomie_core::monitor::{ForensicsRemediationAction, JunkReport};
 use broomie_core::storage::{AuditRecord, SentinelEventRecord};
 use broomie_i18n::tr;
 use rune::{Align, Cx, El, Tx, col, el, row, spacer, text};
@@ -45,6 +45,7 @@ pub fn render<S: GuiHost>(
         RadarSubView::WritersGrowth => render_writers_growth(state, theme, lang, dispatch),
         RadarSubView::Sentinel => render_sentinel(state, theme, lang, dispatch),
         RadarSubView::Audit => render_audit(host, state, theme, lang, dispatch),
+        RadarSubView::CausalForensics => render_causal_forensics(state, theme, lang, dispatch),
     };
 
     col()
@@ -176,6 +177,19 @@ fn render_top_bar<S: GuiHost>(
                     })
                     .build(k)
                     .key("radar-audit-refresh-btn"),
+            );
+        }
+        RadarSubView::CausalForensics => {
+            let since_hours = state.radar_since_hours;
+            bar = bar.child(spacer()).child(
+                Button::new(tr(lang, "forensics.build_btn"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::BuildCausalForensicsGraph { since_hours });
+                    })
+                    .build(k)
+                    .key("radar-forensics-top-build-btn"),
             );
         }
     }
@@ -351,16 +365,11 @@ fn render_writers_growth<S: GuiHost>(
         theme,
         "radar-writers-card",
         tr(lang, "radar.writers"),
-        Some(match lang {
-            Language::En => format!(
-                "{} active writer process(es) tracked in current window",
-                report.top_writers.len()
-            ),
-            Language::Vi => format!(
-                "Đang theo dõi {} tiến trình ghi đĩa trong khung thời gian hiện tại",
-                report.top_writers.len()
-            ),
-        }),
+        Some(broomie_i18n::tr_args(
+            lang,
+            "gui.radar.active_writer_process_es_tracked",
+            &[&report.top_writers.len().to_string()],
+        )),
         Some(theme.chart_palette[0]),
         None,
         vec![],
@@ -454,26 +463,20 @@ fn render_writers_growth<S: GuiHost>(
                         ),
                 );
 
-            let copy_btn = Button::new(match lang {
-                Language::En => "Copy",
-                Language::Vi => "Sao chép",
-            })
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Mini)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::CopyPathToClipboard(p_copy.clone()));
-            })
-            .build(k);
-            let reveal_btn = Button::new(match lang {
-                Language::En => "Reveal",
-                Language::Vi => "Mở thư mục",
-            })
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Mini)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::RevealPath(p_reveal.clone()));
-            })
-            .build(k);
+            let copy_btn = Button::new(broomie_i18n::tr_pick(lang, "Copy", "Sao chép"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::CopyPathToClipboard(p_copy.clone()));
+                })
+                .build(k);
+            let reveal_btn = Button::new(tr(lang, "gui.cleaner_storage.reveal"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RevealPath(p_reveal.clone()));
+                })
+                .build(k);
 
             growth_col = growth_col.child(
                 InteractiveRow::new(
@@ -1099,8 +1102,8 @@ fn render_audit<S: GuiHost>(
 
     let filter_card = apply_card_surface(filter_bar.padding(10.0), theme, k.radius.md);
 
-    let records = state.filtered_audit_logs();
-    if records.is_empty() {
+    let records_len = state.filtered_audit_logs_len();
+    if records_len == 0 {
         let cta = Button::new(tr(lang, "gui.monitor.refresh_now"))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
@@ -1127,18 +1130,12 @@ fn render_audit<S: GuiHost>(
 
     let selected = state
         .selected_audit_id
-        .and_then(|id| records.iter().copied().find(|r| r.id == Some(id)))
-        .or_else(|| records.first().copied());
+        .and_then(|id| state.audit_logs.iter().find(|r| r.id == Some(id)))
+        .or_else(|| state.filtered_audit_log_at(0));
 
-    let col_time = match lang {
-        Language::En => "Time",
-        Language::Vi => "Thời gian",
-    };
+    let col_time = tr(lang, "radar.col_time");
     let col_cleaner = tr(lang, "radar.col_cleaner");
-    let col_path = match lang {
-        Language::En => "Path",
-        Language::Vi => "Đường dẫn",
-    };
+    let col_path = tr(lang, "radar.col_path");
     let col_outcome = tr(lang, "gui.radar.audit_filter_outcome");
     let col_size = tr(lang, "radar.col_size");
 
@@ -1146,11 +1143,10 @@ fn render_audit<S: GuiHost>(
     let table = Table::new(
         |s: &S| &s.gui().widgets.audit_table,
         |s: &mut S| &mut s.gui_mut().widgets.audit_table,
-        |s: &S| s.gui().filtered_audit_logs().len(),
+        |s: &S| s.gui().filtered_audit_logs_len(),
         |s: &S, i| {
             s.gui()
-                .filtered_audit_logs()
-                .get(i)
+                .filtered_audit_log_at(i)
                 .map(|r| Cow::Owned(r.id.map_or_else(|| i.to_string(), |id| id.to_string())))
                 .unwrap_or(Cow::Borrowed(""))
         },
@@ -1179,8 +1175,7 @@ fn render_audit<S: GuiHost>(
     })
     .scroll_bar(true)
     .cell(move |s: &S, i, col_id| {
-        let recs = s.gui().filtered_audit_logs();
-        let Some(rec) = recs.get(i) else {
+        let Some(rec) = s.gui().filtered_audit_log_at(i) else {
             return Cell::text("");
         };
         let kc = &theme_cell.kit;
@@ -1221,7 +1216,7 @@ fn render_audit<S: GuiHost>(
     })
     .build(host, k);
 
-    let table_h = (records.len() as f32 * 36.0 + 38.0).clamp(180.0, 420.0);
+    let table_h = (records_len as f32 * 36.0 + 38.0).clamp(180.0, 420.0);
     let list = apply_card_surface(
         el().key("radar-audit-list")
             .w_full()
@@ -1338,4 +1333,240 @@ fn render_audit_inspector<S: GuiHost>(
         vec![],
         body,
     )
+}
+
+fn render_causal_forensics<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let since_hours = state.radar_since_hours;
+    let build_btn = Button::new(tr(lang, "forensics.build_btn"))
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::BuildCausalForensicsGraph { since_hours });
+        })
+        .build(k)
+        .key("radar-forensics-build-btn");
+
+    let mut out = col()
+        .key("radar-subview-causal-forensics")
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0);
+
+    let Some(graph) = &state.causal_forensics else {
+        return out.child(bento_card(
+            theme,
+            "radar-forensics-graph-card",
+            tr(lang, "forensics.title"),
+            None,
+            Some(k.c.info.fg),
+            None,
+            vec![build_btn],
+            unified_empty_state(
+                theme,
+                "radar-forensics-empty",
+                &glyphs::SEARCH,
+                Some(k.c.text_muted),
+                tr(lang, "forensics.title"),
+                tr(lang, "forensics.empty"),
+                None,
+            ),
+        ));
+    };
+
+    let mut graph_col = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(kv_row(
+            theme,
+            tr(lang, "forensics.window_hours"),
+            format!("{}h", graph.window_hours),
+            true,
+        ))
+        .child(kv_row(
+            theme,
+            tr(lang, "forensics.causal_graph_title"),
+            format!(
+                "{} nodes · {} edges · {}",
+                graph.nodes.len(),
+                graph.edges.len(),
+                format_bytes(graph.total_attributed_growth_bytes)
+            ),
+            true,
+        ));
+
+    for (idx, edge) in graph.edges.iter().take(12).enumerate() {
+        let from_lbl = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == edge.from_id)
+            .map(|n| n.label.as_str())
+            .unwrap_or(&edge.from_id);
+        let to_lbl = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == edge.to_id)
+            .map(|n| n.label.as_str())
+            .unwrap_or(&edge.to_id);
+        graph_col = graph_col.child(
+            row()
+                .key(format!("radar-forensics-edge-{idx}"))
+                .w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_muted)
+                .child(neutral_badge(theme, format!("{from_lbl} -> {to_lbl}")))
+                .child(
+                    text(&edge.label)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    text(format!(
+                        "{} ({:.0}%)",
+                        format_bytes(edge.weight_bytes),
+                        edge.confidence * 100.0
+                    ))
+                    .font(theme.ty_mono_num)
+                    .color(k.c.text_accent),
+                ),
+        );
+    }
+
+    out = out.child(bento_card(
+        theme,
+        "radar-forensics-graph-card",
+        tr(lang, "forensics.causal_graph_title"),
+        None,
+        Some(k.c.info.fg),
+        None,
+        vec![build_btn],
+        graph_col,
+    ));
+
+    let mut spikes_col = col().w_full().min_w(0.0).gap(8.0);
+    if graph.spikes.is_empty() {
+        spikes_col = spikes_col.child(
+            text(tr(lang, "forensics.empty"))
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+    } else {
+        for (sidx, spike) in graph.spikes.iter().enumerate() {
+            let cause_lbl = spike
+                .primary_cause_node_id
+                .as_deref()
+                .and_then(|cid| graph.nodes.iter().find(|n| n.id == cid))
+                .map(|n| n.label.as_str())
+                .unwrap_or("—");
+
+            let mut rem_row = row().w_full().min_w(0.0).gap(6.0).flex_wrap();
+            for (ridx, rem) in spike.remediations.iter().enumerate() {
+                let btn_label = match rem {
+                    ForensicsRemediationAction::CleanCachePath { .. } => {
+                        tr(lang, "forensics.remediate_cache_btn")
+                    }
+                    ForensicsRemediationAction::ReapOrphanMcp { .. } => {
+                        tr(lang, "forensics.remediate_orphan_btn")
+                    }
+                    ForensicsRemediationAction::PruneWorktree { .. } => {
+                        tr(lang, "forensics.remediate_worktree_btn")
+                    }
+                };
+                let rem_owned = rem.clone();
+                rem_row = rem_row.child(
+                    Button::new(btn_label)
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Mini)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::RequestForensicsRemediate(rem_owned.clone()),
+                            );
+                        })
+                        .build(k)
+                        .key(format!("radar-forensics-rem-{sidx}-{ridx}")),
+                );
+            }
+
+            spikes_col = spikes_col.child(
+                col()
+                    .key(format!("radar-forensics-spike-{sidx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(10.0)
+                    .gap(6.0)
+                    .radius(k.radius.sm)
+                    .fill(k.c.layer_02)
+                    .border(1.0, k.c.warning.border)
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(8.0)
+                            .center_y()
+                            .flex_wrap()
+                            .child(status_pill(
+                                theme,
+                                format_bytes(spike.spike_bytes),
+                                k.c.warning.fg,
+                                k.c.warning.bg,
+                                k.c.warning.border,
+                            ))
+                            .child(neutral_badge(
+                                theme,
+                                format!("{}: {cause_lbl}", tr(lang, "forensics.root_cause_label")),
+                            ))
+                            .child(neutral_badge(
+                                theme,
+                                format!("{:.0}%", spike.confidence * 100.0),
+                            ))
+                            .child(spacer())
+                            .child(
+                                text(format!(
+                                    "{} -> {}",
+                                    spike.bucket_start.format("%H:%M"),
+                                    spike.bucket_end.format("%H:%M UTC")
+                                ))
+                                .font(theme.ty_mono_num)
+                                .color(k.c.text_muted),
+                            ),
+                    )
+                    .child(
+                        text(&spike.explanation)
+                            .font(k.ty.small)
+                            .color(k.c.text_base)
+                            .wrap()
+                            .w_full(),
+                    )
+                    .child(rem_row),
+            );
+        }
+    }
+
+    out.child(bento_card(
+        theme,
+        "radar-forensics-spikes-card",
+        tr(lang, "forensics.spike_timeline_title"),
+        None,
+        Some(k.c.warning.fg),
+        None,
+        vec![],
+        spikes_col,
+    ))
 }

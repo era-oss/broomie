@@ -163,6 +163,52 @@ pub enum BtrfsBalanceStatus {
     Unknown(String),
 }
 
+/// Per-codec breakdown row inside [`BtrfsCompsizeReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BtrfsCompressionCodecStats {
+    pub codec: String,
+    pub disk_compressed_bytes: u64,
+    pub uncompressed_bytes: u64,
+    pub referenced_bytes: u64,
+}
+
+/// Btrfs file/directory compression efficiency report (`compsize` / `BTRFS_IOC_TREE_SEARCH` /
+/// `FS_IOC_FIEMAP`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BtrfsCompsizeReport {
+    pub target_path: PathBuf,
+    pub uncompressed_bytes: u64,
+    pub disk_compressed_bytes: u64,
+    pub referenced_bytes: u64,
+    /// Ratio `disk_compressed_bytes / uncompressed_bytes` (e.g. `0.45` = 45% of original size;
+    /// `1.0` when `uncompressed_bytes == 0`).
+    pub compression_ratio: f64,
+    pub codec_breakdown: Vec<BtrfsCompressionCodecStats>,
+    pub source: String,
+}
+
+/// Single Btrfs quota group (`qgroup`) accounting entry from `btrfs qgroup show -r --raw` or
+/// `BTRFS_IOC_TREE_SEARCH` (`BTRFS_QUOTA_TREE_OBJECTID`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BtrfsQgroupEntry {
+    pub qgroupid: String,
+    pub rfer_bytes: u64,
+    pub excl_bytes: u64,
+    pub max_rfer_bytes: Option<u64>,
+    pub max_excl_bytes: Option<u64>,
+    pub subvolume_path: Option<String>,
+}
+
+/// Parsed binary `btrfs_file_extent_item` payload from `BTRFS_IOC_TREE_SEARCH`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BtrfsParsedFileExtent {
+    pub codec: String,
+    pub extent_type: u8,
+    pub uncompressed_bytes: u64,
+    pub disk_compressed_bytes: u64,
+    pub referenced_bytes: u64,
+}
+
 /// Combined read-only Btrfs metadata allocation and Snapper/subvolume audit attached to
 /// [`crate::VolumeSpaceBreakdown`] and Hidden Space Insights on Linux Btrfs volumes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,6 +221,8 @@ pub struct BtrfsVolumeAudit {
     pub accessible_snapshot_count: Option<usize>,
     pub root_required_for_snapshots: bool,
     pub cli_hints: Vec<String>,
+    #[serde(default)]
+    pub qgroups: Vec<BtrfsQgroupEntry>,
 }
 
 fn unescape_octal_mount_field(raw: &str) -> String {
@@ -842,6 +890,7 @@ pub fn probe_btrfs_volume_audit_from_roots(
         accessible_snapshot_count: total_accessible,
         root_required_for_snapshots,
         cli_hints,
+        qgroups: Vec::new(),
     })
 }
 
@@ -1180,11 +1229,14 @@ pub fn probe_btrfs_volume_audit(mount_filter: Option<&Path>) -> Option<BtrfsVolu
                 .as_ref()
                 .map(|m| m.mount_point.as_path())
                 .or_else(|| audit.mounts.first().map(|m| m.mount_point.as_path()))
-                && let Some(mp_str) = target_mount.to_str()
-                && let Some((Some(0), stdout, _)) =
-                    run_bounded_linux_probe("btrfs", &["subvolume", "list", mp_str])
             {
-                audit.btrfs_subvolumes = parse_btrfs_subvolume_list_output(&stdout);
+                if let Some(mp_str) = target_mount.to_str()
+                    && let Some((Some(0), stdout, _)) =
+                        run_bounded_linux_probe("btrfs", &["subvolume", "list", "--", mp_str])
+                {
+                    audit.btrfs_subvolumes = parse_btrfs_subvolume_list_output(&stdout);
+                }
+                audit.qgroups = probe_btrfs_qgroups(target_mount);
             }
 
             if !audit.snapper_configs.is_empty()
@@ -1215,6 +1267,882 @@ pub fn probe_btrfs_volume_audit(mount_filter: Option<&Path>) -> Option<BtrfsVolu
     {
         let _ = mount_filter;
         None
+    }
+}
+
+/// Decodes a kernel `btrfs_file_extent_item.compression` code into a canonical codec label.
+#[must_use]
+pub fn decode_btrfs_compression_codec(code: u8) -> &'static str {
+    match code {
+        0 => "none",
+        1 => "zlib",
+        2 => "lzo",
+        3 => "zstd",
+        _ => "unknown",
+    }
+}
+
+/// Formats a packed 64-bit Btrfs `qgroupid` (`(level << 48) | subvol_id`) as `"<level>/<id>"`.
+#[must_use]
+pub fn format_btrfs_qgroupid(qgroupid: u64) -> String {
+    let level = qgroupid >> 48;
+    let id = qgroupid & ((1u64 << 48) - 1);
+    format!("{level}/{id}")
+}
+
+/// Parses a binary `btrfs_file_extent_item` payload returned by `BTRFS_IOC_TREE_SEARCH`,
+/// also returning the physical `disk_bytenr` (`Some(bytenr)`) for non-inline, non-hole extents
+/// so callers can deduplicate shared/reflinked extents.
+#[must_use]
+fn parse_btrfs_file_extent_with_bytenr(
+    bytes: &[u8],
+) -> Option<(Option<u64>, BtrfsParsedFileExtent)> {
+    if bytes.len() < 21 {
+        return None;
+    }
+    let ram_bytes = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    let compression = bytes[16];
+    let extent_type = bytes[20];
+    let codec = decode_btrfs_compression_codec(compression).to_string();
+
+    if extent_type == 0 {
+        // Inline extent: data starts at byte 21.
+        let disk_len = (bytes.len() - 21) as u64;
+        return Some((
+            None,
+            BtrfsParsedFileExtent {
+                codec,
+                extent_type,
+                uncompressed_bytes: ram_bytes,
+                disk_compressed_bytes: disk_len,
+                referenced_bytes: ram_bytes,
+            },
+        ));
+    }
+
+    if bytes.len() < 53 {
+        return None;
+    }
+    let disk_bytenr = u64::from_le_bytes(bytes[21..29].try_into().ok()?);
+    let disk_num_bytes = u64::from_le_bytes(bytes[29..37].try_into().ok()?);
+    let num_bytes = u64::from_le_bytes(bytes[45..53].try_into().ok()?);
+
+    if disk_bytenr == 0 {
+        // Sparse hole extent consumes zero physical bytes on disk.
+        return Some((
+            None,
+            BtrfsParsedFileExtent {
+                codec,
+                extent_type,
+                uncompressed_bytes: num_bytes,
+                disk_compressed_bytes: 0,
+                referenced_bytes: 0,
+            },
+        ));
+    }
+
+    if compression == 0 {
+        // Uncompressed regular/prealloc extent: physical and logical contribution per extent
+        // slice is `num_bytes` (preserving 1.0 ratio even on partially-overwritten extents).
+        return Some((
+            Some(disk_bytenr),
+            BtrfsParsedFileExtent {
+                codec,
+                extent_type,
+                uncompressed_bytes: num_bytes,
+                disk_compressed_bytes: num_bytes,
+                referenced_bytes: num_bytes,
+            },
+        ));
+    }
+
+    Some((
+        Some(disk_bytenr),
+        BtrfsParsedFileExtent {
+            codec,
+            extent_type,
+            uncompressed_bytes: ram_bytes,
+            disk_compressed_bytes: disk_num_bytes,
+            referenced_bytes: num_bytes,
+        },
+    ))
+}
+
+/// Parses a binary `btrfs_file_extent_item` payload returned by `BTRFS_IOC_TREE_SEARCH`.
+#[must_use]
+pub fn parse_btrfs_file_extent_item(bytes: &[u8]) -> Option<BtrfsParsedFileExtent> {
+    parse_btrfs_file_extent_with_bytenr(bytes).map(|(_, parsed)| parsed)
+}
+
+#[cfg(test)]
+fn aggregate_btrfs_file_extents<'a, I>(
+    target_path: &Path,
+    items: I,
+    source: &str,
+) -> BtrfsCompsizeReport
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    let mut by_codec: BTreeMap<String, BtrfsCompressionCodecStats> = BTreeMap::new();
+    let mut seen_bytenr: HashSet<u64> = HashSet::new();
+    let mut total_uncompressed = 0u64;
+    let mut total_disk = 0u64;
+    let mut total_referenced = 0u64;
+
+    for raw in items {
+        let Some((bytenr_opt, parsed)) = parse_btrfs_file_extent_with_bytenr(raw) else {
+            continue;
+        };
+        let count_physical = bytenr_opt.is_none_or(|b| seen_bytenr.insert(b));
+        total_referenced = total_referenced.saturating_add(parsed.referenced_bytes);
+        let entry = by_codec
+            .entry(parsed.codec.clone())
+            .or_insert(BtrfsCompressionCodecStats {
+                codec: parsed.codec,
+                disk_compressed_bytes: 0,
+                uncompressed_bytes: 0,
+                referenced_bytes: 0,
+            });
+        entry.referenced_bytes = entry
+            .referenced_bytes
+            .saturating_add(parsed.referenced_bytes);
+        if count_physical {
+            total_uncompressed = total_uncompressed.saturating_add(parsed.uncompressed_bytes);
+            total_disk = total_disk.saturating_add(parsed.disk_compressed_bytes);
+            entry.disk_compressed_bytes = entry
+                .disk_compressed_bytes
+                .saturating_add(parsed.disk_compressed_bytes);
+            entry.uncompressed_bytes = entry
+                .uncompressed_bytes
+                .saturating_add(parsed.uncompressed_bytes);
+        }
+    }
+
+    let compression_ratio = if total_uncompressed == 0 {
+        1.0
+    } else {
+        total_disk as f64 / total_uncompressed as f64
+    };
+    BtrfsCompsizeReport {
+        target_path: target_path.to_path_buf(),
+        uncompressed_bytes: total_uncompressed,
+        disk_compressed_bytes: total_disk,
+        referenced_bytes: total_referenced,
+        compression_ratio,
+        codec_breakdown: by_codec.into_values().collect(),
+        source: source.to_string(),
+    }
+}
+
+/// Parses a packed 40-byte `btrfs_qgroup_info_item` into `(rfer_bytes, excl_bytes)`.
+#[must_use]
+pub fn parse_btrfs_qgroup_info_item(bytes: &[u8]) -> Option<(u64, u64)> {
+    if bytes.len() < 40 {
+        return None;
+    }
+    let rfer = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    let excl = u64::from_le_bytes(bytes[24..32].try_into().ok()?);
+    Some((rfer, excl))
+}
+
+/// Parses a packed 40-byte `btrfs_qgroup_limit_item` into `(max_rfer_bytes, max_excl_bytes)`.
+#[must_use]
+pub fn parse_btrfs_qgroup_limit_item(bytes: &[u8]) -> Option<(Option<u64>, Option<u64>)> {
+    if bytes.len() < 40 {
+        return None;
+    }
+    let flags = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+    let max_rfer = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    let max_excl = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
+    Some((
+        ((flags & 1) != 0).then_some(max_rfer),
+        ((flags & 2) != 0).then_some(max_excl),
+    ))
+}
+
+fn parse_compsize_byte_token(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(exact) = trimmed.parse::<u64>() {
+        return Some(exact);
+    }
+    let split_idx = trimmed
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(trimmed.len());
+    let num: f64 = trimmed[..split_idx].parse().ok()?;
+    if !num.is_finite() || num < 0.0 {
+        return None;
+    }
+    let unit = trimmed[split_idx..].trim().to_ascii_lowercase();
+    let mult: f64 = match unit.as_str() {
+        "" | "b" => 1.0,
+        "k" | "kb" | "kib" => 1024.0,
+        "m" | "mb" | "mib" => 1024.0 * 1024.0,
+        "g" | "gb" | "gib" => 1024.0 * 1024.0 * 1024.0,
+        "t" | "tb" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "p" | "pb" | "pib" => 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((num * mult).round() as u64)
+}
+
+/// Parses `compsize` CLI stdout into a [`BtrfsCompsizeReport`].
+#[must_use]
+pub fn parse_compsize_output(target_path: &Path, output: &str) -> Option<BtrfsCompsizeReport> {
+    let mut seen_header = false;
+    let mut total_row: Option<(u64, u64, u64)> = None;
+    let mut codec_breakdown = Vec::new();
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("Processed ") {
+            continue;
+        }
+        if line.starts_with("Type") && line.contains("Disk Usage") {
+            seen_header = true;
+            continue;
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        let kind = cols[0];
+        if !seen_header && !kind.eq_ignore_ascii_case("TOTAL") {
+            continue;
+        }
+        let Some(disk) = parse_compsize_byte_token(cols[2]) else {
+            continue;
+        };
+        let Some(uncompressed) = parse_compsize_byte_token(cols[3]) else {
+            continue;
+        };
+        let Some(referenced) = parse_compsize_byte_token(cols[4]) else {
+            continue;
+        };
+
+        if kind.eq_ignore_ascii_case("TOTAL") {
+            total_row = Some((disk, uncompressed, referenced));
+        } else {
+            codec_breakdown.push(BtrfsCompressionCodecStats {
+                codec: kind.to_ascii_lowercase(),
+                disk_compressed_bytes: disk,
+                uncompressed_bytes: uncompressed,
+                referenced_bytes: referenced,
+            });
+        }
+    }
+
+    let (disk_compressed_bytes, uncompressed_bytes, referenced_bytes) = if let Some(t) = total_row {
+        t
+    } else if !codec_breakdown.is_empty() {
+        let disk = codec_breakdown
+            .iter()
+            .fold(0u64, |acc, c| acc.saturating_add(c.disk_compressed_bytes));
+        let uncomp = codec_breakdown
+            .iter()
+            .fold(0u64, |acc, c| acc.saturating_add(c.uncompressed_bytes));
+        let refr = codec_breakdown
+            .iter()
+            .fold(0u64, |acc, c| acc.saturating_add(c.referenced_bytes));
+        (disk, uncomp, refr)
+    } else {
+        return None;
+    };
+
+    let compression_ratio = if uncompressed_bytes == 0 {
+        1.0
+    } else {
+        disk_compressed_bytes as f64 / uncompressed_bytes as f64
+    };
+
+    Some(BtrfsCompsizeReport {
+        target_path: target_path.to_path_buf(),
+        uncompressed_bytes,
+        disk_compressed_bytes,
+        referenced_bytes,
+        compression_ratio,
+        codec_breakdown,
+        source: "cli:compsize".to_string(),
+    })
+}
+
+fn parse_qgroup_limit_token(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed == "-"
+        || trimmed == "---"
+    {
+        return None;
+    }
+    parse_compsize_byte_token(trimmed)
+}
+
+/// Parses `btrfs qgroup show -r --raw <mount>` (and `-p`/`-e` variants) output into
+/// [`BtrfsQgroupEntry`] records.
+#[must_use]
+pub fn parse_btrfs_qgroup_show_output(output: &str) -> Vec<BtrfsQgroupEntry> {
+    let mut entries = Vec::new();
+    let mut has_parent_col = false;
+    let mut has_max_cols = true;
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('-') {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("qgroupid") {
+            has_parent_col = lower.contains("parent");
+            has_max_cols = lower.contains("max");
+            continue;
+        }
+
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 3 || !cols[0].contains('/') {
+            continue;
+        }
+        let qgroupid = cols[0].to_string();
+        let Some(rfer_bytes) = parse_compsize_byte_token(cols[1]) else {
+            continue;
+        };
+        let Some(excl_bytes) = parse_compsize_byte_token(cols[2]) else {
+            continue;
+        };
+
+        let (max_rfer_bytes, max_excl_bytes, next_idx) = if has_max_cols && cols.len() >= 5 {
+            (
+                parse_qgroup_limit_token(cols[3]),
+                parse_qgroup_limit_token(cols[4]),
+                5usize,
+            )
+        } else {
+            (None, None, 3usize)
+        };
+
+        let path_idx = if has_parent_col {
+            next_idx + 1
+        } else {
+            next_idx
+        };
+        let subvolume_path = if path_idx < cols.len() {
+            let joined = cols[path_idx..].join(" ");
+            let trimmed = joined.trim();
+            if trimmed.is_empty() || trimmed == "---" || trimmed == "-" {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        } else {
+            None
+        };
+
+        entries.push(BtrfsQgroupEntry {
+            qgroupid,
+            rfer_bytes,
+            excl_bytes,
+            max_rfer_bytes,
+            max_excl_bytes,
+            subvolume_path,
+        });
+    }
+    entries
+}
+
+#[cfg(target_os = "linux")]
+mod linux_btrfs_ioctl {
+    use std::collections::{BTreeMap, HashSet};
+    use std::ffi::{c_int, c_ulong};
+    use std::fs::File;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    use super::{
+        BtrfsCompressionCodecStats, BtrfsCompsizeReport, BtrfsQgroupEntry, format_btrfs_qgroupid,
+        parse_btrfs_file_extent_with_bytenr, parse_btrfs_qgroup_info_item,
+        parse_btrfs_qgroup_limit_item,
+    };
+
+    #[cfg(target_env = "musl")]
+    type IoctlRequest = c_int;
+    #[cfg(not(target_env = "musl"))]
+    type IoctlRequest = c_ulong;
+
+    #[cfg(target_env = "musl")]
+    pub(super) const BTRFS_IOC_TREE_SEARCH: IoctlRequest = 0xD000_9411u32 as c_int;
+    #[cfg(not(target_env = "musl"))]
+    pub(super) const BTRFS_IOC_TREE_SEARCH: IoctlRequest = 0xD000_9411 as c_ulong;
+
+    #[cfg(target_env = "musl")]
+    pub(super) const BTRFS_IOC_INO_LOOKUP: IoctlRequest = 0xD000_9412u32 as c_int;
+    #[cfg(not(target_env = "musl"))]
+    pub(super) const BTRFS_IOC_INO_LOOKUP: IoctlRequest = 0xD000_9412 as c_ulong;
+
+    #[cfg(target_env = "musl")]
+    const FS_IOC_FIEMAP: IoctlRequest = 0xC020_660Bu32 as c_int;
+    #[cfg(not(target_env = "musl"))]
+    const FS_IOC_FIEMAP: IoctlRequest = 0xC020_660B as c_ulong;
+
+    const BTRFS_QUOTA_TREE_OBJECTID: u64 = 8;
+    const BTRFS_FIRST_FREE_OBJECTID: u64 = 256;
+    const BTRFS_EXTENT_DATA_KEY: u32 = 108;
+    const BTRFS_QGROUP_INFO_KEY: u32 = 242;
+    const BTRFS_QGROUP_LIMIT_KEY: u32 = 244;
+    const FIEMAP_EXTENT_ENCODED: u32 = 0x0000_0008;
+    const BTRFS_SEARCH_ARGS_BUFSIZE: usize = 4096 - 104;
+    const BTRFS_INO_LOOKUP_PATH_MAX: usize = 4080;
+
+    unsafe extern "C" {
+        fn ioctl(fd: c_int, request: IoctlRequest, ...) -> c_int;
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct BtrfsIoctlSearchKey {
+        tree_id: u64,
+        min_objectid: u64,
+        max_objectid: u64,
+        min_offset: u64,
+        max_offset: u64,
+        min_transid: u64,
+        max_transid: u64,
+        min_type: u32,
+        max_type: u32,
+        nr_items: u32,
+        unused: u32,
+        unused1: u64,
+        unused2: u64,
+        unused3: u64,
+        unused4: u64,
+    }
+
+    #[repr(C)]
+    pub(super) struct BtrfsIoctlSearchArgs {
+        key: BtrfsIoctlSearchKey,
+        buf: [u8; BTRFS_SEARCH_ARGS_BUFSIZE],
+    }
+
+    #[repr(C)]
+    pub(super) struct BtrfsIoctlInoLookupArgs {
+        treeid: u64,
+        objectid: u64,
+        name: [u8; BTRFS_INO_LOOKUP_PATH_MAX],
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct FiemapExtent {
+        fe_logical: u64,
+        fe_physical: u64,
+        fe_length: u64,
+        fe_reserved64: [u64; 2],
+        fe_flags: u32,
+        fe_reserved: [u32; 3],
+    }
+
+    #[repr(C)]
+    struct FiemapBatch {
+        fm_start: u64,
+        fm_length: u64,
+        fm_flags: u32,
+        fm_mapped_extents: u32,
+        fm_extent_count: u32,
+        fm_reserved: u32,
+        extents: [FiemapExtent; 64],
+    }
+
+    fn is_btrfs_filesystem(path: &Path) -> bool {
+        nix::sys::statfs::statfs(path)
+            .is_ok_and(|st| st.filesystem_type() == nix::sys::statfs::BTRFS_SUPER_MAGIC)
+    }
+
+    fn resolve_subvol_tree_id(file: &File) -> Option<u64> {
+        let mut args = BtrfsIoctlInoLookupArgs {
+            treeid: 0,
+            objectid: BTRFS_FIRST_FREE_OBJECTID,
+            name: [0u8; BTRFS_INO_LOOKUP_PATH_MAX],
+        };
+        // SAFETY: `file` is a valid open fd and `args` matches `struct btrfs_ioctl_ino_lookup_args` (4096 bytes).
+        let rc = unsafe { ioctl(file.as_raw_fd(), BTRFS_IOC_INO_LOOKUP, &mut args) };
+        if rc == 0 && args.treeid > 0 {
+            Some(args.treeid)
+        } else {
+            None
+        }
+    }
+
+    fn read_search_header(buf: &[u8], off: usize) -> Option<(u64, u64, u32, usize)> {
+        let hdr = buf.get(off..off + 32)?;
+        let objectid = u64::from_le_bytes(hdr[8..16].try_into().ok()?);
+        let offset = u64::from_le_bytes(hdr[16..24].try_into().ok()?);
+        let item_type = u32::from_le_bytes(hdr[24..28].try_into().ok()?);
+        let len = u32::from_le_bytes(hdr[28..32].try_into().ok()?) as usize;
+        Some((objectid, offset, item_type, len))
+    }
+
+    pub(super) fn tree_search_file_extents(path: &Path) -> Option<BtrfsCompsizeReport> {
+        if !is_btrfs_filesystem(path) {
+            return None;
+        }
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let file = File::open(path).ok()?;
+        let tree_id = resolve_subvol_tree_id(&file)?;
+
+        let mut min_offset = 0u64;
+        let mut by_codec: BTreeMap<String, BtrfsCompressionCodecStats> = BTreeMap::new();
+        let mut seen_bytenr: HashSet<u64> = HashSet::new();
+        let mut total_uncompressed = 0u64;
+        let mut total_disk = 0u64;
+        let mut total_referenced = 0u64;
+
+        for _ in 0..512 {
+            let mut args = BtrfsIoctlSearchArgs {
+                key: BtrfsIoctlSearchKey {
+                    tree_id,
+                    min_objectid: meta.ino(),
+                    max_objectid: meta.ino(),
+                    min_offset,
+                    max_offset: u64::MAX,
+                    min_transid: 0,
+                    max_transid: u64::MAX,
+                    min_type: BTRFS_EXTENT_DATA_KEY,
+                    max_type: BTRFS_EXTENT_DATA_KEY,
+                    nr_items: 256,
+                    unused: 0,
+                    unused1: 0,
+                    unused2: 0,
+                    unused3: 0,
+                    unused4: 0,
+                },
+                buf: [0u8; BTRFS_SEARCH_ARGS_BUFSIZE],
+            };
+            // SAFETY: `file` is an open fd and `args` matches `struct btrfs_ioctl_search_args` (4096 bytes).
+            let rc = unsafe { ioctl(file.as_raw_fd(), BTRFS_IOC_TREE_SEARCH, &mut args) };
+            if rc != 0 {
+                return None;
+            }
+            let count = args.key.nr_items as usize;
+            if count == 0 {
+                break;
+            }
+            let mut pos = 0usize;
+            let mut last_offset = min_offset;
+            for _ in 0..count {
+                let Some((_obj, off, item_type, len)) = read_search_header(&args.buf, pos) else {
+                    break;
+                };
+                let item_start = pos + 32;
+                let Some(item_end) = item_start.checked_add(len) else {
+                    break;
+                };
+                if item_end > args.buf.len() {
+                    break;
+                }
+                if item_type == BTRFS_EXTENT_DATA_KEY
+                    && let Some((bytenr_opt, parsed)) =
+                        parse_btrfs_file_extent_with_bytenr(&args.buf[item_start..item_end])
+                {
+                    let count_physical = bytenr_opt.is_none_or(|b| seen_bytenr.insert(b));
+                    total_referenced = total_referenced.saturating_add(parsed.referenced_bytes);
+                    let entry = by_codec.entry(parsed.codec.clone()).or_insert(
+                        BtrfsCompressionCodecStats {
+                            codec: parsed.codec,
+                            disk_compressed_bytes: 0,
+                            uncompressed_bytes: 0,
+                            referenced_bytes: 0,
+                        },
+                    );
+                    entry.referenced_bytes = entry
+                        .referenced_bytes
+                        .saturating_add(parsed.referenced_bytes);
+                    if count_physical {
+                        total_uncompressed =
+                            total_uncompressed.saturating_add(parsed.uncompressed_bytes);
+                        total_disk = total_disk.saturating_add(parsed.disk_compressed_bytes);
+                        entry.disk_compressed_bytes = entry
+                            .disk_compressed_bytes
+                            .saturating_add(parsed.disk_compressed_bytes);
+                        entry.uncompressed_bytes = entry
+                            .uncompressed_bytes
+                            .saturating_add(parsed.uncompressed_bytes);
+                    }
+                }
+                last_offset = off;
+                pos = item_end;
+            }
+            if last_offset == u64::MAX {
+                break;
+            }
+            min_offset = last_offset.saturating_add(1);
+        }
+
+        let compression_ratio = if total_uncompressed == 0 {
+            1.0
+        } else {
+            total_disk as f64 / total_uncompressed as f64
+        };
+        Some(BtrfsCompsizeReport {
+            target_path: path.to_path_buf(),
+            uncompressed_bytes: total_uncompressed,
+            disk_compressed_bytes: total_disk,
+            referenced_bytes: total_referenced,
+            compression_ratio,
+            codec_breakdown: by_codec.into_values().collect(),
+            source: "ioctl:btrfs-tree-search+fiemap".to_string(),
+        })
+    }
+
+    pub(super) fn fiemap_fallback_report(path: &Path) -> Option<BtrfsCompsizeReport> {
+        if !is_btrfs_filesystem(path) {
+            return None;
+        }
+        let mut files = Vec::new();
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if meta.is_file() {
+            files.push(path.to_path_buf());
+        } else if meta.is_dir() {
+            for entry in jwalk::WalkDir::new(path).max_depth(8).into_iter().flatten() {
+                if entry.file_type().is_file() {
+                    files.push(entry.path());
+                    if files.len() >= 4096 {
+                        break;
+                    }
+                }
+            }
+        } else {
+            return None;
+        }
+
+        let mut uncompressed_bytes = 0u64;
+        let mut encoded_uncompressed = 0u64;
+        let mut plain_uncompressed = 0u64;
+
+        for file_path in files {
+            let Ok(f) = File::open(&file_path) else {
+                continue;
+            };
+            let Ok(m) = f.metadata() else {
+                continue;
+            };
+            let file_len = m.len();
+            uncompressed_bytes = uncompressed_bytes.saturating_add(file_len);
+
+            let mut fiemap = FiemapBatch {
+                fm_start: 0,
+                fm_length: u64::MAX,
+                fm_flags: 0,
+                fm_mapped_extents: 0,
+                fm_extent_count: 64,
+                fm_reserved: 0,
+                extents: [FiemapExtent::default(); 64],
+            };
+            // SAFETY: `f` is an open file descriptor and `fiemap` matches `struct fiemap` with `fm_extent_count = 64`.
+            let rc = unsafe { ioctl(f.as_raw_fd(), FS_IOC_FIEMAP, &mut fiemap) };
+            let mut has_encoded = false;
+            if rc == 0 {
+                let count = (fiemap.fm_mapped_extents as usize).min(64);
+                for ext in &fiemap.extents[..count] {
+                    if (ext.fe_flags & FIEMAP_EXTENT_ENCODED) != 0 {
+                        has_encoded = true;
+                        break;
+                    }
+                }
+            }
+            if has_encoded {
+                encoded_uncompressed = encoded_uncompressed.saturating_add(file_len);
+            } else {
+                plain_uncompressed = plain_uncompressed.saturating_add(file_len);
+            }
+        }
+
+        let mut codec_breakdown = Vec::new();
+        if plain_uncompressed > 0 {
+            codec_breakdown.push(BtrfsCompressionCodecStats {
+                codec: "none".to_string(),
+                disk_compressed_bytes: 0,
+                uncompressed_bytes: plain_uncompressed,
+                referenced_bytes: plain_uncompressed,
+            });
+        }
+        if encoded_uncompressed > 0 {
+            codec_breakdown.push(BtrfsCompressionCodecStats {
+                codec: "compressed".to_string(),
+                disk_compressed_bytes: 0,
+                uncompressed_bytes: encoded_uncompressed,
+                referenced_bytes: encoded_uncompressed,
+            });
+        }
+
+        Some(BtrfsCompsizeReport {
+            target_path: path.to_path_buf(),
+            uncompressed_bytes,
+            disk_compressed_bytes: 0,
+            referenced_bytes: uncompressed_bytes,
+            compression_ratio: 0.0,
+            codec_breakdown,
+            source: "ioctl:fiemap:disk_compressed_bytes_unavailable".to_string(),
+        })
+    }
+
+    fn tree_search_qgroup_key_type(
+        dir: &File,
+        key_type: u32,
+        map: &mut BTreeMap<u64, BtrfsQgroupEntry>,
+    ) -> Option<()> {
+        let mut min_offset = 0u64;
+        for _ in 0..128 {
+            let mut args = BtrfsIoctlSearchArgs {
+                key: BtrfsIoctlSearchKey {
+                    tree_id: BTRFS_QUOTA_TREE_OBJECTID,
+                    min_objectid: 0,
+                    max_objectid: 0,
+                    min_offset,
+                    max_offset: u64::MAX,
+                    min_transid: 0,
+                    max_transid: u64::MAX,
+                    min_type: key_type,
+                    max_type: key_type,
+                    nr_items: 256,
+                    unused: 0,
+                    unused1: 0,
+                    unused2: 0,
+                    unused3: 0,
+                    unused4: 0,
+                },
+                buf: [0u8; BTRFS_SEARCH_ARGS_BUFSIZE],
+            };
+            // SAFETY: `dir` is an open fd and `args` matches `struct btrfs_ioctl_search_args`.
+            let rc = unsafe { ioctl(dir.as_raw_fd(), BTRFS_IOC_TREE_SEARCH, &mut args) };
+            if rc != 0 {
+                return None;
+            }
+            let count = args.key.nr_items as usize;
+            if count == 0 {
+                break;
+            }
+            let mut pos = 0usize;
+            let mut last_offset = min_offset;
+            for _ in 0..count {
+                let Some((_obj, off, item_type, len)) = read_search_header(&args.buf, pos) else {
+                    break;
+                };
+                let item_start = pos + 32;
+                let Some(item_end) = item_start.checked_add(len) else {
+                    break;
+                };
+                if item_end > args.buf.len() {
+                    break;
+                }
+                let payload = &args.buf[item_start..item_end];
+                if item_type == BTRFS_QGROUP_INFO_KEY
+                    && let Some((rfer, excl)) = parse_btrfs_qgroup_info_item(payload)
+                {
+                    let entry = map.entry(off).or_insert_with(|| BtrfsQgroupEntry {
+                        qgroupid: format_btrfs_qgroupid(off),
+                        rfer_bytes: 0,
+                        excl_bytes: 0,
+                        max_rfer_bytes: None,
+                        max_excl_bytes: None,
+                        subvolume_path: None,
+                    });
+                    entry.rfer_bytes = rfer;
+                    entry.excl_bytes = excl;
+                } else if item_type == BTRFS_QGROUP_LIMIT_KEY
+                    && let Some((max_rfer, max_excl)) = parse_btrfs_qgroup_limit_item(payload)
+                {
+                    let entry = map.entry(off).or_insert_with(|| BtrfsQgroupEntry {
+                        qgroupid: format_btrfs_qgroupid(off),
+                        rfer_bytes: 0,
+                        excl_bytes: 0,
+                        max_rfer_bytes: None,
+                        max_excl_bytes: None,
+                        subvolume_path: None,
+                    });
+                    entry.max_rfer_bytes = max_rfer;
+                    entry.max_excl_bytes = max_excl;
+                }
+                last_offset = off;
+                pos = item_end;
+            }
+            if last_offset == u64::MAX {
+                break;
+            }
+            min_offset = last_offset.saturating_add(1);
+        }
+        Some(())
+    }
+
+    pub(super) fn tree_search_qgroups(mount_point: &Path) -> Option<Vec<BtrfsQgroupEntry>> {
+        let dir = File::open(mount_point).ok()?;
+        let mut map: BTreeMap<u64, BtrfsQgroupEntry> = BTreeMap::new();
+        tree_search_qgroup_key_type(&dir, BTRFS_QGROUP_INFO_KEY, &mut map)?;
+        tree_search_qgroup_key_type(&dir, BTRFS_QGROUP_LIMIT_KEY, &mut map)?;
+        Some(map.into_values().collect())
+    }
+}
+
+/// Probes Btrfs compression efficiency (`compsize`) for `path` via `BTRFS_IOC_TREE_SEARCH`,
+/// `compsize` CLI fallback, and unprivileged `FS_IOC_FIEMAP` fallback.
+#[must_use]
+pub fn probe_btrfs_compsize(path: &Path) -> Option<BtrfsCompsizeReport> {
+    #[cfg(target_os = "linux")]
+    {
+        if !path.exists() {
+            return None;
+        }
+        if effective_uid_is_root()
+            && let Some(report) = linux_btrfs_ioctl::tree_search_file_extents(path)
+        {
+            return Some(report);
+        }
+        if broomie_platform::find_executable_in_enriched_path("compsize").is_some()
+            && let Some(p_str) = path.to_str()
+            && let Some((Some(0), stdout, _)) = run_bounded_linux_probe("compsize", &["--", p_str])
+            && let Some(parsed) = parse_compsize_output(path, &stdout)
+        {
+            return Some(parsed);
+        }
+        linux_btrfs_ioctl::fiemap_fallback_report(path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Probes Btrfs quota groups (`qgroup`) on `mount_point` via `btrfs qgroup show -r --raw` or
+/// `BTRFS_IOC_TREE_SEARCH` with graceful unprivileged fallback (returns `Vec::new()`).
+#[must_use]
+pub fn probe_btrfs_qgroups(mount_point: &Path) -> Vec<BtrfsQgroupEntry> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(mp_str) = mount_point.to_str()
+            && let Some((Some(0), stdout, _)) =
+                run_bounded_linux_probe("btrfs", &["qgroup", "show", "-r", "--raw", "--", mp_str])
+        {
+            let parsed = parse_btrfs_qgroup_show_output(&stdout);
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+        if effective_uid_is_root()
+            && let Some(entries) = linux_btrfs_ioctl::tree_search_qgroups(mount_point)
+        {
+            return entries;
+        }
+        Vec::new()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = mount_point;
+        Vec::new()
     }
 }
 
@@ -1253,7 +2181,7 @@ pub fn probe_btrfs_resize_slack(
         let resolved_fs_bytes = fs_device_bytes.or_else(|| {
             let mp_str = mount_point.to_str()?;
             let (code, stdout, _) =
-                run_bounded_linux_probe("btrfs", &["filesystem", "usage", "-b", mp_str])?;
+                run_bounded_linux_probe("btrfs", &["filesystem", "usage", "-b", "--", mp_str])?;
             if code != Some(0) {
                 return None;
             }
@@ -1281,4 +2209,142 @@ pub fn collect_live_btrfs_hidden_space_insights() -> Vec<HiddenSpaceInsight> {
         .as_ref()
         .map(collect_btrfs_hidden_space_insights_from_audit)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_compsize_output_parses_total_and_codecs() {
+        let sample = "\
+Processed 123 files, 456 regular extents (789 refs), 12 inline.
+Type       Perc     Disk Usage   Uncompressed Referenced  
+TOTAL       45%       900M         2.0G         2.5G       
+none       100%       100M         100M         120M       
+zstd        40%       800M         1.9G         2.3G       
+";
+        let report = parse_compsize_output(Path::new("/mnt/btrfs"), sample).unwrap();
+        assert_eq!(report.source, "cli:compsize");
+        assert_eq!(report.disk_compressed_bytes, 900 * MIB);
+        assert_eq!(report.uncompressed_bytes, 2 * GIB);
+        assert_eq!(report.referenced_bytes, (2.5 * GIB as f64).round() as u64);
+        assert!(
+            (report.compression_ratio - (900.0 * MIB as f64 / (2.0 * GIB as f64))).abs() < 1e-6
+        );
+        assert_eq!(report.codec_breakdown.len(), 2);
+        assert_eq!(report.codec_breakdown[0].codec, "none");
+        assert_eq!(report.codec_breakdown[1].codec, "zstd");
+    }
+
+    #[test]
+    fn parse_btrfs_qgroup_show_output_parses_limits_and_subvol_paths() {
+        let sample = "\
+Qgroupid    Referenced    Exclusive   Max referenced  Max exclusive Path 
+--------    ----------    ---------   --------------  ------------- ---- 
+0/5              16384        16384             none           none <toplevel>
+0/256       1073741824    536870912       2147483648           none @
+0/257       2147483648    134217728             none     1073741824 @home
+1/0         3221225472    671088640             none           none ---
+";
+        let entries = parse_btrfs_qgroup_show_output(sample);
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].qgroupid, "0/5");
+        assert_eq!(entries[0].rfer_bytes, 16384);
+        assert_eq!(entries[0].max_rfer_bytes, None);
+        assert_eq!(entries[0].subvolume_path.as_deref(), Some("<toplevel>"));
+
+        assert_eq!(entries[1].qgroupid, "0/256");
+        assert_eq!(entries[1].max_rfer_bytes, Some(2_147_483_648));
+        assert_eq!(entries[1].max_excl_bytes, None);
+        assert_eq!(entries[1].subvolume_path.as_deref(), Some("@"));
+
+        assert_eq!(entries[2].qgroupid, "0/257");
+        assert_eq!(entries[2].max_excl_bytes, Some(1_073_741_824));
+        assert_eq!(entries[2].subvolume_path.as_deref(), Some("@home"));
+
+        assert_eq!(entries[3].qgroupid, "1/0");
+        assert_eq!(entries[3].subvolume_path, None);
+    }
+
+    #[test]
+    fn binary_btrfs_extent_and_qgroup_item_parsers() {
+        // Synthetic 53-byte regular zstd extent: ram=131072, compression=3 (zstd), type=1 (REG),
+        // disk_bytenr=1048576, disk_num_bytes=32768, offset=0, num_bytes=131072.
+        let mut ext = vec![0u8; 53];
+        ext[8..16].copy_from_slice(&131_072u64.to_le_bytes());
+        ext[16] = 3; // zstd
+        ext[20] = 1; // REG
+        ext[21..29].copy_from_slice(&1_048_576u64.to_le_bytes());
+        ext[29..37].copy_from_slice(&32_768u64.to_le_bytes());
+        ext[45..53].copy_from_slice(&131_072u64.to_le_bytes());
+
+        let parsed = parse_btrfs_file_extent_item(&ext).unwrap();
+        assert_eq!(parsed.codec, "zstd");
+        assert_eq!(parsed.uncompressed_bytes, 131_072);
+        assert_eq!(parsed.disk_compressed_bytes, 32_768);
+        assert_eq!(parsed.referenced_bytes, 131_072);
+
+        // Synthetic 40-byte qgroup info + limit items.
+        assert_eq!(format_btrfs_qgroupid((1u64 << 48) | 256), "1/256");
+        let mut info = vec![0u8; 40];
+        info[8..16].copy_from_slice(&4096u64.to_le_bytes());
+        info[24..32].copy_from_slice(&2048u64.to_le_bytes());
+        assert_eq!(parse_btrfs_qgroup_info_item(&info), Some((4096, 2048)));
+
+        let mut limit = vec![0u8; 40];
+        limit[0..8].copy_from_slice(&1u64.to_le_bytes()); // MAX_RFER set
+        limit[8..16].copy_from_slice(&8192u64.to_le_bytes());
+        assert_eq!(
+            parse_btrfs_qgroup_limit_item(&limit),
+            Some((Some(8192), None))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_ioctl_constants_and_unprivileged_qgroup_fallback() {
+        assert_eq!(linux_btrfs_ioctl::BTRFS_IOC_TREE_SEARCH, 0xD000_9411);
+        assert_eq!(linux_btrfs_ioctl::BTRFS_IOC_INO_LOOKUP, 0xD000_9412);
+        assert_eq!(
+            std::mem::size_of::<linux_btrfs_ioctl::BtrfsIoctlSearchArgs>(),
+            4096
+        );
+        assert_eq!(
+            std::mem::size_of::<linux_btrfs_ioctl::BtrfsIoctlInoLookupArgs>(),
+            4096
+        );
+        // Must never panic or fail on non-btrfs / unprivileged paths.
+        let q = probe_btrfs_qgroups(Path::new("/nonexistent_btrfs_mount"));
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn btrfs_extent_aggregation_dedups_shared_bytenr_and_fixes_uncompressed_ratio() {
+        // Two extents referencing the same physical disk_bytenr=0x20_0000 (shared clone),
+        // uncompressed (compression=0) with ram_bytes=131072, num_bytes=32768 (partially overwritten).
+        let mk_ext = |ram: u64, comp: u8, bytenr: u64, disk_num: u64, num: u64| {
+            let mut ext = vec![0u8; 53];
+            ext[8..16].copy_from_slice(&ram.to_le_bytes());
+            ext[16] = comp;
+            ext[20] = 1; // REG
+            ext[21..29].copy_from_slice(&bytenr.to_le_bytes());
+            ext[29..37].copy_from_slice(&disk_num.to_le_bytes());
+            ext[45..53].copy_from_slice(&num.to_le_bytes());
+            ext
+        };
+        let e1 = mk_ext(131_072, 0, 0x20_0000, 131_072, 32_768);
+        let e2 = mk_ext(131_072, 0, 0x20_0000, 131_072, 32_768);
+        let rep = aggregate_btrfs_file_extents(
+            Path::new("/tmp/clone"),
+            [e1.as_slice(), e2.as_slice()],
+            "test",
+        );
+        // Physical disk_compressed_bytes must be counted once; uncompressed == 1.0x ratio for none codec.
+        assert_eq!(rep.disk_compressed_bytes, 32_768);
+        assert_eq!(rep.uncompressed_bytes, 32_768);
+        assert_eq!(rep.referenced_bytes, 65_536);
+        assert!((rep.compression_ratio - 1.0).abs() < 1e-6);
+    }
 }

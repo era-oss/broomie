@@ -4,15 +4,22 @@ description = "Continue.dev logs/caches and VS Code / Cursor AI extension caches
 category = "AiAgent"
 risk = "Safe"
 os = ["linux", "macos", "windows"]
-process_names = ["continue", "continue-cli", "cline", "roo", "kilocode"]
 
 [[targets]]
-label = "Continue.dev & AI Extension Caches & Logs"
+label = "Continue.dev Caches & Logs"
 paths = [
   "~/.continue/logs",
   "~/.continue/.temp",
   "$XDG_CACHE_HOME/continue",
   "~/.cache/continue",
+]
+risk = "Safe"
+process_names = ["continue", "continue-cli"]
+notes = "Preserves ~/.continue/config.yaml, ~/.continue/index/index.sqlite, and task checkpoints"
+
+[[targets]]
+label = "VS Code / Cursor AI Extension Caches"
+paths = [
   "$XDG_CONFIG_HOME/Code/User/globalStorage/saoudrizwan.claude-dev/cache",
   "$XDG_CONFIG_HOME/Code/User/globalStorage/rooveterinaryinc.roo-cline/cache",
   "$XDG_CONFIG_HOME/Code/User/globalStorage/kilocode.kilo-code/cache",
@@ -27,4 +34,16 @@ paths = [
   "%APPDATA%/Code/User/globalStorage/kilocode.kilo-code/cache",
 ]
 risk = "Safe"
-notes = "Preserves ~/.continue/config.yaml, ~/.continue/index/index.sqlite, and task checkpoints"
+process_names = [
+  "code",
+  "code-oss",
+  "Code",
+  "Code.exe",
+  "cursor",
+  "Cursor",
+  "Cursor.exe",
+  "cline",
+  "roo",
+  "kilocode",
+]
+notes = "Preserves extension task checkpoints and state databases"

@@ -1,0 +1,724 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+
+use broomie_analyzer::{BasketItem, FileVisualCategory};
+use broomie_platform::StandardPaths;
+use broomie_storage::SignedCleanupProposalRecord;
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
+
+use crate::config::DeletionMode;
+use crate::error::BroomieError;
+use crate::plan::{CleanupPlan, verify_cleanup_plan};
+use crate::safety::{BasketItemRiskReport, SafetyGuard};
+
+/// Current schema version for signed cleanup proposals (`broomie://plan/<hash>`).
+pub const SIGNED_PROPOSAL_VERSION: u32 = 1;
+
+/// Filename inside `StandardPaths::data_dir` holding the 32-byte device signing key.
+pub const PROPOSAL_KEY_FILENAME: &str = "proposal.key";
+
+/// Default proposal validity TTL (1 hour).
+pub const PROPOSAL_DEFAULT_TTL_SECS: i64 = 3600;
+
+/// Canonical URI prefix for signed cleanup proposal handoffs.
+pub const PROPOSAL_URI_PREFIX: &str = "broomie://plan/";
+
+/// Signature tag when authenticated with the local 32-byte device key (`blake3::keyed_hash`).
+pub const SIGNATURE_KIND_BLAKE3_KEYED_DEVICE: &str = "blake3_keyed_device";
+
+/// Signature tag emitted in read-only mode when `proposal.key` does not exist yet.
+pub const SIGNATURE_KIND_UNSIGNED_NO_KEY: &str = "unsigned_no_device_key";
+
+const DEVICE_KEY_LEN: usize = 32;
+
+/// Canonical payload hashed (`blake3::hash`) and keyed-MAC signed (`blake3::keyed_hash`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanonicalProposalPayload {
+    pub version: u32,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub source_tool: String,
+    pub summary: String,
+    pub deletion_mode: DeletionMode,
+    pub plan_sha256: String,
+    pub plan: CleanupPlan,
+}
+
+/// Signed cleanup proposal artifact exchanged between read-only MCP/CLI/GUI/TUI surfaces.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedCleanupProposal {
+    pub version: u32,
+    pub proposal_hash: String,
+    pub uri: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub source_tool: String,
+    pub summary: String,
+    pub deletion_mode: DeletionMode,
+    pub plan: CleanupPlan,
+    pub signature_mac_hex: String,
+    pub signature_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_hint: Option<String>,
+}
+
+/// Deterministic verification verdict for a [`SignedCleanupProposal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalVerifyStatus {
+    /// Integrity, expiry, and `blake3::keyed_hash` MAC verified against local `proposal.key`.
+    Verified,
+    /// Proposal integrity and expiry are valid, `proposal.key` is absent, and MAC is empty.
+    /// Never trusted as cryptographically signed; requires explicit human confirmation.
+    UnsignedNoDeviceKey,
+    /// Keyed MAC verification failed, or a non-empty / mismatched signature could not be verified.
+    SignatureMismatch,
+    /// `plan_sha256`, `proposal_hash`, or `uri` failed canonical integrity checks.
+    HashMismatch,
+    /// Proposal TTL has expired.
+    Expired,
+}
+
+/// Detailed verification & `SafetyGuard` inspection result for human review before execution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifiedProposalInspection {
+    pub proposal: SignedCleanupProposal,
+    pub status: ProposalVerifyStatus,
+    pub mac_verified: bool,
+    pub expired: bool,
+    pub hard_blocked_count: usize,
+    pub nested_marker_count: usize,
+    pub item_risks: Vec<BasketItemRiskReport>,
+    pub warnings: Vec<String>,
+    pub can_apply: bool,
+}
+
+/// Constant-time byte slice comparison preventing timing side-channels on MAC checks.
+pub fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&lhs, &rhs) in a.iter().zip(b.iter()) {
+        diff |= lhs ^ rhs;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Returns the canonical path to `proposal.key` inside `paths.data_dir`.
+pub fn proposal_device_key_path(paths: &StandardPaths) -> PathBuf {
+    paths.data_dir.join(PROPOSAL_KEY_FILENAME)
+}
+
+/// Strips an optional `broomie://plan/` prefix and trims whitespace.
+pub fn normalize_proposal_hash(uri_or_hash: &str) -> String {
+    let trimmed = uri_or_hash.trim();
+    trimmed
+        .strip_prefix(PROPOSAL_URI_PREFIX)
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase()
+}
+
+/// Generates 32 cryptographically random bytes from the OS CSPRNG.
+fn generate_random_device_key() -> Result<Zeroizing<[u8; DEVICE_KEY_LEN]>, BroomieError> {
+    let mut key = Zeroizing::new([0u8; DEVICE_KEY_LEN]);
+    #[cfg(unix)]
+    {
+        let mut urandom = File::open("/dev/urandom").map_err(|err| {
+            BroomieError::Other(format!(
+                "failed to open /dev/urandom for proposal key generation: {err}"
+            ))
+        })?;
+        urandom.read_exact(&mut *key).map_err(|err| {
+            BroomieError::Other(format!(
+                "failed to read random bytes from /dev/urandom: {err}"
+            ))
+        })?;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Security::Cryptography::{
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+        };
+        let buf_len = u32::try_from(key.len()).unwrap_or(32);
+        // SAFETY: `key` points to a valid writable 32-byte buffer, and passing a null algorithm
+        // handle with `BCRYPT_USE_SYSTEM_PREFERRED_RNG` uses the OS system CSPRNG.
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                key.as_mut_ptr(),
+                buf_len,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status != 0 {
+            return Err(BroomieError::Other(format!(
+                "BCryptGenRandom failed with NTSTATUS 0x{status:08x}"
+            )));
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        return Err(BroomieError::Other(
+            "OS CSPRNG is unsupported on this platform for proposal.key generation".to_string(),
+        ));
+    }
+    Ok(key)
+}
+
+fn read_device_key_nofollow(
+    key_path: &Path,
+) -> Result<Option<Zeroizing<[u8; DEVICE_KEY_LEN]>>, BroomieError> {
+    let meta = match fs::symlink_metadata(key_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(BroomieError::Other(format!(
+                "failed to stat proposal key {}: {err}",
+                key_path.display()
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(BroomieError::Other(format!(
+            "refusing symlinked proposal key {}",
+            key_path.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Err(BroomieError::Other(format!(
+            "proposal key {} is not a regular file",
+            key_path.display()
+        )));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
+    }
+
+    let file = match opts.open(key_path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(BroomieError::Other(format!(
+                "failed to open proposal key {}: {err}",
+                key_path.display()
+            )));
+        }
+    };
+    let fd_meta = file.metadata().map_err(|err| {
+        BroomieError::Other(format!(
+            "failed to inspect opened proposal key {}: {err}",
+            key_path.display()
+        ))
+    })?;
+    if !fd_meta.is_file() {
+        return Err(BroomieError::Other(format!(
+            "proposal key {} is not a regular file",
+            key_path.display()
+        )));
+    }
+
+    let mut raw = Zeroizing::new(Vec::with_capacity(DEVICE_KEY_LEN));
+    file.take((DEVICE_KEY_LEN as u64) + 1)
+        .read_to_end(&mut raw)
+        .map_err(|err| {
+            BroomieError::Other(format!(
+                "failed to read proposal key {}: {err}",
+                key_path.display()
+            ))
+        })?;
+    if raw.len() != DEVICE_KEY_LEN {
+        return Err(BroomieError::Other(format!(
+            "corrupted proposal key {} (expected {} bytes, found {})",
+            key_path.display(),
+            DEVICE_KEY_LEN,
+            raw.len()
+        )));
+    }
+    let mut out = Zeroizing::new([0u8; DEVICE_KEY_LEN]);
+    out.copy_from_slice(&raw);
+    Ok(Some(out))
+}
+
+fn read_existing_key_file(
+    key_path: &Path,
+) -> Result<Zeroizing<[u8; DEVICE_KEY_LEN]>, BroomieError> {
+    read_device_key_nofollow(key_path)?.ok_or_else(|| {
+        BroomieError::Other(format!(
+            "failed to open proposal key {}: not found",
+            key_path.display()
+        ))
+    })
+}
+
+/// Ensures `paths.data_dir/proposal.key` exists on writable startup (`0o600` on Unix).
+///
+/// **Must ONLY be called by writable backends**, never from `new_read_only*()` (`broomie-mcp`).
+pub fn ensure_proposal_device_key(
+    paths: &StandardPaths,
+) -> Result<Zeroizing<[u8; DEVICE_KEY_LEN]>, BroomieError> {
+    fs::create_dir_all(&paths.data_dir).map_err(|err| {
+        BroomieError::Other(format!(
+            "failed to create data_dir {} for proposal.key: {err}",
+            paths.data_dir.display()
+        ))
+    })?;
+
+    let key_path = proposal_device_key_path(paths);
+    match fs::symlink_metadata(&key_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(BroomieError::Other(format!(
+                    "refusing symlinked proposal key {}",
+                    key_path.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Err(BroomieError::Other(format!(
+                    "proposal key {} is not a regular file",
+                    key_path.display()
+                )));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if (meta.permissions().mode() & 0o777) != 0o600 {
+                    drop(fs::set_permissions(
+                        &key_path,
+                        fs::Permissions::from_mode(0o600),
+                    ));
+                }
+            }
+            return read_existing_key_file(&key_path);
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(BroomieError::Other(format!(
+                "failed to stat proposal key {}: {err}",
+                key_path.display()
+            )));
+        }
+    }
+
+    let generated = generate_random_device_key()?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
+    }
+
+    match opts.open(&key_path) {
+        Ok(mut file) => {
+            file.write_all(&*generated).map_err(|err| {
+                BroomieError::Other(format!(
+                    "failed to write proposal key {}: {err}",
+                    key_path.display()
+                ))
+            })?;
+            file.sync_all().map_err(|err| {
+                BroomieError::Other(format!(
+                    "failed to fsync proposal key {}: {err}",
+                    key_path.display()
+                ))
+            })?;
+            Ok(generated)
+        }
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => read_existing_key_file(&key_path),
+        Err(err) => Err(BroomieError::Other(format!(
+            "failed to create proposal key {}: {err}",
+            key_path.display()
+        ))),
+    }
+}
+
+/// Loads `paths.data_dir/proposal.key` without ever creating directories or files.
+///
+/// Returns `Ok(None)` when absent (normal in read-only mode before first writable launch).
+pub fn load_proposal_device_key(
+    paths: &StandardPaths,
+) -> Result<Option<Zeroizing<[u8; DEVICE_KEY_LEN]>>, BroomieError> {
+    let key_path = proposal_device_key_path(paths);
+    read_device_key_nofollow(&key_path)
+}
+
+fn canonical_payload_bytes(proposal: &SignedCleanupProposal) -> Result<Vec<u8>, BroomieError> {
+    let payload = CanonicalProposalPayload {
+        version: proposal.version,
+        created_at: proposal.created_at,
+        expires_at: proposal.expires_at,
+        source_tool: proposal.source_tool.clone(),
+        summary: proposal.summary.clone(),
+        deletion_mode: proposal.deletion_mode,
+        plan_sha256: proposal.plan.plan_sha256.clone(),
+        plan: proposal.plan.clone(),
+    };
+    serde_json::to_vec(&payload).map_err(|err| {
+        BroomieError::Other(format!(
+            "failed to serialize canonical proposal payload: {err}"
+        ))
+    })
+}
+
+/// Builds a canonical [`SignedCleanupProposal`] (`broomie://plan/<hash>`).
+///
+/// Uses `proposal.key` when present to compute a `blake3::keyed_hash` MAC.
+/// When `proposal.key` is absent (e.g. read-only MCP before first writable launch), returns
+/// `signature_kind = "unsigned_no_device_key"` and `signature_mac_hex = ""` without writing disk.
+pub fn build_signed_cleanup_proposal(
+    paths: &StandardPaths,
+    plan: CleanupPlan,
+    deletion_mode: DeletionMode,
+    source_tool: impl Into<String>,
+    summary: impl Into<String>,
+    ttl_secs: i64,
+) -> Result<SignedCleanupProposal, BroomieError> {
+    let now_ms = Utc::now().timestamp_millis();
+    let created_at = DateTime::from_timestamp_millis(now_ms).unwrap_or_else(Utc::now);
+    let bounded_ttl = ttl_secs.clamp(1, 7 * 24 * 3600);
+    let expires_at = created_at + Duration::seconds(bounded_ttl);
+    let source_tool = source_tool.into();
+    let summary = summary.into();
+
+    let mut proposal = SignedCleanupProposal {
+        version: SIGNED_PROPOSAL_VERSION,
+        proposal_hash: String::new(),
+        uri: String::new(),
+        created_at,
+        expires_at,
+        source_tool,
+        summary,
+        deletion_mode,
+        plan,
+        signature_mac_hex: String::new(),
+        signature_kind: String::new(),
+        signing_hint: None,
+    };
+
+    let canonical_bytes = canonical_payload_bytes(&proposal)?;
+    let hash_hex = blake3::hash(&canonical_bytes).to_hex().to_string();
+    proposal.uri = format!("{PROPOSAL_URI_PREFIX}{hash_hex}");
+    proposal.proposal_hash = hash_hex;
+
+    match load_proposal_device_key(paths)? {
+        Some(device_key) => {
+            let mac_hex = blake3::keyed_hash(&device_key, &canonical_bytes)
+                .to_hex()
+                .to_string();
+            proposal.signature_kind = SIGNATURE_KIND_BLAKE3_KEYED_DEVICE.to_string();
+            proposal.signature_mac_hex = mac_hex;
+        }
+        None => {
+            proposal.signature_kind = SIGNATURE_KIND_UNSIGNED_NO_KEY.to_string();
+            proposal.signature_mac_hex = String::new();
+            proposal.signing_hint = Some(
+                "Local proposal.key is not initialized (read-only mode before first writable \
+                 broomie launch). Launch `broomie` once to initialize device signing, or inspect \
+                 the plan risks locally with `broomie plan verify`."
+                    .to_string(),
+            );
+        }
+    }
+
+    Ok(proposal)
+}
+
+/// Converts a [`SignedCleanupProposal`] to a [`SignedCleanupProposalRecord`] for `StorageDb`.
+pub fn proposal_to_storage_record(
+    proposal: &SignedCleanupProposal,
+    status: &str,
+) -> Result<SignedCleanupProposalRecord, BroomieError> {
+    let plan_json = serde_json::to_string(&proposal.plan).map_err(|err| {
+        BroomieError::Other(format!("failed to serialize cleanup plan JSON: {err}"))
+    })?;
+    Ok(SignedCleanupProposalRecord {
+        proposal_hash: proposal.proposal_hash.clone(),
+        uri: proposal.uri.clone(),
+        created_at: proposal.created_at,
+        expires_at: proposal.expires_at,
+        source_tool: proposal.source_tool.clone(),
+        summary: proposal.summary.clone(),
+        deletion_mode: format!("{:?}", proposal.deletion_mode),
+        plan_json,
+        signature_mac_hex: proposal.signature_mac_hex.clone(),
+        signature_kind: proposal.signature_kind.clone(),
+        status: status.to_string(),
+        acted_at: None,
+    })
+}
+
+/// Reconstructs a [`SignedCleanupProposal`] from a persisted [`SignedCleanupProposalRecord`].
+pub fn proposal_from_storage_record(
+    rec: &SignedCleanupProposalRecord,
+) -> Result<SignedCleanupProposal, BroomieError> {
+    let plan: CleanupPlan = serde_json::from_str(&rec.plan_json).map_err(|err| {
+        BroomieError::Other(format!(
+            "corrupted plan_json in signed_cleanup_proposals '{}': {err}",
+            rec.proposal_hash
+        ))
+    })?;
+    let deletion_mode = match rec.deletion_mode.as_str() {
+        "DryRun" | "dry_run" => DeletionMode::DryRun,
+        "Trash" | "trash" => DeletionMode::Trash,
+        "Permanent" | "permanent" => DeletionMode::Permanent,
+        "Shred" | "shred" => DeletionMode::Shred,
+        _ => plan.deletion_mode,
+    };
+    Ok(SignedCleanupProposal {
+        version: SIGNED_PROPOSAL_VERSION,
+        proposal_hash: rec.proposal_hash.clone(),
+        uri: rec.uri.clone(),
+        created_at: rec.created_at,
+        expires_at: rec.expires_at,
+        source_tool: rec.source_tool.clone(),
+        summary: rec.summary.clone(),
+        deletion_mode,
+        plan,
+        signature_mac_hex: rec.signature_mac_hex.clone(),
+        signature_kind: rec.signature_kind.clone(),
+        signing_hint: None,
+    })
+}
+
+fn basket_items_from_cleanup_plan(plan: &CleanupPlan) -> Vec<BasketItem> {
+    plan.items
+        .iter()
+        .map(|item| BasketItem {
+            path: item.path.clone(),
+            size_bytes: item.size_bytes,
+            is_dir: fs::symlink_metadata(&item.path)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir()),
+            category: FileVisualCategory::SystemOrCache,
+        })
+        .collect()
+}
+
+fn inspect_proposal_safety_risks(
+    guard: &SafetyGuard,
+    plan: &CleanupPlan,
+    cancel: &CancellationToken,
+) -> Result<Vec<BasketItemRiskReport>, BroomieError> {
+    let basket_items = basket_items_from_cleanup_plan(plan);
+    guard.inspect_basket_item_risks(&basket_items, cancel)
+}
+
+/// Verifies integrity, MAC authentication (via constant-time comparison), expiry, and
+/// [`SafetyGuard`] item risks for a [`SignedCleanupProposal`].
+///
+/// Fails closed whenever integrity fails or whenever a non-empty / mismatched MAC cannot be
+/// verified against `paths.data_dir/proposal.key`.
+pub fn verify_signed_cleanup_proposal_at(
+    paths: &StandardPaths,
+    guard: &SafetyGuard,
+    proposal: &SignedCleanupProposal,
+    expected_uri_or_hash: Option<&str>,
+    now: DateTime<Utc>,
+    cancel: &CancellationToken,
+) -> Result<VerifiedProposalInspection, BroomieError> {
+    let item_risks = inspect_proposal_safety_risks(guard, &proposal.plan, cancel)?;
+    let hard_blocked_count = item_risks
+        .iter()
+        .filter(|r| r.hard_blocked_reason.is_some())
+        .count();
+    let nested_marker_count = item_risks
+        .iter()
+        .filter(|r| r.has_nested_project_markers())
+        .count();
+
+    let mut warnings = Vec::new();
+    let expired = now >= proposal.expires_at;
+
+    // 1. Canonical CleanupPlan SHA-256 + proposal BLAKE3 hash + URI validation.
+    let canonical_bytes = canonical_payload_bytes(proposal)?;
+    let computed_hash = blake3::hash(&canonical_bytes).to_hex().to_string();
+    let expected_uri = format!("{PROPOSAL_URI_PREFIX}{computed_hash}");
+
+    let plan_valid = verify_cleanup_plan(&proposal.plan, None).is_ok();
+    let hash_matches = constant_time_eq_bytes(
+        proposal.proposal_hash.to_ascii_lowercase().as_bytes(),
+        computed_hash.as_bytes(),
+    );
+    let uri_matches = constant_time_eq_bytes(
+        proposal.uri.to_ascii_lowercase().as_bytes(),
+        expected_uri.to_ascii_lowercase().as_bytes(),
+    );
+    let caller_hash_matches = match expected_uri_or_hash {
+        Some(raw) if !raw.trim().is_empty() => {
+            let norm = normalize_proposal_hash(raw);
+            constant_time_eq_bytes(norm.as_bytes(), computed_hash.as_bytes())
+        }
+        _ => true,
+    };
+
+    if !plan_valid || !hash_matches || !uri_matches || !caller_hash_matches {
+        warnings.push(
+            "Proposal payload integrity verification failed (plan_sha256, proposal_hash, or URI mismatch)."
+                .to_string(),
+        );
+        return Ok(VerifiedProposalInspection {
+            proposal: proposal.clone(),
+            status: ProposalVerifyStatus::HashMismatch,
+            mac_verified: false,
+            expired,
+            hard_blocked_count,
+            nested_marker_count,
+            item_risks,
+            warnings,
+            can_apply: false,
+        });
+    }
+
+    // 2. Keyed BLAKE3 MAC authentication (fails closed on any invalid or non-empty wrong MAC).
+    let device_key = load_proposal_device_key(paths)?;
+    let provided_mac_norm = proposal.signature_mac_hex.trim().to_ascii_lowercase();
+    let mut mac_verified = false;
+
+    let status = if provided_mac_norm.is_empty()
+        && proposal.signature_kind == SIGNATURE_KIND_UNSIGNED_NO_KEY
+    {
+        if device_key.is_some() {
+            warnings.push(
+                "Local proposal.key exists on this device; rejecting unsigned proposal as a signature-stripping downgrade."
+                    .to_string(),
+            );
+            ProposalVerifyStatus::SignatureMismatch
+        } else {
+            warnings.push(
+                "Proposal is unsigned (signature_kind = unsigned_no_device_key; MAC is unverified). \
+                 Review item risks carefully before confirming."
+                    .to_string(),
+            );
+            if expired {
+                warnings.push("Proposal validity window (TTL) has expired.".to_string());
+                ProposalVerifyStatus::Expired
+            } else {
+                ProposalVerifyStatus::UnsignedNoDeviceKey
+            }
+        }
+    } else if proposal.signature_kind != SIGNATURE_KIND_BLAKE3_KEYED_DEVICE
+        || provided_mac_norm.is_empty()
+    {
+        warnings.push(format!(
+            "Invalid or unsupported signature_kind '{}' or empty signature MAC.",
+            proposal.signature_kind
+        ));
+        ProposalVerifyStatus::SignatureMismatch
+    } else if let Some(key) = device_key {
+        let expected_mac_hex = blake3::keyed_hash(&key, &canonical_bytes)
+            .to_hex()
+            .to_string();
+        if constant_time_eq_bytes(provided_mac_norm.as_bytes(), expected_mac_hex.as_bytes()) {
+            mac_verified = true;
+            if expired {
+                warnings.push("Proposal validity window (TTL) has expired.".to_string());
+                ProposalVerifyStatus::Expired
+            } else {
+                ProposalVerifyStatus::Verified
+            }
+        } else {
+            warnings.push(
+                "Proposal keyed-BLAKE3 signature MAC verification failed (possible tampering or wrong device key)."
+                    .to_string(),
+            );
+            ProposalVerifyStatus::SignatureMismatch
+        }
+    } else {
+        warnings.push(
+            "Proposal carries a non-empty signature MAC, but local proposal.key is absent — failing closed."
+                .to_string(),
+        );
+        ProposalVerifyStatus::SignatureMismatch
+    };
+
+    if hard_blocked_count > 0 {
+        warnings.push(format!(
+            "{hard_blocked_count} proposal item(s) blocked by SafetyGuard hard floor."
+        ));
+    }
+    if nested_marker_count > 0 {
+        warnings.push(format!(
+            "{nested_marker_count} proposal item(s) contain nested .git or .env* markers."
+        ));
+    }
+
+    let can_apply = matches!(status, ProposalVerifyStatus::Verified) && hard_blocked_count == 0;
+
+    Ok(VerifiedProposalInspection {
+        proposal: proposal.clone(),
+        status,
+        mac_verified,
+        expired,
+        hard_blocked_count,
+        nested_marker_count,
+        item_risks,
+        warnings,
+        can_apply,
+    })
+}
+
+/// Convenience wrapper verifying against `Utc::now()`.
+pub fn verify_signed_cleanup_proposal(
+    paths: &StandardPaths,
+    guard: &SafetyGuard,
+    proposal: &SignedCleanupProposal,
+    expected_uri_or_hash: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<VerifiedProposalInspection, BroomieError> {
+    verify_signed_cleanup_proposal_at(
+        paths,
+        guard,
+        proposal,
+        expected_uri_or_hash,
+        Utc::now(),
+        cancel,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ScanProfile;
+    use crate::plan::build_cleanup_plan;
+    use crate::safety::clean_item_from_hygiene_path;
+    use tempfile::TempDir;
+
+    #[test]
+    fn core09_basket_items_from_cleanup_plan_does_not_treat_symlink_dir_as_real_dir() {
+        let tmp = TempDir::new().expect("tempdir");
+        let real_dir = tmp.path().join("real_dir");
+        fs::create_dir_all(&real_dir).expect("mkdir");
+        #[cfg(unix)]
+        {
+            let link_dir = tmp.path().join("link_dir");
+            std::os::unix::fs::symlink(&real_dir, &link_dir).expect("symlink");
+            let mut item_link = clean_item_from_hygiene_path(&link_dir, false);
+            item_link.selected_by_default = true;
+            let mut item_real = clean_item_from_hygiene_path(&real_dir, false);
+            item_real.selected_by_default = true;
+            let plan = build_cleanup_plan(
+                ScanProfile::Quick,
+                DeletionMode::DryRun,
+                vec![item_link, item_real],
+            )
+            .expect("plan");
+            let basket = basket_items_from_cleanup_plan(&plan);
+            assert_eq!(basket.len(), 2);
+            assert!(
+                !basket[0].is_dir,
+                "symlink pointing to directory must have is_dir == false"
+            );
+            assert!(basket[1].is_dir, "real directory must have is_dir == true");
+        }
+    }
+}

@@ -1,0 +1,73 @@
+Name:           broomie
+Version:        1.0.0
+Release:        1%{?dist}
+Summary:        Cross-platform system/dev cleaner, resource monitor, agent reaper, and recovery suite
+
+License:        GPL-3.0-only
+URL:            https://github.com/era-oss/broomie
+Source0:        https://github.com/era-oss/broomie/archive/refs/tags/v%{version}.tar.gz
+
+BuildRequires:  cargo
+BuildRequires:  rust
+BuildRequires:  pkgconf-pkg-config
+BuildRequires:  libxkbcommon-devel
+BuildRequires:  wayland-devel
+BuildRequires:  libX11-devel
+BuildRequires:  libxcb-devel
+BuildRequires:  fontconfig-devel
+BuildRequires:  systemd-rpm-macros
+
+%description
+Broomie is a safe, local-first system and developer-cache cleaner, live resource
+monitor, coding-agent process reaper, disk space analyzer, read-only data
+recovery toolkit, and read-only Model Context Protocol (MCP) server.
+
+%package gui
+Summary:        Native GPU desktop UI for Broomie
+Requires:       %{name} = %{version}-%{release}
+
+%description gui
+Native GPU desktop application (dev.broomie.app) for Broomie.
+
+%prep
+%autosetup -n %{name}-%{version}
+
+%build
+cargo build --locked --release -p broomie-cli -p broomie-gui -p broomie-helper
+
+%install
+install -Dm755 target/release/broomie %{buildroot}%{_bindir}/broomie
+install -Dm755 target/release/broomie-helper %{buildroot}%{_bindir}/broomie-helper
+install -Dm755 target/release/broomie-gui %{buildroot}%{_bindir}/broomie-gui
+install -Dm644 packaging/man/broomie.1 %{buildroot}%{_mandir}/man1/broomie.1
+install -Dm644 packaging/linux/broomie.service %{buildroot}%{_userunitdir}/broomie.service
+install -Dm644 assets/linux/broomie.desktop %{buildroot}%{_datadir}/applications/broomie.desktop
+install -Dm644 packaging/linux/dev.broomie.app.metainfo.xml %{buildroot}%{_metainfodir}/dev.broomie.app.metainfo.xml
+install -Dm644 assets/icons/broomie.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/broomie.svg
+install -Dm644 assets/icons/broomie-256.png %{buildroot}%{_datadir}/icons/hicolor/256x256/apps/broomie.png
+
+%{buildroot}%{_bindir}/broomie completions bash | install -Dm644 /dev/stdin %{buildroot}%{_datadir}/bash-completion/completions/broomie
+%{buildroot}%{_bindir}/broomie completions zsh | install -Dm644 /dev/stdin %{buildroot}%{_datadir}/zsh/site-functions/_broomie
+%{buildroot}%{_bindir}/broomie completions fish | install -Dm644 /dev/stdin %{buildroot}%{_datadir}/fish/vendor_completions.d/broomie.fish
+
+%files
+%license LICENSE
+%{_bindir}/broomie
+%{_bindir}/broomie-helper
+%{_mandir}/man1/broomie.1*
+%{_userunitdir}/broomie.service
+%{_datadir}/bash-completion/completions/broomie
+%{_datadir}/zsh/site-functions/_broomie
+%{_datadir}/fish/vendor_completions.d/broomie.fish
+
+%files gui
+%license LICENSE
+%{_bindir}/broomie-gui
+%{_datadir}/applications/broomie.desktop
+%{_metainfodir}/dev.broomie.app.metainfo.xml
+%{_datadir}/icons/hicolor/scalable/apps/broomie.svg
+%{_datadir}/icons/hicolor/256x256/apps/broomie.png
+
+%changelog
+* Mon Dec 07 2026 Broomie Contributors <maintainers@era-oss.dev> - 1.0.0-1
+- Initial v1.0.0 GA release

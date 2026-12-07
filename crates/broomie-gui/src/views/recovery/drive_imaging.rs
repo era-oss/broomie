@@ -3,17 +3,19 @@ use std::path::PathBuf;
 use broomie_core::Language;
 use broomie_core::monitor::SmartHealthGrade;
 use broomie_core::recovery::{
-    DdrescuePhase, DestinationCheck, LostPartitionStatus, PartitionConfidence,
-    PartitionDiscoverySource, PartitionEntry,
+    DdrescuePhase, DestinationCheck, EmergencyEvacuationPriority, LostPartitionStatus,
+    PartitionConfidence, PartitionDiscoverySource, PartitionEntry,
 };
-use broomie_i18n::tr;
+use broomie_i18n::{tr, tr_fmt};
 use rune::{El, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Progress, Switch, TextInput};
 
 use super::{drive_permission_banner, safe_destination_flow_strip, safety_banner};
-use crate::components::inspector::{empty_state, kv_row, neutral_badge, section_card, status_pill};
+use crate::components::inspector::{
+    callout_banner, empty_state, kv_row, neutral_badge, section_card, status_pill,
+};
 use crate::state::{
-    DDRESCUE_SIZE_PRESETS, FilePickTarget, GuiAction, GuiState, format_bytes,
+    DDRESCUE_SIZE_PRESETS, FilePickTarget, FolderPickTarget, GuiAction, GuiState, format_bytes,
     format_ddrescue_size_label, format_encryption_status, format_partition_scheme,
     format_sector_hex_dump,
 };
@@ -24,15 +26,11 @@ fn format_partition_discovery_source(
     src: PartitionDiscoverySource,
     lang: Language,
 ) -> &'static str {
-    match (src, lang) {
-        (PartitionDiscoverySource::PrimaryGpt, Language::En) => "Primary GPT",
-        (PartitionDiscoverySource::PrimaryGpt, Language::Vi) => "GPT chính",
-        (PartitionDiscoverySource::BackupGpt, Language::En) => "Backup GPT",
-        (PartitionDiscoverySource::BackupGpt, Language::Vi) => "GPT dự phòng",
-        (PartitionDiscoverySource::Mbr, Language::En) => "MBR Table",
-        (PartitionDiscoverySource::Mbr, Language::Vi) => "Bảng MBR",
-        (PartitionDiscoverySource::FilesystemSignatureScan, Language::En) => "Signature Scan",
-        (PartitionDiscoverySource::FilesystemSignatureScan, Language::Vi) => "Quét chữ ký FS",
+    match src {
+        PartitionDiscoverySource::PrimaryGpt => tr(lang, "gui.rec_img.primary_gpt"),
+        PartitionDiscoverySource::BackupGpt => tr(lang, "recovery.partitions.status_backup_gpt"),
+        PartitionDiscoverySource::Mbr => tr(lang, "gui.rec_img.mbr_table"),
+        PartitionDiscoverySource::FilesystemSignatureScan => tr(lang, "gui.rec_img.signature_scan"),
     }
 }
 
@@ -152,7 +150,12 @@ pub(super) fn render_imaging<S: GuiHost>(
             ));
         }
         if let Some(free) = insp.free_bytes_estimate {
-            pcol = pcol.child(kv_row(theme, "Est. Free", format_bytes(free), true));
+            pcol = pcol.child(kv_row(
+                theme,
+                tr(lang, "recovery.imaging.est_free"),
+                format_bytes(free),
+                true,
+            ));
         }
         for p in &insp.partitions {
             pcol = pcol.child(render_partition_row(theme, p));
@@ -207,7 +210,7 @@ pub(super) fn render_imaging<S: GuiHost>(
             theme,
             "recovery-partitions-empty",
             tr(lang, "recovery.imaging.partitions"),
-            "Select a drive or disk image in Deep Scan to inspect its partition table.",
+            tr(lang, "recovery.imaging.partitions_empty"),
         ))
     };
 
@@ -265,7 +268,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                     .key("recovery-image-dest-input"),
             )
             .child(
-                Button::new("Save .img...")
+                Button::new(tr(lang, "recovery.imaging.save_img_btn"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -299,10 +302,14 @@ pub(super) fn render_imaging<S: GuiHost>(
                 .center_y()
                 .child(neutral_badge(
                     theme,
-                    format!("Resume map: {}", map_path.display()),
+                    tr_fmt(
+                        lang,
+                        "recovery.imaging.resume_map_badge",
+                        &[("path", &map_path.display().to_string())],
+                    ),
                 ))
                 .child(
-                    Button::new("Clear Map")
+                    Button::new(tr(lang, "recovery.imaging.clear_map_btn"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -318,18 +325,12 @@ pub(super) fn render_imaging<S: GuiHost>(
         .selected_source_path
         .as_ref()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| match lang {
-            Language::En => "Source Drive".to_string(),
-            Language::Vi => "Ổ nguồn".to_string(),
-        });
+        .unwrap_or_else(|| tr(lang, "gui.rec_deep.source_drive").to_string());
     let img_flow = rec
         .image_dest_path
         .as_ref()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| match lang {
-            Language::En => "Separate Image Output (.img)".to_string(),
-            Language::Vi => "Ảnh đĩa đích riêng (.img)".to_string(),
-        });
+        .unwrap_or_else(|| tr(lang, "gui.rec_img.separate_image_output_img").to_string());
     img_col = img_col.child(safe_destination_flow_strip(
         theme,
         lang,
@@ -344,7 +345,7 @@ pub(super) fn render_imaging<S: GuiHost>(
             DestinationCheck::Separate => {
                 img_col = img_col.child(status_pill(
                     theme,
-                    "Safe separate image destination verified",
+                    tr(lang, "recovery.imaging.separate_verified"),
                     k.c.success.fg,
                     k.c.success.bg,
                     k.c.success.border,
@@ -374,7 +375,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                     ))
                     .child(
                         Checkbox::new(rec.image_allow_unknown_dest)
-                            .label("I confirm disk image path is on a separate volume")
+                            .label(tr(lang, "recovery.imaging.confirm_unknown"))
                             .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::ToggleRecoveryImageAllowUnknownDest);
                             })
@@ -458,12 +459,15 @@ pub(super) fn render_imaging<S: GuiHost>(
     if let Some(sum) = &rec.image_summary {
         img_col = img_col.child(kv_row(
             theme,
-            "Last Disk Image",
-            format!(
-                "{} ({} written, {} bad ranges)",
-                sum.image_path.display(),
-                format_bytes(sum.bytes_written),
-                sum.bad_ranges.len()
+            tr(lang, "recovery.imaging.last_disk_image"),
+            tr_fmt(
+                lang,
+                "recovery.imaging.last_summary",
+                &[
+                    ("path", &sum.image_path.display().to_string()),
+                    ("written", &format_bytes(sum.bytes_written)),
+                    ("bad", &sum.bad_ranges.len().to_string()),
+                ],
             ),
             true,
         ));
@@ -486,7 +490,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                 .key("recovery-ddrescue-toggle"),
         )
         .child(
-            text("Retries:")
+            text(tr(lang, "recovery.ddrescue.retries_label"))
                 .font(k.ty.small_medium)
                 .color(k.c.text_muted),
         );
@@ -509,26 +513,23 @@ pub(super) fn render_imaging<S: GuiHost>(
     let blk_lbl = format_ddrescue_size_label(rec.ddrescue_block_size.as_deref());
     let skip_lbl = format_ddrescue_size_label(rec.ddrescue_skip_size.as_deref());
     let force_suffix = if rec.ddrescue_force {
-        match lang {
-            Language::En => " · Force",
-            Language::Vi => " · Ép ghi",
-        }
+        tr(lang, "gui.rec_img.force")
     } else {
         ""
     };
     retries_row = retries_row
         .child(neutral_badge(
             theme,
-            match lang {
-                Language::En => format!(
-                    "{blk_lbl} block · {skip_lbl} skip · {}x retries{force_suffix}",
-                    rec.ddrescue_retries
-                ),
-                Language::Vi => format!(
-                    "Khối {blk_lbl} · Nhảy {skip_lbl} · Thử lại {}x{force_suffix}",
-                    rec.ddrescue_retries
-                ),
-            },
+            tr_fmt(
+                lang,
+                "gui.rec_img.block_skip_x_retries",
+                &[
+                    ("blk_lbl", &blk_lbl),
+                    ("skip_lbl", &skip_lbl),
+                    ("0", &rec.ddrescue_retries.to_string()),
+                    ("force_suffix", force_suffix),
+                ],
+            ),
         ))
         .child(
             Button::new(tr(lang, "recovery.ddrescue.title"))
@@ -541,46 +542,287 @@ pub(super) fn render_imaging<S: GuiHost>(
                 .build(k)
                 .key("recovery-start-ddrescue-btn"),
         );
-    img_col = img_col
-        .child(retries_row)
-        .child(ddrescue_size_preset_row(
-            theme,
-            "recovery-ddrescue-block-presets",
-            "recovery-ddrescue-block",
-            match lang {
-                Language::En => "Block size:",
-                Language::Vi => "Kích thước khối:",
-            },
-            lang,
-            rec.ddrescue_block_size.as_deref(),
-            GuiAction::SetDdrescueBlockSize,
-            dispatch,
-        ))
-        .child(ddrescue_size_preset_row(
-            theme,
-            "recovery-ddrescue-skip-presets",
-            "recovery-ddrescue-skip",
-            match lang {
-                Language::En => "Skip size:",
-                Language::Vi => "Bước nhảy:",
-            },
-            lang,
-            rec.ddrescue_skip_size.as_deref(),
-            GuiAction::SetDdrescueSkipSize,
-            dispatch,
-        ))
+    if state.ui_mode == crate::state::GuiUiMode::Power {
+        img_col = img_col
+            .child(retries_row)
+            .child(ddrescue_size_preset_row(
+                theme,
+                "recovery-ddrescue-block-presets",
+                "recovery-ddrescue-block",
+                tr(lang, "gui.rec_img.block_size"),
+                lang,
+                rec.ddrescue_block_size.as_deref(),
+                GuiAction::SetDdrescueBlockSize,
+                dispatch,
+            ))
+            .child(ddrescue_size_preset_row(
+                theme,
+                "recovery-ddrescue-skip-presets",
+                "recovery-ddrescue-skip",
+                tr(lang, "gui.rec_img.skip_size"),
+                lang,
+                rec.ddrescue_skip_size.as_deref(),
+                GuiAction::SetDdrescueSkipSize,
+                dispatch,
+            ))
+            .child(
+                Checkbox::new(rec.ddrescue_force)
+                    .label(tr(lang, "gui.rec_img.force_ddrescue_on_unverified_destina"))
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleDdrescueForce);
+                    })
+                    .build(k)
+                    .key("recovery-ddrescue-force-toggle"),
+            );
+    } else {
+        img_col = img_col.child(retries_row);
+    }
+
+    // v0.14.0 Stage A: ddrescue -m domain mapfile, --fill-mode, thermal pause & bad-sector impact
+    let mut thermal_row = row()
+        .key("recovery-ddrescue-thermal-row")
+        .w_full()
+        .gap(6.0)
+        .flex_wrap()
+        .center_y()
         .child(
-            Checkbox::new(rec.ddrescue_force)
-                .label(match lang {
-                    Language::En => "Force ddrescue on unverified destination (`--force`)",
-                    Language::Vi => "Ép chạy ddrescue với đích chưa xác minh (`--force`)",
+            text(tr(lang, "ddrescue.thermal_pause_label"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        );
+    for (lbl, val) in [
+        ("Off", None),
+        ("50°C", Some(50i32)),
+        ("55°C", Some(55i32)),
+        ("60°C", Some(60i32)),
+        ("65°C", Some(65i32)),
+    ] {
+        let active = rec.ddrescue_thermal_pause_celsius == val;
+        thermal_row = thermal_row.child(
+            Button::new(lbl)
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
                 })
-                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ToggleDdrescueForce);
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetDdrescueThermalPauseCelsius(val));
                 })
                 .build(k)
-                .key("recovery-ddrescue-force-toggle"),
+                .key(format!("recovery-ddrescue-thermal-{lbl}")),
         );
+    }
+
+    let domain_row = row()
+        .key("recovery-ddrescue-domain-row")
+        .w_full()
+        .gap(8.0)
+        .flex_wrap()
+        .center_y()
+        .child(
+            Checkbox::new(rec.ddrescue_domain_mapfile_enabled)
+                .label(tr(lang, "ddrescue.domain_map_toggle"))
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleDdrescueDomainMapfile);
+                })
+                .build(k)
+                .key("recovery-ddrescue-domain-toggle"),
+        )
+        .child(
+            Checkbox::new(rec.ddrescue_use_allocated_domain_from_fs)
+                .label(tr(lang, "ddrescue.allocated_only"))
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleDdrescueAllocatedDomainFromFs);
+                })
+                .build(k)
+                .key("recovery-ddrescue-allocated-domain-toggle"),
+        )
+        .child(
+            el().w(200.0).child(
+                TextInput::new(&state.v14_edits.ddrescue_domain_map_path)
+                    .placeholder(tr(lang, "ddrescue.domain_map_path"))
+                    .width(None)
+                    .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.ddrescue_domain_map_path)
+                    .on_change(move |s: &mut S, tx: &mut Tx| {
+                        let raw = s
+                            .gui()
+                            .v14_edits
+                            .ddrescue_domain_map_path
+                            .text
+                            .trim()
+                            .to_string();
+                        let val = (!raw.is_empty()).then(|| PathBuf::from(raw));
+                        dispatch(s, tx, GuiAction::SetDdrescueDomainMapfilePath(val));
+                    })
+                    .build(k)
+                    .key("recovery-ddrescue-domain-input"),
+            ),
+        )
+        .child(
+            Button::new(tr(lang, "picker.choose_file"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::PickFile(FilePickTarget::RecoveryDomainMapfile),
+                    );
+                })
+                .build(k)
+                .key("recovery-ddrescue-domain-pick-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "ddrescue.domain_map_path"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(rec.selected_source_path.is_none())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::GenerateDdrescueDomainMapfile);
+                })
+                .build(k)
+                .key("recovery-ddrescue-domain-gen-btn"),
+        );
+
+    let fill_dry_run = rec.dry_run;
+    let fill_row = row()
+        .key("recovery-ddrescue-fill-row")
+        .w_full()
+        .gap(8.0)
+        .flex_wrap()
+        .center_y()
+        .child(
+            el().w(160.0).child(
+                TextInput::new(&state.v14_edits.ddrescue_fill_marker)
+                    .placeholder(tr(lang, "ddrescue.fill_mode_label"))
+                    .width(None)
+                    .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.ddrescue_fill_marker)
+                    .on_change(move |s: &mut S, tx: &mut Tx| {
+                        let val = s.gui().v14_edits.ddrescue_fill_marker.text.clone();
+                        dispatch(s, tx, GuiAction::SetDdrescueFillModeMarker(val));
+                    })
+                    .build(k)
+                    .key("recovery-ddrescue-fill-marker-input"),
+            ),
+        )
+        .child(
+            Button::new(tr(lang, "ddrescue.fill_mode_btn"))
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Small)
+                .disabled(rec.image_dest_path.is_none())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::RequestApplyDdrescueFillMode {
+                            dry_run: fill_dry_run,
+                        },
+                    );
+                })
+                .build(k)
+                .key("recovery-ddrescue-fill-apply-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "ddrescue.corruption_impact_btn"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(rec.active_session_id.is_none())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::AnalyzeDdrescueBadSectorImpact);
+                })
+                .build(k)
+                .key("recovery-ddrescue-impact-btn"),
+        );
+
+    img_col = img_col.child(thermal_row).child(domain_row).child(fill_row);
+
+    if let Some((path, range_count, domain_bytes, total_bytes)) =
+        rec.last_domain_mapfile_report.as_deref()
+    {
+        img_col = img_col.child(kv_row(
+            theme,
+            tr(lang, "ddrescue.domain_map_path"),
+            format!(
+                "{} • {} range(s) ({} / {})",
+                path.display(),
+                range_count,
+                format_bytes(*domain_bytes),
+                format_bytes(*total_bytes)
+            ),
+            true,
+        ));
+    }
+
+    if let Some(fill_rep) = &rec.last_fill_mode_report {
+        img_col = img_col.child(
+            status_pill(
+                theme,
+                tr_fmt(
+                    lang,
+                    "ddrescue.fill_mode_done",
+                    &[("sectors", &fill_rep.bad_ranges_filled.to_string())],
+                ),
+                k.c.success.fg,
+                k.c.success.bg,
+                k.c.success.border,
+            )
+            .key("recovery-ddrescue-fill-done-badge"),
+        );
+    }
+
+    if !rec.bad_sector_impact_reports.is_empty() {
+        let mut impact_col = col()
+            .key("recovery-ddrescue-impact-list")
+            .w_full()
+            .padding(8.0)
+            .gap(4.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.warning.border)
+            .child(
+                text(tr(lang, "ddrescue.corruption_impact_btn"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.warning.fg),
+            );
+        for (idx, item) in rec.bad_sector_impact_reports.iter().take(10).enumerate() {
+            let pct_s = format!("{:.1}", item.corrupted_percent);
+            let bytes_s = format_bytes(item.corrupted_bytes);
+            impact_col = impact_col.child(
+                kv_row(
+                    theme,
+                    &item.label,
+                    tr_fmt(
+                        lang,
+                        "ddrescue.corruption_pct",
+                        &[("pct", &pct_s), ("bytes", &bytes_s)],
+                    ),
+                    item.corrupted_bytes > 0,
+                )
+                .key(format!("recovery-bad-impact-row-{idx}")),
+            );
+        }
+        img_col = img_col.child(impact_col);
+    }
+
+    if let Some(dp) = &rec.ddrescue_progress
+        && dp.thermal_paused
+    {
+        let temp_s = dp
+            .temperature_c
+            .map(|t| format!("{t:.0}"))
+            .unwrap_or_else(|| "55+".to_string());
+        img_col = img_col.child(callout_banner(
+            theme,
+            "recovery-ddrescue-thermal-paused-banner",
+            tr(lang, "ddrescue.thermal_pause_label"),
+            tr_fmt(lang, "ddrescue.thermal_paused_banner", &[("temp", &temp_s)]),
+            k.c.warning.fg,
+            k.c.warning.bg,
+            k.c.warning.border,
+            Vec::new(),
+        ));
+    }
 
     let active_phase = rec.ddrescue_progress.as_ref().map(|p| p.phase);
     let completed_phases: &[DdrescuePhase] = rec
@@ -642,15 +884,18 @@ pub(super) fn render_imaging<S: GuiHost>(
                 .w_full()
                 .gap(4.0)
                 .child(
-                    text(format!(
-                        "{} (pass {}): {} rescued • {} untried • {} non-trimmed • {} non-scraped • {} bad",
-                        dp.phase,
-                        dp.pass,
-                        format_bytes(dp.bytes_rescued),
-                        format_bytes(dp.bytes_non_tried),
-                        format_bytes(dp.bytes_non_trimmed),
-                        format_bytes(dp.bytes_non_scraped),
-                        format_bytes(dp.bytes_bad),
+                    text(tr_fmt(
+                        lang,
+                        "recovery.ddrescue.progress_detail",
+                        &[
+                            ("phase", &dp.phase.to_string()),
+                            ("pass", &dp.pass.to_string()),
+                            ("rescued", &format_bytes(dp.bytes_rescued)),
+                            ("untried", &format_bytes(dp.bytes_non_tried)),
+                            ("non_trimmed", &format_bytes(dp.bytes_non_trimmed)),
+                            ("non_scraped", &format_bytes(dp.bytes_non_scraped)),
+                            ("bad", &format_bytes(dp.bytes_bad)),
+                        ],
                     ))
                     .font(k.ty.small)
                     .color(k.c.text_muted)
@@ -700,12 +945,15 @@ pub(super) fn render_imaging<S: GuiHost>(
                     true,
                 ))
                 .child(
-                    text(format!(
-                        "{}: {} rescued • {} bad • {} retries",
-                        tr(lang, "recovery.ddrescue.heatmap"),
-                        format_bytes(sum.bytes_rescued),
-                        format_bytes(sum.bytes_bad),
-                        sum.retries_performed,
+                    text(tr_fmt(
+                        lang,
+                        "recovery.ddrescue.heatmap_summary",
+                        &[
+                            ("title", tr(lang, "recovery.ddrescue.heatmap")),
+                            ("rescued", &format_bytes(sum.bytes_rescued)),
+                            ("bad", &format_bytes(sum.bytes_bad)),
+                            ("retries", &sum.retries_performed.to_string()),
+                        ],
                     ))
                     .font(k.ty.small_medium)
                     .color(k.c.text_base),
@@ -764,11 +1012,14 @@ pub(super) fn render_imaging<S: GuiHost>(
                                 .truncate(),
                             )
                             .child(
-                                text(format!(
-                                    "Status: {} • {} candidate(s) • {} bad ranges",
-                                    sess.status,
-                                    sess.candidate_count,
-                                    sess.bad_ranges.len()
+                                text(tr_fmt(
+                                    lang,
+                                    "recovery.sessions.row_status",
+                                    &[
+                                        ("status", &sess.status.to_string()),
+                                        ("count", &sess.candidate_count.to_string()),
+                                        ("bad", &sess.bad_ranges.len().to_string()),
+                                    ],
                                 ))
                                 .font(k.ty.small)
                                 .color(k.c.text_muted),
@@ -845,7 +1096,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                 .center_y()
                 .child(
                     TextInput::new(&state.widgets.recovery_hex_offset_edit)
-                        .placeholder("Offset bytes (e.g. 0, 512, 0x200)...")
+                        .placeholder(tr(lang, "recovery.hex.placeholder"))
                         .width(Some(190.0))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.recovery_hex_offset_edit)
                         .on_submit(move |s: &mut S, tx: &mut Tx| {
@@ -858,7 +1109,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                         .key("recovery-hex-offset-input"),
                 )
                 .child(
-                    Button::new("Prev 512B")
+                    Button::new(tr(lang, "recovery.hex.prev_btn"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(rec.selected_source_path.is_none() || rec.sector_hex_offset == 0)
@@ -869,7 +1120,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                         .key("recovery-hex-prev-btn"),
                 )
                 .child(
-                    Button::new("Next 512B")
+                    Button::new(tr(lang, "recovery.hex.next_btn"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(rec.selected_source_path.is_none())
@@ -881,9 +1132,13 @@ pub(super) fn render_imaging<S: GuiHost>(
                 )
                 .child(neutral_badge(
                     theme,
-                    format!(
-                        "Offset 0x{:x} ({})",
-                        rec.sector_hex_offset, rec.sector_hex_offset
+                    tr_fmt(
+                        lang,
+                        "recovery.hex.offset_badge",
+                        &[
+                            ("hex", &format!("{:x}", rec.sector_hex_offset)),
+                            ("dec", &rec.sector_hex_offset.to_string()),
+                        ],
                     ),
                 )),
         )
@@ -920,15 +1175,228 @@ pub(super) fn render_imaging<S: GuiHost>(
 
     let lost_partitions_card = render_lost_partitions_card(state, theme, lang, dispatch);
 
-    col()
-        .key("recovery-tab-imaging")
-        .w_full()
-        .gap(12.0)
+    let mut out = col().key("recovery-tab-imaging").w_full().gap(12.0);
+    if rec.evacuation_wizard_open || rec.smart_transition_alert.is_some() {
+        out = out.child(render_emergency_evacuation_wizard_card(
+            state, theme, lang, dispatch,
+        ));
+    }
+    out = out
         .child(part_card)
         .child(lost_partitions_card)
         .child(imaging_card)
-        .child(sessions_card)
-        .child(hex_card)
+        .child(sessions_card);
+    if state.ui_mode == crate::state::GuiUiMode::Power {
+        out = out.child(hex_card);
+    }
+    out
+}
+
+fn render_emergency_evacuation_wizard_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let rec = &state.recovery;
+
+    let mut body = col().w_full().gap(8.0);
+    if let Some((dev, _prev, new_grade, reasons)) = rec.smart_transition_alert.as_deref() {
+        let grade_s = match new_grade {
+            SmartHealthGrade::Healthy => tr(lang, "smart.healthy"),
+            SmartHealthGrade::Warning => tr(lang, "smart.warning"),
+            SmartHealthGrade::Failing => tr(lang, "smart.failing"),
+            SmartHealthGrade::Unknown => tr(lang, "monitor.smart_unknown"),
+        };
+        let mut alert_msg = tr_fmt(
+            lang,
+            "evac.alert_banner",
+            &[("device", dev), ("grade", grade_s)],
+        );
+        if !reasons.is_empty() {
+            alert_msg.push_str(&format!(" ({})", reasons.join("; ")));
+        }
+        body = body.child(callout_banner(
+            theme,
+            "recovery-evac-smart-alert-banner",
+            tr(lang, "evac.wizard_title"),
+            alert_msg,
+            k.c.danger.fg,
+            k.c.danger.bg,
+            k.c.danger.border,
+            Vec::new(),
+        ));
+    }
+
+    let dest_label = rec
+        .evacuation_dest_dir
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| tr(lang, "evac.dest_label").to_string());
+
+    let can_execute = rec.evacuation_plan.is_some()
+        && (rec.evacuation_dest_dir.is_some()
+            || rec
+                .evacuation_plan
+                .as_ref()
+                .is_some_and(|p| p.dest_dir.is_some()));
+
+    body = body.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .flex_wrap()
+            .center_y()
+            .child(
+                Button::new(tr(lang, "evac.scan_btn"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::PlanEmergencyEvacuation);
+                    })
+                    .build(k)
+                    .key("recovery-evac-plan-btn"),
+            )
+            .child(
+                Button::new(tr(lang, "picker.choose_folder"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::PickFolder(FolderPickTarget::EmergencyEvacuationDest),
+                        );
+                    })
+                    .build(k)
+                    .key("recovery-evac-dest-pick-btn"),
+            )
+            .child(neutral_badge(theme, dest_label))
+            .child(
+                Checkbox::new(rec.evacuation_include_disk_image_fallback)
+                    .label(tr(lang, "evac.tier_img"))
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleEvacuationDiskImageFallback);
+                    })
+                    .build(k)
+                    .key("recovery-evac-fallback-toggle"),
+            )
+            .child(
+                Button::new(tr(lang, "evac.run_btn"))
+                    .variant(ButtonVariant::Danger)
+                    .control_size(ControlSize::Small)
+                    .disabled(!can_execute)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::RequestExecuteEmergencyEvacuation { dry_run: false },
+                        );
+                    })
+                    .build(k)
+                    .key("recovery-evac-execute-btn"),
+            )
+            .child(
+                Button::new(tr(lang, "gui.modal.btn_close"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleEvacuationWizard(false));
+                    })
+                    .build(k)
+                    .key("recovery-evac-close-btn"),
+            ),
+    );
+
+    if let Some(plan) = &rec.evacuation_plan {
+        let mut plan_col = col()
+            .key("recovery-evac-plan-items")
+            .w_full()
+            .padding(8.0)
+            .gap(4.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.border_muted)
+            .child(kv_row(
+                theme,
+                tr(lang, "evac.wizard_title"),
+                format!(
+                    "{} item(s) • {}",
+                    plan.items.len(),
+                    format_bytes(plan.total_bytes)
+                ),
+                true,
+            ));
+        for (idx, item) in plan.items.iter().take(12).enumerate() {
+            let pri_key = match item.priority {
+                EmergencyEvacuationPriority::CriticalKeysAndDirtyGit => "evac.tier_keys",
+                EmergencyEvacuationPriority::PersonalDocumentsAndPhotos => "evac.tier_docs",
+                EmergencyEvacuationPriority::DiskImageFallback => "evac.tier_img",
+            };
+            plan_col = plan_col.child(
+                row()
+                    .key(format!("recovery-evac-item-{idx}"))
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        Checkbox::new(item.selected)
+                            .label(item.source_path.display().to_string())
+                            .hide_label()
+                            .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::ToggleEvacuationItem(idx));
+                            })
+                            .build(k),
+                    )
+                    .child(neutral_badge(theme, tr(lang, pri_key)))
+                    .child(
+                        text(format!(
+                            "{} ({})",
+                            item.source_path.display(),
+                            format_bytes(item.size_bytes)
+                        ))
+                        .font(k.ty.small)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0),
+                    ),
+            );
+        }
+        body = body.child(plan_col);
+    }
+
+    if let Some(sum) = &rec.evacuation_summary {
+        body = body.child(
+            status_pill(
+                theme,
+                tr_fmt(
+                    lang,
+                    "evac.done",
+                    &[
+                        ("count", &sum.files_copied.to_string()),
+                        ("bytes", &format_bytes(sum.bytes_copied)),
+                        ("dest", &sum.dest_dir.display().to_string()),
+                    ],
+                ),
+                k.c.success.fg,
+                k.c.success.bg,
+                k.c.success.border,
+            )
+            .key("recovery-evac-summary-pill"),
+        );
+    }
+
+    section_card(
+        theme,
+        "recovery-evac-wizard-card",
+        tr(lang, "evac.wizard_title"),
+        None,
+        Some(k.c.danger.fg),
+        None,
+        Vec::new(),
+        body,
+    )
 }
 
 fn render_lost_partitions_card<S: GuiHost>(
@@ -1189,11 +1657,7 @@ fn ddrescue_size_preset_row<S: GuiHost>(
             (Some(c), Some(p)) => c.eq_ignore_ascii_case(p),
             _ => false,
         };
-        let label = match (preset, lang) {
-            (None, Language::En) => "Default",
-            (None, Language::Vi) => "Mặc định",
-            (Some(p), _) => p,
-        };
+        let label = preset.unwrap_or_else(|| tr(lang, "gui.rec_img.default"));
         let slug = preset.unwrap_or("default");
         let val = preset.map(str::to_string);
         r = r.child(

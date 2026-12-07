@@ -20,10 +20,11 @@ use broomie_core::{
     ScanProfile, ThemeKind, verify_cleanup_plan,
 };
 use broomie_tui::{
-    Action, AppSortBy, AppState, CleanerSubView, ConfirmAction, ConfirmModal, DevSubView,
-    DiskSubView, ElevationModal, LARGE_FILE_THRESHOLDS_MB, LogFilter, MonitorSubView, RadarSubView,
-    RecoverySubView, StatusLevel, TabId, TerminalGuard, TerminalOps, ToolsSubView, TuiEffect,
-    TuiError, map_key_event, map_mouse_event, render_app, suspend_for_elevation_with_runner,
+    Action, AgentsSubView, AppSortBy, AppState, CleanerSubView, ConfirmAction, ConfirmModal,
+    DevSubView, DiskSubView, ElevationModal, LARGE_FILE_THRESHOLDS_MB, LogFilter,
+    LogsJobsOverlayTab, MonitorSubView, RadarSubView, RecoverySubView, StatusLevel, TabId,
+    TerminalGuard, TerminalOps, ToolsSubView, TuiEffect, TuiError, map_key_event, map_mouse_event,
+    render_app, suspend_for_elevation_with_runner,
 };
 use chrono::Utc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -170,8 +171,9 @@ async fn render_all_eight_tabs_and_subviews_without_panics() {
     assert!(txt.contains("chromium-headless"));
     assert!(txt.contains("[Runaway]"));
 
-    // 7. Junk Radar (all 4 subviews)
-    state.active_tab = TabId::JunkRadar;
+    // 7/8. Agents -> Junk Radar (all 4 subviews)
+    state.active_tab = TabId::Agents;
+    state.agents_subview = AgentsSubView::JunkRadar;
     state.radar_subview = RadarSubView::Writers;
     let (_buf, txt) = draw_to_string(&mut state, 130, 38);
     assert!(txt.contains("cargo"));
@@ -183,9 +185,10 @@ async fn render_all_eight_tabs_and_subviews_without_panics() {
     assert!(txt.contains("system.common"));
     state.radar_subview = RadarSubView::Sentinel;
     let (_buf, _txt) = draw_to_string(&mut state, 130, 38);
+    state.agents_subview = AgentsSubView::Agents;
 
-    // 8. Tools (all 3 subviews)
-    state.active_tab = TabId::Tools;
+    // 9/0. Apps & Upgrades and System & Settings
+    state.active_tab = TabId::AppsUpgrades;
     state.tools_subview = ToolsSubView::Apps;
     let (_buf, txt) = draw_to_string(&mut state, 130, 38);
     assert!(txt.contains("Visual Studio Code"));
@@ -193,23 +196,27 @@ async fn render_all_eight_tabs_and_subviews_without_panics() {
     state.tools_subview = ToolsSubView::Startup;
     let (_buf, txt) = draw_to_string(&mut state, 130, 38);
     assert!(txt.contains("Syncthing User Service"));
+    state.active_tab = TabId::SystemSettings;
     state.tools_subview = ToolsSubView::Settings;
+    state.settings_expanded_groups = [true; 4];
     let (_buf, txt) = draw_to_string(&mut state, 130, 38);
     assert!(txt.contains("Adaptive"));
     assert!(txt.contains("14 days"));
 
-    // 9. Logs
+    // [L] Logs & Jobs Overlay
     dispatch_into_state(
         &_backend,
         &mut state,
         CoreCommand::ListDiagnosticLogs { limit: 200 },
     )
     .await;
-    state.active_tab = TabId::Logs;
+    state.show_logs_jobs_overlay = true;
+    state.logs_jobs_tab = LogsJobsOverlayTab::Logs;
     let (_buf, txt) = draw_to_string(&mut state, 130, 38);
     assert!(txt.contains("Errors ("));
     assert!(txt.contains("Warnings ("));
     assert!(txt.contains("broomie_core::safety"));
+    state.show_logs_jobs_overlay = false;
 }
 
 #[tokio::test]
@@ -281,9 +288,9 @@ async fn render_i18n_en_and_vi_and_all_seven_themes() {
     assert!(vi_txt.contains("Tổng quan"));
     assert!(vi_txt.contains("Dọn rác"));
     assert!(vi_txt.contains("Giám sát"));
-    assert!(vi_txt.contains("Công cụ"));
+    assert!(vi_txt.contains("Hệ thống"));
 
-    // All 7 themes (including opaque Adaptive surfaces)
+    // All 7 themes (Adaptive uses terminal-native Reset surfaces; others use opaque surfaces)
     for theme in [
         ThemeKind::Adaptive,
         ThemeKind::Catppuccin,
@@ -296,18 +303,24 @@ async fn render_i18n_en_and_vi_and_all_seven_themes() {
         state.theme_kind = theme;
         let (buf, txt) = draw_to_string(&mut state, 120, 36);
         let palette = state.palette();
-        assert_ne!(
-            palette.surface,
-            Color::Reset,
-            "surface must be opaque for {:?}",
-            theme
-        );
-        assert_ne!(
-            palette.surface_elevated,
-            Color::Reset,
-            "surface_elevated must be opaque for {:?}",
-            theme
-        );
+        if theme == ThemeKind::Adaptive {
+            assert_eq!(palette.surface, Color::Reset);
+            assert_eq!(palette.surface_elevated, Color::Reset);
+            assert_eq!(palette.surface_fg(), Color::Reset);
+        } else {
+            assert_ne!(
+                palette.surface,
+                Color::Reset,
+                "surface must be opaque for {:?}",
+                theme
+            );
+            assert_ne!(
+                palette.surface_elevated,
+                Color::Reset,
+                "surface_elevated must be opaque for {:?}",
+                theme
+            );
+        }
         assert_eq!(buf[(0, 0)].bg, palette.accent);
         assert_eq!(buf[(119, 0)].bg, palette.bg);
         assert!(txt.contains(broomie_tui::theme_name(theme)));
@@ -644,13 +657,13 @@ async fn disk_drilldown_clean_confirm_and_tools_settings_effects() {
             .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::CleanItems { .. })))
     );
 
-    // Tools Settings cycle + SaveConfig
-    state.apply_action(Action::SelectTab(TabId::Tools));
+    // SystemSettings Settings cycle + SaveConfig
+    state.apply_action(Action::SelectTab(TabId::SystemSettings));
     state.tools_subview = ToolsSubView::Settings;
-    state.settings_selected = 0; // Theme
+    state.expand_and_select_setting(0); // Theme
     state.apply_action(Action::ToggleSelect);
     assert_eq!(state.theme_kind, ThemeKind::Catppuccin);
-    state.settings_selected = 2; // Idle days
+    state.expand_and_select_setting(2); // Idle days
     state.apply_action(Action::EnterItem);
     assert_eq!(state.config.idle_days, 30);
     let save_effects = state.apply_action(Action::SaveConfig);
@@ -1007,12 +1020,12 @@ async fn concurrent_busy_ops_clamped_shrink_mouse_scroll_and_80_col_tabs() {
     ));
     state.confirm_modal = None;
 
-    // 3. 80-col terminal renders all 11 clickable tabs within bounds
+    // 3. 80-col terminal renders all 10 clickable tabs within bounds
     let (_buf, _txt) = draw_to_string(&mut state, 80, 24);
-    assert_eq!(state.tab_bar_areas.len(), 11);
+    assert_eq!(state.tab_bar_areas.len(), 10);
     assert!(
         state.tab_bar_areas.iter().all(|(_, r)| r.x + r.width <= 80),
-        "all 11 tabs must fit within 80 columns"
+        "all 10 tabs must fit within 80 columns"
     );
 
     // 4. Scrolled list hit-testing & modal click isolation
@@ -1048,7 +1061,7 @@ async fn concurrent_busy_ops_clamped_shrink_mouse_scroll_and_80_col_tabs() {
     let tools_rect = state
         .tab_bar_areas
         .iter()
-        .find(|(id, _)| *id == TabId::Tools)
+        .find(|(id, _)| *id == TabId::AppsUpgrades)
         .unwrap()
         .1;
     state.apply_action(Action::MouseClick(tools_rect.x, tools_rect.y));
@@ -1056,7 +1069,8 @@ async fn concurrent_busy_ops_clamped_shrink_mouse_scroll_and_80_col_tabs() {
     state.show_help = false;
 
     // 5. JunkRadar timer keybindings `i` and `u` dispatch CoreCommands
-    state.apply_action(Action::SelectTab(TabId::JunkRadar));
+    state.apply_action(Action::SelectTab(TabId::Agents));
+    state.agents_subview = AgentsSubView::JunkRadar;
     let install_act = map_key_event(
         KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
         &state,
@@ -1079,8 +1093,8 @@ async fn concurrent_busy_ops_clamped_shrink_mouse_scroll_and_80_col_tabs() {
             .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::UninstallRadarTimer)))
     );
 
-    // 6. Search filter applies to Tools (Apps) too
-    state.apply_action(Action::SelectTab(TabId::Tools));
+    // 6. Search filter applies to Apps & Upgrades (Apps) too
+    state.apply_action(Action::SelectTab(TabId::AppsUpgrades));
     state.tools_subview = ToolsSubView::Apps;
     state.apply_action(Action::OpenSearch);
     for ch in "vscode".chars() {
@@ -1556,13 +1570,13 @@ async fn logs_tab_navigation_badge_filtering_search_copy_and_clear() {
     let (backend, mut state) = populated_mock_state().await;
     state.active_tab = TabId::Dashboard;
 
-    // Key '9' selects TabId::Logs, and command palette includes Logs/Clear/Dismiss entries
+    // Key 'L' opens Logs & Jobs overlay, and command palette includes Logs/Clear/Dismiss entries
     assert_eq!(
         map_key_event(
-            KeyEvent::new(KeyCode::Char('9'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('L'), KeyModifiers::SHIFT),
             &state
         ),
-        Action::SelectTab(TabId::Logs)
+        Action::ToggleLogsJobsOverlay
     );
     state.apply_action(Action::OpenCommandPalette);
     let palette_labels: Vec<&str> = state
@@ -1570,7 +1584,7 @@ async fn logs_tab_navigation_badge_filtering_search_copy_and_clear() {
         .iter()
         .map(|c| c.label)
         .collect();
-    assert!(palette_labels.contains(&"Go to Error & Bug Logs"));
+    assert!(palette_labels.contains(&"Open Logs & Jobs Overlay ([L])"));
     assert!(palette_labels.contains(&"Clear Error Logs"));
     assert!(palette_labels.contains(&"Dismiss Toasts"));
     state.command_palette = None;
@@ -1614,25 +1628,26 @@ async fn logs_tab_navigation_badge_filtering_search_copy_and_clear() {
     );
     assert_eq!(state.unread_error_count, 1);
 
-    // 80-col header renders red bold unread badge `9:Logs●1`
+    // 80-col header renders red bold unread badge `L●1` / `L:Logs●1`
     let (buf, txt80) = draw_to_string(&mut state, 80, 24);
-    assert!(txt80.contains("9:Logs●1"));
-    let logs_rect = state
-        .tab_bar_areas
-        .iter()
-        .find(|(t, _)| *t == TabId::Logs)
-        .unwrap()
-        .1;
-    assert_eq!(buf[(logs_rect.x, logs_rect.y)].fg, state.palette().danger);
     assert!(
-        buf[(logs_rect.x, logs_rect.y)]
-            .modifier
-            .contains(ratatui::style::Modifier::BOLD)
+        txt80.contains("L:Logs●1") || txt80.contains("L●1"),
+        "80x24 header must show unread error badge:\n{txt80}"
     );
+    let badge_x = (0u16..80)
+        .find(|&x| {
+            buf[(x, 1)].symbol() == "L"
+                && buf[(x, 1)].fg == state.palette().danger
+                && buf[(x, 1)]
+                    .modifier
+                    .contains(ratatui::style::Modifier::BOLD)
+        })
+        .expect("red bold L error badge on tab row");
+    assert_eq!(buf[(badge_x, 1)].fg, state.palette().danger);
 
-    // Switching to Tab 9 resets unread_error_count and dispatches ListDiagnosticLogs { limit: 200 }
-    let effects = state.apply_action(Action::SelectTab(TabId::Logs));
-    assert_eq!(state.active_tab, TabId::Logs);
+    // Opening Logs & Jobs overlay resets unread_error_count and dispatches ListDiagnosticLogs { limit: 200 }
+    let effects = state.apply_action(Action::ToggleLogsJobsOverlay);
+    assert!(state.show_logs_jobs_overlay);
     assert_eq!(state.unread_error_count, 0);
     assert!(effects.iter().any(|e| matches!(
         e,
@@ -1786,7 +1801,7 @@ async fn floating_toasts_dedup_ttl_dismiss_modal_isolation_and_auto_capture() {
     let (_buf, txt) = draw_to_string(&mut state, 120, 36);
     assert!(txt.contains("I/O timeout"));
     assert!(txt.contains("(x2)"));
-    assert!(txt.contains("Press [9] for Logs"));
+    assert!(txt.contains("Press [L] for Logs"));
     assert_eq!(state.toast_areas.len(), 1);
 
     // 2. Clicking inside toast area dismisses the toast
@@ -2019,8 +2034,9 @@ async fn phase_a_hybrid_rail_keycap_bar_icon_set_focus_and_keybinding_fixes() {
 
     let (backend, mut state) = populated_mock_state().await;
 
-    // 1. JunkRadar `t` cycles Theme everywhere; `n` captures Snapshot
-    state.apply_action(Action::SelectTab(TabId::JunkRadar));
+    // 1. Agents/JunkRadar `t` cycles Theme everywhere; `n` captures Snapshot
+    state.apply_action(Action::SelectTab(TabId::Agents));
+    state.agents_subview = AgentsSubView::JunkRadar;
     assert_eq!(
         map_key_event(
             KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE),
@@ -2126,45 +2142,45 @@ async fn phase_a_hybrid_rail_keycap_bar_icon_set_focus_and_keybinding_fixes() {
     state.apply_action(Action::SelectTab(TabId::Dashboard));
     let (_buf130, txt130) = draw_to_string(&mut state, 130, 38);
     assert_eq!(state.last_layout_tier, LayoutTier::Wide);
-    assert_eq!(state.tab_bar_areas.len(), 11);
+    assert_eq!(state.tab_bar_areas.len(), 10);
     assert!(txt130.contains("▌"));
     assert!(txt130.contains("!2"));
     assert!(txt130.contains("●1"));
     assert!(txt130.contains("[?] Help"));
 
-    // Click rail tab item (Tools)
+    // Click rail tab item (AppsUpgrades)
     let tools_rail_rect = state
         .tab_bar_areas
         .iter()
-        .find(|(t, _)| *t == TabId::Tools)
+        .find(|(t, _)| *t == TabId::AppsUpgrades)
         .unwrap()
         .1;
     assert!(tools_rail_rect.width < 22);
     state.apply_action(Action::MouseClick(tools_rail_rect.x + 1, tools_rail_rect.y));
-    assert_eq!(state.active_tab, TabId::Tools);
+    assert_eq!(state.active_tab, TabId::AppsUpgrades);
 
-    // Compact 80x24 in EN and VI: all 11 tabs fit, Agents !2 + Logs ●1 + [?] Help visible
+    // Compact 80x24 in EN and VI: all 10 tabs fit, Agents !2 + L●1 + Recov + System + [?] Help visible
     state.language = Language::En;
     state.active_tab = TabId::Cleaner;
     let (_buf80_en, txt80_en) = draw_to_string(&mut state, 80, 24);
     assert_eq!(state.last_layout_tier, LayoutTier::Compact);
-    assert_eq!(state.tab_bar_areas.len(), 11);
+    assert_eq!(state.tab_bar_areas.len(), 10);
     assert!(state.tab_bar_areas.iter().all(|(_, r)| r.x + r.width <= 80));
-    assert!(txt80_en.contains("6:Agent!2"));
-    assert!(txt80_en.contains("9:Logs●1"));
-    assert!(txt80_en.contains("0:Upd"));
-    assert!(txt80_en.contains("R:Rec"));
+    assert!(txt80_en.contains("8:Agent!2"));
+    assert!(txt80_en.contains("L:Logs●1") || txt80_en.contains("L●1"));
+    assert!(txt80_en.contains("0:System"));
+    assert!(txt80_en.contains("6:Recov"));
     assert!(txt80_en.contains("[?] Help"));
 
     state.language = Language::Vi;
     let (_buf80_vi, txt80_vi) = draw_to_string(&mut state, 80, 24);
-    assert_eq!(state.tab_bar_areas.len(), 11);
+    assert_eq!(state.tab_bar_areas.len(), 10);
     assert!(state.tab_bar_areas.iter().all(|(_, r)| r.x + r.width <= 80));
     assert!(txt80_vi.contains("1:Tổng"));
-    assert!(txt80_vi.contains("6:Agent!2"));
-    assert!(txt80_vi.contains("9:Nhật●1"));
-    assert!(txt80_vi.contains("0:C.Nhật"));
-    assert!(txt80_vi.contains("R:K.P"));
+    assert!(txt80_vi.contains("8:Agent!2"));
+    assert!(txt80_vi.contains("L:Nhật●1") || txt80_vi.contains("L●1"));
+    assert!(txt80_vi.contains("0:Hệ"));
+    assert!(txt80_vi.contains("6:Khôi"));
     assert!(txt80_vi.contains("[?] Trợ giúp"));
 
     // ConfigUpdated clears config_dirty
@@ -2558,6 +2574,7 @@ async fn phase_c_monitor_80x24_processes_sort_and_scroll() {
                 cpu_percent: 5.0,
                 mem_bytes: 900 * 1024 * 1024,
                 disk_write_bytes_per_sec: 1024.0,
+                energy_impact_score: None,
             },
             broomie_core::monitor::TopProcessEntry {
                 pid: 105,
@@ -2565,6 +2582,7 @@ async fn phase_c_monitor_80x24_processes_sort_and_scroll() {
                 cpu_percent: 88.5,
                 mem_bytes: 120 * 1024 * 1024,
                 disk_write_bytes_per_sec: 4096.0,
+                energy_impact_score: None,
             },
             broomie_core::monitor::TopProcessEntry {
                 pid: 250,
@@ -2572,6 +2590,7 @@ async fn phase_c_monitor_80x24_processes_sort_and_scroll() {
                 cpu_percent: 42.0,
                 mem_bytes: 400 * 1024 * 1024,
                 disk_write_bytes_per_sec: 2048.0,
+                energy_impact_score: None,
             },
         ];
     }
@@ -2691,7 +2710,8 @@ async fn phase_c_agents_preserve_collapsed_state_and_zero_debug_leaks() {
 async fn phase_c_junk_radar_timer_badge_growth_audit_and_keys() {
     let (_backend, mut state) = populated_mock_state().await;
     state.dismiss_toasts();
-    state.apply_action(Action::SelectTab(TabId::JunkRadar));
+    state.apply_action(Action::SelectTab(TabId::Agents));
+    state.agents_subview = AgentsSubView::JunkRadar;
     state.radar_timer = Some(broomie_core::monitor::TimerStatus {
         installed: true,
         backend: "systemd-user".to_string(),
@@ -2744,7 +2764,7 @@ async fn phase_c_junk_radar_timer_badge_growth_audit_and_keys() {
 async fn phase_c_tools_apps_correlation_and_settings_icon_set_dirty() {
     let (_backend, mut state) = populated_mock_state().await;
     state.dismiss_toasts();
-    state.apply_action(Action::SelectTab(TabId::Tools));
+    state.apply_action(Action::SelectTab(TabId::AppsUpgrades));
     state.tools_subview = ToolsSubView::Apps;
 
     // Add a remnant correlated to `Slack` (`com.slack.Slack`) and verify correlation + zero {:?}
@@ -2769,10 +2789,12 @@ async fn phase_c_tools_apps_correlation_and_settings_icon_set_dirty() {
     assert!(!txt_st.contains("SystemdUser"));
     assert!(!txt_st.contains("XdgAutostart"));
 
-    // Settings: cycle IconSet at index 3 -> sets config_dirty & renders Unsaved badge
+    // Settings: cycle IconSet at ID 3 -> sets config_dirty & renders Unsaved badge
+    state.active_tab = TabId::SystemSettings;
     state.tools_subview = ToolsSubView::Settings;
     state.config_dirty = false;
-    state.settings_selected = 3; // Icon Set
+    state.settings_expanded_groups = [true; 4];
+    state.expand_and_select_setting(3); // Icon Set
     let before_icon = state.icon_set;
     state.apply_action(Action::EnterItem);
     assert_ne!(state.icon_set, before_icon);
@@ -2787,7 +2809,8 @@ async fn phase_c_tools_apps_correlation_and_settings_icon_set_dirty() {
 async fn phase_c_logs_detail_scroll_and_zero_debug_leaks() {
     let (backend, mut state) = populated_mock_state().await;
     state.dismiss_toasts();
-    state.apply_action(Action::SelectTab(TabId::Logs));
+    state.apply_action(Action::ToggleLogsJobsOverlay);
+    state.logs_jobs_tab = LogsJobsOverlayTab::Logs;
     dispatch_into_state(
         &backend,
         &mut state,
@@ -2849,7 +2872,7 @@ async fn phase_c_bottom_right_toasts_and_modal_backdrop_scrim_rounded() {
     );
     assert!(rect.width <= 36, "toast width must be <=36 on <100 cols");
     assert!(rect.x + rect.width <= 80);
-    assert!(txt_toast.contains("Press [9] for Logs"));
+    assert!(txt_toast.contains("Press [L] for Logs"));
 
     // ConfirmModal applies backdrop scrim (Modifier::DIM + palette.scrim bg) and Rounded borders (`╭`)
     state.confirm_modal = Some(ConfirmModal {
@@ -2971,7 +2994,7 @@ async fn uninstall_config_refs_and_official_warning_rendering() {
     let (_backend, mut state) = populated_mock_state().await;
     state.dismiss_toasts();
     state.diagnostic_logs.clear();
-    state.active_tab = TabId::Tools;
+    state.active_tab = TabId::AppsUpgrades;
     state.tools_subview = ToolsSubView::Apps;
 
     // 1. UninstallConfigRefsReady without official_warning stores refs and pushes Info toast with file:line
@@ -3391,6 +3414,7 @@ async fn m2_monitor_hardware_network_and_tools_orphans_outdated_wiring() {
             healthy: Some(false),
             detail: "SMART FAILED".to_string(),
         }],
+        bluetooth_batteries: Vec::new(),
     }));
     let failing_score = state
         .system_health_score()
@@ -3425,8 +3449,8 @@ async fn m2_monitor_hardware_network_and_tools_orphans_outdated_wiring() {
     assert!(txt_fail.contains("Failing"));
     assert!(!txt_fail.contains("HealthGrade::"));
 
-    // 3. Entering TabId::Tools & refreshing (`s`/`r`) dispatch ScanOrphanedAppData & ScanOutdatedPackages
-    let enter_tools = state.apply_action(Action::SelectTab(TabId::Tools));
+    // 3. Entering TabId::AppsUpgrades & refreshing (`s`/`r`) dispatch ScanOrphanedAppData & ScanOutdatedPackages
+    let enter_tools = state.apply_action(Action::SelectTab(TabId::AppsUpgrades));
     assert!(
         enter_tools
             .iter()
@@ -3684,6 +3708,8 @@ async fn m3_disk_media_duplicates_keep_guard_and_trash() {
                         dhash: Some(0x1122_3344_5566_7788),
                         audio_key: None,
                         is_recommended_keep: true,
+                        exif_taken_at: None,
+                        acoustic_fp: None,
                     },
                     MediaItem {
                         path: img_dup.clone(),
@@ -3697,6 +3723,8 @@ async fn m3_disk_media_duplicates_keep_guard_and_trash() {
                         dhash: Some(0x1122_3344_5566_7789),
                         audio_key: None,
                         is_recommended_keep: false,
+                        exif_taken_at: None,
+                        acoustic_fp: None,
                     },
                 ],
                 wasted_bytes: 900_000,
@@ -3718,6 +3746,8 @@ async fn m3_disk_media_duplicates_keep_guard_and_trash() {
                         dhash: None,
                         audio_key: Some("artist|track".to_string()),
                         is_recommended_keep: true,
+                        exif_taken_at: None,
+                        acoustic_fp: None,
                     },
                     MediaItem {
                         path: aud_dup1.clone(),
@@ -3731,6 +3761,8 @@ async fn m3_disk_media_duplicates_keep_guard_and_trash() {
                         dhash: None,
                         audio_key: Some("artist|track".to_string()),
                         is_recommended_keep: false,
+                        exif_taken_at: None,
+                        acoustic_fp: None,
                     },
                     MediaItem {
                         path: aud_dup2.clone(),
@@ -3744,6 +3776,8 @@ async fn m3_disk_media_duplicates_keep_guard_and_trash() {
                         dhash: None,
                         audio_key: Some("artist|track".to_string()),
                         is_recommended_keep: false,
+                        exif_taken_at: None,
+                        acoustic_fp: None,
                     },
                 ],
                 wasted_bytes: 10_500_000,
@@ -3923,8 +3957,8 @@ async fn m3_tools_sentinel_status_and_events_wiring() {
     let (backend, mut state) = populated_mock_state().await;
     state.dismiss_toasts();
 
-    // Entering TabId::Tools & refreshing (`s`/`r`) dispatch SentinelStatus & ListSentinelEvents
-    let enter_eff = state.apply_action(Action::SelectTab(TabId::Tools));
+    // Entering TabId::SystemSettings & refreshing (`s`/`r`) dispatch SentinelStatus & ListSentinelEvents
+    let enter_eff = state.apply_action(Action::SelectTab(TabId::SystemSettings));
     assert!(
         enter_eff
             .iter()
@@ -3965,6 +3999,7 @@ async fn m3_tools_sentinel_status_and_events_wiring() {
             "/home/tester/.config/systemd/user/broomie-sentinel.service",
         )),
         detail: "Sentinel active".to_string(),
+        active: Some(true),
     }));
     state.apply_event(CoreEvent::SentinelEventsReady(vec![SentinelEventRecord {
         id: Some(1),
@@ -4047,6 +4082,7 @@ async fn inspector_focus_gating_and_compact_monitor_hw_net_toggle() {
             healthy: Some(true),
             detail: "Passed".to_string(),
         }],
+        bluetooth_batteries: Vec::new(),
     }));
     state.apply_event(CoreEvent::ProcessNetworkReady(vec![ProcessSocketSummary {
         pid: 4242,
@@ -4066,12 +4102,13 @@ async fn inspector_focus_gating_and_compact_monitor_hw_net_toggle() {
     state.apply_action(Action::MoveDown);
     assert_eq!(state.dashboard_action_selected, 1);
 
-    state.apply_action(Action::SelectTab(TabId::Tools));
+    state.apply_action(Action::SelectTab(TabId::AppsUpgrades));
     state.tools_subview = ToolsSubView::Startup;
     assert!(!state.active_view_has_inspector());
     state.apply_action(Action::ToggleFocusPane);
     assert_eq!(state.focus_pane, FocusPane::Master);
 
+    state.active_tab = TabId::SystemSettings;
     state.tools_subview = ToolsSubView::Settings;
     assert!(!state.active_view_has_inspector());
     state.apply_action(Action::ToggleFocusPane);
@@ -4268,9 +4305,9 @@ async fn clean_completed_prunes_smart_care_and_sentinel_toggle_and_scroll_clamp(
     assert_eq!(sc.safe_clean_items[0].id, "safe.b");
     assert_eq!(sc.safe_reclaimable_bytes, 2_500);
 
-    // 2. Sentinel install/uninstall toggle via `W` in Tools & Command Palette
-    let enter_effects = state.apply_action(Action::SelectTab(TabId::Tools));
-    state.tools_subview = ToolsSubView::Apps;
+    // 2. Sentinel install/uninstall toggle via `W` in SystemSettings & Command Palette
+    let enter_effects = state.apply_action(Action::SelectTab(TabId::SystemSettings));
+    state.tools_subview = ToolsSubView::Settings;
     for eff in enter_effects {
         if let TuiEffect::DispatchCore(cmd) = eff {
             dispatch_into_state(&backend, &mut state, cmd).await;
@@ -4319,7 +4356,8 @@ async fn clean_completed_prunes_smart_care_and_sentinel_toggle_and_scroll_clamp(
     assert_eq!(state.help_scroll, max_help.saturating_sub(1));
     state.apply_action(Action::ToggleHelp);
 
-    state.apply_action(Action::SelectTab(TabId::Logs));
+    state.apply_action(Action::ToggleLogsJobsOverlay);
+    state.logs_jobs_tab = LogsJobsOverlayTab::Logs;
     state.diagnostic_logs = vec![broomie_core::DiagnosticEntry {
         id: 1,
         timestamp: Utc::now(),
@@ -4355,8 +4393,8 @@ async fn tools_settings_start_with_system_render_and_toggle() {
     let (backend, mut state) = populated_mock_state().await;
     state.dismiss_toasts();
 
-    // Entering TabId::Tools and refreshing (`s`/`r`) dispatch GetAutoStartStatus
-    let enter_eff = state.apply_action(Action::SelectTab(TabId::Tools));
+    // Entering TabId::SystemSettings and refreshing (`s`/`r`) dispatch GetAutoStartStatus
+    let enter_eff = state.apply_action(Action::SelectTab(TabId::SystemSettings));
     assert!(
         enter_eff
             .iter()
@@ -4382,7 +4420,7 @@ async fn tools_settings_start_with_system_render_and_toggle() {
     assert_eq!(initial_status.mode, AutoStartMode::Gui);
 
     state.tools_subview = ToolsSubView::Settings;
-    state.settings_selected = 8; // Start with System
+    state.expand_and_select_setting(8); // Start with System
 
     // Verify EN & VI rendering across compact (80x24) and wide (130x38) viewports
     for lang in [Language::En, Language::Vi] {
@@ -4499,7 +4537,7 @@ async fn runtime_mode_badge_renders_daemon_and_standalone_across_viewports() {
 
     let (_backend, mut state) = populated_mock_state().await;
     state.dismiss_toasts();
-    state.active_tab = TabId::Tools;
+    state.active_tab = TabId::SystemSettings;
     state.tools_subview = ToolsSubView::Settings;
 
     // 1. Standalone mode in EN & VI at 80x24 and 130x38
@@ -4592,7 +4630,7 @@ async fn tools_settings_daemon_auto_start_and_idle_timeout_cycle_and_save() {
 
     let (backend, mut state) = populated_mock_state().await;
     state.dismiss_toasts();
-    state.active_tab = TabId::Tools;
+    state.active_tab = TabId::SystemSettings;
     state.tools_subview = ToolsSubView::Settings;
 
     // When auto_start_status is None, ToggleAutoStart defaults to AutoStartMode::Daemon
@@ -4616,9 +4654,9 @@ async fn tools_settings_daemon_auto_start_and_idle_timeout_cycle_and_save() {
         },
     ));
 
-    // Row 9: Daemon Mode (Auto-Start) toggles On <-> Off via Enter / Space
+    // Setting 9: Daemon Mode (Auto-Start) toggles On <-> Off via Enter / Space
     assert!(state.config.daemon_auto_start);
-    state.settings_selected = 9;
+    state.expand_and_select_setting(9);
     let (_b0, txt_on) = draw_to_string(&mut state, 80, 24);
     assert!(txt_on.contains("Daemon Mode (Auto-Start)"));
     assert!(txt_on.contains("On"));
@@ -4634,9 +4672,9 @@ async fn tools_settings_daemon_auto_start_and_idle_timeout_cycle_and_save() {
     state.apply_action(Action::ToggleSelect);
     assert!(state.config.daemon_auto_start);
 
-    // Row 10: Daemon Idle Timeout cycles 300 -> 900 -> 0 (Persistent) -> 60 -> 300
+    // Setting 10: Daemon Idle Timeout cycles 300 -> 900 -> 0 (Persistent) -> 60 -> 300
     state.language = Language::En;
-    state.settings_selected = 10;
+    state.expand_and_select_setting(10);
     assert_eq!(state.config.daemon_idle_timeout_secs, 300);
 
     state.apply_action(Action::EnterItem);
@@ -4662,9 +4700,9 @@ async fn tools_settings_daemon_auto_start_and_idle_timeout_cycle_and_save() {
     assert_eq!(state.config.daemon_idle_timeout_secs, 300);
 
     // Toggle daemon_auto_start off and cycle timeout to 900, then SaveConfig
-    state.settings_selected = 9;
+    state.expand_and_select_setting(9);
     state.apply_action(Action::EnterItem);
-    state.settings_selected = 10;
+    state.expand_and_select_setting(10);
     state.apply_action(Action::EnterItem);
     assert!(!state.config.daemon_auto_start);
     assert_eq!(state.config.daemon_idle_timeout_secs, 900);
@@ -4691,18 +4729,18 @@ async fn update_tab_navigation_cache_toast_minihud_badge_and_apply_confirm() {
     let (backend, mut state) = populated_mock_state().await;
     state.active_tab = TabId::Dashboard;
 
-    // 1. Key '0' selects TabId::Update, and Tab/Shift+Tab cycle cleanly across all 11 tabs
+    // 1. Key '0' selects TabId::SystemSettings, and Tab/Shift+Tab cycle cleanly across all 10 tabs
     assert_eq!(
         map_key_event(
             KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE),
             &state
         ),
-        Action::SelectTab(TabId::Update)
+        Action::SelectTab(TabId::SystemSettings)
     );
-    assert_eq!(TabId::Logs.next(), TabId::Update);
-    assert_eq!(TabId::Update.next(), TabId::Recovery);
-    assert_eq!(TabId::Recovery.next(), TabId::Dashboard);
-    assert_eq!(TabId::Dashboard.prev(), TabId::Recovery);
+    assert_eq!(TabId::AppsUpgrades.next(), TabId::SystemSettings);
+    assert_eq!(TabId::SystemSettings.next(), TabId::Dashboard);
+    assert_eq!(TabId::Recovery.next(), TabId::Monitor);
+    assert_eq!(TabId::Dashboard.prev(), TabId::SystemSettings);
 
     // Command Palette contains Update tab jump entry
     state.apply_action(Action::OpenCommandPalette);
@@ -4759,9 +4797,11 @@ async fn update_tab_navigation_cache_toast_minihud_badge_and_apply_confirm() {
         "130x38 must show update pill:\n{txt130}"
     );
 
-    // 3. Entering TabId::Update dispatches CoreCommand::CheckUpdate { force: false }
-    let enter_effects = state.apply_action(Action::SelectTab(TabId::Update));
-    assert_eq!(state.active_tab, TabId::Update);
+    // 3. Entering SystemSettings/Update dispatches CoreCommand::CheckUpdate { force: false }
+    state.tools_subview = ToolsSubView::Update;
+    let enter_effects = state.apply_action(Action::SelectTab(TabId::SystemSettings));
+    assert_eq!(state.active_tab, TabId::SystemSettings);
+    assert_eq!(state.tools_subview, ToolsSubView::Update);
     assert!(enter_effects.iter().any(|e| matches!(
         e,
         TuiEffect::DispatchCore(CoreCommand::CheckUpdate {
@@ -5614,6 +5654,8 @@ async fn v0_3_0_recovery_smart_gate_and_predictive_smart_monitor() {
                 grade: SmartHealthGrade::Failing,
                 temperature_c: Some(54),
                 wear_percent: None,
+                power_on_hours: None,
+                data_units_written_tb: None,
                 reallocated_sectors: Some(12),
                 reported_uncorrect: Some(4),
                 command_timeouts: Some(2),
@@ -5632,6 +5674,8 @@ async fn v0_3_0_recovery_smart_gate_and_predictive_smart_monitor() {
                 grade: SmartHealthGrade::Warning,
                 temperature_c: Some(40),
                 wear_percent: None,
+                power_on_hours: None,
+                data_units_written_tb: None,
                 reallocated_sectors: Some(2),
                 reported_uncorrect: Some(0),
                 command_timeouts: Some(0),
@@ -5650,6 +5694,8 @@ async fn v0_3_0_recovery_smart_gate_and_predictive_smart_monitor() {
                 grade: SmartHealthGrade::Healthy,
                 temperature_c: Some(38),
                 wear_percent: Some(3),
+                power_on_hours: None,
+                data_units_written_tb: None,
                 reallocated_sectors: None,
                 reported_uncorrect: None,
                 command_timeouts: None,
@@ -6056,7 +6102,7 @@ async fn v0_3_0_tools_factory_reset_forced_uninstall_and_sentinel_leftovers() {
 
     let (backend, mut state) = populated_mock_state().await;
     state.dismiss_toasts();
-    state.active_tab = TabId::Tools;
+    state.active_tab = TabId::AppsUpgrades;
     state.tools_subview = ToolsSubView::Apps;
     state.tools_selected = state
         .filtered_installed_apps()
@@ -6122,8 +6168,9 @@ async fn v0_3_0_tools_factory_reset_forced_uninstall_and_sentinel_leftovers() {
         })
     )));
 
-    // 3. Junk Radar -> Sentinel (`CleanSentinelLeftovers` -> BuildSentinelLeftoverItems -> ConfirmModal -> CleanItems Trash)
-    state.apply_action(Action::SelectTab(TabId::JunkRadar));
+    // 3. Agents -> Junk Radar -> Sentinel (`CleanSentinelLeftovers` -> BuildSentinelLeftoverItems -> ConfirmModal -> CleanItems Trash)
+    state.apply_action(Action::SelectTab(TabId::Agents));
+    state.agents_subview = AgentsSubView::JunkRadar;
     state.radar_subview = RadarSubView::Sentinel;
     state.radar_selected = 0;
     // Populate deterministic sentinel event from MockCoreBackend (or explicit event)
@@ -6204,7 +6251,7 @@ async fn v0_3_0_browser_domain_storage_and_extensions_rendering() {
     }
     assert!(!state.browser_domains.is_empty());
 
-    let enter_tools = state.apply_action(Action::SelectTab(TabId::Tools));
+    let enter_tools = state.apply_action(Action::SelectTab(TabId::AppsUpgrades));
     assert!(enter_tools.iter().any(|e| matches!(
         e,
         TuiEffect::DispatchCore(CoreCommand::ListBrowserExtensions)
@@ -6243,7 +6290,7 @@ async fn v0_3_0_browser_domain_storage_and_extensions_rendering() {
         assert!(!txt.contains("DomainStorageEntry"));
     }
 
-    state.active_tab = TabId::Tools;
+    state.active_tab = TabId::AppsUpgrades;
     state.tools_subview = ToolsSubView::Apps;
     state.focus_pane = broomie_tui::FocusPane::Inspector;
     for lang in [Language::En, Language::Vi] {
@@ -6328,6 +6375,18 @@ async fn v0_4_0_dev_caches_ai_models_agent_storage_git_hygiene_and_dev_infra() {
     assert!(ag_txt.contains("Coding Agent Data & Storage"));
     assert!(ag_txt.contains("Cursor"));
     assert!(ag_txt.contains("Claude Code"));
+    // Provide a concrete stale transcript `.jsonl` path inside `.claude/projects/<project>/`
+    // matching `ProtectedTargetException::ClaudeStaleTranscript` safety enforcement.
+    if let Some(report) = &mut state.agent_storage {
+        for entry in &mut report.entries {
+            if entry.id == "agent.claude:transcripts" {
+                entry.path = state
+                    .paths
+                    .home
+                    .join(".claude/projects/sample-proj/stale-session.jsonl");
+            }
+        }
+    }
     state.apply_action(Action::SelectSafe);
     state.apply_action(Action::TriggerClean);
     assert!(matches!(
@@ -6394,7 +6453,7 @@ async fn v0_4_0_tools_persistence_toggle_vt_secrets_and_privacy() {
         backend_no_vt.profile(),
         backend_no_vt.config(),
         backend_no_vt.paths(),
-        Some(TabId::Tools),
+        Some(TabId::SystemSettings),
     );
     assert!(state.persistence_hide_verified_os);
 
@@ -6615,7 +6674,7 @@ async fn v0_5_0_uninstall_ux_sort_inspector_and_live_page_window() {
         backend.profile(),
         backend.config(),
         backend.paths(),
-        Some(TabId::Tools),
+        Some(TabId::AppsUpgrades),
     );
     state.tools_subview = ToolsSubView::Apps;
 
@@ -6928,7 +6987,7 @@ async fn v0_5_0_f11_universal_upgrade_and_machine_bundle() {
         backend.profile(),
         backend.config(),
         backend.paths(),
-        Some(TabId::Tools),
+        Some(TabId::AppsUpgrades),
     );
     state.tools_subview = ToolsSubView::Upgrades;
 
@@ -7058,6 +7117,8 @@ async fn v0_5_0_f17_ddrescue_heatmap_and_lost_partitions() {
         bytes_bad: 500_000,
         total_bytes: 10_000_000,
         current_offset: 8_250_000,
+        thermal_paused: false,
+        temperature_c: None,
     }));
 
     let tmp_dir = tempfile::tempdir().unwrap();
@@ -7275,7 +7336,7 @@ async fn v0_5_0_f20_bandwidth_deep_sensors_and_boot_gantt() {
 #[tokio::test]
 async fn v0_6_0_f12_install_trace_workflow_and_i18n() {
     let (backend, mut state) = populated_mock_state().await;
-    state.active_tab = TabId::Tools;
+    state.active_tab = TabId::AppsUpgrades;
     state.tools_subview = ToolsSubView::Apps;
 
     // 1. Capture baseline via 'b'
@@ -7532,8 +7593,8 @@ async fn v0_6_0_f21_f22b_analytics_context_rules_and_pkg_lens() {
     assert!(txt_pkg_vi.contains("Không thuộc gói / Mồ côi"));
     state.language = Language::En;
 
-    // 3. F22b CleanerML & Community Rule Pack linter summary in Tools -> Settings
-    state.active_tab = TabId::Tools;
+    // 3. F22b CleanerML & Community Rule Pack linter summary in System & Settings
+    state.active_tab = TabId::SystemSettings;
     state.tools_subview = ToolsSubView::Settings;
     state.apply_event(CoreEvent::CleanerMlImported(Box::new(
         CleanerMlImportReport {
@@ -7642,8 +7703,8 @@ async fn v0_6_0_coding_agent_expansion_and_command_palette() {
     assert!(txt_ag_vi.contains("Daemon Agent"));
     state.language = Language::En;
 
-    // 2. Tools -> Persistence (AgentHook) + Tools -> Secrets (4 new SecretFindingKinds)
-    state.active_tab = TabId::Tools;
+    // 2. System & Settings -> Persistence (AgentHook) + Secrets (4 new SecretFindingKinds)
+    state.active_tab = TabId::SystemSettings;
     state.tools_subview = ToolsSubView::Persistence;
     state.persistence_audit = Some(PersistenceAuditReport {
         entries: vec![PersistenceEntry {
@@ -8221,7 +8282,8 @@ async fn batch3_disk_badges_basket_insights_logs_upgrades_recovery_agents() {
     assert!(txt_ins.contains("Old Downloads"));
 
     // 2. Error Logs origin badges (`Current` / `History`)
-    state.active_tab = TabId::Logs;
+    state.show_logs_jobs_overlay = true;
+    state.logs_jobs_tab = LogsJobsOverlayTab::Logs;
     state.apply_event(CoreEvent::DiagnosticLogsReady(vec![
         DiagnosticEntry {
             id: 1,
@@ -8246,8 +8308,9 @@ async fn batch3_disk_badges_basket_insights_logs_upgrades_recovery_agents() {
     assert!(txt_log.contains("Current"));
     assert!(txt_log.contains("History"));
 
-    // 3. Tools Outdated & Upgrades SemVer diff badges (`[Patch]`, `[Minor]`, `[Major]`)
-    state.active_tab = TabId::Tools;
+    // 3. Apps & Upgrades SemVer diff badges (`[Patch]`, `[Minor]`, `[Major]`)
+    state.show_logs_jobs_overlay = false;
+    state.active_tab = TabId::AppsUpgrades;
     state.tools_subview = ToolsSubView::Upgrades;
     dispatch_into_state(
         &backend,
@@ -8497,7 +8560,8 @@ async fn logs_copy_single_and_all_filtered_with_mock_clipboard_en_and_vi() {
     }
 
     let (_backend, mut state) = populated_mock_state().await;
-    state.apply_action(Action::SelectTab(TabId::Logs));
+    state.apply_action(Action::ToggleLogsJobsOverlay);
+    state.logs_jobs_tab = LogsJobsOverlayTab::Logs;
     state.diagnostic_logs = vec![
         DiagnosticEntry {
             id: 101,
@@ -8675,7 +8739,8 @@ async fn logs_action_bar_footer_and_help_overlay_render_cleanly_without_overflow
     let (_backend, mut state) = populated_mock_state().await;
     state.paths = broomie_core::platform::StandardPaths::for_home(tmp.path().join("home"));
     state.dismiss_toasts();
-    state.apply_action(Action::SelectTab(TabId::Logs));
+    state.apply_action(Action::ToggleLogsJobsOverlay);
+    state.logs_jobs_tab = LogsJobsOverlayTab::Logs;
     state.diagnostic_logs = vec![DiagnosticEntry {
         id: 77,
         timestamp: Utc::now(),
@@ -8853,7 +8918,8 @@ fn tui_update_detects_background_work_and_offers_force_update_en_vi() {
         );
         assert!(state.has_active_background_for_update());
 
-        let enter_eff = state.apply_action(Action::SelectTab(TabId::Update));
+        state.tools_subview = ToolsSubView::Update;
+        let enter_eff = state.apply_action(Action::SelectTab(TabId::SystemSettings));
         assert!(
             enter_eff
                 .iter()
@@ -8913,8 +8979,9 @@ fn tui_update_detects_background_work_and_offers_force_update_en_vi() {
             } if repo == DEFAULT_UPDATE_REPO
         )));
 
-        // 3. Direct [F] key on Update tab opens ForceApplyUpdate confirmation, [y] executes it.
-        state.apply_action(Action::SelectTab(TabId::Update));
+        // 3. Direct [F] key on Update subview opens ForceApplyUpdate confirmation, [y] executes it.
+        state.tools_subview = ToolsSubView::Update;
+        state.apply_action(Action::SelectTab(TabId::SystemSettings));
         let direct_act = map_key_event(
             KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT),
             &state,
@@ -8969,9 +9036,10 @@ fn tui_update_detects_background_work_and_offers_force_update_en_vi() {
         assert_eq!(state.toasts[0].message, redirect_banner.message);
         assert_eq!(state.unread_error_count, unread_before);
 
-        // 5. Compact 80x24 Update tab with active background work never clips action pills.
+        // 5. Compact 80x24 Update view with active background work never clips action pills.
         state.confirm_modal = None;
-        state.apply_action(Action::SelectTab(TabId::Update));
+        state.tools_subview = ToolsSubView::Update;
+        state.apply_action(Action::SelectTab(TabId::SystemSettings));
         let _ = state.apply_action(Action::TriggerScan);
         let (_buf_80, txt_80) = draw_to_string(&mut state, 80, 24);
         assert!(
@@ -8993,8 +9061,9 @@ fn tui_force_update_checks_first_when_update_check_missing() {
         backend.profile(),
         backend.config(),
         backend.paths(),
-        Some(TabId::Update),
+        Some(TabId::SystemSettings),
     );
+    state.tools_subview = ToolsSubView::Update;
     state.update_check = None;
 
     let effects = state.apply_action(Action::ForceUpdate);
@@ -9437,8 +9506,8 @@ async fn cleanup_sort_across_cleaner_dev_and_orphans_with_selection_and_inspecto
         "dev.rust:cargo_cache"
     );
 
-    // 6. Orphaned App Data (`Tools -> Orphans`): Size ↓ (default), Confidence, Name, Kind
-    state.apply_action(Action::SelectTab(TabId::Tools));
+    // 6. Orphaned App Data (`AppsUpgrades -> Orphans`): Size ↓ (default), Confidence, Name, Kind
+    state.apply_action(Action::SelectTab(TabId::AppsUpgrades));
     state.tools_subview = ToolsSubView::Orphans;
     state.orphaned_app_data = vec![
         OrphanedAppEntry {
@@ -9571,7 +9640,7 @@ async fn cleanup_sort_across_cleaner_dev_and_orphans_with_selection_and_inspecto
         assert!(txt_d.contains(expected_sort_word));
         assert!(txt_d.contains(expected_footer));
 
-        state.active_tab = TabId::Tools;
+        state.active_tab = TabId::AppsUpgrades;
         state.tools_subview = ToolsSubView::Orphans;
         let (_buf_o, txt_o) = draw_to_string(&mut state, 80, 24);
         assert!(txt_o.contains(expected_sort_word));
@@ -9675,7 +9744,7 @@ async fn dev_deletion_mode_defaults_permanent_while_git_worktrees_stay_trash() {
 async fn scheduled_dev_cache_sweep_renders_and_dispatches_across_en_vi() {
     let (_backend, mut state) = populated_mock_state().await;
     state.dismiss_toasts();
-    state.apply_action(Action::SelectTab(TabId::Tools));
+    state.apply_action(Action::SelectTab(TabId::SystemSettings));
     state.tools_subview = ToolsSubView::Optimize;
 
     // Advance selection to dev-cache-sweep and seed active timer metadata
@@ -9821,7 +9890,7 @@ async fn tui_elevation_auto_skip_toctou_fallback_and_native_preference_routing()
     // 3. TOCTOU expiration fallback: if sudo -n expires between preflight & execution,
     //    ElevationAuthFailed cleanly opens ElevationModal for password entry!
     dispatch_into_state(&backend, &mut state, CoreCommand::ScanOptimizations).await;
-    state.apply_action(Action::SelectTab(TabId::Tools));
+    state.apply_action(Action::SelectTab(TabId::SystemSettings));
     state.tools_subview = ToolsSubView::Optimize;
     let elev_opt_idx = state
         .filtered_optimizations()
@@ -9901,7 +9970,12 @@ async fn tui_elevation_auto_skip_toctou_fallback_and_native_preference_routing()
     mac_profile.elevation_tools = vec![ElevationTool::Osascript, ElevationTool::Sudo];
     let mut mac_cfg = backend.config();
     mac_cfg.elevation_preference = ElevationPreference::NativePrompt;
-    let mut mac_state = AppState::new(mac_profile, mac_cfg, backend.paths(), Some(TabId::Tools));
+    let mut mac_state = AppState::new(
+        mac_profile,
+        mac_cfg,
+        backend.paths(),
+        Some(TabId::SystemSettings),
+    );
     mac_state.tools_subview = ToolsSubView::Optimize;
     mac_state.touchid_status = Some(TouchIdStatus {
         supported_os: true,
@@ -9931,9 +10005,10 @@ async fn tui_elevation_auto_skip_toctou_fallback_and_native_preference_routing()
         ));
     }
 
-    //    (c) Render Settings row 33 in EN & VI
+    //    (c) Render Settings ID 33 in EN & VI
+    state.active_tab = TabId::SystemSettings;
     state.tools_subview = ToolsSubView::Settings;
-    state.settings_selected = 33;
+    state.expand_and_select_setting(33);
     state.language = Language::En;
     let (_b_set_en, txt_set_en) = draw_to_string(&mut state, 120, 42);
     assert!(txt_set_en.contains("Elevation Prompt"));
@@ -10010,7 +10085,9 @@ async fn tui_btrfs_volume_breakdown_and_optimize_dry_run_cross_platform() {
             accessible_snapshot_count: None,
             root_required_for_snapshots: true,
             cli_hints: vec!["sudo snapper -c root list".to_string()],
+            qgroups: Vec::new(),
         }),
+        reconciliation: None,
         notes: Vec::new(),
     });
 
@@ -10083,7 +10160,7 @@ async fn tui_btrfs_volume_breakdown_and_optimize_dry_run_cross_platform() {
         reversible: false,
     };
 
-    state.active_tab = TabId::Tools;
+    state.active_tab = TabId::SystemSettings;
     state.tools_subview = ToolsSubView::Optimize;
     state.optimizations = Some(OptimizationReport {
         recommendations: vec![btrfs_rec, pac_rec],
@@ -10213,7 +10290,7 @@ async fn tui_session_elevation_password_caching_lifecycle_and_invalidation() {
         backend.profile(),
         backend.config(),
         backend.paths(),
-        Some(TabId::Tools),
+        Some(TabId::SystemSettings),
     );
     state.tools_subview = ToolsSubView::Optimize;
     state.config.elevation_preference = ElevationPreference::Auto;
@@ -10538,14 +10615,15 @@ async fn tui_update_available_popup_queue_actions_and_external_pkg() {
         Some(ConfirmAction::UpdateAvailablePrompt)
     ));
 
-    // 5. Pressing '0' switches to TabId::Update and closes the modal.
+    // 5. Pressing '0' switches to SystemSettings (Update) and closes the modal.
     let open_notes = map_key_event(
         KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE),
         &state,
     );
     assert_eq!(open_notes, Action::OpenUpdateNotesFromModal);
     state.apply_action(open_notes);
-    assert_eq!(state.active_tab, TabId::Update);
+    assert_eq!(state.active_tab, TabId::SystemSettings);
+    assert_eq!(state.tools_subview, ToolsSubView::Update);
     assert!(state.confirm_modal.is_none());
 
     // 6. On Dashboard, Enter on ExternalPackageManager copies upgrade command instead of ApplyUpdate.
@@ -10575,4 +10653,406 @@ async fn tui_update_available_popup_queue_actions_and_external_pkg() {
             .iter()
             .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::ApplyUpdate { .. })))
     );
+}
+
+#[tokio::test]
+async fn dashboard_analyze_disk_and_space_breakdown_reset_dupes_subview_to_tree() {
+    let (_backend, mut state) = populated_mock_state().await;
+
+    // 1. Entering [5] Dupes sets DiskSubView::Duplicates; triggering InspectVolumeSpaceBreakdown
+    // switches to TabId::Disk and resets DiskSubView::Duplicates -> DiskSubView::Tree.
+    state.apply_action(Action::SelectTab(TabId::Dupes));
+    assert_eq!(state.active_tab, TabId::Dupes);
+    assert_eq!(state.disk_subview, DiskSubView::Duplicates);
+
+    let breakdown_eff = state.apply_action(Action::InspectVolumeSpaceBreakdown);
+    assert_eq!(state.active_tab, TabId::Disk);
+    assert_eq!(state.disk_subview, DiskSubView::Tree);
+    assert!(breakdown_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::InspectVolumeSpaceBreakdown { .. })
+    )));
+
+    // 2. Sibling Action::InspectPackageDiskOwnership also resets Duplicates -> Tree cleanly.
+    state.apply_action(Action::SelectTab(TabId::Dupes));
+    assert_eq!(state.disk_subview, DiskSubView::Duplicates);
+    state.apply_action(Action::InspectPackageDiskOwnership);
+    assert_eq!(state.active_tab, TabId::Disk);
+    assert_eq!(state.disk_subview, DiskSubView::Tree);
+
+    // 3. Dashboard Quick Action 3 ("Analyze Disk") switches to TabId::Disk and resets Duplicates -> Tree.
+    state.apply_action(Action::SelectTab(TabId::Dupes));
+    assert_eq!(state.disk_subview, DiskSubView::Duplicates);
+    state.apply_action(Action::SelectTab(TabId::Dashboard));
+    state.dashboard_action_selected = 3;
+    let analyze_eff = state.apply_action(Action::EnterItem);
+    assert_eq!(state.active_tab, TabId::Disk);
+    assert_eq!(state.disk_subview, DiskSubView::Tree);
+    assert!(
+        analyze_eff
+            .iter()
+            .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::ScanDisk { .. })))
+    );
+}
+
+#[tokio::test]
+async fn tui_v11_space_lens_bar_legend_basis_provenance_and_up_rehighlight() {
+    use broomie_core::analyzer::{
+        DiskSizeBasis, DiskTreeCloudStats, DiskTreeNode, DiskTreeScanExtras, NodeProvenanceFlags,
+        VolumeSpaceBreakdown, reconcile_volume_space,
+    };
+    use broomie_core::cleaners::CleanMethod;
+
+    let (_backend, mut state) = populated_mock_state().await;
+    let root_path = PathBuf::from("/tmp/v11_root");
+    let dir_a = DiskTreeNode {
+        name: "alpha".to_string(),
+        path: root_path.join("alpha"),
+        size_bytes: 5_000,
+        apparent_bytes: 5_000,
+        is_dir: true,
+        file_count: 1,
+        dir_count: 0,
+        modified_at: None,
+        children: vec![DiskTreeNode {
+            name: "inner.bin".to_string(),
+            path: root_path.join("alpha/inner.bin"),
+            size_bytes: 5_000,
+            apparent_bytes: 5_000,
+            is_dir: false,
+            file_count: 1,
+            dir_count: 0,
+            modified_at: None,
+            children: Vec::new(),
+        }],
+    };
+    let dir_b = DiskTreeNode {
+        name: "beta".to_string(),
+        path: root_path.join("beta"),
+        size_bytes: 1_000,
+        apparent_bytes: 40_000,
+        is_dir: true,
+        file_count: 1,
+        dir_count: 0,
+        modified_at: None,
+        children: vec![DiskTreeNode {
+            name: "disk.vhdx".to_string(),
+            path: root_path.join("beta/disk.vhdx"),
+            size_bytes: 1_000,
+            apparent_bytes: 40_000,
+            is_dir: false,
+            file_count: 1,
+            dir_count: 0,
+            modified_at: None,
+            children: Vec::new(),
+        }],
+    };
+    let tree = DiskTreeNode {
+        name: "v11_root".to_string(),
+        path: root_path.clone(),
+        size_bytes: 6_000,
+        apparent_bytes: 45_000,
+        is_dir: true,
+        file_count: 2,
+        dir_count: 2,
+        modified_at: None,
+        children: vec![dir_a, dir_b],
+    };
+
+    let mut provenance_by_path = std::collections::BTreeMap::new();
+    provenance_by_path.insert(root_path.join("alpha"), NodeProvenanceFlags::SKIPPED_MOUNT);
+    provenance_by_path.insert(
+        root_path.join("beta"),
+        NodeProvenanceFlags::FIRMLINK_TWIN | NodeProvenanceFlags::PERMISSION_DENIED,
+    );
+    let mut extras = DiskTreeScanExtras {
+        cloud_stats: DiskTreeCloudStats::default(),
+        permission_denied_count: 1,
+        unreadable_paths: vec![root_path.join("beta")],
+        provenance_by_path,
+        ..DiskTreeScanExtras::default()
+    };
+    extras.populate_precompacted_indices(&tree, 50);
+
+    state.disk_root = root_path.clone();
+    state.apply_event(CoreEvent::DiskTreeReady(tree));
+    state.apply_event(CoreEvent::DiskTreeExtrasReady(extras));
+    state.apply_action(Action::SelectTab(TabId::Disk));
+
+    // Provenance badges render in table mode
+    let (_buf, txt_table) = draw_to_string(&mut state, 140, 38);
+    assert!(
+        txt_table.contains("[Mnt]"),
+        "expected [Mnt] badge:\n{txt_table}"
+    );
+    assert!(
+        txt_table.contains("[Firm]"),
+        "expected [Firm] badge:\n{txt_table}"
+    );
+    assert!(
+        txt_table.contains("[Perm]"),
+        "expected [Perm] badge:\n{txt_table}"
+    );
+
+    // Drill into "beta" (index 1), then go Back -> "beta" is re-highlighted!
+    state.disk_selected = 1;
+    state.apply_action(Action::EnterItem);
+    assert_eq!(state.disk_breadcrumb, vec!["beta".to_string()]);
+    // In "beta", [Sparse] badge renders on disk.vhdx
+    let (_buf, txt_beta) = draw_to_string(&mut state, 140, 38);
+    assert!(
+        txt_beta.contains("[Sparse]"),
+        "expected [Sparse] badge:\n{txt_beta}"
+    );
+
+    // Bar mode inside "beta" renders `..` parent row and `[c]` color legend
+    state.apply_action(Action::ToggleDiskBarMode);
+    assert!(state.disk_bar_mode);
+    let (_buf, txt_bar) = draw_to_string(&mut state, 140, 38);
+    assert!(
+        txt_bar.contains(".."),
+        "expected `..` parent row in bar_mode:\n{txt_bar}"
+    );
+    assert!(
+        txt_bar.contains("[c]"),
+        "expected `[c]` color legend in bar_mode:\n{txt_bar}"
+    );
+
+    // GoBack from bar_mode re-highlights "beta" (index 1 in root under Allocated basis)
+    state.apply_action(Action::GoBack);
+    assert!(state.disk_breadcrumb.is_empty());
+    let rows = state.disk_nested_bar_rows(12);
+    assert_eq!(rows[state.disk_selected].name, "beta");
+
+    // Toggle DiskSizeBasis -> Apparent promotes "beta" (40_000) above "alpha" (5_000)
+    state.apply_action(Action::ToggleDiskBarMode);
+    state.apply_action(Action::ToggleDiskSizeBasis);
+    assert_eq!(state.disk_size_basis, DiskSizeBasis::Apparent);
+    let children_apparent = state.filtered_disk_children();
+    assert_eq!(children_apparent[0].name, "beta");
+
+    // Cycle SpaceLensViewMode -> MillerColumns -> FlatFiles
+    state.apply_action(Action::CycleSpaceLensViewMode);
+    assert_eq!(
+        state.disk_view_mode,
+        broomie_tui::SpaceLensViewMode::MillerColumns
+    );
+    let (_buf, txt_miller) = draw_to_string(&mut state, 140, 38);
+    assert!(txt_miller.contains("alpha") && txt_miller.contains("beta"));
+
+    state.apply_action(Action::CycleSpaceLensViewMode);
+    assert_eq!(
+        state.disk_view_mode,
+        broomie_tui::SpaceLensViewMode::FlatFiles
+    );
+    let (_buf, txt_flat) = draw_to_string(&mut state, 140, 38);
+    assert!(
+        txt_flat.contains("disk.vhdx"),
+        "expected flat file entry:\n{txt_flat}"
+    );
+
+    // HiddenSpaceReconciliation renders in Insights/Breakdown
+    state.disk_subview = broomie_tui::DiskSubView::Insights;
+    state.inspector_scroll = 0;
+    state.volume_space_breakdown = Some(VolumeSpaceBreakdown {
+        mount_point: PathBuf::from("/"),
+        filesystem: "ext4".to_string(),
+        total_bytes: 200_000,
+        used_bytes: 100_000,
+        available_bytes: 100_000,
+        scanned_bytes: 60_000,
+        purgeable_bytes: 10_000,
+        apfs_local_snapshots_bytes: 5_000,
+        apfs_snapshots: Vec::new(),
+        container_other_volumes_bytes: 20_000,
+        unreadable_or_hidden_bytes: 5_000,
+        cloud_placeholder_apparent_bytes: 0,
+        btrfs_audit: None,
+        reconciliation: Some(reconcile_volume_space(
+            100_000, 60_000, 80_000, 20_000, 10_000, 5_000, 1, 5_000, 0,
+        )),
+        notes: Vec::new(),
+    });
+    let (_buf, txt_rec) = draw_to_string(&mut state, 160, 42);
+    assert!(
+        txt_rec.contains("100.0%"),
+        "expected reconciliation percentage in inspector:\n{txt_rec}"
+    );
+
+    // CleanMethod::NativeRecycleBin formats without panic or raw enum debug
+    let recycle_lbl = broomie_tui::components::widgets::format_method_label(
+        &CleanMethod::NativeRecycleBin,
+        Language::En,
+    );
+    assert!(!recycle_lbl.is_empty());
+}
+
+#[tokio::test]
+async fn tui_v11_media_dupes_badges_pagination_select_similars_and_extent_dedupe() {
+    use broomie_core::analyzer::{
+        DedupeAction, DuplicateGroup, DuplicateReport, HygieneScanReport, MediaDuplicateGroup,
+        MediaDuplicateReport, MediaItem, MediaKind, SmartSelectStrategy,
+    };
+
+    let (_backend, mut state) = populated_mock_state().await;
+    state.apply_action(Action::SelectTab(TabId::Dupes));
+
+    // Exact dupes: ExtentDedupe action key [z] opens DeduplicateZeroLoss confirmation
+    state.duplicates = Some(DuplicateReport {
+        scanned_files: 2,
+        groups: vec![DuplicateGroup {
+            hash_hex: "abcdef123456".to_string(),
+            file_size: 8192,
+            paths: vec![PathBuf::from("/tmp/a.bin"), PathBuf::from("/tmp/b.bin")],
+            wasted_bytes: 8192,
+        }],
+        total_wasted_bytes: 8192,
+    });
+    state.hygiene = Some(HygieneScanReport::default());
+    state.apply_action(Action::DedupeZeroLossExtent);
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::DeduplicateZeroLoss {
+            action: DedupeAction::ExtentDedupe,
+            ..
+        })
+    ));
+    state.confirm_modal = None;
+
+    // Media Dupes 2.0: 25 groups -> 2 pages, zero auto-select, diff badges, explicit Select Similars
+    let mut groups = Vec::new();
+    for i in 0..25usize {
+        groups.push(MediaDuplicateGroup {
+            kind: MediaKind::Image,
+            group_key: format!("dhash:{i:016x}"),
+            max_hamming_distance: 2,
+            items: vec![
+                MediaItem {
+                    path: PathBuf::from(format!("/tmp/Pictures/keep_{i}.png")),
+                    kind: MediaKind::Image,
+                    size_bytes: 4_000_000,
+                    width: Some(3840),
+                    height: Some(2160),
+                    bitrate: None,
+                    duration_ms: None,
+                    is_lossless: true,
+                    dhash: Some(i as u64),
+                    audio_key: None,
+                    is_recommended_keep: true,
+                    exif_taken_at: None,
+                    acoustic_fp: None,
+                },
+                MediaItem {
+                    path: PathBuf::from(format!("/tmp/Downloads/dup_{i}.jpg")),
+                    kind: MediaKind::Image,
+                    size_bytes: 800_000,
+                    width: Some(1280),
+                    height: Some(720),
+                    bitrate: None,
+                    duration_ms: None,
+                    is_lossless: false,
+                    dhash: Some(i as u64 ^ 1),
+                    audio_key: None,
+                    is_recommended_keep: false,
+                    exif_taken_at: None,
+                    acoustic_fp: None,
+                },
+            ],
+            wasted_bytes: 800_000,
+        });
+    }
+
+    state.media_dupe_mode = true;
+    state.apply_event(CoreEvent::MediaDuplicatesReady(MediaDuplicateReport {
+        scanned_images: 50,
+        scanned_audio: 0,
+        scanned_video: 0,
+        cache_hits: 0,
+        video_skipped_no_ffmpeg: false,
+        groups,
+        total_wasted_bytes: 25 * 800_000,
+    }));
+
+    // Zero auto-select invariant for perceptual similars
+    assert!(
+        state.media_selected.is_empty(),
+        "perceptual media mode must never auto-select items on scan"
+    );
+
+    // Pagination: 25 groups -> 2 pages
+    assert_eq!(state.media_total_pages(), 2);
+    assert_eq!(state.paged_media_duplicate_groups().len(), 20);
+    state.apply_action(Action::MediaNextPage);
+    assert_eq!(state.media_page, 1);
+    assert_eq!(state.paged_media_duplicate_groups().len(), 5);
+    state.apply_action(Action::MediaPrevPage);
+    assert_eq!(state.media_page, 0);
+
+    // Difference badges render on screen
+    let (_buf, txt_media) = draw_to_string(&mut state, 160, 42);
+    assert!(
+        txt_media.contains("1/2"),
+        "expected pagination page indicator 1/2:\n{txt_media}"
+    );
+    assert!(
+        txt_media.contains("RAW/Lossless") || txt_media.contains("MP"),
+        "expected media diff badges:\n{txt_media}"
+    );
+
+    // Cycle strategy and invoke explicit Select Similars
+    state.apply_action(Action::CycleMediaSelectStrategy);
+    assert_eq!(
+        state.media_select_strategy,
+        SmartSelectStrategy::SmallestSize
+    );
+    state.apply_action(Action::SelectMediaSimilars);
+    assert_eq!(state.media_selected.len(), 25);
+    assert!(
+        !state
+            .media_selected
+            .contains(&PathBuf::from("/tmp/Pictures/keep_0.png"))
+    );
+    assert!(
+        state
+            .media_selected
+            .contains(&PathBuf::from("/tmp/Downloads/dup_0.jpg"))
+    );
+}
+
+#[tokio::test]
+async fn tui_v13_monitor_preset_mode_and_recovery_quarantine_subview_order() {
+    let (_backend, mut state) = populated_mock_state().await;
+
+    // Monitor preset mode toggles via 'p', applies 0-9 preset, and leaves global tab keys intact.
+    state.apply_action(Action::SelectTab(TabId::Monitor));
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('7'), KeyModifiers::NONE),
+            &state
+        ),
+        Action::SelectTab(TabId::Monitor)
+    );
+    state.apply_action(map_key_event(
+        KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+        &state,
+    ));
+    assert!(state.monitor_preset_mode);
+    let act_8 = map_key_event(
+        KeyEvent::new(KeyCode::Char('8'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(act_8, Action::MonitorPreset(8));
+    state.apply_action(act_8);
+    assert!(!state.monitor_preset_mode);
+    assert_eq!(state.monitor_subview, MonitorSubView::NetworkIntel);
+
+    // Recovery subview cycling includes Quarantine Vault cleanly after Vault.
+    state.apply_action(Action::SelectTab(TabId::Recovery));
+    state.recovery_subview = RecoverySubView::Vault;
+    let next_act = map_key_event(
+        KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE),
+        &state,
+    );
+    state.apply_action(next_act);
+    assert_eq!(state.recovery_subview, RecoverySubView::Quarantine);
 }

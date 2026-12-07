@@ -44,6 +44,10 @@ const ORPHAN_ALLOWLIST_EXACT: &[&str] = &[
     "vulkan",
     "mesa",
     // Toolchains, runtimes & core CLI tools
+    "aws",
+    "kube",
+    "gcloud",
+    "gh",
     "gpg",
     "cargo",
     "rustup",
@@ -620,7 +624,10 @@ pub fn find_orphaned_app_data(
                 )
             };
 
-            let selected_by_default = confidence == RemnantConfidence::High;
+            let selected_by_default = matches!(
+                confidence,
+                RemnantConfidence::Definite | RemnantConfidence::High
+            );
             let size_bytes = entry_size_bytes(&path);
             let id = make_orphan_id(kind, &path.to_string_lossy());
 
@@ -634,6 +641,153 @@ pub fn find_orphaned_app_data(
                 reason,
                 selected_by_default,
             });
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        b.confidence
+            .cmp(&a.confidence)
+            .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    entries
+}
+
+/// Scans orphaned application data with Uninstaller 2.0 4-tier BCU confidence scoring.
+///
+/// Preserves all existing `High`/`Medium`/`Low` scoring from [`find_orphaned_app_data`], and
+/// emits [`RemnantConfidence::Definite`] (`selected_by_default = true`) when an entry has zero
+/// active config references and is backed by either:
+/// 1. An [`InstallDiffReport`] snapshot diff (`install_traces`), or
+/// 2. A curated [`AppBlueprintCatalog`] exact Bundle-ID / GUID match.
+pub fn find_orphaned_app_data_with_traces(
+    profile: &PlatformProfile,
+    paths: &StandardPaths,
+    installed_apps: &[InstalledApp],
+    install_traces: &[crate::install_trace::InstallDiffReport],
+    catalog: Option<&super::blueprints::AppBlueprintCatalog>,
+) -> Vec<OrphanedAppEntry> {
+    let mut entries = find_orphaned_app_data(profile, paths, installed_apps);
+    if install_traces.is_empty() && catalog.is_none() {
+        return entries;
+    }
+
+    let installed_index = InstalledAppIndex::new(installed_apps);
+    let mut seen_paths: HashSet<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
+
+    let trace_is_uninstalled = |app_name: &str| -> bool {
+        let exact_installed = installed_apps.iter().any(|app| {
+            app.name.eq_ignore_ascii_case(app_name) || app.identifier.eq_ignore_ascii_case(app_name)
+        });
+        !exact_installed && !matches_any_installed_app_or_sibling(app_name, false, &installed_index)
+    };
+
+    // Add any still-existing regular/dir paths recorded by an Install-Trace diff whose app is not installed.
+    for trace in install_traces {
+        if !trace_is_uninstalled(&trace.app_name) {
+            continue;
+        }
+        for added in &trace.added_paths {
+            let Ok(meta) = std::fs::symlink_metadata(&added.path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink()
+                || super::is_system_scoped_path(&added.path)
+                || super::remnants::is_protected_parent_or_personal_dir(&added.path, paths)
+                || !seen_paths.insert(added.path.clone())
+            {
+                continue;
+            }
+            let raw_name = added
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&trace.app_name);
+            if is_orphaned_data_allowlisted(raw_name)
+                || matches_any_installed_app_or_sibling(raw_name, false, &installed_index)
+            {
+                continue;
+            }
+            let kind = super::blueprints::classify_remnant_kind(&added.path);
+            let size_bytes = entry_size_bytes(&added.path);
+            let id = make_orphan_id(kind, &added.path.to_string_lossy());
+            entries.push(OrphanedAppEntry {
+                id,
+                app_guess: trace.app_name.clone(),
+                path: added.path.clone(),
+                size_bytes,
+                kind,
+                confidence: RemnantConfidence::High,
+                reason: format!(
+                    "Tracked in install trace '{}' ({}) for uninstalled app",
+                    trace.app_name, trace.trace_id
+                ),
+                selected_by_default: true,
+            });
+        }
+    }
+
+    for entry in &mut entries {
+        if std::fs::symlink_metadata(&entry.path).is_ok_and(|m| m.file_type().is_symlink())
+            || super::is_system_scoped_path(&entry.path)
+            || super::remnants::is_protected_parent_or_personal_dir(&entry.path, paths)
+        {
+            continue;
+        }
+
+        let mut ref_tokens = vec![entry.app_guess.clone()];
+        if let Some(fname) = entry.path.file_name().and_then(|n| n.to_str())
+            && !fname.eq_ignore_ascii_case(&entry.app_guess)
+        {
+            ref_tokens.push(fname.to_string());
+        }
+        let has_active_refs = !super::scan_config_references(&paths.home, &ref_tokens).is_empty();
+        if has_active_refs {
+            continue;
+        }
+
+        let trace_match = install_traces.iter().find(|trace| {
+            trace_is_uninstalled(&trace.app_name)
+                && trace.added_paths.iter().any(|added| {
+                    std::fs::symlink_metadata(&added.path)
+                        .is_ok_and(|m| !m.file_type().is_symlink())
+                        && (entry.path == added.path || entry.path.starts_with(&added.path))
+                })
+        });
+        if let Some(trace) = trace_match {
+            entry.confidence = RemnantConfidence::Definite;
+            entry.selected_by_default = true;
+            entry.reason = format!(
+                "Backed by Install-Trace diff ('{}') with zero active references",
+                trace.trace_id
+            );
+            continue;
+        }
+
+        if let Some(cat) = catalog {
+            let raw_name = entry
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&entry.app_guess);
+            let matched_bp = cat
+                .match_exact_bundle_id_or_guid(raw_name)
+                .or_else(|| cat.match_exact_bundle_id_or_guid(&entry.app_guess));
+            if let Some(bp) = matched_bp {
+                let bp_paths = cat.resolve_existing_paths(bp, paths, Some(&profile.os));
+                let path_matches_bp = bp_paths
+                    .iter()
+                    .any(|(bp_path, _)| entry.path == *bp_path || entry.path.starts_with(bp_path));
+                if path_matches_bp || is_reverse_dns_bundle_id(raw_name) {
+                    entry.confidence = RemnantConfidence::Definite;
+                    entry.selected_by_default = true;
+                    entry.reason = format!(
+                        "Matched curated App Blueprint '{}' with exact Bundle-ID/GUID and zero active references",
+                        bp.name
+                    );
+                }
+            }
         }
     }
 

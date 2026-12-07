@@ -11,11 +11,14 @@ pub mod registry;
 pub mod rule_engine;
 pub mod system;
 pub mod traits;
+pub mod winapp2;
+pub mod wipe_free;
 
 pub use browser::{PROTECTED_SW_DOMAINS, ServiceWorkerCacheCleaner, is_protected_sw_origin};
 pub use cleanerml::{
     CleanerMlImportReport, CommunityRulePackManifest, import_cleanerml_xml,
-    install_validated_rule_toml, lint_rule_definition, validate_community_rule_toml,
+    install_validated_rule_toml, install_validated_winapp2_pack, lint_rule_definition,
+    validate_community_rule_toml, verify_sha256_bytes,
 };
 pub use cloud::{
     CloudDehydrationCleaner, CloudProviderSummary, CloudStorageSummary,
@@ -71,7 +74,13 @@ pub use dev::xcode::{
 };
 pub use dev::{AGENT_WORKTREE_ROOTS, HomeProjectScanner};
 pub use error::CleanerError;
-pub use fs_util::{matching_process_pids, measure_path_dedup_inodes};
+pub use fs_util::{
+    active_service_working_dir_or_cloud_mount_reason, collect_active_service_working_dirs,
+    is_active_service_working_dir_or_cloud_mount, is_cloud_sync_mount_path,
+    load_plain_whitelist_file, matching_process_pids, measure_path_dedup_inodes,
+    measure_path_with_progress, merge_whitelist_excludes, parse_launchd_working_dirs,
+    parse_systemd_service_working_dirs,
+};
 pub use privacy::{
     BrowserPrivacyCleaner, DomainStorageEntry, SUGGESTED_LOGIN_DOMAINS, SqliteVacuumCleaner,
     execute_sqlite_domain_prune, execute_sqlite_vacuum, inspect_browser_domain_storage,
@@ -87,4 +96,13 @@ pub use system::{
 pub use traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, CleanerProgress,
     ProjectActivityStatus, RiskLevel, ScanContext, ScanFilter,
+};
+pub use winapp2::{
+    Winapp2ImportReport, index_winapp2_rules, transpile_winapp2_ini,
+    validate_winapp2_target_pattern, verify_and_install_winapp2_pack,
+};
+pub use wipe_free::{
+    DEFAULT_WIPE_RESERVE_FREE_BYTES, WipeFreeSpaceOptions, WipeFreeSpaceReport,
+    build_ssd_wear_warning, wipe_free_space, wipe_free_space_with_profile,
+    wipe_free_space_with_progress,
 };

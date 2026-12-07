@@ -1,5 +1,7 @@
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter, types::Value};
+use rusqlite::{
+    Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter, types::Value,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::StorageError;
@@ -21,8 +23,8 @@ const UPSERT_RECOVERY_SESSION_SQL: &str = "INSERT INTO recovery_sessions (
         scanned_bytes       = excluded.scanned_bytes,
         status              = excluded.status,
         bad_ranges_json     = excluded.bad_ranges_json,
-        candidate_count     = excluded.candidate_count,
-        created_at_ms       = excluded.created_at_ms,
+        candidate_count     = MAX(recovery_sessions.candidate_count, excluded.candidate_count),
+        created_at_ms       = recovery_sessions.created_at_ms,
         updated_at_ms       = excluded.updated_at_ms,
         last_scanned_offset = excluded.last_scanned_offset";
 
@@ -254,7 +256,7 @@ pub(crate) fn delete_recovery_session(
     conn: &mut Connection,
     id: &str,
 ) -> Result<bool, StorageError> {
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Explicit child deletion guarantees cascade cleanup even when foreign_keys pragma is off.
     match tx.execute(
         "DELETE FROM recovery_candidates WHERE session_id = ?1",
@@ -283,7 +285,7 @@ pub(crate) fn insert_recovery_candidates(
     }
 
     let now_ms = Utc::now().timestamp_millis();
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut inserted_ids = Vec::with_capacity(candidates.len());
     {
         let mut stmt = tx.prepare_cached(
@@ -339,6 +341,70 @@ pub(crate) fn select_recovery_candidates(
     limit: usize,
     offset: usize,
 ) -> Result<Vec<RecoveryCandidateRecord>, StorageError> {
+    select_recovery_candidates_inner(
+        conn,
+        session_id,
+        filter,
+        CandidatePagination::Offset { limit, offset },
+    )
+}
+
+pub(crate) fn select_recovery_candidates_keyset(
+    conn: &Connection,
+    session_id: &str,
+    filter: &RecoveryCandidateFilter,
+    after_id: Option<i64>,
+    limit: usize,
+) -> Result<Vec<RecoveryCandidateRecord>, StorageError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    select_recovery_candidates_inner(
+        conn,
+        session_id,
+        filter,
+        CandidatePagination::Keyset { after_id, limit },
+    )
+}
+
+#[derive(Clone, Copy)]
+enum CandidatePagination {
+    Offset { limit: usize, offset: usize },
+    Keyset { after_id: Option<i64>, limit: usize },
+}
+
+fn fts5_search_query(search: &str) -> Option<String> {
+    if search.is_empty()
+        || !search.is_ascii()
+        || !search
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let tokens: Vec<String> = search
+        .split_whitespace()
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| tok.to_ascii_lowercase())
+        .collect();
+    if tokens.is_empty() || tokens.iter().any(|tok| tok.len() < 3) {
+        return None;
+    }
+    Some(
+        tokens
+            .into_iter()
+            .map(|tok| format!("\"{tok}\""))
+            .collect::<Vec<_>>()
+            .join(" AND "),
+    )
+}
+
+fn build_recovery_candidates_query(
+    session_id: &str,
+    filter: &RecoveryCandidateFilter,
+    pagination: CandidatePagination,
+    allow_fts: bool,
+) -> (String, Vec<Value>, bool) {
     let mut sql =
         format!("SELECT {SELECT_CANDIDATE_COLUMNS} FROM recovery_candidates WHERE session_id = ?1");
     let mut bind_values = vec![Value::Text(session_id.to_string())];
@@ -392,9 +458,18 @@ pub(crate) fn select_recovery_candidates(
             Value::Integer(min_i64),
         );
     }
+    let mut used_fts = false;
     if let Some(ref search) = filter.search
         && !search.is_empty()
     {
+        if allow_fts && let Some(fts_query) = fts5_search_query(search) {
+            let fts_idx = bind_values.len() + 1;
+            sql.push_str(&format!(
+                " AND id IN (SELECT rowid FROM recovery_candidates_fts WHERE recovery_candidates_fts MATCH ?{fts_idx})"
+            ));
+            bind_values.push(Value::Text(fts_query));
+            used_fts = true;
+        }
         let idx = bind_values.len() + 1;
         let pattern = format!("%{}%", escape_like(&search.to_lowercase()));
         sql.push_str(&format!(
@@ -404,21 +479,58 @@ pub(crate) fn select_recovery_candidates(
         bind_values.push(Value::Text(pattern));
     }
 
-    let limit_idx = bind_values.len() + 1;
-    let offset_idx = bind_values.len() + 2;
-    sql.push_str(&format!(
-        " ORDER BY id ASC LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
-    ));
-    bind_values.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
-    bind_values.push(Value::Integer(i64::try_from(offset).unwrap_or(i64::MAX)));
+    match pagination {
+        CandidatePagination::Offset { limit, offset } => {
+            let limit_idx = bind_values.len() + 1;
+            let offset_idx = bind_values.len() + 2;
+            sql.push_str(&format!(
+                " ORDER BY id ASC LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+            ));
+            bind_values.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+            bind_values.push(Value::Integer(i64::try_from(offset).unwrap_or(i64::MAX)));
+        }
+        CandidatePagination::Keyset { after_id, limit } => {
+            if let Some(after) = after_id {
+                let after_idx = bind_values.len() + 1;
+                sql.push_str(&format!(" AND id > ?{after_idx}"));
+                bind_values.push(Value::Integer(after));
+            }
+            let limit_idx = bind_values.len() + 1;
+            sql.push_str(&format!(" ORDER BY id ASC LIMIT ?{limit_idx}"));
+            bind_values.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+        }
+    }
 
-    let mut stmt = match conn.prepare(&sql) {
-        Ok(stmt) => stmt,
+    (sql, bind_values, used_fts)
+}
+
+fn select_recovery_candidates_inner(
+    conn: &Connection,
+    session_id: &str,
+    filter: &RecoveryCandidateFilter,
+    pagination: CandidatePagination,
+) -> Result<Vec<RecoveryCandidateRecord>, StorageError> {
+    let (sql, bind_values, used_fts) =
+        build_recovery_candidates_query(session_id, filter, pagination, true);
+
+    let (mut stmt, active_binds) = match conn.prepare(&sql) {
+        Ok(stmt) => (stmt, bind_values),
+        Err(err) if used_fts && is_missing_table_error(&err) => {
+            // Legacy V5-V8 read-only DBs lack `recovery_candidates_fts`; fall back to LIKE.
+            let (fallback_sql, fallback_binds, _) =
+                build_recovery_candidates_query(session_id, filter, pagination, false);
+            let fallback_stmt = match conn.prepare(&fallback_sql) {
+                Ok(stmt) => stmt,
+                Err(e) if is_missing_table_error(&e) => return Ok(Vec::new()),
+                Err(e) => return Err(StorageError::Sqlite(e)),
+            };
+            (fallback_stmt, fallback_binds)
+        }
         Err(err) if is_missing_table_error(&err) => return Ok(Vec::new()),
         Err(err) => return Err(StorageError::Sqlite(err)),
     };
 
-    let rows = stmt.query_map(params_from_iter(bind_values.iter()), map_candidate_row)?;
+    let rows = stmt.query_map(params_from_iter(active_binds.iter()), map_candidate_row)?;
     let mut out = Vec::new();
     for row in rows {
         out.push(row?);
@@ -477,9 +589,18 @@ pub(crate) fn delete_finished_sessions_before(
     conn: &mut Connection,
     cutoff: DateTime<Utc>,
 ) -> Result<usize, StorageError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let deleted = delete_finished_sessions_before_conn(&tx, cutoff)?;
+    tx.commit()?;
+    Ok(deleted)
+}
+
+pub(crate) fn delete_finished_sessions_before_conn(
+    conn: &Connection,
+    cutoff: DateTime<Utc>,
+) -> Result<usize, StorageError> {
     let cutoff_ms = cutoff.timestamp_millis();
-    let tx = conn.transaction()?;
-    match tx.execute(
+    match conn.execute(
         "DELETE FROM recovery_candidates
          WHERE session_id IN (
              SELECT id FROM recovery_sessions
@@ -492,7 +613,7 @@ pub(crate) fn delete_finished_sessions_before(
         Err(err) if is_missing_table_error(&err) => return Ok(0),
         Err(err) => return Err(StorageError::Sqlite(err)),
     }
-    let deleted = match tx.execute(
+    let deleted = match conn.execute(
         "DELETE FROM recovery_sessions
          WHERE status IN ('Completed', 'Cancelled', 'Failed')
            AND updated_at_ms < ?1",
@@ -502,7 +623,6 @@ pub(crate) fn delete_finished_sessions_before(
         Err(err) if is_missing_table_error(&err) => return Ok(0),
         Err(err) => return Err(StorageError::Sqlite(err)),
     };
-    tx.commit()?;
     Ok(deleted)
 }
 

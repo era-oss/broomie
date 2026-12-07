@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use crate::cmd::run_command_bounded;
+use crate::mmdb::{MmdbReader, parse_and_lookup_ip};
+use crate::network_intel::ServicePortCatalog;
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 const NETWORK_CMD_TIMEOUT: Duration = Duration::from_millis(1400);
@@ -649,6 +651,11 @@ fn sample_linux_sockets(pid_to_name: &HashMap<u32, String>) -> Vec<ProcessSocket
 
 #[cfg(target_os = "macos")]
 fn sample_macos_sockets(pid_to_name: &HashMap<u32, String>) -> Vec<ProcessSocketSummary> {
+    let libproc_endpoints = collect_macos_libproc_endpoints(pid_to_name);
+    if !libproc_endpoints.is_empty() {
+        return build_macos_socket_summaries_from_endpoints(&libproc_endpoints, pid_to_name);
+    }
+
     let Some(raw) = run_command_bounded(
         "lsof",
         &["-nP", "-iTCP", "-iUDP", "-F", "pcnPT"],
@@ -671,6 +678,11 @@ fn sample_macos_sockets(pid_to_name: &HashMap<u32, String>) -> Vec<ProcessSocket
 
 #[cfg(target_os = "windows")]
 fn sample_windows_sockets(pid_to_name: &HashMap<u32, String>) -> Vec<ProcessSocketSummary> {
+    let native = sample_windows_sockets_native(pid_to_name);
+    if !native.is_empty() {
+        return native;
+    }
+
     let Some(raw) =
         run_command_bounded("netstat", &["-ano"], NETWORK_CMD_TIMEOUT, MAX_NET_CMD_BYTES)
     else {
@@ -1445,6 +1457,122 @@ pub fn sample_process_bandwidth(
     sampler.sample(inspector, enable_packet_probe)
 }
 
+/// Enriched remote endpoint combining port/service identification and optional GeoIP/ASN data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrichedRemoteEndpoint {
+    /// Formatted endpoint string (`ip:port` or `[ipv6]:port`).
+    pub endpoint: String,
+    /// Remote host IP address.
+    pub remote_host: String,
+    /// Remote TCP/UDP port, if present.
+    pub remote_port: Option<u16>,
+    /// Resolved service name from [`ServicePortCatalog`].
+    pub service_name: Option<String>,
+    /// Resolved service category from [`ServicePortCatalog`].
+    pub service_category: Option<String>,
+    /// ISO-3166-1 alpha-2 country code from optional `.mmdb`.
+    pub country_code: Option<String>,
+    /// English country name from optional `.mmdb`.
+    pub country_name: Option<String>,
+    /// Autonomous System Number from optional `.mmdb`.
+    pub asn: Option<u32>,
+    /// Autonomous System organization from optional `.mmdb`.
+    pub asn_org: Option<String>,
+}
+
+/// Splits an `ip:port` or `[ipv6]:port` string into `(host, Option<port>)`.
+pub fn parse_remote_endpoint_host_port(endpoint: &str) -> (String, Option<u16>) {
+    let trimmed = endpoint.trim();
+    if let Some(inner) = trimmed.strip_prefix('[')
+        && let Some((host, port_str)) = inner.rsplit_once("]:")
+    {
+        return (
+            host.to_string(),
+            port_str.parse::<u16>().ok().filter(|&p| p > 0),
+        );
+    }
+    if trimmed.matches(':').count() == 1
+        && let Some((host, port_str)) = trimmed.split_once(':')
+    {
+        return (
+            host.to_string(),
+            port_str.parse::<u16>().ok().filter(|&p| p > 0),
+        );
+    }
+    (trimmed.to_string(), None)
+}
+
+/// Enriches a `(remote_host, remote_port)` pair with [`ServicePortCatalog`] and optional
+/// offline GeoIP/ASN `.mmdb` lookups (zero network calls).
+pub fn enrich_remote_endpoint(
+    remote_host: &str,
+    remote_port: Option<u16>,
+    protocol: &str,
+    catalog: Option<&ServicePortCatalog>,
+    country_db: Option<&MmdbReader>,
+    asn_db: Option<&MmdbReader>,
+) -> EnrichedRemoteEndpoint {
+    let clean_host = remote_host.trim().to_string();
+    let endpoint = match remote_port {
+        Some(p) if clean_host.contains(':') => format!("[{clean_host}]:{p}"),
+        Some(p) => format!("{clean_host}:{p}"),
+        None => clean_host.clone(),
+    };
+
+    let svc = remote_port.filter(|&p| p > 0).and_then(|p| {
+        catalog.and_then(|c| c.lookup(p, protocol).or_else(|| c.lookup_any_proto(p)))
+    });
+
+    let geo = parse_and_lookup_ip(country_db, asn_db, &clean_host);
+
+    EnrichedRemoteEndpoint {
+        endpoint,
+        remote_host: clean_host,
+        remote_port,
+        service_name: svc.map(|e| e.service.clone()),
+        service_category: svc.map(|e| e.category.clone()),
+        country_code: geo.as_ref().and_then(|g| g.country_code.clone()),
+        country_name: geo.as_ref().and_then(|g| g.country_name.clone()),
+        asn: geo.as_ref().and_then(|g| g.asn),
+        asn_org: geo.and_then(|g| g.asn_org),
+    }
+}
+
+/// Enriches a [`RemoteHostTraffic`] record with port/service and optional GeoIP/ASN metadata.
+pub fn enrich_remote_host_traffic(
+    host: &RemoteHostTraffic,
+    catalog: Option<&ServicePortCatalog>,
+    country_db: Option<&MmdbReader>,
+    asn_db: Option<&MmdbReader>,
+) -> EnrichedRemoteEndpoint {
+    enrich_remote_endpoint(
+        &host.remote_host,
+        host.remote_port,
+        "tcp",
+        catalog,
+        country_db,
+        asn_db,
+    )
+}
+
+/// Enriches all remote endpoints on a [`ProcessSocketSummary`] with port/service and optional
+/// GeoIP/ASN metadata.
+pub fn enrich_socket_remote_endpoints(
+    summary: &ProcessSocketSummary,
+    catalog: Option<&ServicePortCatalog>,
+    country_db: Option<&MmdbReader>,
+    asn_db: Option<&MmdbReader>,
+) -> Vec<EnrichedRemoteEndpoint> {
+    summary
+        .remote_endpoints
+        .iter()
+        .map(|ep| {
+            let (host, port) = parse_remote_endpoint_host_port(ep);
+            enrich_remote_endpoint(&host, port, "tcp", catalog, country_db, asn_db)
+        })
+        .collect()
+}
+
 #[cfg(target_os = "linux")]
 fn collect_platform_bandwidth_observations(
     pid_to_name: &HashMap<u32, String>,
@@ -1531,7 +1659,7 @@ fn collect_platform_bandwidth_observations(
 ) {
     let fallback_note = if enable_packet_probe {
         Some(
-            "Packet-level probe is Linux-only; using zero-driver macOS nettop kernel counters."
+            "Packet-level probe is Linux-only; using zero-driver macOS nettop + libproc kernel counters."
                 .to_string(),
         )
     } else {
@@ -1555,26 +1683,8 @@ fn collect_platform_bandwidth_observations(
     };
 
     let parsed = parse_macos_nettop_csv(&raw);
-    let mut observations = Vec::with_capacity(parsed.len());
-    for (pid, parsed_name, rx_bytes, tx_bytes) in parsed {
-        let Some(known_name) = pid_to_name.get(&pid) else {
-            continue;
-        };
-        let process_name = if known_name.is_empty() {
-            parsed_name
-        } else {
-            known_name.clone()
-        };
-        observations.push(BandwidthRawSample {
-            pid,
-            process_name,
-            remote_host: None,
-            remote_port: None,
-            rx_bytes,
-            tx_bytes,
-            active_sockets: 1,
-        });
-    }
+    let endpoints_by_pid = collect_macos_libproc_endpoints(pid_to_name);
+    let observations = enrich_nettop_rows_with_endpoints(&parsed, &endpoints_by_pid, pid_to_name);
 
     (
         BandwidthCaptureMode::KernelZeroDriver,
@@ -1592,14 +1702,36 @@ fn collect_platform_bandwidth_observations(
     Option<String>,
     Vec<BandwidthRawSample>,
 ) {
-    let fallback_note = if enable_packet_probe {
+    let etw_ready = if enable_packet_probe {
+        probe_windows_etw_kernel_network_available()
+    } else {
+        false
+    };
+
+    let mut fallback_note = if enable_packet_probe && !etw_ready {
         Some(
-            "Packet-level probe is Linux-only; using zero-driver Windows Get-NetTCPConnection telemetry."
+            "Elevated Kernel-Network ETW session unavailable; using Windows IP Helper GetExtendedTcpTable + GetPerTcpConnectionEStats counters."
                 .to_string(),
         )
     } else {
         None
     };
+
+    if let Some((observations, estats_enabled)) =
+        collect_windows_iphelper_bandwidth_observations(pid_to_name)
+    {
+        if !estats_enabled && fallback_note.is_none() {
+            fallback_note = Some(
+                "Windows TCP EStats collection requires elevation on some connections; socket endpoints collected via GetExtendedTcpTable."
+                    .to_string(),
+            );
+        }
+        return (
+            BandwidthCaptureMode::KernelZeroDriver,
+            fallback_note,
+            observations,
+        );
+    }
 
     let ps_cmd = "Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue | Select-Object OwningProcess,RemoteAddress,RemotePort | ConvertTo-Json -Compress";
     let Some(raw) = run_command_bounded(
@@ -1611,7 +1743,8 @@ fn collect_platform_bandwidth_observations(
         return (
             BandwidthCaptureMode::Unavailable,
             Some(fallback_note.unwrap_or_else(|| {
-                "Windows Get-NetTCPConnection query unavailable or timed out.".to_string()
+                "Windows GetExtendedTcpTable and Get-NetTCPConnection queries unavailable."
+                    .to_string()
             })),
             Vec::new(),
         );
@@ -1665,6 +1798,1184 @@ fn collect_platform_bandwidth_observations(
     )
 }
 
+// ---------------------------------------------------------------------------
+// Cross-OS Native Parsers, Accumulators & FFI Probes (Win32 IP Helper / ETW + macOS libproc)
+// ---------------------------------------------------------------------------
+
+/// Decoded TCP connection row from Windows `GetExtendedTcpTable` (`TCP_TABLE_OWNER_PID_ALL`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsTcpTableRow {
+    /// Whether this row came from an IPv6 table (`AF_INET6`).
+    pub is_ipv6: bool,
+    /// Owning process ID.
+    pub pid: u32,
+    /// Raw Windows `MIB_TCP_STATE` (`2` = LISTEN, `5` = ESTAB).
+    pub state_code: u32,
+    /// Normalized socket state.
+    pub state: SocketState,
+    /// Decoded local IP string.
+    pub local_addr: String,
+    /// Local port in host byte order.
+    pub local_port: u16,
+    /// Decoded remote IP string.
+    pub remote_addr: String,
+    /// Remote port in host byte order.
+    pub remote_port: u16,
+    /// Raw 16-byte local address (IPv4 uses first 4 bytes).
+    pub raw_local_addr: [u8; 16],
+    /// Raw 16-byte remote address (IPv4 uses first 4 bytes).
+    pub raw_remote_addr: [u8; 16],
+    /// Raw local scope ID (IPv6).
+    pub local_scope_id: u32,
+    /// Raw remote scope ID (IPv6).
+    pub remote_scope_id: u32,
+    /// Raw `dwLocalPort` word as stored by Win32 IP Helper (network byte order in low 16 bits).
+    pub raw_local_port: u32,
+    /// Raw `dwRemotePort` word as stored by Win32 IP Helper (network byte order in low 16 bits).
+    pub raw_remote_port: u32,
+}
+
+/// Decoded UDP socket row from Windows `GetExtendedUdpTable` (`UDP_TABLE_OWNER_PID`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsUdpTableRow {
+    /// Whether this row came from an IPv6 table (`AF_INET6`).
+    pub is_ipv6: bool,
+    /// Owning process ID.
+    pub pid: u32,
+    /// Local port in host byte order.
+    pub local_port: u16,
+}
+
+fn map_windows_tcp_state(state_code: u32) -> SocketState {
+    match state_code {
+        2 => SocketState::Listen,      // MIB_TCP_STATE_LISTEN
+        5 => SocketState::Established, // MIB_TCP_STATE_ESTAB
+        _ => SocketState::Other,
+    }
+}
+
+fn decode_win_nbo_port(raw_port_dword: u32) -> u16 {
+    let low_bytes = (raw_port_dword as u16).to_ne_bytes();
+    u16::from_be_bytes(low_bytes)
+}
+
+/// Parses raw bytes returned by Windows `GetExtendedTcpTable(..., AF_INET, TCP_TABLE_OWNER_PID_ALL, ...)`.
+pub fn parse_windows_tcp4_table_bytes(raw: &[u8]) -> Vec<WindowsTcpTableRow> {
+    const ROW_SIZE: usize = 24;
+    if raw.len() < 4 {
+        return Vec::new();
+    }
+    let count = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    let max_rows = (raw.len() - 4) / ROW_SIZE;
+    let n = count.min(max_rows);
+    let mut rows = Vec::with_capacity(n);
+
+    for idx in 0..n {
+        let off = 4 + idx * ROW_SIZE;
+        let state_code = u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+        let local_bytes = [raw[off + 4], raw[off + 5], raw[off + 6], raw[off + 7]];
+        let raw_local_port =
+            u32::from_le_bytes([raw[off + 8], raw[off + 9], raw[off + 10], raw[off + 11]]);
+        let remote_bytes = [raw[off + 12], raw[off + 13], raw[off + 14], raw[off + 15]];
+        let raw_remote_port =
+            u32::from_le_bytes([raw[off + 16], raw[off + 17], raw[off + 18], raw[off + 19]]);
+        let pid = u32::from_le_bytes([raw[off + 20], raw[off + 21], raw[off + 22], raw[off + 23]]);
+
+        let mut raw_local_addr = [0u8; 16];
+        raw_local_addr[..4].copy_from_slice(&local_bytes);
+        let mut raw_remote_addr = [0u8; 16];
+        raw_remote_addr[..4].copy_from_slice(&remote_bytes);
+
+        rows.push(WindowsTcpTableRow {
+            is_ipv6: false,
+            pid,
+            state_code,
+            state: map_windows_tcp_state(state_code),
+            local_addr: Ipv4Addr::from(local_bytes).to_string(),
+            local_port: decode_win_nbo_port(raw_local_port),
+            remote_addr: Ipv4Addr::from(remote_bytes).to_string(),
+            remote_port: decode_win_nbo_port(raw_remote_port),
+            raw_local_addr,
+            raw_remote_addr,
+            local_scope_id: 0,
+            remote_scope_id: 0,
+            raw_local_port,
+            raw_remote_port,
+        });
+    }
+
+    rows
+}
+
+/// Parses raw bytes returned by Windows `GetExtendedTcpTable(..., AF_INET6, TCP_TABLE_OWNER_PID_ALL, ...)`.
+pub fn parse_windows_tcp6_table_bytes(raw: &[u8]) -> Vec<WindowsTcpTableRow> {
+    const ROW_SIZE: usize = 56;
+    if raw.len() < 4 {
+        return Vec::new();
+    }
+    let count = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    let max_rows = (raw.len() - 4) / ROW_SIZE;
+    let n = count.min(max_rows);
+    let mut rows = Vec::with_capacity(n);
+
+    for idx in 0..n {
+        let off = 4 + idx * ROW_SIZE;
+        let mut local_addr_bytes = [0u8; 16];
+        local_addr_bytes.copy_from_slice(&raw[off..off + 16]);
+        let local_scope_id =
+            u32::from_le_bytes([raw[off + 16], raw[off + 17], raw[off + 18], raw[off + 19]]);
+        let raw_local_port =
+            u32::from_le_bytes([raw[off + 20], raw[off + 21], raw[off + 22], raw[off + 23]]);
+
+        let mut remote_addr_bytes = [0u8; 16];
+        remote_addr_bytes.copy_from_slice(&raw[off + 24..off + 40]);
+        let remote_scope_id =
+            u32::from_le_bytes([raw[off + 40], raw[off + 41], raw[off + 42], raw[off + 43]]);
+        let raw_remote_port =
+            u32::from_le_bytes([raw[off + 44], raw[off + 45], raw[off + 46], raw[off + 47]]);
+        let state_code =
+            u32::from_le_bytes([raw[off + 48], raw[off + 49], raw[off + 50], raw[off + 51]]);
+        let pid = u32::from_le_bytes([raw[off + 52], raw[off + 53], raw[off + 54], raw[off + 55]]);
+
+        rows.push(WindowsTcpTableRow {
+            is_ipv6: true,
+            pid,
+            state_code,
+            state: map_windows_tcp_state(state_code),
+            local_addr: Ipv6Addr::from(local_addr_bytes).to_string(),
+            local_port: decode_win_nbo_port(raw_local_port),
+            remote_addr: Ipv6Addr::from(remote_addr_bytes).to_string(),
+            remote_port: decode_win_nbo_port(raw_remote_port),
+            raw_local_addr: local_addr_bytes,
+            raw_remote_addr: remote_addr_bytes,
+            local_scope_id,
+            remote_scope_id,
+            raw_local_port,
+            raw_remote_port,
+        });
+    }
+
+    rows
+}
+
+/// Parses raw bytes returned by Windows `GetExtendedUdpTable(..., AF_INET | AF_INET6, UDP_TABLE_OWNER_PID, ...)`.
+pub fn parse_windows_udp_table_bytes(raw: &[u8], is_ipv6: bool) -> Vec<WindowsUdpTableRow> {
+    let row_size = if is_ipv6 { 28 } else { 12 };
+    if raw.len() < 4 {
+        return Vec::new();
+    }
+    let count = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    let max_rows = (raw.len() - 4) / row_size;
+    let n = count.min(max_rows);
+    let mut rows = Vec::with_capacity(n);
+
+    for idx in 0..n {
+        let off = 4 + idx * row_size;
+        let (port_off, pid_off) = if is_ipv6 {
+            (off + 20, off + 24)
+        } else {
+            (off + 4, off + 8)
+        };
+        let raw_port = u32::from_le_bytes([
+            raw[port_off],
+            raw[port_off + 1],
+            raw[port_off + 2],
+            raw[port_off + 3],
+        ]);
+        let pid = u32::from_le_bytes([
+            raw[pid_off],
+            raw[pid_off + 1],
+            raw[pid_off + 2],
+            raw[pid_off + 3],
+        ]);
+        rows.push(WindowsUdpTableRow {
+            is_ipv6,
+            pid,
+            local_port: decode_win_nbo_port(raw_port),
+        });
+    }
+
+    rows
+}
+
+/// Decodes Windows `TCP_ESTATS_DATA_ROD_v0` bytes into `(rx_bytes, tx_bytes)` (`DataBytesIn`, `DataBytesOut`).
+pub fn parse_windows_tcp_estats_data_rod(raw: &[u8]) -> Option<(u64, u64)> {
+    // Layout: DataBytesOut (0..8), DataSegsOut (8..16), DataBytesIn (16..24), ...
+    if raw.len() < 24 {
+        return None;
+    }
+    let data_bytes_out = u64::from_le_bytes(raw[0..8].try_into().ok()?);
+    let data_bytes_in = u64::from_le_bytes(raw[16..24].try_into().ok()?);
+    Some((data_bytes_in, data_bytes_out))
+}
+
+/// Decodes a `Microsoft-Windows-Kernel-Network` TCP/UDP ETW event payload into a cumulative-delta
+/// [`BandwidthRawSample`], supporting IPv4 (opcodes 10/11) and IPv6 (opcodes 26/27).
+pub fn parse_windows_etw_network_event(
+    event_id: u16,
+    pid: u32,
+    process_name: &str,
+    payload: &[u8],
+) -> Option<BandwidthRawSample> {
+    // Event IDs in Microsoft-Windows-Kernel-Network:
+    // 10 = TCP/IPv4 Data Sent (PID: u32@0, size: u32@4, daddr: [u8;4]@8, saddr: [u8;4]@12, dport: u16BE@16, sport: u16BE@18)
+    // 11 = TCP/IPv4 Data Received
+    // 26 = TCP/IPv6 Data Sent (PID: u32@0, size: u32@4, daddr: [u8;16]@8, saddr: [u8;16]@24, dport: u16BE@40, sport: u16BE@42)
+    // 27 = TCP/IPv6 Data Received
+    match event_id {
+        10 | 11 => {
+            if payload.len() < 20 {
+                return None;
+            }
+            let ev_pid = u32::from_le_bytes(payload[0..4].try_into().ok()?);
+            let effective_pid = if pid > 0 { pid } else { ev_pid };
+            let size = u64::from(u32::from_le_bytes(payload[4..8].try_into().ok()?));
+            let daddr = Ipv4Addr::new(payload[8], payload[9], payload[10], payload[11]).to_string();
+            let dport = u16::from_be_bytes([payload[16], payload[17]]);
+            let (rx_bytes, tx_bytes) = if event_id == 11 { (size, 0) } else { (0, size) };
+            Some(BandwidthRawSample {
+                pid: effective_pid,
+                process_name: process_name.to_string(),
+                remote_host: (!is_unspecified_remote_host(&daddr)).then_some(daddr),
+                remote_port: (dport > 0).then_some(dport),
+                rx_bytes,
+                tx_bytes,
+                active_sockets: 1,
+            })
+        }
+        26 | 27 => {
+            if payload.len() < 44 {
+                return None;
+            }
+            let ev_pid = u32::from_le_bytes(payload[0..4].try_into().ok()?);
+            let effective_pid = if pid > 0 { pid } else { ev_pid };
+            let size = u64::from(u32::from_le_bytes(payload[4..8].try_into().ok()?));
+            let mut addr_bytes = [0u8; 16];
+            addr_bytes.copy_from_slice(&payload[8..24]);
+            let daddr = Ipv6Addr::from(addr_bytes).to_string();
+            let dport = u16::from_be_bytes([payload[40], payload[41]]);
+            let (rx_bytes, tx_bytes) = if event_id == 27 { (size, 0) } else { (0, size) };
+            Some(BandwidthRawSample {
+                pid: effective_pid,
+                process_name: process_name.to_string(),
+                remote_host: (!is_unspecified_remote_host(&daddr)).then_some(daddr),
+                remote_port: (dport > 0).then_some(dport),
+                rx_bytes,
+                tx_bytes,
+                active_sockets: 1,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Summarizes Windows TCP/UDP table rows into [`ProcessSocketSummary`] entries.
+pub fn summarize_windows_socket_rows(
+    tcp_rows: &[WindowsTcpTableRow],
+    udp_rows: &[WindowsUdpTableRow],
+    pid_to_name: &HashMap<u32, String>,
+) -> Vec<ProcessSocketSummary> {
+    let mut acc_map: HashMap<u32, ProcessAcc> = HashMap::new();
+
+    for row in tcp_rows {
+        let Some(name) = pid_to_name.get(&row.pid) else {
+            continue;
+        };
+        let acc = acc_map.entry(row.pid).or_insert_with(|| ProcessAcc {
+            process_name: name.clone(),
+            ..Default::default()
+        });
+        match row.state {
+            SocketState::Established => acc.tcp_established += 1,
+            SocketState::Listen => acc.tcp_listen += 1,
+            SocketState::Other => {}
+        }
+        if row.local_port > 0 {
+            acc.local_ports.insert(row.local_port);
+        }
+        if !is_unspecified_remote_host(&row.remote_addr) && row.remote_port > 0 {
+            let endpoint = if row.is_ipv6 {
+                format!("[{}]:{}", row.remote_addr, row.remote_port)
+            } else {
+                format!("{}:{}", row.remote_addr, row.remote_port)
+            };
+            acc.remote_endpoints.insert(endpoint);
+        }
+    }
+
+    for row in udp_rows {
+        let Some(name) = pid_to_name.get(&row.pid) else {
+            continue;
+        };
+        let acc = acc_map.entry(row.pid).or_insert_with(|| ProcessAcc {
+            process_name: name.clone(),
+            ..Default::default()
+        });
+        acc.udp_sockets += 1;
+        if row.local_port > 0 {
+            acc.local_ports.insert(row.local_port);
+        }
+    }
+
+    let mut summaries: Vec<ProcessSocketSummary> = acc_map
+        .into_iter()
+        .filter(|(_, acc)| {
+            acc.tcp_established > 0
+                || acc.tcp_listen > 0
+                || acc.udp_sockets > 0
+                || !acc.local_ports.is_empty()
+        })
+        .map(|(pid, acc)| acc.into_summary(pid))
+        .collect();
+
+    sort_summaries(&mut summaries);
+    summaries
+}
+
+/// Per-socket metadata extracted from macOS `libproc` (`proc_pidinfo` / `proc_pidfdinfo`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacOsProcSocketEndpoint {
+    /// Owning process ID.
+    pub pid: u32,
+    /// Transport protocol.
+    pub protocol: SocketProtocol,
+    /// Whether this socket is IPv6.
+    pub is_ipv6: bool,
+    /// Local bound port (`> 0` if bound).
+    pub local_port: u16,
+    /// Remote IP address, if connected.
+    pub remote_host: Option<String>,
+    /// Remote port, if connected (`> 0`).
+    pub remote_port: Option<u16>,
+    /// Normalized socket state.
+    pub state: SocketState,
+}
+
+/// Builds [`ProcessSocketSummary`] entries from macOS `libproc` socket endpoints.
+pub fn build_macos_socket_summaries_from_endpoints(
+    endpoints_by_pid: &HashMap<u32, Vec<MacOsProcSocketEndpoint>>,
+    pid_to_name: &HashMap<u32, String>,
+) -> Vec<ProcessSocketSummary> {
+    let mut summaries = Vec::new();
+    for (&pid, endpoints) in endpoints_by_pid {
+        let Some(name) = pid_to_name.get(&pid) else {
+            continue;
+        };
+        let mut acc = ProcessAcc {
+            process_name: name.clone(),
+            ..Default::default()
+        };
+        for ep in endpoints {
+            match ep.protocol {
+                SocketProtocol::Udp => acc.udp_sockets += 1,
+                SocketProtocol::Tcp => match ep.state {
+                    SocketState::Established => acc.tcp_established += 1,
+                    SocketState::Listen => acc.tcp_listen += 1,
+                    SocketState::Other => {}
+                },
+            }
+            if ep.local_port > 0 {
+                acc.local_ports.insert(ep.local_port);
+            }
+            if let (Some(host), Some(port)) = (&ep.remote_host, ep.remote_port)
+                && !is_unspecified_remote_host(host)
+                && port > 0
+            {
+                let formatted = if ep.is_ipv6 {
+                    format!("[{host}]:{port}")
+                } else {
+                    format!("{host}:{port}")
+                };
+                acc.remote_endpoints.insert(formatted);
+            }
+        }
+        if acc.tcp_established > 0
+            || acc.tcp_listen > 0
+            || acc.udp_sockets > 0
+            || !acc.local_ports.is_empty()
+        {
+            summaries.push(acc.into_summary(pid));
+        }
+    }
+    sort_summaries(&mut summaries);
+    summaries
+}
+
+/// Enriches macOS `nettop` per-PID byte counters with remote host/port endpoints discovered
+/// via `libproc`, distributing each PID's byte counters across its active remote endpoints so
+/// total per-PID `rx_bytes` and `tx_bytes` are preserved without over-counting.
+pub fn enrich_nettop_rows_with_endpoints(
+    nettop_rows: &[(u32, String, u64, u64)],
+    endpoints_by_pid: &HashMap<u32, Vec<MacOsProcSocketEndpoint>>,
+    pid_to_name: &HashMap<u32, String>,
+) -> Vec<BandwidthRawSample> {
+    let mut observations = Vec::with_capacity(nettop_rows.len());
+
+    for &(pid, ref parsed_name, rx_bytes, tx_bytes) in nettop_rows {
+        let Some(known_name) = pid_to_name.get(&pid) else {
+            continue;
+        };
+        let process_name = if known_name.is_empty() {
+            parsed_name.clone()
+        } else {
+            known_name.clone()
+        };
+
+        let mut host_counts: HashMap<(String, Option<u16>), usize> = HashMap::new();
+        let mut total_sockets = 0usize;
+        if let Some(eps) = endpoints_by_pid.get(&pid) {
+            total_sockets = eps.len();
+            for ep in eps {
+                if let Some(ref host) = ep.remote_host
+                    && !is_unspecified_remote_host(host)
+                {
+                    let key = (host.clone(), ep.remote_port.filter(|&p| p > 0));
+                    *host_counts.entry(key).or_insert(0) += 1;
+                }
+            }
+        }
+
+        if host_counts.is_empty() {
+            observations.push(BandwidthRawSample {
+                pid,
+                process_name,
+                remote_host: None,
+                remote_port: None,
+                rx_bytes,
+                tx_bytes,
+                active_sockets: total_sockets.max(1),
+            });
+            continue;
+        }
+
+        let mut hosts: Vec<((String, Option<u16>), usize)> = host_counts.into_iter().collect();
+        hosts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let n = hosts.len() as u64;
+        let rx_base = rx_bytes / n;
+        let rx_rem = rx_bytes % n;
+        let tx_base = tx_bytes / n;
+        let tx_rem = tx_bytes % n;
+
+        for (idx, ((host, port), conns)) in hosts.into_iter().enumerate() {
+            observations.push(BandwidthRawSample {
+                pid,
+                process_name: process_name.clone(),
+                remote_host: Some(host),
+                remote_port: port,
+                rx_bytes: rx_base + if idx == 0 { rx_rem } else { 0 },
+                tx_bytes: tx_base + if idx == 0 { tx_rem } else { 0 },
+                active_sockets: conns,
+            });
+        }
+    }
+
+    observations
+}
+
+#[cfg(target_os = "windows")]
+fn is_windows_process_elevated() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `token` is a stack out-pointer.
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if ok == 0 || token.is_null() {
+        return false;
+    }
+
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut ret_len = 0u32;
+    // SAFETY: `token` is a valid token handle and `elevation` is a properly sized `TOKEN_ELEVATION`.
+    let info_ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            std::ptr::addr_of_mut!(elevation).cast(),
+            u32::try_from(std::mem::size_of::<TOKEN_ELEVATION>()).unwrap_or(0),
+            &mut ret_len,
+        )
+    };
+    // SAFETY: `token` was opened by `OpenProcessToken`.
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+    info_ok != 0 && elevation.TokenIsElevated != 0
+}
+
+/// Allocates 8-byte-aligned backing storage for an `EVENT_TRACE_PROPERTIES` header followed by a
+/// null-terminated UTF-16 logger name at byte offset `props_size`, returning `(backing, total_bytes)`.
+#[cfg(any(target_os = "windows", test))]
+fn allocate_aligned_etw_properties_backing(
+    props_size: usize,
+    wide_name: &[u16],
+) -> (Vec<u64>, usize) {
+    let name_bytes = std::mem::size_of_val(wide_name);
+    let total_bytes = props_size.saturating_add(name_bytes);
+    let mut backing = vec![0u64; total_bytes.div_ceil(std::mem::size_of::<u64>())];
+    if !wide_name.is_empty() {
+        // SAFETY: `backing` holds `backing.len() * 8 >= props_size + name_bytes` zeroed bytes;
+        // copying raw UTF-16 bytes into `base + props_size` is valid regardless of `props_size` parity.
+        unsafe {
+            let base = backing.as_mut_ptr().cast::<u8>();
+            std::ptr::copy_nonoverlapping(
+                wide_name.as_ptr().cast::<u8>(),
+                base.add(props_size),
+                name_bytes,
+            );
+        }
+    }
+    (backing, total_bytes)
+}
+
+#[cfg(target_os = "windows")]
+fn probe_windows_etw_kernel_network_available() -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Diagnostics::Etw::{
+        CONTROLTRACE_HANDLE, ControlTraceW, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_PROPERTIES,
+        EVENT_TRACE_REAL_TIME_MODE, EnableTraceEx2, StartTraceW, WNODE_FLAG_TRACED_GUID,
+    };
+
+    if !is_windows_process_elevated() {
+        return false;
+    }
+
+    // Microsoft-Windows-Kernel-Network {7DD42A49-5329-4832-8DFD-43D979153A88}
+    let kernel_network_guid = windows_sys::core::GUID {
+        data1: 0x7DD4_2A49,
+        data2: 0x5329,
+        data3: 0x4832,
+        data4: [0x8D, 0xFD, 0x43, 0xD9, 0x79, 0x15, 0x3A, 0x88],
+    };
+
+    let session_name = format!("BroomieNetEtwProbe_{}", std::process::id());
+    let mut wide_name: Vec<u16> = std::ffi::OsStr::new(&session_name).encode_wide().collect();
+    wide_name.push(0);
+
+    let props_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
+    let (mut backing, total_bytes) =
+        allocate_aligned_etw_properties_backing(props_size, &wide_name);
+
+    // SAFETY: `backing` is 8-byte aligned (`Vec<u64>`) and at least `size_of::<EVENT_TRACE_PROPERTIES>() + name_bytes` bytes long.
+    let props_ptr = backing.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>();
+    unsafe {
+        let props = &mut *props_ptr;
+        props.Wnode.BufferSize = u32::try_from(total_bytes).unwrap_or(0);
+        props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+        props.Wnode.ClientContext = 1; // QPC clock resolution
+        props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+        props.LoggerNameOffset = u32::try_from(props_size).unwrap_or(0);
+    }
+
+    let mut trace_handle = CONTROLTRACE_HANDLE { Value: 0 };
+    // SAFETY: `trace_handle`, `wide_name`, and `props_ptr` are valid for the `StartTraceW` call.
+    let start_rc = unsafe { StartTraceW(&mut trace_handle, wide_name.as_ptr(), props_ptr) };
+    if start_rc != ERROR_SUCCESS {
+        return false;
+    }
+
+    // SAFETY: `trace_handle` is active; `EnableTraceEx2` enables the Kernel-Network provider.
+    let enable_rc = unsafe {
+        EnableTraceEx2(
+            trace_handle,
+            &kernel_network_guid,
+            1, // EVENT_CONTROL_CODE_ENABLE_PROVIDER
+            4, // TRACE_LEVEL_INFORMATION
+            0x30,
+            0,
+            0,
+            std::ptr::null(),
+        )
+    };
+
+    // Stop immediately so we never leave a background kernel ETW session active.
+    // SAFETY: `trace_handle` and `props_ptr` are valid; `EVENT_TRACE_CONTROL_STOP` tears down the session.
+    unsafe {
+        let _ = ControlTraceW(
+            trace_handle,
+            wide_name.as_ptr(),
+            props_ptr,
+            EVENT_TRACE_CONTROL_STOP,
+        );
+    }
+
+    enable_rc == ERROR_SUCCESS
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_extended_tcp_table(is_ipv6: bool) -> Option<Vec<WindowsTcpTableRow>> {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, TCP_TABLE_OWNER_PID_ALL,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    let af = if is_ipv6 {
+        u32::from(AF_INET6)
+    } else {
+        u32::from(AF_INET)
+    };
+    let mut size: u32 = 0;
+    // SAFETY: Probing required buffer size with null pointer and `size = 0`.
+    let rc0 = unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            af,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
+    };
+    if rc0 != ERROR_INSUFFICIENT_BUFFER && rc0 != NO_ERROR {
+        return None;
+    }
+    if size < 4 {
+        return Some(Vec::new());
+    }
+    let mut buf = vec![0u8; (size as usize).saturating_add(64)];
+    let mut actual_size = u32::try_from(buf.len()).unwrap_or(size);
+    // SAFETY: `buf` is allocated with `actual_size` bytes for `GetExtendedTcpTable`.
+    let rc1 = unsafe {
+        GetExtendedTcpTable(
+            buf.as_mut_ptr().cast(),
+            &mut actual_size,
+            0,
+            af,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
+    };
+    if rc1 != NO_ERROR {
+        return None;
+    }
+    let used = (actual_size as usize).min(buf.len());
+    if is_ipv6 {
+        Some(parse_windows_tcp6_table_bytes(&buf[..used]))
+    } else {
+        Some(parse_windows_tcp4_table_bytes(&buf[..used]))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_extended_udp_table(is_ipv6: bool) -> Option<Vec<WindowsUdpTableRow>> {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedUdpTable, UDP_TABLE_OWNER_PID,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    let af = if is_ipv6 {
+        u32::from(AF_INET6)
+    } else {
+        u32::from(AF_INET)
+    };
+    let mut size: u32 = 0;
+    // SAFETY: Probing required buffer size with null pointer and `size = 0`.
+    let rc0 = unsafe {
+        GetExtendedUdpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            af,
+            UDP_TABLE_OWNER_PID,
+            0,
+        )
+    };
+    if rc0 != ERROR_INSUFFICIENT_BUFFER && rc0 != NO_ERROR {
+        return None;
+    }
+    if size < 4 {
+        return Some(Vec::new());
+    }
+    let mut buf = vec![0u8; (size as usize).saturating_add(64)];
+    let mut actual_size = u32::try_from(buf.len()).unwrap_or(size);
+    // SAFETY: `buf` is allocated with `actual_size` bytes for `GetExtendedUdpTable`.
+    let rc1 = unsafe {
+        GetExtendedUdpTable(
+            buf.as_mut_ptr().cast(),
+            &mut actual_size,
+            0,
+            af,
+            UDP_TABLE_OWNER_PID,
+            0,
+        )
+    };
+    if rc1 != NO_ERROR {
+        return None;
+    }
+    let used = (actual_size as usize).min(buf.len());
+    Some(parse_windows_udp_table_bytes(&buf[..used], is_ipv6))
+}
+
+#[cfg(target_os = "windows")]
+fn sample_windows_sockets_native(pid_to_name: &HashMap<u32, String>) -> Vec<ProcessSocketSummary> {
+    let mut tcp_rows = query_windows_extended_tcp_table(false).unwrap_or_default();
+    if let Some(v6) = query_windows_extended_tcp_table(true) {
+        tcp_rows.extend(v6);
+    }
+    let mut udp_rows = query_windows_extended_udp_table(false).unwrap_or_default();
+    if let Some(v6) = query_windows_extended_udp_table(true) {
+        udp_rows.extend(v6);
+    }
+    if tcp_rows.is_empty() && udp_rows.is_empty() {
+        return Vec::new();
+    }
+    summarize_windows_socket_rows(&tcp_rows, &udp_rows, pid_to_name)
+}
+
+#[cfg(target_os = "windows")]
+fn query_tcp_row_estats(row: &WindowsTcpTableRow) -> (Option<(u64, u64)>, bool) {
+    use windows_sys::Win32::Foundation::NO_ERROR;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetPerTcp6ConnectionEStats, GetPerTcpConnectionEStats, MIB_TCP_STATE, MIB_TCP6ROW,
+        MIB_TCPROW_LH, MIB_TCPROW_LH_0, SetPerTcp6ConnectionEStats, SetPerTcpConnectionEStats,
+        TCP_ESTATS_DATA_ROD_v0, TCP_ESTATS_DATA_RW_v0, TcpConnectionEstatsData,
+    };
+
+    let mut rw = TCP_ESTATS_DATA_RW_v0 {
+        EnableCollection: 1,
+    };
+    let mut rod = TCP_ESTATS_DATA_ROD_v0::default();
+    let rw_size = u32::try_from(std::mem::size_of::<TCP_ESTATS_DATA_RW_v0>()).unwrap_or(1);
+    let rod_size = u32::try_from(std::mem::size_of::<TCP_ESTATS_DATA_ROD_v0>()).unwrap_or(0);
+
+    if !row.is_ipv6 {
+        let local_addr = u32::from_ne_bytes([
+            row.raw_local_addr[0],
+            row.raw_local_addr[1],
+            row.raw_local_addr[2],
+            row.raw_local_addr[3],
+        ]);
+        let remote_addr = u32::from_ne_bytes([
+            row.raw_remote_addr[0],
+            row.raw_remote_addr[1],
+            row.raw_remote_addr[2],
+            row.raw_remote_addr[3],
+        ]);
+        let mib = MIB_TCPROW_LH {
+            Anonymous: MIB_TCPROW_LH_0 {
+                dwState: row.state_code,
+            },
+            dwLocalAddr: local_addr,
+            dwLocalPort: row.raw_local_port,
+            dwRemoteAddr: remote_addr,
+            dwRemotePort: row.raw_remote_port,
+        };
+        // SAFETY: `mib`, `rw`, and `rod` are valid stack structs matching Win32 IP Helper ABI.
+        let set_rc = unsafe {
+            SetPerTcpConnectionEStats(
+                &mib,
+                TcpConnectionEstatsData,
+                std::ptr::addr_of!(rw).cast(),
+                0,
+                rw_size,
+                0,
+            )
+        };
+        // SAFETY: `mib`, `rw`, and `rod` are valid stack structs for `GetPerTcpConnectionEStats`.
+        let get_rc = unsafe {
+            GetPerTcpConnectionEStats(
+                &mib,
+                TcpConnectionEstatsData,
+                std::ptr::addr_of_mut!(rw).cast(),
+                0,
+                rw_size,
+                std::ptr::null_mut(),
+                0,
+                0,
+                std::ptr::addr_of_mut!(rod).cast(),
+                0,
+                rod_size,
+            )
+        };
+        if get_rc == NO_ERROR {
+            return (
+                Some((rod.DataBytesIn, rod.DataBytesOut)),
+                set_rc == NO_ERROR || rw.EnableCollection != 0,
+            );
+        }
+        return (None, false);
+    }
+
+    let mut mib6 = MIB_TCP6ROW::default();
+    mib6.State = row.state_code as MIB_TCP_STATE;
+    mib6.LocalAddr.u.Byte = row.raw_local_addr;
+    mib6.dwLocalScopeId = row.local_scope_id;
+    mib6.dwLocalPort = row.raw_local_port;
+    mib6.RemoteAddr.u.Byte = row.raw_remote_addr;
+    mib6.dwRemoteScopeId = row.remote_scope_id;
+    mib6.dwRemotePort = row.raw_remote_port;
+
+    // SAFETY: `mib6`, `rw`, and `rod` are valid stack structs matching Win32 IPv6 EStats ABI.
+    let set_rc = unsafe {
+        SetPerTcp6ConnectionEStats(
+            &mib6,
+            TcpConnectionEstatsData,
+            std::ptr::addr_of!(rw).cast(),
+            0,
+            rw_size,
+            0,
+        )
+    };
+    // SAFETY: `mib6`, `rw`, and `rod` are valid stack structs for `GetPerTcp6ConnectionEStats`.
+    let get_rc = unsafe {
+        GetPerTcp6ConnectionEStats(
+            &mib6,
+            TcpConnectionEstatsData,
+            std::ptr::addr_of_mut!(rw).cast(),
+            0,
+            rw_size,
+            std::ptr::null_mut(),
+            0,
+            0,
+            std::ptr::addr_of_mut!(rod).cast(),
+            0,
+            rod_size,
+        )
+    };
+    if get_rc == NO_ERROR {
+        (
+            Some((rod.DataBytesIn, rod.DataBytesOut)),
+            set_rc == NO_ERROR || rw.EnableCollection != 0,
+        )
+    } else {
+        (None, false)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn collect_windows_iphelper_bandwidth_observations(
+    pid_to_name: &HashMap<u32, String>,
+) -> Option<(Vec<BandwidthRawSample>, bool)> {
+    let mut tcp_rows = query_windows_extended_tcp_table(false)?;
+    if let Some(v6) = query_windows_extended_tcp_table(true) {
+        tcp_rows.extend(v6);
+    }
+
+    let mut observations = Vec::new();
+    let mut any_estats_ok = false;
+
+    for row in tcp_rows {
+        let Some(process_name) = pid_to_name.get(&row.pid) else {
+            continue;
+        };
+        if row.state != SocketState::Established {
+            continue;
+        }
+        let (estats, ok) = query_tcp_row_estats(&row);
+        if ok {
+            any_estats_ok = true;
+        }
+        let (rx_bytes, tx_bytes) = estats.unwrap_or((0, 0));
+        observations.push(BandwidthRawSample {
+            pid: row.pid,
+            process_name: process_name.clone(),
+            remote_host: (!is_unspecified_remote_host(&row.remote_addr)).then_some(row.remote_addr),
+            remote_port: (row.remote_port > 0).then_some(row.remote_port),
+            rx_bytes,
+            tx_bytes,
+            active_sockets: 1,
+        });
+    }
+
+    Some((observations, any_estats_ok))
+}
+
+#[cfg(target_os = "macos")]
+mod mac_libproc {
+    use super::*;
+
+    pub const PROC_PIDLISTFDS: libc::c_int = 1;
+    pub const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
+    pub const PROX_FDTYPE_SOCKET: u32 = 2;
+    pub const SOCKINFO_IN: libc::c_int = 1;
+    pub const SOCKINFO_TCP: libc::c_int = 2;
+    pub const INI_IPV4: u8 = 0x1;
+    pub const INI_IPV6: u8 = 0x2;
+    pub const TSI_S_LISTEN: libc::c_int = 1;
+    pub const TSI_S_ESTABLISHED: libc::c_int = 4;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct ProcFdInfo {
+        pub proc_fd: i32,
+        pub proc_fdtype: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct ProcFileInfo {
+        pub fi_openflags: u32,
+        pub fi_status: u32,
+        pub fi_offset: i64,
+        pub fi_type: i32,
+        pub fi_guardflags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct InSockInfo {
+        pub insi_fport: i32,
+        pub insi_lport: i32,
+        pub insi_gencnt: u64,
+        pub insi_flags: u32,
+        pub insi_flow: u32,
+        pub insi_vflag: u8,
+        pub insi_ip_ttl: u8,
+        pub rfu_1: u32,
+        pub insi_faddr: [u8; 16],
+        pub insi_laddr: [u8; 16],
+        pub insi_v4_tos: u8,
+        pub insi_v6_pad: [u8; 12],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct TcpSockInfo {
+        pub tcpsi_ini: InSockInfo,
+        pub tcpsi_state: i32,
+        pub tcpsi_timer: [i32; 4],
+        pub tcpsi_mss: i32,
+        pub tcpsi_flags: u32,
+        pub rfu_1: u32,
+        pub tcpsi_tp: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct SocketInfoHeader {
+        pub soi_stat: [u8; 136],
+        pub soi_so: u64,
+        pub soi_pcb: u64,
+        pub soi_type: i32,
+        pub soi_protocol: i32,
+        pub soi_family: i32,
+        pub soi_options: i16,
+        pub soi_linger: i16,
+        pub soi_state: i16,
+        pub soi_qlen: i16,
+        pub soi_incqlen: i16,
+        pub soi_qlimit: i16,
+        pub soi_timeo: i16,
+        pub soi_error: u16,
+        pub soi_oobmark: u32,
+        pub soi_rcv: [u8; 24],
+        pub soi_snd: [u8; 24],
+        pub soi_kind: i32,
+        pub rfu_1: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub union SocketProtoUnion {
+        pub pri_in: InSockInfo,
+        pub pri_tcp: TcpSockInfo,
+        pub raw_pad: [u8; 528],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct SocketFdInfo {
+        pub pfi: ProcFileInfo,
+        pub header: SocketInfoHeader,
+        pub proto: SocketProtoUnion,
+    }
+
+    const _: () = assert!(std::mem::size_of::<ProcFdInfo>() == 8);
+    const _: () = assert!(std::mem::size_of::<SocketFdInfo>() == 792);
+
+    unsafe extern "C" {
+        pub fn proc_pidinfo(
+            pid: libc::c_int,
+            flavor: libc::c_int,
+            arg: u64,
+            buffer: *mut libc::c_void,
+            buffersize: libc::c_int,
+        ) -> libc::c_int;
+
+        pub fn proc_pidfdinfo(
+            pid: libc::c_int,
+            fd: libc::c_int,
+            flavor: libc::c_int,
+            buffer: *mut libc::c_void,
+            buffersize: libc::c_int,
+        ) -> libc::c_int;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn decode_macos_in_sock_info(
+    ini: &mac_libproc::InSockInfo,
+) -> (bool, u16, Option<String>, Option<u16>) {
+    let is_ipv6 = (ini.insi_vflag & mac_libproc::INI_IPV6) != 0
+        && (ini.insi_vflag & mac_libproc::INI_IPV4) == 0;
+    let local_port = decode_win_nbo_port(ini.insi_lport as u32);
+    let remote_port_val = decode_win_nbo_port(ini.insi_fport as u32);
+
+    let remote_host = if is_ipv6 {
+        let addr = Ipv6Addr::from(ini.insi_faddr);
+        if addr.is_unspecified() {
+            None
+        } else {
+            Some(addr.to_string())
+        }
+    } else {
+        let addr = Ipv4Addr::new(
+            ini.insi_faddr[12],
+            ini.insi_faddr[13],
+            ini.insi_faddr[14],
+            ini.insi_faddr[15],
+        );
+        if addr.is_unspecified() {
+            None
+        } else {
+            Some(addr.to_string())
+        }
+    };
+
+    (
+        is_ipv6,
+        local_port,
+        remote_host,
+        (remote_port_val > 0).then_some(remote_port_val),
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+const MAX_MACOS_PROC_FDS: usize = 16_384;
+
+#[cfg(any(target_os = "macos", test))]
+fn compute_macos_fd_buffer_len(needed_bytes: i32, proc_fdinfo_size: usize) -> Option<usize> {
+    if needed_bytes <= 0 || proc_fdinfo_size == 0 {
+        return None;
+    }
+    let needed_fds = (needed_bytes as usize).div_ceil(proc_fdinfo_size);
+    // Add headroom for FDs opened between the size probe and fetch, capped at MAX_MACOS_PROC_FDS.
+    Some(needed_fds.saturating_add(64).clamp(256, MAX_MACOS_PROC_FDS))
+}
+
+#[cfg(target_os = "macos")]
+fn collect_macos_libproc_endpoints(
+    pid_to_name: &HashMap<u32, String>,
+) -> HashMap<u32, Vec<MacOsProcSocketEndpoint>> {
+    use mac_libproc::*;
+
+    let mut out: HashMap<u32, Vec<MacOsProcSocketEndpoint>> = HashMap::new();
+    let mut fd_buf: Vec<ProcFdInfo> = vec![ProcFdInfo::default(); 256];
+
+    for &pid in pid_to_name.keys() {
+        let Ok(pid_i32) = libc::c_int::try_from(pid) else {
+            continue;
+        };
+        if pid_i32 <= 0 {
+            continue;
+        }
+        // SAFETY: Null buffer queries the exact required byte count for `PROC_PIDLISTFDS`.
+        let needed_bytes =
+            unsafe { proc_pidinfo(pid_i32, PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        let Some(target_len) =
+            compute_macos_fd_buffer_len(needed_bytes, std::mem::size_of::<ProcFdInfo>())
+        else {
+            continue;
+        };
+        if fd_buf.len() < target_len {
+            fd_buf.resize_with(target_len, ProcFdInfo::default);
+        }
+        let buf_bytes = libc::c_int::try_from(fd_buf.len() * std::mem::size_of::<ProcFdInfo>())
+            .unwrap_or(i32::MAX);
+        // SAFETY: `fd_buf` is a live buffer of `buf_bytes` passed to `proc_pidinfo(PROC_PIDLISTFDS)`.
+        let ret = unsafe {
+            proc_pidinfo(
+                pid_i32,
+                PROC_PIDLISTFDS,
+                0,
+                fd_buf.as_mut_ptr().cast(),
+                buf_bytes,
+            )
+        };
+        if ret <= 0 {
+            continue;
+        }
+        let fd_count = ((ret as usize) / std::mem::size_of::<ProcFdInfo>()).min(fd_buf.len());
+        let mut endpoints = Vec::new();
+
+        for fd_info in &fd_buf[..fd_count] {
+            if fd_info.proc_fdtype != PROX_FDTYPE_SOCKET {
+                continue;
+            }
+            // SAFETY: `SocketFdInfo` is a POD C struct (`792` bytes) filled by `proc_pidfdinfo`.
+            let mut sinfo: SocketFdInfo = unsafe { std::mem::zeroed() };
+            let sinfo_len =
+                libc::c_int::try_from(std::mem::size_of::<SocketFdInfo>()).unwrap_or(792);
+            // SAFETY: `sinfo` is a stack-allocated `SocketFdInfo` of `sinfo_len` bytes.
+            let sret = unsafe {
+                proc_pidfdinfo(
+                    pid_i32,
+                    fd_info.proc_fd,
+                    PROC_PIDFDSOCKETINFO,
+                    std::ptr::addr_of_mut!(sinfo).cast(),
+                    sinfo_len,
+                )
+            };
+            if sret < sinfo_len {
+                continue;
+            }
+            let family = sinfo.header.soi_family;
+            if family != libc::AF_INET && family != libc::AF_INET6 {
+                continue;
+            }
+
+            let kind = sinfo.header.soi_kind;
+            if kind == SOCKINFO_TCP {
+                // SAFETY: `soi_kind == SOCKINFO_TCP` selects the `pri_tcp` union variant.
+                let tcp = unsafe { sinfo.proto.pri_tcp };
+                let (is_ipv6, local_port, remote_host, remote_port) =
+                    decode_macos_in_sock_info(&tcp.tcpsi_ini);
+                let state = match tcp.tcpsi_state {
+                    TSI_S_ESTABLISHED => SocketState::Established,
+                    TSI_S_LISTEN => SocketState::Listen,
+                    _ => SocketState::Other,
+                };
+                endpoints.push(MacOsProcSocketEndpoint {
+                    pid,
+                    protocol: SocketProtocol::Tcp,
+                    is_ipv6,
+                    local_port,
+                    remote_host,
+                    remote_port,
+                    state,
+                });
+            } else if kind == SOCKINFO_IN && sinfo.header.soi_protocol == libc::IPPROTO_UDP {
+                // SAFETY: `soi_kind == SOCKINFO_IN` selects the `pri_in` union variant.
+                let ini = unsafe { sinfo.proto.pri_in };
+                let (is_ipv6, local_port, remote_host, remote_port) =
+                    decode_macos_in_sock_info(&ini);
+                endpoints.push(MacOsProcSocketEndpoint {
+                    pid,
+                    protocol: SocketProtocol::Udp,
+                    is_ipv6,
+                    local_port,
+                    remote_host,
+                    remote_port,
+                    state: SocketState::Other,
+                });
+            }
+        }
+
+        if !endpoints.is_empty() {
+            out.insert(pid, endpoints);
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1700,6 +3011,213 @@ n*:5353
         assert_eq!(
             s.remote_endpoints,
             vec!["1.1.1.1:443".to_string(), "127.0.0.1:8080".to_string(),]
+        );
+    }
+
+    #[test]
+    fn windows_iphelper_tables_and_estats_parsers_work_cross_platform() {
+        // 1 IPv4 TCP row: ESTAB (5), 10.0.0.5:51000 -> 93.184.216.34:443, PID 4242
+        let mut tcp4 = Vec::new();
+        tcp4.extend_from_slice(&1u32.to_le_bytes()); // dwNumEntries
+        tcp4.extend_from_slice(&5u32.to_le_bytes()); // dwState = ESTAB
+        tcp4.extend_from_slice(&[10, 0, 0, 5]); // dwLocalAddr
+        tcp4.extend_from_slice(&u32::from(51000u16.to_be()).to_ne_bytes()); // dwLocalPort
+        tcp4.extend_from_slice(&[93, 184, 216, 34]); // dwRemoteAddr
+        tcp4.extend_from_slice(&u32::from(443u16.to_be()).to_ne_bytes()); // dwRemotePort
+        tcp4.extend_from_slice(&4242u32.to_le_bytes()); // dwOwningPid
+
+        let parsed4 = parse_windows_tcp4_table_bytes(&tcp4);
+        assert_eq!(parsed4.len(), 1);
+        assert_eq!(parsed4[0].pid, 4242);
+        assert_eq!(parsed4[0].state, SocketState::Established);
+        assert_eq!(parsed4[0].local_addr, "10.0.0.5");
+        assert_eq!(parsed4[0].local_port, 51000);
+        assert_eq!(parsed4[0].remote_addr, "93.184.216.34");
+        assert_eq!(parsed4[0].remote_port, 443);
+
+        // 1 IPv6 TCP row: LISTEN (2), [::1]:8443 -> [::]:0, PID 4242
+        let mut tcp6 = Vec::new();
+        tcp6.extend_from_slice(&1u32.to_le_bytes());
+        let mut lo6 = [0u8; 16];
+        lo6[15] = 1;
+        tcp6.extend_from_slice(&lo6);
+        tcp6.extend_from_slice(&0u32.to_le_bytes());
+        tcp6.extend_from_slice(&u32::from(8443u16.to_be()).to_ne_bytes());
+        tcp6.extend_from_slice(&[0u8; 16]);
+        tcp6.extend_from_slice(&0u32.to_le_bytes());
+        tcp6.extend_from_slice(&0u32.to_le_bytes());
+        tcp6.extend_from_slice(&2u32.to_le_bytes()); // LISTEN
+        tcp6.extend_from_slice(&4242u32.to_le_bytes());
+
+        let parsed6 = parse_windows_tcp6_table_bytes(&tcp6);
+        assert_eq!(parsed6.len(), 1);
+        assert!(parsed6[0].is_ipv6);
+        assert_eq!(parsed6[0].state, SocketState::Listen);
+        assert_eq!(parsed6[0].local_addr, "::1");
+        assert_eq!(parsed6[0].local_port, 8443);
+
+        // UDPv4 row: PID 4242, port 5353
+        let mut udp4 = Vec::new();
+        udp4.extend_from_slice(&1u32.to_le_bytes());
+        udp4.extend_from_slice(&[0, 0, 0, 0]);
+        udp4.extend_from_slice(&u32::from(5353u16.to_be()).to_ne_bytes());
+        udp4.extend_from_slice(&4242u32.to_le_bytes());
+        let parsed_udp = parse_windows_udp_table_bytes(&udp4, false);
+        assert_eq!(parsed_udp.len(), 1);
+        assert_eq!(parsed_udp[0].local_port, 5353);
+
+        let mut pid_map = HashMap::new();
+        pid_map.insert(4242, "curl.exe".to_string());
+        let mut all_tcp = parsed4;
+        all_tcp.extend(parsed6);
+        let summaries = summarize_windows_socket_rows(&all_tcp, &parsed_udp, &pid_map);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].tcp_established, 1);
+        assert_eq!(summaries[0].tcp_listen, 1);
+        assert_eq!(summaries[0].udp_sockets, 1);
+        assert_eq!(
+            summaries[0].remote_endpoints,
+            vec!["93.184.216.34:443".to_string()]
+        );
+
+        // EStats ROD v0: DataBytesOut = 12345, DataBytesIn = 98765
+        let mut rod = [0u8; 32];
+        rod[0..8].copy_from_slice(&12_345u64.to_le_bytes());
+        rod[16..24].copy_from_slice(&98_765u64.to_le_bytes());
+        assert_eq!(
+            parse_windows_tcp_estats_data_rod(&rod),
+            Some((98_765, 12_345))
+        );
+        assert_eq!(parse_windows_tcp_estats_data_rod(&rod[..10]), None);
+
+        // ETW Kernel-Network IPv4 Recv (event 11)
+        let mut etw_payload = [0u8; 20];
+        etw_payload[0..4].copy_from_slice(&4242u32.to_le_bytes());
+        etw_payload[4..8].copy_from_slice(&4096u32.to_le_bytes());
+        etw_payload[8..12].copy_from_slice(&[1, 1, 1, 1]);
+        etw_payload[16..18].copy_from_slice(&443u16.to_be_bytes());
+        let ev = parse_windows_etw_network_event(11, 0, "curl.exe", &etw_payload)
+            .expect("etw recv event");
+        assert_eq!(ev.pid, 4242);
+        assert_eq!(ev.rx_bytes, 4096);
+        assert_eq!(ev.tx_bytes, 0);
+        assert_eq!(ev.remote_host.as_deref(), Some("1.1.1.1"));
+        assert_eq!(ev.remote_port, Some(443));
+    }
+
+    #[test]
+    fn macos_nettop_libproc_enrichment_preserves_byte_totals_and_attributes_hosts() {
+        let nettop = vec![
+            (101, "curl".to_string(), 1_000u64, 300u64),
+            (202, "mDNSResponder".to_string(), 500u64, 100u64),
+        ];
+        let mut pid_to_name = HashMap::new();
+        pid_to_name.insert(101, "curl".to_string());
+        pid_to_name.insert(202, "mDNSResponder".to_string());
+
+        let mut endpoints = HashMap::new();
+        endpoints.insert(
+            101,
+            vec![
+                MacOsProcSocketEndpoint {
+                    pid: 101,
+                    protocol: SocketProtocol::Tcp,
+                    is_ipv6: false,
+                    local_port: 51001,
+                    remote_host: Some("1.1.1.1".to_string()),
+                    remote_port: Some(443),
+                    state: SocketState::Established,
+                },
+                MacOsProcSocketEndpoint {
+                    pid: 101,
+                    protocol: SocketProtocol::Tcp,
+                    is_ipv6: false,
+                    local_port: 51002,
+                    remote_host: Some("8.8.8.8".to_string()),
+                    remote_port: Some(443),
+                    state: SocketState::Established,
+                },
+                MacOsProcSocketEndpoint {
+                    pid: 101,
+                    protocol: SocketProtocol::Tcp,
+                    is_ipv6: false,
+                    local_port: 51003,
+                    remote_host: Some("8.8.8.8".to_string()),
+                    remote_port: Some(443),
+                    state: SocketState::Established,
+                },
+            ],
+        );
+
+        let obs = enrich_nettop_rows_with_endpoints(&nettop, &endpoints, &pid_to_name);
+        let mut sampler = BandwidthSampler::new();
+        let t0 = Instant::now();
+        let snap0 = sampler.sample_with_observations(
+            t0,
+            BandwidthCaptureMode::KernelZeroDriver,
+            None,
+            &obs,
+        );
+
+        let curl_entry = snap0
+            .processes
+            .iter()
+            .find(|p| p.pid == 101)
+            .expect("curl entry");
+        assert_eq!(curl_entry.rx_bytes_total, 1_000);
+        assert_eq!(curl_entry.tx_bytes_total, 300);
+        assert_eq!(curl_entry.active_sockets, 3);
+        assert_eq!(curl_entry.top_hosts.len(), 2);
+        assert!(
+            curl_entry
+                .top_hosts
+                .iter()
+                .any(|h| h.remote_host == "8.8.8.8" && h.connections == 2)
+        );
+
+        let summaries = build_macos_socket_summaries_from_endpoints(&endpoints, &pid_to_name);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].tcp_established, 3);
+        assert_eq!(
+            summaries[0].remote_endpoints,
+            vec!["1.1.1.1:443".to_string(), "8.8.8.8:443".to_string()]
+        );
+    }
+
+    #[test]
+    fn mon01_etw_properties_backing_is_8byte_aligned_and_writes_wide_name() {
+        let wide: Vec<u16> = "BroomieNetEtwProbe_123"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // Deliberately test non-8-byte aligned header size too (e.g. 120 or 121) to prove alignment safety.
+        for props_size in [120usize, 121usize] {
+            let (backing, total_bytes) = allocate_aligned_etw_properties_backing(props_size, &wide);
+            assert_eq!(backing.as_ptr() as usize % 8, 0);
+            assert_eq!(total_bytes, props_size + wide.len() * 2);
+            assert!(backing.len() * 8 >= total_bytes);
+            // SAFETY: `backing` byte view of `total_bytes` is initialized.
+            let raw =
+                unsafe { std::slice::from_raw_parts(backing.as_ptr().cast::<u8>(), total_bytes) };
+            let decoded: Vec<u16> = raw[props_size..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+                .collect();
+            assert_eq!(decoded, wide);
+        }
+    }
+
+    #[test]
+    fn mon10_macos_fd_buffer_len_scales_past_256_and_clamps() {
+        assert_eq!(compute_macos_fd_buffer_len(0, 8), None);
+        assert_eq!(compute_macos_fd_buffer_len(-1, 8), None);
+        assert_eq!(compute_macos_fd_buffer_len(64, 8), Some(256));
+        assert_eq!(compute_macos_fd_buffer_len(600 * 8, 8), Some(664));
+        assert_eq!(
+            compute_macos_fd_buffer_len(50_000 * 8, 8),
+            Some(MAX_MACOS_PROC_FDS)
         );
     }
 }

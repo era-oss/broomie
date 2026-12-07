@@ -33,9 +33,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
 use crate::fs_util::{
-    emit_progress, expand_glob_path_with_cancel, is_excluded, is_protected_cleaner_target,
-    is_protected_credential_or_env_component_name, is_real_dir, list_processes_blocking_safe,
-    make_item_id, matching_process_pids, measure_path, run_blocking_scan, serial_walk_dir,
+    ProtectedTargetException, adaptive_walk_dir, emit_progress, expand_glob_path_with_cancel,
+    is_antigravity_cli_scratch_path, is_claude_unreferenced_plugin_cache_path,
+    is_devin_cli_old_version_path, is_excluded, is_protected_cleaner_target,
+    is_protected_cleaner_target_with_exception, is_protected_credential_or_env_component_name,
+    is_real_dir, list_processes_blocking_safe, make_item_id, matching_process_pids, measure_path,
+    run_blocking_scan,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
@@ -207,7 +210,7 @@ pub fn scan_agent_storage_with_inspector(
     inspector: &dyn ProcessInspector,
     cancel: &CancellationToken,
 ) -> AgentStorageReport {
-    let procs = inspector.list_processes().ok();
+    let procs = inspector.list_processes_light().ok();
     scan_agent_storage_inner(paths, procs.as_deref(), cancel)
 }
 
@@ -518,16 +521,24 @@ fn record_state_vscdb(
         return;
     }
 
-    let size_bytes = db_and_wal_len(db_path, meta.len());
-    if size_bytes == 0 {
+    if crate::privacy::sqlite_vacuum::verify_sqlite_path_and_sidecars_safe(db_path).is_err() {
+        return;
+    }
+    let raw_db_bytes = db_and_wal_len(db_path, meta.len());
+    if raw_db_bytes == 0 {
         return;
     }
 
     let valid_sqlite = is_valid_sqlite_file(db_path);
-    let can_vacuum = valid_sqlite && size_bytes > CURSOR_STATE_DB_VACUUM_THRESHOLD_BYTES;
+    let freelist_bytes = if valid_sqlite {
+        crate::privacy::sqlite_vacuum::query_sqlite_reclaimable_bytes(db_path).unwrap_or(0)
+    } else {
+        0
+    };
+    let can_vacuum = valid_sqlite && raw_db_bytes > CURSOR_STATE_DB_VACUUM_THRESHOLD_BYTES;
     let age_days = modified_age_days(now, meta.modified().ok());
     let is_running = !active_pids.is_empty();
-    let is_selected_by_default = can_vacuum && has_inspector && !is_running;
+    let is_selected_by_default = can_vacuum && freelist_bytes > 0 && has_inspector && !is_running;
 
     let safe_action_hint = if !valid_sqlite {
         "File is not a valid SQLite 3 database; skipping VACUUM".to_string()
@@ -537,6 +548,8 @@ fn record_state_vscdb(
         format!(
             "Active process guard: close {agent_name} before running SQLite VACUUM (PIDs: {active_pids:?})"
         )
+    } else if freelist_bytes == 0 {
+        "Large state.vscdb (>100 MiB) has 0 free pages; VACUUM not auto-selected".to_string()
     } else {
         format!(
             "Large state.vscdb (>100 MiB): compact free pages via SQLite VACUUM while {agent_name} is closed"
@@ -548,7 +561,7 @@ fn record_state_vscdb(
         agent_name: agent_name.to_string(),
         kind: AgentStorageKind::CursorStateDb,
         path: db_path.to_path_buf(),
-        size_bytes,
+        size_bytes: freelist_bytes,
         item_count: 1,
         age_days,
         safe_action_hint,
@@ -557,6 +570,37 @@ fn record_state_vscdb(
         active_pids: active_pids.to_vec(),
         guard_process_names: Vec::new(),
     });
+}
+
+fn is_orphan_parent_accessible(local_path: &Path) -> bool {
+    let Some(parent) = local_path.parent() else {
+        return false;
+    };
+    if !is_real_dir(parent) {
+        return false;
+    }
+    let norm = local_path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if norm.starts_with("/volumes/") && segs.len() >= 2 {
+        return is_real_dir(Path::new(&format!("/{}", segs[..2].join("/"))));
+    }
+    if norm.starts_with("/mnt/") && segs.len() >= 2 {
+        return is_real_dir(Path::new(&format!("/{}", segs[..2].join("/"))));
+    }
+    if (norm.starts_with("/media/") || norm.starts_with("/run/media/")) && segs.len() >= 3 {
+        let depth = if norm.starts_with("/run/media/") {
+            4
+        } else {
+            3
+        };
+        if segs.len() >= depth {
+            return is_real_dir(Path::new(&format!("/{}", segs[..depth].join("/"))));
+        }
+    }
+    true
 }
 
 fn orphan_workspace_target(ws_dir: &Path) -> Option<PathBuf> {
@@ -572,7 +616,10 @@ fn orphan_workspace_target(ws_dir: &Path) -> Option<PathBuf> {
         .and_then(|v| v.as_str())
         .or_else(|| val.get("workspace").and_then(|v| v.as_str()))?;
     let local_path = file_uri_to_local_path(uri)?;
-    if local_path.as_os_str().is_empty() || local_path.exists() {
+    if local_path.as_os_str().is_empty()
+        || local_path.exists()
+        || !is_orphan_parent_accessible(&local_path)
+    {
         None
     } else {
         Some(local_path)
@@ -690,13 +737,6 @@ fn scan_agent_sqlite_dbs(
             check_codex_trace_bloat: false,
         },
         AgentSqliteSpec {
-            agent_name: "Amazon Q DB",
-            process_names: &["q", "qchat", "kiro-cli"],
-            templates: &["~/.aws/amazonq/db.sqlite"],
-            vacuum_only_label: true,
-            check_codex_trace_bloat: false,
-        },
-        AgentSqliteSpec {
             agent_name: "Kiro CLI DB",
             process_names: &["kiro", "Kiro", "Kiro.exe", "kiro-cli"],
             templates: &["~/.kiro/db.sqlite"],
@@ -759,29 +799,37 @@ fn scan_agent_sqlite_dbs(
                 continue;
             };
             for db_path in matched {
-                if !is_valid_sqlite_file(&db_path) || !seen_paths.insert(db_path.clone()) {
+                if !is_valid_sqlite_file(&db_path)
+                    || crate::privacy::sqlite_vacuum::verify_sqlite_path_and_sidecars_safe(&db_path)
+                        .is_err()
+                    || !seen_paths.insert(db_path.clone())
+                {
                     continue;
                 }
                 let Ok(meta) = std::fs::symlink_metadata(&db_path) else {
                     continue;
                 };
-                let size_bytes = db_and_wal_len(&db_path, meta.len());
-                if size_bytes == 0 {
-                    continue;
-                }
+                let raw_file_size = db_and_wal_len(&db_path, meta.len());
 
                 if spec.check_codex_trace_bloat
                     && db_path
                         .file_name()
                         .and_then(|n| n.to_str())
                         .is_some_and(|n| n.starts_with("logs_"))
-                    && size_bytes > CODEX_LOGS_SQLITE_ADVISORY_BYTES
+                    && raw_file_size > CODEX_LOGS_SQLITE_ADVISORY_BYTES
                 {
                     advisories.push(format!(
                         "Codex CLI '{}' exceeds 250 MiB ({:.1} MiB); verify RUST_LOG is not stuck at TRACE and run SQLite VACUUM when Codex is closed.",
                         db_path.display(),
-                        size_bytes as f64 / (1024.0 * 1024.0)
+                        raw_file_size as f64 / (1024.0 * 1024.0)
                     ));
+                }
+
+                let size_bytes =
+                    crate::privacy::sqlite_vacuum::query_sqlite_reclaimable_bytes(&db_path)
+                        .unwrap_or(0);
+                if size_bytes == 0 {
+                    continue;
                 }
 
                 let age_days = modified_age_days(now, meta.modified().ok());
@@ -879,7 +927,7 @@ fn scan_claude_storage(
             if !is_real_dir(&proj_dir) {
                 continue;
             }
-            for entry_res in serial_walk_dir(&proj_dir) {
+            for entry_res in adaptive_walk_dir(&proj_dir) {
                 if cancel.is_cancelled() {
                     return;
                 }
@@ -894,7 +942,7 @@ fn scan_claude_storage(
                     continue;
                 }
                 found_any_transcript = true;
-                let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                let Ok(meta) = entry.metadata() else {
                     continue;
                 };
                 let age_days = modified_age_days(now, meta.modified().ok());
@@ -1192,6 +1240,30 @@ fn compare_version_names(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
+fn normalize_plugin_match_path(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path)
+        .unwrap_or_else(|_| crate::fs_util::normalize_lexical_path(path));
+    let raw = resolved.to_string_lossy();
+    let stripped = crate::fs_util::strip_windows_verbatim_prefix(&raw);
+    let slashed = stripped.replace('\\', "/");
+    let trimmed = slashed.trim_end_matches('/');
+    let looks_windows = trimmed.as_bytes().get(1) == Some(&b':') || trimmed.starts_with("//");
+    if cfg!(any(windows, target_os = "macos")) || looks_windows {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn plugin_path_is_same_or_under(candidate: &str, ancestor: &str) -> bool {
+    if candidate == ancestor {
+        return true;
+    }
+    candidate
+        .strip_prefix(ancestor)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
 fn scan_claude_unreferenced_plugin_cache(
     claude_dir: &Path,
     claude_running: bool,
@@ -1208,7 +1280,7 @@ fn scan_claude_unreferenced_plugin_cache(
     let Ok(inst_meta) = std::fs::symlink_metadata(&installed_path) else {
         return;
     };
-    if inst_meta.file_type().is_symlink() || !inst_meta.is_file() {
+    if crate::fs_util::is_symlink_or_reparse_point(&inst_meta) || !inst_meta.is_file() {
         return;
     }
     let Ok(raw_installed) = std::fs::read_to_string(&installed_path) else {
@@ -1218,9 +1290,22 @@ fn scan_claude_unreferenced_plugin_cache(
         return;
     };
 
-    let mut referenced_paths: HashSet<PathBuf> = HashSet::new();
+    let mut raw_paths: HashSet<PathBuf> = HashSet::new();
     let mut referenced_tokens: HashSet<String> = HashSet::new();
-    collect_installed_plugin_refs(&json_val, &mut referenced_paths, &mut referenced_tokens);
+    collect_installed_plugin_refs(&json_val, &mut raw_paths, &mut referenced_tokens);
+
+    if raw_paths.is_empty() && referenced_tokens.is_empty() {
+        return;
+    }
+
+    let referenced_paths: HashSet<String> = raw_paths
+        .iter()
+        .map(|p| normalize_plugin_match_path(p))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !raw_paths.is_empty() && referenced_paths.is_empty() {
+        return;
+    }
 
     collect_unreferenced_plugin_cache_entries(
         &cache_dir,
@@ -1253,8 +1338,9 @@ fn collect_installed_plugin_refs(
                 }
                 if (k == "installPath" || k == "path")
                     && let Some(s) = v.as_str()
+                    && !s.trim().is_empty()
                 {
-                    let p = PathBuf::from(s);
+                    let p = PathBuf::from(s.trim());
                     paths_out.insert(p);
                 } else {
                     collect_installed_plugin_refs(v, paths_out, tokens_out);
@@ -1274,7 +1360,7 @@ fn collect_installed_plugin_refs(
 fn collect_unreferenced_plugin_cache_entries(
     dir: &Path,
     depth: usize,
-    referenced_paths: &HashSet<PathBuf>,
+    referenced_paths: &HashSet<String>,
     referenced_tokens: &HashSet<String>,
     claude_running: bool,
     now: SystemTime,
@@ -1298,19 +1384,22 @@ fn collect_unreferenced_plugin_cache_entries(
         let Ok(meta) = std::fs::symlink_metadata(&child) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
+        if crate::fs_util::is_symlink_or_reparse_point(&meta) {
             continue;
         }
 
+        let child_norm = normalize_plugin_match_path(&child);
         let is_exact_or_under_ref = referenced_paths
             .iter()
-            .any(|rp| child == *rp || child.starts_with(rp));
+            .any(|rp| plugin_path_is_same_or_under(&child_norm, rp));
         if is_exact_or_under_ref {
             continue;
         }
 
-        let contains_ref_descendant =
-            meta.is_dir() && referenced_paths.iter().any(|rp| rp.starts_with(&child));
+        let contains_ref_descendant = meta.is_dir()
+            && referenced_paths
+                .iter()
+                .any(|rp| plugin_path_is_same_or_under(rp, &child_norm));
         if contains_ref_descendant {
             collect_unreferenced_plugin_cache_entries(
                 &child,
@@ -1533,7 +1622,7 @@ fn inspect_stale_scratch_dir(
     let mut total_bytes = 0u64;
     let mut item_count = 0u64;
 
-    for entry_res in serial_walk_dir(scratch_dir) {
+    for entry_res in adaptive_walk_dir(scratch_dir) {
         if cancel.is_cancelled() {
             return None;
         }
@@ -1812,14 +1901,6 @@ fn scan_shadow_checkpoints_and_snapshots(
             ],
             hint_kind: "shadow-Git snapshot",
             check_opencode_giant: true,
-        },
-        CheckpointSpec {
-            agent_name: "Amazon Q",
-            kind: AgentStorageKind::Other,
-            process_names: &["q", "qchat", "kiro-cli"],
-            templates: &["~/.aws/amazonq/shadow/*"],
-            hint_kind: "shadow-Git checkpoint",
-            check_opencode_giant: false,
         },
         CheckpointSpec {
             agent_name: "Kiro",
@@ -2149,65 +2230,26 @@ pub fn agent_storage_to_clean_items_with_inspector(
     report: &AgentStorageReport,
     inspector: &dyn ProcessInspector,
 ) -> Vec<CleanItem> {
-    let procs = inspector.list_processes().ok();
+    let procs = inspector.list_processes_light().ok();
     convert_entries_to_clean_items(report, procs.as_deref())
 }
 
 fn is_targeted_claude_plugin_cache_entry(entry: &AgentStorageEntry) -> bool {
-    if entry.agent_name != "Claude Code Plugin Cache" || entry.can_vacuum {
-        return false;
-    }
-    let norm = entry
-        .path
-        .to_string_lossy()
-        .replace('\\', "/")
-        .to_ascii_lowercase();
-    let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
-    // Must strictly be a descendant inside `.claude/plugins/cache/<entry>` (not `cache` itself)
-    segs.windows(4)
-        .any(|w| w[0] == ".claude" && w[1] == "plugins" && w[2] == "cache" && !w[3].is_empty())
+    entry.agent_name == "Claude Code Plugin Cache"
+        && !entry.can_vacuum
+        && is_claude_unreferenced_plugin_cache_path(&entry.path)
 }
 
 fn is_targeted_antigravity_cli_scratch_entry(entry: &AgentStorageEntry) -> bool {
-    if entry.agent_name != "Antigravity CLI Scratch" || entry.can_vacuum {
-        return false;
-    }
-    let norm = entry
-        .path
-        .to_string_lossy()
-        .replace('\\', "/")
-        .to_ascii_lowercase();
-    let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
-    // Must strictly end with `.gemini/antigravity-cli/brain/<conv_id>/scratch`.
-    let len = segs.len();
-    len >= 5
-        && segs[len - 5] == ".gemini"
-        && segs[len - 4] == "antigravity-cli"
-        && segs[len - 3] == "brain"
-        && !segs[len - 2].is_empty()
-        && segs[len - 1] == "scratch"
+    entry.agent_name == "Antigravity CLI Scratch"
+        && !entry.can_vacuum
+        && is_antigravity_cli_scratch_path(&entry.path)
 }
 
 fn is_targeted_devin_cli_old_version_entry(entry: &AgentStorageEntry) -> bool {
-    if entry.agent_name != "Devin CLI Old Version" || entry.can_vacuum {
-        return false;
-    }
-    let norm = entry
-        .path
-        .to_string_lossy()
-        .replace('\\', "/")
-        .to_ascii_lowercase();
-    let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
-    // Must strictly end with `devin/cli/_versions/<version_dir>` (never `sessions.db`).
-    let len = segs.len();
-    len >= 4
-        && segs[len - 4] == "devin"
-        && segs[len - 3] == "cli"
-        && segs[len - 2] == "_versions"
-        && !segs[len - 1].is_empty()
-        && segs[len - 1] != "current"
-        && !segs[len - 1].starts_with('_')
-        && !segs[len - 1].starts_with('.')
+    entry.agent_name == "Devin CLI Old Version"
+        && !entry.can_vacuum
+        && is_devin_cli_old_version_path(&entry.path)
 }
 
 fn convert_entries_to_clean_items(
@@ -2217,17 +2259,24 @@ fn convert_entries_to_clean_items(
     let mut items = Vec::new();
 
     for entry in &report.entries {
-        // `SqliteVacuum` never deletes files; FileDelete must obey `is_protected_cleaner_target`
-        // except for explicitly verified stale transcripts (>30d), unreferenced plugin cache,
-        // stale Antigravity CLI `brain/*/scratch` (>24h), and old Devin CLI `_versions/*`.
-        if !entry.can_vacuum
-            && entry.kind != AgentStorageKind::ClaudeTranscripts
-            && !is_targeted_claude_plugin_cache_entry(entry)
-            && !is_targeted_antigravity_cli_scratch_entry(entry)
-            && !is_targeted_devin_cli_old_version_entry(entry)
-            && is_protected_cleaner_target(&entry.path)
-        {
-            continue;
+        // `SqliteVacuum` never deletes files; FileDelete must obey unified
+        // `is_protected_cleaner_target_with_exception` (only the 4 explicitly verified stale
+        // exceptions are permitted).
+        if !entry.can_vacuum {
+            let exception = if entry.kind == AgentStorageKind::ClaudeTranscripts {
+                ProtectedTargetException::ClaudeStaleTranscript
+            } else if is_targeted_claude_plugin_cache_entry(entry) {
+                ProtectedTargetException::ClaudeUnreferencedPluginCache
+            } else if is_targeted_antigravity_cli_scratch_entry(entry) {
+                ProtectedTargetException::AntigravityCliScratch
+            } else if is_targeted_devin_cli_old_version_entry(entry) {
+                ProtectedTargetException::DevinCliOldVersion
+            } else {
+                ProtectedTargetException::None
+            };
+            if is_protected_cleaner_target_with_exception(&entry.path, exception) {
+                continue;
+            }
         }
         // Never delete non-vacuumable state.vscdb or active/recent Claude transcripts.
         if entry.kind == AgentStorageKind::CursorStateDb && !entry.can_vacuum {
@@ -2418,13 +2467,13 @@ fn latest_dir_age_days(dir: &Path, now: SystemTime) -> u64 {
         .ok()
         .and_then(|m| m.modified().ok());
     let mut count = 0usize;
-    for entry_res in serial_walk_dir(dir).max_depth(3) {
+    for entry_res in adaptive_walk_dir(dir) {
         count += 1;
         if count > 256 {
-            break;
+            return 0;
         }
         let Ok(entry) = entry_res else {
-            continue;
+            return 0;
         };
         if entry.file_type().is_symlink() {
             continue;

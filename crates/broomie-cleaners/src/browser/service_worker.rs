@@ -113,6 +113,22 @@ const SW_BROWSER_SPECS: &[SwBrowserSpec<'_>] = &[
             "%APPDATA%/Opera Software/Opera Stable/*/Service Worker/CacheStorage",
         ],
     },
+    SwBrowserSpec {
+        name: "Safari",
+        process_names: &[
+            "Safari",
+            "com.apple.WebKit.WebContent",
+            "com.apple.WebKit.Networking",
+        ],
+        templates: &[
+            "~/Library/Containers/com.apple.Safari/Data/Library/WebKit/WebsiteData/ServiceWorkers/CacheStorage",
+            "~/Library/Containers/com.apple.Safari/Data/Library/WebKit/WebsiteData/Default/*/ServiceWorkers/CacheStorage",
+            "~/Library/Containers/com.apple.Safari/Data/Library/WebKit/com.apple.Safari/WebsiteData/ServiceWorkers/CacheStorage",
+            "~/Library/Containers/com.apple.Safari/Data/Library/WebKit/com.apple.Safari/WebsiteData/Default/*/ServiceWorkers/CacheStorage",
+            "~/Library/WebKit/com.apple.Safari/WebsiteData/ServiceWorkers/CacheStorage",
+            "~/Library/WebKit/com.apple.Safari/WebsiteData/Default/*/ServiceWorkers/CacheStorage",
+        ],
+    },
 ];
 
 /// Per-origin Chromium-family Service Worker `CacheStorage` cleaner.
@@ -171,6 +187,28 @@ fn strip_trailing_port_suffix(authority: &str) -> &str {
     authority
 }
 
+fn collect_json_strings(val: &serde_json::Value, out: &mut Vec<String>) {
+    match val {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_json_strings(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values() {
+                collect_json_strings(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn collect_origin_hints(origin_dir: &Path) -> Vec<String> {
     let mut hints = Vec::new();
     if let Some(name) = origin_dir.file_name() {
@@ -196,6 +234,13 @@ pub(crate) fn collect_origin_hints(origin_dir: &Path) -> Vec<String> {
             continue;
         };
 
+        if meta_name == "metadata.json"
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        {
+            collect_json_strings(&val, &mut hints);
+            continue;
+        }
+
         let is_plain_origin_file = matches!(meta_name, "origin" | "origin.txt");
         if is_plain_origin_file {
             let text = String::from_utf8_lossy(&bytes);
@@ -207,8 +252,28 @@ pub(crate) fn collect_origin_hints(origin_dir: &Path) -> Vec<String> {
             }
         }
 
-        // Extract ASCII URL tokens (`http://...` or `https://...`) from protobuf or text metadata.
-        for run in bytes.split(|b| !b.is_ascii_graphic()) {
+        // Extract ASCII URL tokens (`http://...` or `https://...`) from protobuf or text
+        // metadata, splitting on JSON/protobuf printable delimiters so trailing `"}`/`*` never
+        // corrupt extracted hostnames.
+        for run in bytes.split(|&b| {
+            !b.is_ascii_graphic()
+                || matches!(
+                    b,
+                    b'"' | b'\''
+                        | b'}'
+                        | b'{'
+                        | b']'
+                        | b'['
+                        | b','
+                        | b'<'
+                        | b'>'
+                        | b';'
+                        | b'`'
+                        | b')'
+                        | b'('
+                        | b'*'
+                )
+        }) {
             if run.len() < 8 {
                 continue;
             }
@@ -263,8 +328,8 @@ impl CleanerModule for ServiceWorkerCacheCleaner {
     fn meta(&self) -> CleanerMeta {
         CleanerMeta {
             id: "browser.service_worker".to_string(),
-            name: "Chromium Service Worker CacheStorage".to_string(),
-            description: "Per-origin Chromium Service Worker CacheStorage cleaner protecting offline-critical web apps".to_string(),
+            name: "Browser Service Worker CacheStorage".to_string(),
+            description: "Per-origin Chromium and Safari Service Worker CacheStorage cleaner protecting offline-critical web apps".to_string(),
             category: CleanerCategory::Browser,
             risk: RiskLevel::Moderate,
         }
@@ -318,7 +383,20 @@ impl CleanerModule for ServiceWorkerCacheCleaner {
                     let Some(expanded) = paths.expand_template(template) else {
                         continue;
                     };
-                    for cache_storage_dir in expand_glob_path_with_cancel(&expanded, &cancel_bg)? {
+                    let cache_storage_dirs = match expand_glob_path_with_cancel(&expanded, &cancel_bg) {
+                        Ok(dirs) => dirs,
+                        Err(CleanerError::Io(e))
+                            if e.kind() == std::io::ErrorKind::PermissionDenied =>
+                        {
+                            tracing::debug!(
+                                path = %expanded.display(),
+                                "skipping Service Worker CacheStorage path without permission (e.g. missing macOS FDA)"
+                            );
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    for cache_storage_dir in cache_storage_dirs {
                         if cancel_bg.is_cancelled() {
                             return Err(CleanerError::Cancelled);
                         }
@@ -335,8 +413,17 @@ impl CleanerModule for ServiceWorkerCacheCleaner {
                             continue;
                         }
 
-                        let Ok(entries) = std::fs::read_dir(&cache_storage_dir) else {
-                            continue;
+                        let entries = match std::fs::read_dir(&cache_storage_dir) {
+                            Ok(e) => e,
+                            Err(err) => {
+                                if err.kind() == std::io::ErrorKind::PermissionDenied {
+                                    tracing::debug!(
+                                        path = %cache_storage_dir.display(),
+                                        "skipping unreadable Service Worker dir (missing FDA/permissions)"
+                                    );
+                                }
+                                continue;
+                            }
                         };
                         let mut origin_paths: Vec<PathBuf> =
                             entries.flatten().map(|e| e.path()).collect();
@@ -355,6 +442,16 @@ impl CleanerModule for ServiceWorkerCacheCleaner {
                             if !origin_meta.is_dir() || is_protected_cleaner_target(&origin_dir) {
                                 continue;
                             }
+                            let origin_label = origin_dir
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "origin".to_string());
+                            if matches!(
+                                origin_label.as_str(),
+                                "CacheStorage" | "Database" | "ScriptCache" | "Registrations"
+                            ) {
+                                continue;
+                            }
 
                             let hints = collect_origin_hints(&origin_dir);
                             if hints.iter().any(|h| is_protected_sw_origin(h))
@@ -368,7 +465,16 @@ impl CleanerModule for ServiceWorkerCacheCleaner {
                                 continue;
                             }
 
-                            let (size_bytes, file_count) = measure_path(&origin_dir, &cancel_bg)?;
+                            let (size_bytes, file_count) = match measure_path(&origin_dir, &cancel_bg)
+                            {
+                                Ok(measured) => measured,
+                                Err(CleanerError::Io(e))
+                                    if e.kind() == std::io::ErrorKind::PermissionDenied =>
+                                {
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            };
                             if size_bytes == 0 && file_count == 0 {
                                 continue;
                             }
@@ -385,11 +491,6 @@ impl CleanerModule for ServiceWorkerCacheCleaner {
                                 }
                             }
                             active_pids.sort_unstable();
-
-                            let origin_label = origin_dir
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| "origin".to_string());
 
                             let mut notes = format!(
                                 "Clears {} Service Worker CacheStorage for '{}'; ScriptCache, Database, and Extension Settings are preserved",
@@ -440,5 +541,87 @@ impl CleanerModule for ServiceWorkerCacheCleaner {
         }
 
         Ok(items)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use broomie_platform::{
+        MockProcessBackend, OsKind, PlatformProfile, PrivilegeLevel, StandardPaths,
+    };
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn safari_service_worker_cache_storage_and_fda_graceful_fallback() {
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path();
+        let paths = StandardPaths::for_home(home.to_path_buf());
+        let cancel = CancellationToken::new();
+
+        let sw_root = home.join(
+            "Library/Containers/com.apple.Safari/Data/Library/WebKit/WebsiteData/ServiceWorkers/CacheStorage",
+        );
+        let ad_origin = sw_root.join("https_ads.example_0");
+        let protected_origin = sw_root.join("https_github.com_0");
+        let denied_dir =
+            home.join("Library/WebKit/com.apple.Safari/WebsiteData/ServiceWorkers/CacheStorage");
+
+        std::fs::create_dir_all(&ad_origin).expect("mkdir ad");
+        std::fs::write(ad_origin.join("payload.bin"), b"sw-cache-data").expect("write ad");
+        std::fs::create_dir_all(&protected_origin).expect("mkdir gh");
+        std::fs::write(protected_origin.join("payload.bin"), b"keep-gh").expect("write gh");
+        std::fs::create_dir_all(&denied_dir).expect("mkdir denied");
+        std::fs::write(denied_dir.join("child"), b"blocked").expect("write denied child");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&denied_dir, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 000");
+        }
+
+        let profile = PlatformProfile {
+            os: OsKind::MacOs {
+                version: "15.2".to_string(),
+            },
+            arch: "aarch64".to_string(),
+            hostname: "mac-test".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: Vec::new(),
+        };
+        let inspector = MockProcessBackend::default();
+        let ctx = ScanContext {
+            profile: &profile,
+            paths: &paths,
+            inspector: &inspector,
+            idle_days_threshold: 14,
+            excludes: &[],
+            whitelist_domains: &[],
+            scan_home_projects: false,
+            include_recent_projects: false,
+            progress_tx: None,
+        };
+
+        let items = ServiceWorkerCacheCleaner
+            .scan(&ctx, &cancel)
+            .await
+            .expect("scan must succeed despite EACCES");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&denied_dir, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod 755");
+        }
+
+        assert!(items.iter().any(|i| i.path == ad_origin));
+        assert!(!items.iter().any(|i| i.path == protected_origin));
     }
 }

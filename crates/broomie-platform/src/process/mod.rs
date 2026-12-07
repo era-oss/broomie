@@ -76,7 +76,49 @@ pub enum SignalKind {
     SigKill,
     /// Notify parent to reap zombie child (`SIGCHLD` on Unix).
     SigChld,
+    /// Reversible suspension (`SIGSTOP` on Unix, `NtSuspendProcess` on Windows).
+    SigStop,
+    /// Resume suspended process (`SIGCONT` on Unix, `NtResumeProcess` on Windows).
+    SigCont,
 }
+
+/// Source used to classify a process into a logical application or service group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AppGroupSource {
+    /// Linux systemd cgroup v2 unit (`.scope` / `.service`).
+    SystemdCgroup,
+    /// Flatpak sandbox (`app-flatpak-<app_id>-*.scope`).
+    Flatpak,
+    /// Snap package (`snap.<pkg>.*`).
+    Snap,
+    /// macOS `.app` bundle or LaunchAgent/LaunchDaemon bundle identifier.
+    MacAppBundle,
+    /// Windows Packaged / Store Application User Model ID (AUMID).
+    WindowsAppUserModel,
+    /// Windows executable or job object group.
+    WindowsJobOrExe,
+    /// Generic fallback using executable stem or process name.
+    ParentExecutable,
+}
+
+/// Compatibility alias for [`AppGroupSource`].
+pub type AppGroupKind = AppGroupSource;
+
+/// Logical application or background-service grouping key for a process.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ProcessGroupKey {
+    /// Stable normalized group identifier (e.g., `"flatpak:org.mozilla.firefox"`).
+    pub group_id: String,
+    /// Human-readable display name for UI grouping.
+    pub display_name: String,
+    /// Classification mechanism that produced this group key.
+    pub source: AppGroupSource,
+    /// `true` when this group represents a system/session background service rather than a user app.
+    pub is_background_service: bool,
+}
+
+/// Compatibility alias for [`ProcessGroupKey`].
+pub type ProcessAppGroupMetadata = ProcessGroupKey;
 
 /// Read-only process inspection interface (implemented by OS backend and [`mock::MockProcessBackend`]).
 pub trait ProcessInspector: Send + Sync {
@@ -87,6 +129,15 @@ pub trait ProcessInspector: Send + Sync {
     /// 1 Hz I/O tracking, ancestor protection, and clean-batch active-PID checks).
     fn list_processes_light(&self) -> Result<Vec<ProcessInfo>, PlatformError> {
         self.list_processes()
+    }
+
+    /// Inspects a single process by `pid` without resolving listening TCP ports or scanning
+    /// unrelated processes where supported by the OS backend.
+    fn inspect_process_light(&self, pid: u32) -> Result<Option<ProcessInfo>, PlatformError> {
+        Ok(self
+            .list_processes_light()?
+            .into_iter()
+            .find(|p| p.pid == pid))
     }
 
     /// Returns `true` if `pid` currently exists in the process table.
@@ -253,6 +304,43 @@ impl ProcessInspector for SysProcessBackend {
         }
     }
 
+    fn inspect_process_light(&self, pid: u32) -> Result<Option<ProcessInfo>, PlatformError> {
+        if pid == 0 {
+            return Ok(None);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut guard = self
+                .sys
+                .lock()
+                .map_err(|_| PlatformError::System("process system mutex poisoned".to_string()))?;
+            linux::inspect_process_light_with_system(&mut guard, pid)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut guard = self
+                .sys
+                .lock()
+                .map_err(|_| PlatformError::System("process system mutex poisoned".to_string()))?;
+            macos::inspect_process_light_with_system(&mut guard, pid)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let mut guard = self
+                .sys
+                .lock()
+                .map_err(|_| PlatformError::System("process system mutex poisoned".to_string()))?;
+            windows::inspect_process_light_with_system(&mut guard, pid)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            let _ = pid;
+            Err(PlatformError::Unsupported(
+                "process inspection not implemented for this OS".to_string(),
+            ))
+        }
+    }
+
     fn is_process_alive(&self, pid: u32) -> bool {
         if pid == 0 {
             return false;
@@ -299,7 +387,16 @@ impl ProcessInspector for SysProcessBackend {
 
 impl ProcessSignaler for SysProcessBackend {
     fn send_signal(&self, pid: u32, signal: SignalKind) -> Result<(), PlatformError> {
-        if signal != SignalKind::SigChld {
+        if signal == SignalKind::SigStop {
+            // Fail closed on process lookup error and block critical sleep targets (audio/compositor/init/self).
+            let procs = self.list_processes_light()?;
+            let protected = compute_protected_ancestors(self.current_pid(), &procs);
+            ensure_not_protected(pid, &protected)?;
+            if let Some(target_proc) = procs.iter().find(|p| p.pid == pid) {
+                ensure_not_critical_sleep_target(target_proc)?;
+            }
+            self.send_signal_with_protected(pid, signal, &protected)
+        } else if signal != SignalKind::SigChld {
             // Fail closed on ancestor lookup error so parent shell/terminal cannot lose protection.
             let protected = self.try_protected_ancestor_pids()?;
             self.send_signal_with_protected(pid, signal, &protected)
@@ -340,6 +437,9 @@ impl ProcessSignaler for SysProcessBackend {
                             p.pid
                         ),
                     });
+                }
+                if signal == SignalKind::SigStop && p.pgid == Some(pgid) {
+                    ensure_not_critical_sleep_target(p)?;
                 }
             }
         }
@@ -421,7 +521,11 @@ impl ProcessSignaler for SysProcessBackend {
         {
             windows::request_graceful_close(proc_info.pid)
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(target_os = "linux")]
+        {
+            linux::request_graceful_app_quit(proc_info)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
             Ok(false)
         }
@@ -581,6 +685,631 @@ pub fn is_critical_session_process(proc_info: &ProcessInfo) -> bool {
             | "windowserver"
             | "loginwindow"
     )
+}
+
+/// Returns `true` if `proc_info` must never be paused (`SIGSTOP` / `NtSuspendProcess`) or
+/// unprivileged-reniced (init, self/ancestors, session compositors, audio daemons, D-Bus, kernel threads).
+pub fn is_critical_sleep_target(proc_info: &ProcessInfo) -> bool {
+    if proc_info.pid <= 1 {
+        return true;
+    }
+    if is_critical_session_process(proc_info) {
+        return true;
+    }
+    let lower = proc_info.name.to_ascii_lowercase();
+    let base = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if matches!(
+        base,
+        "pipewire"
+            | "pipewire-pulse"
+            | "wireplumber"
+            | "pulseaudio"
+            | "jackd"
+            | "coreaudiod"
+            | "audiodg"
+            | "dwm"
+            | "smss"
+            | "wininit"
+            | "lsass"
+            | "fontdrvhost"
+            | "sihost"
+            | "xorg"
+            | "xwayland"
+            | "weston"
+            | "labwc"
+            | "mutter"
+            | "picom"
+            | "seatd"
+            | "elogind"
+            | "systemd-logind"
+            | "systemd-journald"
+            | "systemd-udevd"
+            | "kthreadd"
+            | "broomie"
+            | "broomie-helper"
+            | "broomie-gui"
+            | "broomie-tui"
+    ) {
+        return true;
+    }
+    proc_info.ppid == Some(2)
+        || base.starts_with("kworker/")
+        || base.starts_with("ksoftirqd/")
+        || base.starts_with("migration/")
+        || base.starts_with("rcu_")
+}
+
+/// Ensures `proc_info` is not a critical OS, audio, compositor, or session target before
+/// suspending or lowering priority.
+pub fn ensure_not_critical_sleep_target(proc_info: &ProcessInfo) -> Result<(), PlatformError> {
+    if is_critical_sleep_target(proc_info) {
+        return Err(PlatformError::ProtectedProcess {
+            pid: proc_info.pid,
+            reason: format!(
+                "critical OS, compositor, audio, or session process '{}' cannot be paused or restrained",
+                proc_info.name
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Validates unprivileged priority lowering invariants (never boosts `< current_nice`, `0..=19`,
+/// rejects protected/critical/realtime processes).
+pub fn validate_unprivileged_renice(
+    proc_info: &ProcessInfo,
+    protected_pids: &[u32],
+    current_nice: i8,
+    target_nice: i8,
+    is_realtime: bool,
+) -> Result<(), PlatformError> {
+    ensure_not_protected(proc_info.pid, protected_pids)?;
+    ensure_not_critical_sleep_target(proc_info)?;
+    if !(0..=19).contains(&target_nice) {
+        return Err(PlatformError::SignalFailed {
+            pid: proc_info.pid,
+            reason: format!("target nice {target_nice} out of safe non-boost range 0..=19"),
+        });
+    }
+    if is_realtime {
+        return Err(PlatformError::ProtectedProcess {
+            pid: proc_info.pid,
+            reason: format!(
+                "refusing to adjust priority of realtime-scheduled process '{}'",
+                proc_info.name
+            ),
+        });
+    }
+    if target_nice < current_nice {
+        return Err(PlatformError::SignalFailed {
+            pid: proc_info.pid,
+            reason: format!(
+                "priority boost denied: requested nice {target_nice} < current nice {current_nice}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Lowers the scheduling priority of `pid` without requiring elevated privileges.
+///
+/// Enforces `0 <= target_nice <= 19`, never boosts (`target_nice >= current_nice`), and refuses
+/// protected, critical audio/compositor/session, or realtime processes.
+pub fn lower_process_priority_unprivileged(pid: u32, target_nice: i8) -> Result<i8, PlatformError> {
+    if pid <= 1 {
+        return Err(PlatformError::ProtectedProcess {
+            pid,
+            reason: "PID 0/1 is protected".to_string(),
+        });
+    }
+    if !(0..=19).contains(&target_nice) {
+        return Err(PlatformError::SignalFailed {
+            pid,
+            reason: format!("target nice {target_nice} out of safe non-boost range 0..=19"),
+        });
+    }
+
+    let backend = SysProcessBackend::new();
+    let procs = backend.list_processes_light()?;
+    let protected = compute_protected_ancestors(backend.current_pid(), &procs);
+    ensure_not_protected(pid, &protected)?;
+
+    let proc_info =
+        procs
+            .iter()
+            .find(|p| p.pid == pid)
+            .ok_or_else(|| PlatformError::SignalFailed {
+                pid,
+                reason: "target process does not exist".to_string(),
+            })?;
+
+    #[cfg(unix)]
+    {
+        let current_nice = read_unix_current_nice(pid)?;
+        let is_realtime = is_unix_realtime_scheduled(pid);
+        validate_unprivileged_renice(
+            proc_info,
+            &protected,
+            current_nice,
+            target_nice,
+            is_realtime,
+        )?;
+        // SAFETY: `setpriority(PRIO_PROCESS, pid, target_nice)` is validated to never boost (`target_nice >= current_nice`, `0..=19`).
+        let rc = unsafe {
+            libc::setpriority(
+                libc::PRIO_PROCESS,
+                pid as libc::id_t,
+                i32::from(target_nice),
+            )
+        };
+        if rc != 0 {
+            return Err(PlatformError::SignalFailed {
+                pid,
+                reason: std::io::Error::last_os_error().to_string(),
+            });
+        }
+        Ok(target_nice)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let current_nice = windows::read_current_nice(pid)?;
+        let is_realtime = windows::is_realtime_priority(pid)?;
+        validate_unprivileged_renice(
+            proc_info,
+            &protected,
+            current_nice,
+            target_nice,
+            is_realtime,
+        )?;
+        windows::lower_priority_class(pid, target_nice)
+    }
+
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = proc_info;
+        Err(PlatformError::Unsupported(
+            "unprivileged priority adjustment not supported on this OS".to_string(),
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn set_unix_errno(val: i32) {
+    #[cfg(target_os = "linux")]
+    // SAFETY: `__errno_location()` returns a valid pointer to this thread's `errno`.
+    unsafe {
+        *libc::__errno_location() = val;
+    }
+    #[cfg(target_os = "macos")]
+    // SAFETY: `__error()` returns a valid pointer to this thread's `errno`.
+    unsafe {
+        *libc::__error() = val;
+    }
+}
+
+#[cfg(unix)]
+fn read_unix_current_nice(pid: u32) -> Result<i8, PlatformError> {
+    let id = pid as libc::id_t;
+    set_unix_errno(0);
+    // SAFETY: `getpriority(PRIO_PROCESS, id)` queries the process nice value after clearing `errno`.
+    let prio = unsafe { libc::getpriority(libc::PRIO_PROCESS, id) };
+    let err = std::io::Error::last_os_error();
+    if prio == -1 && err.raw_os_error().unwrap_or(0) != 0 {
+        return Err(PlatformError::SignalFailed {
+            pid,
+            reason: err.to_string(),
+        });
+    }
+    Ok(prio.clamp(i8::MIN as i32, i8::MAX as i32) as i8)
+}
+
+#[cfg(target_os = "linux")]
+fn is_unix_realtime_scheduled(pid: u32) -> bool {
+    // `SCHED_DEADLINE` is `6` in `<linux/sched.h>`.
+    const SCHED_DEADLINE: libc::c_int = 6;
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: `sched_getscheduler` reads scheduling policy for `raw_pid`.
+    let policy = unsafe { libc::sched_getscheduler(raw_pid) };
+    matches!(policy, libc::SCHED_FIFO | libc::SCHED_RR | SCHED_DEADLINE)
+}
+
+#[cfg(target_os = "macos")]
+fn is_unix_realtime_scheduled(pid: u32) -> bool {
+    macos::is_realtime_scheduled(pid)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn is_unix_realtime_scheduled(_pid: u32) -> bool {
+    false
+}
+
+/// Returns `true` when `pid` uses a host real-time scheduling policy or priority class.
+pub fn is_process_realtime_scheduled(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        is_unix_realtime_scheduled(pid)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::is_realtime_priority(pid).unwrap_or(false)
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// Parses Linux `/proc/<pid>/cgroup` v2 text into a logical [`ProcessGroupKey`].
+pub fn parse_linux_cgroup_v2(raw: &str, comm: &str, exe: Option<&Path>) -> ProcessGroupKey {
+    let cgroup_path = raw
+        .lines()
+        .find_map(|line| {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("0::") {
+                Some(rest.trim())
+            } else {
+                line.splitn(3, ':').nth(2).map(str::trim)
+            }
+        })
+        .unwrap_or("");
+
+    let is_bg_slice =
+        cgroup_path.contains("/background.slice/") || cgroup_path.contains("/system.slice/");
+
+    let last_segment = cgroup_path
+        .split('/')
+        .rfind(|s| !s.is_empty())
+        .unwrap_or("");
+
+    if !last_segment.is_empty() {
+        // 1. Flatpak: app-flatpak-org.mozilla.firefox-12345.scope
+        if let Some(rest) = last_segment.strip_prefix("app-flatpak-")
+            && let Some(stem) = rest.strip_suffix(".scope")
+        {
+            let app_id = unescape_systemd_unit(&strip_systemd_instance_suffix(stem));
+            if !app_id.is_empty() {
+                return ProcessGroupKey {
+                    group_id: format!("flatpak:{app_id}"),
+                    display_name: display_name_from_app_id(&app_id),
+                    source: AppGroupSource::Flatpak,
+                    is_background_service: is_bg_slice,
+                };
+            }
+        }
+
+        // 2. Snap: snap.code.code.scope or snap.code.code-123.scope or snap.docker.dockerd.service
+        if let Some(rest) = last_segment.strip_prefix("snap.") {
+            let is_service = last_segment.ends_with(".service");
+            let trimmed = rest
+                .strip_suffix(".scope")
+                .or_else(|| rest.strip_suffix(".service"))
+                .unwrap_or(rest);
+            let pkg = trimmed.split('.').next().unwrap_or(trimmed).trim();
+            if !pkg.is_empty() {
+                return ProcessGroupKey {
+                    group_id: format!("snap:{pkg}"),
+                    display_name: title_case_if_lower(pkg),
+                    source: AppGroupSource::Snap,
+                    is_background_service: is_service || is_bg_slice,
+                };
+            }
+        }
+
+        // 3. Systemd desktop app scope: app-gnome-firefox-123.scope / app-kitty-42.scope
+        if let Some(rest) = last_segment.strip_prefix("app-")
+            && let Some(stem) = rest.strip_suffix(".scope")
+        {
+            let mut app_id = strip_systemd_instance_suffix(stem);
+            for launcher in ["gnome-", "kde-", "KDE-", "xfce-", "lxqt-", "mate-"] {
+                if let Some(after) = app_id.strip_prefix(launcher)
+                    && !after.is_empty()
+                {
+                    app_id = after.to_string();
+                    break;
+                }
+            }
+            let app_id = unescape_systemd_unit(&app_id);
+            if !app_id.is_empty() {
+                return ProcessGroupKey {
+                    group_id: format!("systemd:{app_id}"),
+                    display_name: display_name_from_app_id(&app_id),
+                    source: AppGroupSource::SystemdCgroup,
+                    is_background_service: is_bg_slice,
+                };
+            }
+        }
+
+        // 4. Systemd service (excluding generic session/user manager container units)
+        if last_segment.ends_with(".service")
+            && !last_segment.starts_with("user@")
+            && !last_segment.starts_with("user-runtime-dir@")
+        {
+            let stem = last_segment
+                .strip_suffix(".service")
+                .unwrap_or(last_segment);
+            let display = stem.split('@').next().unwrap_or(stem);
+            return ProcessGroupKey {
+                group_id: format!("systemd:{last_segment}"),
+                display_name: display.to_string(),
+                source: AppGroupSource::SystemdCgroup,
+                is_background_service: true,
+            };
+        }
+    }
+
+    fallback_executable_group(comm, exe, is_bg_slice)
+}
+
+/// Parses a macOS `.app` bundle / XPC helper / LaunchAgent executable path + `Info.plist`
+/// metadata into a [`ProcessGroupKey`].
+pub fn parse_macos_bundle_group(
+    exe: Option<&Path>,
+    info_plist_id: Option<&str>,
+    info_plist_name: Option<&str>,
+) -> Option<ProcessGroupKey> {
+    let bid = info_plist_id.map(str::trim).filter(|s| !s.is_empty());
+    let bname = info_plist_name.map(str::trim).filter(|s| !s.is_empty());
+    let exe_str = exe.map(|p| p.to_string_lossy().into_owned());
+
+    if let Some(bundle_name) = extract_macos_app_bundle_name(exe, &[]) {
+        let is_bg = exe_str.as_deref().is_some_and(|s| {
+            s.contains("/Contents/Library/LaunchAgents/")
+                || s.contains("/Contents/Library/LaunchDaemons/")
+        });
+        let group_id = match bid {
+            Some(id) => format!("macos-bundle:{id}"),
+            None => format!("macos-app:{}", bundle_name.to_ascii_lowercase()),
+        };
+        let display_name = bname.unwrap_or(&bundle_name).to_string();
+        return Some(ProcessGroupKey {
+            group_id,
+            display_name,
+            source: AppGroupSource::MacAppBundle,
+            is_background_service: is_bg,
+        });
+    }
+
+    if let Some(id) = bid {
+        let is_bg = exe_str
+            .as_deref()
+            .is_some_and(|s| s.contains("/LaunchAgents/") || s.contains("/LaunchDaemons/"));
+        return Some(ProcessGroupKey {
+            group_id: format!("macos-bundle:{id}"),
+            display_name: bname.unwrap_or(id).to_string(),
+            source: AppGroupSource::MacAppBundle,
+            is_background_service: is_bg,
+        });
+    }
+
+    if let Some(path) = exe
+        && exe_str
+            .as_deref()
+            .is_some_and(|s| s.contains("/LaunchAgents/") || s.contains("/LaunchDaemons/"))
+        && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        && !stem.is_empty()
+    {
+        return Some(ProcessGroupKey {
+            group_id: format!("macos-service:{}", stem.to_ascii_lowercase()),
+            display_name: stem.to_string(),
+            source: AppGroupSource::MacAppBundle,
+            is_background_service: true,
+        });
+    }
+
+    None
+}
+
+/// Classifies a Windows process using its optional AUMID, executable path, and process name into
+/// a [`ProcessGroupKey`].
+pub fn classify_windows_app_group(
+    aumid: Option<&str>,
+    exe: Option<&Path>,
+    process_name: &str,
+) -> ProcessGroupKey {
+    if let Some(raw_aumid) = aumid.map(str::trim).filter(|s| !s.is_empty()) {
+        let pkg_part = raw_aumid.split('!').next().unwrap_or(raw_aumid);
+        let family_part = pkg_part.split('_').next().unwrap_or(pkg_part);
+        let short = family_part.rsplit('.').next().unwrap_or(family_part);
+        let display_name = if short.is_empty() {
+            process_name
+                .strip_suffix(".exe")
+                .or_else(|| process_name.strip_suffix(".EXE"))
+                .unwrap_or(process_name)
+                .to_string()
+        } else {
+            short.to_string()
+        };
+        return ProcessGroupKey {
+            group_id: format!("win-aumid:{raw_aumid}"),
+            display_name,
+            source: AppGroupSource::WindowsAppUserModel,
+            is_background_service: false,
+        };
+    }
+
+    let raw_name = exe
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            process_name
+                .strip_suffix(".exe")
+                .or_else(|| process_name.strip_suffix(".EXE"))
+                .unwrap_or(process_name)
+        });
+    let clean = if raw_name.is_empty() {
+        "unknown"
+    } else {
+        raw_name
+    };
+    let lower = clean.to_ascii_lowercase();
+    let is_bg = matches!(
+        lower.as_str(),
+        "svchost"
+            | "services"
+            | "lsass"
+            | "csrss"
+            | "smss"
+            | "wininit"
+            | "spoolsv"
+            | "searchindexer"
+            | "dllhost"
+            | "taskhostw"
+            | "runtimebroker"
+            | "audiodg"
+            | "conhost"
+            | "sihost"
+            | "fontdrvhost"
+    );
+
+    ProcessGroupKey {
+        group_id: format!("win-exe:{lower}"),
+        display_name: clean.to_string(),
+        source: AppGroupSource::WindowsJobOrExe,
+        is_background_service: is_bg,
+    }
+}
+
+/// Resolves the logical application/service group for a live [`ProcessInfo`].
+pub fn resolve_process_app_group(proc_info: &ProcessInfo) -> ProcessGroupKey {
+    #[cfg(target_os = "linux")]
+    {
+        let raw_cgroup =
+            std::fs::read_to_string(format!("/proc/{}/cgroup", proc_info.pid)).unwrap_or_default();
+        parse_linux_cgroup_v2(&raw_cgroup, &proc_info.name, proc_info.exe.as_deref())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let (plist_id, plist_name) = proc_info
+            .exe
+            .as_deref()
+            .and_then(read_macos_bundle_plist_metadata)
+            .unwrap_or((None, None));
+        if let Some(group) = parse_macos_bundle_group(
+            proc_info.exe.as_deref(),
+            plist_id.as_deref(),
+            plist_name.as_deref(),
+        ) {
+            return group;
+        }
+        fallback_executable_group(&proc_info.name, proc_info.exe.as_deref(), false)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let aumid = windows::query_process_aumid(proc_info.pid);
+        classify_windows_app_group(aumid.as_deref(), proc_info.exe.as_deref(), &proc_info.name)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        fallback_executable_group(&proc_info.name, proc_info.exe.as_deref(), false)
+    }
+}
+
+fn fallback_executable_group(
+    comm: &str,
+    exe: Option<&Path>,
+    is_background_service: bool,
+) -> ProcessGroupKey {
+    let raw_name = exe
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(comm);
+    let clean = if raw_name.is_empty() {
+        "unknown"
+    } else {
+        raw_name
+    };
+    ProcessGroupKey {
+        group_id: format!("exe:{}", clean.to_ascii_lowercase()),
+        display_name: clean.to_string(),
+        source: AppGroupSource::ParentExecutable,
+        is_background_service,
+    }
+}
+
+fn strip_systemd_instance_suffix(stem: &str) -> String {
+    let base = stem.split('@').next().unwrap_or(stem);
+    if let Some((head, tail)) = base.rsplit_once('-')
+        && !head.is_empty()
+        && (tail.bytes().all(|b| b.is_ascii_digit())
+            || (tail.len() >= 6 && tail.bytes().all(|b| b.is_ascii_hexdigit())))
+    {
+        return head.to_string();
+    }
+    base.to_string()
+}
+
+fn unescape_systemd_unit(raw: &str) -> String {
+    raw.replace(r"\x2d", "-").replace(r"\x2e", ".")
+}
+
+fn display_name_from_app_id(app_id: &str) -> String {
+    let tail = app_id.rsplit('.').next().unwrap_or(app_id).trim();
+    if tail.is_empty() {
+        app_id.to_string()
+    } else {
+        title_case_if_lower(tail)
+    }
+}
+
+fn title_case_if_lower(s: &str) -> String {
+    if s.chars().any(|c| c.is_ascii_uppercase()) {
+        return s.to_string();
+    }
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_bundle_plist_metadata(exe: &Path) -> Option<(Option<String>, Option<String>)> {
+    let mut bundle_root = PathBuf::new();
+    let mut found_app = false;
+    for comp in exe.components() {
+        bundle_root.push(comp);
+        if let std::path::Component::Normal(seg) = comp
+            && Path::new(seg)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+        {
+            found_app = true;
+            break;
+        }
+    }
+    if !found_app {
+        return None;
+    }
+    let plist_path = bundle_root.join("Contents").join("Info.plist");
+    let bytes = std::fs::read(plist_path).ok()?;
+    if bytes.starts_with(b"bplist") {
+        return None;
+    }
+    let xml = String::from_utf8_lossy(&bytes);
+    let bid = extract_xml_plist_string(&xml, "CFBundleIdentifier");
+    let bname = extract_xml_plist_string(&xml, "CFBundleDisplayName")
+        .or_else(|| extract_xml_plist_string(&xml, "CFBundleName"));
+    Some((bid, bname))
+}
+
+#[cfg(target_os = "macos")]
+fn extract_xml_plist_string(xml: &str, key: &str) -> Option<String> {
+    let needle = format!("<key>{key}</key>");
+    let idx = xml.find(&needle)?;
+    let after = &xml[idx + needle.len()..];
+    let start = after.find("<string>")? + "<string>".len();
+    let end = after[start..].find("</string>")?;
+    let val = after[start..start + end].trim();
+    (!val.is_empty()).then(|| val.to_string())
 }
 
 pub(crate) fn map_sysinfo_status(status: sysinfo::ProcessStatus) -> ProcessStatus {
@@ -809,5 +1538,84 @@ mod tests {
             .terminate_tree(999_999, false)
             .expect_err("terminate_tree must fail closed when process lookup fails");
         assert!(matches!(tree_err, PlatformError::System(_)));
+    }
+
+    #[test]
+    fn inspect_process_light_tracks_mock_calls_and_inspects_single_sys_pid() {
+        let mut p1 = make_proc(400, Some(1), Some(400), "claude", 1_000);
+        p1.listening_ports = vec![3000];
+        let p2 = make_proc(401, Some(400), Some(400), "worker", 1_001);
+        let mock = MockProcessBackend::new(vec![p1, p2], 300);
+
+        let single = mock
+            .inspect_process_light(400)
+            .expect("inspect_process_light")
+            .expect("pid 400 present");
+        assert_eq!(single.pid, 400);
+        assert!(single.listening_ports.is_empty());
+        assert!(
+            mock.inspect_process_light(999_999)
+                .expect("missing pid")
+                .is_none()
+        );
+        let light_list = mock.list_processes_light().expect("list light");
+        assert_eq!(light_list.len(), 2);
+        assert!(light_list.iter().all(|p| p.listening_ports.is_empty()));
+        assert_eq!(mock.inspect_light_calls(), 2);
+        assert_eq!(mock.list_light_calls(), 1);
+        assert_eq!(mock.list_full_calls(), 0);
+
+        let full_list = mock.list_processes().expect("list full");
+        assert_eq!(full_list[0].listening_ports, vec![3000]);
+        assert_eq!(mock.list_full_calls(), 1);
+
+        let sys = SysProcessBackend::new();
+        let self_pid = sys.current_pid();
+        let self_info = sys
+            .inspect_process_light(self_pid)
+            .expect("inspect self")
+            .expect("self process must exist");
+        assert_eq!(self_info.pid, self_pid);
+        assert!(self_info.listening_ports.is_empty());
+        assert!(self_info.start_time_secs > 0);
+        assert!(sys.inspect_process_light(0).expect("pid 0").is_none());
+        assert!(
+            sys.inspect_process_light(u32::MAX)
+                .expect("nonexistent pid")
+                .is_none()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_request_graceful_app_quit_terminates_child_process() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("10")
+            .spawn()
+            .expect("spawn sleep child");
+        let child_pid = child.id();
+        let sys = SysProcessBackend::new();
+        let proc_info = sys
+            .inspect_process_light(child_pid)
+            .expect("inspect child")
+            .expect("child process present");
+        let handled = sys
+            .request_graceful_app_quit(&proc_info)
+            .expect("request_graceful_app_quit should succeed");
+        assert!(handled, "Linux graceful quit should return Ok(true)");
+        let status = child.wait().expect("wait for terminated child");
+        assert!(!status.success(), "sleep child should exit via SIGTERM");
+
+        // PLAT-12: verify D-Bus app ID validation rejects leading '-' and invalid segments,
+        // and GetConnectionUnixProcessID parser extracts owner PID strictly.
+        assert!(!linux::is_valid_dbus_app_id("-org.evil.App"));
+        assert!(!linux::is_valid_dbus_app_id("org..evil"));
+        assert!(!linux::is_valid_dbus_app_id("org.1bad.App"));
+        assert!(linux::is_valid_dbus_app_id("org.gnome.Evince-previewer"));
+        assert_eq!(
+            linux::parse_dbus_connection_unix_pid("(uint32 4242,)\n"),
+            Some(4242)
+        );
+        assert_eq!(linux::parse_dbus_connection_unix_pid("(uint32 0,)\n"), None);
     }
 }

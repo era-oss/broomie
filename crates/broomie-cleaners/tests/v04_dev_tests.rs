@@ -462,7 +462,8 @@ fn f06_agent_storage_cursor_vacuum_claude_transcripts_and_cline_roo_checkpoints(
         .find(|i| i.path == cursor_db)
         .expect("idle vacuum item");
     assert_eq!(idle_vacuum.method, CleanMethod::SqliteVacuum);
-    assert!(idle_vacuum.selected_by_default);
+    // Stub 120 MiB DB has 0 free pages (`freelist_count == 0`), so VACUUM is not auto-selected.
+    assert!(!idle_vacuum.selected_by_default);
 }
 
 #[tokio::test]

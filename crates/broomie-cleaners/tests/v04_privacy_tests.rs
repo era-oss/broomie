@@ -391,7 +391,7 @@ fn webp_scrub_strips_exif_xmp_and_updates_vp8x_flags_and_riff_size() {
 }
 
 #[test]
-fn pdf_inspect_and_in_place_scrub_preserves_xref_offsets() {
+fn pdf_inspect_and_structural_scrub_preserves_xref_and_strips_metadata() {
     let tmp = TempDir::new().expect("tempdir");
     let pdf_path = tmp.path().join("secret.pdf");
     let original = build_synthetic_pdf_with_xref();
@@ -410,20 +410,23 @@ fn pdf_inspect_and_in_place_scrub_preserves_xref_offsets() {
     let res = scrub_file_metadata(&pdf_path, false).expect("scrub pdf");
     assert!(res.scrubbed);
     assert_eq!(res.chunks_removed, 5);
-    assert_eq!(res.bytes_before, res.bytes_after);
+    assert!(res.bytes_after >= res.bytes_before);
 
     let scrubbed = fs::read(&pdf_path).expect("read scrubbed pdf");
-    assert_eq!(scrubbed.len(), original.len());
-
-    // Verify startxref & every xref entry offset still lands cleanly on its object header.
     let text = String::from_utf8_lossy(&scrubbed);
     assert!(!text.contains("Alice Secret"));
     assert!(!text.contains("Broomie Writer"));
     assert!(!text.contains("Confidential Doc"));
     assert!(!text.contains("<x:xmpmeta"));
 
-    let startxref_pos = text.find("startxref\n").expect("startxref");
-    let after_startxref = &text[startxref_pos + "startxref\n".len()..];
+    // Original xref & object offsets remain intact and new incremental update appends /Prev.
+    let orig_text = String::from_utf8_lossy(&original);
+    assert_eq!(
+        orig_text.find("3 0 obj\n").expect("orig obj 3"),
+        text.find("3 0 obj\n").expect("obj 3")
+    );
+    let last_startxref_pos = text.rfind("startxref\n").expect("last startxref");
+    let after_startxref = &text[last_startxref_pos + "startxref\n".len()..];
     let xref_off: usize = after_startxref
         .lines()
         .next()
@@ -432,12 +435,251 @@ fn pdf_inspect_and_in_place_scrub_preserves_xref_offsets() {
         .parse()
         .expect("parse xref offset");
     assert!(scrubbed[xref_off..].starts_with(b"xref\n"));
-
-    let obj3_off = text.find("3 0 obj\n").expect("obj 3");
-    let orig_text = String::from_utf8_lossy(&original);
-    assert_eq!(orig_text.find("3 0 obj\n").expect("orig obj 3"), obj3_off);
+    assert!(text[xref_off..].contains("/Prev "));
 
     let after = inspect_file_metadata(&pdf_path).expect("re-inspect pdf");
+    assert!(after.findings.is_empty());
+    assert!(!after.has_gps);
+    assert_eq!(after.removable_bytes, 0);
+
+    // Idempotent second scrub.
+    let second = scrub_file_metadata(&pdf_path, false).expect("second scrub");
+    assert!(!second.scrubbed);
+    assert_eq!(second.chunks_removed, 0);
+}
+
+#[test]
+fn pdf_scrub_preserves_compressed_content_streams_and_ignores_non_info_keys() {
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let pdf_path = tmp.path().join("compressed_content.pdf");
+
+    // Compressed page content stream containing literal "/Title (Keep Me)" and "/Author (Canvas)"
+    let page_ops = b"BT /F1 12 Tf 72 720 Td (/Title (Keep Me) /Author (Canvas)) Tj ET\n";
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(page_ops).expect("compress page ops");
+    let compressed_page = enc.finish().expect("finish zlib");
+
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.5\n%\xE2\xE3\xCF\xD3\n");
+
+    let off1 = pdf.len();
+    pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Metadata 6 0 R >>\nendobj\n");
+
+    let off2 = pdf.len();
+    pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n");
+
+    let off3 = pdf.len();
+    pdf.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n");
+
+    let off4 = pdf.len();
+    pdf.extend_from_slice(
+        format!(
+            "4 0 obj\n<< /Filter /FlateDecode /Length {} >>\nstream\n",
+            compressed_page.len()
+        )
+        .as_bytes(),
+    );
+    let stm4_start = pdf.len();
+    pdf.extend_from_slice(&compressed_page);
+    let stm4_end = pdf.len();
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+    let off5 = pdf.len();
+    pdf.extend_from_slice(b"5 0 obj\n<< /Title (Secret Report) /Author (Jane Doe) >>\nendobj\n");
+
+    let off6 = pdf.len();
+    let xmp = b"<x:xmpmeta><rdf:RDF><dc:creator>Jane Doe</dc:creator></rdf:RDF></x:xmpmeta>";
+    let mut xmp_enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    xmp_enc.write_all(xmp).expect("compress xmp");
+    let compressed_xmp = xmp_enc.finish().expect("finish xmp zlib");
+    pdf.extend_from_slice(
+        format!(
+            "6 0 obj\n<< /Type /Metadata /Subtype /XML /Filter /FlateDecode /Length {} >>\nstream\n",
+            compressed_xmp.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&compressed_xmp);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+    let xref_off = pdf.len();
+    pdf.extend_from_slice(b"xref\n0 7\n0000000000 65535 f \n");
+    for off in [off1, off2, off3, off4, off5, off6] {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size 7 /Root 1 0 R /Info 5 0 R >>\nstartxref\n{xref_off}\n%%EOF\n")
+            .as_bytes(),
+    );
+
+    write_bytes(&pdf_path, &pdf);
+
+    let report = inspect_file_metadata(&pdf_path).expect("inspect compressed pdf");
+    assert_eq!(report.findings.len(), 3);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.key == "PDF /Title" && f.summary == "Secret Report")
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.key == "PDF /Author" && f.summary == "Jane Doe")
+    );
+    assert!(report.findings.iter().any(|f| f.key == "PDF XMP"));
+
+    let res = scrub_file_metadata(&pdf_path, false).expect("scrub compressed pdf");
+    assert!(res.scrubbed);
+    assert_eq!(res.chunks_removed, 3);
+
+    let scrubbed = fs::read(&pdf_path).expect("read scrubbed pdf");
+    // Compressed page content stream MUST remain untouched byte-for-byte!
+    assert_eq!(&scrubbed[stm4_start..stm4_end], compressed_page.as_slice());
+
+    let after = inspect_file_metadata(&pdf_path).expect("re-inspect compressed pdf");
+    assert!(after.findings.is_empty());
+    assert_eq!(after.removable_bytes, 0);
+}
+
+#[test]
+fn pdf_15_xref_stream_with_objstm_and_compressed_xmp_scrubs_cleanly() {
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let pdf_path = tmp.path().join("pdf15_xrefstm.pdf");
+
+    let page_ops = b"BT /F1 10 Tf 10 10 Td (Hello World) Tj ET\n";
+    let mut enc_page = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc_page.write_all(page_ops).expect("compress page");
+    let compressed_page = enc_page.finish().expect("finish page");
+
+    let xmp =
+        b"<x:xmpmeta><rdf:RDF><exif:GPSLatitude>10,20N</exif:GPSLatitude></rdf:RDF></x:xmpmeta>";
+    let mut enc_xmp = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc_xmp.write_all(xmp).expect("compress xmp");
+    let compressed_xmp = enc_xmp.finish().expect("finish xmp");
+
+    // Object stream 4 containing obj 1 (Catalog) and obj 5 (Info)
+    let obj1_body = b"<< /Type /Catalog /Pages 2 0 R /Metadata 3 0 R >>\n";
+    let obj5_body = b"<< /Author (Stream Author) /Producer (Stream Prod) >>\n";
+    let header_str = format!("1 0 5 {} ", obj1_body.len());
+    let first_off = header_str.len();
+    let mut objstm_plain = Vec::new();
+    objstm_plain.extend_from_slice(header_str.as_bytes());
+    objstm_plain.extend_from_slice(obj1_body);
+    objstm_plain.extend_from_slice(obj5_body);
+    let mut enc_stm = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc_stm.write_all(&objstm_plain).expect("compress objstm");
+    let compressed_objstm = enc_stm.finish().expect("finish objstm");
+
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.5\n%\xE2\xE3\xCF\xD3\n");
+
+    let off2 = pdf.len();
+    pdf.extend_from_slice(
+        b"2 0 obj\n<< /Type /Pages /Count 1 /Kids [] /Contents 6 0 R >>\nendobj\n",
+    );
+
+    let off3 = pdf.len();
+    pdf.extend_from_slice(
+        format!(
+            "3 0 obj\n<< /Type /Metadata /Subtype /XML /Filter /FlateDecode /Length {} >>\nstream\n",
+            compressed_xmp.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&compressed_xmp);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+    let off4 = pdf.len();
+    pdf.extend_from_slice(
+        format!(
+            "4 0 obj\n<< /Type /ObjStm /N 2 /First {first_off} /Filter /FlateDecode /Length {} >>\nstream\n",
+            compressed_objstm.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&compressed_objstm);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+    let off6 = pdf.len();
+    pdf.extend_from_slice(
+        format!(
+            "6 0 obj\n<< /Filter /FlateDecode /Length {} >>\nstream\n",
+            compressed_page.len()
+        )
+        .as_bytes(),
+    );
+    let stm6_start = pdf.len();
+    pdf.extend_from_slice(&compressed_page);
+    let stm6_end = pdf.len();
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+    let off7 = pdf.len();
+    // Cross-reference stream (obj 7) with /W [1 4 2] and PNG Predictor 12 (Up = 2)
+    let raw_entries: &[(u8, u32, u16)] = &[
+        (0, 0, 65535), // obj 0: free
+        (2, 4, 0),     // obj 1: compressed in objstm 4 idx 0
+        (1, off2 as u32, 0),
+        (1, off3 as u32, 0),
+        (1, off4 as u32, 0),
+        (2, 4, 1), // obj 5: compressed in objstm 4 idx 1
+        (1, off6 as u32, 0),
+        (1, off7 as u32, 0),
+    ];
+    let mut predictor_payload = Vec::new();
+    let mut prev_row = [0u8; 7];
+    for &(t, f1, f2) in raw_entries {
+        let mut row = [0u8; 7];
+        row[0] = t;
+        row[1..5].copy_from_slice(&f1.to_be_bytes());
+        row[5..7].copy_from_slice(&f2.to_be_bytes());
+        predictor_payload.push(2u8); // PNG Up filter
+        for i in 0..7 {
+            predictor_payload.push(row[i].wrapping_sub(prev_row[i]));
+        }
+        prev_row = row;
+    }
+    let mut enc_xref = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc_xref
+        .write_all(&predictor_payload)
+        .expect("compress xref");
+    let compressed_xref = enc_xref.finish().expect("finish xref");
+
+    pdf.extend_from_slice(
+        format!(
+            "7 0 obj\n<< /Type /XRef /Size 8 /Root 1 0 R /Info 5 0 R /W [1 4 2] /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 7 >> /Length {} >>\nstream\n",
+            compressed_xref.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&compressed_xref);
+    pdf.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{off7}\n%%EOF\n").as_bytes());
+
+    write_bytes(&pdf_path, &pdf);
+
+    let report = inspect_file_metadata(&pdf_path).expect("inspect pdf 1.5");
+    assert!(report.has_gps);
+    assert!(report.findings.iter().any(|f| f.key == "PDF /Author"));
+    assert!(report.findings.iter().any(|f| f.key == "PDF /Producer"));
+    assert!(report.findings.iter().any(|f| f.key == "PDF XMP"));
+
+    let res = scrub_file_metadata(&pdf_path, false).expect("scrub pdf 1.5");
+    assert!(res.scrubbed);
+    assert_eq!(res.chunks_removed, 3);
+
+    let scrubbed = fs::read(&pdf_path).expect("read scrubbed pdf 1.5");
+    assert_eq!(&scrubbed[stm6_start..stm6_end], compressed_page.as_slice());
+
+    let after = inspect_file_metadata(&pdf_path).expect("re-inspect pdf 1.5");
     assert!(after.findings.is_empty());
     assert!(!after.has_gps);
     assert_eq!(after.removable_bytes, 0);

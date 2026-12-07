@@ -1,0 +1,116 @@
+# Kiến trúc Hệ thống Broomie (`v1.0.0 GA`)
+
+`broomie` được tổ chức theo không gian làm việc Cargo gồm **13 crate** sắp xếp thành đồ thị có hướng không chu trình (DAG), sử dụng Rust Edition 2024 (`resolver = "3"`). Kiến trúc này tách bạch hoàn toàn lớp trừu tượng hệ điều hành, dịch vụ hỗ trợ tối giản quyền tùy chọn, lưu trữ SQLite, logic nghiệp vụ miền, điều phối ứng dụng, bản địa hóa dùng chung và các giao diện người dùng mỏng.
+
+---
+
+## 1. Đồ thị Phụ thuộc 13 Crate (DAG)
+
+```mermaid
+flowchart BT
+    PLAT["broomie-platform (Layer 0: Paths, Elevation, Process, CoW, Keychain, Sha256)"]
+    STOR["broomie-storage (Layer 0: telemetry.db, SCHEMA_V11)"]
+    HLP["broomie-helper (Layer 0.5: Dịch vụ tối giản quyền tùy chọn, eBPF)"]
+    CLN["broomie-cleaners (Layer 1: Bộ dọn dẹp lai, Winapp2.ini Linter, Worktrees, Wipe Free)"]
+    MON["broomie-monitor (Layer 1: Telemetry, DriveDx SMART/RMA PDF, Prometheus, ECMP, Năng lượng, BT)"]
+    ANZ["broomie-analyzer (Layer 1: Space Lens 3.0, SSH từ xa, Uninstaller 2.0, PUP, MCP Security 2.0)"]
+    REC["broomie-recovery (Layer 1: Khôi phục Giai đoạn A/B/C, Mở khóa RAM, ACR, Virtual RAID, .bqv)"]
+    CORE["broomie-core (Layer 2: SafetyGuard, App Sleep, Explainer, --emit-script, Daemon)"]
+    I18N["broomie-i18n (Layer 2.5: EN/VI)"]
+    MCP["broomie-mcp (Layer 3: Chỉ đọc tuyệt đối, 41 Công cụ, Không phụ thuộc Helper)"]
+    TUI["broomie-tui (Layer 3: TUI 10-Tab + Lớp phủ)"]
+    GUI["broomie-gui (Layer 3: bin broomie-gui, Tray Popover + Screen Clean)"]
+    CLI["broomie-cli (Layer 3: bin broomie)"]
+
+    PLAT --> HLP & CLN & MON & ANZ & REC & CORE
+    STOR --> MON & CORE
+    HLP & CLN & MON & ANZ & REC --> CORE
+    CORE --> I18N & MCP & TUI & GUI & CLI
+    I18N --> TUI & GUI
+    MCP & TUI --> CLI
+```
+
+---
+
+## 2. Quy tắc Phân tầng Chi tiết
+
+### Tầng 0 (`broomie-platform`, `broomie-storage`) — Không phụ thuộc logic nghiệp vụ
+
+- **`broomie-platform`**:
+  - Phát hiện hệ điều hành, bản phân phối Linux, kiến trúc CPU, môi trường WSL/container, mức đặc quyền, trình quản lý gói, toolchain lập trình và công cụ nâng quyền (`pkexec`/`sudo`, `osascript`, UAC).
+  - Phân giải `StandardPaths` nhất quán theo từng nền tảng.
+  - Cung cấp nguyên thủy sao chép Copy-on-Write dùng chung `try_cow_clone_file` (`cow.rs`, được tái sử dụng bởi cả `broomie-recovery` và `broomie-analyzer` mà không làm các crate Tầng 1 phụ thuộc lẫn nhau).
+  - Giao diện `KeychainBackend` đa nền tảng (`OsKeychainBackend` dùng `security -i` qua stdin trên macOS, `secret-tool` qua stdin trên Linux, Win32 FFI `CredWriteW`/`CredReadW` trên Windows, kèm `MockKeychainBackend` cho kiểm thử).
+  - Bộ kiểm tra khóa tệp không gian người dùng File Locksmith (`locks.rs`), Hunter Mode (`window_pick.rs`), phân loại nhóm ứng dụng theo Cgroup/Bundle, tín hiệu tạm dừng có hoàn tác (`SigStop`/`SigCont`), hạ mức ưu tiên không cần quyền root (`lower_process_priority_unprivileged`), và hàm băm FIPS 180-4 (`Sha256`, `sha256_bytes`, `sha256_file_hex`).
+  - Các trait `ProcessInspector` và `ProcessSignaler` (cùng `MockProcessBackend`).
+
+- **`broomie-storage` (`SCHEMA_V11`)**:
+  - Đóng gói SQLite (`rusqlite` bundled) với di trú phiên bản đơn điệu **`LATEST_SCHEMA_VERSION = 11`** (`SCHEMA_V11`, `PRAGMA user_version = 11`, `PRAGMA foreign_keys = ON`).
+  - Hỗ trợ WAL writer + nhóm kết nối đọc đồng thời (`ReaderPool`), và `open_read_only` (`query_only = ON`) có cơ chế tương thích lùi với cơ sở dữ liệu V5–V10 khi mở chỉ đọc.
+  - Quản lý các bảng: nhật ký dọn dẹp (`audit_logs`), ảnh chụp tăng trưởng thư mục, telemetry ghi đĩa theo tiến trình, bộ đệm băm cảm nhận `media_hashes` (gồm `is_lossless` & `idx_media_hashes_updated_at`), lịch sử sự kiện Sentinel, phiên khôi phục `recovery_sessions` (lưu `last_scanned_offset` để tiếp tục quét) & `recovery_candidates` (`ON DELETE CASCADE`, chỉ mục FTS5 `recovery_candidates_fts`, tự động dọn phiên đã hoàn tất sau 30 ngày trong khi giữ nguyên phiên `Running`/`Paused`), `disk_snapshots` (nén zlib `flate2`), `smart_samples`, `privacy_rollback_entries`, `install_traces`, `vault_entries`, `agent_usage_offsets` (đọc tăng dần JSONL của `ccusage`), `mcp_baselines` (ghim schema/entrypoint BLAKE3, không bao giờ tự hết hạn), `agent_flight_sessions`, `signed_cleanup_proposals`, `network_flow_rollups` (tổng hợp 30 ngày cho Network Time Machine), `trigger_rules`, `app_sleep_state`, và `quarantine_entries` (không bao giờ tự xóa khi đang hoạt động).
+
+### Tầng 0.5 (`broomie-helper`) — Dịch vụ Tối giản Quyền Tùy chọn 100%
+
+- Không bao giờ được cài đặt hoặc yêu cầu mặc định; khi vắng mặt, Broomie tự động hạ cấp mượt mà về cơ chế thăm dò không gian người dùng (`UserSpaceFallback`).
+- Chỉ phụ thuộc vào `broomie-platform` và thư viện vận chuyển/runtime.
+- Chỉ mở **4 RPC hẹp có định kiểu** (`StreamEbpfEvents`, `InspectSystemLocks`, `AdjustPrioritySafe`, `ReadPrivilegedSensors`) cộng với `Ping`, qua IPC nội bộ đã xác thực danh tính ngang hàng:
+  - **Unix**: Socket `0o600` trong thư mục `0o700`, xác thực UID bằng `SO_PEERCRED` / `LOCAL_PEERCRED`.
+  - **Windows**: Named Pipe với SDDL DACL ràng buộc đúng User SID + `SY`, xác thực token SID của tiến trình kết nối.
+- Áp dụng `#[serde(deny_unknown_fields)]` và giới hạn kích thước cứng: `MAX_HELPER_FRAME_BYTES = 4 MiB`, `max_events <= 4096`, `timeout_ms <= 30_000`, `target_paths.len() <= 256`.
+- Triển khai kiểm tra khả năng và bytecode eBPF CO-RE thuần Rust trên Linux (`sched_process_exec`, `sys_enter_openat`, `inet_sock_set_state`) kèm mẫu dịch vụ `systemd`, LaunchDaemon/`SMAppService` và Windows Service.
+- **Cô lập tuyệt đối với `broomie-mcp`**: `crates/broomie-mcp/Cargo.toml` có **0** phụ thuộc vào `broomie-helper` và không bao giờ mở kết nối IPC tới `broomie-helper`.
+
+### Tầng 1 (Các Crate Nghiệp vụ Độc lập)
+
+Các crate Tầng 1 tuyệt đối không phụ thuộc lẫn nhau và không phụ thuộc vào `broomie-core`:
+
+- **`broomie-recovery`**: Chỉ phụ thuộc `broomie-platform` (không phụ thuộc `broomie-storage`, `broomie-core` hay crate Tầng 1 nào khác). Triển khai **Bộ Khôi phục Dữ liệu Chuyên sâu Giai đoạn A/B/C** truy cập nguồn tuyệt đối `O_RDONLY` (`SourceFile::open` / `&dyn ReadAt`):
+  - **Giai đoạn A**: `trash_undo`, `snapshots` (gồm `snapper diff`/rollback), `io_engine` (`ddrescue -m` bản đồ miền, `--fill-mode` chỉ ghi đích, tạm dừng nhiệt `> 55°C` / chạy lại `<= 48°C`), `mp4_repair` (`untrunc` luồng xen kẽ A/V), `forensics` (dòng thời gian MACB tương thích SleuthKit `mactime`, tìm kiếm vùng chưa phân bổ giới hạn 4 MiB), `nsrl` (Bộ lọc Bloom `BNSRLB01`), `carver` (79 định dạng tích hợp + `rules/data/carving_rules.toml`).
+  - **Giai đoạn B**: `fs_meta` (`NTFS`, `FAT`/`exFAT`, `ext2`–`ext4` gồm cây HTree, `HFS+`/`HFSX`, `APFS`, `Btrfs`, `XFS` kèm cây thư mục ảo & `Recoverability`) và `crypto_unlock` (FIPS 197 AES, Argon2id, PBKDF2, AFsplitter thuần Rust mở khóa `BitLocker`, `LUKS2`, `FileVault` **chỉ trong RAM** với `UnlockedVolumeReadAt`, `SecretRecoveryKey` có `ZeroizeOnDrop`).
+  - **Giai đoạn C**: `acr_stitcher` (ghép video GoPro/DJI/Sony/Insta360 không cần tệp mẫu) và `virtual_raid` (lắp ghép chỉ đọc `RAID 0/1/5/6/10`, `mdadm` v1.2, `SynologyShrLayer` bằng Reed-Solomon GF(2^8)).
+  - Bao gồm kho lưu trữ CoW `vault` và Kho Cách ly mã hóa `.bqv` (`quarantine.rs` + RFC 8439 ChaCha20-Poly1305 AEAD trong `aead.rs`).
+- **`broomie-cleaners`**: Quy tắc TOML + mô-đun Rust, bộ chuyển đổi & kiểm lỗi `Winapp2.ini` (`winapp2.rs`), loại trừ `whitelist` qua `StandardPaths`, bảo vệ `WorkingDirectory` của dịch vụ đang chạy và thư mục đồng bộ đám mây, miễn trừ `carving_rules.toml` qua `is_non_cleaner_metadata_toml`, và `WipeFreeSpace` có dọn tệp tạm đảm bảo qua `Drop`.
+- **`broomie-monitor`**: Telemetry CPU/RAM/GPU/NPU/PSI/boot, chỉ số năng lượng tiến trình `PowerScore`, pin Bluetooth (`BluetoothBatteryDevice`), báo cáo S.M.A.R.T. DriveDx & xuất gói RMA PDF 1.4 (`export_rma_diagnostic_bundle`), quản lý 40+ coding agent (`AgentReaper`), `ccusage` tăng dần (`agents::usage`), tường lửa hành vi MCP (`agents::mcp_firewall`), Agent Flight Recorder, Trigger Rules, App Groups, ProBalance-Lite, bộ đọc `.mmdb` GeoIP/ASN thuần Rust, `.pcap` có giới hạn, Network Time Machine, cảnh báo bất thường mạng, Prometheus `/metrics`, và traceroute đa đường ECMP.
+- **`broomie-analyzer`**: Space Lens 3.0 (`disk_tree`, `space_lens`, khử trùng lặp CoW giữa worktree), phân tích ổ đĩa từ xa qua SSH (`remote_ssh.rs`), khử trùng lặp media cảm nhận, Uninstaller 2.0 (300+ `app_blueprints.toml`, 4 mức tin cậy BCU, hàng đợi gỡ hàng loạt), gói vệ sinh Dev/Media (`hygiene_deep.rs`), quét PUP/adware ngoại tuyến, nhóm nâng cấp SemVer & kiểm chứng `MachineBundle`, kiểm toán chuỗi cung ứng MCP 2.0 và kiểm toán khóa bí mật (`secret_hygiene` 2.0).
+
+### Chính sách Dữ liệu Lai (Hybrid Dataset Policy) & Không gọi Mạng khi Khởi động
+
+- Các tập dữ liệu nhúng dưới `rules/data/` (`services_ports.tsv`, `app_blueprints.toml`, `explainer.toml`, `pup_signatures.toml`, `carving_rules.toml`) luôn có tổng dung lượng **nhỏ hơn 2 MB** và không cần mạng; người dùng có thể ghi đè tại `paths.config_dir.join("data/")`.
+- Các gói dữ liệu lớn tùy chọn (`.mmdb` GeoIP/ASN, `Winapp2.ini`, và `nsrl_bloom.bin` kiểm tra magic `BNSRLB01`) chỉ được cài đặt khi người dùng chủ động bật (`Settings → Datasets` / `InstallDatasetPack`) qua HTTPS kèm xác minh SHA-256 bắt buộc.
+- `RealCoreBackend::new_with_paths`, `StorageDb::open`, và `CleanerRegistry::with_defaults` thực hiện **0 cuộc gọi mạng** lúc khởi động.
+
+### Tầng 2 (`broomie-core`) & Tầng 2.5 (`broomie-i18n`)
+
+- **`broomie-core`**: Điều phối không đồng bộ độc lập giao diện (`CoreCommand`, `CoreEvent`, `CoreBackend`, `DaemonControl`, `CancellationToken`), `SafetyGuard`, `BroomieConfig`, trình giải thích tiếng Anh thuần túy `explainer.rs` (ưu tiên `explainer.toml` nội bộ), trình sinh kịch bản `--emit-script` (`script_emit.rs`), tích hợp `HelperClient` (tự động ngắt khi `read_only == true`), `remote_upgrade.rs`, lập kế hoạch & thực thi di tản khẩn cấp (`engine/v14.rs`), và `SignedCleanupProposal` (`proposal.rs`: `blake3::hash` + `blake3::keyed_hash`). Phát sinh dấu vân tay biên dịch dùng chung `daemon::build_id()` trong `build.rs`.
+- **`broomie-i18n`**: Bản địa hóa EN/VI dùng chung cho `broomie-tui` và `broomie-gui` với tỷ lệ khớp khóa 100% giữa tiếng Anh và tiếng Việt, không chứa mã phụ thuộc framework giao diện và không rẽ nhánh ngôn ngữ trực tiếp trong code giao diện.
+
+### Tầng 3 (Các Giao diện Người dùng Mỏng)
+
+- **`broomie-mcp`**: Đúng **41 công cụ chỉ đọc** qua JSON-RPC 2.0 stdio, cô lập hoàn toàn khỏi `broomie-helper` và daemon, không ghi đĩa (`0` byte vào `telemetry.db`, `operations.log`, `quarantine/`, `proposal.key`).
+- **`broomie-gui`** (`bin: broomie-gui`): Giao diện GPU bản địa (`anomalyco/rune` + `rune-kit`) tuân thủ nghiêm ngặt **Kiến trúc 6-Hub IA**:
+  - `GuiHub::ALL.len() == 6` (`Overview`, `Clean`, `Storage`, `Recovery`, `Live`, `System` — giữ `Clean` và `Recovery` tách biệt hoàn toàn ở cấp cao nhất).
+  - `GuiSection::ALL.len() == 12` (11 mục trong 6 Hub + mục `Logs` ghim dưới chân thanh bên).
+  - `RecoverySubTab::ALL.len() == 6` (`TrashUndo`, `Vault`, `QuarantineVault`, `Snapshots`, `DeepScan`, `Imaging`).
+  - `SettingsTab::ALL.len() == 8` (gồm `Datasets`, `UpdatesAbout`, `SystemHelper`).
+  - `MonitorSubView::ALL.len() == 4` (`Overview`, `Processes`, `Hardware`, `NetworkBoot`).
+  - Hỗ trợ Tray Live Popover dựng sẵn, Floating Mini-Widget, Chế độ lau màn hình 15s và biểu ngữ Di tản Khẩn cấp tự động.
+- **`broomie-tui`**: Giao diện đầu cuối **10 tab + lớp phủ `Logs`/`Jobs`** (`TabId::ALL.len() == 10`) đồng bộ với 6-Hub IA: `[1] Dashboard`, `[2] Cleaner`, `[3] DevCaches`, `[4] Disk`, `[5] Dupes`, `[6] Recovery`/`[R]`, `[7] Monitor`, `[8] Agents`, `[9] Apps & Upgrades`, `[0] System & Settings`, và lớp phủ `[L]`/`F9`.
+- **`broomie-cli`** (`bin: broomie`): Nhị phân CLI nhẹ dùng cho máy chủ và hệ thống không màn hình (không phụ thuộc `broomie-gui`), tích hợp TUI mặc định, `broomie manpage`, `broomie completions`, `broomie secret-run`, và toàn bộ lệnh con quản trị/khôi phục/homelab.
+
+---
+
+## 3. Daemon Dùng chung theo Nhu cầu
+
+CLI, TUI và Desktop GUI dùng chung một tiến trình nền (daemon) cho mỗi người dùng theo mặc định (có thể tắt bằng `--standalone` hoặc `BROOMIE_NO_DAEMON=1`, tự thoát sau `300s` nhàn rỗi):
+
+- Do `broomie` và `broomie-gui` dùng chung dấu vân tay biên dịch từ `broomie-core` (`daemon::build_id()`), Desktop GUI kết nối liền mạch vào daemon CLI/TUI đang chạy mà không gặp lỗi `DaemonBuildMismatch`.
+- Khi `broomie-gui` tự khởi chạy daemon, nó chỉ gọi tệp nhị phân anh em `broomie` / `broomie.exe` (hoặc trên `PATH`), không bao giờ gọi đệ quy chính `broomie-gui`, và tự chuyển sang chế độ `Standalone` nếu thiếu `broomie`.
+- Mọi thao tác nâng quyền mang mật khẩu đều chạy cục bộ và bỏ qua daemon IPC; `broomie mcp` cũng luôn chạy cô lập chỉ đọc, không khởi tạo hay kết nối daemon.
+
+---
+
+## 4. Chiến lược Đa nền tảng
+
+- Phân nhánh theo hệ điều hành tại thời điểm biên dịch bằng `#[cfg(target_os = "linux" | "macos" | "windows")]`.
+- Lọc khả năng thực thi tại runtime qua `CleanerModule::support_status(&PlatformProfile)` (`Supported`, `Unavailable { reason }`, hoặc `NeedsElevation(ElevationPlan)`).
+- Các bộ phân tích thuần Rust không phụ thuộc API hệ điều hành (`$MFT`, FAT/exFAT, APFS, Btrfs, XFS, HFS+, BitLocker, FileVault, LUKS2, `Winapp2.ini`, `.reg`/MSI/`tracert`, `tmutil`/`diskutil`/`ioreg`/`nettop`/`launchd`, `statx`/`/proc`/`snapper`/`systemd`) được kiểm thử trực tiếp trên Linux bên cạnh ma trận CI bản địa trên Windows, macOS và Linux.

@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, Statement, params};
+use rusqlite::{Connection, OptionalExtension, Statement, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::StorageError;
@@ -138,7 +138,7 @@ pub(crate) fn upsert_media_hashes_batch(
     if records.is_empty() {
         return Ok(());
     }
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     {
         let mut stmt = tx.prepare_cached(UPSERT_MEDIA_HASH_SQL)?;
         for record in records {
@@ -154,10 +154,12 @@ pub(crate) fn delete_media_hashes_older_than(
     cutoff: DateTime<Utc>,
 ) -> Result<usize, StorageError> {
     let cutoff_ms = cutoff.timestamp_millis();
-    let deleted = conn.execute(
-        "DELETE FROM media_hashes WHERE updated_at_ms < ?1",
-        params![cutoff_ms],
-    )?;
+    let mut stmt = match conn.prepare_cached("DELETE FROM media_hashes WHERE updated_at_ms < ?1") {
+        Ok(stmt) => stmt,
+        Err(err) if is_missing_table_error(&err) => return Ok(0),
+        Err(err) => return Err(StorageError::Sqlite(err)),
+    };
+    let deleted = stmt.execute(params![cutoff_ms])?;
     Ok(deleted)
 }
 

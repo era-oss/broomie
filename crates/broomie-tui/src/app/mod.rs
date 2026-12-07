@@ -8,6 +8,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use actions::media_strategy_i18n_key;
 pub use clipboard::{ClipboardWriter, SystemClipboard, copy_to_clipboard, copy_to_clipboard_with};
 pub use diagnostics_report::{
     format_filtered_diagnostic_report, format_selected_diagnostic_report, redact_diagnostic_text,
@@ -22,17 +23,18 @@ pub use runtime::{
 };
 pub(crate) use state::agent_node_or_descendant_matches;
 pub use state::{
-    AiModelListRow, AppSortBy, AppState, AuditModeFilter, AuditOutcomeFilter, BasketPathStatus,
-    CargoSweepOption, CleanerCategoryFilter, CleanerSubView, CleanupSortBy, CloudSortBy,
-    CommandPaletteState, ConfirmAction, ConfirmModal, DASHBOARD_ACTIONS_COUNT, DevEcosystem,
-    DevInfraRow, DevSortBy, DevSubView, DiskSubView, DomainFilterMode, DomainSortBy, DupeListRow,
-    ElevationModal, ElevationTarget, ExtensionFilter, FocusPane, GitHygieneRow,
-    LARGE_FILE_THRESHOLDS_MB, LargeAgeFilter, LogFilter, LogSessionFilter, MediaDupeListRow,
-    MonitorSubView, OrphanConfidenceFilter, OrphanSortBy, PaletteCommand, ProcessSort,
-    PromptAction, PromptModal, RadarSubView, RecoverabilityFilter, RecoverySubView, SETTINGS_COUNT,
-    SshPermFixSummary, StatusBanner, StatusLevel, TabId, ToolsSubView, TuiEffect,
-    UninstallLeftoverChoice, UninstallReviewState, UpgradeManagerFilter, clamp_index,
-    classify_cloud_provider, classify_dev_ecosystem, cleaner_category_rank, default_disk_root,
-    is_dev_package_manager, is_personal_remnant_path, is_user_cache_clean_item,
+    APPS_UPGRADES_SUBVIEWS, AgentsSubView, AiModelListRow, AppSortBy, AppState, AuditModeFilter,
+    AuditOutcomeFilter, BasketPathStatus, CargoSweepOption, CleanerCategoryFilter, CleanerSubView,
+    CleanupSortBy, CloudSortBy, CommandPaletteState, ConfirmAction, ConfirmModal,
+    DASHBOARD_ACTIONS_COUNT, DevEcosystem, DevInfraRow, DevSortBy, DevSubView, DiskSubView,
+    DomainFilterMode, DomainSortBy, DupeListRow, ElevationModal, ElevationTarget, ExtensionFilter,
+    FocusPane, GitHygieneRow, LARGE_FILE_THRESHOLDS_MB, LargeAgeFilter, LogFilter,
+    LogSessionFilter, LogsJobsOverlayTab, MediaDupeListRow, MonitorSubView, OrphanConfidenceFilter,
+    OrphanSortBy, PaletteCommand, ProcessSort, PromptAction, PromptModal, RadarSubView,
+    RecoverabilityFilter, RecoverySubView, SETTINGS_COUNT, SYSTEM_SETTINGS_SUBVIEWS, SettingsGroup,
+    SettingsRow, SpaceLensViewMode, SshPermFixSummary, StatusBanner, StatusLevel, TabId,
+    ToolsSubView, TuiEffect, UninstallLeftoverChoice, UninstallReviewState, UpgradeManagerFilter,
+    clamp_index, classify_cloud_provider, classify_dev_ecosystem, cleaner_category_rank,
+    default_disk_root, is_dev_package_manager, is_personal_remnant_path, is_user_cache_clean_item,
     media_category_from_label, sanitize_drive_image_stem, take_post_event_commands,
 };

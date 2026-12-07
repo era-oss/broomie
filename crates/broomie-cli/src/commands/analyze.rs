@@ -3,19 +3,27 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use broomie_core::analyzer::{
-    BrokenFilesReport, DedupeAction, DiskColorMode, DiskPathDelta, DiskSnapshotDiff, DiskTreeNode,
-    DuplicateReport, FileAgeBucket, FileVisualCategory, HiddenSpaceInsight, HygieneScanReport,
-    LargeFileEntry, LargeOldFilter, MediaDuplicateReport, MediaItem, MediaKind,
-    PackageOwnershipReport, VolumeSpaceBreakdown, ZeroLossDedupeReport, classify_file_age_bucket,
-    classify_file_visual_category, format_btrfs_binary_bytes,
+    AgeMatrixCell, BrokenFilesReport, BtrfsCompsizeReport, BtrfsQgroupEntry, DedupeAction,
+    DiskColorMode, DiskPathDelta, DiskSizeBasis, DiskSnapshotDiff, DiskTreeNode,
+    DiskTreeScanExtras, DuplicateReport, ExtensionBreakdownEntry, FileAgeBucket,
+    FileVisualCategory, FlatFileEntry, HiddenSpaceInsight, HygieneScanReport, LargeFileEntry,
+    LargeOldFilter, MediaDuplicateReport, MediaItem, MediaKind, MimeHistogramEntry,
+    PackageOwnershipReport, RemoteSshScanReport, RemoteSshTarget, VolumeSpaceBreakdown,
+    ZeroLossDedupeReport, build_age_matrix_and_mime_histogram, build_flat_file_index,
+    classify_file_age_bucket, classify_file_visual_category, compute_group_media_diff_badges,
+    format_btrfs_binary_bytes, import_ncdu_binary, probe_btrfs_qgroups,
 };
 use broomie_core::storage::DiskSnapshotSummary;
-use broomie_core::{CoreBackend, CoreCommand, CoreEvent};
+use broomie_core::{
+    CoreBackend, CoreCommand, CoreEvent, SafetyError, SafetyGuard, ScriptAction, ScriptFormat,
+    emit_script, escape_posix_arg, escape_powershell_arg,
+};
 use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{AnalyzeArgs, DupesArgs};
 use crate::commands::daemon::submit_detached_job;
+use crate::commands::scan_clean::{script_format_for_path, write_file_atomic};
 use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
 use crate::output::{format_bytes, pad_display, write_json};
 
@@ -33,6 +41,8 @@ pub struct ColoredDiskEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnalyzeOutput {
     pub root: PathBuf,
+    #[serde(default)]
+    pub basis: DiskSizeBasis,
     pub disk_tree: DiskTreeNode,
     pub large_files: Vec<LargeFileEntry>,
     pub hidden_space_insights: Vec<HiddenSpaceInsight>,
@@ -42,6 +52,36 @@ pub struct AnalyzeOutput {
     pub color_by: Option<DiskColorMode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub colored_entries: Vec<ColoredDiskEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flat_files: Vec<FlatFileEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<ExtensionBreakdownEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub age_matrix: Vec<AgeMatrixCell>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mime_histogram: Vec<MimeHistogramEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub btrfs_compsize: Option<BtrfsCompsizeReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub btrfs_qgroups: Vec<BtrfsQgroupEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteSshAnalyzeOutput {
+    #[serde(flatten)]
+    pub report: RemoteSshScanReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_by: Option<DiskColorMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colored_entries: Vec<ColoredDiskEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flat_files: Vec<FlatFileEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<ExtensionBreakdownEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub age_matrix: Vec<AgeMatrixCell>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mime_histogram: Vec<MimeHistogramEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +112,8 @@ pub struct DupesOutput {
     pub broken_files: Option<BrokenFilesReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dedupe_execution: Option<ZeroLossDedupeBatchOutput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emitted_script: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +135,12 @@ fn resolve_target_path(path: Option<PathBuf>) -> miette::Result<PathBuf> {
     }
 }
 
+fn extract_ssh_target_uri(path: &Option<PathBuf>) -> Option<&str> {
+    path.as_ref()
+        .and_then(|p| p.to_str())
+        .filter(|s| s.starts_with("ssh://"))
+}
+
 pub async fn run_analyze_detached(
     args: AnalyzeArgs,
     standalone: bool,
@@ -103,11 +151,23 @@ pub async fn run_analyze_detached(
         || args.diff.is_some()
         || args.delete_snapshot.is_some()
         || args.export_ncdu.is_some()
+        || args.export_ncdu2.is_some()
+        || args.import_ncdu2.is_some()
         || args.packages
+        || args.btrfs_compsize
+        || args.btrfs_qgroups
     {
         return Err(miette!(
-            "--detach cannot be combined with snapshot, --export-ncdu, or --packages flags"
+            "--detach cannot be combined with snapshot, --export-ncdu, --export-ncdu2, --import-ncdu2, --packages, or --btrfs-* flags"
         ));
+    }
+    if let Some(target_uri) = extract_ssh_target_uri(&args.path) {
+        let target = RemoteSshTarget::parse(target_uri).into_diagnostic()?;
+        let label = format!("analyze ssh://{}", target.ssh_destination());
+        let cmd = CoreCommand::ScanRemoteDiskSsh {
+            target_uri: target_uri.to_string(),
+        };
+        return submit_detached_job(standalone, label, cmd, args.json, out).await;
     }
     let root = resolve_target_path(args.path)?;
     let label = format!("analyze {}", root.display());
@@ -129,16 +189,52 @@ pub async fn run_analyze(
         + usize::from(args.diff.is_some())
         + usize::from(args.delete_snapshot.is_some())
         + usize::from(args.export_ncdu.is_some())
+        + usize::from(args.export_ncdu2.is_some())
+        + usize::from(args.import_ncdu2.is_some())
         + usize::from(args.packages);
 
     if snapshot_mode_count > 1 {
         return Err(miette!(
-            "use only one mode at a time (--save-snapshot, --list-snapshots, --diff, --delete-snapshot, --export-ncdu, or --packages)"
+            "use only one mode at a time (--save-snapshot, --list-snapshots, --diff, --delete-snapshot, --export-ncdu, --export-ncdu2, --import-ncdu2, or --packages)"
         ));
     }
 
     if args.detach {
         return run_analyze_detached(args, standalone, out).await;
+    }
+
+    if let Some(target_uri) = extract_ssh_target_uri(&args.path).map(ToString::to_string) {
+        if snapshot_mode_count > 0 || args.breakdown || args.btrfs_compsize || args.btrfs_qgroups {
+            return Err(miette!(
+                "remote ssh:// analysis cannot be combined with local snapshot, --packages, --breakdown, or --btrfs-* flags"
+            ));
+        }
+        let _validated = RemoteSshTarget::parse(&target_uri).into_diagnostic()?;
+        let events = run_command(backend, CoreCommand::ScanRemoteDiskSsh { target_uri }).await?;
+        let report = events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::RemoteDiskSshReady(r) => Some(*r),
+                _ => None,
+            })
+            .ok_or_else(|| miette!("backend did not emit RemoteDiskSshReady event"))?;
+        let basis: DiskSizeBasis = args.basis.into();
+        let view_flags = TreeViewFlags::from(&args);
+        let views =
+            compute_tree_analysis_views(&report.tree, Some(&report.extras), view_flags, basis);
+        let ssh_output = RemoteSshAnalyzeOutput {
+            report,
+            color_by: views.color_by,
+            colored_entries: views.colored_entries,
+            flat_files: views.flat_files,
+            extensions: views.extensions,
+            age_matrix: views.age_matrix,
+            mime_histogram: views.mime_histogram,
+        };
+        if args.json {
+            return write_json(out, &ssh_output);
+        }
+        return write_remote_ssh_human(out, &ssh_output, args.top, basis);
     }
 
     if args.packages {
@@ -301,60 +397,126 @@ pub async fn run_analyze(
         return Ok(());
     }
 
-    let root = resolve_target_path(args.path)?;
+    if let Some(raw_out_path) = args.export_ncdu2 {
+        let out_path = resolve_cwd_path(raw_out_path)?;
+        let root = resolve_target_path(args.path)?;
+        let events = run_command(
+            backend,
+            CoreCommand::ExportDiskSnapshotNcdu2 { root, out_path },
+        )
+        .await?;
+        let (out_path, bytes_written) = events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::DiskSnapshotExported {
+                    out_path,
+                    bytes_written,
+                } => Some((out_path, bytes_written)),
+                _ => None,
+            })
+            .ok_or_else(|| miette!("backend did not emit DiskSnapshotExported event"))?;
+        let payload = DiskSnapshotExportedOutput {
+            out_path,
+            bytes_written,
+        };
+        if args.json {
+            return write_json(out, &payload);
+        }
+        writeln!(
+            out,
+            "Exported ncdu 2.6+ Zstd snapshot to {} ({})",
+            payload.out_path.display(),
+            format_bytes(payload.bytes_written)
+        )
+        .into_diagnostic()?;
+        return Ok(());
+    }
 
-    let disk_events = run_command(
-        backend,
-        CoreCommand::ScanDisk {
-            root: root.clone(),
-            max_depth: Some(3),
-        },
-    )
-    .await?;
-    let disk_tree = disk_events
-        .into_iter()
-        .find_map(|ev| match ev {
-            CoreEvent::DiskTreeReady(tree) => Some(tree),
-            _ => None,
-        })
-        .ok_or_else(|| miette!("backend did not emit DiskTreeReady event"))?;
+    let basis: DiskSizeBasis = args.basis.into();
+    let view_flags = TreeViewFlags::from(&args);
+    let (root, disk_tree, disk_extras, large_files, hidden_space_insights) =
+        if let Some(raw_import_path) = args.import_ncdu2 {
+            let import_path = resolve_cwd_path(raw_import_path)?;
+            let mut file = std::fs::File::open(&import_path).into_diagnostic()?;
+            let tree = import_ncdu_binary(&mut file).map_err(|e| {
+                miette!(
+                    "failed to import ncdu2 snapshot {}: {e}",
+                    import_path.display()
+                )
+            })?;
+            let root = tree.path.clone();
+            (root, tree, None, Vec::new(), Vec::new())
+        } else {
+            let root = resolve_target_path(args.path)?;
 
-    let large_events = run_command(
-        backend,
-        CoreCommand::FindLargeOld {
-            root: root.clone(),
-            filter: LargeOldFilter {
-                min_size_bytes: args.large,
-                min_age_days: args.age_days,
-                top: args.top,
-            },
-        },
-    )
-    .await?;
-    let large_files = large_events
-        .into_iter()
-        .find_map(|ev| match ev {
-            CoreEvent::LargeOldReady(entries) => Some(entries),
-            _ => None,
-        })
-        .ok_or_else(|| miette!("backend did not emit LargeOldReady event"))?;
+            let disk_events = run_command(
+                backend,
+                CoreCommand::ScanDisk {
+                    root: root.clone(),
+                    max_depth: Some(3),
+                },
+            )
+            .await?;
+            let mut disk_tree: Option<DiskTreeNode> = None;
+            let mut disk_extras: Option<DiskTreeScanExtras> = None;
+            for ev in disk_events {
+                match ev {
+                    CoreEvent::DiskTreeReady(tree) => disk_tree = Some(tree),
+                    CoreEvent::DiskTreeExtrasReady(extras) => disk_extras = Some(extras),
+                    _ => {}
+                }
+            }
+            let disk_tree =
+                disk_tree.ok_or_else(|| miette!("backend did not emit DiskTreeReady event"))?;
 
-    let insights_events = run_command(backend, CoreCommand::ListHiddenSpaceInsights).await?;
-    let hidden_space_insights = insights_events
-        .into_iter()
-        .find_map(|ev| match ev {
-            CoreEvent::HiddenSpaceInsightsReady(insights) => Some(insights),
-            _ => None,
-        })
-        .ok_or_else(|| miette!("backend did not emit HiddenSpaceInsightsReady event"))?;
+            let large_events = run_command(
+                backend,
+                CoreCommand::FindLargeOld {
+                    root: root.clone(),
+                    filter: LargeOldFilter {
+                        min_size_bytes: args.large,
+                        min_age_days: args.age_days,
+                        top: args.top,
+                    },
+                },
+            )
+            .await?;
+            let large_files = large_events
+                .into_iter()
+                .find_map(|ev| match ev {
+                    CoreEvent::LargeOldReady(entries) => Some(entries),
+                    _ => None,
+                })
+                .ok_or_else(|| miette!("backend did not emit LargeOldReady event"))?;
 
-    let volume_breakdown = if args.breakdown {
+            let insights_events =
+                run_command(backend, CoreCommand::ListHiddenSpaceInsights).await?;
+            let hidden_space_insights = insights_events
+                .into_iter()
+                .find_map(|ev| match ev {
+                    CoreEvent::HiddenSpaceInsightsReady(insights) => Some(insights),
+                    _ => None,
+                })
+                .ok_or_else(|| miette!("backend did not emit HiddenSpaceInsightsReady event"))?;
+
+            (
+                root,
+                disk_tree,
+                disk_extras,
+                large_files,
+                hidden_space_insights,
+            )
+        };
+
+    let volume_breakdown = if args.breakdown || args.btrfs_qgroups {
         let breakdown_events = run_command(
             backend,
             CoreCommand::InspectVolumeSpaceBreakdown {
                 root: root.clone(),
-                scanned_bytes: disk_tree.size_bytes,
-                cloud_apparent_bytes: 0,
+                scanned_bytes: basis.node_bytes(&disk_tree),
+                cloud_apparent_bytes: disk_extras
+                    .as_ref()
+                    .map_or(0, |e| e.cloud_stats.placeholder_apparent_bytes),
             },
         )
         .await?;
@@ -370,21 +532,52 @@ pub async fn run_analyze(
         None
     };
 
-    let color_by = args.color_by.map(Into::into);
-    let colored_entries = if let Some(mode) = color_by {
-        build_colored_entries(&disk_tree, args.top, mode)
+    let btrfs_compsize = if args.btrfs_compsize {
+        let compsize_events = run_command(
+            backend,
+            CoreCommand::InspectBtrfsCompsize { path: root.clone() },
+        )
+        .await?;
+        compsize_events.into_iter().find_map(|ev| match ev {
+            CoreEvent::BtrfsCompsizeReady(rep) => Some(rep),
+            _ => None,
+        })
+    } else {
+        None
+    };
+
+    let btrfs_qgroups = if args.btrfs_qgroups {
+        let from_audit = volume_breakdown
+            .as_ref()
+            .and_then(|vb| vb.btrfs_audit.as_ref())
+            .map(|a| a.qgroups.clone())
+            .unwrap_or_default();
+        if from_audit.is_empty() {
+            probe_btrfs_qgroups(&root)
+        } else {
+            from_audit
+        }
     } else {
         Vec::new()
     };
 
+    let views = compute_tree_analysis_views(&disk_tree, disk_extras.as_ref(), view_flags, basis);
+
     let output = AnalyzeOutput {
         root,
+        basis,
         disk_tree,
         large_files,
         hidden_space_insights,
         volume_breakdown,
-        color_by,
-        colored_entries,
+        color_by: views.color_by,
+        colored_entries: views.colored_entries,
+        flat_files: views.flat_files,
+        extensions: views.extensions,
+        age_matrix: views.age_matrix,
+        mime_histogram: views.mime_histogram,
+        btrfs_compsize,
+        btrfs_qgroups,
     };
 
     if args.json {
@@ -392,6 +585,177 @@ pub async fn run_analyze(
     }
 
     write_analyze_human(out, &output, args.top, args.large)
+}
+
+#[derive(Clone, Copy)]
+struct TreeViewFlags {
+    top: usize,
+    color_by: Option<DiskColorMode>,
+    flat: bool,
+    extensions: bool,
+    age_matrix: bool,
+}
+
+impl From<&AnalyzeArgs> for TreeViewFlags {
+    fn from(args: &AnalyzeArgs) -> Self {
+        Self {
+            top: args.top,
+            color_by: args.color_by.map(Into::into),
+            flat: args.flat,
+            extensions: args.extensions,
+            age_matrix: args.age_matrix,
+        }
+    }
+}
+
+struct ComputedTreeViews {
+    color_by: Option<DiskColorMode>,
+    colored_entries: Vec<ColoredDiskEntry>,
+    flat_files: Vec<FlatFileEntry>,
+    extensions: Vec<ExtensionBreakdownEntry>,
+    age_matrix: Vec<AgeMatrixCell>,
+    mime_histogram: Vec<MimeHistogramEntry>,
+}
+
+fn compute_tree_analysis_views(
+    disk_tree: &DiskTreeNode,
+    disk_extras: Option<&DiskTreeScanExtras>,
+    args: TreeViewFlags,
+    basis: DiskSizeBasis,
+) -> ComputedTreeViews {
+    let color_by = args.color_by;
+    let colored_entries = if let Some(mode) = color_by {
+        build_colored_entries(disk_tree, args.top, mode, basis)
+    } else {
+        Vec::new()
+    };
+
+    let (flat_files, extensions) = if args.flat || args.extensions {
+        let mut computed_flat = None;
+        let mut computed_ext = None;
+        if let Some(extras) = disk_extras {
+            let pre_flat = match basis {
+                DiskSizeBasis::Allocated => &extras.precompacted_allocated_flat,
+                DiskSizeBasis::Apparent => &extras.precompacted_apparent_flat,
+            };
+            if !pre_flat.is_empty() {
+                computed_flat = Some(pre_flat.iter().take(args.top).cloned().collect::<Vec<_>>());
+            }
+            if basis == DiskSizeBasis::Allocated && !extras.precompacted_extensions.is_empty() {
+                computed_ext = Some(
+                    extras
+                        .precompacted_extensions
+                        .iter()
+                        .take(args.top)
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+        let (fallback_flat, fallback_ext) = if computed_flat.is_none() || computed_ext.is_none() {
+            build_flat_file_index(disk_tree, basis, args.top)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        (
+            if args.flat {
+                computed_flat.unwrap_or(fallback_flat)
+            } else {
+                Vec::new()
+            },
+            if args.extensions {
+                computed_ext.unwrap_or(fallback_ext)
+            } else {
+                Vec::new()
+            },
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let (age_matrix, mime_histogram) = if args.age_matrix {
+        if let Some(extras) = disk_extras
+            && basis == DiskSizeBasis::Allocated
+            && (!extras.precompacted_age_matrix.is_empty()
+                || !extras.precompacted_mime_histogram.is_empty())
+        {
+            (
+                extras.precompacted_age_matrix.clone(),
+                extras.precompacted_mime_histogram.clone(),
+            )
+        } else {
+            build_age_matrix_and_mime_histogram(disk_tree, basis)
+        }
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    ComputedTreeViews {
+        color_by,
+        colored_entries,
+        flat_files,
+        extensions,
+        age_matrix,
+        mime_histogram,
+    }
+}
+
+fn write_remote_ssh_human(
+    out: &mut dyn Write,
+    output: &RemoteSshAnalyzeOutput,
+    top: usize,
+    basis: DiskSizeBasis,
+) -> miette::Result<()> {
+    let report = &output.report;
+    let basis_label = match basis {
+        DiskSizeBasis::Allocated => "allocated",
+        DiskSizeBasis::Apparent => "apparent",
+    };
+    let port_suffix = report
+        .target
+        .port
+        .map(|p| format!(":{p}"))
+        .unwrap_or_default();
+    let host_disp = if report.target.is_ipv6 {
+        format!("[{}]", report.target.host)
+    } else {
+        report.target.host.clone()
+    };
+    let user_prefix = report
+        .target
+        .user
+        .as_deref()
+        .map(|u| format!("{u}@"))
+        .unwrap_or_default();
+    writeln!(
+        out,
+        "Remote SSH Analysis: ssh://{user_prefix}{host_disp}{port_suffix}{} (entries: {}, total: {}, apparent: {}, basis: {}, files: {}, dirs: {})",
+        report.target.remote_path,
+        report.entry_count,
+        format_bytes(report.tree.size_bytes),
+        format_bytes(report.tree.apparent_bytes),
+        basis_label,
+        report.tree.file_count,
+        report.tree.dir_count,
+    )
+    .into_diagnostic()?;
+
+    write_top_entries_section(
+        out,
+        &report.tree,
+        top,
+        basis,
+        output.color_by,
+        &output.colored_entries,
+    )?;
+    write_tree_views_sections(
+        out,
+        basis_label,
+        &output.flat_files,
+        &output.extensions,
+        &output.age_matrix,
+        &output.mime_histogram,
+    )
 }
 
 fn format_visual_category(category: FileVisualCategory) -> &'static str {
@@ -436,12 +800,15 @@ fn build_colored_entries(
     tree: &DiskTreeNode,
     top: usize,
     mode: DiskColorMode,
+    basis: DiskSizeBasis,
 ) -> Vec<ColoredDiskEntry> {
     let now = std::time::SystemTime::now().into();
+    let total_bytes = basis.node_bytes(tree);
     tree.children
         .iter()
         .take(top)
         .map(|child| {
+            let child_bytes = basis.node_bytes(child);
             let category = classify_file_visual_category(&child.path);
             let age_bucket = classify_file_age_bucket(child.modified_at, now);
             let tag = match mode {
@@ -453,12 +820,12 @@ fn build_colored_entries(
                     }
                 }
                 DiskColorMode::ByAge => format_age_bucket(age_bucket).to_string(),
-                DiskColorMode::BySize => format_size_tier(child.size_bytes, tree.size_bytes),
+                DiskColorMode::BySize => format_size_tier(child_bytes, total_bytes),
             };
             ColoredDiskEntry {
                 path: child.path.clone(),
                 name: child.name.clone(),
-                size_bytes: child.size_bytes,
+                size_bytes: child_bytes,
                 is_dir: child.is_dir,
                 category,
                 age_bucket,
@@ -541,9 +908,9 @@ pub async fn run_dupes(
     let run_broken = args.broken_files || args.bad_extensions;
     let run_exact = (!run_media && !run_broken) || args.empty || args.broken_symlinks;
 
-    if effective_action.is_some() && !run_exact {
+    if (effective_action.is_some() || args.emit_script.is_some()) && !run_exact {
         return Err(miette!(
-            "--clean/--action only applies to exact duplicate groups (omit --media/--broken-files/--bad-extensions)"
+            "--clean/--action/--emit-script only applies to exact duplicate groups (omit --media/--broken-files/--bad-extensions)"
         ));
     }
 
@@ -627,8 +994,18 @@ pub async fn run_dupes(
         None
     };
 
-    let dedupe_execution = if let (Some(action), Some(dup_report)) = (effective_action, &duplicates)
-    {
+    let (dedupe_execution, emitted_script) = if let Some(raw_script_path) = args.emit_script {
+        let script_path = resolve_cwd_path(raw_script_path)?;
+        let action_for_script = effective_action.unwrap_or(DedupeAction::Trash);
+        let format = script_format_for_path(&script_path);
+        let paths = backend.paths();
+        let profile = backend.profile();
+        let guard = SafetyGuard::new(&paths, profile.privilege);
+        let script_text =
+            emit_dupes_dedupe_script(format, action_for_script, duplicates.as_ref(), &guard)?;
+        write_file_atomic(&script_path, script_text.as_bytes())?;
+        (None, Some(script_path))
+    } else if let (Some(action), Some(dup_report)) = (effective_action, &duplicates) {
         let eligible_groups: Vec<(&PathBuf, Vec<PathBuf>)> = dup_report
             .groups
             .iter()
@@ -655,11 +1032,17 @@ pub async fn run_dupes(
                     format_bytes(dup_report.total_wasted_bytes),
                     eligible_groups.len()
                 ),
+                DedupeAction::ExtentDedupe => format!(
+                    "Run Linux FIDEDUPERANGE in-place extent deduplication across {total_targets} duplicate file(s) ({}) in {} group(s)?",
+                    format_bytes(dup_report.total_wasted_bytes),
+                    eligible_groups.len()
+                ),
             };
             let action_label = match action {
                 DedupeAction::Trash => "duplicate trash",
                 DedupeAction::Reflink => "zero-loss reflink dedupe",
                 DedupeAction::Hardlink => "zero-loss hardlink dedupe",
+                DedupeAction::ExtentDedupe => "zero-loss extent dedupe",
             };
             if !confirm.confirm_action(&prompt, action_label)? {
                 return Err(miette!("duplicate cleanup aborted by user"));
@@ -700,19 +1083,22 @@ pub async fn run_dupes(
             reports.push(rep);
         }
 
-        Some(ZeroLossDedupeBatchOutput {
-            action,
-            dry_run: args.dry_run,
-            groups_processed: reports.len(),
-            total_attempted,
-            succeeded_count,
-            skipped_unsupported_count,
-            failed_count,
-            total_reclaimed_bytes,
-            reports,
-        })
+        (
+            Some(ZeroLossDedupeBatchOutput {
+                action,
+                dry_run: args.dry_run,
+                groups_processed: reports.len(),
+                total_attempted,
+                succeeded_count,
+                skipped_unsupported_count,
+                failed_count,
+                total_reclaimed_bytes,
+                reports,
+            }),
+            None,
+        )
     } else {
-        None
+        (None, None)
     };
 
     let output = DupesOutput {
@@ -723,6 +1109,7 @@ pub async fn run_dupes(
         media_duplicates,
         broken_files,
         dedupe_execution,
+        emitted_script,
     };
 
     if args.json {
@@ -762,63 +1149,30 @@ pub(crate) fn write_analyze_human(
     large_threshold: u64,
 ) -> miette::Result<()> {
     let tree = &output.disk_tree;
+    let basis_label = match output.basis {
+        DiskSizeBasis::Allocated => "allocated",
+        DiskSizeBasis::Apparent => "apparent",
+    };
     writeln!(
         out,
-        "Disk Analysis: {} (total: {}, apparent: {}, files: {}, dirs: {})",
+        "Disk Analysis: {} (total: {}, apparent: {}, basis: {}, files: {}, dirs: {})",
         output.root.display(),
         format_bytes(tree.size_bytes),
         format_bytes(tree.apparent_bytes),
+        basis_label,
         tree.file_count,
         tree.dir_count
     )
     .into_diagnostic()?;
 
-    writeln!(out).into_diagnostic()?;
-    let color_suffix = match output.color_by {
-        Some(DiskColorMode::ByType) => ", color-by: type",
-        Some(DiskColorMode::ByAge) => ", color-by: age",
-        Some(DiskColorMode::BySize) => ", color-by: size",
-        None => "",
-    };
-    writeln!(out, "== Top Entries (limit {top}{color_suffix}) ==").into_diagnostic()?;
-    if tree.children.is_empty() {
-        writeln!(out, "(no child entries)").into_diagnostic()?;
-    } else if !output.colored_entries.is_empty() {
-        writeln!(
-            out,
-            "{:>12}  {:<5}  {:>8}  {:<14}  PATH",
-            "SIZE", "TYPE", "FILES", "TAG"
-        )
-        .into_diagnostic()?;
-        for (child, colored) in tree.children.iter().take(top).zip(&output.colored_entries) {
-            let kind = if child.is_dir { "dir" } else { "file" };
-            let tag = format!("[{}]", colored.tag);
-            writeln!(
-                out,
-                "{:>12}  {:<5}  {:>8}  {}  {}",
-                format_bytes(child.size_bytes),
-                kind,
-                child.file_count,
-                pad_display(&tag, 14),
-                child.path.display()
-            )
-            .into_diagnostic()?;
-        }
-    } else {
-        writeln!(out, "{:>12}  {:<5}  {:>8}  PATH", "SIZE", "TYPE", "FILES").into_diagnostic()?;
-        for child in tree.children.iter().take(top) {
-            let kind = if child.is_dir { "dir" } else { "file" };
-            writeln!(
-                out,
-                "{:>12}  {:<5}  {:>8}  {}",
-                format_bytes(child.size_bytes),
-                kind,
-                child.file_count,
-                child.path.display()
-            )
-            .into_diagnostic()?;
-        }
-    }
+    write_top_entries_section(
+        out,
+        tree,
+        top,
+        output.basis,
+        output.color_by,
+        &output.colored_entries,
+    )?;
 
     if let Some(vb) = &output.volume_breakdown {
         writeln!(out).into_diagnostic()?;
@@ -863,6 +1217,24 @@ pub(crate) fn write_analyze_human(
                 .map(|b| format!(" ({})", format_bytes(b)))
                 .unwrap_or_default();
             writeln!(out, "  Snapshot: {}{}", snap.name, size_note).into_diagnostic()?;
+        }
+        if let Some(ref rec) = vb.reconciliation {
+            writeln!(
+                out,
+                "Reconciliation: {:.1}% reconciled | volume-used={} | scanned-alloc={} | scanned-apparent={} | os-snapshots={} | purgeable={} | other-vols={} | perm-denied={} ({}) | sparse/clone-delta={} | unexplained={}",
+                rec.reconciled_percent,
+                format_bytes(rec.volume_used_bytes),
+                format_bytes(rec.scanned_allocated_bytes),
+                format_bytes(rec.scanned_apparent_bytes),
+                format_bytes(rec.os_snapshots_bytes),
+                format_bytes(rec.purgeable_bytes),
+                format_bytes(rec.other_volumes_bytes),
+                rec.permission_denied_count,
+                format_bytes(rec.permission_denied_estimated_bytes),
+                format_signed_bytes(rec.sparse_clone_hardlink_delta_bytes),
+                format_bytes(rec.unexplained_residual_bytes),
+            )
+            .into_diagnostic()?;
         }
         if let Some(ref btrfs) = vb.btrfs_audit {
             writeln!(out, "  Btrfs & Snapper Audit:").into_diagnostic()?;
@@ -915,6 +1287,21 @@ pub(crate) fn write_analyze_human(
                 )
                 .into_diagnostic()?;
             }
+            if !btrfs.qgroups.is_empty() {
+                writeln!(out, "    Qgroups ({}):", btrfs.qgroups.len()).into_diagnostic()?;
+                for qg in &btrfs.qgroups {
+                    let sub = qg.subvolume_path.as_deref().unwrap_or("-");
+                    writeln!(
+                        out,
+                        "      {}  rfer={}  excl={}  subvol={}",
+                        qg.qgroupid,
+                        format_bytes(qg.rfer_bytes),
+                        format_bytes(qg.excl_bytes),
+                        sub
+                    )
+                    .into_diagnostic()?;
+                }
+            }
             for hint in &btrfs.cli_hints {
                 writeln!(out, "    Hint: {hint}").into_diagnostic()?;
             }
@@ -923,6 +1310,72 @@ pub(crate) fn write_analyze_human(
             writeln!(out, "  Note: {note}").into_diagnostic()?;
         }
     }
+
+    if let Some(ref cs) = output.btrfs_compsize {
+        writeln!(out).into_diagnostic()?;
+        writeln!(
+            out,
+            "== Btrfs Compression (compsize: {}, source: {}) ==",
+            cs.target_path.display(),
+            cs.source
+        )
+        .into_diagnostic()?;
+        writeln!(
+            out,
+            "  Uncompressed: {} | Disk Compressed: {} | Referenced: {} | Ratio: {:.1}%",
+            format_bytes(cs.uncompressed_bytes),
+            format_bytes(cs.disk_compressed_bytes),
+            format_bytes(cs.referenced_bytes),
+            cs.compression_ratio * 100.0
+        )
+        .into_diagnostic()?;
+        for codec in &cs.codec_breakdown {
+            writeln!(
+                out,
+                "    - {:<8} disk={}  uncompressed={}  referenced={}",
+                codec.codec,
+                format_bytes(codec.disk_compressed_bytes),
+                format_bytes(codec.uncompressed_bytes),
+                format_bytes(codec.referenced_bytes),
+            )
+            .into_diagnostic()?;
+        }
+    }
+
+    if !output.btrfs_qgroups.is_empty() {
+        writeln!(out).into_diagnostic()?;
+        writeln!(out, "== Btrfs Qgroups ({}) ==", output.btrfs_qgroups.len()).into_diagnostic()?;
+        writeln!(
+            out,
+            "{:<12} {:>12} {:>12} {:>12} {:>12}  SUBVOLUME",
+            "QGROUP", "RFER", "EXCL", "MAX_RFER", "MAX_EXCL"
+        )
+        .into_diagnostic()?;
+        for qg in &output.btrfs_qgroups {
+            writeln!(
+                out,
+                "{:<12} {:>12} {:>12} {:>12} {:>12}  {}",
+                qg.qgroupid,
+                format_bytes(qg.rfer_bytes),
+                format_bytes(qg.excl_bytes),
+                qg.max_rfer_bytes
+                    .map_or_else(|| "-".to_string(), format_bytes),
+                qg.max_excl_bytes
+                    .map_or_else(|| "-".to_string(), format_bytes),
+                qg.subvolume_path.as_deref().unwrap_or("-")
+            )
+            .into_diagnostic()?;
+        }
+    }
+
+    write_tree_views_sections(
+        out,
+        basis_label,
+        &output.flat_files,
+        &output.extensions,
+        &output.age_matrix,
+        &output.mime_histogram,
+    )?;
 
     writeln!(out).into_diagnostic()?;
     writeln!(
@@ -1156,7 +1609,20 @@ fn write_dupes_human(
         if wrote_section {
             writeln!(out).into_diagnostic()?;
         }
+        wrote_section = true;
         write_dedupe_batch_human(out, batch)?;
+    }
+
+    if let Some(script_path) = &output.emitted_script {
+        if wrote_section {
+            writeln!(out).into_diagnostic()?;
+        }
+        writeln!(
+            out,
+            "Emitted auditable deduplication script (no deletions executed): {}",
+            script_path.display()
+        )
+        .into_diagnostic()?;
     }
 
     Ok(())
@@ -1393,14 +1859,29 @@ pub(crate) fn write_media_dupes_human(
             group.items.len()
         )
         .into_diagnostic()?;
-        for item in &group.items {
+        let badges = compute_group_media_diff_badges(group);
+        for (item_idx, item) in group.items.iter().enumerate() {
             let badge = if item.is_recommended_keep {
                 "[Keep] "
             } else {
                 ""
             };
+            let diff_badges = badges
+                .get(item_idx)
+                .filter(|b| !b.is_empty())
+                .map(|b| {
+                    let labels: Vec<&str> = b.iter().map(|d| d.label()).collect();
+                    format!(" [{}]", labels.join(", "))
+                })
+                .unwrap_or_default();
             let meta = format_media_item_meta(item);
-            writeln!(out, "  - {badge}{} ({meta})", item.path.display()).into_diagnostic()?;
+            writeln!(
+                out,
+                "  - {badge}{}{} ({meta})",
+                item.path.display(),
+                diff_badges
+            )
+            .into_diagnostic()?;
         }
     }
 
@@ -1468,5 +1949,361 @@ pub(crate) fn write_broken_files_human(
         }
     }
 
+    Ok(())
+}
+
+fn validate_dupes_script_target(guard: &SafetyGuard, path: &std::path::Path) -> miette::Result<()> {
+    if guard.is_protected_path(path) {
+        return Err(miette::Report::new(SafetyError::ProtectedPath {
+            path: path.to_path_buf(),
+            reason: "matches protected OS, home, credential, .git, or .env path".to_string(),
+        }));
+    }
+    if guard.is_whitelisted_path(path) {
+        return Err(miette::Report::new(SafetyError::ProtectedPath {
+            path: path.to_path_buf(),
+            reason: "matches user whitelist entry in <config_dir>/whitelist".to_string(),
+        }));
+    }
+    Ok(())
+}
+
+fn emit_dupes_dedupe_script(
+    format: ScriptFormat,
+    action: DedupeAction,
+    duplicates: Option<&DuplicateReport>,
+    guard: &SafetyGuard,
+) -> miette::Result<String> {
+    if action == DedupeAction::ExtentDedupe {
+        return Err(miette!(
+            "--emit-script is not supported with --action extent-dedupe (Linux FIDEDUPERANGE ioctl has no portable shell command); run `broomie dupes --action extent-dedupe` directly (add `--dry-run` to preview)"
+        ));
+    }
+    if action == DedupeAction::Reflink && format == ScriptFormat::Ps1 {
+        return Err(miette!(
+            "--emit-script .ps1 is not supported with --action reflink; emit a .sh script on Linux/macOS or use `--action hardlink`"
+        ));
+    }
+
+    let mut pairs: Vec<(&std::path::Path, &std::path::Path, u64)> = Vec::new();
+    if let Some(dup_report) = duplicates {
+        for group in dup_report.groups.iter().filter(|g| g.paths.len() >= 2) {
+            let keep = group.paths[0].as_path();
+            for target in &group.paths[1..] {
+                validate_dupes_script_target(guard, target)?;
+                pairs.push((keep, target.as_path(), group.file_size));
+            }
+        }
+    }
+
+    if action == DedupeAction::Trash {
+        let actions: Vec<ScriptAction> = pairs
+            .into_iter()
+            .map(|(keep, target, size)| ScriptAction::TrashMove {
+                path: target.to_path_buf(),
+                reason: Some(format!("duplicate of {} ({size} B)", keep.display())),
+            })
+            .collect();
+        return emit_script(format, "broomie dupes", &actions).map_err(miette::Report::new);
+    }
+
+    match (action, format) {
+        (DedupeAction::Reflink, ScriptFormat::Sh) => emit_dupes_sh_link_script(
+            "broomie dupes (reflink)",
+            &pairs,
+            "broomie_reflink_dedupe",
+            r#"broomie_reflink_dedupe() {
+  local keep="$1" target="$2" tmp
+  if [ "$keep" = "$target" ]; then return 0; fi
+  tmp="${target}.broomie-reflink.$$"
+  rm -f -- "$tmp"
+  if [ "$(uname -s)" = "Darwin" ]; then
+    cp -c -- "$keep" "$tmp" || { rm -f -- "$tmp"; return 1; }
+  else
+    cp --reflink=always -- "$keep" "$tmp" || { rm -f -- "$tmp"; return 1; }
+  fi
+  mv -f -- "$tmp" "$target" || { rm -f -- "$tmp"; return 1; }
+}
+"#,
+        ),
+        (DedupeAction::Hardlink, ScriptFormat::Sh) => emit_dupes_sh_link_script(
+            "broomie dupes (hardlink)",
+            &pairs,
+            "broomie_hardlink_dedupe",
+            r#"broomie_hardlink_dedupe() {
+  local keep="$1" target="$2" tmp
+  if [ "$keep" = "$target" ]; then return 0; fi
+  tmp="${target}.broomie-hardlink.$$"
+  rm -f -- "$tmp"
+  ln -- "$keep" "$tmp" || { rm -f -- "$tmp"; return 1; }
+  mv -f -- "$tmp" "$target" || { rm -f -- "$tmp"; return 1; }
+}
+"#,
+        ),
+        (DedupeAction::Hardlink, ScriptFormat::Ps1) => emit_dupes_ps1_hardlink_script(&pairs),
+        (DedupeAction::Trash | DedupeAction::ExtentDedupe | DedupeAction::Reflink, _) => {
+            unreachable!("handled above")
+        }
+    }
+}
+
+fn sanitize_script_comment(text: &str) -> String {
+    text.replace(['\r', '\n', '\0'], " ")
+}
+
+fn emit_dupes_sh_link_script(
+    title: &str,
+    pairs: &[(&std::path::Path, &std::path::Path, u64)],
+    helper_fn_name: &str,
+    helper_body: &str,
+) -> miette::Result<String> {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    writeln!(out, "#!/usr/bin/env bash").into_diagnostic()?;
+    writeln!(out, "set -euo pipefail").into_diagnostic()?;
+    writeln!(
+        out,
+        "# Broomie Auditable Action Script: {}",
+        sanitize_script_comment(title)
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "# Default mode is DRY_RUN=1 (no mutations). Run DRY_RUN=0 bash <script> to apply."
+    )
+    .into_diagnostic()?;
+    writeln!(out, "DRY_RUN=\"${{DRY_RUN:-1}}\"").into_diagnostic()?;
+    writeln!(out).into_diagnostic()?;
+    writeln!(out, "run_step() {{").into_diagnostic()?;
+    writeln!(out, "  if [ \"$DRY_RUN\" = \"1\" ]; then").into_diagnostic()?;
+    writeln!(out, "    printf '[DRY-RUN]'").into_diagnostic()?;
+    writeln!(out, "    for arg in \"$@\"; do printf ' %q' \"$arg\"; done").into_diagnostic()?;
+    writeln!(out, "    printf '\\n'").into_diagnostic()?;
+    writeln!(out, "  else").into_diagnostic()?;
+    writeln!(out, "    \"$@\"").into_diagnostic()?;
+    writeln!(out, "  fi").into_diagnostic()?;
+    writeln!(out, "}}").into_diagnostic()?;
+    writeln!(out).into_diagnostic()?;
+    out.push_str(helper_body);
+    writeln!(out).into_diagnostic()?;
+
+    for &(keep, target, size) in pairs {
+        let comment = format!("duplicate of {} ({size} B)", keep.display());
+        writeln!(out, "# {}", sanitize_script_comment(&comment)).into_diagnostic()?;
+        let qk = escape_posix_arg(&keep.to_string_lossy()).map_err(miette::Report::new)?;
+        let qt = escape_posix_arg(&target.to_string_lossy()).map_err(miette::Report::new)?;
+        writeln!(out, "run_step {helper_fn_name} {qk} {qt}").into_diagnostic()?;
+    }
+
+    Ok(out)
+}
+
+fn emit_dupes_ps1_hardlink_script(
+    pairs: &[(&std::path::Path, &std::path::Path, u64)],
+) -> miette::Result<String> {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    writeln!(
+        out,
+        "# Broomie Auditable PowerShell Script: broomie dupes (hardlink)"
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "param([switch]$Execute)\n$ErrorActionPreference = 'Stop'\n$DryRun = -not $Execute"
+    )
+    .into_diagnostic()?;
+    writeln!(out).into_diagnostic()?;
+    out.push_str(
+        r#"function Invoke-BroomieHardlinkDedupe([string]$Keep, [string]$Target) {
+  if ($Keep -eq $Target) { return }
+  $tmp = "$Target.broomie-hardlink.$PID"
+  if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+  try {
+    New-Item -ItemType HardLink -Path $tmp -Value $Keep | Out-Null
+    Move-Item -LiteralPath $tmp -Destination $Target -Force
+  } catch {
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+    throw
+  }
+}
+"#,
+    );
+    writeln!(out).into_diagnostic()?;
+
+    for &(keep, target, size) in pairs {
+        let comment = format!("duplicate of {} ({size} B)", keep.display());
+        writeln!(out, "# {}", sanitize_script_comment(&comment)).into_diagnostic()?;
+        let raw_k = keep.to_string_lossy();
+        let raw_t = target.to_string_lossy();
+        let qk = escape_powershell_arg(&raw_k).map_err(miette::Report::new)?;
+        let qt = escape_powershell_arg(&raw_t).map_err(miette::Report::new)?;
+        let dry_msg = escape_powershell_arg(&format!("[DRY-RUN] Hardlink {raw_t} -> {raw_k}"))
+            .map_err(miette::Report::new)?;
+        writeln!(
+            out,
+            "if ($DryRun) {{ Write-Host {dry_msg} }} else {{ Invoke-BroomieHardlinkDedupe -Keep {qk} -Target {qt} }}"
+        )
+        .into_diagnostic()?;
+    }
+
+    Ok(out)
+}
+
+fn write_top_entries_section(
+    out: &mut dyn Write,
+    tree: &DiskTreeNode,
+    top: usize,
+    basis: DiskSizeBasis,
+    color_by: Option<DiskColorMode>,
+    colored_entries: &[ColoredDiskEntry],
+) -> miette::Result<()> {
+    writeln!(out).into_diagnostic()?;
+    let color_suffix = match color_by {
+        Some(DiskColorMode::ByType) => ", color-by: type",
+        Some(DiskColorMode::ByAge) => ", color-by: age",
+        Some(DiskColorMode::BySize) => ", color-by: size",
+        None => "",
+    };
+    writeln!(out, "== Top Entries (limit {top}{color_suffix}) ==").into_diagnostic()?;
+    if tree.children.is_empty() {
+        writeln!(out, "(no child entries)").into_diagnostic()?;
+    } else if !colored_entries.is_empty() {
+        writeln!(
+            out,
+            "{:>12}  {:<5}  {:>8}  {:<14}  PATH",
+            "SIZE", "TYPE", "FILES", "TAG"
+        )
+        .into_diagnostic()?;
+        for (child, colored) in tree.children.iter().take(top).zip(colored_entries) {
+            let kind = if child.is_dir { "dir" } else { "file" };
+            let tag = format!("[{}]", colored.tag);
+            writeln!(
+                out,
+                "{:>12}  {:<5}  {:>8}  {}  {}",
+                format_bytes(basis.node_bytes(child)),
+                kind,
+                child.file_count,
+                pad_display(&tag, 14),
+                child.path.display()
+            )
+            .into_diagnostic()?;
+        }
+    } else {
+        writeln!(out, "{:>12}  {:<5}  {:>8}  PATH", "SIZE", "TYPE", "FILES").into_diagnostic()?;
+        for child in tree.children.iter().take(top) {
+            let kind = if child.is_dir { "dir" } else { "file" };
+            writeln!(
+                out,
+                "{:>12}  {:<5}  {:>8}  {}",
+                format_bytes(basis.node_bytes(child)),
+                kind,
+                child.file_count,
+                child.path.display()
+            )
+            .into_diagnostic()?;
+        }
+    }
+    Ok(())
+}
+
+fn write_tree_views_sections(
+    out: &mut dyn Write,
+    basis_label: &str,
+    flat_files: &[FlatFileEntry],
+    extensions: &[ExtensionBreakdownEntry],
+    age_matrix: &[AgeMatrixCell],
+    mime_histogram: &[MimeHistogramEntry],
+) -> miette::Result<()> {
+    if !flat_files.is_empty() {
+        writeln!(out).into_diagnostic()?;
+        writeln!(
+            out,
+            "== Global Flat Top Files ({}, basis: {}) ==",
+            flat_files.len(),
+            basis_label
+        )
+        .into_diagnostic()?;
+        writeln!(
+            out,
+            "{:>12}  {:>12}  {:<10}  PATH",
+            "ALLOCATED", "APPARENT", "EXT"
+        )
+        .into_diagnostic()?;
+        for f in flat_files {
+            writeln!(
+                out,
+                "{:>12}  {:>12}  {:<10}  {}",
+                format_bytes(f.size_bytes),
+                format_bytes(f.apparent_bytes),
+                f.extension,
+                f.path.display()
+            )
+            .into_diagnostic()?;
+        }
+    }
+
+    if !extensions.is_empty() {
+        writeln!(out).into_diagnostic()?;
+        writeln!(
+            out,
+            "== Extension Breakdown ({}, basis: {}) ==",
+            extensions.len(),
+            basis_label
+        )
+        .into_diagnostic()?;
+        writeln!(
+            out,
+            "{:<12} {:>10} {:>12} {:>7}  CATEGORY",
+            "EXT", "FILES", "SIZE", "SHARE"
+        )
+        .into_diagnostic()?;
+        for ext in extensions {
+            writeln!(
+                out,
+                "{:<12} {:>10} {:>12} {:>6.1}%  {}",
+                ext.extension,
+                ext.file_count,
+                format_bytes(ext.total_bytes),
+                ext.ratio * 100.0,
+                format_visual_category(ext.category)
+            )
+            .into_diagnostic()?;
+        }
+    }
+
+    if !age_matrix.is_empty() || !mime_histogram.is_empty() {
+        writeln!(out).into_diagnostic()?;
+        writeln!(
+            out,
+            "== Age Matrix & MIME Histogram (basis: {}) ==",
+            basis_label
+        )
+        .into_diagnostic()?;
+        for cell in age_matrix.iter().take(24) {
+            writeln!(
+                out,
+                "  {:04}-{:02}: {:>8} file(s)  {:>12}",
+                cell.year,
+                cell.month,
+                cell.file_count,
+                format_bytes(cell.bytes)
+            )
+            .into_diagnostic()?;
+        }
+        for mime in mime_histogram {
+            writeln!(
+                out,
+                "  [{:<10}] {:>8} file(s)  {:>12} ({:.1}%)",
+                mime.mime_group,
+                mime.file_count,
+                format_bytes(mime.bytes),
+                mime.ratio * 100.0
+            )
+            .into_diagnostic()?;
+        }
+    }
     Ok(())
 }

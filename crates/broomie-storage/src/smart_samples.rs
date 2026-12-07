@@ -146,7 +146,11 @@ pub(crate) fn prune_smart_samples_older_than(
     conn: &Connection,
     cutoff_ms: i64,
 ) -> Result<usize, StorageError> {
-    let mut stmt = conn.prepare_cached("DELETE FROM smart_samples WHERE sampled_at_ms < ?1")?;
+    let mut stmt = match conn.prepare_cached("DELETE FROM smart_samples WHERE sampled_at_ms < ?1") {
+        Ok(stmt) => stmt,
+        Err(err) if is_missing_table_error(&err) => return Ok(0),
+        Err(err) => return Err(StorageError::Sqlite(err)),
+    };
     let deleted = stmt.execute(params![cutoff_ms])?;
     Ok(deleted)
 }

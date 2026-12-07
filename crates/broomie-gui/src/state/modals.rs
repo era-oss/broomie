@@ -1,21 +1,30 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use broomie_core::analyzer::{AppRemnant, BasketItem, DedupeAction, InstalledApp, UpgradePlan};
-use broomie_core::cleaners::{CleanItem, GitRepoOptimizeRequest, ProjectActivityStatus};
-use broomie_core::monitor::ReapAction;
-use broomie_core::platform::{ElevationPlan, OsKind, PlatformProfile, PrivilegeLevel};
-use broomie_core::recovery::ConflictPolicy;
+use broomie_core::analyzer::{
+    AppRemnant, BasketItem, BatchUninstallItem, DedupeAction, FilenameSanitizeReport, InstalledApp,
+    UpgradePlan,
+};
+use broomie_core::cleaners::{
+    CleanItem, GitRepoOptimizeRequest, ProjectActivityStatus, WipeFreeSpaceOptions,
+};
+use broomie_core::monitor::{ForensicsRemediationAction, ReapAction};
+use broomie_core::platform::{
+    ElevationPlan, FileLockReport, OsKind, PlatformProfile, PrivilegeLevel,
+};
+use broomie_core::recovery::{
+    AcrStitchOptions, ConflictPolicy, EmergencyEvacuationPlan, MdatStrategy,
+};
 use broomie_core::{
     ActiveCleanBlockersReport, DeletionMode, HiddenSpaceInsightAction, Language,
     OptimizationAction, OptimizationRecommendation, QuitBlockingReport, QuitProcessTarget,
     SlimCandidate, UpdateCheckResult, UpdateMethod, build_slim_execution_plan,
     build_touchid_elevation_plan, render_sudo_local_with_tid,
 };
-use broomie_i18n::tr;
+use broomie_i18n::{tr, tr_fmt};
 use serde::{Deserialize, Serialize};
 
-use super::{GuiSection, format_bytes, format_deletion_mode};
+use super::{GuiSection, format_bytes, format_deletion_mode_localized};
 
 /// Severity level for a floating GUI toast notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,6 +203,141 @@ pub enum GuiConfirmAction {
         command_display: String,
         impact_summary: String,
     },
+    MigrateMcpSecretToKeychain {
+        config_path: PathBuf,
+        server_name: String,
+        env_var: String,
+        dry_run: bool,
+    },
+    RewindAgentFlightSession {
+        session_id: String,
+        terminate_agent: bool,
+        dry_run: bool,
+    },
+    ApplySignedCleanupProposal {
+        proposal_hash: String,
+        summary: String,
+        dry_run: bool,
+    },
+    DeduplicateWorktreeReflinks {
+        repo_root: Option<PathBuf>,
+        dry_run: bool,
+    },
+    InstallHelperService {
+        dry_run: bool,
+    },
+    UninstallHelperService {
+        dry_run: bool,
+    },
+    ForensicsRemediate {
+        action: ForensicsRemediationAction,
+    },
+    CloseLocksAndRetry {
+        failed_operation: String,
+        target_paths: Vec<PathBuf>,
+        lock_report: Box<FileLockReport>,
+    },
+    WipeFreeSpace {
+        options: Box<WipeFreeSpaceOptions>,
+    },
+    QuarantineFile {
+        path: PathBuf,
+        reason: String,
+        rule_id: String,
+        severity: String,
+    },
+    RestoreQuarantinedFile {
+        entry_id: String,
+        original_path: PathBuf,
+        dest_override: Option<PathBuf>,
+        conflict_policy: ConflictPolicy,
+        dry_run: bool,
+    },
+    PurgeQuarantinedFile {
+        entry_id: String,
+    },
+    BatchSilentUninstall {
+        items: Vec<BatchUninstallItem>,
+        dry_run: bool,
+    },
+    ApplyFilenameSanitize {
+        report: Box<FilenameSanitizeReport>,
+        dry_run: bool,
+    },
+    SleepApp {
+        app_id: String,
+        display_name: String,
+        pids: Vec<u32>,
+        unit_names: Vec<String>,
+        dry_run: bool,
+    },
+    ImportWinapp2Ini {
+        source_label: String,
+        ini_content: String,
+        expected_sha256: Option<String>,
+    },
+    RollbackSnapperSnapshot {
+        config_name: String,
+        snapshot_id: u64,
+        dry_run: bool,
+    },
+    ExecuteEmergencyEvacuation {
+        plan: Box<EmergencyEvacuationPlan>,
+        dest_dir: PathBuf,
+        allow_unknown_destination: bool,
+        include_disk_image_fallback: bool,
+        dry_run: bool,
+    },
+    ApplyDdrescueFillMode {
+        image_path: PathBuf,
+        mapfile_path: PathBuf,
+        marker: String,
+        dry_run: bool,
+    },
+    ApplyRemoteUpgrade {
+        hosts: Vec<String>,
+        dry_run: bool,
+    },
+    RepairMp4Streaming {
+        broken_path: PathBuf,
+        reference_path: PathBuf,
+        output_path: PathBuf,
+        strategy: MdatStrategy,
+        dry_run: bool,
+    },
+    StitchCameraVideoAcr {
+        source_path: PathBuf,
+        output_dir: PathBuf,
+        options: AcrStitchOptions,
+        unlocked_session_id: Option<String>,
+    },
+    CompactWslVhdx {
+        prune_docker: bool,
+        distros: Vec<String>,
+    },
+    RunCustomDiskHook {
+        hook_id: String,
+        hook_label: String,
+        command_template: String,
+        target_path: PathBuf,
+    },
+}
+
+/// Structured line entry inside [`DryRunDiffPreview`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DryRunDiffEntry {
+    pub path: String,
+    pub operation: String,
+    pub bytes: u64,
+}
+
+/// Structured Dry-Run diff preview rendered inside [`GuiConfirmModal`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DryRunDiffPreview {
+    pub entries: Vec<DryRunDiffEntry>,
+    pub total_count: usize,
+    pub total_bytes: u64,
+    pub distinct_paths: usize,
 }
 
 /// Unified confirmation dialog state for destructive, elevated, or system-mutating actions.
@@ -208,6 +352,124 @@ pub struct GuiConfirmModal {
     pub total_bytes: u64,
     pub mode: Option<DeletionMode>,
     pub action: GuiConfirmAction,
+}
+
+impl GuiConfirmModal {
+    /// Derives a structured [`DryRunDiffPreview`] whenever this confirmation dialog previews a
+    /// non-destructive `DryRun` operation.
+    pub fn dry_run_diff_preview(&self) -> Option<DryRunDiffPreview> {
+        let is_dry = self.mode == Some(DeletionMode::DryRun)
+            || matches!(
+                &self.action,
+                GuiConfirmAction::SmartCareApply { dry_run: true, .. }
+                    | GuiConfirmAction::ApplyFilenameSanitize { dry_run: true, .. }
+                    | GuiConfirmAction::RestoreQuarantinedFile { dry_run: true, .. }
+                    | GuiConfirmAction::BatchSilentUninstall { dry_run: true, .. }
+                    | GuiConfirmAction::DedupeZeroLoss { dry_run: true, .. }
+            )
+            || matches!(
+                &self.action,
+                GuiConfirmAction::WipeFreeSpace { options } if options.dry_run
+            );
+        if !is_dry {
+            return None;
+        }
+        let entries: Vec<DryRunDiffEntry> = match &self.action {
+            GuiConfirmAction::CleanItems { items, .. }
+            | GuiConfirmAction::CleanGitWorktrees { items, .. }
+            | GuiConfirmAction::CleanMediaDuplicates { items, .. }
+            | GuiConfirmAction::CleanExactDuplicates { items, .. }
+            | GuiConfirmAction::CleanHygiene { items, .. }
+            | GuiConfirmAction::CleanBrokenFiles { items, .. }
+            | GuiConfirmAction::CleanOrphans { items, .. }
+            | GuiConfirmAction::CleanExternalVolume { items, .. }
+            | GuiConfirmAction::SmartCareApply { items, .. } => items
+                .iter()
+                .map(|item| DryRunDiffEntry {
+                    path: item.path.display().to_string(),
+                    operation: item.cleaner_id.clone(),
+                    bytes: item.size_bytes,
+                })
+                .collect(),
+            GuiConfirmAction::CleanCollectorBasket { items, .. } => items
+                .iter()
+                .map(|item| DryRunDiffEntry {
+                    path: item.path.display().to_string(),
+                    operation: if item.is_dir {
+                        "dir".to_string()
+                    } else {
+                        "file".to_string()
+                    },
+                    bytes: item.size_bytes,
+                })
+                .collect(),
+            GuiConfirmAction::ApplyFilenameSanitize { report, .. } => report
+                .candidates
+                .iter()
+                .map(|c| DryRunDiffEntry {
+                    path: format!("{} -> {}", c.original_path.display(), c.sanitized_name),
+                    operation: if c.collision {
+                        "collision-skip".to_string()
+                    } else {
+                        "rename".to_string()
+                    },
+                    bytes: 0,
+                })
+                .collect(),
+            GuiConfirmAction::BatchSilentUninstall { items, .. } => items
+                .iter()
+                .map(|it| DryRunDiffEntry {
+                    path: it.app.identifier.clone(),
+                    operation: it.app.name.clone(),
+                    bytes: it.app.estimated_size_bytes.unwrap_or(0),
+                })
+                .collect(),
+            GuiConfirmAction::WipeFreeSpace { options } => vec![DryRunDiffEntry {
+                path: options.target_dir.display().to_string(),
+                operation: "wipe-free-dry-run".to_string(),
+                bytes: options.max_bytes.unwrap_or(0),
+            }],
+            GuiConfirmAction::RestoreQuarantinedFile {
+                original_path,
+                dest_override,
+                ..
+            } => vec![DryRunDiffEntry {
+                path: dest_override
+                    .as_ref()
+                    .unwrap_or(original_path)
+                    .display()
+                    .to_string(),
+                operation: "quarantine-restore-dry-run".to_string(),
+                bytes: self.total_bytes,
+            }],
+            GuiConfirmAction::DedupeZeroLoss { groups, action, .. } => groups
+                .iter()
+                .flat_map(|(anchor, dups)| {
+                    dups.iter().map(move |d| DryRunDiffEntry {
+                        path: format!("{} -> {}", anchor.display(), d.display()),
+                        operation: format!("{action:?}"),
+                        bytes: 0,
+                    })
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let distinct: std::collections::BTreeSet<&str> =
+            entries.iter().map(|e| e.path.as_str()).collect();
+        let total_bytes = entries
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.bytes));
+        Some(DryRunDiffPreview {
+            total_count: entries.len().max(self.item_count),
+            distinct_paths: distinct.len().max(self.item_count.min(1)),
+            total_bytes: if total_bytes > 0 {
+                total_bytes
+            } else {
+                self.total_bytes
+            },
+            entries,
+        })
+    }
 }
 
 /// Pre-clean popup modal listing running applications/processes locking selected cleanup items.
@@ -809,10 +1071,51 @@ pub enum GuiOptimizeConfirmOutcome {
     Ready(Box<OptimizationRecommendation>),
 }
 
+/// Deep-link subview destination exposed in the Command Palette (`⌘K` / `Ctrl+P`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandPaletteDeepLink {
+    Orphans,
+    AiModels,
+    AgentStorage,
+    GitHygiene,
+    CowVault,
+    BootProfile,
+    Permissions,
+    UpdatesAbout,
+    Persistence,
+    Secrets,
+    Duplicates,
+    LargeOld,
+}
+
+/// Deep-link subview destinations introduced in v0.12.0 for the Command Palette (`⌘K` / `Ctrl+P`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandPaletteV12DeepLink {
+    AgentUsageCost,
+    McpSecurity,
+    FlightRecorder,
+    SignedProposals,
+    CausalForensics,
+    SystemHelper,
+}
+
+/// Deep-link destinations introduced in v0.13.0 for the Command Palette (`⌘K` / `Ctrl+P`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandPaletteV13DeepLink {
+    SettingsDatasets,
+    NetworkTimeMachine,
+    TriggerRules,
+    QuarantineVault,
+}
+
 /// Command executed from the `⌘K` / `Ctrl+P` Command Palette.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandPaletteAction {
     Navigate(GuiSection),
+    NavigateSubView(CommandPaletteDeepLink),
+    NavigateV12SubView(CommandPaletteV12DeepLink),
+    NavigateV13SubView(CommandPaletteV13DeepLink),
+    ToggleUiMode,
     SwitchTheme(broomie_core::ThemeKind),
     CycleTheme,
     ToggleLanguage,
@@ -834,6 +1137,11 @@ pub enum CommandPaletteAction {
     RunDevCacheSweepNow,
     DryRunDevCacheSweep,
     ClearSessionElevationPassword,
+    DeduplicateWorktreeReflinks,
+    RefreshHelperStatus,
+    StartScreenClean,
+    ToggleNetworkSilentMode,
+    EvaluateTriggersNow,
 }
 
 /// Display entry in the Command Palette.
@@ -874,38 +1182,27 @@ pub fn build_clean_items_confirm_modal(
     let is_danger =
         !is_dev_caches_permanent && matches!(mode, DeletionMode::Permanent | DeletionMode::Shred);
     let (title, message) = if is_dev_caches_permanent {
+        let count_s = items.len().to_string();
+        let size_s = format_bytes(total_bytes);
         (
             tr(lang, "delete_mode.dev_permanent_title").to_string(),
-            match lang {
-                Language::En => format!(
-                    "Delete {} regenerable developer cache item(s) permanently to reclaim {} immediately?",
-                    items.len(),
-                    format_bytes(total_bytes)
-                ),
-                Language::Vi => format!(
-                    "Xóa vĩnh viễn {} mục cache developer có thể tái tạo để giải phóng ngay {}?",
-                    items.len(),
-                    format_bytes(total_bytes)
-                ),
-            },
+            broomie_i18n::tr_args(
+                lang,
+                "gui.modal.delete_regenerable_developer_cache_i",
+                &[&count_s, &size_s],
+            ),
         )
     } else {
+        let mode_s = format_deletion_mode_localized(lang, mode);
+        let count_s = items.len().to_string();
+        let size_s = format_bytes(total_bytes);
         (
             tr(lang, "gui.modal.confirm_clean_title").to_string(),
-            match lang {
-                Language::En => format!(
-                    "Execute {} on {} selected item(s) ({})?",
-                    format_deletion_mode(mode),
-                    items.len(),
-                    format_bytes(total_bytes)
-                ),
-                Language::Vi => format!(
-                    "Thực thi {} trên {} mục đã chọn ({})?",
-                    format_deletion_mode(mode),
-                    items.len(),
-                    format_bytes(total_bytes)
-                ),
-            },
+            broomie_i18n::tr_args(
+                lang,
+                "gui.modal.execute_on_selected_item_s",
+                &[mode_s, &count_s, &size_s],
+            ),
         )
     };
     GuiConfirmModal {
@@ -975,14 +1272,7 @@ pub fn build_empty_trash_confirm_modal(
             .replace("{count}", &item_count.to_string())
             .replace("{size}", &format_bytes(total_bytes))
     } else {
-        match lang {
-            Language::En => {
-                "Permanently delete all items currently in the operating system Trash?".to_string()
-            }
-            Language::Vi => {
-                "Xóa vĩnh viễn toàn bộ các mục hiện có trong Thùng rác hệ thống?".to_string()
-            }
-        }
+        tr(lang, "gui.modal.permanently_delete_all_items_current").to_string()
     };
     GuiConfirmModal {
         title: tr(lang, "recovery.trash.empty_confirm_title").to_string(),
@@ -1009,18 +1299,10 @@ pub fn build_smart_care_confirm_modal(
     } else {
         DeletionMode::Trash
     };
-    let message = match lang {
-        Language::En => format!(
-            "Move {} safe item(s) ({}) to Trash?",
-            items.len(),
-            format_bytes(total_bytes)
-        ),
-        Language::Vi => format!(
-            "Chuyển {} mục an toàn ({}) vào Thùng rác?",
-            items.len(),
-            format_bytes(total_bytes)
-        ),
-    };
+    let count_s = items.len().to_string();
+    let size_s = format_bytes(total_bytes);
+    let message =
+        broomie_i18n::tr_args(lang, "gui.modal.move_safe_item_s_to", &[&count_s, &size_s]);
     GuiConfirmModal {
         title: tr(lang, "modal.confirm_smart_care_title").to_string(),
         message,
@@ -1056,6 +1338,743 @@ pub fn build_touchid_confirm_modal(lang: Language, enabled: bool) -> GuiConfirmM
         action: GuiConfirmAction::SetTouchId {
             enabled,
             dry_run: false,
+        },
+    }
+}
+
+/// Builds a confirmation modal before rewinding an Agent Flight Recorder CoW checkpoint.
+pub fn build_rewind_flight_confirm_modal(
+    lang: Language,
+    session_id: String,
+    harness_id: &str,
+    cwd: &str,
+    checkpoint_file_count: usize,
+    terminate_agent: bool,
+) -> GuiConfirmModal {
+    GuiConfirmModal {
+        title: format!("{} ({harness_id})", tr(lang, "flight.rewind_btn")),
+        message: format!(
+            "{}\n{session_id} · {checkpoint_file_count}",
+            tr_fmt(lang, "flight.rewind_confirm", &[("cwd", cwd)])
+        ),
+        is_danger: true,
+        requires_checkbox: true,
+        danger_acknowledged: false,
+        item_count: checkpoint_file_count.max(1),
+        total_bytes: 0,
+        mode: None,
+        action: GuiConfirmAction::RewindAgentFlightSession {
+            session_id,
+            terminate_agent,
+            dry_run: false,
+        },
+    }
+}
+
+/// Builds a confirmation modal before migrating a plaintext MCP env secret to OS Keychain.
+pub fn build_migrate_mcp_secret_confirm_modal(
+    lang: Language,
+    config_path: PathBuf,
+    server_name: String,
+    env_var: String,
+) -> GuiConfirmModal {
+    GuiConfirmModal {
+        title: tr(lang, "mcp_sec.keychain_migrate_btn").to_string(),
+        message: format!(
+            "{} ({server_name} • {env_var} -> {})",
+            tr(lang, "mcp_sec.secret_run_note"),
+            config_path.display()
+        ),
+        is_danger: false,
+        requires_checkbox: false,
+        danger_acknowledged: false,
+        item_count: 1,
+        total_bytes: 0,
+        mode: None,
+        action: GuiConfirmAction::MigrateMcpSecretToKeychain {
+            config_path,
+            server_name,
+            env_var,
+            dry_run: false,
+        },
+    }
+}
+
+/// Builds a confirmation modal before executing a verified `broomie://plan/<hash>` cleanup proposal.
+pub fn build_apply_signed_proposal_confirm_modal(
+    lang: Language,
+    proposal_hash: String,
+    uri: &str,
+    summary: String,
+    item_count: usize,
+    total_bytes: u64,
+    mode: DeletionMode,
+) -> GuiConfirmModal {
+    let count_str = item_count.to_string();
+    GuiConfirmModal {
+        title: tr(lang, "proposal.approve_apply_btn").to_string(),
+        message: format!(
+            "{}\n\n{summary}",
+            tr_fmt(
+                lang,
+                "proposal.apply_confirm",
+                &[("uri", uri), ("count", &count_str)],
+            )
+        ),
+        is_danger: true,
+        requires_checkbox: true,
+        danger_acknowledged: false,
+        item_count: item_count.max(1),
+        total_bytes,
+        mode: Some(mode),
+        action: GuiConfirmAction::ApplySignedCleanupProposal {
+            proposal_hash,
+            summary,
+            dry_run: false,
+        },
+    }
+}
+
+/// Builds a confirmation modal before running zero-loss worktree CoW reflink deduplication.
+pub fn build_dedupe_worktree_reflinks_confirm_modal(
+    lang: Language,
+    repo_root: Option<PathBuf>,
+    reclaimable_bytes: u64,
+) -> GuiConfirmModal {
+    GuiConfirmModal {
+        title: tr(lang, "worktree.dedupe_btn").to_string(),
+        message: format!(
+            "{}\n{}",
+            tr(lang, "worktree.dedupe_confirm"),
+            tr(lang, "worktree.dedupe_zero_loss")
+        ),
+        is_danger: false,
+        requires_checkbox: false,
+        danger_acknowledged: false,
+        item_count: 1,
+        total_bytes: reclaimable_bytes,
+        mode: None,
+        action: GuiConfirmAction::DeduplicateWorktreeReflinks {
+            repo_root,
+            dry_run: false,
+        },
+    }
+}
+
+/// Builds a confirmation modal before installing the opt-in `broomie-helper` service.
+pub fn build_install_helper_confirm_modal(lang: Language) -> GuiConfirmModal {
+    GuiConfirmModal {
+        title: tr(lang, "helper.install_btn").to_string(),
+        message: format!(
+            "{}\n\n{}",
+            tr(lang, "helper.install_confirm"),
+            tr(lang, "helper.zero_destructive_guarantee")
+        ),
+        is_danger: false,
+        requires_checkbox: false,
+        danger_acknowledged: false,
+        item_count: 1,
+        total_bytes: 0,
+        mode: None,
+        action: GuiConfirmAction::InstallHelperService { dry_run: false },
+    }
+}
+
+/// Builds a confirmation modal before uninstalling the opt-in `broomie-helper` service.
+pub fn build_uninstall_helper_confirm_modal(lang: Language) -> GuiConfirmModal {
+    GuiConfirmModal {
+        title: tr(lang, "helper.uninstall_btn").to_string(),
+        message: tr(lang, "helper.uninstall_confirm").to_string(),
+        is_danger: false,
+        requires_checkbox: false,
+        danger_acknowledged: false,
+        item_count: 1,
+        total_bytes: 0,
+        mode: None,
+        action: GuiConfirmAction::UninstallHelperService { dry_run: false },
+    }
+}
+
+/// Builds a confirmation modal for executing a causal forensics quick remediation action.
+pub fn build_forensics_remediate_confirm_modal(
+    lang: Language,
+    action: ForensicsRemediationAction,
+) -> GuiConfirmModal {
+    let detail = match &action {
+        ForensicsRemediationAction::CleanCachePath {
+            path,
+            estimated_bytes,
+            label,
+        } => format!(
+            "{label}: {} ({})",
+            path.display(),
+            format_bytes(*estimated_bytes)
+        ),
+        ForensicsRemediationAction::ReapOrphanMcp {
+            pid,
+            harness_id,
+            label,
+        } => {
+            format!("{label}: PID {pid} ({harness_id})")
+        }
+        ForensicsRemediationAction::PruneWorktree {
+            worktree_path,
+            branch,
+            label,
+        } => format!(
+            "{label}: {} [{}]",
+            worktree_path.display(),
+            branch.as_deref().unwrap_or("detached")
+        ),
+    };
+    GuiConfirmModal {
+        title: tr(lang, "forensics.title").to_string(),
+        message: tr_fmt(lang, "forensics.remediate_confirm", &[("action", &detail)]),
+        is_danger: true,
+        requires_checkbox: true,
+        danger_acknowledged: false,
+        item_count: 1,
+        total_bytes: 0,
+        mode: None,
+        action: GuiConfirmAction::ForensicsRemediate { action },
+    }
+}
+
+/// Builds an auto-triggered File Locksmith modal when a clean/trash failure reports lock errors.
+pub fn build_auto_locksmith_confirm_modal(
+    lang: Language,
+    failed_operation: String,
+    target_paths: Vec<PathBuf>,
+    lock_report: FileLockReport,
+) -> GuiConfirmModal {
+    let holder_count = lock_report.holders.len();
+    let first_pid = lock_report.holders.first().map(|h| h.pid).unwrap_or(0);
+    let first_name = lock_report
+        .holders
+        .first()
+        .map(|h| h.process_name.as_str())
+        .unwrap_or("process");
+    let title = if holder_count <= 1 {
+        tr_fmt(
+            lang,
+            "locks.modal_title",
+            &[("pid", &first_pid.to_string())],
+        )
+    } else {
+        tr_fmt(
+            lang,
+            "locks.modal_title_multi",
+            &[("count", &holder_count.to_string())],
+        )
+    };
+    let message = tr_fmt(
+        lang,
+        "locks.modal_body",
+        &[
+            ("op", &failed_operation),
+            ("name", first_name),
+            ("pid", &first_pid.to_string()),
+            ("count", &holder_count.to_string()),
+        ],
+    );
+    GuiConfirmModal {
+        title,
+        message,
+        is_danger: false,
+        requires_checkbox: false,
+        danger_acknowledged: false,
+        item_count: target_paths.len().max(holder_count).max(1),
+        total_bytes: 0,
+        mode: None,
+        action: GuiConfirmAction::CloseLocksAndRetry {
+            failed_operation,
+            target_paths,
+            lock_report: Box::new(lock_report),
+        },
+    }
+}
+
+/// Builds an opt-in confirmation modal for Wipe Free Space with mandatory SSD/NVMe wear advisory.
+pub fn build_wipe_free_space_confirm_modal(
+    lang: Language,
+    options: WipeFreeSpaceOptions,
+) -> GuiConfirmModal {
+    let bytes = options.max_bytes.unwrap_or(512 * 1024 * 1024);
+    let path_str = options.target_dir.display().to_string();
+    let confirm_text = tr_fmt(
+        lang,
+        "cleaner.wipe_free_confirm",
+        &[("bytes", &format_bytes(bytes)), ("path", &path_str)],
+    );
+    let ssd_warn = tr(lang, "cleaner.wipe_free_ssd_warning");
+    GuiConfirmModal {
+        title: tr(lang, "cleaner.wipe_free_title").to_string(),
+        message: format!("{confirm_text}\n\n{ssd_warn}"),
+        is_danger: !options.dry_run,
+        requires_checkbox: !options.dry_run,
+        danger_acknowledged: false,
+        item_count: 1,
+        total_bytes: bytes,
+        mode: Some(if options.dry_run {
+            DeletionMode::DryRun
+        } else {
+            DeletionMode::Permanent
+        }),
+        action: GuiConfirmAction::WipeFreeSpace {
+            options: Box::new(options),
+        },
+    }
+}
+
+/// Builds a confirmation modal to encrypt & move a suspicious file into the Quarantine Vault.
+pub fn build_quarantine_file_confirm_modal(
+    lang: Language,
+    path: PathBuf,
+    reason: String,
+    rule_id: String,
+    severity: String,
+) -> GuiConfirmModal {
+    let path_str = path.display().to_string();
+    GuiConfirmModal {
+        title: tr(lang, "quarantine.quarantine_btn").to_string(),
+        message: tr_fmt(
+            lang,
+            "quarantine.quarantine_confirm",
+            &[("path", &path_str)],
+        ),
+        is_danger: false,
+        requires_checkbox: false,
+        danger_acknowledged: false,
+        item_count: 1,
+        total_bytes: 0,
+        mode: None,
+        action: GuiConfirmAction::QuarantineFile {
+            path,
+            reason,
+            rule_id,
+            severity,
+        },
+    }
+}
+
+/// Builds a confirmation modal to decrypt & restore an entry from the Quarantine Vault.
+pub fn build_restore_quarantine_confirm_modal(
+    lang: Language,
+    entry_id: String,
+    original_path: PathBuf,
+    dest_override: Option<PathBuf>,
+    size_bytes: u64,
+    dry_run: bool,
+) -> GuiConfirmModal {
+    let target_str = dest_override
+        .as_ref()
+        .unwrap_or(&original_path)
+        .display()
+        .to_string();
+    GuiConfirmModal {
+        title: tr(lang, "quarantine.restore_btn").to_string(),
+        message: tr_fmt(lang, "quarantine.restore_confirm", &[("path", &target_str)]),
+        is_danger: false,
+        requires_checkbox: false,
+        danger_acknowledged: false,
+        item_count: 1,
+        total_bytes: size_bytes,
+        mode: dry_run.then_some(DeletionMode::DryRun),
+        action: GuiConfirmAction::RestoreQuarantinedFile {
+            entry_id,
+            original_path,
+            dest_override,
+            conflict_policy: ConflictPolicy::Rename,
+            dry_run,
+        },
+    }
+}
+
+/// Builds a danger confirmation modal to permanently purge an encrypted Quarantine blob.
+pub fn build_purge_quarantine_confirm_modal(
+    lang: Language,
+    entry_id: String,
+    size_bytes: u64,
+) -> GuiConfirmModal {
+    GuiConfirmModal {
+        title: tr(lang, "quarantine.purge_btn").to_string(),
+        message: tr_fmt(lang, "quarantine.purge_confirm", &[("id", &entry_id)]),
+        is_danger: true,
+        requires_checkbox: true,
+        danger_acknowledged: false,
+        item_count: 1,
+        total_bytes: size_bytes,
+        mode: None,
+        action: GuiConfirmAction::PurgeQuarantinedFile { entry_id },
+    }
+}
+
+/// Builds a confirmation modal for reversible App Sleep.
+pub fn build_sleep_app_confirm_modal(
+    lang: Language,
+    app_id: String,
+    display_name: String,
+    pids: Vec<u32>,
+    unit_names: Vec<String>,
+) -> GuiConfirmModal {
+    let count_s = pids.len().max(1).to_string();
+    GuiConfirmModal {
+        title: tr(lang, "sleep.sleep_btn").to_string(),
+        message: tr_fmt(
+            lang,
+            "sleep.confirm_sleep",
+            &[("name", &display_name), ("count", &count_s)],
+        ),
+        is_danger: false,
+        requires_checkbox: false,
+        danger_acknowledged: false,
+        item_count: pids.len().max(1),
+        total_bytes: 0,
+        mode: None,
+        action: GuiConfirmAction::SleepApp {
+            app_id,
+            display_name,
+            pids,
+            unit_names,
+            dry_run: false,
+        },
+    }
+}
+
+/// Builds a confirmation modal for sequential Batch Silent Uninstall Queue execution.
+pub fn build_batch_uninstall_confirm_modal(
+    lang: Language,
+    items: Vec<BatchUninstallItem>,
+    dry_run: bool,
+) -> GuiConfirmModal {
+    let total_bytes = items
+        .iter()
+        .filter_map(|it| it.app.estimated_size_bytes)
+        .fold(0u64, |acc, b| acc.saturating_add(b));
+    GuiConfirmModal {
+        title: tr(lang, "uninstaller.batch_title").to_string(),
+        message: format!(
+            "{} ({})",
+            tr(lang, "uninstaller.batch_sequential_note"),
+            items.len()
+        ),
+        is_danger: !dry_run,
+        requires_checkbox: !dry_run,
+        danger_acknowledged: false,
+        item_count: items.len(),
+        total_bytes,
+        mode: dry_run.then_some(DeletionMode::DryRun),
+        action: GuiConfirmAction::BatchSilentUninstall { items, dry_run },
+    }
+}
+
+/// Builds a confirmation modal before installing parsed Winapp2.ini dataset rules.
+pub fn build_winapp2_import_confirm_modal(
+    lang: Language,
+    source_label: String,
+    ini_content: String,
+    expected_sha256: Option<String>,
+) -> GuiConfirmModal {
+    let section_count = ini_content
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            trimmed.starts_with('[') && trimmed.ends_with(']')
+        })
+        .count()
+        .max(1);
+    let mut message = format!("{} ({source_label})", tr(lang, "winapp2.import_btn"));
+    if let Some(ref sha) = expected_sha256 {
+        let verified = tr_fmt(lang, "winapp2.sha256_verified", &[("sha256", sha)]);
+        message.push_str(&format!("\n{verified}"));
+    }
+    GuiConfirmModal {
+        title: tr(lang, "winapp2.title").to_string(),
+        message,
+        is_danger: false,
+        requires_checkbox: false,
+        danger_acknowledged: false,
+        item_count: section_count,
+        total_bytes: ini_content.len() as u64,
+        mode: None,
+        action: GuiConfirmAction::ImportWinapp2Ini {
+            source_label,
+            ini_content,
+            expected_sha256,
+        },
+    }
+}
+
+/// Builds a confirmation modal gating destructive `snapper rollback` execution.
+pub fn build_snapper_rollback_confirm_modal(
+    lang: Language,
+    config_name: String,
+    snapshot_id: u64,
+    dry_run: bool,
+) -> GuiConfirmModal {
+    let id_str = snapshot_id.to_string();
+    let cmd_preview = format!("snapper -c {config_name} rollback {id_str}");
+    let mut message = tr_fmt(
+        lang,
+        "snapper.rollback_confirm",
+        &[("config", &config_name), ("id", &id_str)],
+    );
+    message.push('\n');
+    message.push_str(&tr_fmt(
+        lang,
+        "snapper.dry_run_preview",
+        &[("cmd", &cmd_preview)],
+    ));
+    GuiConfirmModal {
+        title: tr(lang, "snapper.rollback_btn").to_string(),
+        message,
+        is_danger: !dry_run,
+        requires_checkbox: !dry_run,
+        danger_acknowledged: false,
+        item_count: 1,
+        total_bytes: 0,
+        mode: dry_run.then_some(DeletionMode::DryRun),
+        action: GuiConfirmAction::RollbackSnapperSnapshot {
+            config_name,
+            snapshot_id,
+            dry_run,
+        },
+    }
+}
+
+/// Builds a confirmation modal before executing Emergency Pre-Failure Evacuation copy-out.
+pub fn build_emergency_evacuation_confirm_modal(
+    lang: Language,
+    plan: EmergencyEvacuationPlan,
+    dest_dir: PathBuf,
+    allow_unknown_destination: bool,
+    include_disk_image_fallback: bool,
+    dry_run: bool,
+) -> GuiConfirmModal {
+    let selected_count = plan.items.iter().filter(|i| i.selected).count().max(1);
+    let selected_bytes: u64 = plan
+        .items
+        .iter()
+        .filter(|i| i.selected)
+        .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+    let count_s = selected_count.to_string();
+    let bytes_s = format_bytes(selected_bytes);
+    let dest_s = dest_dir.display().to_string();
+    GuiConfirmModal {
+        title: tr(lang, "evac.run_btn").to_string(),
+        message: tr_fmt(
+            lang,
+            "evac.confirm",
+            &[("count", &count_s), ("bytes", &bytes_s), ("dest", &dest_s)],
+        ),
+        is_danger: !dry_run,
+        requires_checkbox: !dry_run,
+        danger_acknowledged: false,
+        item_count: selected_count,
+        total_bytes: selected_bytes,
+        mode: dry_run.then_some(DeletionMode::DryRun),
+        action: GuiConfirmAction::ExecuteEmergencyEvacuation {
+            plan: Box::new(plan),
+            dest_dir,
+            allow_unknown_destination,
+            include_disk_image_fallback,
+            dry_run,
+        },
+    }
+}
+
+/// Builds a confirmation modal before writing `ddrescue --fill-mode` markers into a `.img`.
+pub fn build_ddrescue_fill_mode_confirm_modal(
+    lang: Language,
+    image_path: PathBuf,
+    mapfile_path: PathBuf,
+    marker: String,
+    dry_run: bool,
+) -> GuiConfirmModal {
+    let message = format!(
+        "{}\n{}: {}\n{}: {}\nMarker: {}",
+        tr(lang, "ddrescue.fill_mode_label"),
+        tr(lang, "recovery.imaging.create"),
+        image_path.display(),
+        tr(lang, "recovery.imaging.resume_map"),
+        mapfile_path.display(),
+        marker
+    );
+    GuiConfirmModal {
+        title: tr(lang, "ddrescue.fill_mode_label").to_string(),
+        message,
+        is_danger: !dry_run,
+        requires_checkbox: !dry_run,
+        danger_acknowledged: false,
+        item_count: 1,
+        total_bytes: 0,
+        mode: dry_run.then_some(DeletionMode::DryRun),
+        action: GuiConfirmAction::ApplyDdrescueFillMode {
+            image_path,
+            mapfile_path,
+            marker,
+            dry_run,
+        },
+    }
+}
+
+/// Builds a confirmation modal gating live multi-host cascading upgrades (`ApplyRemoteUpgrade`).
+pub fn build_remote_upgrade_confirm_modal(
+    lang: Language,
+    hosts: Vec<String>,
+    dry_run: bool,
+) -> GuiConfirmModal {
+    let hosts_preview = hosts.join(", ");
+    let action_lbl = tr(
+        lang,
+        if dry_run {
+            "homelab.remote_upgrade_dry"
+        } else {
+            "homelab.remote_upgrade_apply"
+        },
+    );
+    GuiConfirmModal {
+        title: tr(lang, "homelab.remote_upgrade_title").to_string(),
+        message: format!("{action_lbl}: {hosts_preview}"),
+        is_danger: !dry_run,
+        requires_checkbox: !dry_run,
+        danger_acknowledged: false,
+        item_count: hosts.len().max(1),
+        total_bytes: 0,
+        mode: dry_run.then_some(DeletionMode::DryRun),
+        action: GuiConfirmAction::ApplyRemoteUpgrade { hosts, dry_run },
+    }
+}
+
+/// Builds a confirmation modal gating live streaming MP4 repair (`RepairMp4Streaming`).
+pub fn build_mp4_repair_streaming_confirm_modal(
+    lang: Language,
+    broken_path: PathBuf,
+    reference_path: PathBuf,
+    output_path: PathBuf,
+    strategy: MdatStrategy,
+    dry_run: bool,
+) -> GuiConfirmModal {
+    let message = format!(
+        "{}\n{}: {}\n{}: {}\nOutput: {}",
+        tr(lang, "untrunc.repair_btn"),
+        tr(lang, "recovery.mp4_repair.broken"),
+        broken_path.display(),
+        tr(lang, "recovery.mp4_repair.reference"),
+        reference_path.display(),
+        output_path.display(),
+    );
+    GuiConfirmModal {
+        title: tr(lang, "recovery.mp4_repair.title").to_string(),
+        message,
+        is_danger: !dry_run,
+        requires_checkbox: !dry_run,
+        danger_acknowledged: false,
+        item_count: 1,
+        total_bytes: 0,
+        mode: dry_run.then_some(DeletionMode::DryRun),
+        action: GuiConfirmAction::RepairMp4Streaming {
+            broken_path,
+            reference_path,
+            output_path,
+            strategy,
+            dry_run,
+        },
+    }
+}
+
+/// Builds a confirmation modal gating live ACR camera video stitching (`StitchCameraVideoAcr`).
+pub fn build_acr_stitch_confirm_modal(
+    lang: Language,
+    source_path: PathBuf,
+    output_dir: PathBuf,
+    options: AcrStitchOptions,
+    unlocked_session_id: Option<String>,
+) -> GuiConfirmModal {
+    let dry_run = options.dry_run;
+    let message = format!(
+        "{}\n{}: {}\n{}: {}",
+        tr(lang, "acr.stitch_btn"),
+        tr(lang, "recovery.scan.source_label"),
+        source_path.display(),
+        tr(lang, "evac.dest_label"),
+        output_dir.display(),
+    );
+    GuiConfirmModal {
+        title: tr(lang, "acr.title").to_string(),
+        message,
+        is_danger: !dry_run,
+        requires_checkbox: !dry_run,
+        danger_acknowledged: false,
+        item_count: 1,
+        total_bytes: 0,
+        mode: dry_run.then_some(DeletionMode::DryRun),
+        action: GuiConfirmAction::StitchCameraVideoAcr {
+            source_path,
+            output_dir,
+            options,
+            unlocked_session_id,
+        },
+    }
+}
+
+/// Builds a confirmation modal gating live WSL VHDX compaction (`CompactWslVhdx`).
+pub fn build_compact_wsl_vhdx_confirm_modal(
+    lang: Language,
+    prune_docker: bool,
+    distros: Vec<String>,
+) -> GuiConfirmModal {
+    let msg_key = if prune_docker {
+        "wsl_compact.confirm_docker_msg"
+    } else {
+        "wsl_compact.confirm_msg"
+    };
+    GuiConfirmModal {
+        title: tr(lang, "wsl_compact.confirm_title").to_string(),
+        message: tr(lang, msg_key).to_string(),
+        is_danger: true,
+        requires_checkbox: true,
+        danger_acknowledged: false,
+        item_count: distros.len().max(1),
+        total_bytes: 0,
+        mode: None,
+        action: GuiConfirmAction::CompactWslVhdx {
+            prune_docker,
+            distros,
+        },
+    }
+}
+
+/// Builds a confirmation modal gating arbitrary shell execution for a custom disk hook.
+pub fn build_run_custom_disk_hook_confirm_modal(
+    lang: Language,
+    hook_id: String,
+    hook_label: String,
+    command_template: String,
+    target_path: PathBuf,
+) -> GuiConfirmModal {
+    GuiConfirmModal {
+        title: tr(lang, "custom_hook.confirm_title").to_string(),
+        message: tr_fmt(
+            lang,
+            "custom_hook.confirm_msg",
+            &[
+                ("label", &hook_label),
+                ("target", &target_path.display().to_string()),
+                ("template", &command_template),
+            ],
+        ),
+        is_danger: true,
+        requires_checkbox: true,
+        danger_acknowledged: false,
+        item_count: 1,
+        total_bytes: 0,
+        mode: None,
+        action: GuiConfirmAction::RunCustomDiskHook {
+            hook_id,
+            hook_label,
+            command_template,
+            target_path,
         },
     }
 }

@@ -250,6 +250,7 @@ fn ddrescue_four_phase_copy_trim_scrape_retry_and_pause_resume() -> TestResult {
         skip_size: 8192,
         max_retries: 2,
         allow_unknown_destination: true,
+        ..DdrescueOptions::default()
     };
 
     // First test pause/resume: cancel right after Copy phase rescues the first healthy block.

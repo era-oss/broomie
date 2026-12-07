@@ -399,14 +399,22 @@ fn prepare_lock_parent(lock_path: &Path) -> Result<(), BroomieError> {
 /// Returns `true` if `err` is a transient IPC accept/peer-probe error (such as macOS
 /// `ENOTCONN` / os error 57 when a client disconnects before `getpeereid` / `peer_cred`).
 pub(crate) fn is_transient_accept_error(err: &std::io::Error) -> bool {
-    matches!(
+    if matches!(
         err.kind(),
         std::io::ErrorKind::NotConnected
             | std::io::ErrorKind::ConnectionAborted
             | std::io::ErrorKind::ConnectionReset
             | std::io::ErrorKind::BrokenPipe
             | std::io::ErrorKind::Interrupted
-    )
+    ) {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    if matches!(err.raw_os_error(), Some(232 | 233)) {
+        // ERROR_NO_DATA (232), ERROR_PIPE_NOT_CONNECTED (233)
+        return true;
+    }
+    false
 }
 
 /// Bound IPC listener that cleans up its Unix socket only if `(st_dev, st_ino)` still matches.
@@ -534,19 +542,59 @@ impl DaemonListener {
 
         #[cfg(target_os = "windows")]
         {
-            self.next_server
-                .as_ref()
-                .ok_or_else(|| {
-                    BroomieError::Other("named pipe listener has no pending instance".to_string())
-                })?
-                .connect()
-                .await?;
-            let replacement =
-                windows_platform::create_pipe_instance(&self.pipe_path, &self.sddl, false)?;
-            let connected = self.next_server.replace(replacement).ok_or_else(|| {
-                BroomieError::Other("named pipe listener lost pending instance".to_string())
-            })?;
-            Ok(DaemonStream::PipeServer(connected))
+            loop {
+                // Lazily (re)create a pending instance if a previous replacement allocation failed,
+                // so a single transient error never leaves the listener permanently without a pipe.
+                let pending = match self.next_server.take() {
+                    Some(server) => server,
+                    None => {
+                        windows_platform::create_pipe_instance(&self.pipe_path, &self.sddl, false)?
+                    }
+                };
+                // Keep the pending instance in the slot while awaiting `connect()` so that dropping
+                // this future (e.g. losing a `tokio::select!` race) stays cancel-safe and does not
+                // tear down a pipe instance a client may be connecting to.
+                let pending = self.next_server.insert(pending);
+                let connect_res = pending.connect().await;
+                // Never retain a connected or errored handle: always take it out of the slot and
+                // stage a fresh replacement instance, regardless of whether `connect()` succeeded.
+                let finished = self.next_server.take();
+                let has_replacement = match windows_platform::create_pipe_instance(
+                    &self.pipe_path,
+                    &self.sddl,
+                    false,
+                ) {
+                    Ok(replacement) => {
+                        self.next_server = Some(replacement);
+                        true
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            %err,
+                            "failed to stage replacement named pipe instance; will retry on next accept"
+                        );
+                        false
+                    }
+                };
+                let connected = finished.ok_or_else(|| {
+                    BroomieError::Other("named pipe listener lost pending instance".to_string())
+                })?;
+                match connect_res {
+                    Ok(()) => return Ok(DaemonStream::PipeServer(connected)),
+                    Err(err) if is_transient_accept_error(&err) && has_replacement => {
+                        drop(connected);
+                        tracing::debug!(
+                            %err,
+                            "ignoring transient Windows named pipe accept error"
+                        );
+                        continue;
+                    }
+                    Err(err) => {
+                        drop(connected);
+                        return Err(BroomieError::Io(err));
+                    }
+                }
+            }
         }
     }
 

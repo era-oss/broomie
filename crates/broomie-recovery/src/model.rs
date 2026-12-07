@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Errors returned by `broomie-recovery` operations.
 #[derive(Debug)]
@@ -1124,6 +1125,29 @@ pub struct DdrescueOptions {
     pub max_retries: u32,
     /// Whether to allow imaging when destination backing drive provenance is `Unknown`.
     pub allow_unknown_destination: bool,
+    /// Optional GNU `ddrescue -m` domain mapfile path restricting rescued byte ranges.
+    #[serde(default)]
+    pub domain_mapfile_path: Option<PathBuf>,
+    /// Automatically derive a `-m` domain mapfile from filesystem allocation bitmaps (allocated clusters only).
+    #[serde(default)]
+    pub use_allocated_domain_from_fs: bool,
+    /// Optional post-rescue `--fill-mode` ASCII/byte marker written exclusively to `BadSector` offsets in destination `.img`.
+    #[serde(default)]
+    pub fill_mode_marker: Option<String>,
+    /// Temperature threshold (`°C`) above which imaging pauses cleanly and flushes checkpoints (default `55°C`).
+    #[serde(default = "default_thermal_pause_celsius")]
+    pub thermal_pause_celsius: Option<i32>,
+    /// Temperature threshold (`°C`) at or below which a thermally paused imaging run resumes (default `48°C`).
+    #[serde(default = "default_thermal_resume_celsius")]
+    pub thermal_resume_celsius: Option<i32>,
+}
+
+const fn default_thermal_pause_celsius() -> Option<i32> {
+    Some(55)
+}
+
+const fn default_thermal_resume_celsius() -> Option<i32> {
+    Some(48)
 }
 
 impl Default for DdrescueOptions {
@@ -1133,6 +1157,11 @@ impl Default for DdrescueOptions {
             skip_size: 64 * 1024,
             max_retries: 2,
             allow_unknown_destination: false,
+            domain_mapfile_path: None,
+            use_allocated_domain_from_fs: false,
+            fill_mode_marker: None,
+            thermal_pause_celsius: Some(55),
+            thermal_resume_celsius: Some(48),
         }
     }
 }
@@ -1188,6 +1217,12 @@ pub struct DdrescueProgress {
     pub total_bytes: u64,
     /// Current byte offset cursor.
     pub current_offset: u64,
+    /// `true` while imaging is paused awaiting drive cooldown below `thermal_resume_celsius`.
+    #[serde(default)]
+    pub thermal_paused: bool,
+    /// Latest sampled drive temperature (`°C`), if available.
+    #[serde(default)]
+    pub temperature_c: Option<i32>,
 }
 
 /// Final summary returned by the 4-phase GNU `ddrescue` imager.
@@ -1302,4 +1337,740 @@ pub struct LostPartitionReport {
     pub warnings: Vec<String>,
     /// Explicit notice confirming strict read-only inspection without modifying partition tables.
     pub read_only_notice: String,
+}
+
+// ===========================================================================
+// Milestone 5 (v0.14.0) — Stage A / Stage B / Stage C DTOs & Secret Key Wrapper
+// ===========================================================================
+
+/// Summary returned after filling `BadSector` (`'-'`) ranges inside a destination `.img` file
+/// (`ddrescue --fill-mode`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FillModeReport {
+    /// Destination `.img` path whose bad-sector offsets were filled.
+    pub image_path: PathBuf,
+    /// Number of contiguous `BadSector` ranges filled.
+    pub bad_ranges_filled: usize,
+    /// Total bytes written across bad-sector ranges in the destination image.
+    pub bytes_filled: u64,
+    /// Repeating marker bytes written into bad-sector offsets.
+    pub marker: Vec<u8>,
+}
+
+/// Per-file corruption map entry identifying which candidate extents intersect `BadSector` ranges.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileCorruptionReport {
+    /// Candidate identifier from [`RecoveryCandidate::id`].
+    pub candidate_id: u64,
+    /// Display filename or label.
+    pub label: String,
+    /// Reconstructed virtual path if available.
+    pub virtual_path: Option<String>,
+    /// Total candidate byte length.
+    pub total_bytes: u64,
+    /// Number of bytes intersecting `BadSector` (`'-'`) ranges.
+    pub corrupted_bytes: u64,
+    /// Percentage (`0.0..=100.0`) of candidate bytes impacted by bad sectors.
+    pub corrupted_percent: f64,
+    /// Exact byte ranges intersecting `BadSector` regions.
+    pub affected_ranges: Vec<Extent>,
+}
+
+/// Strategy used by streaming `untrunc` MP4/MOV `mdat` scanning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+pub enum MdatStrategy {
+    /// Legacy strict sequential AVCC/HVCC NALU scan.
+    StrictSequential,
+    /// Streaming interleaved video (AVC/HEVC) + audio (ADTS/raw AAC/PCM) scan with resync.
+    #[default]
+    InterleavedAvScan,
+    /// Headerless `mdat` recovery when no explicit `mdat` box header is present.
+    MdatHeaderlessRecovery,
+}
+
+/// Forensic MACB timeline timestamp event classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum MacbEventKind {
+    /// Content modification (`M`).
+    Modified,
+    /// Last access (`A`).
+    Accessed,
+    /// Metadata / MFT entry change (`C`).
+    Changed,
+    /// Creation / birth (`B`).
+    Born,
+}
+
+/// Single event row in a forensic MACB timeline (SleuthKit `mactime`-compatible).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacbTimelineEntry {
+    /// Event timestamp in UTC.
+    pub timestamp: DateTime<Utc>,
+    /// 4-character MACB flags string (e.g. `"m.c."`, `"macb"`).
+    pub event_flags: String,
+    /// Active MACB event kinds sharing this timestamp on the candidate.
+    pub kinds: Vec<MacbEventKind>,
+    /// Logical file size in bytes.
+    pub size_bytes: u64,
+    /// Virtual path or filename label.
+    pub virtual_path: String,
+    /// Associated recovery candidate ID, if any.
+    pub candidate_id: Option<u64>,
+    /// Candidate kind/filesystem label.
+    pub kind_label: String,
+    /// Primary byte offset on the source.
+    pub offset: u64,
+}
+
+/// Time-windowed cluster of MACB timeline events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacbTimelineCluster {
+    /// Inclusive window start timestamp.
+    pub window_start: DateTime<Utc>,
+    /// Inclusive window end timestamp.
+    pub window_end: DateTime<Utc>,
+    /// Number of timeline events in this cluster.
+    pub event_count: usize,
+    /// Human-readable cluster summary.
+    pub summary: String,
+    /// Events belonging to this cluster.
+    pub entries: Vec<MacbTimelineEntry>,
+}
+
+/// Complete MACB forensic timeline report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacbTimelineReport {
+    /// Total MACB timeline entries generated.
+    pub total_events: usize,
+    /// Clustering window duration in seconds.
+    pub cluster_window_secs: i64,
+    /// Chronologically sorted timeline entries.
+    pub entries: Vec<MacbTimelineEntry>,
+    /// Time-windowed event clusters.
+    pub clusters: Vec<MacbTimelineCluster>,
+}
+
+/// Request parameters for streaming unallocated keyword/regex search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeywordSearchRequest {
+    /// Literal keywords or regular expression patterns to search for.
+    pub patterns: Vec<String>,
+    /// Interpret `patterns` as regular expressions (`regex::bytes::RegexSet`) when `true`.
+    pub is_regex: bool,
+    /// Perform ASCII/Unicode case-insensitive matching when `true`.
+    pub case_insensitive: bool,
+    /// Number of surrounding context bytes captured before/after each hit (clamped `<= 256`).
+    pub context_bytes: usize,
+    /// Maximum hits to return (clamped `<= 5000`).
+    pub max_hits: usize,
+}
+
+/// Single keyword/regex match discovered in unallocated or raw source bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeywordSearchHit {
+    /// Absolute byte offset where the match starts on the source.
+    pub offset: u64,
+    /// 0-based index into [`KeywordSearchRequest::patterns`].
+    pub pattern_index: usize,
+    /// Pattern string that matched.
+    pub pattern: String,
+    /// Lossy UTF-8 text of the matched byte slice.
+    pub matched_text: String,
+    /// Lossy UTF-8 preview including surrounding context bytes.
+    pub context_preview: String,
+    /// `true` when the match resides inside an unallocated [`crate::fs_meta::FreeExtentMap`] extent.
+    pub is_unallocated: bool,
+}
+
+/// Aggregate result returned by streaming unallocated keyword/regex search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeywordSearchReport {
+    /// Total source bytes scanned.
+    pub bytes_searched: u64,
+    /// Matched hits (bounded by `max_hits`).
+    pub hits: Vec<KeywordSearchHit>,
+    /// `true` if scanning stopped early after reaching `max_hits`.
+    pub truncated: bool,
+    /// `true` if aborted early via `CancellationToken`.
+    pub cancelled: bool,
+}
+
+/// Summary produced when filtering recovery candidates against an NSRL Bloom filter.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NsrlFilterReport {
+    /// Total candidates evaluated.
+    pub total_candidates: usize,
+    /// Candidates suppressed as known-good NSRL matches.
+    pub skipped_known_good: usize,
+    /// Candidates retained after filtering.
+    pub retained_candidates: usize,
+    /// Total payload bytes hashed during filtering.
+    pub bytes_hashed: u64,
+    /// Candidates bypassed because they exceeded `max_hash_bytes`.
+    pub skipped_oversize: usize,
+}
+
+/// Classification of a file change reported by `snapper status` / snapshot tree diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SnapperChangeKind {
+    /// File or directory created (`+`).
+    Created,
+    /// File or directory deleted (`-`).
+    Deleted,
+    /// File contents modified (`c`).
+    Modified,
+    /// Permissions or ownership metadata changed (`p`/`u`/`g`/`x`).
+    PermissionsChanged,
+    /// Filesystem node type changed (`t`).
+    TypeChanged,
+}
+
+/// Single diff entry between two Snapper snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapperDiffEntry {
+    /// Raw Snapper status flag string (e.g. `"+....."`, `"c..p.."`).
+    pub status_code: String,
+    /// Normalized change classification.
+    pub kind: SnapperChangeKind,
+    /// Path relative to the subvolume root.
+    pub rel_path: PathBuf,
+}
+
+/// Diff summary comparing two Snapper snapshots (`pre_id` vs `post_id`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapperDiffReport {
+    /// Snapper configuration name (e.g. `"root"`, `"home"`).
+    pub config_name: String,
+    /// Pre-change snapshot ID.
+    pub pre_id: u64,
+    /// Post-change snapshot ID.
+    pub post_id: u64,
+    /// Individual changed paths.
+    pub entries: Vec<SnapperDiffEntry>,
+    /// Total entries classified as [`SnapperChangeKind::Created`].
+    pub created_count: usize,
+    /// Total entries classified as [`SnapperChangeKind::Deleted`].
+    pub deleted_count: usize,
+    /// Total entries classified as [`SnapperChangeKind::Modified`].
+    pub modified_count: usize,
+}
+
+/// Outcome of previewing (`dry_run`) or executing a Snapper snapshot rollback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapperRollbackResult {
+    /// Snapper configuration name.
+    pub config_name: String,
+    /// Target snapshot ID to roll back to.
+    pub snapshot_id: u64,
+    /// `true` when no `snapper rollback` command was executed.
+    pub dry_run: bool,
+    /// Exact non-shell command preview (e.g. `"snapper -c root rollback 42"`).
+    pub command_preview: String,
+    /// `true` if the dry-run validation or rollback execution succeeded.
+    pub succeeded: bool,
+    /// Human-readable status or error detail.
+    pub detail: String,
+}
+
+/// External TOML-defined carving signature rule (`rules/data/carving_rules.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalCarvingRule {
+    /// Unique rule identifier.
+    pub id: String,
+    /// Display format name.
+    pub name: String,
+    /// Output extension without leading dot.
+    pub extension: String,
+    /// Media category for scan filtering.
+    pub category: MediaCategory,
+    /// Hex-encoded magic header bytes (`>= 2` bytes, not all zeroes).
+    pub header_hex: String,
+    /// Byte offset from start of file where `header_hex` appears (`<= 32_768`).
+    #[serde(default)]
+    pub header_offset: usize,
+    /// Optional hex-encoded footer signature.
+    #[serde(default)]
+    pub footer_hex: Option<String>,
+    /// Minimum valid carved payload size in bytes (`<= max_size`).
+    pub min_size: u64,
+    /// Maximum carved payload size in bytes.
+    pub max_size: u64,
+    /// Whether this rule is active.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Zeroizing wrapper for encryption passphrases and recovery keys that never logs,
+/// serializes, or prints the underlying secret in `Debug` (unconditionally writes `"[REDACTED]"`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretRecoveryKey(Zeroizing<String>);
+
+impl SecretRecoveryKey {
+    /// Wraps a raw secret passphrase or recovery key in a zeroizing buffer.
+    #[must_use]
+    pub fn new(raw: String) -> Self {
+        Self(Zeroizing::new(raw))
+    }
+
+    /// Exposes the underlying secret slice for in-RAM key derivation.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        self.0.as_str()
+    }
+
+    /// Returns `true` if the secret buffer is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Immediately zeroizes the underlying secret buffer in place.
+    pub fn clear(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl Zeroize for SecretRecoveryKey {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for SecretRecoveryKey {}
+
+impl Drop for SecretRecoveryKey {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl Default for SecretRecoveryKey {
+    fn default() -> Self {
+        Self(Zeroizing::new(String::new()))
+    }
+}
+
+impl fmt::Debug for SecretRecoveryKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+/// Encrypted container format supported for strictly read-only in-RAM unlock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EncryptedContainerKind {
+    /// Linux LUKS2 container (`LUKS\xba\xbe` v2).
+    Luks2,
+    /// Microsoft BitLocker volume (`-FVE-FS-`).
+    BitLocker,
+    /// Apple APFS FileVault (`NXSB` encrypted volume).
+    FileVault,
+}
+
+/// Credential supplied to unlock an encrypted volume strictly in RAM.
+///
+/// Intentionally does not implement `Serialize` or `Deserialize` and redacts all secret
+/// material in `Debug` output.
+#[derive(Clone, PartialEq, Eq)]
+pub enum UnlockCredential {
+    /// User passphrase / password (LUKS2, BitLocker password protector, FileVault).
+    Passphrase(SecretRecoveryKey),
+    /// 48-digit BitLocker recovery password or FileVault personal recovery key.
+    RecoveryPassword(SecretRecoveryKey),
+    /// Raw keyfile bytes held in zeroizing memory.
+    KeyfileBytes(Zeroizing<Vec<u8>>),
+}
+
+impl Zeroize for UnlockCredential {
+    fn zeroize(&mut self) {
+        match self {
+            Self::Passphrase(k) | Self::RecoveryPassword(k) => k.zeroize(),
+            Self::KeyfileBytes(b) => b.zeroize(),
+        }
+    }
+}
+
+impl ZeroizeOnDrop for UnlockCredential {}
+
+impl Drop for UnlockCredential {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl Default for UnlockCredential {
+    fn default() -> Self {
+        Self::Passphrase(SecretRecoveryKey::default())
+    }
+}
+
+impl fmt::Debug for UnlockCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Passphrase(_) => f.write_str("UnlockCredential::Passphrase([REDACTED])"),
+            Self::RecoveryPassword(_) => {
+                f.write_str("UnlockCredential::RecoveryPassword([REDACTED])")
+            }
+            Self::KeyfileBytes(bytes) => {
+                write!(
+                    f,
+                    "UnlockCredential::KeyfileBytes([REDACTED; {} bytes])",
+                    bytes.len()
+                )
+            }
+        }
+    }
+}
+
+/// Metadata describing an in-RAM unlocked encrypted volume (zero disk persistence).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnlockVolumeInfo {
+    /// Optional core session identifier assigned by `broomie-core`.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Container format (`Luks2`, `BitLocker`, `FileVault`).
+    pub container_kind: EncryptedContainerKind,
+    /// Cipher specification string (e.g. `"aes-xts-plain64"`).
+    pub cipher: String,
+    /// Effective volume encryption key length in bits.
+    pub key_bits: u16,
+    /// Sector size in bytes.
+    pub sector_size: u32,
+    /// Logical unlocked plaintext volume size in bytes.
+    pub volume_size_bytes: u64,
+    /// Volume UUID if present in container metadata.
+    pub volume_uuid: Option<String>,
+    /// Optional volume label.
+    pub label: Option<String>,
+    /// Always `true`: unlocked virtual volumes strictly enforce read-only access.
+    pub read_only: bool,
+    /// Non-fatal warnings or notes discovered during header parsing.
+    pub warnings: Vec<String>,
+}
+
+/// Supported software RAID geometry levels for read-only Virtual RAID assembly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VirtualRaidLevel {
+    /// Striped RAID-0 (no redundancy).
+    Raid0,
+    /// Mirrored RAID-1 (automatic fallback to healthy member).
+    Raid1,
+    /// Single-parity distributed RAID-5 (XOR, 1-disk degraded reconstruction).
+    Raid5,
+    /// Dual-parity distributed RAID-6 (P XOR + Q GF(2^8) Reed-Solomon, 2-disk reconstruction).
+    Raid6,
+    /// Striped mirrors RAID-10 (`near`/`far` copies).
+    Raid10,
+}
+
+/// Parity / copy rotation layout for Virtual RAID-5, RAID-6, and RAID-10 arrays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+pub enum VirtualRaidLayout {
+    /// Standard Linux `mdadm` default left-symmetric parity rotation.
+    #[default]
+    LeftSymmetric,
+    /// Left-asymmetric parity rotation.
+    LeftAsymmetric,
+    /// Right-symmetric parity rotation.
+    RightSymmetric,
+    /// Right-asymmetric parity rotation.
+    RightAsymmetric,
+    /// RAID-10 near copy layout.
+    Raid10Near,
+    /// RAID-10 far copy layout.
+    Raid10Far,
+}
+
+/// Specification of a single member disk/image slot in a Virtual RAID array.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualRaidMemberSpec {
+    /// 0-based disk slot ordinal within the array.
+    pub slot_index: usize,
+    /// Path to member disk/image, or `None` for a missing/failed disk.
+    pub path: Option<PathBuf>,
+    /// Byte offset where array data begins on this member (e.g. `mdadm` `data_offset`).
+    #[serde(default)]
+    pub data_offset_bytes: u64,
+    /// Optional explicit usable length in bytes on this member.
+    #[serde(default)]
+    pub member_size_bytes: Option<u64>,
+}
+
+/// Configuration for assembling a strictly read-only Virtual Software RAID / NAS array.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualRaidConfig {
+    /// RAID level (`Raid0`, `Raid1`, `Raid5`, `Raid6`, `Raid10`).
+    pub level: VirtualRaidLevel,
+    /// Parity / copy rotation layout.
+    #[serde(default)]
+    pub layout: VirtualRaidLayout,
+    /// Stripe chunk/unit size in bytes (e.g. `64 KiB` or `512 KiB`).
+    pub chunk_size_bytes: u64,
+    /// Logical sector size in bytes (typically `512` or `4096`).
+    pub sector_size: u32,
+    /// Ordered member disk specifications (including missing `None` slots).
+    pub members: Vec<VirtualRaidMemberSpec>,
+    /// Number of copies per stripe for RAID-10 (default `2`).
+    #[serde(default = "default_raid10_copies")]
+    pub raid10_copies: u32,
+    /// Optional explicit logical array size cap in bytes.
+    #[serde(default)]
+    pub array_size_bytes: Option<u64>,
+}
+
+const fn default_raid10_copies() -> u32 {
+    2
+}
+
+/// Diagnostic inspection summary for an assembled Virtual Software RAID / NAS array.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualRaidInspection {
+    /// Detected or configured RAID level.
+    pub level: VirtualRaidLevel,
+    /// Active parity / copy rotation layout.
+    pub layout: VirtualRaidLayout,
+    /// Stripe chunk size in bytes.
+    pub chunk_size_bytes: u64,
+    /// Total member slots in the array.
+    pub total_members: usize,
+    /// Number of present/readable member disks.
+    pub present_members: usize,
+    /// 0-based slot indices of missing/failed disks.
+    pub missing_member_slots: Vec<usize>,
+    /// `true` when at least one member disk is missing.
+    pub degraded: bool,
+    /// `true` when the array has enough healthy disks to reconstruct all logical sectors.
+    pub reconstructable: bool,
+    /// Logical reconstructed array size in bytes.
+    pub logical_size_bytes: u64,
+    /// Parsed `mdadm` v1.2 array UUID, if detected.
+    pub mdadm_uuid: Option<String>,
+    /// Parsed `mdadm` v1.2 array name, if detected.
+    pub mdadm_name: Option<String>,
+    /// `true` if Synology SHR heterogeneous slice bands are active.
+    pub is_synology_shr: bool,
+    /// Number of Synology SHR slice bands composed.
+    pub shr_bands_count: usize,
+    /// Non-fatal geometry or degradation warnings.
+    pub warnings: Vec<String>,
+}
+
+/// Options controlling reference-free ACR camera video stitching.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AcrStitchOptions {
+    /// When `true`, scans and plans stitched streams without writing output files.
+    pub dry_run: bool,
+    /// Include low-resolution video (`LRV`) proxy streams alongside primary high-res streams.
+    pub include_lrv_proxy: bool,
+    /// Allow writing to destinations whose backing drive provenance is `Unknown`.
+    pub allow_unknown_destination: bool,
+    /// Maximum byte gap allowed when chaining non-contiguous GOP clusters.
+    pub max_gap_bytes: u64,
+    /// Minimum consecutive valid video frames required to accept a GOP cluster.
+    pub min_gop_frames: usize,
+    /// Fallback frame rate (FPS) when bitstream timing parameters omit VUI frame rate.
+    pub default_fps: u32,
+}
+
+impl Default for AcrStitchOptions {
+    fn default() -> Self {
+        Self {
+            dry_run: false,
+            include_lrv_proxy: false,
+            allow_unknown_destination: false,
+            max_gap_bytes: 16 * 1024 * 1024,
+            min_gop_frames: 2,
+            default_fps: 30,
+        }
+    }
+}
+
+/// Outcome report returned by reference-free ACR camera video stitching.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcrStitchReport {
+    /// Read-only source device or `.img` path scanned.
+    pub source_path: PathBuf,
+    /// Validated output directory.
+    pub output_dir: PathBuf,
+    /// Stitched `.mp4` files written (or planned in `dry_run`).
+    pub output_files: Vec<PathBuf>,
+    /// Total video frames stitched across output streams.
+    pub video_frames_stitched: usize,
+    /// Total audio frames stitched across output streams.
+    pub audio_frames_stitched: usize,
+    /// Count of GoPro `GPMF` / DJI `djmd` telemetry packets detected.
+    pub telemetry_packets_found: usize,
+    /// Number of non-contiguous GOP clusters linked.
+    pub gop_clusters_linked: usize,
+    /// Number of low-resolution `LRV` proxy streams separated/skipped.
+    pub lrv_proxies_skipped: usize,
+    /// Total bytes written (or planned in `dry_run`).
+    pub bytes_written: u64,
+    /// `true` if executed in dry-run preview mode.
+    pub dry_run: bool,
+    /// Informational notes about stream reconstruction or fallbacks.
+    pub notes: Vec<String>,
+}
+
+/// Priority tier for Emergency Pre-Failure Evacuation when S.M.A.R.T. health degrades.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum EmergencyEvacuationPriority {
+    /// Priority 1: SSH/GPG keys (`~/.ssh`, `~/.gnupg`) and Git repositories with dirty/unpushed state.
+    CriticalKeysAndDirtyGit,
+    /// Priority 2: User documents, photos, Desktop, and password/note databases (`.kdbx`, `.sqlite`, `.env`).
+    PersonalDocumentsAndPhotos,
+    /// Priority 3: Optional `ddrescue -m` domain image fallback of remaining allocated data.
+    DiskImageFallback,
+}
+
+/// Alias matching [`EmergencyEvacuationPriority`] for concise ergonomic references.
+pub type EvacuationPriority = EmergencyEvacuationPriority;
+
+/// Single ranked asset discovered during Emergency Pre-Failure Evacuation planning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmergencyEvacuationItem {
+    /// Evacuation priority tier.
+    pub priority: EmergencyEvacuationPriority,
+    /// Source file or directory path on the failing volume (read strictly `O_RDONLY`).
+    pub source_path: PathBuf,
+    /// Relative destination path inside the evacuation target folder.
+    pub rel_dest_path: PathBuf,
+    /// Estimated byte size to copy.
+    pub size_bytes: u64,
+    /// Human-readable reason explaining why this item was prioritized.
+    pub reason: String,
+    /// Whether this item is selected for evacuation.
+    pub selected: bool,
+}
+
+/// Ranked evacuation plan produced strictly read-only for a degrading/failing drive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmergencyEvacuationPlan {
+    /// Device identifier that triggered the pre-failure evacuation.
+    pub device_id: String,
+    /// Source mountpoint or volume root scanned strictly read-only.
+    pub source_mount: PathBuf,
+    /// Proposed or validated destination root directory.
+    pub dest_dir: Option<PathBuf>,
+    /// Result of [`crate::check_destination`] against `dest_dir`, if provided.
+    pub destination_check: Option<DestinationCheck>,
+    /// Ranked evacuation items (critical keys/dirty git first, then documents/photos).
+    pub items: Vec<EmergencyEvacuationItem>,
+    /// Combined byte size of selected evacuation items.
+    pub total_bytes: u64,
+    /// Count of [`EmergencyEvacuationPriority::CriticalKeysAndDirtyGit`] items.
+    pub critical_count: usize,
+    /// Count of [`EmergencyEvacuationPriority::PersonalDocumentsAndPhotos`] items.
+    pub documents_count: usize,
+    /// Non-fatal warnings encountered while scanning `source_mount`.
+    pub warnings: Vec<String>,
+}
+
+/// Execution summary returned after running (or dry-running) an Emergency Pre-Failure Evacuation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmergencyEvacuationSummary {
+    /// Device identifier associated with the evacuation.
+    pub device_id: String,
+    /// Source mountpoint or volume root (strictly `0` bytes written to source).
+    pub source_mount: PathBuf,
+    /// Validated destination root directory on a separate physical drive.
+    pub dest_dir: PathBuf,
+    /// `true` when executed in dry-run preview mode without copying files.
+    pub dry_run: bool,
+    /// Number of files copied (or planned in `dry_run`).
+    pub files_copied: usize,
+    /// Number of files skipped (e.g. destination conflict or deselected).
+    pub files_skipped: usize,
+    /// Number of files that failed to copy.
+    pub files_failed: usize,
+    /// Total bytes written (or planned in `dry_run`).
+    pub bytes_copied: u64,
+    /// Per-item copy errors encountered.
+    pub errors: Vec<String>,
+    /// Optional `ddrescue -m` domain disk image fallback summary, if requested.
+    pub domain_image_summary: Option<DdrescueSummary>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ddrescue_options_default_and_serde_backcompat() {
+        let def = DdrescueOptions::default();
+        assert_eq!(def.thermal_pause_celsius, Some(55));
+        assert_eq!(def.thermal_resume_celsius, Some(48));
+        assert!(!def.use_allocated_domain_from_fs);
+        assert!(def.domain_mapfile_path.is_none());
+        assert!(def.fill_mode_marker.is_none());
+
+        let parsed: DdrescueOptions =
+            serde_json::from_str(r#"{"block_size":4096}"#).expect("deserialize legacy options");
+        assert_eq!(parsed.block_size, 4096);
+        assert_eq!(parsed.skip_size, 64 * 1024);
+        assert_eq!(parsed.thermal_pause_celsius, Some(55));
+        assert_eq!(parsed.thermal_resume_celsius, Some(48));
+    }
+
+    #[test]
+    fn ddrescue_progress_serde_backcompat() {
+        let legacy_json = r#"{
+            "phase": "Copy",
+            "pass": 1,
+            "bytes_rescued": 1024,
+            "bytes_non_tried": 2048,
+            "bytes_non_trimmed": 0,
+            "bytes_non_scraped": 0,
+            "bytes_bad": 0,
+            "total_bytes": 3072,
+            "current_offset": 1024
+        }"#;
+        let prog: DdrescueProgress =
+            serde_json::from_str(legacy_json).expect("deserialize legacy progress");
+        assert!(!prog.thermal_paused);
+        assert_eq!(prog.temperature_c, None);
+    }
+
+    #[test]
+    fn secret_recovery_key_redacts_debug_and_zeroizes() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<SecretRecoveryKey>();
+        assert_zeroize_on_drop::<UnlockCredential>();
+
+        let secret = "correct-horse-battery-staple-99";
+        let mut key = SecretRecoveryKey::new(secret.to_string());
+        assert_eq!(key.expose(), secret);
+        assert!(!key.is_empty());
+        assert_eq!(format!("{key:?}"), "[REDACTED]");
+
+        let cred_pw = UnlockCredential::Passphrase(key.clone());
+        let cred_rec = UnlockCredential::RecoveryPassword(key.clone());
+        let cred_kf = UnlockCredential::KeyfileBytes(Zeroizing::new(vec![0xAA, 0xBB, 0xCC]));
+        assert!(!format!("{cred_pw:?}").contains(secret));
+        assert!(!format!("{cred_rec:?}").contains(secret));
+        assert!(format!("{cred_pw:?}").contains("[REDACTED]"));
+        assert!(format!("{cred_rec:?}").contains("[REDACTED]"));
+        assert!(format!("{cred_kf:?}").contains("[REDACTED"));
+        assert!(!format!("{cred_kf:?}").contains("170"));
+
+        key.clear();
+        assert!(key.is_empty());
+    }
+
+    #[test]
+    fn acr_stitch_options_default_and_serde() {
+        let def = AcrStitchOptions::default();
+        assert!(!def.dry_run);
+        assert!(!def.include_lrv_proxy);
+        assert_eq!(def.default_fps, 30);
+        let parsed: AcrStitchOptions = serde_json::from_str(r#"{"dry_run":true}"#)
+            .expect("deserialize partial AcrStitchOptions");
+        assert!(parsed.dry_run);
+        assert_eq!(parsed.default_fps, 30);
+    }
 }

@@ -2933,11 +2933,13 @@ fn perf01_bm_false_positives_and_jump_skip_avoid_read_amplification() -> TestRes
         src.calls()
     );
 
-    // 2. Jump-skipping: a 6 MiB BMP at offset 0 inside an 8 MiB area must skip the
-    //    jumped-over middle 5 MiB directly instead of reading 1 MiB at a time.
-    let jump_total = 8 * 1024 * 1024usize;
+    // 2. Jump-skipping: a 30 MiB BMP at offset 0 inside a 40 MiB area must skip the
+    //    jumped-over middle payload directly instead of reading every 8 MiB window.
+    //    (Window 0 [0..8 MiB) + at most 1 speculative double-buffered prefetch [8..16 MiB)
+    //     + tail [30..40 MiB) <= 27 MiB, skipping >= 13 MiB of the 30 MiB payload.)
+    let jump_total = 40 * 1024 * 1024usize;
     let mut jump_disk = vec![0u8; jump_total];
-    let bmp_len = 6 * 1024 * 1024u32;
+    let bmp_len = 30 * 1024 * 1024u32;
     jump_disk[0..2].copy_from_slice(b"BM");
     jump_disk[2..6].copy_from_slice(&bmp_len.to_le_bytes());
     jump_disk[10..14].copy_from_slice(&54u32.to_le_bytes());
@@ -2961,10 +2963,9 @@ fn perf01_bm_false_positives_and_jump_skip_avoid_read_amplification() -> TestRes
     assert_eq!(jump_out.candidates.len(), 1);
     assert_eq!(jump_out.candidates[0].size_bytes, u64::from(bmp_len));
     assert_eq!(jump_out.bytes_scanned, jump_total as u64);
-    // Only window [0..1 MiB) and windows [6 MiB..8 MiB) = ~3 MiB should be read!
     assert!(
-        jump_src.total_bytes_read() <= 3 * 1024 * 1024 + 64 * 1024,
-        "expected jump_to to skip reading 5 MiB payload, actually read {} bytes",
+        jump_src.total_bytes_read() <= 27 * 1024 * 1024,
+        "expected jump_to to skip reading middle payload, actually read {} bytes",
         jump_src.total_bytes_read()
     );
 

@@ -1210,10 +1210,13 @@ pub fn risk_badge(theme: &BroomieTheme, risk: RiskLevel) -> El {
 /// Renders an active-process count warning pill (`Active (N PID)` / `Đang chạy (N PID)`).
 pub fn active_pids_badge(theme: &BroomieTheme, lang: Language, count: usize, key: String) -> El {
     let k = &theme.kit;
-    let label = match lang {
-        Language::En => format!("{} ({count} PID)", tr(lang, "cleaner.badge.active_pids")),
-        Language::Vi => format!("{} ({count} PID)", tr(lang, "cleaner.badge.active_pids")),
-    };
+    let count_str = count.to_string();
+    let base = tr(lang, "cleaner.badge.active_pids");
+    let label = broomie_i18n::tr_fmt(
+        lang,
+        "gui.inspector.pid",
+        &[("0", base), ("count", &count_str)],
+    );
     status_pill(
         theme,
         label,
@@ -1279,10 +1282,7 @@ pub fn copyable_command_box_localized<S: 'static>(
     let k = &theme.kit;
     let cmd_owned = command.to_string();
     let toast_owned = toast_msg.to_string();
-    let copy_label = match lang {
-        Language::En => "Copy",
-        Language::Vi => "Sao chép",
-    };
+    let copy_label = tr(lang, "key.copy");
     row()
         .key(key.to_string())
         .w_full()
@@ -1943,7 +1943,7 @@ mod tests {
             );
         }
 
-        // 4. Separate Apps & Startup and Optimize sidebar hubs (no redundant hub-section-tabs)
+        // 4. Apps & Startup and Optimize live under the unified System hub (`hub-section-tabs`)
         {
             let state = build_standalone_preview_state("apps");
             let theme = BroomieTheme::resolve(state.config.theme, true);
@@ -1951,7 +1951,7 @@ mod tests {
             rt.frame(0.0);
             rt.frame(0.05);
 
-            assert!(rt.find("hub-section-tabs").is_none());
+            assert!(rt.find("hub-section-tabs").is_some());
             assert_tab_bar_highlight(
                 &rt.elements(),
                 "apps-subview-tabs",
@@ -1969,9 +1969,9 @@ mod tests {
                 &theme,
             );
 
-            click_key(&mut rt, "nav-optimize");
+            click_key(&mut rt, "hub-section-tabs-tab-1");
             assert_eq!(rt.state.section, GuiSection::Optimize);
-            assert!(rt.find("hub-section-tabs").is_none());
+            assert!(rt.find("hub-section-tabs").is_some());
             click_key(&mut rt, "opt-subview-tabs-tab-1");
             assert_eq!(rt.state.optimize_subview, OptimizeSubView::ALL[1]);
             assert_tab_bar_highlight(

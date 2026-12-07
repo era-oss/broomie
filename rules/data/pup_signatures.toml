@@ -1,0 +1,228 @@
+# Local Offline Adware / PUP / Dropper Signature Catalog
+# Embedded dataset (< 2 MB); zero startup network calls, zero kernel hooks.
+# User overrides can be placed at ~/.config/broomie/data/pup_signatures.toml
+
+[[signature]]
+id = "pup-genieo-adware"
+name = "Genieo / InstallMac Adware"
+category = "adware"
+severity = "high"
+reason = "Known macOS browser hijacker and search-redirect adware bundle."
+recommended_action = "Quarantine persistence plist and supporting files, then review browser search settings."
+sha256 = []
+filename_patterns = ["com.genieo.*", "genieoinstaller*", "installmac*"]
+bundle_ids = ["com.genieo.engine", "com.genieoinnovation.Installer"]
+extension_ids = []
+content_patterns = ["genieo.com/"]
+
+[[signature]]
+id = "pup-mackeeper-zeobit"
+name = "MacKeeper / Zeobit Bundler"
+category = "pup"
+severity = "medium"
+reason = "Aggressive scareware utility often bundled via third-party installers."
+recommended_action = "Quarantine unwanted helper binaries or uninstall using vendor tool."
+sha256 = []
+filename_patterns = ["com.zeobit.MacKeeper*", "com.mackeeper.*"]
+bundle_ids = ["com.zeobit.MacKeeper", "com.mackeeper.MacKeeper"]
+extension_ids = []
+content_patterns = []
+
+[[signature]]
+id = "pup-vsearch-adware"
+name = "VSearch Adware Agent"
+category = "adware"
+severity = "high"
+reason = "Known ad-injection LaunchAgent/LaunchDaemon family."
+recommended_action = "Quarantine persistence artifact and audit browser extensions."
+sha256 = []
+filename_patterns = ["com.vsearch.*", "vsearch*"]
+bundle_ids = ["com.vsearch.agent", "com.vsearch.daemon", "com.vsearch.helper"]
+extension_ids = []
+content_patterns = []
+
+[[signature]]
+id = "pup-pirrit-adware"
+name = "OSX.Pirrit Adware"
+category = "adware"
+severity = "critical"
+reason = "Persistent adware dropper targeting macOS browsers and local proxy settings."
+recommended_action = "Quarantine binary and inspect LaunchAgents and proxy configuration."
+sha256 = []
+filename_patterns = ["*pirrit*"]
+bundle_ids = ["com.pirrit.desktop"]
+extension_ids = []
+content_patterns = []
+
+[[signature]]
+id = "pup-shlayer-dropper"
+name = "Shlayer Fake Flash Dropper"
+category = "dropper"
+severity = "critical"
+reason = "Fake Flash/Player installer shell script dropper pattern."
+recommended_action = "Quarantine immediately; do not execute."
+sha256 = []
+filename_patterns = [
+  "adobe_flash_player*.dmg",
+  "flashplayer_installer*.sh",
+  "*shlayer*",
+]
+bundle_ids = []
+extension_ids = []
+content_patterns = ["base64 -D | sh", "base64 --decode | sh", "/shlayer"]
+
+[[signature]]
+id = "pup-searchbaron-hijacker"
+name = "SearchBaron / SearchMarquis Hijacker"
+category = "adware"
+severity = "high"
+reason = "Browser homepage and default search hijacker artifact."
+recommended_action = "Quarantine persistence agent and check browser profiles/policies."
+sha256 = []
+filename_patterns = ["*searchbaron*", "*searchmarquis*", "*searchmine*"]
+bundle_ids = ["com.searchbaron.agent", "com.searchmarquis.helper"]
+extension_ids = []
+content_patterns = ["searchbaron", "searchmarquis"]
+
+[[signature]]
+id = "pup-conduit-toolbar"
+name = "Conduit / Trovi Search Hijacker"
+category = "adware"
+severity = "medium"
+reason = "Unwanted search toolbar and browser redirector."
+recommended_action = "Quarantine files and remove associated browser extension."
+sha256 = []
+filename_patterns = ["*conduit*", "*trovi*"]
+bundle_ids = ["com.conduit.cttoolbar"]
+extension_ids = []
+content_patterns = ["search.conduit.com", "trovi.com/?gd="]
+
+[[signature]]
+id = "pup-spigot-toolbar"
+name = "Spigot Search & Toolbar"
+category = "pup"
+severity = "medium"
+reason = "Browser adware extension and search redirector."
+recommended_action = "Remove browser extension and quarantine supporting agent."
+sha256 = []
+filename_patterns = ["*spigot*"]
+bundle_ids = ["com.spigot.ApplicationManager"]
+extension_ids = ["bfgjjajbaofffpmpfjofnennbbofbfkg"]
+content_patterns = []
+
+[[signature]]
+id = "pup-opencandy-bundler"
+name = "OpenCandy / InstallCore Bundler"
+category = "pup"
+severity = "medium"
+reason = "Ad-supported software wrapper known for bundling unwanted offers."
+recommended_action = "Quarantine installer stub from Downloads."
+sha256 = []
+filename_patterns = ["*opencandy*", "*installcore*", "*bundlore*"]
+bundle_ids = []
+extension_ids = []
+content_patterns = []
+
+[[signature]]
+id = "pup-mindspark-myway"
+name = "Mindspark / MyWay Ask Toolbar"
+category = "pup"
+severity = "medium"
+reason = "Ad-supported browser extension family that alters new-tab and search behavior."
+recommended_action = "Remove browser extension and clear residual extension files."
+sha256 = []
+filename_patterns = ["*mindspark*", "*myway*", "*asktoolbar*"]
+bundle_ids = []
+extension_ids = ["aaaalaphfmkbdcncjhbhcjkjnbebkfdi"]
+content_patterns = []
+
+[[signature]]
+id = "pup-babylon-hijacker"
+name = "Babylon Toolbar / Redirector"
+category = "pup"
+severity = "medium"
+reason = "Legacy PUP toolbar and browser homepage hijacker."
+recommended_action = "Quarantine residual installer or extension files."
+sha256 = []
+filename_patterns = ["*babylon*toolbar*", "*babylon*installer*"]
+bundle_ids = []
+extension_ids = []
+content_patterns = []
+
+[[signature]]
+id = "pup-sweetim-adware"
+name = "SweetIM / SweetPacks PUP"
+category = "pup"
+severity = "medium"
+reason = "Bundled browser add-on and adware updater."
+recommended_action = "Quarantine installer and remove browser add-on."
+sha256 = []
+filename_patterns = ["*sweetim*", "*sweetpacks*"]
+bundle_ids = []
+extension_ids = []
+content_patterns = []
+
+[[signature]]
+id = "pup-relevantknowledge"
+name = "RelevantKnowledge / PremierOpinion"
+category = "pup"
+severity = "high"
+reason = "Bundled telemetry and traffic-monitoring spyware/PUP."
+recommended_action = "Quarantine binary and verify startup persistence entries."
+sha256 = []
+filename_patterns = ["*relevantknowledge*", "*premieropinion*", "rlvknlg*"]
+bundle_ids = []
+extension_ids = []
+content_patterns = []
+
+[[signature]]
+id = "pup-pokki-startmenu"
+name = "Pokki / HostAppService PUP"
+category = "pup"
+severity = "low"
+reason = "OEM-bundled ad-supported app launcher and background service."
+recommended_action = "Quarantine or uninstall if unused."
+sha256 = []
+filename_patterns = ["*pokki*", "hostappservice*"]
+bundle_ids = []
+extension_ids = []
+content_patterns = []
+
+[[signature]]
+id = "pup-crossrider-adware"
+name = "Crossrider Adware Framework"
+category = "adware"
+severity = "high"
+reason = "Ad-injection extension framework used by multiple browser hijackers."
+recommended_action = "Quarantine artifact and remove extension from browser profile."
+sha256 = []
+filename_patterns = ["*crossrider*"]
+bundle_ids = []
+extension_ids = []
+content_patterns = ["crossrider.com"]
+
+[[signature]]
+id = "pup-adload-persistence"
+name = "OSX.Adload Persistence Pattern"
+category = "adware"
+severity = "critical"
+reason = "Known macOS adware/proxy-hijacker persistence signature."
+recommended_action = "Quarantine LaunchAgent and verify system proxy settings."
+sha256 = []
+filename_patterns = ["*adload*", "*.searchhelper*"]
+bundle_ids = ["com.adload.agent"]
+extension_ids = []
+content_patterns = []
+
+[[signature]]
+id = "pup-eicar-test-hash"
+name = "EICAR Standard Anti-Malware Test File"
+category = "dropper"
+severity = "high"
+reason = "Standard harmless EICAR test string SHA-256 signature for offline scanner verification."
+recommended_action = "Harmless test signature; quarantine or delete test fixture when done."
+sha256 = ["275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f"]
+filename_patterns = ["eicar.com*"]
+bundle_ids = []
+extension_ids = []
+content_patterns = []

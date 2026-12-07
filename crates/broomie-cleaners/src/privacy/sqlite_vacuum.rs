@@ -42,32 +42,29 @@ const VACUUM_GROUPS: &[VacuumTargetGroup<'_>] = &[
         ],
     },
     VacuumTargetGroup {
-        label: "Chrome/Chromium SQLite Database",
-        process_names: &[
-            "chrome",
-            "google-chrome",
-            "chrome.exe",
-            "Google Chrome",
-            "chromium",
-            "chromium-browser",
-            "chromium.exe",
-            "Chromium",
-            "brave",
-            "brave-browser",
-            "brave.exe",
-            "Brave Browser",
-        ],
+        label: "Google Chrome SQLite Database",
+        process_names: &["chrome", "google-chrome", "chrome.exe", "Google Chrome"],
         templates: &[
             "$XDG_CONFIG_HOME/google-chrome/*/History",
             "$XDG_CONFIG_HOME/google-chrome/*/Cookies",
             "$XDG_CONFIG_HOME/google-chrome/*/Favicons",
-            "$XDG_CONFIG_HOME/chromium/*/History",
-            "$XDG_CONFIG_HOME/BraveSoftware/Brave-Browser/*/History",
             "~/Library/Application Support/Google/Chrome/*/History",
             "~/Library/Application Support/Google/Chrome/*/Favicons",
-            "~/Library/Application Support/BraveSoftware/Brave-Browser/*/History",
             "%LOCALAPPDATA%/Google/Chrome/User Data/*/History",
             "%LOCALAPPDATA%/Google/Chrome/User Data/*/Favicons",
+        ],
+    },
+    VacuumTargetGroup {
+        label: "Chromium SQLite Database",
+        process_names: &["chromium", "chromium-browser", "chromium.exe", "Chromium"],
+        templates: &["$XDG_CONFIG_HOME/chromium/*/History"],
+    },
+    VacuumTargetGroup {
+        label: "Brave Browser SQLite Database",
+        process_names: &["brave", "brave-browser", "brave.exe", "Brave Browser"],
+        templates: &[
+            "$XDG_CONFIG_HOME/BraveSoftware/Brave-Browser/*/History",
+            "~/Library/Application Support/BraveSoftware/Brave-Browser/*/History",
             "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/*/History",
         ],
     },
@@ -80,19 +77,98 @@ const VACUUM_GROUPS: &[VacuumTargetGroup<'_>] = &[
             "%APPDATA%/Code/User/globalStorage/state.vscdb",
         ],
     },
+    VacuumTargetGroup {
+        label: "Safari SQLite Database",
+        process_names: &[
+            "Safari",
+            "com.apple.WebKit.WebContent",
+            "com.apple.WebKit.Networking",
+        ],
+        templates: &[
+            "~/Library/Safari/History.db",
+            "~/Library/Containers/com.apple.Safari/Data/Library/Safari/History.db",
+            "~/Library/Safari/Databases/*.db",
+            "~/Library/Safari/Databases/*/*.db",
+            "~/Library/Containers/com.apple.Safari/Data/Library/Safari/Databases/*.db",
+            "~/Library/Containers/com.apple.Safari/Data/Library/Safari/Databases/*/*.db",
+            "~/Library/Safari/LocalStorage/*.localstorage",
+            "~/Library/Containers/com.apple.Safari/Data/Library/Safari/LocalStorage/*.localstorage",
+            "~/Library/WebKit/com.apple.Safari/WebsiteData/IndexedDB/*/*.sqlite3",
+            "~/Library/WebKit/com.apple.Safari/WebsiteData/Default/*/IndexedDB/*/*.sqlite3",
+            "~/Library/Containers/com.apple.Safari/Data/Library/WebKit/WebsiteData/IndexedDB/*/*.sqlite3",
+            "~/Library/Containers/com.apple.Safari/Data/Library/WebKit/WebsiteData/Default/*/IndexedDB/*/*.sqlite3",
+            "~/Library/Containers/com.apple.Safari/Data/Library/WebKit/com.apple.Safari/WebsiteData/IndexedDB/*/*.sqlite3",
+        ],
+    },
 ];
 
 /// Active-process-guarded SQLite `VACUUM` cleaner for Firefox, Chrome, and VS Code databases.
 pub struct SqliteVacuumCleaner;
 
+pub(crate) fn verify_sqlite_path_and_sidecars_safe(path: &Path) -> Result<(), CleanerError> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if crate::fs_util::is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+        return Err(CleanerError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing SQLite operation on symlink or non-regular file: {}",
+                path.display()
+            ),
+        )));
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar_os = path.as_os_str().to_os_string();
+        sidecar_os.push(suffix);
+        let sidecar = Path::new(&sidecar_os);
+        match std::fs::symlink_metadata(sidecar) {
+            Ok(smeta) => {
+                if crate::fs_util::is_symlink_or_reparse_point(&smeta) || !smeta.is_file() {
+                    return Err(CleanerError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing SQLite operation with symlink or non-regular sidecar: {}",
+                            sidecar.display()
+                        ),
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(CleanerError::Io(err)),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn query_sqlite_reclaimable_bytes(path: &Path) -> Option<u64> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    conn.busy_timeout(Duration::from_millis(200)).ok()?;
+    let freelist_count: i64 = conn
+        .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+        .ok()?;
+    let page_size: i64 = conn
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .ok()?;
+    if freelist_count <= 0 || page_size <= 0 {
+        return Some(0);
+    }
+    Some((freelist_count as u64).saturating_mul(page_size as u64))
+}
+
 pub(crate) fn db_and_wal_size(path: &Path) -> std::io::Result<u64> {
     let mut total = std::fs::symlink_metadata(path)?.len();
-    let mut wal_os = path.as_os_str().to_os_string();
-    wal_os.push("-wal");
-    if let Ok(wal_meta) = std::fs::symlink_metadata(Path::new(&wal_os))
-        && !wal_meta.file_type().is_symlink()
-    {
-        total = total.saturating_add(wal_meta.len());
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar_os = path.as_os_str().to_os_string();
+        sidecar_os.push(suffix);
+        if let Ok(smeta) = std::fs::symlink_metadata(Path::new(&sidecar_os))
+            && !crate::fs_util::is_symlink_or_reparse_point(&smeta)
+            && smeta.is_file()
+        {
+            total = total.saturating_add(smeta.len());
+        }
     }
     Ok(total)
 }
@@ -114,16 +190,7 @@ pub(crate) fn checkpoint_and_vacuum(conn: &Connection, path: &Path) -> Result<()
 
 /// Compacts a SQLite database in place using `VACUUM` and returns reclaimed bytes.
 pub fn execute_sqlite_vacuum(path: &Path) -> Result<u64, CleanerError> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(CleanerError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "refusing to vacuum symlink or non-regular file: {}",
-                path.display()
-            ),
-        )));
-    }
+    verify_sqlite_path_and_sidecars_safe(path)?;
     if !crate::dev::agent_storage::is_valid_sqlite_file(path) {
         return Err(CleanerError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -198,21 +265,51 @@ impl CleanerModule for SqliteVacuumCleaner {
                     let Some(expanded) = paths.expand_template(template) else {
                         continue;
                     };
-                    for path in expand_glob_path_with_cancel(&expanded, &cancel_bg)? {
+                    let matched = match expand_glob_path_with_cancel(&expanded, &cancel_bg) {
+                        Ok(paths) => paths,
+                        Err(CleanerError::Io(e))
+                            if e.kind() == std::io::ErrorKind::PermissionDenied =>
+                        {
+                            tracing::debug!(
+                                path = %expanded.display(),
+                                "skipping SQLite vacuum path without permission (e.g. missing macOS FDA)"
+                            );
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    for path in matched {
                         if cancel_bg.is_cancelled() {
                             return Err(CleanerError::Cancelled);
                         }
                         let Ok(meta) = std::fs::symlink_metadata(&path) else {
                             continue;
                         };
-                        if meta.file_type().is_symlink()
+                        if crate::fs_util::is_symlink_or_reparse_point(&meta)
                             || !meta.is_file()
                             || !seen.insert(path.clone())
                             || is_excluded(&path, &excludes)
                         {
                             continue;
                         }
-                        let size_bytes = meta.len();
+                        if verify_sqlite_path_and_sidecars_safe(&path).is_err() {
+                            continue;
+                        }
+                        if let Err(err) = std::fs::File::open(&path) {
+                            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                                tracing::debug!(
+                                    path = %path.display(),
+                                    "skipping unreadable SQLite DB (missing FDA/permissions)"
+                                );
+                            }
+                            continue;
+                        }
+                        if !crate::dev::agent_storage::is_valid_sqlite_file(&path) {
+                            continue;
+                        }
+                        let Some(size_bytes) = query_sqlite_reclaimable_bytes(&path) else {
+                            continue;
+                        };
                         if size_bytes == 0 {
                             continue;
                         }
@@ -272,5 +369,97 @@ impl CleanerModule for SqliteVacuumCleaner {
         }
 
         Ok(items)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use broomie_platform::{MockProcessBackend, OsKind, PrivilegeLevel, StandardPaths};
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn safari_sqlite_vacuum_discovers_history_databases_and_skips_permission_denied() {
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path();
+        let paths = StandardPaths::for_home(home.to_path_buf());
+        let cancel = CancellationToken::new();
+
+        let safari_history = home.join("Library/Safari/History.db");
+        let safari_db = home.join("Library/Safari/Databases/https_github.com_0/0001.db");
+        let safari_idb = home.join(
+            "Library/Containers/com.apple.Safari/Data/Library/WebKit/WebsiteData/Default/abc/IndexedDB/v1/IndexedDB.sqlite3",
+        );
+        for p in [&safari_history, &safari_db, &safari_idb] {
+            std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            let conn = Connection::open(p).expect("open sqlite");
+            conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT);")
+                .expect("create table");
+            for i in 0..100 {
+                conn.execute(
+                    "INSERT INTO t (x) VALUES (?1)",
+                    [format!("row-{i}-{}", "x".repeat(128))],
+                )
+                .expect("insert seed");
+            }
+            conn.execute("DELETE FROM t WHERE id > 1", [])
+                .expect("free pages");
+        }
+
+        // Unreadable sandboxed History.db simulating missing FDA
+        let denied_db =
+            home.join("Library/Containers/com.apple.Safari/Data/Library/Safari/History.db");
+        std::fs::create_dir_all(denied_db.parent().expect("parent")).expect("mkdir denied");
+        std::fs::write(&denied_db, b"SQLite format 3\0padding").expect("write denied");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&denied_db, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 000");
+        }
+
+        let profile = PlatformProfile {
+            os: OsKind::MacOs {
+                version: "15.2".to_string(),
+            },
+            arch: "aarch64".to_string(),
+            hostname: "mac-test".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: Vec::new(),
+        };
+        let inspector = MockProcessBackend::default();
+        let ctx = ScanContext {
+            profile: &profile,
+            paths: &paths,
+            inspector: &inspector,
+            idle_days_threshold: 14,
+            excludes: &[],
+            whitelist_domains: &[],
+            scan_home_projects: false,
+            include_recent_projects: false,
+            progress_tx: None,
+        };
+
+        let items = SqliteVacuumCleaner
+            .scan(&ctx, &cancel)
+            .await
+            .expect("scan must succeed");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&denied_db, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 644");
+        }
+
+        assert!(items.iter().any(|i| i.path == safari_history));
+        assert!(items.iter().any(|i| i.path == safari_db));
+        assert!(items.iter().any(|i| i.path == safari_idb));
     }
 }

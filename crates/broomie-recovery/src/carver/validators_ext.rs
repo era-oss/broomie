@@ -1,10 +1,11 @@
 //! Extended structural validators for v0.6.0 carving formats (Documents, Graphics/RAW/CAD,
 //! Audio/Video, Archives/Disk/Dev/Crypto).
 
+use memchr::memmem;
 use tokio_util::sync::CancellationToken;
 
 use crate::carver::formats::FormatSpec;
-use crate::carver::validation::{CandidateEnd, ValidationOutcome};
+use crate::carver::validation::{BufferedReadAt, CandidateEnd, ValidationOutcome};
 use crate::io_engine::ReadAt;
 use crate::model::{MediaCategory, ValidationLevel};
 
@@ -89,7 +90,7 @@ pub(super) fn validate_rtf(
         match data[i] {
             b'\\' => {
                 // Skip escaped character (`\{`, `\}`, `\\`) or `\binN` binary run.
-                if data.get(i + 1..i + 5) == Some(b"bin") {
+                if data.get(i + 1..i + 4) == Some(b"bin") {
                     i += 4;
                     continue;
                 }
@@ -184,11 +185,9 @@ pub(super) fn validate_eml(
     let len = read_prefix_buf(reader, start_offset, initial, avail, 256 * 1024, scratch);
     let data = &scratch[..len];
 
-    let header_end = data
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
+    let header_end = memmem::find(data, b"\r\n\r\n")
         .map(|p| p + 4)
-        .or_else(|| data.windows(2).position(|w| w == b"\n\n").map(|p| p + 2));
+        .or_else(|| memmem::find(data, b"\n\n").map(|p| p + 2));
     let Some(hdr_end) = header_end else {
         return invalid(spec);
     };
@@ -318,7 +317,7 @@ pub(super) fn validate_postscript(
     }
     let len = read_prefix_buf(reader, start_offset, initial, avail, MAX_EXT_PROBE, scratch);
     let data = &scratch[..len];
-    if let Some(pos) = data.windows(5).position(|w| w == b"%%EOF") {
+    if let Some(pos) = memmem::find(data, b"%%EOF") {
         let mut end = pos + 5;
         if data.get(end) == Some(&b'\r') {
             end += 1;
@@ -501,8 +500,8 @@ pub(super) fn validate_svg(
         scratch,
     );
     let data = &scratch[..len];
-    if data.windows(4).any(|w| w == b"<svg")
-        && let Some(end_pos) = data.windows(6).position(|w| w == b"</svg>")
+    if memmem::find(data, b"<svg").is_some()
+        && let Some(end_pos) = memmem::find(data, b"</svg>")
     {
         return ok_outcome(
             (end_pos + 6) as u64,
@@ -605,7 +604,7 @@ pub(super) fn validate_exr(
 }
 
 pub(super) fn validate_jxl(
-    reader: &dyn ReadAt,
+    reader: &mut BufferedReadAt<'_, '_>,
     start_offset: u64,
     initial: &[u8],
     avail: u64,
@@ -652,7 +651,7 @@ pub(super) fn validate_jxl(
 }
 
 pub(super) fn validate_blend(
-    reader: &dyn ReadAt,
+    reader: &mut BufferedReadAt<'_, '_>,
     start_offset: u64,
     initial: &[u8],
     avail: u64,
@@ -736,10 +735,10 @@ pub(super) fn validate_stl(
         scratch,
     );
     let data = &scratch[..len];
-    if !data.windows(12).any(|w| w == b"facet normal") {
+    if memmem::find(data, b"facet normal").is_none() {
         return invalid(spec);
     }
-    if let Some(pos) = data.windows(8).position(|w| w == b"endsolid") {
+    if let Some(pos) = memmem::find(data, b"endsolid") {
         let mut end = pos + 8;
         while end < data.len() && data[end] != b'\n' && data[end] != 0 {
             end += 1;
@@ -788,7 +787,7 @@ pub(super) fn validate_fbx(
 // ---------------------------------------------------------------------------
 
 pub(super) fn validate_flac(
-    reader: &dyn ReadAt,
+    reader: &mut BufferedReadAt<'_, '_>,
     start_offset: u64,
     initial: &[u8],
     avail: u64,
@@ -841,7 +840,7 @@ pub(super) fn validate_flac(
         }
     }
 
-    let end = scan_bounded_payload_end(reader, start_offset, pos, avail);
+    let end = scan_bounded_payload_end_buf(reader, start_offset, pos, avail);
     ok_outcome(
         end,
         ValidationLevel::Validated,
@@ -852,7 +851,7 @@ pub(super) fn validate_flac(
 }
 
 pub(super) fn validate_mp3(
-    reader: &dyn ReadAt,
+    reader: &mut BufferedReadAt<'_, '_>,
     start_offset: u64,
     initial: &[u8],
     avail: u64,
@@ -954,7 +953,7 @@ fn mpeg_audio_frame_len(hdr: &[u8; 4]) -> Option<u64> {
 }
 
 pub(super) fn validate_aac(
-    reader: &dyn ReadAt,
+    reader: &mut BufferedReadAt<'_, '_>,
     start_offset: u64,
     avail: u64,
     spec: FormatSpec,
@@ -1027,7 +1026,7 @@ pub(super) fn validate_aiff(initial: &[u8], avail: u64, spec: FormatSpec) -> Val
 }
 
 pub(super) fn validate_midi(
-    reader: &dyn ReadAt,
+    reader: &mut BufferedReadAt<'_, '_>,
     start_offset: u64,
     initial: &[u8],
     avail: u64,
@@ -1116,8 +1115,10 @@ pub(super) fn validate_asf(
     let mut has_audio = false;
 
     let mut pos = 30usize;
-    while pos + 24 <= data.len() {
-        let obj_size = u64::from_le_bytes([
+    let mut objects_walked = 0usize;
+    while pos + 24 <= data.len() && objects_walked < 10_000 {
+        objects_walked += 1;
+        let obj_size_u64 = u64::from_le_bytes([
             data[pos + 16],
             data[pos + 17],
             data[pos + 18],
@@ -1126,8 +1127,17 @@ pub(super) fn validate_asf(
             data[pos + 21],
             data[pos + 22],
             data[pos + 23],
-        ]) as usize;
-        if obj_size < 24 || pos + obj_size > data.len() {
+        ]);
+        let Ok(obj_size) = usize::try_from(obj_size_u64) else {
+            break;
+        };
+        if obj_size < 24 {
+            break;
+        }
+        let Some(next_pos) = pos.checked_add(obj_size) else {
+            break;
+        };
+        if next_pos > data.len() {
             break;
         }
         if data[pos..pos + 16] == ASF_FILE_PROPS_GUID && obj_size >= 48 {
@@ -1149,7 +1159,7 @@ pub(super) fn validate_asf(
                 has_audio = true;
             }
         }
-        pos += obj_size;
+        pos = next_pos;
     }
 
     let total = file_size.unwrap_or(avail);
@@ -1167,7 +1177,7 @@ pub(super) fn validate_asf(
 }
 
 pub(super) fn validate_flv(
-    reader: &dyn ReadAt,
+    reader: &mut BufferedReadAt<'_, '_>,
     start_offset: u64,
     initial: &[u8],
     avail: u64,
@@ -1222,7 +1232,7 @@ pub(super) fn validate_flv(
 }
 
 pub(super) fn validate_mts(
-    reader: &dyn ReadAt,
+    reader: &mut BufferedReadAt<'_, '_>,
     start_offset: u64,
     avail: u64,
     spec: FormatSpec,
@@ -1257,7 +1267,7 @@ pub(super) fn validate_mts(
 // ---------------------------------------------------------------------------
 
 pub(super) fn validate_rar4(
-    reader: &dyn ReadAt,
+    reader: &mut BufferedReadAt<'_, '_>,
     start_offset: u64,
     initial: &[u8],
     avail: u64,
@@ -1310,7 +1320,7 @@ pub(super) fn validate_rar4(
 }
 
 pub(super) fn validate_rar5(
-    reader: &dyn ReadAt,
+    reader: &mut BufferedReadAt<'_, '_>,
     start_offset: u64,
     initial: &[u8],
     avail: u64,
@@ -1393,7 +1403,7 @@ fn read_rar5_vint(bytes: &[u8]) -> Option<(u64, usize)> {
 }
 
 pub(super) fn validate_zstd(
-    reader: &dyn ReadAt,
+    reader: &mut BufferedReadAt<'_, '_>,
     start_offset: u64,
     initial: &[u8],
     avail: u64,
@@ -1525,7 +1535,7 @@ pub(super) fn validate_bz2(
     let len = read_prefix_buf(reader, start_offset, initial, avail, MAX_EXT_PROBE, scratch);
     let data = &scratch[..len];
     let eos = [0x17, 0x72, 0x45, 0x38, 0x50, 0x90];
-    if let Some(pos) = data[10..].windows(6).position(|w| w == eos) {
+    if let Some(pos) = memmem::find(&data[10..], &eos) {
         let end = (10 + pos + 10).min(data.len()) as u64;
         return ok_outcome(
             end,
@@ -1539,7 +1549,7 @@ pub(super) fn validate_bz2(
 }
 
 pub(super) fn validate_lz4(
-    reader: &dyn ReadAt,
+    reader: &mut BufferedReadAt<'_, '_>,
     start_offset: u64,
     initial: &[u8],
     avail: u64,
@@ -1554,7 +1564,8 @@ pub(super) fn validate_lz4(
     }
     let has_csize = (flg & 0x08) != 0;
     let has_dict = (flg & 0x01) != 0;
-    let has_checksum = (flg & 0x04) != 0;
+    let has_content_checksum = (flg & 0x04) != 0;
+    let has_block_checksum = (flg & 0x10) != 0;
 
     let mut pos = 6u64;
     if has_csize {
@@ -1580,7 +1591,7 @@ pub(super) fn validate_lz4(
         let raw = u32::from_le_bytes(bhdr);
         pos += 4;
         if raw == 0 {
-            if has_checksum {
+            if has_content_checksum {
                 pos = pos.saturating_add(4);
                 if pos > avail {
                     return invalid(spec);
@@ -1595,10 +1606,11 @@ pub(super) fn validate_lz4(
             );
         }
         let bsize = u64::from(raw & 0x7FFF_FFFF);
-        if pos.saturating_add(bsize) > avail {
+        let step = bsize.saturating_add(if has_block_checksum { 4 } else { 0 });
+        if pos.saturating_add(step) > avail {
             return invalid(spec);
         }
-        pos += bsize;
+        pos = pos.saturating_add(step);
         blocks += 1;
     }
     invalid(spec)
@@ -1774,7 +1786,7 @@ pub(super) fn validate_qcow2(
 }
 
 pub(super) fn validate_elf(
-    reader: &dyn ReadAt,
+    reader: &mut BufferedReadAt<'_, '_>,
     start_offset: u64,
     initial: &[u8],
     avail: u64,
@@ -1885,7 +1897,7 @@ pub(super) fn validate_elf(
 }
 
 pub(super) fn validate_pe(
-    reader: &dyn ReadAt,
+    reader: &mut BufferedReadAt<'_, '_>,
     start_offset: u64,
     initial: &[u8],
     avail: u64,
@@ -1952,7 +1964,7 @@ pub(super) fn validate_pe(
 }
 
 pub(super) fn validate_macho(
-    reader: &dyn ReadAt,
+    reader: &mut BufferedReadAt<'_, '_>,
     start_offset: u64,
     initial: &[u8],
     avail: u64,
@@ -2083,7 +2095,7 @@ pub(super) fn validate_macho(
 }
 
 pub(super) fn validate_wasm(
-    reader: &dyn ReadAt,
+    reader: &mut BufferedReadAt<'_, '_>,
     start_offset: u64,
     initial: &[u8],
     avail: u64,
@@ -2152,28 +2164,25 @@ pub(super) fn validate_parquet(
     }
     let len = read_prefix_buf(reader, start_offset, initial, avail, MAX_EXT_PROBE, scratch);
     let data = &scratch[..len];
-    let mut i = 8usize;
-    while i + 4 <= data.len() {
-        if &data[i..i + 4] == b"PAR1" && i >= 8 {
-            let meta_len =
-                u32::from_le_bytes([data[i - 4], data[i - 3], data[i - 2], data[i - 1]]) as usize;
-            if meta_len > 0 && meta_len <= i - 8 {
-                return ok_outcome(
-                    (i + 4) as u64,
-                    ValidationLevel::Validated,
-                    spec.extension,
-                    spec.name,
-                    spec.category,
-                );
-            }
+    for rel_i in memmem::find_iter(&data[8..], b"PAR1") {
+        let i = 8 + rel_i;
+        let meta_len =
+            u32::from_le_bytes([data[i - 4], data[i - 3], data[i - 2], data[i - 1]]) as usize;
+        if meta_len > 0 && meta_len <= i - 8 {
+            return ok_outcome(
+                (i + 4) as u64,
+                ValidationLevel::Validated,
+                spec.extension,
+                spec.name,
+                spec.category,
+            );
         }
-        i += 1;
     }
     invalid(spec)
 }
 
 pub(super) fn validate_pcap(
-    reader: &dyn ReadAt,
+    reader: &mut BufferedReadAt<'_, '_>,
     start_offset: u64,
     initial: &[u8],
     avail: u64,
@@ -2240,7 +2249,7 @@ pub(super) fn validate_pcap(
 }
 
 pub(super) fn validate_pcapng(
-    reader: &dyn ReadAt,
+    reader: &mut BufferedReadAt<'_, '_>,
     start_offset: u64,
     initial: &[u8],
     avail: u64,
@@ -2363,6 +2372,44 @@ pub(super) fn validate_kdbx(
     )
 }
 
+fn scan_bounded_payload_end_buf(
+    reader: &mut BufferedReadAt<'_, '_>,
+    start_offset: u64,
+    payload_start: u64,
+    avail: u64,
+) -> u64 {
+    let limit = avail.min(MAX_EXT_PROBE);
+    if payload_start >= limit {
+        return payload_start.min(avail);
+    }
+    let mut pos = payload_start;
+    let mut buf = [0u8; 4096];
+    let mut zero_run = 0usize;
+    let mut last_nonzero = payload_start;
+    while pos < limit {
+        let step = usize::try_from((limit - pos).min(buf.len() as u64)).unwrap_or(buf.len());
+        let got = reader
+            .read_exact_or_eof(start_offset.saturating_add(pos), &mut buf[..step])
+            .unwrap_or(0);
+        if got == 0 {
+            break;
+        }
+        for (idx, &b) in buf[..got].iter().enumerate() {
+            if b == 0 {
+                zero_run += 1;
+                if zero_run >= 64 {
+                    return last_nonzero.max(payload_start);
+                }
+            } else {
+                zero_run = 0;
+                last_nonzero = pos.saturating_add(idx as u64).saturating_add(1);
+            }
+        }
+        pos = pos.saturating_add(got as u64);
+    }
+    last_nonzero.max(payload_start).min(avail)
+}
+
 /// Scans forward from `payload_start` up to `avail` (capped by `MAX_EXT_PROBE`), stopping at a
 /// 64-byte zero-padding boundary so formats without explicit EOF footers do not swallow subsequent
 /// files on a disk image.
@@ -2402,4 +2449,69 @@ fn scan_bounded_payload_end(
         pos = pos.saturating_add(got as u64);
     }
     last_nonzero.max(payload_start).min(avail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::carver::FormatId;
+    use crate::io_engine::MemorySource;
+    use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn rec16_validate_asf_huge_object_size_fails_without_overflow_or_loop() {
+        let spec = FormatSpec::for_id(FormatId::Asf);
+        let mut asf = vec![0u8; 64];
+        asf[0..16].copy_from_slice(&[
+            0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62,
+            0xCE, 0x6C,
+        ]);
+        // Craft header_size = 64 valid, first child object at 30 with obj_size = u64::MAX - 10.
+        asf[16..24].copy_from_slice(&64u64.to_le_bytes());
+        asf[30 + 16..30 + 24].copy_from_slice(&(u64::MAX - 10).to_le_bytes());
+        let reader = MemorySource::new(asf.clone());
+        let mut scratch = vec![0u8; 4096];
+        let out = validate_asf(&reader, 0, &asf, asf.len() as u64, spec, &mut scratch);
+        assert_eq!(out.end, CandidateEnd::Complete(64));
+    }
+
+    #[test]
+    fn rec25_validate_lz4_block_checksum_and_rtf_bin() {
+        let lz4_spec = FormatSpec::for_id(FormatId::Lz4);
+        // Magic 0x184D2204, FLG=0x50 (version 01 + B.Indep=0 + B.Checksum=0x10), BD=0x40, HC=0,
+        // Block1: size=5 (uncompressed/compressed), 5 bytes payload + 4-byte block checksum, EndMark=0.
+        let mut lz4 = Vec::new();
+        lz4.extend_from_slice(b"\x04\x22\x4D\x18");
+        lz4.push(0x50); // FLG: version=1, B.Checksum=1
+        lz4.push(0x40); // BD
+        lz4.push(0x00); // HC
+        lz4.extend_from_slice(&5u32.to_le_bytes());
+        lz4.extend_from_slice(b"hello");
+        lz4.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]); // 4-byte per-block checksum
+        lz4.extend_from_slice(&0u32.to_le_bytes()); // EndMark
+        let reader = MemorySource::new(lz4.clone());
+        let mut io_buf = vec![0u8; 4096];
+        let mut buffered = BufferedReadAt::new(&reader, 0, &lz4, &mut io_buf);
+        let res = validate_lz4(&mut buffered, 0, &lz4, lz4.len() as u64, lz4_spec);
+        assert_eq!(res.end, CandidateEnd::Complete(lz4.len() as u64));
+
+        // RTF with \bin followed by padding checks `\bin` parsing cleanly.
+        let rtf_spec = FormatSpec::for_id(FormatId::Rtf);
+        let mut rtf = Vec::from(br"{\rtf1\ansi\bin3 ");
+        // Append padding so end >= rtf_spec.min_size.
+        rtf.extend_from_slice(&vec![b'a'; 512]);
+        rtf.push(b'}');
+        let rtf_reader = MemorySource::new(rtf.clone());
+        let mut scratch = vec![0u8; 4096];
+        let rtf_res = validate_rtf(
+            &rtf_reader,
+            0,
+            &rtf,
+            rtf.len() as u64,
+            rtf_spec,
+            &mut scratch,
+            &CancellationToken::new(),
+        );
+        assert_eq!(rtf_res.end, CandidateEnd::Complete(rtf.len() as u64));
+    }
 }

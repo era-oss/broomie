@@ -1,0 +1,463 @@
+# External File Carving Signature Catalog (Embedded < 2 MB)
+# User overrides and custom rules can be placed at ~/.config/broomie/data/carving_rules.toml
+#
+# Invariants enforced at parse time:
+# - header_offset <= 32_768 (must fit inside CARVE_OVERLAP_BYTES)
+# - header_hex must decode to >= 2 non-all-zero bytes
+# - min_size <= max_size
+# - category must be one of: Image, Document, Archive, Audio, Video, Database, Other
+
+[[rules]]
+id = "keepass-kdbx"
+name = "KeePass 2.x Password Database"
+extension = "kdbx"
+category = "Database"
+header_hex = "03d9a29a67fb4bb5"
+header_offset = 0
+min_size = 64
+max_size = 67108864
+enabled = true
+
+[[rules]]
+id = "sqlite3-db"
+name = "SQLite 3 Database"
+extension = "sqlite"
+category = "Database"
+header_hex = "53514c69746520666f726d6174203300"
+header_offset = 0
+min_size = 512
+max_size = 4294967296
+enabled = true
+
+[[rules]]
+id = "apache-parquet"
+name = "Apache Parquet Columnar Data"
+extension = "parquet"
+category = "Database"
+header_hex = "50415231"
+header_offset = 0
+footer_hex = "50415231"
+min_size = 12
+max_size = 4294967296
+enabled = true
+
+[[rules]]
+id = "duckdb-database"
+name = "DuckDB Database File"
+extension = "duckdb"
+category = "Database"
+header_hex = "4455434b"
+header_offset = 8
+min_size = 4096
+max_size = 4294967296
+enabled = true
+
+[[rules]]
+id = "canon-cr3-raw"
+name = "Canon CR3 RAW Image"
+extension = "cr3"
+category = "Image"
+header_hex = "6674797063727820"
+header_offset = 4
+min_size = 1024
+max_size = 268435456
+enabled = true
+
+[[rules]]
+id = "canon-cr2-raw"
+name = "Canon CR2 RAW Image"
+extension = "cr2"
+category = "Image"
+header_hex = "43520200"
+header_offset = 8
+min_size = 1024
+max_size = 268435456
+enabled = true
+
+[[rules]]
+id = "fujifilm-raf-raw"
+name = "Fujifilm RAF RAW Image"
+extension = "raf"
+category = "Image"
+header_hex = "46554a4946494c4d4343442d52415720"
+header_offset = 0
+min_size = 1024
+max_size = 268435456
+enabled = true
+
+[[rules]]
+id = "olympus-orf-raw"
+name = "Olympus ORF RAW Image"
+extension = "orf"
+category = "Image"
+header_hex = "4949524f"
+header_offset = 0
+min_size = 1024
+max_size = 268435456
+enabled = true
+
+[[rules]]
+id = "panasonic-rw2-raw"
+name = "Panasonic RW2 RAW Image"
+extension = "rw2"
+category = "Image"
+header_hex = "49495500"
+header_offset = 0
+min_size = 1024
+max_size = 268435456
+enabled = true
+
+[[rules]]
+id = "sigma-x3f-raw"
+name = "Sigma X3F Foveon RAW Image"
+extension = "x3f"
+category = "Image"
+header_hex = "464f5662"
+header_offset = 0
+min_size = 1024
+max_size = 268435456
+enabled = true
+
+[[rules]]
+id = "sony-xavc-mp4"
+name = "Sony XAVC Camera Video"
+extension = "mp4"
+category = "Video"
+header_hex = "6674797058415643"
+header_offset = 4
+min_size = 1024
+max_size = 4294967296
+enabled = true
+
+[[rules]]
+id = "gopro-avc1-mp4"
+name = "GoPro / Action Camera MP4 Video"
+extension = "mp4"
+category = "Video"
+header_hex = "6674797061766331"
+header_offset = 4
+min_size = 1024
+max_size = 4294967296
+enabled = true
+
+[[rules]]
+id = "dji-mp42-video"
+name = "DJI / Cinema Camera MP4 Video"
+extension = "mp4"
+category = "Video"
+header_hex = "667479706d703432"
+header_offset = 4
+min_size = 1024
+max_size = 4294967296
+enabled = true
+
+[[rules]]
+id = "quicktime-mov"
+name = "QuickTime MOV Camera Video"
+extension = "mov"
+category = "Video"
+header_hex = "6674797071742020"
+header_offset = 4
+min_size = 1024
+max_size = 4294967296
+enabled = true
+
+[[rules]]
+id = "matroska-mkv"
+name = "Matroska / WebM Video"
+extension = "mkv"
+category = "Video"
+header_hex = "1a45dfa3"
+header_offset = 0
+min_size = 32
+max_size = 4294967296
+enabled = true
+
+[[rules]]
+id = "avif-image"
+name = "AV1 Image File Format (AVIF)"
+extension = "avif"
+category = "Image"
+header_hex = "6674797061766966"
+header_offset = 4
+min_size = 32
+max_size = 268435456
+enabled = true
+
+[[rules]]
+id = "heic-image"
+name = "High Efficiency Image Container (HEIC)"
+extension = "heic"
+category = "Image"
+header_hex = "6674797068656963"
+header_offset = 4
+min_size = 32
+max_size = 268435456
+enabled = true
+
+[[rules]]
+id = "jpeg-xl-container"
+name = "JPEG XL ISOBMFF Container"
+extension = "jxl"
+category = "Image"
+header_hex = "0000000c4a584c200d0a870a"
+header_offset = 0
+min_size = 32
+max_size = 268435456
+enabled = true
+
+[[rules]]
+id = "openexr-hdr"
+name = "OpenEXR HDR Image"
+extension = "exr"
+category = "Image"
+header_hex = "762f3101"
+header_offset = 0
+min_size = 32
+max_size = 536870912
+enabled = true
+
+[[rules]]
+id = "photoshop-psd"
+name = "Adobe Photoshop Document"
+extension = "psd"
+category = "Image"
+header_hex = "38425053"
+header_offset = 0
+min_size = 34
+max_size = 2147483648
+enabled = true
+
+[[rules]]
+id = "gimp-xcf"
+name = "GIMP XCF Image"
+extension = "xcf"
+category = "Image"
+header_hex = "67696d702078636620"
+header_offset = 0
+min_size = 64
+max_size = 1073741824
+enabled = true
+
+[[rules]]
+id = "pcapng-capture"
+name = "PCAPng Network Capture"
+extension = "pcapng"
+category = "Other"
+header_hex = "0a0d0d0a"
+header_offset = 0
+min_size = 28
+max_size = 4294967296
+enabled = true
+
+[[rules]]
+id = "pcap-le-capture"
+name = "PCAP Little-Endian Capture"
+extension = "pcap"
+category = "Other"
+header_hex = "d4c3b2a1"
+header_offset = 0
+min_size = 24
+max_size = 4294967296
+enabled = true
+
+[[rules]]
+id = "age-encrypted"
+name = "age Encrypted File"
+extension = "age"
+category = "Other"
+header_hex = "6167652d656e6372797074696f6e2e6f72672f7631"
+header_offset = 0
+min_size = 64
+max_size = 4294967296
+enabled = true
+
+[[rules]]
+id = "webassembly-module"
+name = "WebAssembly Binary Module"
+extension = "wasm"
+category = "Other"
+header_hex = "0061736d01000000"
+header_offset = 0
+min_size = 8
+max_size = 536870912
+enabled = true
+
+[[rules]]
+id = "blender-project"
+name = "Blender 3D Project"
+extension = "blend"
+category = "Other"
+header_hex = "424c454e444552"
+header_offset = 0
+min_size = 64
+max_size = 2147483648
+enabled = true
+
+[[rules]]
+id = "zstd-archive"
+name = "Zstandard Compressed Archive"
+extension = "zst"
+category = "Archive"
+header_hex = "28b52ffd"
+header_offset = 0
+min_size = 12
+max_size = 4294967296
+enabled = true
+
+[[rules]]
+id = "lz4-frame"
+name = "LZ4 Compressed Frame"
+extension = "lz4"
+category = "Archive"
+header_hex = "04224d18"
+header_offset = 0
+min_size = 11
+max_size = 4294967296
+enabled = true
+
+[[rules]]
+id = "xz-archive"
+name = "XZ Compressed Archive"
+extension = "xz"
+category = "Archive"
+header_hex = "fd377a585a00"
+header_offset = 0
+footer_hex = "595a"
+min_size = 32
+max_size = 4294967296
+enabled = true
+
+[[rules]]
+id = "rar5-archive"
+name = "RAR5 Archive"
+extension = "rar"
+category = "Archive"
+header_hex = "526172211a070100"
+header_offset = 0
+min_size = 32
+max_size = 4294967296
+enabled = true
+
+[[rules]]
+id = "git-packfile"
+name = "Git Object Packfile"
+extension = "pack"
+category = "Archive"
+header_hex = "5041434b00000002"
+header_offset = 0
+min_size = 32
+max_size = 4294967296
+enabled = true
+
+[[rules]]
+id = "qcow2-disk-image"
+name = "QEMU QCOW2 Disk Image"
+extension = "qcow2"
+category = "Other"
+header_hex = "514649fb"
+header_offset = 0
+min_size = 104
+max_size = 4294967296
+enabled = true
+
+[[rules]]
+id = "vhdx-disk-image"
+name = "Microsoft VHDX Disk Image"
+extension = "vhdx"
+category = "Other"
+header_hex = "7668647866696c65"
+header_offset = 0
+min_size = 65536
+max_size = 4294967296
+enabled = true
+
+[[rules]]
+id = "virtualbox-vdi"
+name = "VirtualBox VDI Disk Image"
+extension = "vdi"
+category = "Other"
+header_hex = "3c3c3c204f7261636c6520564d205669727475616c426f78204469736b20496d616765203e3e3e"
+header_offset = 0
+min_size = 512
+max_size = 4294967296
+enabled = true
+
+[[rules]]
+id = "flac-audio"
+name = "FLAC Lossless Audio"
+extension = "flac"
+category = "Audio"
+header_hex = "664c6143"
+header_offset = 0
+min_size = 42
+max_size = 2147483648
+enabled = true
+
+[[rules]]
+id = "ogg-audio"
+name = "Ogg Vorbis / Opus Container"
+extension = "ogg"
+category = "Audio"
+header_hex = "4f676753"
+header_offset = 0
+min_size = 28
+max_size = 1073741824
+enabled = true
+
+[[rules]]
+id = "pdf-document"
+name = "PDF Document"
+extension = "pdf"
+category = "Document"
+header_hex = "255044462d"
+header_offset = 0
+footer_hex = "2525454f46"
+min_size = 64
+max_size = 268435456
+enabled = true
+
+[[rules]]
+id = "djvu-document"
+name = "DjVu Document"
+extension = "djvu"
+category = "Document"
+header_hex = "41542654464f524d"
+header_offset = 0
+min_size = 24
+max_size = 536870912
+enabled = true
+
+[[rules]]
+id = "openssh-private-key"
+name = "OpenSSH Private Key"
+extension = "key"
+category = "Other"
+header_hex = "2d2d2d2d2d424547494e204f50454e5353482050524956415445204b45592d2d2d2d2d"
+header_offset = 0
+footer_hex = "2d2d2d2d2d454e44204f50454e5353482050524956415445204b45592d2d2d2d2d"
+min_size = 64
+max_size = 65536
+enabled = true
+
+[[rules]]
+id = "pgp-armored-key"
+name = "PGP ASCII-Armored Key / Message"
+extension = "asc"
+category = "Other"
+header_hex = "2d2d2d2d2d424547494e2050475020"
+header_offset = 0
+min_size = 64
+max_size = 16777216
+enabled = true
+
+[[rules]]
+id = "elf-binary"
+name = "ELF Executable / Shared Object"
+extension = "elf"
+category = "Other"
+header_hex = "7f454c46"
+header_offset = 0
+min_size = 64
+max_size = 536870912
+enabled = true

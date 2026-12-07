@@ -1198,9 +1198,13 @@ async fn guard_process_names_and_agent_entry_metadata_populated_across_cleaners(
 
     // 3. Cursor Orphan Workspace + Devin CLI Old Version -> AgentStorageEntry + CleanItem metadata
     let ws_orphan = home.join(".config/Cursor/User/workspaceStorage/deadbeef");
+    let missing_ws = home.join("missing-workspace-path");
+    let missing_ws_uri = format!("file://{}", missing_ws.to_string_lossy().replace('\\', "/"));
     write_bytes(
         &ws_orphan.join("workspace.json"),
-        b"{\"folder\":\"file:///definitely/missing/workspace-path\"}",
+        serde_json::json!({ "folder": missing_ws_uri })
+            .to_string()
+            .as_bytes(),
     );
     write_bytes(&ws_orphan.join("state.vscdb"), b"dummy-orphan-db");
 

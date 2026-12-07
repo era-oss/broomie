@@ -3,6 +3,8 @@
 
 use std::sync::OnceLock;
 
+use broomie_core::Language;
+use broomie_i18n::tr;
 use rune::{El, ElementShader, ShaderSpec, col, el, row};
 
 use crate::components::inspector::apply_card_surface;
@@ -119,13 +121,19 @@ pub fn skeleton_block(
 }
 
 /// Renders a responsive row of `count` KPI card skeletons matching [`crate::components::inspector::MetricTile`].
-pub fn skeleton_kpi_row(theme: &BroomieTheme, key: &str, count: usize, reduced_motion: bool) -> El {
+pub fn skeleton_kpi_row(
+    theme: &BroomieTheme,
+    lang: Language,
+    key: &str,
+    count: usize,
+    reduced_motion: bool,
+) -> El {
     let k = &theme.kit;
     let count = count.clamp(1, 8);
     let mut strip = row()
         .key(key.to_string())
         .role("status")
-        .label("Loading metrics")
+        .label(tr(lang, "skeleton.loading_metrics"))
         .w_full()
         .min_w(0.0)
         .gap(12.0)
@@ -174,6 +182,7 @@ pub fn skeleton_kpi_row(theme: &BroomieTheme, key: &str, count: usize, reduced_m
 /// Renders a card-wrapped table skeleton with a header strip and `rows` staggered table rows.
 pub fn skeleton_table_rows(
     theme: &BroomieTheme,
+    lang: Language,
     key: &str,
     rows: usize,
     reduced_motion: bool,
@@ -183,7 +192,7 @@ pub fn skeleton_table_rows(
     let mut list = col()
         .key(key.to_string())
         .role("status")
-        .label("Loading items")
+        .label(tr(lang, "skeleton.loading_items"))
         .w_full()
         .min_w(0.0)
         .padding(14.0)
@@ -315,7 +324,13 @@ pub fn skeleton_table_rows(
 }
 
 /// Renders a Space Lens treemap mosaic skeleton with proportional continuous-corner cells.
-pub fn skeleton_treemap(theme: &BroomieTheme, key: &str, height: f32, reduced_motion: bool) -> El {
+pub fn skeleton_treemap(
+    theme: &BroomieTheme,
+    lang: Language,
+    key: &str,
+    height: f32,
+    reduced_motion: bool,
+) -> El {
     let k = &theme.kit;
     let h = height.max(140.0);
     let inner_h = (h - 20.0).max(120.0);
@@ -325,7 +340,7 @@ pub fn skeleton_treemap(theme: &BroomieTheme, key: &str, height: f32, reduced_mo
     let mosaic = row()
         .key(key.to_string())
         .role("status")
-        .label("Scanning disk layout")
+        .label(tr(lang, "skeleton.scanning_disk"))
         .w_full()
         .min_w(0.0)
         .h(h)
@@ -476,9 +491,27 @@ mod tests {
                     .gap(12.0)
                     .padding(12.0)
                     .child(skeleton_block(t, "sk-single", Some(160.0), 18.0, 6.0, *rm))
-                    .child(skeleton_kpi_row(t, "sk-kpis", 4, *rm))
-                    .child(skeleton_table_rows(t, "sk-table", 5, *rm))
-                    .child(skeleton_treemap(t, "sk-treemap", 240.0, *rm))
+                    .child(skeleton_kpi_row(
+                        t,
+                        broomie_core::Language::En,
+                        "sk-kpis",
+                        4,
+                        *rm,
+                    ))
+                    .child(skeleton_table_rows(
+                        t,
+                        broomie_core::Language::En,
+                        "sk-table",
+                        5,
+                        *rm,
+                    ))
+                    .child(skeleton_treemap(
+                        t,
+                        broomie_core::Language::En,
+                        "sk-treemap",
+                        240.0,
+                        *rm,
+                    ))
             }
 
             let mut rt = Runtime::new(

@@ -11,6 +11,8 @@ use broomie_core::platform::{
 };
 use broomie_core::{Language, TouchIdStatus, inspect_touchid_status};
 
+use crate::i18n::tr_pick;
+
 pub const MACOS_SETTINGS_FULL_DISK_ACCESS: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
 pub const MACOS_SETTINGS_FILES_AND_FOLDERS: &str =
@@ -44,62 +46,70 @@ impl PermissionId {
     ];
 
     #[must_use]
-    pub const fn title(self, lang: Language) -> &'static str {
-        match (self, lang) {
-            (Self::FullDiskAccess, Language::En) => "Full Disk Access",
-            (Self::FullDiskAccess, Language::Vi) => "Truy cập toàn bộ ổ đĩa (FDA)",
-            (Self::UserFolders, Language::En) => "Files & Folders (Desktop/Documents/Downloads)",
-            (Self::UserFolders, Language::Vi) => "Tệp & Thư mục (Desktop/Documents/Downloads)",
-            (Self::AppManagement, Language::En) => "App Management",
-            (Self::AppManagement, Language::Vi) => "Quản lý ứng dụng (App Management)",
-            (Self::RemovableVolumes, Language::En) => "Removable & External Volumes",
-            (Self::RemovableVolumes, Language::Vi) => "Ổ đĩa rời & Thiết bị gắn ngoài",
-            (Self::TouchIdSudo, Language::En) => "Touch ID for Administrator Actions",
-            (Self::TouchIdSudo, Language::Vi) => "Touch ID cho tác vụ quản trị (sudo)",
-            (Self::AdminElevation, Language::En) => "On-Demand Administrator Elevation",
-            (Self::AdminElevation, Language::Vi) => "Nâng quyền quản trị theo tác vụ",
+    pub fn title(self, lang: Language) -> &'static str {
+        match self {
+            Self::FullDiskAccess => {
+                tr_pick(lang, "Full Disk Access", "Truy cập toàn bộ ổ đĩa (FDA)")
+            }
+            Self::UserFolders => tr_pick(
+                lang,
+                "Files & Folders (Desktop/Documents/Downloads)",
+                "Tệp & Thư mục (Desktop/Documents/Downloads)",
+            ),
+            Self::AppManagement => {
+                tr_pick(lang, "App Management", "Quản lý ứng dụng (App Management)")
+            }
+            Self::RemovableVolumes => tr_pick(
+                lang,
+                "Removable & External Volumes",
+                "Ổ đĩa rời & Thiết bị gắn ngoài",
+            ),
+            Self::TouchIdSudo => tr_pick(
+                lang,
+                "Touch ID for Administrator Actions",
+                "Touch ID cho tác vụ quản trị (sudo)",
+            ),
+            Self::AdminElevation => tr_pick(
+                lang,
+                "On-Demand Administrator Elevation",
+                "Nâng quyền quản trị theo tác vụ",
+            ),
         }
     }
 
     #[must_use]
-    pub const fn description(self, lang: Language) -> &'static str {
-        match (self, lang) {
-            (Self::FullDiskAccess, Language::En) => {
-                "Needed on macOS to inspect/restore ~/.Trash, Safari caches, TCC audit, and protected containers."
-            }
-            (Self::FullDiskAccess, Language::Vi) => {
-                "Cần trên macOS để quét/khôi phục ~/.Trash, bộ nhớ đệm Safari, kiểm tra TCC và vùng chứa được bảo vệ."
-            }
-            (Self::UserFolders, Language::En) => {
-                "Allows Cleaner, Space Lens, Duplicate Finder, and Vault to access Desktop, Documents, and Downloads."
-            }
-            (Self::UserFolders, Language::Vi) => {
-                "Cho phép Dọn dẹp, Space Lens, Tìm tệp trùng và Kho khôi phục truy cập Desktop, Documents và Downloads."
-            }
-            (Self::AppManagement, Language::En) => {
-                "Allows Uninstaller and Universal App Slimmer to update or trash bundles in /Applications (macOS)."
-            }
-            (Self::AppManagement, Language::Vi) => {
-                "Cho phép Trình gỡ cài đặt và Thu gọn ứng dụng cập nhật hoặc xóa gói ứng dụng trong /Applications (macOS)."
-            }
-            (Self::RemovableVolumes, Language::En) => {
-                "Allows External Volume Cleaner, Space Lens, and Recovery to access removable drives."
-            }
-            (Self::RemovableVolumes, Language::Vi) => {
-                "Cho phép Dọn ổ ngoài, Space Lens và Khôi phục truy cập ổ đĩa gắn ngoài."
-            }
-            (Self::TouchIdSudo, Language::En) => {
-                "Configures pam_tid.so in /etc/pam.d/sudo_local for Touch ID authentication on macOS sudo."
-            }
-            (Self::TouchIdSudo, Language::Vi) => {
-                "Cấu hình pam_tid.so trong /etc/pam.d/sudo_local để xác thực sudo bằng Touch ID trên macOS."
-            }
-            (Self::AdminElevation, Language::En) => {
-                "Runs unprivileged by default; requests elevation on demand only for system caches, snapshots, or tuning."
-            }
-            (Self::AdminElevation, Language::Vi) => {
-                "Chạy quyền thường mặc định; chỉ xin nâng quyền theo yêu cầu cho bộ nhớ đệm hệ thống hoặc tối ưu OS."
-            }
+    pub fn description(self, lang: Language) -> &'static str {
+        match self {
+            Self::FullDiskAccess => tr_pick(
+                lang,
+                "Needed on macOS to inspect/restore ~/.Trash, Safari caches, TCC audit, and protected containers.",
+                "Cần trên macOS để quét/khôi phục ~/.Trash, bộ nhớ đệm Safari, kiểm tra TCC và vùng chứa được bảo vệ.",
+            ),
+            Self::UserFolders => tr_pick(
+                lang,
+                "Allows Cleaner, Space Lens, Duplicate Finder, and Vault to access Desktop, Documents, and Downloads.",
+                "Cho phép Dọn dẹp, Space Lens, Tìm tệp trùng và Kho khôi phục truy cập Desktop, Documents và Downloads.",
+            ),
+            Self::AppManagement => tr_pick(
+                lang,
+                "Allows Uninstaller and Universal App Slimmer to update or trash bundles in /Applications (macOS).",
+                "Cho phép Trình gỡ cài đặt và Thu gọn ứng dụng cập nhật hoặc xóa gói ứng dụng trong /Applications (macOS).",
+            ),
+            Self::RemovableVolumes => tr_pick(
+                lang,
+                "Allows External Volume Cleaner, Space Lens, and Recovery to access removable drives.",
+                "Cho phép Dọn ổ ngoài, Space Lens và Khôi phục truy cập ổ đĩa gắn ngoài.",
+            ),
+            Self::TouchIdSudo => tr_pick(
+                lang,
+                "Configures pam_tid.so in /etc/pam.d/sudo_local for Touch ID authentication on macOS sudo.",
+                "Cấu hình pam_tid.so trong /etc/pam.d/sudo_local để xác thực sudo bằng Touch ID trên macOS.",
+            ),
+            Self::AdminElevation => tr_pick(
+                lang,
+                "Runs unprivileged by default; requests elevation on demand only for system caches, snapshots, or tuning.",
+                "Chạy quyền thường mặc định; chỉ xin nâng quyền theo yêu cầu cho bộ nhớ đệm hệ thống hoặc tối ưu OS.",
+            ),
         }
     }
 
@@ -132,14 +142,11 @@ pub enum PermissionRequirement {
 
 impl PermissionRequirement {
     #[must_use]
-    pub const fn label(self, lang: Language) -> &'static str {
-        match (self, lang) {
-            (Self::Required, Language::En) => "Required",
-            (Self::Required, Language::Vi) => "Bắt buộc",
-            (Self::Recommended, Language::En) => "Recommended",
-            (Self::Recommended, Language::Vi) => "Khuyến nghị",
-            (Self::Optional, Language::En) => "Optional",
-            (Self::Optional, Language::Vi) => "Tùy chọn",
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::Required => tr_pick(lang, "Required", "Bắt buộc"),
+            Self::Recommended => tr_pick(lang, "Recommended", "Khuyến nghị"),
+            Self::Optional => tr_pick(lang, "Optional", "Tùy chọn"),
         }
     }
 }
@@ -154,16 +161,12 @@ pub enum PermissionStatus {
 
 impl PermissionStatus {
     #[must_use]
-    pub const fn label(self, lang: Language) -> &'static str {
-        match (self, lang) {
-            (Self::Granted, Language::En) => "Granted",
-            (Self::Granted, Language::Vi) => "Đã cấp",
-            (Self::ActionRequired, Language::En) => "Needs Action",
-            (Self::ActionRequired, Language::Vi) => "Cần cấp quyền",
-            (Self::PromptOnRequest, Language::En) => "Prompt / Verify",
-            (Self::PromptOnRequest, Language::Vi) => "Hỏi khi dùng / Kiểm tra",
-            (Self::NotRequired, Language::En) => "Not Needed",
-            (Self::NotRequired, Language::Vi) => "Không cần",
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::Granted => tr_pick(lang, "Granted", "Đã cấp"),
+            Self::ActionRequired => tr_pick(lang, "Needs Action", "Cần cấp quyền"),
+            Self::PromptOnRequest => tr_pick(lang, "Prompt / Verify", "Hỏi khi dùng / Kiểm tra"),
+            Self::NotRequired => tr_pick(lang, "Not Needed", "Không cần"),
         }
     }
 }
@@ -190,6 +193,7 @@ impl SystemPermissionsSnapshot {
     pub fn baseline_for_profile(
         profile: &PlatformProfile,
         touchid: Option<&TouchIdStatus>,
+        lang: Language,
     ) -> Self {
         let is_macos = matches!(profile.os, OsKind::MacOs { .. });
         let elev_granted =
@@ -207,10 +211,19 @@ impl SystemPermissionsSnapshot {
                         PermissionStatus::NotRequired
                     },
                     detail: if is_macos {
-                        "Press [r] to probe ~/.Trash & TCC.db or [Enter] to open System Settings"
-                            .to_string()
+                        tr_pick(
+                            lang,
+                            "Press [r] to probe ~/.Trash & TCC.db or [Enter] to open System Settings",
+                            "Nhấn [r] để kiểm tra ~/.Trash & TCC.db hoặc [Enter] mở Cài đặt hệ thống",
+                        )
+                        .to_string()
                     } else {
-                        "macOS TCC only — standard OS filesystem permissions apply".to_string()
+                        tr_pick(
+                            lang,
+                            "macOS TCC only — standard OS filesystem permissions apply",
+                            "Chỉ dành cho macOS TCC — áp dụng quyền tệp chuẩn của hệ điều hành",
+                        )
+                        .to_string()
                     },
                     settings_url: is_macos.then_some(MACOS_SETTINGS_FULL_DISK_ACCESS),
                 },
@@ -223,9 +236,19 @@ impl SystemPermissionsSnapshot {
                         PermissionStatus::Granted
                     },
                     detail: if is_macos {
-                        "Press [r] or [Enter] to verify Desktop, Documents & Downloads".to_string()
+                        tr_pick(
+                            lang,
+                            "Press [r] or [Enter] to verify Desktop, Documents & Downloads",
+                            "Nhấn [r] hoặc [Enter] để kiểm tra Desktop, Documents & Downloads",
+                        )
+                        .to_string()
                     } else {
-                        "Standard user home directory permissions".to_string()
+                        tr_pick(
+                            lang,
+                            "Standard user home directory permissions",
+                            "Quyền thư mục người dùng tiêu chuẩn",
+                        )
+                        .to_string()
                     },
                     settings_url: is_macos.then_some(MACOS_SETTINGS_FILES_AND_FOLDERS),
                 },
@@ -238,9 +261,19 @@ impl SystemPermissionsSnapshot {
                         PermissionStatus::NotRequired
                     },
                     detail: if is_macos {
-                        "Required to modify or move /Applications/*.app bundles".to_string()
+                        tr_pick(
+                            lang,
+                            "Required to modify or move /Applications/*.app bundles",
+                            "Cần thiết để sửa đổi hoặc di chuyển các gói /Applications/*.app",
+                        )
+                        .to_string()
                     } else {
-                        "macOS App Management TCC only".to_string()
+                        tr_pick(
+                            lang,
+                            "macOS App Management TCC only",
+                            "Chỉ dành cho macOS App Management TCC",
+                        )
+                        .to_string()
                     },
                     settings_url: is_macos.then_some(MACOS_SETTINGS_APP_MANAGEMENT),
                 },
@@ -253,9 +286,19 @@ impl SystemPermissionsSnapshot {
                         PermissionStatus::Granted
                     },
                     detail: if is_macos {
-                        "/Volumes access for external USB/Thunderbolt drives".to_string()
+                        tr_pick(
+                            lang,
+                            "/Volumes access for external USB/Thunderbolt drives",
+                            "Quyền truy cập /Volumes cho ổ USB/Thunderbolt gắn ngoài",
+                        )
+                        .to_string()
                     } else {
-                        "External mounts checked via standard OS permissions".to_string()
+                        tr_pick(
+                            lang,
+                            "External mounts checked via standard OS permissions",
+                            "Ổ gắn ngoài được kiểm tra theo quyền chuẩn của hệ điều hành",
+                        )
+                        .to_string()
                     },
                     settings_url: is_macos.then_some(MACOS_SETTINGS_FILES_AND_FOLDERS),
                 },
@@ -263,17 +306,32 @@ impl SystemPermissionsSnapshot {
                     let (status, detail) = if !is_macos {
                         (
                             PermissionStatus::NotRequired,
-                            "macOS Touch ID PAM (/etc/pam.d/sudo_local) only".to_string(),
+                            tr_pick(
+                                lang,
+                                "macOS Touch ID PAM (/etc/pam.d/sudo_local) only",
+                                "Chỉ dành cho macOS Touch ID PAM (/etc/pam.d/sudo_local)",
+                            )
+                            .to_string(),
                         )
                     } else if touchid.is_some_and(|t| t.enabled) {
                         (
                             PermissionStatus::Granted,
-                            "pam_tid.so enabled in /etc/pam.d/sudo_local".to_string(),
+                            tr_pick(
+                                lang,
+                                "pam_tid.so enabled in /etc/pam.d/sudo_local",
+                                "Đã bật pam_tid.so trong /etc/pam.d/sudo_local",
+                            )
+                            .to_string(),
                         )
                     } else {
                         (
                             PermissionStatus::ActionRequired,
-                            "Optional: enable Touch ID in /etc/pam.d/sudo_local".to_string(),
+                            tr_pick(
+                                lang,
+                                "Optional: enable Touch ID in /etc/pam.d/sudo_local",
+                                "Tùy chọn: bật Touch ID trong /etc/pam.d/sudo_local",
+                            )
+                            .to_string(),
                         )
                     };
                     PermissionEntry {
@@ -294,8 +352,22 @@ impl SystemPermissionsSnapshot {
                     },
                     detail: profile
                         .preferred_elevation()
-                        .map(|t| format!("On-demand elevation via {t:?}"))
-                        .unwrap_or_else(|| "Standard prompt on demand".to_string()),
+                        .map(|t| {
+                            tr_pick(
+                                lang,
+                                &format!("On-demand elevation via {t:?}"),
+                                &format!("Nâng quyền khi cần qua {t:?}"),
+                            )
+                            .to_string()
+                        })
+                        .unwrap_or_else(|| {
+                            tr_pick(
+                                lang,
+                                "Standard prompt on demand",
+                                "Hỏi xác thực tiêu chuẩn khi cần",
+                            )
+                            .to_string()
+                        }),
                     settings_url: None,
                 },
             })
@@ -367,7 +439,7 @@ pub fn probe_system_permissions(
         None
     };
     let touchid = touchid_override.or(tid_owned.as_ref());
-    let mut snap = SystemPermissionsSnapshot::baseline_for_profile(profile, touchid);
+    let mut snap = SystemPermissionsSnapshot::baseline_for_profile(profile, touchid, lang);
     if snap.is_macos {
         for entry in &mut snap.entries {
             match entry.id {
@@ -378,24 +450,20 @@ pub fn probe_system_permissions(
                     let tcc_ok = std::fs::File::open(tcc).is_ok();
                     if trash_ok && (!tcc.exists() || tcc_ok) {
                         entry.status = PermissionStatus::Granted;
-                        entry.detail = match lang {
-                            Language::En => {
-                                "Verified read access to ~/.Trash and TCC database".to_string()
-                            }
-                            Language::Vi => {
-                                "Đã xác minh quyền đọc ~/.Trash và cơ sở dữ liệu TCC".to_string()
-                            }
-                        };
+                        entry.detail = tr_pick(
+                            lang,
+                            "Verified read access to ~/.Trash and TCC database",
+                            "Đã xác minh quyền đọc ~/.Trash và cơ sở dữ liệu TCC",
+                        )
+                        .to_string();
                     } else {
                         entry.status = PermissionStatus::ActionRequired;
-                        entry.detail = match lang {
-                            Language::En => {
-                                "Enable Broomie in System Settings -> Full Disk Access".to_string()
-                            }
-                            Language::Vi => {
-                                "Bật Broomie trong Cài đặt hệ thống -> Full Disk Access".to_string()
-                            }
-                        };
+                        entry.detail = tr_pick(
+                            lang,
+                            "Enable Broomie in System Settings -> Full Disk Access",
+                            "Bật Broomie trong Cài đặt hệ thống -> Full Disk Access",
+                        )
+                        .to_string();
                     }
                 }
                 PermissionId::UserFolders if probe_user_folders => {
@@ -410,31 +478,29 @@ pub fn probe_system_permissions(
                         .collect();
                     if denied.is_empty() {
                         entry.status = PermissionStatus::Granted;
-                        entry.detail = match lang {
-                            Language::En => {
-                                "Verified access to Desktop, Documents & Downloads".to_string()
-                            }
-                            Language::Vi => {
-                                "Đã xác minh quyền truy cập Desktop, Documents & Downloads"
-                                    .to_string()
-                            }
-                        };
+                        entry.detail = tr_pick(
+                            lang,
+                            "Verified access to Desktop, Documents & Downloads",
+                            "Đã xác minh quyền truy cập Desktop, Documents & Downloads",
+                        )
+                        .to_string();
                     } else {
                         entry.status = PermissionStatus::ActionRequired;
-                        entry.detail = match lang {
-                            Language::En => format!("Denied: {}", denied.join(", ")),
-                            Language::Vi => format!("Bị từ chối: {}", denied.join(", ")),
-                        };
+                        entry.detail = tr_pick(
+                            lang,
+                            &format!("Denied: {}", denied.join(", ")),
+                            &format!("Bị từ chối: {}", denied.join(", ")),
+                        )
+                        .to_string();
                     }
                 }
                 PermissionId::RemovableVolumes if probe_user_folders => {
                     match dir_probe_result(Path::new("/Volumes")) {
                         Ok(()) => {
                             entry.status = PermissionStatus::Granted;
-                            entry.detail = match lang {
-                                Language::En => "/Volumes accessible".to_string(),
-                                Language::Vi => "Có thể truy cập /Volumes".to_string(),
-                            };
+                            entry.detail =
+                                tr_pick(lang, "/Volumes accessible", "Có thể truy cập /Volumes")
+                                    .to_string();
                         }
                         Err(err) => {
                             entry.status = PermissionStatus::ActionRequired;
@@ -486,23 +552,21 @@ pub fn grant_single_permission(
             if is_macos {
                 let url = id.settings_url().unwrap_or(MACOS_SETTINGS_FULL_DISK_ACCESS);
                 match open_macos_settings_url(url) {
-                    Ok(()) => match lang {
-                        Language::En => {
-                            "Opened macOS System Settings for Broomie permission. Toggle ON and press [r] to refresh."
-                                .to_string()
-                        }
-                        Language::Vi => {
-                            "Đã mở Cài đặt hệ thống macOS. Bật quyền cho Broomie rồi nhấn [r] để làm mới."
-                                .to_string()
-                        }
-                    },
+                    Ok(()) => tr_pick(
+                        lang,
+                        "Opened macOS System Settings for Broomie permission. Toggle ON and press [r] to refresh.",
+                        "Đã mở Cài đặt hệ thống macOS. Bật quyền cho Broomie rồi nhấn [r] để làm mới.",
+                    )
+                    .to_string(),
                     Err(err) => err,
                 }
             } else {
-                match lang {
-                    Language::En => format!("{} is macOS-only.", id.title(lang)),
-                    Language::Vi => format!("{} chỉ áp dụng trên macOS.", id.title(lang)),
-                }
+                tr_pick(
+                    lang,
+                    &format!("{} is macOS-only.", id.title(lang)),
+                    &format!("{} chỉ áp dụng trên macOS.", id.title(lang)),
+                )
+                .to_string()
             }
         }
         PermissionId::UserFolders | PermissionId::RemovableVolumes => {
@@ -516,42 +580,46 @@ pub fn grant_single_permission(
                     .settings_url()
                     .unwrap_or(MACOS_SETTINGS_FILES_AND_FOLDERS);
                 match open_macos_settings_url(url) {
-                    Ok(()) => match lang {
-                        Language::En => "Opened Files & Folders settings for Broomie.".to_string(),
-                        Language::Vi => "Đã mở Cài đặt Tệp & Thư mục cho Broomie.".to_string(),
-                    },
+                    Ok(()) => tr_pick(
+                        lang,
+                        "Opened Files & Folders settings for Broomie.",
+                        "Đã mở Cài đặt Tệp & Thư mục cho Broomie.",
+                    )
+                    .to_string(),
                     Err(err) => err,
                 }
             } else {
-                match lang {
-                    Language::En => format!("Verified {}.", id.title(lang)),
-                    Language::Vi => format!("Đã kiểm tra {}.", id.title(lang)),
-                }
+                tr_pick(
+                    lang,
+                    &format!("Verified {}.", id.title(lang)),
+                    &format!("Đã kiểm tra {}.", id.title(lang)),
+                )
+                .to_string()
             }
         }
         PermissionId::TouchIdSudo => {
             if is_macos {
-                match lang {
-                    Language::En => "Switch to Tools -> Optimize to toggle Touch ID sudo (/etc/pam.d/sudo_local).".to_string(),
-                    Language::Vi => "Chuyển tới Công cụ -> Tối ưu để bật/tắt Touch ID sudo.".to_string(),
-                }
+                tr_pick(
+                    lang,
+                    "Switch to System & Settings -> Optimize to toggle Touch ID sudo (/etc/pam.d/sudo_local).",
+                    "Chuyển tới Hệ thống & Cài đặt -> Tối ưu để bật/tắt Touch ID sudo (/etc/pam.d/sudo_local).",
+                )
+                .to_string()
             } else {
-                match lang {
-                    Language::En => "Touch ID sudo is macOS-only.".to_string(),
-                    Language::Vi => "Touch ID sudo chỉ hỗ trợ trên macOS.".to_string(),
-                }
+                tr_pick(
+                    lang,
+                    "Touch ID sudo is macOS-only.",
+                    "Touch ID sudo chỉ hỗ trợ trên macOS.",
+                )
+                .to_string()
             }
         }
-        PermissionId::AdminElevation => match lang {
-            Language::En => {
-                "Broomie elevates per action via sudo / pkexec / osascript / UAC when required."
-                    .to_string()
-            }
-            Language::Vi => {
-                "Broomie nâng quyền theo từng tác vụ qua sudo / pkexec / osascript / UAC khi cần."
-                    .to_string()
-            }
-        },
+        PermissionId::AdminElevation => tr_pick(
+            lang,
+            "Broomie elevates per action via sudo / pkexec / osascript / UAC when required.",
+            "Broomie nâng quyền theo từng tác vụ qua sudo / pkexec / osascript / UAC khi cần.",
+        )
+        .to_string(),
     };
     snap.last_action_note = Some(note);
     snap

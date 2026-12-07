@@ -6,8 +6,8 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --version v0.3.2
-#   BROOMIE_VERSION=0.3.2 curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --version v1.0.0
+#   BROOMIE_VERSION=1.0.0 curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh
 
 set -eu
 
@@ -27,7 +27,7 @@ USAGE:
     install.sh [OPTIONS]
 
 OPTIONS:
-    -v, --version <VERSION>   Install a specific release version (e.g. v0.3.2 or 0.3.2).
+    -v, --version <VERSION>   Install a specific release version (e.g. v1.0.0 or 1.0.0).
                               Defaults to "latest" (latest GitHub Release).
     -d, --dir <PATH>          Installation directory (default: ~/.local/bin).
         --gui                 Install the desktop GUI binary (broomie-gui) instead of CLI/TUI.
@@ -243,15 +243,22 @@ main() {
     installed_ver="$("$dest" --version 2>/dev/null || printf '%s' "$version_label")"
     say "Installed ${installed_ver} -> ${dest}"
 
+    if [ "$PACKAGE" = "broomie-gui" ]; then
+        launch_hint="Run '${BINARY}' to launch the Broomie Desktop GUI."
+    else
+        launch_hint="Run '${BINARY}' to launch the TUI or '${BINARY} --help' for CLI commands."
+    fi
+
     case ":${PATH}:" in
         *":${INSTALL_DIR}:"*)
-            say "Run '${BINARY}' to launch the TUI or '${BINARY} --help' for CLI commands."
+            say "$launch_hint"
             ;;
         *)
             say ""
             say "NOTE: ${INSTALL_DIR} is not in your PATH."
             say "Add it to your shell profile (~/.bashrc, ~/.zshrc, or ~/.config/fish/config.fish):"
             say "  export PATH=\"${INSTALL_DIR}:\$PATH\""
+            say "Then: ${launch_hint}"
             ;;
     esac
 }

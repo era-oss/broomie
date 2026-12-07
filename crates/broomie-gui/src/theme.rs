@@ -208,6 +208,15 @@ fn ecosystem_palette(dark: bool, high_contrast: bool) -> EcosystemPalette {
     }
 }
 
+/// Returns the window [`ColorScheme`] corresponding to `kind`.
+pub fn theme_color_scheme(kind: ThemeKind) -> ColorScheme {
+    match kind {
+        ThemeKind::Adaptive => ColorScheme::System,
+        ThemeKind::StudioLight => ColorScheme::Light,
+        _ => ColorScheme::Dark,
+    }
+}
+
 impl BroomieTheme {
     /// Resolves a [`BroomieTheme`] for `kind`, honoring `system_dark` when `kind` is
     /// [`ThemeKind::Adaptive`]. [`ThemeKind::StudioLight`] always resolves to Light Mode.
@@ -794,11 +803,7 @@ impl BroomieTheme {
 
     /// Returns the window [`ColorScheme`] corresponding to [`Self::kind`].
     pub fn color_scheme(&self) -> ColorScheme {
-        match self.kind {
-            ThemeKind::Adaptive => ColorScheme::System,
-            ThemeKind::StudioLight => ColorScheme::Light,
-            _ => ColorScheme::Dark,
-        }
+        theme_color_scheme(self.kind)
     }
 
     /// Returns the deterministic ecosystem color for `eco`.

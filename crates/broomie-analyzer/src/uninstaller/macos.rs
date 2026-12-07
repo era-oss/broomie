@@ -23,9 +23,11 @@ pub(super) fn collect_macos_installed_apps(
     paths: &StandardPaths,
     apps: &mut Vec<InstalledApp>,
 ) {
-    collect_macos_app_bundles(Path::new("/Applications"), apps);
-    collect_macos_app_bundles(Path::new("/System/Applications"), apps);
-    collect_macos_app_bundles(Path::new("/System/Cryptexes/App/System/Applications"), apps);
+    if shared_is_real_home(&paths.home) {
+        collect_macos_app_bundles(Path::new("/Applications"), apps);
+        collect_macos_app_bundles(Path::new("/System/Applications"), apps);
+        collect_macos_app_bundles(Path::new("/System/Cryptexes/App/System/Applications"), apps);
+    }
     collect_macos_app_bundles(&paths.home.join("Applications"), apps);
     if profile.has_pkg_manager(PackageManager::Brew) {
         if let Some(out) = run_command_optional("brew", &["list", "--versions"]) {
@@ -465,18 +467,69 @@ pub fn parse_macos_info_plist(content: &str, bundle_path: &Path) -> Option<Insta
     })
 }
 
+fn unescape_plist_xml(raw: &str) -> String {
+    raw.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
 pub(crate) fn extract_plist_string(content: &str, key: &str) -> Option<String> {
     let key_tag = format!("<key>{key}</key>");
-    let start = content.find(&key_tag)? + key_tag.len();
-    let rest = skip_plist_ws_and_comments(&content[start..]);
-    let after_open = rest.strip_prefix("<string>")?;
-    let str_close = after_open.find("</string>")?;
-    let val = after_open[..str_close].trim();
-    if val.is_empty() {
-        None
-    } else {
-        Some(val.to_string())
+    let first_dict = content.find("<dict");
+    let first_key = content.find("<key>");
+    let target_depth: usize = match (first_dict, first_key) {
+        (Some(d), Some(k)) if d < k => 1,
+        (Some(_), None) => 1,
+        _ => 0,
+    };
+
+    let mut depth = 0usize;
+    let mut pos = 0usize;
+    let bytes = content.as_bytes();
+    while pos < bytes.len() {
+        let Some(lt_rel) = content[pos..].find('<') else {
+            break;
+        };
+        let tag_start = pos + lt_rel;
+        if content[tag_start..].starts_with("<!--") {
+            let Some(comment_end) = content[tag_start + 4..].find("-->") else {
+                break;
+            };
+            pos = tag_start + 4 + comment_end + 3;
+            continue;
+        }
+        let Some(gt_rel) = content[tag_start..].find('>') else {
+            break;
+        };
+        let tag_end = tag_start + gt_rel + 1;
+        let tag = &content[tag_start..tag_end];
+
+        if (tag == "<dict>" || tag.starts_with("<dict ")) && !tag.ends_with("/>") {
+            depth += 1;
+        } else if tag == "</dict>" {
+            depth = depth.saturating_sub(1);
+        } else if depth == target_depth
+            && tag == "<key>"
+            && content[tag_start..].starts_with(&key_tag)
+        {
+            let rest = skip_plist_ws_and_comments(&content[tag_start + key_tag.len()..]);
+            if let Some(after_open) = rest.strip_prefix("<string>")
+                && let Some(str_close) = after_open.find("</string>")
+            {
+                let val = unescape_plist_xml(after_open[..str_close].trim());
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+            return None;
+        }
+
+        pos = tag_end;
     }
+    None
 }
 
 pub(crate) fn skip_plist_ws_and_comments(mut s: &str) -> &str {
@@ -811,14 +864,20 @@ pub(super) fn collect_macos_bom_remnants(
         return;
     };
 
+    let mut bom_paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension().and_then(|e| e.to_str()) == Some("bom")
+                && std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink())
+        })
+        .collect();
+    bom_paths.sort();
+
     let mut scanned_boms = 0usize;
-    for entry in entries.flatten() {
-        if scanned_boms >= 32 {
+    for bom_path in bom_paths {
+        if scanned_boms >= 512 {
             break;
-        }
-        let bom_path = entry.path();
-        if bom_path.extension().and_then(|e| e.to_str()) != Some("bom") {
-            continue;
         }
         let Some(stem) = bom_path.file_stem().and_then(|s| s.to_str()) else {
             continue;
@@ -848,7 +907,10 @@ pub(super) fn collect_macos_bom_remnants(
             continue;
         };
         for target_path in parse_lsbom_paths(&lsbom_out, 2000) {
-            if !is_safe_bom_remnant_path(&target_path) || !target_path.exists() {
+            if !is_safe_bom_remnant_path(&target_path)
+                || !std::fs::symlink_metadata(&target_path)
+                    .is_ok_and(|m| !m.file_type().is_symlink())
+            {
                 continue;
             }
             if !visited_paths.insert(target_path.clone()) {

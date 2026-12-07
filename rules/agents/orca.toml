@@ -12,5 +12,14 @@ paths = [
   "~/.cache/orca/appimage",
   "$XDG_CACHE_HOME/orca/appimage",
   "~/Library/Caches/orca/appimage",
+  "~/Library/Logs/Orca",
+  "~/Library/Application Support/Orca/Cache",
+  "~/Library/Application Support/Orca/Code Cache",
+  "~/Library/Application Support/Orca/GPUCache",
+  "%LOCALAPPDATA%/orca/cache",
+  "%APPDATA%/Orca/Cache",
+  "%APPDATA%/Orca/Code Cache",
+  "%APPDATA%/Orca/GPUCache",
+  "%APPDATA%/Orca/logs",
 ]
 risk = "Safe"

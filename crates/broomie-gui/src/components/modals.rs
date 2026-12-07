@@ -4,7 +4,7 @@
 use broomie_core::cleaners::{GitRepoOptimizePreset, plan_git_repo_optimize_commands};
 use broomie_core::platform::OsKind;
 use broomie_core::{BackgroundJobState, BlockingProcessKind, DeletionMode, Language, ThemeKind};
-use broomie_i18n::tr;
+use broomie_i18n::{tr, tr_args, tr_fmt};
 use rune::{
     El, FieldMenuRequest, PopupEntry, PopupMenuRequest, ScrollSpec, Tx, col, el, row, spacer, text,
 };
@@ -18,8 +18,9 @@ use crate::components::inspector::{
 };
 use crate::components::markdown::render_markdown_compact;
 use crate::state::{
-    CommandPaletteAction, CommandPaletteEntry, GuiAction, GuiConfirmAction, GuiHub, GuiSection,
-    GuiState, GuiToastLevel, PermissionId, PermissionStatus, format_app_source, format_bytes,
+    CommandPaletteAction, CommandPaletteDeepLink, CommandPaletteEntry, CommandPaletteV12DeepLink,
+    CommandPaletteV13DeepLink, GuiAction, GuiConfirmAction, GuiHub, GuiSection, GuiState,
+    GuiToastLevel, PermissionId, PermissionStatus, format_app_source, format_bytes,
     format_deletion_mode_localized, format_elapsed_secs, format_elevation_plan_command,
     format_remnant_kind, format_runtime_mode_badge, now_epoch_ms,
 };
@@ -50,6 +51,7 @@ pub fn mount_global_overlays<S: GuiHost>(
     mount_elevation_modal(state, theme, lang, layer, dispatch);
     mount_command_palette(state, theme, lang, layer, dispatch);
     mount_shortcuts_modal(state, theme, lang, layer, dispatch);
+    mount_supported_agents_catalog_modal(state, theme, lang, layer, dispatch);
     mount_onboarding_modal(state, theme, lang, layer, dispatch);
     mount_jobs_drawer(state, theme, lang, layer, dispatch);
 
@@ -750,11 +752,10 @@ fn mount_confirm_modal<S: GuiHost>(
                 stick_bottom: false,
             });
         for (idx, item) in items.iter().enumerate() {
-            let kind_label = match (lang, item.is_dir) {
-                (Language::En, true) => "Folder",
-                (Language::En, false) => "File",
-                (Language::Vi, true) => "Thư mục",
-                (Language::Vi, false) => "Tệp",
+            let kind_label = if item.is_dir {
+                tr(lang, "gui.charts.folder")
+            } else {
+                tr(lang, "disk.kind_file")
             };
             let report = risk_review.and_then(|r| r.report_for_path(&item.path));
             let mut item_row = row()
@@ -850,14 +851,13 @@ fn mount_confirm_modal<S: GuiHost>(
                 let any_truncated = review.reports.iter().any(|r| r.scan_truncated);
                 let mut detail_lines = Vec::new();
                 if total_git > 0 || total_env > 0 {
-                    let count_summary = match lang {
-                        Language::En => format!(
-                            "Found {total_git} nested .git repository marker(s) and {total_env} nested .env file(s):"
-                        ),
-                        Language::Vi => format!(
-                            "Phát hiện {total_git} dấu vết kho .git và {total_env} tệp .env lồng bên trong:"
-                        ),
-                    };
+                    let git_str = total_git.to_string();
+                    let env_str = total_env.to_string();
+                    let count_summary = tr_fmt(
+                        lang,
+                        "gui.modal.found_nested_git_repository_marker",
+                        &[("total_git", &git_str), ("total_env", &env_str)],
+                    );
                     detail_lines.push(count_summary);
                 }
                 for sample in review
@@ -1169,9 +1169,13 @@ fn mount_confirm_modal<S: GuiHost>(
         }
         if items.len() > 40 {
             list = list.child(
-                text(format!("+ {} more item(s)", items.len() - 40))
-                    .font(k.ty.small)
-                    .color(k.c.text_muted),
+                text(tr_fmt(
+                    lang,
+                    "modal.more_items",
+                    &[("count", &(items.len() - 40).to_string())],
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_muted),
             );
         }
         content = content.child(
@@ -1199,6 +1203,219 @@ fn mount_confirm_modal<S: GuiHost>(
                         .child(list)
                         .scroll_bar_styled(modal_scroll_style(k)),
                 ),
+        );
+    }
+
+    if let Some(diff) = modal.dry_run_diff_preview() {
+        let count_str = diff.total_count.to_string();
+        let bytes_str = format_bytes(diff.total_bytes);
+        let paths_str = diff.distinct_paths.to_string();
+        let mut diff_card = col()
+            .key("confirm-dry-run-diff-preview")
+            .w_full()
+            .min_w(0.0)
+            .shrink()
+            .min_h(0.0)
+            .padding(10.0)
+            .gap(6.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.info.border)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(tr(lang, "cleaner.dry_run_diff_title"))
+                            .font(k.ty.small_medium)
+                            .color(k.c.info.fg)
+                            .grow(1.0),
+                    )
+                    .child(neutral_badge(theme, tr(lang, "delete_mode.dry_run"))),
+            )
+            .child(
+                text(tr_fmt(
+                    lang,
+                    "cleaner.dry_run_diff_summary",
+                    &[
+                        ("count", &count_str),
+                        ("bytes", &bytes_str),
+                        ("paths", &paths_str),
+                    ],
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+            );
+        if diff.entries.is_empty() {
+            diff_card = diff_card.child(
+                text(tr(lang, "cleaner.dry_run_diff_empty"))
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .wrap()
+                    .w_full(),
+            );
+        } else {
+            let mut diff_list = col().w_full().min_w(0.0).gap(4.0);
+            for (idx, entry) in diff.entries.iter().take(24).enumerate() {
+                diff_list = diff_list.child(
+                    row()
+                        .key(format!("confirm-diff-entry-{idx}"))
+                        .w_full()
+                        .min_w(0.0)
+                        .padding(5.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(k.radius.xs)
+                        .fill(k.c.layer_01)
+                        .child(neutral_badge(theme, &entry.operation))
+                        .child(
+                            text(&entry.path)
+                                .font(k.ty.mono)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
+                        )
+                        .child(
+                            text(format_bytes(entry.bytes))
+                                .font(k.ty.mono)
+                                .color(k.c.text_accent),
+                        ),
+                );
+            }
+            if diff.entries.len() > 24 {
+                diff_list = diff_list.child(
+                    text(tr_fmt(
+                        lang,
+                        "modal.more",
+                        &[("count", &(diff.entries.len() - 24).to_string())],
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+                );
+            }
+            diff_card = diff_card.child(
+                col()
+                    .key("confirm-dry-run-diff-scroll")
+                    .w_full()
+                    .min_w(0.0)
+                    .shrink()
+                    .min_h(0.0)
+                    .max_h(160.0)
+                    .pr(10.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(diff_list)
+                    .scroll_bar_styled(modal_scroll_style(k)),
+            );
+        }
+        content = content.child(diff_card);
+    }
+
+    if let GuiConfirmAction::CloseLocksAndRetry {
+        failed_operation,
+        lock_report,
+        ..
+    } = &modal.action
+    {
+        let mut lock_box = col()
+            .key("confirm-auto-locksmith-box")
+            .w_full()
+            .min_w(0.0)
+            .shrink()
+            .min_h(0.0)
+            .padding(10.0)
+            .gap(6.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.warning.border)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(format!("{} ({failed_operation})", tr(lang, "locks.title")))
+                            .font(k.ty.small_medium)
+                            .color(k.c.warning.fg)
+                            .grow(1.0),
+                    )
+                    .child(neutral_badge(
+                        theme,
+                        tr(
+                            lang,
+                            if lock_report.used_helper {
+                                "locks.badge_helper"
+                            } else {
+                                "locks.badge_userspace"
+                            },
+                        ),
+                    )),
+            );
+        for (idx, h) in lock_report.holders.iter().take(20).enumerate() {
+            lock_box = lock_box.child(
+                row()
+                    .key(format!("confirm-lock-holder-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(6.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(k.radius.xs)
+                    .fill(k.c.layer_01)
+                    .child(neutral_badge(theme, format!("PID {}", h.pid)))
+                    .child(
+                        text(&h.process_name)
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base),
+                    )
+                    .child(neutral_badge(theme, &h.access_mode))
+                    .child(
+                        text(h.matched_path.display().to_string())
+                            .font(k.ty.mono)
+                            .color(k.c.text_muted)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
+                    ),
+            );
+        }
+        content = content.child(lock_box);
+    }
+
+    if matches!(modal.action, GuiConfirmAction::WipeFreeSpace { .. }) {
+        content = content.child(callout_banner(
+            theme,
+            "confirm-wipe-free-ssd-warning",
+            tr(lang, "cleaner.wipe_free_title"),
+            tr(lang, "cleaner.wipe_free_ssd_warning"),
+            k.c.warning.fg,
+            k.c.warning.bg,
+            k.c.warning.border,
+            Vec::new(),
+        ));
+    }
+
+    if matches!(
+        modal.action,
+        GuiConfirmAction::QuarantineFile { .. }
+            | GuiConfirmAction::RestoreQuarantinedFile { .. }
+            | GuiConfirmAction::PurgeQuarantinedFile { .. }
+    ) {
+        content = content.child(
+            row()
+                .key("confirm-quarantine-crypto-badges")
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .child(neutral_badge(theme, tr(lang, "quarantine.aead_badge")))
+                .child(neutral_badge(theme, tr(lang, "quarantine.blake3_verified"))),
         );
     }
 
@@ -1320,6 +1537,8 @@ fn mount_confirm_modal<S: GuiHost>(
         && !basket_blocked;
     let exec_label = if is_uninstall_review {
         tr(lang, "gui.apps.uninstall_confirm_btn")
+    } else if matches!(modal.action, GuiConfirmAction::CloseLocksAndRetry { .. }) {
+        tr(lang, "locks.modal_confirm_btn")
     } else if matches!(modal.action, GuiConfirmAction::EmptyTrash) {
         tr(lang, "recovery.trash.empty_btn_danger")
     } else if update_force {
@@ -1548,18 +1767,14 @@ fn mount_running_apps_modal<S: GuiHost>(
         } else {
             pids_preview
         };
-        let detail_line = match lang {
-            Language::En => format!(
-                "{} item(s) ({}) • PID {pid_suffix}",
-                group.affected_item_ids.len(),
-                format_bytes(group.total_affected_bytes)
-            ),
-            Language::Vi => format!(
-                "{} mục ({}) • PID {pid_suffix}",
-                group.affected_item_ids.len(),
-                format_bytes(group.total_affected_bytes)
-            ),
-        };
+        let affected_count = group.affected_item_ids.len().to_string();
+        let affected_size = format_bytes(group.total_affected_bytes);
+        let detail_line = tr_args(
+            lang,
+            "gui.modal.item_s_pid",
+            &[&affected_count, &affected_size],
+        )
+        .replace("{pid_suffix}", &pid_suffix);
         let kind_pill = if group.terminable {
             neutral_badge(theme, kind_label)
         } else {
@@ -2243,11 +2458,206 @@ pub(crate) fn build_palette_entries(lang: Language) -> Vec<CommandPaletteEntry> 
 
     entries.extend([
         CommandPaletteEntry {
+            id: "nav:sub-orphans".to_string(),
+            label: tr(lang, "gui.palette.sub_orphans").to_string(),
+            category: nav_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::NavigateSubView(CommandPaletteDeepLink::Orphans),
+        },
+        CommandPaletteEntry {
+            id: "nav:sub-ai-models".to_string(),
+            label: tr(lang, "gui.palette.sub_ai_models").to_string(),
+            category: nav_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::NavigateSubView(CommandPaletteDeepLink::AiModels),
+        },
+        CommandPaletteEntry {
+            id: "nav:sub-agent-storage".to_string(),
+            label: tr(lang, "gui.palette.sub_agent_storage").to_string(),
+            category: nav_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::NavigateSubView(CommandPaletteDeepLink::AgentStorage),
+        },
+        CommandPaletteEntry {
+            id: "nav:sub-git-hygiene".to_string(),
+            label: tr(lang, "gui.palette.sub_git_hygiene").to_string(),
+            category: nav_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::NavigateSubView(CommandPaletteDeepLink::GitHygiene),
+        },
+        CommandPaletteEntry {
+            id: "nav:sub-cow-vault".to_string(),
+            label: tr(lang, "gui.palette.sub_cow_vault").to_string(),
+            category: nav_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::NavigateSubView(CommandPaletteDeepLink::CowVault),
+        },
+        CommandPaletteEntry {
+            id: "nav:sub-boot-profile".to_string(),
+            label: tr(lang, "gui.palette.sub_boot_profile").to_string(),
+            category: nav_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::NavigateSubView(CommandPaletteDeepLink::BootProfile),
+        },
+        CommandPaletteEntry {
+            id: "nav:sub-permissions".to_string(),
+            label: tr(lang, "gui.palette.sub_permissions").to_string(),
+            category: nav_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::NavigateSubView(CommandPaletteDeepLink::Permissions),
+        },
+        CommandPaletteEntry {
+            id: "nav:sub-updates-about".to_string(),
+            label: tr(lang, "gui.palette.sub_updates_about").to_string(),
+            category: nav_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::NavigateSubView(CommandPaletteDeepLink::UpdatesAbout),
+        },
+        CommandPaletteEntry {
+            id: "nav:sub-persistence".to_string(),
+            label: tr(lang, "gui.palette.sub_persistence").to_string(),
+            category: nav_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::NavigateSubView(CommandPaletteDeepLink::Persistence),
+        },
+        CommandPaletteEntry {
+            id: "nav:sub-secrets".to_string(),
+            label: tr(lang, "gui.palette.sub_secrets").to_string(),
+            category: nav_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::NavigateSubView(CommandPaletteDeepLink::Secrets),
+        },
+        CommandPaletteEntry {
+            id: "nav:sub-duplicates".to_string(),
+            label: tr(lang, "gui.palette.sub_duplicates").to_string(),
+            category: nav_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::NavigateSubView(CommandPaletteDeepLink::Duplicates),
+        },
+        CommandPaletteEntry {
+            id: "nav:sub-large-old".to_string(),
+            label: tr(lang, "gui.palette.sub_large_old").to_string(),
+            category: nav_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::NavigateSubView(CommandPaletteDeepLink::LargeOld),
+        },
+        CommandPaletteEntry {
+            id: "nav:sub-agent-usage".to_string(),
+            label: tr(lang, "agents.tab_usage_cost").to_string(),
+            category: nav_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::NavigateV12SubView(
+                CommandPaletteV12DeepLink::AgentUsageCost,
+            ),
+        },
+        CommandPaletteEntry {
+            id: "nav:sub-mcp-security".to_string(),
+            label: tr(lang, "agents.tab_mcp_security").to_string(),
+            category: nav_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::NavigateV12SubView(
+                CommandPaletteV12DeepLink::McpSecurity,
+            ),
+        },
+        CommandPaletteEntry {
+            id: "nav:sub-flight-recorder".to_string(),
+            label: tr(lang, "agents.tab_flight_recorder").to_string(),
+            category: nav_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::NavigateV12SubView(
+                CommandPaletteV12DeepLink::FlightRecorder,
+            ),
+        },
+        CommandPaletteEntry {
+            id: "nav:sub-signed-proposals".to_string(),
+            label: tr(lang, "agents.tab_proposals").to_string(),
+            category: nav_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::NavigateV12SubView(
+                CommandPaletteV12DeepLink::SignedProposals,
+            ),
+        },
+        CommandPaletteEntry {
+            id: "nav:sub-causal-forensics".to_string(),
+            label: tr(lang, "forensics.tab_label").to_string(),
+            category: nav_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::NavigateV12SubView(
+                CommandPaletteV12DeepLink::CausalForensics,
+            ),
+        },
+        CommandPaletteEntry {
+            id: "nav:sub-system-helper".to_string(),
+            label: tr(lang, "helper.tab_label").to_string(),
+            category: nav_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::NavigateV12SubView(
+                CommandPaletteV12DeepLink::SystemHelper,
+            ),
+        },
+        CommandPaletteEntry {
+            id: "nav:sub-datasets".to_string(),
+            label: tr(lang, "datasets.title").to_string(),
+            category: nav_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::NavigateV13SubView(
+                CommandPaletteV13DeepLink::SettingsDatasets,
+            ),
+        },
+        CommandPaletteEntry {
+            id: "nav:sub-network-tm".to_string(),
+            label: tr(lang, "net_tm.title").to_string(),
+            category: nav_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::NavigateV13SubView(
+                CommandPaletteV13DeepLink::NetworkTimeMachine,
+            ),
+        },
+        CommandPaletteEntry {
+            id: "nav:sub-triggers".to_string(),
+            label: tr(lang, "triggers.title").to_string(),
+            category: nav_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::NavigateV13SubView(
+                CommandPaletteV13DeepLink::TriggerRules,
+            ),
+        },
+        CommandPaletteEntry {
+            id: "nav:sub-quarantine".to_string(),
+            label: tr(lang, "quarantine.title").to_string(),
+            category: nav_cat,
+            shortcut: None,
+            action: CommandPaletteAction::NavigateV13SubView(
+                CommandPaletteV13DeepLink::QuarantineVault,
+            ),
+        },
+        CommandPaletteEntry {
             id: "act:refresh".to_string(),
             label: tr(lang, "jobs.refresh").to_string(),
             category: act_cat.clone(),
             shortcut: Some(format!("{mod_prefix}+R")),
             action: CommandPaletteAction::RefreshCurrentSection,
+        },
+        CommandPaletteEntry {
+            id: "act:screen-clean".to_string(),
+            label: tr(lang, "tray.popover.screen_clean_btn").to_string(),
+            category: act_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::StartScreenClean,
+        },
+        CommandPaletteEntry {
+            id: "act:net-silent-mode".to_string(),
+            label: tr(lang, "anomalies.silent_mode_toggle").to_string(),
+            category: act_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::ToggleNetworkSilentMode,
+        },
+        CommandPaletteEntry {
+            id: "act:evaluate-triggers".to_string(),
+            label: tr(lang, "triggers.evaluate_btn").to_string(),
+            category: act_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::EvaluateTriggersNow,
         },
         CommandPaletteEntry {
             id: "act:smart-care".to_string(),
@@ -2357,9 +2767,16 @@ pub(crate) fn build_palette_entries(lang: Language) -> Vec<CommandPaletteEntry> 
         CommandPaletteEntry {
             id: "app:lang".to_string(),
             label: tr(lang, "palette.toggle_lang").to_string(),
-            category: app_cat,
+            category: app_cat.clone(),
             shortcut: None,
             action: CommandPaletteAction::ToggleLanguage,
+        },
+        CommandPaletteEntry {
+            id: "app:ui-mode".to_string(),
+            label: tr(lang, "gui.palette.toggle_ui_mode").to_string(),
+            category: app_cat,
+            shortcut: None,
+            action: CommandPaletteAction::ToggleUiMode,
         },
         CommandPaletteEntry {
             id: "theme:studio-light".to_string(),
@@ -2391,10 +2808,7 @@ pub(crate) fn build_palette_entries(lang: Language) -> Vec<CommandPaletteEntry> 
         },
         CommandPaletteEntry {
             id: "theme:gruvbox".to_string(),
-            label: match lang {
-                Language::En => "Theme: Gruvbox".to_string(),
-                Language::Vi => "Giao diện: Gruvbox".to_string(),
-            },
+            label: tr(lang, "gui.modal.theme_gruvbox").to_string(),
             category: theme_cat.clone(),
             shortcut: None,
             action: CommandPaletteAction::SwitchTheme(ThemeKind::Gruvbox),
@@ -2437,9 +2851,23 @@ pub(crate) fn build_palette_entries(lang: Language) -> Vec<CommandPaletteEntry> 
         CommandPaletteEntry {
             id: "security:lock_admin_session".to_string(),
             label: tr(lang, "elevation.session.lock_btn").to_string(),
-            category: act_cat,
+            category: act_cat.clone(),
             shortcut: None,
             action: CommandPaletteAction::ClearSessionElevationPassword,
+        },
+        CommandPaletteEntry {
+            id: "act:worktree-reflink-dedupe".to_string(),
+            label: tr(lang, "worktree.dedupe_btn").to_string(),
+            category: act_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::DeduplicateWorktreeReflinks,
+        },
+        CommandPaletteEntry {
+            id: "act:helper-status".to_string(),
+            label: tr(lang, "helper.refresh_btn").to_string(),
+            category: act_cat,
+            shortcut: None,
+            action: CommandPaletteAction::RefreshHelperStatus,
         },
     ]);
     entries
@@ -2759,7 +3187,7 @@ fn mount_shortcuts_modal<S: GuiHost>(
             theme,
             tr(lang, "gui.shortcuts.cat_nav"),
             vec![
-                (tr(lang, "gui.shortcuts.hub_switch"), vec![mod_cap, "1..8"]),
+                (tr(lang, "gui.shortcuts.hub_switch"), vec![mod_cap, "1..6"]),
                 (tr(lang, "gui.shortcuts.palette"), vec![mod_cap, "K"]),
                 (
                     tr(lang, "gui.shortcuts.inspector_toggle"),
@@ -2850,6 +3278,67 @@ fn mount_shortcuts_modal<S: GuiHost>(
         .on_close(|s: &mut S| {
             let gui = s.gui_mut();
             gui.shortcuts_modal_open = false;
+            gui.maybe_flush_pending_update_popup();
+        })
+        .child(body)
+        .build(k, layer);
+}
+
+fn mount_supported_agents_catalog_modal<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    layer: &mut Vec<El>,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) {
+    if !state.supported_agents_catalog_open {
+        return;
+    }
+    let k = &theme.kit;
+    let catalog_content =
+        crate::views::agents::render_supported_agents_catalog_card(state, theme, lang, dispatch);
+    let body = col()
+        .key("agents-supported-catalog-modal")
+        .w_full()
+        .min_w(0.0)
+        .shrink()
+        .min_h(0.0)
+        .px(16.0)
+        .pb(16.0)
+        .gap(12.0)
+        .child(
+            col()
+                .key("agents-supported-catalog-scroll")
+                .w_full()
+                .min_w(0.0)
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(catalog_content)
+                .scroll_bar(k),
+        )
+        .child(
+            row().w_full().justify_end().child(
+                Button::new(tr(lang, "agents.supported_catalog_close"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::CloseSupportedAgentsCatalog);
+                    })
+                    .build(k)
+                    .key("agents-supported-catalog-close-btn"),
+            ),
+        );
+
+    Dialog::new("agents-catalog", tr(lang, "agents.supported_catalog_title"))
+        .open(true)
+        .width(760.0)
+        .fit()
+        .on_close(|s: &mut S| {
+            let gui = s.gui_mut();
+            gui.supported_agents_catalog_open = false;
             gui.maybe_flush_pending_update_popup();
         })
         .child(body)
@@ -3072,26 +3561,20 @@ fn mount_onboarding_modal<S: GuiHost>(
                             .child(if granted {
                                 status_pill(
                                     theme,
-                                    match lang {
-                                        Language::En => "Granted",
-                                        Language::Vi => "Đã cấp",
-                                    },
+                                    tr(lang, "gui.modal.granted"),
                                     k.c.success.fg,
                                     k.c.success.bg,
                                     k.c.success.border,
                                 )
                             } else {
-                                Button::new(match lang {
-                                    Language::En => "Grant",
-                                    Language::Vi => "Cấp quyền",
-                                })
-                                .variant(ButtonVariant::Outline)
-                                .control_size(ControlSize::Mini)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(s, tx, GuiAction::GrantPermission(pid));
-                                })
-                                .build(k)
-                                .key(format!("onboarding-grant-{}", pid.key_slug()))
+                                Button::new(tr(lang, "gui.modal.grant"))
+                                    .variant(ButtonVariant::Outline)
+                                    .control_size(ControlSize::Mini)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(s, tx, GuiAction::GrantPermission(pid));
+                                    })
+                                    .build(k)
+                                    .key(format!("onboarding-grant-{}", pid.key_slug()))
                             }),
                     );
                 }
@@ -3120,6 +3603,74 @@ fn mount_onboarding_modal<S: GuiHost>(
                     .font(k.ty.small)
                     .color(k.c.text_muted)
                     .wrap(),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .gap(8.0)
+                    .child(
+                        col()
+                            .key("onboarding-feature-basket")
+                            .w_full()
+                            .padding(10.0)
+                            .gap(4.0)
+                            .radius(k.radius.sm)
+                            .fill(k.c.layer_02)
+                            .border(1.0, k.c.border_muted)
+                            .child(
+                                text(tr(lang, "gui.onboarding.basket_title"))
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_base),
+                            )
+                            .child(
+                                text(tr(lang, "gui.onboarding.basket_desc"))
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted)
+                                    .wrap(),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .key("onboarding-feature-vault-undo")
+                            .w_full()
+                            .padding(10.0)
+                            .gap(4.0)
+                            .radius(k.radius.sm)
+                            .fill(k.c.layer_02)
+                            .border(1.0, k.c.border_muted)
+                            .child(
+                                text(tr(lang, "gui.onboarding.vault_undo_title"))
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_base),
+                            )
+                            .child(
+                                text(tr(lang, "gui.onboarding.vault_undo_desc"))
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted)
+                                    .wrap(),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .key("onboarding-feature-dev-permanent")
+                            .w_full()
+                            .padding(10.0)
+                            .gap(4.0)
+                            .radius(k.radius.sm)
+                            .fill(k.c.layer_02)
+                            .border(1.0, k.c.border_muted)
+                            .child(
+                                text(tr(lang, "gui.onboarding.dev_permanent_title"))
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_base),
+                            )
+                            .child(
+                                text(tr(lang, "gui.onboarding.dev_permanent_desc"))
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted)
+                                    .wrap(),
+                            ),
+                    ),
             )
             .child(
                 row()
@@ -3223,10 +3774,7 @@ fn mount_onboarding_modal<S: GuiHost>(
         .unwrap_or((k.radius.md, 16.0, None));
     let title_text = tr(lang, "gui.onboarding.title");
     let title_font = dm_title.unwrap_or_else(|| k.ty.ui_medium.lh(16.0));
-    let close_label = match lang {
-        Language::En => "Close",
-        Language::Vi => "Đóng",
-    };
+    let close_label = tr(lang, "gui.modal.btn_close");
     let dismiss = IconButton::new(k.glyph.close)
         .variant(IconButtonVariant::Ghost)
         .control_size(ControlSize::Regular)

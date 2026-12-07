@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use broomie_platform::is_cloud_placeholder_metadata;
+pub use broomie_platform::normalize_usrmerge_path;
 use jwalk::WalkDir;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -121,12 +122,14 @@ pub fn parse_dpkg_s_map(raw: &str) -> HashMap<PathBuf, String> {
         if path_str.len() > 1 && path_str.ends_with('/') {
             continue;
         }
-        let primary_pkg = pkg_list
-            .split(',')
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(pkg) = primary_pkg {
+        let pkgs: Vec<&str> = pkg_list.split(',').map(str::trim).collect();
+        if pkgs
+            .iter()
+            .any(|p| p.is_empty() || p.contains(char::is_whitespace))
+        {
+            continue;
+        }
+        if let Some(&pkg) = pkgs.first() {
             map.insert(PathBuf::from(path_str), pkg.to_string());
         }
     }
@@ -144,7 +147,11 @@ pub fn parse_rpm_qal_map(raw: &str) -> HashMap<PathBuf, String> {
 
     for line in raw.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed == "(contains no files)" {
+        if trimmed.is_empty()
+            || trimmed == "(contains no files)"
+            || trimmed == "(none)"
+            || trimmed.ends_with("\t(none)")
+        {
             continue;
         }
 
@@ -182,8 +189,196 @@ pub fn parse_rpm_qal_map(raw: &str) -> HashMap<PathBuf, String> {
     map
 }
 
+/// Parses Alpine `apk info -L` (multi-line `<pkg> contains:` blocks) or `apk info --who-owns`
+/// (`<path> is owned by <pkg>`) output into a `path -> package` map.
+#[must_use]
+pub fn parse_apk_files_map(raw: &str) -> HashMap<PathBuf, String> {
+    let mut map = HashMap::new();
+    let mut current_pkg: Option<String> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            current_pkg = None;
+            continue;
+        }
+        if let Some((path_part, owner_part)) = trimmed.split_once(" is owned by ") {
+            let p = path_part.trim();
+            let pkg = owner_part.trim();
+            if p.starts_with('/') && !pkg.is_empty() {
+                map.insert(PathBuf::from(p), pkg.to_string());
+            }
+            continue;
+        }
+        if let Some(pkg_raw) = trimmed.strip_suffix(" contains:") {
+            let pkg = pkg_raw.trim();
+            current_pkg = (!pkg.is_empty()).then(|| pkg.to_string());
+            continue;
+        }
+        if let Some(ref pkg) = current_pkg {
+            let abs = if trimmed.starts_with('/') {
+                trimmed.to_string()
+            } else {
+                format!("/{trimmed}")
+            };
+            if abs.len() > 1 && !abs.ends_with('/') {
+                map.insert(PathBuf::from(abs), pkg.clone());
+            }
+        }
+    }
+    map
+}
+
+/// Parses Void Linux `xbps-query -o` (`<path>: <pkg>` / `<path> -> <pkg>`) or `xbps-query -f`
+/// (`<pkg>\t</path>`) output into a `path -> package` map.
+#[must_use]
+pub fn parse_xbps_files_map(raw: &str) -> HashMap<PathBuf, String> {
+    let mut map = HashMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((left, right)) = trimmed.split_once('\t') {
+            let pkg = left.trim();
+            let path_str = right.trim();
+            if !pkg.is_empty()
+                && path_str.starts_with('/')
+                && !(path_str.len() > 1 && path_str.ends_with('/'))
+            {
+                map.insert(PathBuf::from(path_str), pkg.to_string());
+                continue;
+            }
+        }
+        if let Some((path_part, rest)) = trimmed
+            .split_once(": ")
+            .or_else(|| trimmed.split_once(" -> "))
+        {
+            let path_str = path_part.trim();
+            let pkg = rest.split([' ', '(']).next().map(str::trim).unwrap_or("");
+            if path_str.starts_with('/')
+                && !pkg.is_empty()
+                && !(path_str.len() > 1 && path_str.ends_with('/'))
+            {
+                map.insert(PathBuf::from(path_str), pkg.to_string());
+            }
+        }
+    }
+    map
+}
+
+/// Parses openSUSE `zypper` / `rpm` package-to-file output (delegating to [`parse_rpm_qal_map`]).
+#[must_use]
+pub fn parse_zypper_rpm_map(raw: &str) -> HashMap<PathBuf, String> {
+    parse_rpm_qal_map(raw)
+}
+
+/// Extracts the owning Flatpak app/runtime ID from a system or user Flatpak installation path.
+#[must_use]
+pub fn parse_flatpak_owner_from_path(path: &Path) -> Option<String> {
+    let raw = path.to_string_lossy();
+    let norm = raw.replace('\\', "/");
+    for marker in [
+        "/var/lib/flatpak/app/",
+        "/var/lib/flatpak/runtime/",
+        "/.local/share/flatpak/app/",
+        "/.local/share/flatpak/runtime/",
+    ] {
+        if let Some(rest) = norm.split(marker).nth(1) {
+            let id = rest.split('/').next().map(str::trim).unwrap_or("");
+            if !id.is_empty() {
+                return Some(id.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Extracts the owning Snap package name from a `/snap/<pkg>/<rev>/...` path.
+#[must_use]
+pub fn parse_snap_owner_from_path(path: &Path) -> Option<String> {
+    let raw = path.to_string_lossy();
+    let norm = raw.replace('\\', "/");
+    let rest = norm.strip_prefix("/snap/")?;
+    let pkg = rest.split('/').next().map(str::trim).unwrap_or("");
+    if pkg.is_empty() || matches!(pkg, "bin" | "README") {
+        None
+    } else {
+        Some(pkg.to_string())
+    }
+}
+
+/// Extracts the owning Nix derivation name from a `/nix/store/<32-char-hash>-<name>/...` path.
+#[must_use]
+pub fn parse_nix_owner_from_path(path: &Path) -> Option<String> {
+    let raw = path.to_string_lossy();
+    let norm = raw.replace('\\', "/");
+    let rest = norm.strip_prefix("/nix/store/")?;
+    let store_entry = rest.split('/').next().unwrap_or("");
+    let (hash, name) = store_entry.split_once('-')?;
+    if hash.len() >= 16 && !name.is_empty() {
+        Some(name.to_string())
+    } else {
+        None
+    }
+}
+
+/// Infers ownership for container/store package paths (`/nix/store`, `/snap`, Flatpak).
+#[must_use]
+pub fn classify_special_linux_path_owner(path: &Path) -> Option<(&'static str, String)> {
+    if let Some(pkg) = parse_flatpak_owner_from_path(path) {
+        return Some(("flatpak", pkg));
+    }
+    if let Some(pkg) = parse_snap_owner_from_path(path) {
+        return Some(("snap", pkg));
+    }
+    if let Some(pkg) = parse_nix_owner_from_path(path) {
+        return Some(("nix", pkg));
+    }
+    None
+}
+
+/// Parses `flatpak list --columns=application,version` TSV/whitespace output into app IDs.
+#[must_use]
+pub fn parse_flatpak_installed_ids(raw: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("Application ID") {
+            continue;
+        }
+        if let Some(id) = trimmed.split(['\t', ' ']).next().map(str::trim)
+            && !id.is_empty()
+            && !id.eq_ignore_ascii_case("application")
+            && id.contains('.')
+        {
+            ids.push(id.to_string());
+        }
+    }
+    ids
+}
+
+/// Parses `snap list` output into installed snap package names.
+#[must_use]
+pub fn parse_snap_installed_names(raw: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("Name ") || trimmed.starts_with("Name\t") {
+            continue;
+        }
+        if let Some(name) = trimmed.split_whitespace().next()
+            && !name.is_empty()
+        {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
 /// Classifies an arbitrary list of `(path, size_bytes)` entries against a pre-parsed package
-/// `owner_map`, returning top `top_n` package buckets and unpackaged files.
+/// `owner_map` (with automatic `usrmerge` `/bin` <-> `/usr/bin` path normalization), returning
+/// top `top_n` package buckets and unpackaged files.
 #[must_use]
 pub fn classify_tree_package_ownership(
     root: &Path,
@@ -193,6 +388,13 @@ pub fn classify_tree_package_ownership(
     top_n: usize,
 ) -> PackageOwnershipReport {
     let mgr_label = manager_name.unwrap_or("unknown");
+    let mut norm_owner_map: HashMap<PathBuf, &str> = HashMap::with_capacity(owner_map.len());
+    for (k, v) in owner_map {
+        norm_owner_map
+            .entry(normalize_usrmerge_path(k))
+            .or_insert(v.as_str());
+    }
+
     let mut pkg_owned_files = 0u64;
     let mut pkg_owned_bytes = 0u64;
     let mut unpackaged_files = 0u64;
@@ -201,10 +403,17 @@ pub fn classify_tree_package_ownership(
     let mut unpackaged = Vec::new();
 
     for (path, size_bytes) in files {
-        if let Some(pkg) = owner_map.get(path) {
+        let owner = owner_map.get(path).map(String::as_str).or_else(|| {
+            let norm = normalize_usrmerge_path(path);
+            owner_map
+                .get(&norm)
+                .map(String::as_str)
+                .or_else(|| norm_owner_map.get(&norm).copied())
+        });
+        if let Some(pkg) = owner {
             pkg_owned_files += 1;
             pkg_owned_bytes = pkg_owned_bytes.saturating_add(*size_bytes);
-            let entry = pkg_buckets.entry(pkg.as_str()).or_insert((0, 0));
+            let entry = pkg_buckets.entry(pkg).or_insert((0, 0));
             entry.0 += 1;
             entry.1 = entry.1.saturating_add(*size_bytes);
         } else {
@@ -313,10 +522,28 @@ pub fn inspect_package_disk_ownership(
     }
 
     let PackageOwnerQuery {
-        manager_name,
-        owner_map,
+        mut manager_name,
+        mut owner_map,
         mut notes,
     } = query_os_package_owners(cancel)?;
+    if cfg!(target_os = "linux") {
+        let mut store_mgr: Option<&'static str> = None;
+        for (path, _) in &files {
+            if !owner_map.contains_key(path)
+                && let Some((mgr, pkg)) = classify_special_linux_path_owner(path)
+            {
+                owner_map.insert(path.clone(), pkg);
+                if store_mgr.is_none() {
+                    store_mgr = Some(mgr);
+                }
+            }
+        }
+        if manager_name.is_none()
+            && let Some(mgr) = store_mgr
+        {
+            manager_name = Some(mgr.to_string());
+        }
+    }
     if truncated {
         notes.push(format!(
             "Scan truncated at max_files limit ({max_files} files)."
@@ -376,8 +603,21 @@ fn query_os_package_owners(cancel: &CancellationToken) -> Result<PackageOwnerQue
             args: &["-qa", "--queryformat", "[%{NAME}\t%{FILENAMES}\n]"],
             parser: parse_rpm_qal_map,
         },
+        Probe {
+            name: "apk",
+            bin: "apk",
+            args: &["info", "-L"],
+            parser: parse_apk_files_map,
+        },
+        Probe {
+            name: "xbps",
+            bin: "xbps-query",
+            args: &["-o", "/*"],
+            parser: parse_xbps_files_map,
+        },
     ];
 
+    let mut fallback_empty: Option<PackageOwnerQuery> = None;
     for probe in PROBES {
         if cancel.is_cancelled() {
             return Err(AnalyzerError::Cancelled);
@@ -385,6 +625,11 @@ fn query_os_package_owners(cancel: &CancellationToken) -> Result<PackageOwnerQue
         if !command_exists(probe.bin) {
             continue;
         }
+        let effective_name = if probe.name == "rpm" && command_exists("zypper") {
+            "zypper"
+        } else {
+            probe.name
+        };
         match broomie_platform::run_command_bounded(
             probe.bin,
             probe.args,
@@ -395,38 +640,111 @@ fn query_os_package_owners(cancel: &CancellationToken) -> Result<PackageOwnerQue
             Ok(out) => {
                 let text = String::from_utf8_lossy(&out.stdout);
                 let map = (probe.parser)(&text);
-                let mut notes = Vec::new();
-                if !out.status.success() && map.is_empty() {
-                    notes.push(format!(
-                        "{} exited with non-zero status ({:?}); ownership map may be incomplete.",
-                        probe.bin,
-                        out.status.code()
-                    ));
+                if !map.is_empty() {
+                    let mut notes = Vec::new();
+                    if !out.status.success() {
+                        notes.push(format!(
+                            "{} exited with non-zero status ({:?}); ownership map may be partial.",
+                            probe.bin,
+                            out.status.code()
+                        ));
+                    }
+                    return Ok(PackageOwnerQuery {
+                        manager_name: Some(effective_name.to_string()),
+                        owner_map: map,
+                        notes,
+                    });
                 }
-                return Ok(PackageOwnerQuery {
-                    manager_name: Some(probe.name.to_string()),
-                    owner_map: map,
-                    notes,
-                });
+                if fallback_empty.is_none() {
+                    let mut notes = Vec::new();
+                    if !out.status.success() {
+                        notes.push(format!(
+                            "{} exited with non-zero status ({:?}); ownership map may be incomplete.",
+                            probe.bin,
+                            out.status.code()
+                        ));
+                    }
+                    fallback_empty = Some(PackageOwnerQuery {
+                        manager_name: Some(effective_name.to_string()),
+                        owner_map: map,
+                        notes,
+                    });
+                }
             }
             Err(err) => {
-                return Ok(PackageOwnerQuery {
-                    manager_name: Some(probe.name.to_string()),
-                    owner_map: HashMap::new(),
-                    notes: vec![format!(
-                        "Failed to query {} package database: {err}",
-                        probe.bin
-                    )],
-                });
+                if fallback_empty.is_none() {
+                    fallback_empty = Some(PackageOwnerQuery {
+                        manager_name: Some(effective_name.to_string()),
+                        owner_map: HashMap::new(),
+                        notes: vec![format!(
+                            "Failed to query {} package database: {err}",
+                            probe.bin
+                        )],
+                    });
+                }
             }
         }
+    }
+
+    if command_exists("flatpak")
+        && let Ok(out) = broomie_platform::run_command_bounded(
+            "flatpak",
+            &["list", "--columns=application,version"],
+            &[("LC_ALL", "C")],
+            PKG_QUERY_TIMEOUT,
+            PKG_QUERY_MAX_BYTES,
+        )
+        && out.status.success()
+    {
+        let ids = parse_flatpak_installed_ids(&String::from_utf8_lossy(&out.stdout));
+        return Ok(PackageOwnerQuery {
+            manager_name: Some("flatpak".to_string()),
+            owner_map: HashMap::new(),
+            notes: vec![format!(
+                "Detected {} installed Flatpak app(s)/runtime(s).",
+                ids.len()
+            )],
+        });
+    }
+
+    if command_exists("snap")
+        && let Ok(out) = broomie_platform::run_command_bounded(
+            "snap",
+            &["list"],
+            &[("LC_ALL", "C")],
+            PKG_QUERY_TIMEOUT,
+            PKG_QUERY_MAX_BYTES,
+        )
+        && out.status.success()
+    {
+        let snaps = parse_snap_installed_names(&String::from_utf8_lossy(&out.stdout));
+        return Ok(PackageOwnerQuery {
+            manager_name: Some("snap".to_string()),
+            owner_map: HashMap::new(),
+            notes: vec![format!(
+                "Detected {} installed Snap package(s).",
+                snaps.len()
+            )],
+        });
+    }
+
+    if Path::new("/nix/store").is_dir() {
+        return Ok(PackageOwnerQuery {
+            manager_name: Some("nix".to_string()),
+            owner_map: HashMap::new(),
+            notes: vec!["Using /nix/store path attribution.".to_string()],
+        });
+    }
+
+    if let Some(empty) = fallback_empty {
+        return Ok(empty);
     }
 
     Ok(PackageOwnerQuery {
         manager_name: None,
         owner_map: HashMap::new(),
         notes: vec![
-            "No supported Linux package database (pacman, dpkg, rpm) found in PATH; showing all files as unpackaged.".to_string(),
+            "No supported Linux package database (pacman, dpkg, rpm/zypper, apk, xbps, flatpak, snap, nix) found; showing files as unpackaged.".to_string(),
         ],
     })
 }
@@ -439,7 +757,79 @@ fn query_os_package_owners(
         manager_name: None,
         owner_map: HashMap::new(),
         notes: vec![
-            "Linux package ownership lens is only supported on Linux (pacman/dpkg/rpm); showing all files as unpackaged.".to_string(),
+            "Linux package ownership lens is only supported on Linux; showing all files as unpackaged.".to_string(),
         ],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usrmerge_and_multi_distro_parsers_work() {
+        let dpkg = "bash: /bin/bash\ncoreutils: /usr/bin/ls\n";
+        let owner_map = parse_dpkg_s_map(dpkg);
+        let files = vec![
+            (PathBuf::from("/usr/bin/bash"), 1024),
+            (PathBuf::from("/bin/ls"), 512),
+            (PathBuf::from("/usr/local/bin/custom"), 256),
+        ];
+        let report =
+            classify_tree_package_ownership(Path::new("/"), &files, &owner_map, Some("dpkg"), 10);
+        assert_eq!(report.pkg_owned_files, 2);
+        assert_eq!(report.pkg_owned_bytes, 1536);
+        assert_eq!(report.unpackaged_files, 1);
+
+        let apk_raw = "busybox-1.36.1-r0 contains:\nbin/busybox\nbin/sh\n";
+        let apk_map = parse_apk_files_map(apk_raw);
+        assert_eq!(
+            apk_map.get(Path::new("/bin/busybox")).map(String::as_str),
+            Some("busybox-1.36.1-r0")
+        );
+
+        let xbps_raw = "/usr/bin/rg: ripgrep-14.1.0_1 (installed)\n";
+        let xbps_map = parse_xbps_files_map(xbps_raw);
+        assert_eq!(
+            xbps_map.get(Path::new("/usr/bin/rg")).map(String::as_str),
+            Some("ripgrep-14.1.0_1")
+        );
+
+        assert_eq!(
+            parse_flatpak_owner_from_path(Path::new(
+                "/var/lib/flatpak/app/org.mozilla.firefox/x86_64/stable/active/files/bin/firefox"
+            ))
+            .as_deref(),
+            Some("org.mozilla.firefox")
+        );
+        assert_eq!(
+            parse_snap_owner_from_path(Path::new("/snap/firefox/4173/usr/lib/firefox/firefox"))
+                .as_deref(),
+            Some("firefox")
+        );
+        assert_eq!(
+            parse_nix_owner_from_path(Path::new(
+                "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bash-5.2p26/bin/bash"
+            ))
+            .as_deref(),
+            Some("bash-5.2p26")
+        );
+
+        // SEC-25 / SEC-36: localized diversion lines with spaces before `: /` do not falsely map,
+        // `(none)` RPM entries are skipped, and short `Application\tVersion` Flatpak headers skip cleanly.
+        let dpkg_diversion = "lokale Umleitung von /usr/bin/foo zu /usr/bin/foo.distrib: /usr/bin/foo\ncoreutils: /usr/bin/env\n";
+        let dp = parse_dpkg_s_map(dpkg_diversion);
+        assert_eq!(dp.len(), 1);
+        assert_eq!(
+            dp.get(Path::new("/usr/bin/env")).map(String::as_str),
+            Some("coreutils")
+        );
+
+        let rpm_none = "gpg-pubkey\t(none)\nbash\t/usr/bin/bash\n";
+        let rm = parse_rpm_qal_map(rpm_none);
+        assert_eq!(rm.len(), 1);
+
+        let fp_hdr = "Application\tVersion\norg.gimp.GIMP\t2.10.38\n";
+        assert_eq!(parse_flatpak_installed_ids(fp_hdr), vec!["org.gimp.GIMP"]);
+    }
 }

@@ -1,0 +1,107 @@
+# Mô hình An toàn Broomie (`v1.0.0 GA`)
+
+Broomie áp dụng cơ chế bảo vệ đóng khi gặp lỗi (**fail-closed**) trước mọi thao tác xóa tệp, sửa đổi SQLite, ngắt tiến trình, giải mã ổ đĩa hay thao tác từ xa.
+
+---
+
+## 1. Các Chế độ Xóa & Sinh Kịch bản Có thể Kiểm toán
+
+- **`DryRun` & `--emit-script <ĐƯỜNG_DẪN>`**: Liệt kê đối tượng và tính toán dung lượng thu hồi mà không làm thay đổi hệ thống tệp. Tùy chọn `--emit-script` xuất kịch bản `.sh` (POSIX) hoặc `.ps1` (PowerShell) đã thoát ký tự đặc biệt an toàn để người dùng kiểm tra thủ công trước khi tự chạy.
+- **`Trash` (Mặc định)**: Di chuyển tệp và thư mục vào Thùng rác hệ điều hành qua crate `trash`, cho phép hoàn tác dễ dàng.
+- **`Permanent` (`--permanent`)**: Xóa trực tiếp sau khi có xác nhận rõ ràng (và tự động đặt lại về `Trash` sau khi thực thi trên GUI).
+- **`Shred` (`--shred`)**: Ghi đè tệp thông thường trước khi xóa vĩnh viễn đối với các mục riêng tư nhạy cảm (đi kèm cảnh báo wear-leveling trên SSD/CoW).
+
+---
+
+## 2. Bất biến Bảo vệ của `SafetyGuard`
+
+1. **Danh sách chặn Đường dẫn Bảo vệ & Miễn trừ Cache Ephemeral**:
+   - Chặn vô điều kiện `/`, `/bin`, `/sbin`, `/usr`, `/etc`, `/lib`, `/lib64`, `/boot`, `/dev`, `/proc`, `/sys`, `/System`, `C:\Windows`, `C:\Program Files`, `C:\Program Files (x86)`, bản thân `$HOME`, `.ssh`, `.gnupg`, `.aws` ở mọi độ sâu, mọi mục gốc chứa `.git` hoặc `.env*`, swapfile Linux đang hoạt động (`/proc/swaps`), ranh giới điểm gắn kết (`st_dev`), và hệ thống tệp chỉ đọc.
+   - Bên trong thư mục gốc cache tạm thời đã xác thực, chỉ cho phép `.git`/`.env*` ở đúng vị trí phụ thuộc/cache đã biết (ví dụ `.build/checkouts/.../.git`, `.cargo/git/checkouts/.../.git`, `node_modules`, `Pods`, `.nx/cache/<entry>`), nhưng vẫn từ chối tuyệt đối mọi symlink mang tên `.git`/`.env*` hoặc trỏ thoát ra ngoài.
+2. **Xác nhận Rổ thu thập (`Collector Basket`) & Sàn An toàn Không thể Vượt qua**:
+   - Quét trước `.git`/`.env*` lồng nhau (`InspectCollectorBasketRisks`) và buộc xác nhận riêng ngay cả ở chế độ `Trash`. Các đường dẫn hệ điều hành, `$HOME`, `.ssh`/`.gnupg`/`.aws`, điểm gắn kết đang hoạt động và symlink thoát ra ngoài không bao giờ được phép vượt qua kể cả khi bật `allow_nested_project_markers`.
+3. **Chống Thoát qua Symlink & Xác thực Đệ quy Trước khi Xóa**:
+   - Gọi `symlink_metadata()` trước khi chạm vào mục tiêu; kiểm tra toàn bộ cây con trước khi thực hiện batch Trash/Permanent/Shred; dùng `fstatat`/`openat(..., O_NOFOLLOW | O_CLOEXEC)` không vượt ranh giới thiết bị `st_dev`.
+4. **Bảo vệ Tiến trình Đang chạy, SQLite WAL, `whitelist` & Dịch vụ Hệ thống**:
+   - Kiểm tra tiến trình 3 trạng thái (`ProcessInspector`, đóng khi kết quả không chắc chắn `ProcessProbeInconclusive`), kiểm tra tệp `-wal`/`-shm` trong cửa sổ 5 giây (`SqliteWalActive`), nạp danh sách loại trừ từ `paths.config_dir.join("whitelist")` qua `StandardPaths`, và bảo vệ `WorkingDirectory` của dịch vụ đang hoạt động cùng thư mục đồng bộ đám mây.
+5. **Nhật ký Kiểm toán SQLite (`SCHEMA_V11`) & `operations.log` Nối thêm**:
+   - Mọi thao tác được ghi vào `telemetry.db` (`audit_logs`) và nối thêm vào `paths.state_dir.join("operations.log")`. Các luồng chỉ đọc dùng `StorageDb::open_read_only` (`query_only = ON`).
+6. **Bộ kiểm lỗi `Winapp2.ini` Nghiêm ngặt & Cấm Dọn Registry**:
+   - `transpile_winapp2_ini` hỗ trợ kiểm tra SHA-256, **tuyệt đối không chuyển đổi** `RegKey#` thành trình dọn registry, từ chối mọi mẫu rộng trỏ vào thư mục người dùng (`C:\Users\*`, `%UserProfile%\*.*`, `$HOME/*`, `~/*`, `%UserProfile%\Documents\*`), từ chối đường dẫn UNC (`\\server\share\*`) và `CurDir`, và ép mọi quy tắc đi qua `lint_rule_definition`.
+7. **File Locksmith Tự động & `WipeFreeSpace` Có Giới hạn**:
+   - Khi gặp lỗi khóa tệp (`EBUSY`, `ETXTBSY`, `ERROR_SHARING_VIOLATION`, `ERROR_LOCK_VIOLATION`), `broomie-core` tự động kiểm tra tiến trình giữ khóa và phát sự kiện `FileLocksDetectedForFailure`.
+   - `wipe_free_space` tạo tệp tạm bằng `OpenOptions::create_new(true)` được bảo vệ bởi `TempWipeFileGuard` (đảm bảo dọn sạch qua `Drop` dù lỗi hoặc hủy), giữ lại `reserve_free_bytes`, kiểm tra `CancellationToken` mỗi 1 MiB, và luôn cảnh báo hao mòn SSD/NVMe TRIM.
+
+---
+
+## 3. Đặc quyền Tối thiểu & Nâng quyền Cục bộ
+
+- Broomie không bao giờ chạy TUI/CLI dưới quyền root/Administrator mặc định. Các mục cần quyền cao được gắn nhãn `ElevationPlan` (`pkexec`/`sudo`, `osascript`, UAC).
+- Mật khẩu quản trị (`ElevationPassword` được `Zeroize` trong bộ nhớ và che trong `Debug`) được xác thực cục bộ một lần và không bao giờ đi qua daemon IPC. Lớp log `TracingDiagnosticLayer` tự động che các khóa `password`, `secret`, `token`, `credential`.
+
+---
+
+## 4. Bảo vệ Agent Reaper, ProBalance-Lite & App Sleep
+
+- Không bao giờ gửi tín hiệu tới PID `0`, PID `1`, chính tiến trình `broomie`, shell cha, trình giả lập terminal, nhân hệ điều hành, dịch vụ âm thanh (`pipewire`, `wireplumber`, `pulseaudio`, `coreaudiod`) hoặc trình quản lý cửa sổ/compositor (`systemd`, `launchd`, `WindowServer`, `dwm.exe`, `csrss.exe`, `sway`, `Hyprland`, `kwin_wayland`, `gnome-shell`, `dbus-daemon`).
+- Với tiến trình `TrueZombie` (`Z`), gửi `SIGCHLD` cho tiến trình cha trước khi hỏi người dùng về việc xử lý cha/PGID.
+- **ProBalance-Lite (`probalance.rs`)**: Tắt mặc định, kẹp `target_nice` trong `5..=19`, **không bao giờ tăng mức ưu tiên** (`target_nice < current_nice` bị từ chối).
+- **App Sleep (`sleep_mode.rs`)**: Lưu trạng thái `app_sleep_state` vào `SCHEMA_V11` và kiểm tra danh sách PID được bảo vệ trước khi gửi `SIGSTOP`/`SIGCONT` (`NtSuspendProcess`/`NtResumeProcess`).
+
+---
+
+## 5. Rào chắn Khôi phục Dữ liệu (`broomie-recovery`)
+
+1. **Đảm bảo 0 Byte Ghi lên Nguồn (`O_RDONLY`)**:
+   - Không bao giờ tự mount, unmount, chạy `fsck`/`chkdsk` hoặc sửa bảng phân vùng. Trên Unix mở nguồn với `O_RDONLY | O_NONBLOCK`; trên Windows mở với `GENERIC_READ` + `FSCTL_ALLOW_EXTENDED_DASD_IO`.
+   - Áp dụng thống nhất trên mọi động cơ Giai đoạn A/B/C: quét metadata **7 họ hệ tập tin** (`NTFS`, `FAT`/`exFAT`, `ext2`–`ext4`, `HFS+`/`HFSX`, `APFS`, `Btrfs`, `XFS`), `ddrescue -m` & tạm dừng nhiệt (`> 55°C` / tiếp tục `<= 48°C`), `--fill-mode` (từ chối thiết bị khối thô hoặc tệp nguồn, chỉ ghi vào tệp `.img` đích), `untrunc` MP4, tìm kiếm từ khóa, MACB, mở khóa trong RAM, ACR Stitcher, Virtual RAID/SHR và Di tản khẩn cấp.
+2. **Bảo vệ Ổ đĩa Đích Khác Ổ Nguồn (`Different-Volume Guard`)**:
+   - Kiểm tra thiết bị vật lý gốc (`sysfs`/`dm-crypt`, `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`, Disk Arbitration) và phân loại `DestinationCheck::{Separate, SameDrive, Unknown}`.
+   - **Chặn cứng `SameDrive`** (`RecoveryError::SameDriveDestination`) khi xuất tệp Giai đoạn 3/4 hoặc tạo ảnh `.img`; yêu cầu xác nhận tường minh (`allow_unknown_destination`) đối với `Unknown`.
+3. **Làm sạch Siêu dữ liệu Không tin cậy & Chống Bidi Spoofing**:
+   - `lexical_normalize` và `validate_relative_subpath` chặn ký tự null và `..`; `portable_name` loại bỏ ký tự điều khiển và các mã đảo hướng Unicode Bidi (`U+061C`, `U+200E..=U+200F`, `U+202A..=U+202E`, `U+2066..=U+2069`), thêm tiền tố `_` cho tên thiết bị dành riêng trên Windows (`CON`, `NUL`, `COM1..9`, `LPT1..9`).
+   - `write_atomic_noclobber` ghi ra tệp tạm `0o600`, `sync_all()`, và đổi tên không ghi đè (`stem (1).ext`).
+4. **Mở khóa Mã hóa Hoàn toàn trong RAM (`BitLocker`, `LUKS2`, `FileVault`)**:
+   - Bọc mật khẩu/khóa khôi phục trong `SecretRecoveryKey(Zeroizing<String>)` (`ZeroizeOnDrop`, `Debug` in ra `"[REDACTED]"`, `#[serde(skip)]`, 0 byte khóa hay bản rõ ghi ra đĩa).
+   - Giới hạn tham số KDF/AF chống tấn công từ chối dịch vụ (`argon2_memory_kib <= 1_048_576`, `argon2_parallel <= 16`, `argon2_iterations <= 64`, `pbkdf2_iterations <= 10_000_000`, `af_stripes <= 16_384`), từ chối chuẩn BitLocker cũ AES-CBC + Elephant Diffuser, và xóa sạch vùng nhớ khóa khi đóng phiên hoặc drop backend.
+5. **Di tản Khẩn cấp & Kiểm soát SSD TRIM**:
+   - Khi ổ đĩa chuyển sang `Warning`/`Failing` (`SmartFailureTransitionAlert`), ưu tiên di tản khóa SSH/GPG và kho Git bẩn trước tài liệu. `probe_ssd_trim_and_benchmark` từ chối ghi tệp benchmark lên ổ `Warning`/`Failing`.
+
+---
+
+## 6. Kho Cách ly Mã hóa `.bqv` (ChaCha20-Poly1305 AEAD)
+
+- Khóa chủ 32 byte từ OS CSPRNG lưu tại `paths.data_dir.join("quarantine/master.key")` (`0o600` trong thư mục `0o700`), luôn giữ trong `Zeroizing<[u8; 32]>`.
+- `quarantine_file` từ chối symlink, tệp không thông thường, đường dẫn hệ thống và placeholder đám mây; mã hóa theo từng khối `64 KiB` bằng RFC 8439 ChaCha20-Poly1305 AEAD với nonce riêng và AAD (`entry_id || original_path || blake3_hex`) vào tệp `.bqv` tạm, `sync_all()`, đổi tên nguyên tử rồi mới xóa tệp gốc.
+- `restore_quarantined_file` kiểm tra đích qua `validate_safe_restore_target`, xác thực mọi thẻ Poly1305 theo thời gian hằng số trước khi xuất dữ liệu, kiểm tra lại băm BLAKE3 và xóa sạch bộ đệm khóa/bản rõ. Mọi lỗi lật 1 bit ở magic, nonce, độ dài khối, bản mã, thẻ AEAD, cắt cụt hay đổi thứ tự khối đều đóng lỗi (`fail-closed`) mà không rò rỉ tệp đích.
+
+---
+
+## 7. Đề xuất Dọn dẹp Ký mật mã (`SignedCleanupProposal` — `broomie://plan/<hash>`)
+
+- Công cụ MCP `broomie_propose_cleanup_plan` **chỉ chấp nhận** `trash` và `dry_run` (từ chối `permanent`/`shred` bằng mã lỗi JSON-RPC `-32602`), ép `persist: false`, không tạo `proposal.key` và ghi `0` byte ra đĩa.
+- Tính `proposal_hash = blake3::hash(canonical_bytes)` (`uri = broomie://plan/<hash>`). Khi backend ở chế độ ghi (`RealCoreBackend::new_with_paths`), sử dụng khóa `proposal.key` (32 byte, `0o600`) để ký bằng `blake3::keyed_hash` và kiểm tra bằng so sánh thời gian hằng số `constant_time_eq_bytes`.
+- Nếu `proposal.key` không tồn tại khi chạy chỉ đọc, đề xuất trả về `signature_kind = "unsigned_no_device_key"` kèm cảnh báo rõ ràng; mọi sai lệch hash, sai lệch chữ ký MAC hoặc hết hạn TTL đều bị từ chối tuyệt đối (`HashMismatch`, `SignatureMismatch`, `Expired`), và việc thực thi qua `broomie plan apply` hoặc GUI/TUI luôn yêu cầu con người xác nhận trực tiếp.
+
+---
+
+## 8. Tự động Cập nhật Xác minh SHA-256 & Hạn chế của `broomie-helper` / `secret-run` / Homelab
+
+- **Cập nhật (`broomie update`)**: Bắt buộc khớp SHA-256 từ GitHub Releases (`verify_sha256_bytes`), chặn zip bomb, `..`, đường dẫn tuyệt đối/bắt đầu bằng `-`, symlink/hardlink trong gói nén và từ chối ghi đè nếu tệp thực thi đang là symlink.
+- **`broomie-helper` & `broomie-mcp`**: `broomie-mcp` chứa 41 công cụ chỉ đọc, **0** phụ thuộc vào `broomie-helper`, `RealCoreBackend::new_read_only_with_paths` trả về `BroomieError::ReadOnly` với mọi lệnh ghi/giải mã. `broomie-helper` chỉ cung cấp 4 RPC + `Ping`, từ chối mọi op lạ (`OutOfScopeRpc`), từ chối nâng mức ưu tiên CPU (`cpu_nice < current_nice` hoặc ngoài `0..=19`) và bảo vệ PID hệ thống.
+- **`broomie secret-run`**: Bỏ qua daemon IPC và thông báo cập nhật để giữ nguyên luồng stdio JSON-RPC, chỉ tiêm bí mật qua `Command::env` (không bao giờ truyền qua tham số dòng lệnh hay ghi log), kiểm tra chặt tên biến `[A-Za-z_][A-Za-z0-9_]*` và không chứa `\0`, tự động xóa `Zeroizing<String>` ngay sau khi khởi chạy tiến trình con.
+- **Homelab (`analyze ssh://`, `upgrade --remote`, `network ecmp`, `--prometheus`)**: Gọi thẳng `Command::new("ssh")` không qua shell với `-o BatchMode=yes -o ConnectTimeout=10 -o ClearAllForwardings=yes`, giữ nguyên kiểm tra khóa máy chủ nghiêm ngặt (**không bao giờ** truyền `StrictHostKeyChecking=no`), từ chối tiêm tham số `-...`, ký tự trắng và metacharacter shell. Prometheus `/metrics` tắt mặc định và chuyển `:9100`/`9100` về `127.0.0.1:9100` (chỉ phục vụ `GET /metrics`).
+
+---
+
+## 9. 7 Điều khoản Anti-Scope Tuyệt đối Cấm
+
+Các giới hạn này được kiểm chứng bằng bộ kiểm thử tự động `v100_ia_antiscope_audit` và `v100_security_audit` trên toàn bộ mã nguồn workspace:
+
+1. **KHÔNG** có trình dọn Registry hù dọa (scareware registry cleaner) hay công cụ tăng tốc RAM / "PC Speedup 1-Click" giả tạo.
+2. **KHÔNG** có trình cập nhật driver thương mại.
+3. **KHÔNG** có trình quản lý điện thoại USB MTP / ADB / iOS `usbmuxd` / `AFC`.
+4. **KHÔNG** có bất kỳ công cụ ghi/sửa đổi nào trong `broomie-mcp` (cố định **41** công cụ chỉ đọc).
+5. **KHÔNG** có trình diệt virus nhân hệ điều hành thời gian thực hay tường lửa nhân chặn kết nối ra ngoài.
+6. **KHÔNG** có thanh bên chatbot AI ép buộc, tường đăng nhập tài khoản đám mây hay thu thập telemetry gửi về máy chủ ngoài.
+7. **KHÔNG** có nền tảng giao diện thứ 3 (như Web UI) và **KHÔNG** thêm tab cấp cao ngoài 6 Hub (`Overview`, `Clean`, `Storage`, `Recovery`, `Live`, `System` — giữ `Clean` và `Recovery` tách biệt hoàn toàn). (Các tính năng mở rộng như dọn đám mây BYO OAuth hay `CompareView` đối chiếu hai khung được hoãn sang `v1.x`.)

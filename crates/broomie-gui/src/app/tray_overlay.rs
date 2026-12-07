@@ -1,0 +1,1725 @@
+//! Ambient System Tray Live Popover, Floating Mini-Widget & 15s Screen Cleaning Mode overlays.
+//!
+//! Uses Rune's isolated `OverlayHandle<T>` surfaces with prewarming (`prewarm: true`) and
+//! fingerprint-gated updates so idle overhead stays `< 1%` CPU and popover open latency stays
+//! `< 80ms`. Overlay user actions bridge back to `RuneAppState` via `AppHandle<RuneAppState>`
+//! (and optional `mpsc::UnboundedSender<TrayOverlayAction>` for isolated tests) through
+//! `dispatch_live`.
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::time::Duration;
+
+use broomie_core::{Language, ThemeKind};
+use broomie_i18n::{tr, tr_fmt};
+use rune::{
+    Align, AppHandle, Color, Cx, El, Key, KeyEvent, KeyPolicy, OverlayHandle, OverlayInput,
+    OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec, PhysicalInput, PhysicalKeyCode,
+    ScreenEdge, Tx, col, el, row, spacer, text,
+};
+use rune_kit::{Button, ButtonVariant, ControlSize, Progress, glyphs};
+use tokio::sync::mpsc;
+
+use super::dispatch::dispatch_live;
+use super::tray_poll::RuneAppState;
+use crate::state::{GuiAction, GuiState, format_bytes, format_rate, now_epoch_ms};
+
+const MAX_SPARK_POINTS: usize = 24;
+pub const SCREEN_CLEAN_DURATION_SECS: f32 = 15.0;
+pub const SCREEN_CLEAN_HOLD_ESC_SECS: f32 = 1.2;
+pub const SCREEN_CLEAN_DOUBLE_ESC_WINDOW_MS: u64 = 450;
+
+/// Actions emitted by the ambient tray overlays back to [`RuneAppState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayOverlayAction {
+    SmartCareScan,
+    KillProcess(u32),
+    SafeRenice { pid: u32, nice: i8 },
+    ToggleFloatingWidget,
+    StartScreenClean,
+    ExitScreenClean { cancelled: bool },
+    OpenMainWindow,
+    OpenPopoverFromMiniWidget,
+    HidePopover,
+}
+
+/// Thread-safe command bridge connecting isolated overlay state types back to [`RuneAppState`].
+#[derive(Clone)]
+pub struct OverlayCommandBridge {
+    app_handle: Option<AppHandle<RuneAppState>>,
+    test_tx: Option<mpsc::UnboundedSender<TrayOverlayAction>>,
+}
+
+impl std::fmt::Debug for OverlayCommandBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OverlayCommandBridge")
+            .field("has_app_handle", &self.app_handle.is_some())
+            .field("has_test_tx", &self.test_tx.is_some())
+            .finish()
+    }
+}
+
+impl OverlayCommandBridge {
+    pub fn from_app_handle(app_handle: AppHandle<RuneAppState>) -> Self {
+        Self {
+            app_handle: Some(app_handle),
+            test_tx: None,
+        }
+    }
+
+    pub fn from_channel(tx: mpsc::UnboundedSender<TrayOverlayAction>) -> Self {
+        Self {
+            app_handle: None,
+            test_tx: Some(tx),
+        }
+    }
+
+    pub fn send(&self, action: TrayOverlayAction) {
+        if let Some(tx) = &self.test_tx
+            && let Err(err) = tx.send(action.clone())
+        {
+            tracing::trace!(%err, "tray overlay test channel closed");
+        }
+        if let Some(handle) = &self.app_handle {
+            handle.update(move |state: &mut RuneAppState, tx: &mut Tx| {
+                handle_tray_overlay_action(state, tx, action);
+            });
+        }
+    }
+}
+
+/// Dispatches an overlay-originated [`TrayOverlayAction`] into [`RuneAppState`] cleanly through
+/// `dispatch_live`.
+pub fn handle_tray_overlay_action(
+    state: &mut RuneAppState,
+    tx: &mut Tx,
+    action: TrayOverlayAction,
+) {
+    match action {
+        TrayOverlayAction::SmartCareScan => {
+            state.app_handle.open();
+            state.app_handle.focus();
+            state.window_visible = true;
+            dispatch_live(state, tx, GuiAction::SmartCareScan);
+        }
+        TrayOverlayAction::KillProcess(pid) => {
+            state.app_handle.open();
+            state.app_handle.focus();
+            state.window_visible = true;
+            dispatch_live(state, tx, GuiAction::KillProcessPid(pid));
+        }
+        TrayOverlayAction::SafeRenice { pid, nice } => {
+            dispatch_live(state, tx, GuiAction::SafeRenicePid { pid, nice });
+        }
+        TrayOverlayAction::ToggleFloatingWidget => {
+            dispatch_live(state, tx, GuiAction::ToggleTrayFloatingWidget);
+        }
+        TrayOverlayAction::StartScreenClean => {
+            dispatch_live(state, tx, GuiAction::StartScreenCleanMode);
+        }
+        TrayOverlayAction::ExitScreenClean { cancelled } => {
+            dispatch_live(state, tx, GuiAction::StopScreenCleanMode { cancelled });
+        }
+        TrayOverlayAction::OpenMainWindow => {
+            state.tray_overlays.hide_popover(&mut state.gui);
+            state.app_handle.open();
+            state.app_handle.focus();
+            state.window_visible = true;
+        }
+        TrayOverlayAction::OpenPopoverFromMiniWidget => {
+            dispatch_live(state, tx, GuiAction::ShowTrayPopover);
+        }
+        TrayOverlayAction::HidePopover => {
+            dispatch_live(state, tx, GuiAction::HideTrayPopover);
+        }
+    }
+}
+
+/// Top resource consumer row displayed in the Tray Live Popover.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrayHogEntry {
+    pub pid: u32,
+    pub name: String,
+    pub cpu_percent: f32,
+    pub mem_bytes: u64,
+    pub energy_impact_score: Option<f32>,
+}
+
+/// Compact Bluetooth device battery summary displayed in [`TrayPopoverSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TrayBluetoothBattery {
+    pub name: String,
+    pub percent: Option<u8>,
+    pub charging: bool,
+}
+
+/// Compact immutable snapshot shared by [`TrayPopoverState`] and [`FloatingMiniWidgetState`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrayPopoverSnapshot {
+    pub lang: Language,
+    pub theme_kind: ThemeKind,
+    pub cpu_percent: f32,
+    pub mem_percent: f32,
+    pub mem_used_bytes: u64,
+    pub mem_total_bytes: u64,
+    pub net_rx_bps: f64,
+    pub net_tx_bps: f64,
+    pub cpu_temp_c: Option<f32>,
+    pub nvme_temp_c: Option<f32>,
+    pub fan_rpm: Option<u32>,
+    pub health_score: Option<u8>,
+    pub agent_5h_cost_usd: f64,
+    pub floating_widget_enabled: bool,
+    pub cpu_history: Vec<f32>,
+    pub mem_history: Vec<f32>,
+    pub net_history: Vec<f32>,
+    pub top_hogs: Vec<TrayHogEntry>,
+    pub bluetooth_batteries: Vec<TrayBluetoothBattery>,
+    pub top_energy_hog: Option<(String, u32, f32)>,
+}
+
+impl Default for TrayPopoverSnapshot {
+    fn default() -> Self {
+        Self {
+            lang: Language::En,
+            theme_kind: ThemeKind::Adaptive,
+            cpu_percent: 0.0,
+            mem_percent: 0.0,
+            mem_used_bytes: 0,
+            mem_total_bytes: 0,
+            net_rx_bps: 0.0,
+            net_tx_bps: 0.0,
+            cpu_temp_c: None,
+            nvme_temp_c: None,
+            fan_rpm: None,
+            health_score: None,
+            agent_5h_cost_usd: 0.0,
+            floating_widget_enabled: false,
+            cpu_history: Vec::new(),
+            mem_history: Vec::new(),
+            net_history: Vec::new(),
+            top_hogs: Vec::new(),
+            bluetooth_batteries: Vec::new(),
+            top_energy_hog: None,
+        }
+    }
+}
+
+pub(crate) fn extract_fan_rpm(gui: &GuiState) -> Option<u32> {
+    gui.fan_rpm.or_else(|| {
+        gui.deep_sensors.as_ref().and_then(|ds| {
+            ds.notes.iter().find_map(|note| {
+                let lower = note.to_ascii_lowercase();
+                let rpm_idx = lower.find("rpm")?;
+                let before = note[..rpm_idx].trim_end();
+                before
+                    .rsplit(|c: char| !c.is_ascii_digit())
+                    .find(|s| !s.is_empty())
+                    .and_then(|digits| digits.parse::<u32>().ok())
+            })
+        })
+    })
+}
+
+fn select_top_3_indices<T>(items: &[T], cmp: impl Fn(&T, &T) -> std::cmp::Ordering) -> Vec<usize> {
+    let mut best: Vec<usize> = Vec::with_capacity(4);
+    for i in 0..items.len() {
+        best.push(i);
+        best.sort_by(|&a, &b| cmp(&items[a], &items[b]));
+        if best.len() > 3 {
+            best.pop();
+        }
+    }
+    best
+}
+
+fn proc_sort_cmp(
+    a: &broomie_core::monitor::TopProcessEntry,
+    b: &broomie_core::monitor::TopProcessEntry,
+) -> std::cmp::Ordering {
+    b.cpu_percent
+        .partial_cmp(&a.cpu_percent)
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then_with(|| b.mem_bytes.cmp(&a.mem_bytes))
+}
+
+impl TrayPopoverSnapshot {
+    pub fn from_gui(gui: &GuiState) -> Self {
+        let res = gui.resources.as_ref();
+        let cpu_percent = res.map_or(0.0, |r| r.cpu_total_percent);
+        let mem_used_bytes = res.map_or(0, |r| r.mem_used_bytes);
+        let mem_total_bytes = res.map_or(0, |r| r.mem_total_bytes);
+        let mem_percent = if mem_total_bytes > 0 {
+            ((mem_used_bytes as f64 / mem_total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32
+        } else {
+            0.0
+        };
+        let net_rx_bps = res.map_or(0.0, |r| r.net_rx_bytes_per_sec);
+        let net_tx_bps = res.map_or(0.0, |r| r.net_tx_bytes_per_sec);
+        let cpu_temp_c = res.and_then(|r| r.cpu_temp_celsius).or_else(|| {
+            gui.deep_sensors
+                .as_ref()
+                .and_then(|d| d.apple_silicon.as_ref().and_then(|a| a.cpu_temp_celsius))
+        });
+        let nvme_temp_c = gui
+            .deep_sensors
+            .as_ref()
+            .and_then(|d| d.apple_silicon.as_ref().and_then(|a| a.nvme_temp_celsius))
+            .or_else(|| {
+                gui.hardware_health.as_ref().and_then(|h| {
+                    h.smart_disks
+                        .iter()
+                        .filter_map(|d| d.temperature_celsius)
+                        .next()
+                })
+            });
+        let fan_rpm = extract_fan_rpm(gui);
+        let health_score = gui.health_score().map(|h| h.score);
+        let agent_5h_cost_usd = gui
+            .agent_usage
+            .as_ref()
+            .map_or(0.0, |u| u.rolling_window.window_usd);
+
+        let top_hogs = res
+            .map(|r| {
+                select_top_3_indices(&r.top_processes, proc_sort_cmp)
+                    .into_iter()
+                    .map(|idx| {
+                        let p = &r.top_processes[idx];
+                        let energy_impact_score = r
+                            .process_energy
+                            .iter()
+                            .find(|e| e.pid == p.pid)
+                            .map(|e| e.power_score);
+                        TrayHogEntry {
+                            pid: p.pid,
+                            name: p.name.clone(),
+                            cpu_percent: p.cpu_percent,
+                            mem_bytes: p.mem_bytes,
+                            energy_impact_score,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let bluetooth_batteries = gui
+            .hardware_health
+            .as_ref()
+            .map(|hw| {
+                hw.bluetooth_batteries
+                    .iter()
+                    .take(3)
+                    .map(|b| TrayBluetoothBattery {
+                        name: b.name.clone(),
+                        percent: b.battery_percent,
+                        charging: b.charging == Some(true),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let top_energy_hog = res
+            .and_then(|r| {
+                r.process_energy.iter().max_by(|a, b| {
+                    a.power_score
+                        .partial_cmp(&b.power_score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+            })
+            .map(|e| (e.name.clone(), e.pid, e.power_score));
+
+        let tail = |src: &std::collections::VecDeque<f32>| -> Vec<f32> {
+            let skip = src.len().saturating_sub(MAX_SPARK_POINTS);
+            src.iter().skip(skip).copied().collect()
+        };
+
+        let net_history: Vec<f32> = gui
+            .net_rx_history
+            .iter()
+            .zip(gui.net_tx_history.iter())
+            .rev()
+            .take(MAX_SPARK_POINTS)
+            .map(|(&rx, &tx)| (rx + tx).max(0.0))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+
+        Self {
+            lang: gui.active_lang(),
+            theme_kind: gui.active_theme(),
+            cpu_percent,
+            mem_percent,
+            mem_used_bytes,
+            mem_total_bytes,
+            net_rx_bps,
+            net_tx_bps,
+            cpu_temp_c,
+            nvme_temp_c,
+            fan_rpm,
+            health_score,
+            agent_5h_cost_usd,
+            floating_widget_enabled: gui.config.tray_floating_widget_enabled,
+            cpu_history: tail(&gui.cpu_history),
+            mem_history: tail(&gui.mem_history),
+            net_history,
+            top_hogs,
+            bluetooth_batteries,
+            top_energy_hog,
+        }
+    }
+}
+
+/// Compact fingerprint of overlay-visible state used to skip redundant `OverlayHandle::update` calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrayOverlayFingerprint {
+    pub hash: u64,
+    pub popover_open: bool,
+    pub floating_enabled: bool,
+    pub screen_clean_active: bool,
+}
+
+impl TrayOverlayFingerprint {
+    pub fn from_gui(gui: &GuiState) -> Self {
+        let res = gui.resources.as_ref();
+        let cpu_percent = res.map_or(0.0f32, |r| r.cpu_total_percent);
+        let mem_used_bytes = res.map_or(0u64, |r| r.mem_used_bytes);
+        let mem_total_bytes = res.map_or(0u64, |r| r.mem_total_bytes);
+        let mem_percent = if mem_total_bytes > 0 {
+            ((mem_used_bytes as f64 / mem_total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32
+        } else {
+            0.0
+        };
+        let net_rx_bps = res.map_or(0.0f64, |r| r.net_rx_bytes_per_sec);
+        let net_tx_bps = res.map_or(0.0f64, |r| r.net_tx_bytes_per_sec);
+        let cpu_temp_c = res.and_then(|r| r.cpu_temp_celsius).or_else(|| {
+            gui.deep_sensors
+                .as_ref()
+                .and_then(|d| d.apple_silicon.as_ref().and_then(|a| a.cpu_temp_celsius))
+        });
+        let nvme_temp_c = gui
+            .deep_sensors
+            .as_ref()
+            .and_then(|d| d.apple_silicon.as_ref().and_then(|a| a.nvme_temp_celsius))
+            .or_else(|| {
+                gui.hardware_health.as_ref().and_then(|h| {
+                    h.smart_disks
+                        .iter()
+                        .filter_map(|d| d.temperature_celsius)
+                        .next()
+                })
+            });
+        let fan_rpm = extract_fan_rpm(gui);
+        let health_score = gui.health_score().map(|h| h.score);
+        let agent_5h_cost_usd = gui
+            .agent_usage
+            .as_ref()
+            .map_or(0.0f64, |u| u.rolling_window.window_usd);
+
+        let mut h = DefaultHasher::new();
+        (gui.active_lang() as u8).hash(&mut h);
+        (gui.active_theme() as u8).hash(&mut h);
+        cpu_percent.to_bits().hash(&mut h);
+        mem_percent.to_bits().hash(&mut h);
+        net_rx_bps.to_bits().hash(&mut h);
+        net_tx_bps.to_bits().hash(&mut h);
+        cpu_temp_c.map(f32::to_bits).hash(&mut h);
+        nvme_temp_c.map(f32::to_bits).hash(&mut h);
+        fan_rpm.hash(&mut h);
+        health_score.hash(&mut h);
+        agent_5h_cost_usd.to_bits().hash(&mut h);
+        gui.config.tray_floating_widget_enabled.hash(&mut h);
+        gui.cpu_history.len().min(MAX_SPARK_POINTS).hash(&mut h);
+
+        if gui.tray_popover_open || !gui.config.tray_floating_widget_enabled {
+            if let Some(r) = res {
+                for idx in select_top_3_indices(&r.top_processes, proc_sort_cmp) {
+                    let p = &r.top_processes[idx];
+                    let energy = r
+                        .process_energy
+                        .iter()
+                        .find(|e| e.pid == p.pid)
+                        .map(|e| e.power_score);
+                    p.pid.hash(&mut h);
+                    p.name.hash(&mut h);
+                    (p.cpu_percent.round() as i32).hash(&mut h);
+                    p.mem_bytes.hash(&mut h);
+                    energy.map(|s| s.round() as i32).hash(&mut h);
+                }
+            }
+            if let Some(hw) = gui.hardware_health.as_ref() {
+                let take_len = hw.bluetooth_batteries.len().min(3);
+                take_len.hash(&mut h);
+                for b in hw.bluetooth_batteries.iter().take(3) {
+                    b.name.hash(&mut h);
+                    b.battery_percent.hash(&mut h);
+                    (b.charging == Some(true)).hash(&mut h);
+                }
+            } else {
+                0usize.hash(&mut h);
+            }
+            if let Some(e) = res.and_then(|r| {
+                r.process_energy.iter().max_by(|a, b| {
+                    a.power_score
+                        .partial_cmp(&b.power_score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+            }) {
+                e.name.hash(&mut h);
+                e.pid.hash(&mut h);
+                (e.power_score.round() as i32).hash(&mut h);
+            }
+        }
+        Self {
+            hash: h.finish(),
+            popover_open: gui.tray_popover_open,
+            floating_enabled: gui.config.tray_floating_widget_enabled,
+            screen_clean_active: gui.screen_clean_active,
+        }
+    }
+}
+
+/// Returns `true` when the overlay fingerprint changed and an overlay state sync is warranted.
+pub fn should_sync_overlay(
+    last_fingerprint: &mut Option<TrayOverlayFingerprint>,
+    next: TrayOverlayFingerprint,
+) -> bool {
+    if *last_fingerprint == Some(next) {
+        return false;
+    }
+    *last_fingerprint = Some(next);
+    true
+}
+
+/// Isolated Rune overlay state for the Ambient Tray Live Popover (`< 80ms` warm/cold render).
+#[derive(Debug, Clone, Default)]
+pub struct TrayPopoverState {
+    pub snapshot: TrayPopoverSnapshot,
+    pub bridge: Option<OverlayCommandBridge>,
+    pub visible: bool,
+}
+
+impl TrayPopoverState {
+    pub fn from_gui(gui: &GuiState) -> Self {
+        Self {
+            snapshot: TrayPopoverSnapshot::from_gui(gui),
+            bridge: None,
+            visible: gui.tray_popover_open,
+        }
+    }
+
+    pub fn with_bridge(mut self, bridge: OverlayCommandBridge) -> Self {
+        self.bridge = Some(bridge);
+        self
+    }
+
+    pub fn apply_snapshot(&mut self, next: TrayPopoverSnapshot, visible: bool) -> bool {
+        if self.snapshot == next && self.visible == visible {
+            return false;
+        }
+        self.snapshot = next;
+        self.visible = visible;
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_compact_metrics(
+        &mut self,
+        lang: Language,
+        theme_kind: ThemeKind,
+        cpu_percent: f32,
+        mem_percent: f32,
+        net_rx_bps: f64,
+        net_tx_bps: f64,
+        cpu_temp_c: Option<f32>,
+        agent_5h_cost_usd: f64,
+        visible: bool,
+    ) -> bool {
+        let s = &mut self.snapshot;
+        if self.visible == visible
+            && s.lang == lang
+            && s.theme_kind == theme_kind
+            && s.cpu_percent.to_bits() == cpu_percent.to_bits()
+            && s.mem_percent.to_bits() == mem_percent.to_bits()
+            && s.net_rx_bps.to_bits() == net_rx_bps.to_bits()
+            && s.net_tx_bps.to_bits() == net_tx_bps.to_bits()
+            && s.cpu_temp_c.map(f32::to_bits) == cpu_temp_c.map(f32::to_bits)
+            && s.agent_5h_cost_usd.to_bits() == agent_5h_cost_usd.to_bits()
+            && s.floating_widget_enabled == visible
+        {
+            return false;
+        }
+        s.lang = lang;
+        s.theme_kind = theme_kind;
+        s.cpu_percent = cpu_percent;
+        s.mem_percent = mem_percent;
+        s.net_rx_bps = net_rx_bps;
+        s.net_tx_bps = net_tx_bps;
+        s.cpu_temp_c = cpu_temp_c;
+        s.agent_5h_cost_usd = agent_5h_cost_usd;
+        s.floating_widget_enabled = visible;
+        self.visible = visible;
+        true
+    }
+}
+
+pub fn tray_popover_overlay_options() -> OverlayOptions {
+    OverlayOptions {
+        placement: Some(OverlayPlacement::Edge {
+            edge: ScreenEdge::Top,
+            margin: 12.0,
+            align: Align::End,
+            inset: 16.0,
+        }),
+        level: OverlayLevel::AboveStatus,
+        keys: KeyPolicy::OnDemand,
+        input: OverlayInput::All,
+        prewarm: true,
+        ..Default::default()
+    }
+}
+
+fn render_sparkline_bars(points: &[f32], max_val: f32, bar_color: Color, track_color: Color) -> El {
+    let mut strip = row().w_full().h(20.0).gap(2.0).items_end().a11y_hidden();
+    if points.is_empty() {
+        return strip.child(el().w_full().h(3.0).radius(1.5).fill(track_color));
+    }
+    let peak = max_val.max(1.0);
+    for &val in points.iter().take(MAX_SPARK_POINTS) {
+        let ratio = if val.is_finite() {
+            (val / peak).clamp(0.08, 1.0)
+        } else {
+            0.08
+        };
+        strip = strip.child(
+            el().grow(1.0)
+                .min_w(2.0)
+                .h((20.0 * ratio).max(2.0))
+                .radius(1.5)
+                .fill(bar_color),
+        );
+    }
+    strip
+}
+
+/// Pure Rune view function for [`TrayPopoverState`].
+pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>) -> El {
+    let snap = &state.snapshot;
+    let lang = snap.lang;
+    let theme = super::resolve_cached_theme(snap.theme_kind, cx.system_dark());
+    let k = &theme.kit;
+
+    let health_label = snap
+        .health_score
+        .map(|s| {
+            tr_fmt(
+                lang,
+                "tray.popover.health_score",
+                &[("score", &s.to_string())],
+            )
+        })
+        .unwrap_or_else(|| tr(lang, "tray.popover.title").to_string());
+    let cost_label = tr_fmt(
+        lang,
+        "tray.popover.agent_5h_cost",
+        &[("cost", &format!("${:.2}", snap.agent_5h_cost_usd))],
+    );
+
+    let header = row()
+        .key("tray-popover-header")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(tr(lang, "tray.popover.title"))
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .truncate()
+                .grow(1.0),
+        )
+        .child(
+            el().px(7.0)
+                .py(2.0)
+                .radius(999.0)
+                .fill(k.c.success.bg)
+                .border(1.0, k.c.success.border)
+                .child(
+                    text(health_label)
+                        .font(k.ty.small_medium)
+                        .color(k.c.success.fg),
+                ),
+        );
+
+    let net_total_bps = snap.net_rx_bps + snap.net_tx_bps;
+    let net_peak = snap.net_history.iter().copied().fold(128.0_f32, f32::max);
+
+    let spark_row = row()
+        .key("tray-popover-sparklines")
+        .w_full()
+        .gap(8.0)
+        .child(
+            col()
+                .key("tray-popover-cpu-card")
+                .grow(1.0)
+                .min_w(0.0)
+                .padding(8.0)
+                .gap(4.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .child(
+                    row()
+                        .w_full()
+                        .child(
+                            text(tr(lang, "tray.popover.cpu"))
+                                .font(k.ty.small)
+                                .color(k.c.text_muted),
+                        )
+                        .child(spacer())
+                        .child(
+                            text(format!("{:.0}%", snap.cpu_percent))
+                                .font(theme.ty_mono_num)
+                                .color(k.c.info.fg),
+                        ),
+                )
+                .child(render_sparkline_bars(
+                    &snap.cpu_history,
+                    100.0,
+                    k.c.info.fg,
+                    k.c.layer_03,
+                )),
+        )
+        .child(
+            col()
+                .key("tray-popover-ram-card")
+                .grow(1.0)
+                .min_w(0.0)
+                .padding(8.0)
+                .gap(4.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .child(
+                    row()
+                        .w_full()
+                        .child(
+                            text(tr(lang, "tray.popover.ram"))
+                                .font(k.ty.small)
+                                .color(k.c.text_muted),
+                        )
+                        .child(spacer())
+                        .child(
+                            text(format!("{:.0}%", snap.mem_percent))
+                                .font(theme.ty_mono_num)
+                                .color(k.c.warning.fg),
+                        ),
+                )
+                .child(render_sparkline_bars(
+                    &snap.mem_history,
+                    100.0,
+                    k.c.warning.fg,
+                    k.c.layer_03,
+                )),
+        )
+        .child(
+            col()
+                .key("tray-popover-net-card")
+                .grow(1.0)
+                .min_w(0.0)
+                .padding(8.0)
+                .gap(4.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .child(
+                    row()
+                        .w_full()
+                        .child(
+                            text(tr(lang, "tray.popover.net"))
+                                .font(k.ty.small)
+                                .color(k.c.text_muted),
+                        )
+                        .child(spacer())
+                        .child(
+                            text(format_rate(net_total_bps))
+                                .font(theme.ty_mono_num)
+                                .color(k.c.success.fg)
+                                .truncate(),
+                        ),
+                )
+                .child(render_sparkline_bars(
+                    &snap.net_history,
+                    net_peak,
+                    k.c.success.fg,
+                    k.c.layer_03,
+                )),
+        );
+
+    let temp_str = match (snap.cpu_temp_c, snap.nvme_temp_c) {
+        (Some(c), Some(n)) => format!("CPU {c:.0}°C · NVMe {n:.0}°C"),
+        (Some(c), None) => format!("CPU {c:.0}°C"),
+        (None, Some(n)) => format!("NVMe {n:.0}°C"),
+        (None, None) => "—".to_string(),
+    };
+    let fan_str = snap
+        .fan_rpm
+        .map(|rpm| format!("{rpm} RPM"))
+        .unwrap_or_else(|| "—".to_string());
+
+    let sensors_strip = row()
+        .key("tray-popover-sensors")
+        .w_full()
+        .px(8.0)
+        .py(6.0)
+        .gap(8.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .fill(k.c.layer_02)
+        .child(
+            text(format!("{}: {temp_str}", tr(lang, "tray.popover.temp")))
+                .font(k.ty.small)
+                .color(k.c.text_base)
+                .truncate()
+                .grow(1.0),
+        )
+        .child(
+            text(format!("{}: {fan_str}", tr(lang, "tray.popover.fan")))
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        )
+        .child(
+            text(cost_label)
+                .font(k.ty.small_medium)
+                .color(k.c.text_accent),
+        );
+
+    let mut hogs_col = col().key("tray-popover-hogs").w_full().gap(4.0).child(
+        text(tr(lang, "tray.popover.top_hogs"))
+            .font(k.ty.small_medium)
+            .color(k.c.text_muted),
+    );
+    if snap.top_hogs.is_empty() {
+        hogs_col = hogs_col.child(
+            text(tr(lang, "tray.popover.top_hogs_empty"))
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+    } else {
+        for (idx, hog) in snap.top_hogs.iter().take(3).enumerate() {
+            let pid_kill = hog.pid;
+            let pid_renice = hog.pid;
+            hogs_col = hogs_col.child(
+                row()
+                    .key(format!("tray-popover-hog-{idx}"))
+                    .w_full()
+                    .px(8.0)
+                    .py(5.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(k.radius.xs)
+                    .fill(k.c.layer_02)
+                    .child(
+                        text(format!("{} ({})", hog.name, hog.pid))
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .grow(1.0),
+                    )
+                    .child(
+                        text(match hog.energy_impact_score {
+                            Some(score) => format!(
+                                "{:.0}% · {} · Pwr {:.0}",
+                                hog.cpu_percent,
+                                format_bytes(hog.mem_bytes),
+                                score
+                            ),
+                            None => {
+                                format!("{:.0}% · {}", hog.cpu_percent, format_bytes(hog.mem_bytes))
+                            }
+                        })
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_muted),
+                    )
+                    .child(
+                        Button::new(tr(lang, "tray.popover.safe_renice_btn"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Mini)
+                            .on_press_tx(move |s: &mut TrayPopoverState, _tx: &mut Tx| {
+                                if let Some(b) = &s.bridge {
+                                    b.send(TrayOverlayAction::SafeRenice {
+                                        pid: pid_renice,
+                                        nice: 10,
+                                    });
+                                }
+                            })
+                            .build(k)
+                            .key(format!("tray-popover-renice-{idx}")),
+                    )
+                    .child(
+                        Button::new(tr(lang, "tray.popover.kill_btn"))
+                            .variant(ButtonVariant::Danger)
+                            .control_size(ControlSize::Mini)
+                            .on_press_tx(move |s: &mut TrayPopoverState, _tx: &mut Tx| {
+                                if let Some(b) = &s.bridge {
+                                    b.send(TrayOverlayAction::KillProcess(pid_kill));
+                                }
+                            })
+                            .build(k)
+                            .key(format!("tray-popover-kill-{idx}")),
+                    ),
+            );
+        }
+    }
+
+    let actions_row_1 = row()
+        .w_full()
+        .gap(6.0)
+        .child(
+            Button::new(tr(lang, "tray.popover.smart_care_btn"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .icon(&glyphs::SPARKLE)
+                .on_press_tx(|s: &mut TrayPopoverState, _tx: &mut Tx| {
+                    if let Some(b) = &s.bridge {
+                        b.send(TrayOverlayAction::SmartCareScan);
+                    }
+                })
+                .build(k)
+                .key("tray-popover-smart-care-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "tray.popover.screen_clean_btn"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(|s: &mut TrayPopoverState, _tx: &mut Tx| {
+                    if let Some(b) = &s.bridge {
+                        b.send(TrayOverlayAction::StartScreenClean);
+                    }
+                })
+                .build(k)
+                .key("tray-popover-screen-clean-btn"),
+        );
+
+    let actions_row_2 = row()
+        .w_full()
+        .gap(6.0)
+        .child(
+            Button::new(tr(lang, "tray.popover.floating_toggle"))
+                .variant(if snap.floating_widget_enabled {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(|s: &mut TrayPopoverState, _tx: &mut Tx| {
+                    if let Some(b) = &s.bridge {
+                        b.send(TrayOverlayAction::ToggleFloatingWidget);
+                    }
+                })
+                .build(k)
+                .key("tray-popover-floating-toggle-btn"),
+        )
+        .child(spacer())
+        .child(
+            Button::new(tr(lang, "tray.popover.open_main_btn"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(|s: &mut TrayPopoverState, _tx: &mut Tx| {
+                    if let Some(b) = &s.bridge {
+                        b.send(TrayOverlayAction::OpenMainWindow);
+                    }
+                })
+                .build(k)
+                .key("tray-popover-open-main-btn"),
+        );
+
+    let mut card = col()
+        .key("tray-popover-card")
+        .role("dialog")
+        .label(tr(lang, "tray.popover.title"))
+        .w_full()
+        .padding(14.0)
+        .gap(10.0)
+        .radius(k.radius.lg)
+        .continuous_corners()
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+        .child(header)
+        .child(spark_row)
+        .child(sensors_strip);
+
+    if !snap.bluetooth_batteries.is_empty() || snap.top_energy_hog.is_some() {
+        let mut ext_strip = row()
+            .key("tray-popover-v14-strip")
+            .w_full()
+            .px(8.0)
+            .py(5.0)
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .radius(k.radius.sm)
+            .fill(k.c.layer_02);
+        if !snap.bluetooth_batteries.is_empty() {
+            let bt_summary: Vec<String> = snap
+                .bluetooth_batteries
+                .iter()
+                .map(|b| {
+                    let pct = b
+                        .percent
+                        .map(|p| format!("{p}%"))
+                        .unwrap_or_else(|| "—".to_string());
+                    format!("{}: {pct}", b.name)
+                })
+                .collect();
+            ext_strip = ext_strip.child(
+                text(format!(
+                    "{}: {}",
+                    tr(lang, "bluetooth.batteries_title"),
+                    bt_summary.join(", ")
+                ))
+                .key("tray-popover-bluetooth-summary")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .truncate()
+                .grow(1.0),
+            );
+        }
+        if let Some((name, pid, score)) = &snap.top_energy_hog {
+            ext_strip = ext_strip.child(
+                text(format!(
+                    "{}: {name} ({pid}) {}",
+                    tr(lang, "energy.title"),
+                    tr_fmt(lang, "energy.score", &[("score", &format!("{score:.1}"))])
+                ))
+                .key("tray-popover-energy-top")
+                .font(k.ty.small_medium)
+                .color(k.c.text_accent)
+                .truncate(),
+            );
+        }
+        card = card.child(ext_strip);
+    }
+
+    card.child(hogs_col)
+        .child(actions_row_1)
+        .child(actions_row_2)
+}
+
+/// Isolated state for the optional Floating Mini-Widget strip (`OverlayPlacement::Edge`,
+/// `OverlayInput::Regions`, `KeyPolicy::None`).
+#[derive(Debug, Clone, Default)]
+pub struct FloatingMiniWidgetState {
+    pub snapshot: TrayPopoverSnapshot,
+    pub bridge: Option<OverlayCommandBridge>,
+    pub visible: bool,
+}
+
+impl FloatingMiniWidgetState {
+    pub fn from_gui(gui: &GuiState) -> Self {
+        Self {
+            snapshot: TrayPopoverSnapshot::from_gui(gui),
+            bridge: None,
+            visible: gui.config.tray_floating_widget_enabled,
+        }
+    }
+
+    pub fn with_bridge(mut self, bridge: OverlayCommandBridge) -> Self {
+        self.bridge = Some(bridge);
+        self
+    }
+
+    pub fn apply_snapshot(&mut self, next: TrayPopoverSnapshot, visible: bool) -> bool {
+        if self.snapshot == next && self.visible == visible {
+            return false;
+        }
+        self.snapshot = next;
+        self.visible = visible;
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_compact_metrics(
+        &mut self,
+        lang: Language,
+        theme_kind: ThemeKind,
+        cpu_percent: f32,
+        mem_percent: f32,
+        net_rx_bps: f64,
+        net_tx_bps: f64,
+        cpu_temp_c: Option<f32>,
+        agent_5h_cost_usd: f64,
+        visible: bool,
+    ) -> bool {
+        let s = &mut self.snapshot;
+        if self.visible == visible
+            && s.lang == lang
+            && s.theme_kind == theme_kind
+            && s.cpu_percent.to_bits() == cpu_percent.to_bits()
+            && s.mem_percent.to_bits() == mem_percent.to_bits()
+            && s.net_rx_bps.to_bits() == net_rx_bps.to_bits()
+            && s.net_tx_bps.to_bits() == net_tx_bps.to_bits()
+            && s.cpu_temp_c.map(f32::to_bits) == cpu_temp_c.map(f32::to_bits)
+            && s.agent_5h_cost_usd.to_bits() == agent_5h_cost_usd.to_bits()
+            && s.floating_widget_enabled == visible
+        {
+            return false;
+        }
+        s.lang = lang;
+        s.theme_kind = theme_kind;
+        s.cpu_percent = cpu_percent;
+        s.mem_percent = mem_percent;
+        s.net_rx_bps = net_rx_bps;
+        s.net_tx_bps = net_tx_bps;
+        s.cpu_temp_c = cpu_temp_c;
+        s.agent_5h_cost_usd = agent_5h_cost_usd;
+        s.floating_widget_enabled = visible;
+        self.visible = visible;
+        true
+    }
+}
+
+pub fn floating_mini_widget_overlay_options() -> OverlayOptions {
+    OverlayOptions {
+        placement: Some(OverlayPlacement::Edge {
+            edge: ScreenEdge::Top,
+            margin: 12.0,
+            align: Align::End,
+            inset: 12.0,
+        }),
+        level: OverlayLevel::Status,
+        keys: KeyPolicy::None,
+        input: OverlayInput::Regions,
+        prewarm: true,
+        ..Default::default()
+    }
+}
+
+/// Pure Rune view function for [`FloatingMiniWidgetState`].
+pub fn view_floating_mini_widget(
+    state: &FloatingMiniWidgetState,
+    cx: &mut Cx<FloatingMiniWidgetState>,
+) -> El {
+    let snap = &state.snapshot;
+    let lang = snap.lang;
+    let theme = super::resolve_cached_theme(snap.theme_kind, cx.system_dark());
+    let k = &theme.kit;
+
+    let rx_str = format_rate(snap.net_rx_bps);
+    let tx_str = format_rate(snap.net_tx_bps);
+    let strip = tr_fmt(
+        lang,
+        "tray.floating.strip_fmt",
+        &[
+            ("cpu", &format!("{:.0}", snap.cpu_percent)),
+            ("ram", &format!("{:.0}", snap.mem_percent)),
+            ("rx", &rx_str),
+            ("tx", &tx_str),
+        ],
+    );
+    let temp_badge = snap
+        .cpu_temp_c
+        .map(|t| format!("{t:.0}°C"))
+        .unwrap_or_else(|| format!("${:.2}", snap.agent_5h_cost_usd));
+
+    row()
+        .key("tray-floating-mini-strip")
+        .role("button")
+        .label(tr(lang, "tray.floating.click_hint"))
+        .hit()
+        .px(12.0)
+        .py(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(999.0)
+        .continuous_corners()
+        .fill(k.c.layer_01.alpha(0.95))
+        .border(1.0, k.c.border_muted)
+        .hover_fill(k.c.layer_02)
+        .on_press_tx(|s: &mut FloatingMiniWidgetState, _tx: &mut Tx| {
+            if let Some(b) = &s.bridge {
+                b.send(TrayOverlayAction::OpenPopoverFromMiniWidget);
+            }
+        })
+        .child(el().size(7.0, 7.0).radius(3.5).fill(k.c.success.fg))
+        .child(
+            text(strip)
+                .font(theme.ty_mono_num)
+                .color(k.c.text_base)
+                .truncate(),
+        )
+        .child(
+            text(temp_badge)
+                .font(k.ty.small_medium)
+                .color(k.c.text_accent),
+        )
+}
+
+/// Completion/cancellation outcome for the 15-second Screen Cleaning Mode lock overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenCleanExitReason {
+    Completed,
+    Cancelled,
+}
+
+/// Isolated Rune overlay state and deterministic state machine for 15s Screen Cleaning Mode.
+#[derive(Debug, Clone)]
+pub struct ScreenCleanState {
+    pub active: bool,
+    pub total_secs: f32,
+    pub remaining_secs: f32,
+    pub esc_held_secs: f32,
+    pub esc_is_down: bool,
+    pub last_esc_tap_ms: Option<u64>,
+    pub lang: Language,
+    pub theme_kind: ThemeKind,
+    pub unlocked_reason: Option<ScreenCleanExitReason>,
+    pub bridge: Option<OverlayCommandBridge>,
+    pub last_poll_clock: Option<f64>,
+    pub last_esc_clock: Option<f64>,
+    pub esc_event_since_poll: bool,
+    pub needs_focus: bool,
+}
+
+impl Default for ScreenCleanState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            total_secs: SCREEN_CLEAN_DURATION_SECS,
+            remaining_secs: SCREEN_CLEAN_DURATION_SECS,
+            esc_held_secs: 0.0,
+            esc_is_down: false,
+            last_esc_tap_ms: None,
+            lang: Language::En,
+            theme_kind: ThemeKind::Adaptive,
+            unlocked_reason: None,
+            bridge: None,
+            last_poll_clock: None,
+            last_esc_clock: None,
+            esc_event_since_poll: false,
+            needs_focus: false,
+        }
+    }
+}
+
+impl ScreenCleanState {
+    pub fn with_bridge(mut self, bridge: OverlayCommandBridge) -> Self {
+        self.bridge = Some(bridge);
+        self
+    }
+
+    pub fn start(&mut self, lang: Language, theme_kind: ThemeKind) {
+        self.active = true;
+        self.total_secs = SCREEN_CLEAN_DURATION_SECS;
+        self.remaining_secs = SCREEN_CLEAN_DURATION_SECS;
+        self.esc_held_secs = 0.0;
+        self.esc_is_down = false;
+        self.last_esc_tap_ms = None;
+        self.lang = lang;
+        self.theme_kind = theme_kind;
+        self.unlocked_reason = None;
+        self.last_poll_clock = None;
+        self.last_esc_clock = None;
+        self.esc_event_since_poll = false;
+        self.needs_focus = true;
+    }
+
+    /// Advances the countdown and Hold-`Esc` timer by `dt_secs`. Returns `Some(reason)` when the
+    /// lock curtain completes or unlocks early via Hold-`Esc` (`>= 1.2s`).
+    pub fn tick(&mut self, dt_secs: f32) -> Option<ScreenCleanExitReason> {
+        if !self.active {
+            return self.unlocked_reason;
+        }
+        let dt = if dt_secs.is_finite() {
+            dt_secs.max(0.0)
+        } else {
+            0.0
+        };
+        if self.esc_is_down {
+            self.esc_held_secs += dt;
+            if self.esc_held_secs >= SCREEN_CLEAN_HOLD_ESC_SECS {
+                self.active = false;
+                self.unlocked_reason = Some(ScreenCleanExitReason::Cancelled);
+                return self.unlocked_reason;
+            }
+        }
+        self.remaining_secs = (self.remaining_secs - dt).max(0.0);
+        if self.remaining_secs <= 0.0 {
+            self.active = false;
+            self.unlocked_reason = Some(ScreenCleanExitReason::Completed);
+            return self.unlocked_reason;
+        }
+        None
+    }
+
+    /// Handles an `Esc` key press (both initial tap for Double-`Esc` cancel and repeat for Hold-`Esc`).
+    pub fn on_esc_press(&mut self, now_ms: u64, is_repeat: bool) -> Option<ScreenCleanExitReason> {
+        if !self.active {
+            return self.unlocked_reason;
+        }
+        self.esc_is_down = true;
+        self.esc_event_since_poll = true;
+        if !is_repeat {
+            if let Some(prev_ms) = self.last_esc_tap_ms
+                && now_ms.saturating_sub(prev_ms) <= SCREEN_CLEAN_DOUBLE_ESC_WINDOW_MS
+            {
+                self.active = false;
+                self.unlocked_reason = Some(ScreenCleanExitReason::Cancelled);
+                return self.unlocked_reason;
+            }
+            self.last_esc_tap_ms = Some(now_ms);
+        }
+        None
+    }
+
+    pub fn on_esc_release(&mut self) {
+        self.esc_is_down = false;
+        self.esc_held_secs = 0.0;
+        self.last_esc_clock = None;
+        self.esc_event_since_poll = false;
+    }
+}
+
+pub fn screen_clean_overlay_options() -> OverlayOptions {
+    OverlayOptions {
+        placement: Some(OverlayPlacement::FullScreen),
+        level: OverlayLevel::AboveOverlays,
+        keys: KeyPolicy::Exclusive,
+        input: OverlayInput::All,
+        prewarm: false,
+        ..Default::default()
+    }
+}
+
+pub fn handle_screen_clean_key(s: &mut ScreenCleanState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if !s.active {
+        return false;
+    }
+    if ev.key == Key::Escape {
+        if let Some(reason) = s.on_esc_press(now_epoch_ms(), tx.key_repeat()) {
+            let cancelled = reason == ScreenCleanExitReason::Cancelled;
+            if let Some(b) = &s.bridge {
+                b.send(TrayOverlayAction::ExitScreenClean { cancelled });
+            }
+        }
+        return true;
+    }
+    // Capture all other keystrokes while cleaning screen/keyboard!
+    true
+}
+
+pub fn poll_screen_clean(s: &mut ScreenCleanState, elapsed_secs: f64, tx: &mut Tx) -> bool {
+    if !s.active {
+        return false;
+    }
+    if s.needs_focus {
+        s.needs_focus = false;
+        tx.focus("screen-clean-curtain", false);
+    }
+    // Rune passes monotonic runtime uptime as `elapsed_secs`; derive per-poll delta.
+    let dt_secs = if elapsed_secs.is_finite() {
+        let dt = match s.last_poll_clock {
+            Some(prev) => (elapsed_secs - prev).clamp(0.0, 0.5) as f32,
+            None => 0.0,
+        };
+        s.last_poll_clock = Some(elapsed_secs);
+        dt
+    } else {
+        0.0
+    };
+    // Watchdog in case a KeyUp event for Esc was missed by the overlay windowing layer:
+    // if Esc appears held but no press/repeat arrived within 0.75s, clear the latch before 1.2s unlock.
+    if s.esc_is_down && elapsed_secs.is_finite() {
+        if s.esc_event_since_poll {
+            s.esc_event_since_poll = false;
+            s.last_esc_clock = Some(elapsed_secs);
+        } else if let Some(last_esc) = s.last_esc_clock {
+            if elapsed_secs - last_esc >= 0.75 {
+                s.on_esc_release();
+            }
+        } else {
+            s.last_esc_clock = Some(elapsed_secs);
+        }
+    }
+    if let Some(reason) = s.tick(dt_secs) {
+        let cancelled = reason == ScreenCleanExitReason::Cancelled;
+        if let Some(b) = &s.bridge {
+            b.send(TrayOverlayAction::ExitScreenClean { cancelled });
+        }
+        return true;
+    }
+    tx.wake_after(Duration::from_millis(100));
+    true
+}
+
+/// Pure Rune view function for [`ScreenCleanState`].
+pub fn view_screen_clean(state: &ScreenCleanState, cx: &mut Cx<ScreenCleanState>) -> El {
+    let lang = state.lang;
+    let theme = super::resolve_cached_theme(state.theme_kind, cx.system_dark());
+    let k = &theme.kit;
+
+    let secs_left = state.remaining_secs.ceil().max(0.0) as u64;
+    let progress = if state.total_secs > 0.0 {
+        (1.0 - (state.remaining_secs / state.total_secs)).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let hold_pct = ((state.esc_held_secs / SCREEN_CLEAN_HOLD_ESC_SECS) * 100.0).clamp(0.0, 100.0);
+
+    let mut card = col()
+        .key("screen-clean-card")
+        .role("dialog")
+        .label(tr(lang, "screen_clean.title"))
+        .w(480.0)
+        .max_w(520.0)
+        .padding(28.0)
+        .gap(14.0)
+        .radius(k.radius.xl)
+        .continuous_corners()
+        .fill(k.c.layer_01)
+        .border(1.5, k.c.border_muted)
+        .child(
+            text(tr(lang, "screen_clean.title"))
+                .font(theme.ty_section)
+                .color(k.c.text_base),
+        )
+        .child(
+            text(tr_fmt(
+                lang,
+                "screen_clean.countdown",
+                &[("secs", &secs_left.to_string())],
+            ))
+            .font(k.ty.ui_medium)
+            .color(k.c.info.fg)
+            .wrap()
+            .w_full(),
+        )
+        .child(
+            Progress::new(Some(progress))
+                .show_value()
+                .build(k)
+                .key("screen-clean-countdown-bar"),
+        )
+        .child(
+            text(tr(lang, "screen_clean.locked_notice"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+        )
+        .child(
+            text(tr(lang, "screen_clean.cancel_hint"))
+                .font(k.ty.small_medium)
+                .color(k.c.warning.fg)
+                .wrap()
+                .w_full(),
+        );
+
+    if state.esc_held_secs > 0.01 {
+        card = card.child(
+            text(tr_fmt(
+                lang,
+                "screen_clean.unlock_progress",
+                &[("pct", &format!("{hold_pct:.0}"))],
+            ))
+            .key("screen-clean-hold-esc-label")
+            .font(k.ty.small_medium)
+            .color(k.c.success.fg),
+        );
+    }
+
+    el().key("screen-clean-curtain")
+        .w_full()
+        .h_full()
+        .fill(Color::BLACK.alpha(0.92))
+        .center()
+        .focusable(true)
+        .on_physical_input(
+            |s: &mut ScreenCleanState, ev: &PhysicalInput, _tx: &mut Tx| match ev {
+                PhysicalInput::Key {
+                    key: PhysicalKeyCode::Escape,
+                    pressed: false,
+                    ..
+                }
+                | PhysicalInput::FocusLost => {
+                    s.on_esc_release();
+                    false
+                }
+                _ => false,
+            },
+        )
+        .on_focus_lost(|s: &mut ScreenCleanState, _tx: &mut Tx| {
+            s.on_esc_release();
+        })
+        .on_key_up(|s: &mut ScreenCleanState, ev: &KeyEvent, _tx: &mut Tx| {
+            if ev.key == Key::Escape {
+                s.on_esc_release();
+                true
+            } else {
+                false
+            }
+        })
+        .child(card)
+}
+
+/// Container holding prewarmed Rune overlay handles and fingerprint cache inside [`RuneAppState`].
+#[derive(Default)]
+pub struct TrayOverlays {
+    pub popover: Option<OverlayHandle<TrayPopoverState>>,
+    pub floating: Option<OverlayHandle<FloatingMiniWidgetState>>,
+    pub screen_clean: Option<OverlayHandle<ScreenCleanState>>,
+    pub last_overlay_fingerprint: Option<TrayOverlayFingerprint>,
+}
+
+impl TrayOverlays {
+    pub fn ensure_prewarmed(&mut self, app_handle: &AppHandle<RuneAppState>, gui: &GuiState) {
+        if self.popover.is_none() {
+            let init_state = TrayPopoverState::from_gui(gui)
+                .with_bridge(OverlayCommandBridge::from_app_handle(app_handle.clone()));
+            let handle = app_handle.overlay(move || {
+                let spec =
+                    OverlaySpec::new("broomie-tray-popover", (380.0, 420.0), view_tray_popover)
+                        .options(tray_popover_overlay_options())
+                        .fit_content_height()
+                        .max_size((420.0, 560.0))
+                        .on_key(|s: &mut TrayPopoverState, ev: &KeyEvent, _tx: &mut Tx| {
+                            if ev.key == Key::Escape {
+                                if let Some(b) = &s.bridge {
+                                    b.send(TrayOverlayAction::HidePopover);
+                                }
+                                return true;
+                            }
+                            false
+                        });
+                (spec, init_state)
+            });
+            self.popover = Some(handle);
+        }
+
+        if self.floating.is_none() {
+            let init_state = FloatingMiniWidgetState::from_gui(gui)
+                .with_bridge(OverlayCommandBridge::from_app_handle(app_handle.clone()));
+            let show_now = init_state.visible;
+            let handle = app_handle.overlay(move || {
+                let spec = OverlaySpec::new(
+                    "broomie-floating-mini",
+                    (320.0, 40.0),
+                    view_floating_mini_widget,
+                )
+                .options(floating_mini_widget_overlay_options())
+                .sizing(rune::ContentSizing::Fit)
+                .max_size((480.0, 56.0));
+                (spec, init_state)
+            });
+            if show_now {
+                handle.show();
+            }
+            self.floating = Some(handle);
+        }
+
+        if self.screen_clean.is_none() {
+            let init_state = ScreenCleanState::default()
+                .with_bridge(OverlayCommandBridge::from_app_handle(app_handle.clone()));
+            let handle = app_handle.overlay(move || {
+                let spec =
+                    OverlaySpec::new("broomie-screen-clean", (1280.0, 800.0), view_screen_clean)
+                        .options(screen_clean_overlay_options())
+                        .on_key(handle_screen_clean_key)
+                        .poll(poll_screen_clean);
+                (spec, init_state)
+            });
+            self.screen_clean = Some(handle);
+        }
+    }
+
+    /// Syncs overlay state only when [`TrayOverlayFingerprint`] changes, keeping idle CPU `< 1%`.
+    pub fn sync_from_gui(&mut self, gui: &GuiState) -> bool {
+        if !gui.tray_popover_open
+            && !gui.config.tray_floating_widget_enabled
+            && self.last_overlay_fingerprint.is_some_and(|prev| {
+                !prev.popover_open
+                    && !prev.floating_enabled
+                    && prev.screen_clean_active == gui.screen_clean_active
+            })
+        {
+            return false;
+        }
+        let next_fp = TrayOverlayFingerprint::from_gui(gui);
+        if !should_sync_overlay(&mut self.last_overlay_fingerprint, next_fp) {
+            return false;
+        }
+        let popover_visible = gui.tray_popover_open;
+        let floating_visible = gui.config.tray_floating_widget_enabled;
+        if popover_visible {
+            let snap = TrayPopoverSnapshot::from_gui(gui);
+            if let Some(flt) = &self.floating {
+                let snap_flt = if floating_visible {
+                    Some(snap.clone())
+                } else {
+                    None
+                };
+                flt.update_if(move |s, _tx| {
+                    if let Some(snap_c) = snap_flt {
+                        s.apply_snapshot(snap_c, true)
+                    } else if s.visible {
+                        s.visible = false;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if floating_visible {
+                    flt.show();
+                } else {
+                    flt.hide();
+                }
+            }
+            if let Some(pop) = &self.popover {
+                pop.update_if(move |s, _tx| s.apply_snapshot(snap, true));
+            }
+        } else {
+            if let Some(pop) = &self.popover {
+                pop.update_if(|s, _tx| {
+                    if !s.visible {
+                        return false;
+                    }
+                    s.visible = false;
+                    true
+                });
+            }
+            if let Some(flt) = &self.floating {
+                if floating_visible {
+                    let lang = gui.active_lang();
+                    let theme_kind = gui.active_theme();
+                    let res = gui.resources.as_ref();
+                    let cpu_percent = res.map_or(0.0, |r| r.cpu_total_percent);
+                    let mem_used_bytes = res.map_or(0, |r| r.mem_used_bytes);
+                    let mem_total_bytes = res.map_or(0, |r| r.mem_total_bytes);
+                    let mem_percent = if mem_total_bytes > 0 {
+                        ((mem_used_bytes as f64 / mem_total_bytes as f64) * 100.0).clamp(0.0, 100.0)
+                            as f32
+                    } else {
+                        0.0
+                    };
+                    let net_rx_bps = res.map_or(0.0, |r| r.net_rx_bytes_per_sec);
+                    let net_tx_bps = res.map_or(0.0, |r| r.net_tx_bytes_per_sec);
+                    let cpu_temp_c = res.and_then(|r| r.cpu_temp_celsius).or_else(|| {
+                        gui.deep_sensors
+                            .as_ref()
+                            .and_then(|d| d.apple_silicon.as_ref().and_then(|a| a.cpu_temp_celsius))
+                    });
+                    let agent_5h_cost_usd = gui
+                        .agent_usage
+                        .as_ref()
+                        .map_or(0.0, |u| u.rolling_window.window_usd);
+                    flt.update_if(move |s, _tx| {
+                        s.apply_compact_metrics(
+                            lang,
+                            theme_kind,
+                            cpu_percent,
+                            mem_percent,
+                            net_rx_bps,
+                            net_tx_bps,
+                            cpu_temp_c,
+                            agent_5h_cost_usd,
+                            true,
+                        )
+                    });
+                    flt.show();
+                } else {
+                    flt.update_if(|s, _tx| {
+                        if !s.visible {
+                            return false;
+                        }
+                        s.visible = false;
+                        true
+                    });
+                    flt.hide();
+                }
+            }
+        }
+        true
+    }
+
+    pub fn show_popover(&mut self, gui: &mut GuiState) {
+        gui.tray_popover_open = true;
+        let snap = TrayPopoverSnapshot::from_gui(gui);
+        if let Some(pop) = &self.popover {
+            pop.update_if(move |s, _tx| s.apply_snapshot(snap, true));
+            pop.show();
+            pop.request_keys();
+        }
+        self.last_overlay_fingerprint = Some(TrayOverlayFingerprint::from_gui(gui));
+    }
+
+    pub fn hide_popover(&mut self, gui: &mut GuiState) {
+        gui.tray_popover_open = false;
+        if let Some(pop) = &self.popover {
+            pop.update_if(|s, _tx| {
+                if !s.visible {
+                    return false;
+                }
+                s.visible = false;
+                true
+            });
+            pop.hide();
+        }
+        self.last_overlay_fingerprint = Some(TrayOverlayFingerprint::from_gui(gui));
+    }
+
+    pub fn toggle_popover(&mut self, gui: &mut GuiState) {
+        if gui.tray_popover_open {
+            self.hide_popover(gui);
+        } else {
+            self.show_popover(gui);
+        }
+    }
+
+    pub fn start_screen_clean(&mut self, gui: &mut GuiState) {
+        self.hide_popover(gui);
+        gui.screen_clean_active = true;
+        let lang = gui.active_lang();
+        let theme = gui.active_theme();
+        if let Some(sc) = &self.screen_clean {
+            sc.update(move |s, tx| {
+                s.start(lang, theme);
+                tx.focus("screen-clean-curtain", false);
+                tx.wake_after(Duration::from_millis(100));
+            });
+            sc.show();
+            sc.request_keys();
+        }
+        self.last_overlay_fingerprint = Some(TrayOverlayFingerprint::from_gui(gui));
+    }
+
+    pub fn stop_screen_clean(&mut self, gui: &mut GuiState) {
+        gui.screen_clean_active = false;
+        if let Some(sc) = &self.screen_clean {
+            sc.release_keys();
+            sc.update(|s, _tx| {
+                s.active = false;
+            });
+            sc.hide();
+        }
+        self.last_overlay_fingerprint = Some(TrayOverlayFingerprint::from_gui(gui));
+    }
+
+    pub fn close_all(&mut self, gui: &mut GuiState) {
+        self.stop_screen_clean(gui);
+        self.hide_popover(gui);
+        if let Some(pop) = &self.popover {
+            pop.close();
+        }
+        if let Some(flt) = &self.floating {
+            flt.update_if(|s, _tx| {
+                if !s.visible {
+                    return false;
+                }
+                s.visible = false;
+                true
+            });
+            flt.close();
+        }
+        if let Some(sc) = &self.screen_clean {
+            sc.close();
+        }
+        self.last_overlay_fingerprint = None;
+    }
+}

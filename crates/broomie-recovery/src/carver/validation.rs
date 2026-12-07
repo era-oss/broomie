@@ -4,8 +4,10 @@
 //! the MIT License, extended with MP4/MOV, ZIP64, HEIF/HEIC, and Camera RAW (CR2/NEF/ARW/DNG).
 
 use std::io::{BufReader, Read};
+use std::sync::OnceLock;
 
 use flate2::read::DeflateDecoder;
+use memchr::memmem;
 use tokio_util::sync::CancellationToken;
 
 use crate::carver::formats::{FormatId, FormatSpec};
@@ -69,6 +71,82 @@ pub const MAX_PROBE_BYTES: u64 = 64 * 1024 * 1024;
 pub struct ValidationScratch {
     head_buf: Vec<u8>,
     stream_buf: Vec<u8>,
+    io_buf: Vec<u8>,
+}
+
+const VALIDATION_READ_BUF_BYTES: usize = 64 * 1024;
+
+/// Reusable 64 KiB buffered random-access adapter over [`ReadAt`] backed by
+/// [`ValidationScratch::io_buf`], eliminating tiny 3–16 byte syscalls in streaming validators.
+pub(super) struct BufferedReadAt<'a, 'b> {
+    reader: &'a dyn ReadAt,
+    start_offset: u64,
+    initial: &'a [u8],
+    buf: &'b mut Vec<u8>,
+    buf_start: u64,
+    buf_len: usize,
+}
+
+impl<'a, 'b> BufferedReadAt<'a, 'b> {
+    pub(super) fn new(
+        reader: &'a dyn ReadAt,
+        start_offset: u64,
+        initial: &'a [u8],
+        buf: &'b mut Vec<u8>,
+    ) -> Self {
+        Self {
+            reader,
+            start_offset,
+            initial,
+            buf,
+            buf_start: 0,
+            buf_len: 0,
+        }
+    }
+
+    pub(super) fn read_exact_or_eof(
+        &mut self,
+        abs_offset: u64,
+        dst: &mut [u8],
+    ) -> std::io::Result<usize> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        let init_end = self.start_offset.saturating_add(self.initial.len() as u64);
+        if abs_offset >= self.start_offset
+            && abs_offset.saturating_add(dst.len() as u64) <= init_end
+        {
+            let local = (abs_offset - self.start_offset) as usize;
+            dst.copy_from_slice(&self.initial[local..local + dst.len()]);
+            return Ok(dst.len());
+        }
+
+        let buf_end = self.buf_start.saturating_add(self.buf_len as u64);
+        if self.buf_len > 0
+            && abs_offset >= self.buf_start
+            && abs_offset.saturating_add(dst.len() as u64) <= buf_end
+        {
+            let local = (abs_offset - self.buf_start) as usize;
+            dst.copy_from_slice(&self.buf[local..local + dst.len()]);
+            return Ok(dst.len());
+        }
+
+        if dst.len() >= VALIDATION_READ_BUF_BYTES {
+            return self.reader.read_exact_or_eof(abs_offset, dst);
+        }
+
+        if self.buf.len() < VALIDATION_READ_BUF_BYTES {
+            self.buf.resize(VALIDATION_READ_BUF_BYTES, 0);
+        }
+        let got = self
+            .reader
+            .read_exact_or_eof(abs_offset, &mut self.buf[..VALIDATION_READ_BUF_BYTES])?;
+        self.buf_start = abs_offset;
+        self.buf_len = got;
+        let copy_n = got.min(dst.len());
+        dst[..copy_n].copy_from_slice(&self.buf[..copy_n]);
+        Ok(copy_n)
+    }
 }
 
 /// Validates a candidate starting at `start_offset` on `reader` (bounded by `area_end`).
@@ -133,9 +211,18 @@ pub fn validate_candidate_in_window(
         FormatId::Bmp => validate_bmp(prefix, avail, spec),
         FormatId::SevenZip => validate_7z(prefix, avail, spec),
         FormatId::Sqlite => validate_sqlite(prefix, avail, spec),
-        FormatId::Riff => validate_riff_stream(reader, start_offset, prefix, avail, spec),
-        FormatId::IsoBmff => validate_isobmff(reader, start_offset, prefix, avail, spec, cancel),
-        FormatId::Tar => validate_tar(reader, start_offset, prefix, avail, spec, cancel),
+        FormatId::Riff => {
+            let mut br = BufferedReadAt::new(reader, start_offset, prefix, &mut scratch.io_buf);
+            validate_riff_stream(&mut br, start_offset, prefix, avail, spec)
+        }
+        FormatId::IsoBmff => {
+            let mut br = BufferedReadAt::new(reader, start_offset, prefix, &mut scratch.io_buf);
+            validate_isobmff(&mut br, start_offset, prefix, avail, spec, cancel)
+        }
+        FormatId::Tar => {
+            let mut br = BufferedReadAt::new(reader, start_offset, prefix, &mut scratch.io_buf);
+            validate_tar(&mut br, start_offset, prefix, avail, spec, cancel)
+        }
         FormatId::TiffRaw => {
             validate_tiff_precheck(reader, start_offset, prefix, avail, spec, scratch)
         }
@@ -196,15 +283,18 @@ pub fn validate_candidate_in_window(
             &mut scratch.stream_buf,
             cancel,
         ),
-        FormatId::Ogg => validate_ogg_stream(
-            reader,
-            start_offset,
-            prefix,
-            avail,
-            spec,
-            &mut scratch.stream_buf,
-            cancel,
-        ),
+        FormatId::Ogg => {
+            let mut br = BufferedReadAt::new(reader, start_offset, prefix, &mut scratch.io_buf);
+            validate_ogg_stream(
+                &mut br,
+                start_offset,
+                prefix,
+                avail,
+                spec,
+                &mut scratch.stream_buf,
+                cancel,
+            )
+        }
         FormatId::Rtf => validators_ext::validate_rtf(
             reader,
             start_offset,
@@ -259,9 +349,13 @@ pub fn validate_candidate_in_window(
             spec,
             &mut scratch.stream_buf,
         ),
-        FormatId::Jxl => validators_ext::validate_jxl(reader, start_offset, prefix, avail, spec),
+        FormatId::Jxl => {
+            let mut br = BufferedReadAt::new(reader, start_offset, prefix, &mut scratch.io_buf);
+            validators_ext::validate_jxl(&mut br, start_offset, prefix, avail, spec)
+        }
         FormatId::Blend => {
-            validators_ext::validate_blend(reader, start_offset, prefix, avail, spec)
+            let mut br = BufferedReadAt::new(reader, start_offset, prefix, &mut scratch.io_buf);
+            validators_ext::validate_blend(&mut br, start_offset, prefix, avail, spec)
         }
         FormatId::Stl => validators_ext::validate_stl(
             reader,
@@ -273,12 +367,22 @@ pub fn validate_candidate_in_window(
         ),
         FormatId::Fbx => validators_ext::validate_fbx(reader, start_offset, prefix, avail, spec),
         FormatId::Flac => {
-            validators_ext::validate_flac(reader, start_offset, prefix, avail, spec, cancel)
+            let mut br = BufferedReadAt::new(reader, start_offset, prefix, &mut scratch.io_buf);
+            validators_ext::validate_flac(&mut br, start_offset, prefix, avail, spec, cancel)
         }
-        FormatId::Mp3 => validators_ext::validate_mp3(reader, start_offset, prefix, avail, spec),
-        FormatId::Aac => validators_ext::validate_aac(reader, start_offset, avail, spec),
+        FormatId::Mp3 => {
+            let mut br = BufferedReadAt::new(reader, start_offset, prefix, &mut scratch.io_buf);
+            validators_ext::validate_mp3(&mut br, start_offset, prefix, avail, spec)
+        }
+        FormatId::Aac => {
+            let mut br = BufferedReadAt::new(reader, start_offset, prefix, &mut scratch.io_buf);
+            validators_ext::validate_aac(&mut br, start_offset, avail, spec)
+        }
         FormatId::Aiff => validators_ext::validate_aiff(prefix, avail, spec),
-        FormatId::Midi => validators_ext::validate_midi(reader, start_offset, prefix, avail, spec),
+        FormatId::Midi => {
+            let mut br = BufferedReadAt::new(reader, start_offset, prefix, &mut scratch.io_buf);
+            validators_ext::validate_midi(&mut br, start_offset, prefix, avail, spec)
+        }
         FormatId::Asf => validators_ext::validate_asf(
             reader,
             start_offset,
@@ -287,11 +391,26 @@ pub fn validate_candidate_in_window(
             spec,
             &mut scratch.stream_buf,
         ),
-        FormatId::Flv => validators_ext::validate_flv(reader, start_offset, prefix, avail, spec),
-        FormatId::Mts => validators_ext::validate_mts(reader, start_offset, avail, spec),
-        FormatId::Rar => validators_ext::validate_rar4(reader, start_offset, prefix, avail, spec),
-        FormatId::Rar5 => validators_ext::validate_rar5(reader, start_offset, prefix, avail, spec),
-        FormatId::Zstd => validators_ext::validate_zstd(reader, start_offset, prefix, avail, spec),
+        FormatId::Flv => {
+            let mut br = BufferedReadAt::new(reader, start_offset, prefix, &mut scratch.io_buf);
+            validators_ext::validate_flv(&mut br, start_offset, prefix, avail, spec)
+        }
+        FormatId::Mts => {
+            let mut br = BufferedReadAt::new(reader, start_offset, prefix, &mut scratch.io_buf);
+            validators_ext::validate_mts(&mut br, start_offset, avail, spec)
+        }
+        FormatId::Rar => {
+            let mut br = BufferedReadAt::new(reader, start_offset, prefix, &mut scratch.io_buf);
+            validators_ext::validate_rar4(&mut br, start_offset, prefix, avail, spec)
+        }
+        FormatId::Rar5 => {
+            let mut br = BufferedReadAt::new(reader, start_offset, prefix, &mut scratch.io_buf);
+            validators_ext::validate_rar5(&mut br, start_offset, prefix, avail, spec)
+        }
+        FormatId::Zstd => {
+            let mut br = BufferedReadAt::new(reader, start_offset, prefix, &mut scratch.io_buf);
+            validators_ext::validate_zstd(&mut br, start_offset, prefix, avail, spec)
+        }
         FormatId::Xz => validators_ext::validate_xz(
             reader,
             start_offset,
@@ -308,7 +427,10 @@ pub fn validate_candidate_in_window(
             spec,
             &mut scratch.stream_buf,
         ),
-        FormatId::Lz4 => validators_ext::validate_lz4(reader, start_offset, prefix, avail, spec),
+        FormatId::Lz4 => {
+            let mut br = BufferedReadAt::new(reader, start_offset, prefix, &mut scratch.io_buf);
+            validators_ext::validate_lz4(&mut br, start_offset, prefix, avail, spec)
+        }
         FormatId::Cab => validators_ext::validate_cab(prefix, avail, spec),
         FormatId::Iso9660 => validators_ext::validate_iso9660(reader, start_offset, avail, spec),
         FormatId::Dmg => validators_ext::validate_dmg(reader, start_offset, prefix, avail, spec),
@@ -316,12 +438,22 @@ pub fn validate_candidate_in_window(
         FormatId::Qcow2 => {
             validators_ext::validate_qcow2(reader, start_offset, prefix, avail, spec)
         }
-        FormatId::Elf => validators_ext::validate_elf(reader, start_offset, prefix, avail, spec),
-        FormatId::Pe => validators_ext::validate_pe(reader, start_offset, prefix, avail, spec),
-        FormatId::MachO => {
-            validators_ext::validate_macho(reader, start_offset, prefix, avail, spec)
+        FormatId::Elf => {
+            let mut br = BufferedReadAt::new(reader, start_offset, prefix, &mut scratch.io_buf);
+            validators_ext::validate_elf(&mut br, start_offset, prefix, avail, spec)
         }
-        FormatId::Wasm => validators_ext::validate_wasm(reader, start_offset, prefix, avail, spec),
+        FormatId::Pe => {
+            let mut br = BufferedReadAt::new(reader, start_offset, prefix, &mut scratch.io_buf);
+            validators_ext::validate_pe(&mut br, start_offset, prefix, avail, spec)
+        }
+        FormatId::MachO => {
+            let mut br = BufferedReadAt::new(reader, start_offset, prefix, &mut scratch.io_buf);
+            validators_ext::validate_macho(&mut br, start_offset, prefix, avail, spec)
+        }
+        FormatId::Wasm => {
+            let mut br = BufferedReadAt::new(reader, start_offset, prefix, &mut scratch.io_buf);
+            validators_ext::validate_wasm(&mut br, start_offset, prefix, avail, spec)
+        }
         FormatId::Parquet => validators_ext::validate_parquet(
             reader,
             start_offset,
@@ -330,9 +462,13 @@ pub fn validate_candidate_in_window(
             spec,
             &mut scratch.stream_buf,
         ),
-        FormatId::Pcap => validators_ext::validate_pcap(reader, start_offset, prefix, avail, spec),
+        FormatId::Pcap => {
+            let mut br = BufferedReadAt::new(reader, start_offset, prefix, &mut scratch.io_buf);
+            validators_ext::validate_pcap(&mut br, start_offset, prefix, avail, spec)
+        }
         FormatId::PcapNg => {
-            validators_ext::validate_pcapng(reader, start_offset, prefix, avail, spec)
+            let mut br = BufferedReadAt::new(reader, start_offset, prefix, &mut scratch.io_buf);
+            validators_ext::validate_pcapng(&mut br, start_offset, prefix, avail, spec)
         }
         FormatId::Kdbx => validators_ext::validate_kdbx(reader, start_offset, prefix, avail, spec),
     }
@@ -831,7 +967,7 @@ fn validate_gif_stream(
 }
 
 fn validate_riff_stream(
-    reader: &dyn ReadAt,
+    reader: &mut BufferedReadAt<'_, '_>,
     start_offset: u64,
     prefix: &[u8],
     avail: u64,
@@ -892,7 +1028,7 @@ fn validate_riff_stream(
 }
 
 fn has_riff_subchunk_stream(
-    reader: &dyn ReadAt,
+    reader: &mut BufferedReadAt<'_, '_>,
     start_offset: u64,
     prefix: &[u8],
     total_size: u64,
@@ -968,7 +1104,7 @@ fn validate_bmp(data: &[u8], avail: u64, spec: FormatSpec) -> ValidationOutcome 
 }
 
 fn validate_isobmff(
-    reader: &dyn ReadAt,
+    reader: &mut BufferedReadAt<'_, '_>,
     start_offset: u64,
     data: &[u8],
     avail: u64,
@@ -1442,12 +1578,15 @@ fn validate_pdf_stream(
             &chunk_buf[..got]
         };
 
-        let mut i = if chunk_start == 0 { 8usize } else { 0usize };
-        while i + needle.len() <= slice.len() {
-            if (i & 65_535) == 0 && cancel.is_cancelled() {
-                return ValidationOutcome::invalid(spec);
-            }
-            if &slice[i..i + needle.len()] == needle {
+        let start_i = if chunk_start == 0 { 8usize } else { 0usize };
+        if start_i + needle.len() <= slice.len() {
+            static PDF_EOF_FINDER: OnceLock<memmem::Finder<'static>> = OnceLock::new();
+            let finder = PDF_EOF_FINDER.get_or_init(|| memmem::Finder::new(b"%%EOF"));
+            for rel_i in finder.find_iter(&slice[start_i..]) {
+                if cancel.is_cancelled() {
+                    return ValidationOutcome::invalid(spec);
+                }
+                let i = start_i + rel_i;
                 let mut end = i + needle.len();
                 if slice.get(end) == Some(&b'\r') {
                     end += 1;
@@ -1471,7 +1610,6 @@ fn validate_pdf_stream(
                     };
                 }
             }
-            i += 1;
         }
 
         let chunk_end = chunk_start.saturating_add(slice.len() as u64);
@@ -1558,12 +1696,18 @@ fn validate_zip_stream(
             &chunk_buf[..got]
         };
 
-        let mut i = if chunk_start == 0 { 30usize } else { 0usize };
-        while i + 22 <= slice.len() {
-            if (i & 65_535) == 0 && cancel.is_cancelled() {
-                return ValidationOutcome::invalid(spec);
-            }
-            if &slice[i..i + 4] == b"PK\x05\x06" {
+        let start_i = if chunk_start == 0 { 30usize } else { 0usize };
+        if start_i + 22 <= slice.len() {
+            static ZIP_EOCD_FINDER: OnceLock<memmem::Finder<'static>> = OnceLock::new();
+            let eocd_finder = ZIP_EOCD_FINDER.get_or_init(|| memmem::Finder::new(b"PK\x05\x06"));
+            for rel_i in eocd_finder.find_iter(&slice[start_i..]) {
+                if cancel.is_cancelled() {
+                    return ValidationOutcome::invalid(spec);
+                }
+                let i = start_i + rel_i;
+                if i + 22 > slice.len() {
+                    break;
+                }
                 let pos = chunk_start.saturating_add(i as u64);
                 let comment_len = u64::from(u16::from_le_bytes([slice[i + 20], slice[i + 21]]));
                 let eocd_end = pos.saturating_add(22).saturating_add(comment_len);
@@ -1636,7 +1780,6 @@ fn validate_zip_stream(
                     }
                 }
             }
-            i += 1;
         }
 
         let chunk_end = chunk_start.saturating_add(slice.len() as u64);
@@ -1872,7 +2015,7 @@ fn validate_gzip_stream(
 }
 
 fn validate_tar(
-    reader: &dyn ReadAt,
+    reader: &mut BufferedReadAt<'_, '_>,
     start_offset: u64,
     data: &[u8],
     avail: u64,
@@ -2088,7 +2231,7 @@ fn parse_ebml_vint(bytes: &[u8]) -> Option<(u64, usize)> {
 }
 
 fn validate_ogg_stream(
-    reader: &dyn ReadAt,
+    reader: &mut BufferedReadAt<'_, '_>,
     start_offset: u64,
     initial: &[u8],
     avail: u64,
@@ -2190,22 +2333,43 @@ fn validate_ogg_stream(
     }
 }
 
+const fn make_ogg_crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut r = (i as u32) << 24;
+        let mut bit = 0;
+        while bit < 8 {
+            if (r & 0x8000_0000) != 0 {
+                r = (r << 1) ^ 0x04C1_1DB7;
+            } else {
+                r <<= 1;
+            }
+            bit += 1;
+        }
+        table[i] = r;
+        i += 1;
+    }
+    table
+}
+
+const OGG_CRC32_TABLE: [u32; 256] = make_ogg_crc32_table();
+
 fn ogg_crc32(page: &[u8], zero_off: usize) -> u32 {
     let mut crc = 0u32;
-    for (idx, &raw) in page.iter().enumerate() {
-        let b = if (zero_off..zero_off + 4).contains(&idx) {
-            0
-        } else {
-            raw
-        };
-        crc ^= u32::from(b) << 24;
-        for _ in 0..8 {
-            if (crc & 0x8000_0000) != 0 {
-                crc = (crc << 1) ^ 0x04C1_1DB7;
-            } else {
-                crc <<= 1;
-            }
-        }
+    let zero_end = zero_off.saturating_add(4).min(page.len());
+    let head_end = zero_off.min(page.len());
+    for &b in &page[..head_end] {
+        let idx = ((crc >> 24) as u8) ^ b;
+        crc = (crc << 8) ^ OGG_CRC32_TABLE[idx as usize];
+    }
+    for _ in head_end..zero_end {
+        let idx = (crc >> 24) as u8;
+        crc = (crc << 8) ^ OGG_CRC32_TABLE[idx as usize];
+    }
+    for &b in &page[zero_end..] {
+        let idx = ((crc >> 24) as u8) ^ b;
+        crc = (crc << 8) ^ OGG_CRC32_TABLE[idx as usize];
     }
     crc
 }

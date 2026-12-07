@@ -4,20 +4,21 @@
 use broomie_core::Language;
 use broomie_core::platform::{OsKind, StandardPaths};
 use broomie_core::{
-    OptimizationAction, OptimizationCategory, OptimizationOutcome, OptimizationSeverity,
+    ExplainerKind, OptimizationAction, OptimizationCategory, OptimizationOutcome,
+    OptimizationSeverity,
 };
-use broomie_i18n::tr;
+use broomie_i18n::{tr, tr_args, tr_fmt};
 use rune::{Cx, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Switch, TextInput, glyphs};
 
 use crate::components::inspector::{
-    HubTabItem, apply_card_surface, bento_card, hub_tabs_bar_with_badges, kv_row, neutral_badge,
-    section_card, status_pill, unified_empty_state,
+    HubTabItem, apply_card_surface, bento_card, callout_banner, hub_tabs_bar_with_badges, kv_row,
+    neutral_badge, section_card, status_pill, unified_empty_state,
 };
 use crate::state::{
     FolderPickTarget, GuiAction, GuiState, OptimizeSubView, format_bytes, format_dev_toolchain,
     format_optimization_category, format_optimization_outcome, format_optimization_risk, format_os,
-    format_package_manager, format_privilege_level,
+    format_package_manager, format_privilege_level_localized,
 };
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
@@ -153,22 +154,17 @@ pub fn render<S: GuiHost>(
     let summary_text = state
         .optimizations
         .as_ref()
-        .map(|r| match lang {
-            Language::En => format!(
-                "{} recommendation(s) across {} rules",
-                r.recommendations.len(),
-                r.scanned_rules
-            ),
-            Language::Vi => format!(
-                "{} đề xuất trên {} quy tắc",
-                r.recommendations.len(),
-                r.scanned_rules
-            ),
+        .map(|r| {
+            tr_args(
+                lang,
+                "gui.opt.recommendation_s_across_rules",
+                &[
+                    &r.recommendations.len().to_string(),
+                    &r.scanned_rules.to_string(),
+                ],
+            )
         })
-        .unwrap_or_else(|| match lang {
-            Language::En => "Not scanned yet".to_string(),
-            Language::Vi => "Chưa quét".to_string(),
-        });
+        .unwrap_or_else(|| tr(lang, "gui.cleaner.not_scanned_yet").to_string());
 
     let trailing = row()
         .gap(8.0)
@@ -204,7 +200,11 @@ pub fn render<S: GuiHost>(
             ));
 
     let body = match state.optimize_subview {
-        OptimizeSubView::Rules => render_rules(state, theme, dispatch),
+        OptimizeSubView::Rules => col()
+            .w_full()
+            .gap(12.0)
+            .child(render_probalance_card(state, theme, lang, dispatch))
+            .child(render_rules(state, theme, dispatch)),
         OptimizeSubView::Hygiene => render_hygiene(state, theme, dispatch),
         OptimizeSubView::Utilities => render_utilities(state, theme, dispatch),
     };
@@ -252,14 +252,8 @@ fn render_rules<S: GuiHost>(
     // Combined filter bar: Search + Category + Severity + Actionable + Live Counts
     let search_input = el().w(220.0).shrink().min_w(140.0).child(
         TextInput::new(&state.widgets.search_edit)
-            .placeholder(match lang {
-                Language::En => "Filter rules or causes...",
-                Language::Vi => "Lọc quy tắc hoặc nguyên nhân...",
-            })
-            .label(match lang {
-                Language::En => "Search optimization rules",
-                Language::Vi => "Tìm kiếm quy tắc tối ưu",
-            })
+            .placeholder(tr(lang, "gui.opt.filter_rules_or_causes"))
+            .label(tr(lang, "gui.opt.search_optimization_rules"))
             .leading_icon(&glyphs::SEARCH)
             .clear_button()
             .width(None)
@@ -374,14 +368,15 @@ fn render_rules<S: GuiHost>(
         .child(spacer())
         .child(status_pill(
             theme,
-            match lang {
-                Language::En => {
-                    format!("{crit_count} Critical · {warn_count} Warning · {ready_count} Ready")
-                }
-                Language::Vi => format!(
-                    "{crit_count} Nghiêm trọng · {warn_count} Cảnh báo · {ready_count} Sẵn sàng"
-                ),
-            },
+            broomie_i18n::tr_fmt(
+                lang,
+                "gui.opt.critical_warning_ready",
+                &[
+                    ("crit_count", &crit_count.to_string()),
+                    ("warn_count", &warn_count.to_string()),
+                    ("ready_count", &ready_count.to_string()),
+                ],
+            ),
             k.c.info.fg,
             k.c.info.bg,
             k.c.info.border,
@@ -462,10 +457,7 @@ fn render_rules<S: GuiHost>(
             &glyphs::SEARCH,
             Some(k.c.info.fg),
             tr(lang, "gui.opt.tab_optimizations"),
-            match lang {
-                Language::En => "No optimization recommendations match the current filter.",
-                Language::Vi => "Không có đề xuất tối ưu nào khớp bộ lọc hiện tại.",
-            },
+            tr(lang, "gui.opt.no_optimization_recommendations_match"),
             None,
         ));
     } else {
@@ -524,6 +516,8 @@ fn render_rules<S: GuiHost>(
                         .a11y_hidden(),
                 );
             }
+            let title_explain = rec.title.clone();
+            let desc_explain = rec.summary.why_it_matters.clone();
             item_row = item_row
                 .child(status_pill(
                     theme,
@@ -553,6 +547,25 @@ fn render_rules<S: GuiHost>(
                             .font(k.ty.small)
                             .color(k.c.text_muted),
                         ),
+                )
+                .child(
+                    Button::new(tr(lang, "explainer.explain_btn"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::ExplainEntity {
+                                    kind: ExplainerKind::Cleaner,
+                                    identifier: title_explain.clone(),
+                                    detail: Some(desc_explain.clone()),
+                                    use_ai_fallback: false,
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key(format!("opt-explain-btn-{idx}")),
                 );
             list_inner = list_inner.child(item_row);
         }
@@ -569,6 +582,275 @@ fn render_rules<S: GuiHost>(
         .child(list_inner);
 
     out.child(list_col)
+}
+
+fn render_probalance_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let pol = &state.config.probalance_policy;
+    let status_txt = if pol.enabled {
+        let cnt = state
+            .probalance_last_report
+            .as_ref()
+            .map_or(0, |r| r.outcomes.len());
+        tr_fmt(
+            lang,
+            "probalance.status_active",
+            &[("count", &cnt.to_string())],
+        )
+    } else {
+        tr(lang, "probalance.status_off").to_string()
+    };
+
+    let mut body = col()
+        .w_full()
+        .gap(8.0)
+        .child(
+            text(tr(lang, "probalance.desc"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    Switch::new(pol.enabled)
+                        .label(tr(lang, "probalance.toggle_label"))
+                        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ToggleProBalanceEnabled);
+                        })
+                        .build(k)
+                        .key("opt-probalance-toggle"),
+                )
+                .child(
+                    Switch::new(pol.require_foreground_pressure)
+                        .label(tr(lang, "probalance.fg_pressure_label"))
+                        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ToggleProBalanceFgPressure);
+                        })
+                        .build(k)
+                        .key("opt-probalance-fg-switch"),
+                )
+                .child(spacer())
+                .child(
+                    Button::new(format!(
+                        "{} ({})",
+                        tr(lang, "probalance.run_pass_btn"),
+                        tr(lang, "delete_mode.dry_run")
+                    ))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::RunProBalancePass { dry_run: true });
+                    })
+                    .build(k)
+                    .key("opt-probalance-run-btn"),
+                )
+                .child(
+                    Button::new(tr(lang, "probalance.apply_pass_btn"))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .disabled(state.backend_read_only)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::RunProBalancePass { dry_run: false });
+                        })
+                        .build(k)
+                        .key("opt-probalance-apply-btn"),
+                ),
+        )
+        .child({
+            let cur_pct = pol.cpu_hog_percent_threshold;
+            let cur_secs = pol.sustained_secs;
+            let cur_nice = pol.target_nice;
+            row()
+                .key("opt-probalance-tuning-row")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    text(tr(lang, "probalance.threshold_label"))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    Button::new("-5%")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Mini)
+                        .disabled(cur_pct <= 5.0)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::SetProBalanceThreshold(
+                                    (cur_pct - 5.0).clamp(5.0, 100.0),
+                                ),
+                            );
+                        })
+                        .build(k)
+                        .key("opt-probalance-threshold-dec"),
+                )
+                .child(neutral_badge(theme, format!("{cur_pct:.0}%")))
+                .child(
+                    Button::new("+5%")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Mini)
+                        .disabled(cur_pct >= 100.0)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::SetProBalanceThreshold(
+                                    (cur_pct + 5.0).clamp(5.0, 100.0),
+                                ),
+                            );
+                        })
+                        .build(k)
+                        .key("opt-probalance-threshold-inc"),
+                )
+                .child(
+                    text(tr(lang, "probalance.sustained_label"))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    Button::new("-5s")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Mini)
+                        .disabled(cur_secs <= 1)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::SetProBalanceSustainedSecs(
+                                    cur_secs.saturating_sub(5).max(1),
+                                ),
+                            );
+                        })
+                        .build(k)
+                        .key("opt-probalance-sustained-dec"),
+                )
+                .child(neutral_badge(theme, format!("{cur_secs}s")))
+                .child(
+                    Button::new("+5s")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Mini)
+                        .disabled(cur_secs >= 3600)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::SetProBalanceSustainedSecs(
+                                    cur_secs.saturating_add(5).min(3600),
+                                ),
+                            );
+                        })
+                        .build(k)
+                        .key("opt-probalance-sustained-inc"),
+                )
+                .child(
+                    text(tr(lang, "probalance.target_nice_label"))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    Button::new("-1")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Mini)
+                        .disabled(cur_nice <= 1)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::SetProBalanceTargetNice(
+                                    cur_nice.saturating_sub(1).clamp(1, 19),
+                                ),
+                            );
+                        })
+                        .build(k)
+                        .key("opt-probalance-nice-dec"),
+                )
+                .child(neutral_badge(theme, format!("+{cur_nice}")))
+                .child(
+                    Button::new("+1")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Mini)
+                        .disabled(cur_nice >= 19)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::SetProBalanceTargetNice(
+                                    cur_nice.saturating_add(1).clamp(1, 19),
+                                ),
+                            );
+                        })
+                        .build(k)
+                        .key("opt-probalance-nice-inc"),
+                )
+        })
+        .child(
+            text(tr(lang, "probalance.safety_note"))
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .wrap(),
+        );
+
+    if let Some(exp) = &state.last_explanation {
+        body = body.child(callout_banner(
+            theme,
+            "opt-explainer-banner",
+            format!("{} — {}", tr(lang, "explainer.title"), exp.title),
+            format!("{} ({})", exp.summary, exp.safety_notes),
+            k.c.info.fg,
+            k.c.info.bg,
+            k.c.info.border,
+            Vec::new(),
+        ));
+    }
+
+    if let Some(rep) = &state.probalance_last_report
+        && !rep.outcomes.is_empty()
+    {
+        for (idx, out) in rep.outcomes.iter().take(10).enumerate() {
+            body = body.child(
+                row()
+                    .key(format!("probalance-outcome-{idx}"))
+                    .w_full()
+                    .padding(6.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(k.radius.xs)
+                    .fill(k.c.layer_02)
+                    .child(neutral_badge(theme, format!("PID {}", out.pid)))
+                    .child(
+                        text(&out.process_name)
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base),
+                    )
+                    .child(neutral_badge(theme, &out.note)),
+            );
+        }
+    }
+
+    section_card(
+        theme,
+        "opt-probalance-card",
+        tr(lang, "probalance.title"),
+        Some(status_txt),
+        Some(k.c.info.fg),
+        Some(&glyphs::SPARKLE),
+        vec![],
+        body,
+    )
 }
 
 fn render_hygiene<S: GuiHost>(
@@ -663,10 +945,11 @@ fn render_hygiene<S: GuiHost>(
 
         let schedule_badge = status_pill(
             theme,
-            match lang {
-                Language::En => format!("Every {interval}h"),
-                Language::Vi => format!("Mỗi {interval}g"),
-            },
+            broomie_i18n::tr_fmt(
+                lang,
+                "gui.opt.every_h",
+                &[("interval", &interval.to_string())],
+            ),
             k.c.info.fg,
             k.c.info.bg,
             k.c.info.border,
@@ -682,10 +965,7 @@ fn render_hygiene<S: GuiHost>(
         if profile.dry_run_only {
             cat_badges = cat_badges.child(status_pill(
                 theme,
-                match lang {
-                    Language::En => "Dry-Run Only",
-                    Language::Vi => "Chỉ chạy thử",
-                },
+                tr(lang, "gui.opt.dry_run_only"),
                 k.c.info.fg,
                 k.c.info.bg,
                 k.c.info.border,
@@ -734,23 +1014,14 @@ fn render_hygiene<S: GuiHost>(
                 if t.installed {
                     format!("{} • {}", t.backend, tr(lang, "hygiene.tool_ready"))
                 } else {
-                    match lang {
-                        Language::En => format!("{} • Off", t.backend),
-                        Language::Vi => format!("{} • Tắt", t.backend),
-                    }
+                    tr_args(lang, "gui.opt.off", &[&t.backend])
                 },
                 role.fg,
                 role.bg,
                 role.border,
             )
         } else {
-            neutral_badge(
-                theme,
-                match lang {
-                    Language::En => "Not checked",
-                    Language::Vi => "Chưa kiểm tra",
-                },
-            )
+            neutral_badge(theme, tr(lang, "gui.opt.not_checked"))
         };
 
         let footer_actions = row()
@@ -1280,10 +1551,7 @@ fn render_utilities<S: GuiHost>(
     let mut out = col().w_full().min_h(0.0).gap(12.0);
 
     let toolchains_str = if state.profile.toolchains.is_empty() {
-        match lang {
-            Language::En => "None".to_string(),
-            Language::Vi => "Không có".to_string(),
-        }
+        tr(lang, "gui.opt.none").to_string()
     } else {
         state
             .profile
@@ -1294,10 +1562,7 @@ fn render_utilities<S: GuiHost>(
             .join(", ")
     };
     let pkg_mgrs_str = if state.profile.package_managers.is_empty() {
-        match lang {
-            Language::En => "None".to_string(),
-            Language::Vi => "Không có".to_string(),
-        }
+        tr(lang, "gui.opt.none").to_string()
     } else {
         state
             .profile
@@ -1317,25 +1582,52 @@ fn render_utilities<S: GuiHost>(
             format!("{} ({})", format_os(&state.profile.os), state.profile.arch),
             false,
         ))
-        .child(kv_row(theme, "Hostname", &state.profile.hostname, true))
         .child(kv_row(
             theme,
-            "Privilege",
-            format_privilege_level(state.profile.privilege),
+            tr(lang, "doctor.hostname"),
+            &state.profile.hostname,
+            true,
+        ))
+        .child(kv_row(
+            theme,
+            tr(lang, "settings.env.privilege"),
+            format_privilege_level_localized(lang, state.profile.privilege),
             false,
         ))
         .child(kv_row(
             theme,
-            "Environment",
-            format!(
-                "Desktop: {} • WSL: {} • Container: {}",
-                state.profile.desktop_env.as_deref().unwrap_or("—"),
-                if state.profile.is_wsl { "yes" } else { "no" },
-                if state.profile.is_container {
-                    "yes"
-                } else {
-                    "no"
-                }
+            tr(lang, "doctor.environment"),
+            tr_fmt(
+                lang,
+                "doctor.env_summary",
+                &[
+                    (
+                        "desktop",
+                        state.profile.desktop_env.as_deref().unwrap_or("—"),
+                    ),
+                    (
+                        "wsl",
+                        tr(
+                            lang,
+                            if state.profile.is_wsl {
+                                "doctor.yes"
+                            } else {
+                                "doctor.no"
+                            },
+                        ),
+                    ),
+                    (
+                        "container",
+                        tr(
+                            lang,
+                            if state.profile.is_container {
+                                "doctor.yes"
+                            } else {
+                                "doctor.no"
+                            },
+                        ),
+                    ),
+                ],
             ),
             false,
         ))
@@ -1362,7 +1654,7 @@ fn render_utilities<S: GuiHost>(
             ))
             .child(kv_row(
                 theme,
-                "Rules Dir",
+                tr(lang, "doctor.rules_dir"),
                 paths.broomie_user_rules_dir().display().to_string(),
                 true,
             ))
@@ -1380,7 +1672,7 @@ fn render_utilities<S: GuiHost>(
             ))
             .child(kv_row(
                 theme,
-                "Cache / Data",
+                tr(lang, "doctor.cache_data"),
                 format!(
                     "{} | {}",
                     paths.cache_dir.display(),
@@ -1409,6 +1701,75 @@ fn render_utilities<S: GuiHost>(
         ],
         doctor_col,
     ));
+
+    if matches!(state.profile.os, OsKind::Windows { .. }) || state.last_wsl_compact_report.is_some()
+    {
+        let mut wsl_body = col().w_full().min_w(0.0).gap(6.0).child(
+            text(tr(lang, "wsl_compact.desc"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+        if let Some(ref rep) = state.last_wsl_compact_report {
+            wsl_body = wsl_body.child(kv_row(
+                theme,
+                tr(lang, "wsl_compact.compacted_vhdx"),
+                format!(
+                    "{} • {} reclaimed (sparse={})",
+                    rep.compacted_vhdx_paths.len(),
+                    format_bytes(rep.bytes_reclaimed_estimate),
+                    rep.sparse_vhd_enabled
+                ),
+                true,
+            ));
+            for note in &rep.notes {
+                wsl_body = wsl_body.child(text(note).font(k.ty.small).color(k.c.text_muted).wrap());
+            }
+        }
+        out = out.child(section_card(
+            theme,
+            "optimize-wsl-vhdx-card",
+            tr(lang, "wsl_compact.title"),
+            None,
+            Some(k.c.info.fg),
+            None,
+            vec![
+                Button::new(tr(lang, "wsl_compact.compact_btn"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .disabled(state.wsl_compacting || state.backend_read_only)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::CompactWslVhdx {
+                                prune_docker: false,
+                                distros: Vec::new(),
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key("optimize-wsl-compact-btn"),
+                Button::new(tr(lang, "wsl_compact.compact_docker_btn"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(state.wsl_compacting || state.backend_read_only)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::CompactWslVhdx {
+                                prune_docker: true,
+                                distros: Vec::new(),
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key("optimize-wsl-compact-docker-btn"),
+            ],
+            wsl_body,
+        ));
+    }
 
     if matches!(state.profile.os, OsKind::MacOs { .. }) {
         let tid_enabled = state.touchid_status.as_ref().is_some_and(|t| t.enabled);

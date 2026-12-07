@@ -4,8 +4,10 @@ use std::time::Instant;
 use broomie_monitor::{
     DiskStats, HealthGrade, ResourceSnapshot, SmartHealthGrade, SmartPredictiveReport,
     SmartProtocol, TopProcessEntry, apply_smart_predictive_reports, apply_smart_trend_to_report,
-    compute_health_score, compute_health_score_with_smart_reports, compute_smart_trend,
-    grade_smart_report, parse_smartctl_predictive_json, sample_smart_predictive_reports,
+    build_smart_story_report, compute_health_score, compute_health_score_with_smart_reports,
+    compute_smart_trend, export_rma_diagnostic_bundle, grade_smart_report,
+    parse_smartctl_predictive_json, probe_ssd_trim_and_benchmark, render_rma_pdf_bytes,
+    sample_smart_predictive_reports,
 };
 use chrono::Utc;
 
@@ -41,7 +43,9 @@ fn healthy_snapshot() -> ResourceSnapshot {
             cpu_percent: 2.0,
             mem_bytes: 64 * 1024 * 1024,
             disk_write_bytes_per_sec: 0.0,
+            energy_impact_score: None,
         }],
+        process_energy: Vec::new(),
         cpu_temp_celsius: Some(48.0),
         gpu_temp_celsius: None,
         gpu_usage_percent: None,
@@ -214,4 +218,44 @@ fn sample_smart_predictive_reports_completes_within_budget() {
     );
     let serialized = serde_json::to_string(&reports);
     assert!(serialized.is_ok());
+}
+
+#[test]
+fn drivedx_story_rma_pdf_bundle_and_trim_benchmark_integration() {
+    let nvme_json = r#"{
+        "device": { "name": "/dev/nvme0", "type": "nvme", "protocol": "NVMe" },
+        "model_name": "Samsung SSD 990 PRO 2TB",
+        "smart_status": { "passed": true },
+        "power_on_time": { "hours": 4800 },
+        "nvme_smart_health_information_log": {
+            "critical_warning": 0,
+            "temperature": 42,
+            "available_spare": 100,
+            "percentage_used": 20,
+            "data_units_written": 39062500,
+            "media_errors": 0
+        }
+    }"#;
+    let rep = parse_smartctl_predictive_json("/dev/nvme0", nvme_json).expect("parse nvme");
+    assert_eq!(rep.power_on_hours, Some(4800));
+    assert!((rep.data_units_written_tb.expect("tbw") - 20.0).abs() < 1e-6);
+
+    let story = build_smart_story_report(&rep);
+    // ((100 - 20) / 20) * (4800 / 24) = 4 * 200 = 800 days
+    assert_eq!(story.estimated_lifetime_left_days, Some(800));
+    let pdf = render_rma_pdf_bytes(std::slice::from_ref(&story));
+    assert!(pdf.starts_with(b"%PDF-1.4\n"));
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let bundle_path =
+        export_rma_diagnostic_bundle(&tmp.path().join("rma.zip"), &[story]).expect("zip");
+    assert!(bundle_path.is_file());
+
+    let bench_dir = tmp.path().join("bench");
+    std::fs::create_dir_all(&bench_dir).expect("bench dir");
+    let skipped =
+        probe_ssd_trim_and_benchmark("/dev/sda", SmartHealthGrade::Failing, Some(&bench_dir))
+            .expect("refuse failing drive");
+    assert!(skipped.benchmark_skipped_reason.is_some());
+    assert_eq!(std::fs::read_dir(&bench_dir).expect("read dir").count(), 0);
 }

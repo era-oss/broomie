@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use broomie_core::cleaners::CleanerCategory;
 use broomie_core::monitor::{HealthGrade, SmartCareDeferReason, SystemHealthScore};
 use broomie_core::{AutoStartMode, BackendMode, DeletionMode, Language};
-use broomie_i18n::tr;
+use broomie_i18n::{tr, tr_args, tr_fmt, tr_pick};
 use rune::{Color, Cx, El, Icon, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
     Button, ButtonSkin, ButtonVariant, ControlSize, Progress, ProgressMetrics, RollingText, State,
@@ -34,8 +34,8 @@ use crate::components::inspector::{
     bento_card, bento_card_hero, callout_banner, kv_row, metric_tile_v2, neutral_badge, status_pill,
 };
 use crate::state::{
-    GuiAction, GuiSection, GuiState, TaskSlot, format_autostart_mode, format_bytes, format_os,
-    format_rate, format_runtime_mode_badge,
+    AgentsSubView, GuiAction, GuiSection, GuiState, TaskSlot, format_autostart_mode, format_bytes,
+    format_os, format_rate, format_runtime_mode_badge,
 };
 use crate::theme::BroomieTheme;
 use crate::views::cleaner::{empty_state_card, localized_cleaner_category};
@@ -68,43 +68,55 @@ fn localized_deletion_mode(lang: Language, mode: DeletionMode) -> &'static str {
 }
 
 fn localized_health_factor_name(lang: Language, name: &str) -> String {
-    if lang == Language::En {
-        return name.to_string();
-    }
     match name {
         "CPU" => "CPU".to_string(),
-        "Memory & Swap" => "Bộ nhớ & Swap".to_string(),
-        "Disk Space" => "Dung lượng đĩa".to_string(),
-        "Thermals" => "Nhiệt độ".to_string(),
-        "System Stability" => "Độ ổn định hệ thống".to_string(),
+        "Memory & Swap" => tr(lang, "gui.dash.factor.mem_swap").to_string(),
+        "Disk Space" => tr(lang, "gui.dash.factor.disk_space").to_string(),
+        "Thermals" => tr(lang, "gui.dash.factor.thermals").to_string(),
+        "System Stability" => tr(lang, "gui.dash.factor.stability").to_string(),
         other => other.to_string(),
     }
 }
 
 fn localized_health_factor_detail(lang: Language, detail: &str) -> String {
-    if lang == Language::En {
-        return detail.to_string();
-    }
     match detail {
-        "Memory telemetry unavailable" => "Không có dữ liệu bộ nhớ".to_string(),
-        "No physical disks detected" => "Không phát hiện ổ đĩa vật lý".to_string(),
-        "Sensor unavailable" => "Không có cảm biến".to_string(),
-        "No agent anomalies, normal I/O" => {
-            "Không có agent bất thường, I/O bình thường".to_string()
-        }
+        "Memory telemetry unavailable" => tr(lang, "gui.dash.factor.no_mem").to_string(),
+        "No physical disks detected" => tr(lang, "gui.dash.factor.no_disks").to_string(),
+        "Sensor unavailable" => tr(lang, "gui.dash.factor.no_sensor").to_string(),
+        "No agent anomalies, normal I/O" => tr(lang, "gui.dash.factor.healthy_io").to_string(),
         other => {
             if other.contains("% usage, load ") {
-                other.replace("% usage, load ", "% sử dụng, tải ")
+                tr_pick(
+                    lang,
+                    other,
+                    &other.replace("% usage, load ", "% sử dụng, tải "),
+                )
+                .to_string()
             } else if other.ends_with(", no swap") {
-                other.replace(", no swap", ", không có swap")
+                tr_pick(lang, other, &other.replace(", no swap", ", không có swap")).to_string()
             } else if other.contains("% used (") && other.ends_with(" GiB free)") {
-                other
-                    .replace("% used (", "% đã dùng (còn trống ")
-                    .replace(" GiB free)", " GiB)")
+                tr_pick(
+                    lang,
+                    other,
+                    &other
+                        .replace("% used (", "% đã dùng (còn trống ")
+                        .replace(" GiB free)", " GiB)"),
+                )
+                .to_string()
             } else if other.contains(" agent anomalies, ") {
-                other.replace(" agent anomalies, ", " agent bất thường, ")
+                tr_pick(
+                    lang,
+                    other,
+                    &other.replace(" agent anomalies, ", " agent bất thường, "),
+                )
+                .to_string()
             } else if other.contains(" agent anomaly, ") {
-                other.replace(" agent anomaly, ", " agent bất thường, ")
+                tr_pick(
+                    lang,
+                    other,
+                    &other.replace(" agent anomaly, ", " agent bất thường, "),
+                )
+                .to_string()
             } else {
                 other.to_string()
             }
@@ -113,31 +125,28 @@ fn localized_health_factor_detail(lang: Language, detail: &str) -> String {
 }
 
 fn localized_runtime_mode_badge(lang: Language, mode: &BackendMode) -> String {
-    match lang {
-        Language::En => format_runtime_mode_badge(mode),
-        Language::Vi => match mode {
-            BackendMode::Standalone => "Độc lập".to_string(),
-            BackendMode::Daemon {
-                pid, active_jobs, ..
-            } => {
-                if *active_jobs == 0 {
-                    format!("Daemon • PID {pid}")
-                } else {
-                    format!("Daemon • PID {pid} • {active_jobs} tác vụ")
-                }
+    match mode {
+        BackendMode::Standalone => tr(lang, "hud.mode_standalone").to_string(),
+        BackendMode::Daemon {
+            pid, active_jobs, ..
+        } => {
+            if *active_jobs == 0 {
+                format!("Daemon • PID {pid}")
+            } else {
+                let en = format_runtime_mode_badge(mode);
+                let vi = format!("Daemon • PID {pid} • {active_jobs} tác vụ");
+                tr_pick(lang, &en, &vi).to_string()
             }
-        },
+        }
     }
 }
 
 fn localized_autostart_mode(lang: Language, mode: AutoStartMode) -> &'static str {
-    match lang {
-        Language::En => format_autostart_mode(mode),
-        Language::Vi => match mode {
-            AutoStartMode::Daemon => tr(lang, "gui.dash.autostart_daemon"),
-            AutoStartMode::Gui => "Ứng dụng Desktop",
-            AutoStartMode::Sentinel => tr(lang, "gui.dash.autostart_sentinel"),
-        },
+    let en = format_autostart_mode(mode);
+    match mode {
+        AutoStartMode::Daemon => tr_pick(lang, en, tr(lang, "gui.dash.autostart_daemon")),
+        AutoStartMode::Gui => tr_pick(lang, en, "Ứng dụng Desktop"),
+        AutoStartMode::Sentinel => tr_pick(lang, en, tr(lang, "gui.dash.autostart_sentinel")),
     }
 }
 
@@ -199,29 +208,33 @@ fn collect_hardware_warnings(state: &GuiState, lang: Language) -> Vec<String> {
         && let Some(hp) = bat.max_capacity_percent
         && hp < 75.0
     {
-        warnings.push(match lang {
-            Language::En => format!("Battery capacity degraded ({hp:.1}%)"),
-            Language::Vi => format!("Dung lượng pin suy giảm ({hp:.1}%)"),
-        });
+        warnings.push(tr_fmt(
+            lang,
+            "gui.dash.battery_capacity_degraded",
+            &[("hp", &format!("{hp:.1}"))],
+        ));
     }
     for disk in &hw.smart_disks {
         if disk.healthy == Some(false) {
-            warnings.push(match lang {
-                Language::En => format!("SMART failure predicted on {}", disk.device),
-                Language::Vi => format!("Cảnh báo lỗi SMART trên {}", disk.device),
-            });
+            warnings.push(tr_args(
+                lang,
+                "gui.dash.smart_failure_predicted_on",
+                &[&disk.device],
+            ));
         } else if disk.wear_percent_used.is_some_and(|w| w >= 80) {
             let w = disk.wear_percent_used.unwrap_or(0);
-            warnings.push(match lang {
-                Language::En => format!("High SSD wear on {} ({w}% used)", disk.device),
-                Language::Vi => format!("Độ mòn SSD cao trên {} (đã dùng {w}%)", disk.device),
-            });
+            warnings.push(tr_fmt(
+                lang,
+                "gui.dash.high_ssd_wear_on_used",
+                &[("0", &disk.device), ("w", &w.to_string())],
+            ));
         } else if disk.temperature_celsius.is_some_and(|t| t >= 70.0) {
             let t = disk.temperature_celsius.unwrap_or(0.0);
-            warnings.push(match lang {
-                Language::En => format!("Elevated drive temperature on {} ({t:.0}°C)", disk.device),
-                Language::Vi => format!("Nhiệt độ ổ đĩa cao trên {} ({t:.0}°C)", disk.device),
-            });
+            warnings.push(tr_fmt(
+                lang,
+                "gui.dash.elevated_drive_temperature_on_c",
+                &[("0", &disk.device), ("t", &format!("{t:.0}"))],
+            ));
         }
     }
     warnings
@@ -240,23 +253,18 @@ fn render_context_banners<S: GuiHost>(
             let details: Vec<String> = ctx
                 .low_disk_alerts
                 .iter()
-                .map(|a| match lang {
-                    Language::En => format!(
-                        "{}: {:.1}% free ({} / {}, threshold <= {}%)",
-                        a.mount_point,
-                        a.free_percent,
-                        format_bytes(a.available_bytes),
-                        format_bytes(a.total_bytes),
-                        a.threshold_percent,
-                    ),
-                    Language::Vi => format!(
-                        "{}: còn trống {:.1}% ({} / {}, ngưỡng <= {}%)",
-                        a.mount_point,
-                        a.free_percent,
-                        format_bytes(a.available_bytes),
-                        format_bytes(a.total_bytes),
-                        a.threshold_percent,
-                    ),
+                .map(|a| {
+                    tr_args(
+                        lang,
+                        "gui.dash.free_threshold",
+                        &[
+                            &a.mount_point,
+                            &format!("{:.1}", a.free_percent),
+                            &format_bytes(a.available_bytes),
+                            &format_bytes(a.total_bytes),
+                            &a.threshold_percent.to_string(),
+                        ],
+                    )
                 })
                 .collect();
             banners.push(callout_banner(
@@ -323,10 +331,11 @@ fn render_context_banners<S: GuiHost>(
             theme,
             "dashboard-mcp-storm-banner",
             tr(lang, "agents.duplicate_mcp_storm"),
-            match lang {
-                Language::En => format!("{count} duplicate MCP server group(s) detected."),
-                Language::Vi => format!("Phát hiện {count} nhóm máy chủ MCP trùng lặp."),
-            },
+            tr_fmt(
+                lang,
+                "gui.dash.duplicate_mcp_server_group_s",
+                &[("count", &count.to_string())],
+            ),
             k.c.danger.fg,
             k.c.danger.bg,
             k.c.danger.border,
@@ -561,15 +570,17 @@ fn render_smart_care_card<S: GuiHost>(
         .unwrap_or(0);
     if hero_bytes > 0 {
         let pulse_caption = if let Some(rep) = &state.smart_care_report {
-            match lang {
-                Language::En => format!("{} safe item(s) ready", rep.safe_clean_items.len()),
-                Language::Vi => format!("{} mục an toàn sẵn sàng", rep.safe_clean_items.len()),
-            }
+            tr_args(
+                lang,
+                "gui.dash.safe_item_s_ready",
+                &[&rep.safe_clean_items.len().to_string()],
+            )
         } else if let Some(scan) = &state.scan_summary {
-            match lang {
-                Language::En => format!("{} scanned item(s)", scan.items.len()),
-                Language::Vi => format!("{} mục đã quét", scan.items.len()),
-            }
+            tr_args(
+                lang,
+                "gui.dash.scanned_item_s",
+                &[&scan.items.len().to_string()],
+            )
         } else {
             String::new()
         };
@@ -673,42 +684,32 @@ fn render_smart_care_card<S: GuiHost>(
             .child(kv_row(
                 theme,
                 tr(lang, "gui.dash.safe_reclaimable"),
-                match lang {
-                    Language::En => format!(
-                        "{} ({} item(s))",
-                        format_bytes(report.safe_reclaimable_bytes),
-                        report.safe_clean_items.len()
-                    ),
-                    Language::Vi => format!(
-                        "{} ({} mục)",
-                        format_bytes(report.safe_reclaimable_bytes),
-                        report.safe_clean_items.len()
-                    ),
-                },
+                tr_args(
+                    lang,
+                    "gui.dash.item_s",
+                    &[
+                        &format_bytes(report.safe_reclaimable_bytes),
+                        &report.safe_clean_items.len().to_string(),
+                    ],
+                ),
                 true,
             ))
             .child(kv_row(
                 theme,
                 tr(lang, "gui.dash.summary_label"),
-                match lang {
-                    Language::En => format!(
-                        "Skipped non-safe: {} · Optimizations: {} · Health: {pre_score}",
-                        report.skipped_non_safe_count,
-                        report.optimizations.recommendations.len()
-                    ),
-                    Language::Vi => format!(
-                        "Bỏ qua không an toàn: {} · Tối ưu: {} · Sức khỏe: {pre_score}",
-                        report.skipped_non_safe_count,
-                        report.optimizations.recommendations.len()
-                    ),
-                },
+                tr_fmt(
+                    lang,
+                    "gui.dash.skipped_non_safe_optimizations_health",
+                    &[
+                        ("0", &report.skipped_non_safe_count.to_string()),
+                        ("1", &report.optimizations.recommendations.len().to_string()),
+                        ("pre_score", &pre_score),
+                    ],
+                ),
                 false,
             ));
     } else if !state.smart_care_scanning {
-        let steps_line = match lang {
-            Language::En => "1. Scan Safe Junk  →  2. Review Dry-Run  →  3. Reclaim & Boost",
-            Language::Vi => "1. Quét rác an toàn  →  2. Xem chạy thử  →  3. Giải phóng & Tối ưu",
-        };
+        let steps_line = tr(lang, "gui.dash.1_scan_safe_junk_2");
         smart_body = smart_body.child(
             col()
                 .key("dashboard-smart-care-unscanned-hint")
@@ -753,22 +754,18 @@ fn render_smart_care_card<S: GuiHost>(
         smart_body = smart_body.child(kv_row(
             theme,
             tr(lang, "gui.dash.score_delta"),
-            match lang {
-                Language::En => format!(
-                    "Pre {pre}/100 → Post {post}/100 · Freed {} ({} ok, {} skip, {} err)",
-                    format_bytes(res.clean_summary.freed_bytes),
-                    res.clean_summary.succeeded_count,
-                    res.clean_summary.skipped_count,
-                    res.clean_summary.failed_count,
-                ),
-                Language::Vi => format!(
-                    "Trước {pre}/100 → Sau {post}/100 · Giải phóng {} ({} xong, {} bỏ qua, {} lỗi)",
-                    format_bytes(res.clean_summary.freed_bytes),
-                    res.clean_summary.succeeded_count,
-                    res.clean_summary.skipped_count,
-                    res.clean_summary.failed_count,
-                ),
-            },
+            tr_fmt(
+                lang,
+                "gui.dash.pre_100_post_100_freed",
+                &[
+                    ("pre", &pre),
+                    ("post", &post),
+                    ("0", &format_bytes(res.clean_summary.freed_bytes)),
+                    ("1", &res.clean_summary.succeeded_count.to_string()),
+                    ("2", &res.clean_summary.skipped_count.to_string()),
+                    ("3", &res.clean_summary.failed_count.to_string()),
+                ],
+            ),
             true,
         ));
     }
@@ -959,18 +956,11 @@ fn render_metrics_grid<S: GuiHost>(
             };
             (
                 format_bytes(s.total_bytes),
-                match lang {
-                    Language::En => format!(
-                        "{} item(s) · {} selected",
-                        s.items.len(),
-                        format_bytes(s.selected_bytes)
-                    ),
-                    Language::Vi => format!(
-                        "{} mục · {} đã chọn",
-                        s.items.len(),
-                        format_bytes(s.selected_bytes)
-                    ),
-                },
+                tr_args(
+                    lang,
+                    "gui.dash.item_s_selected",
+                    &[&s.items.len().to_string(), &format_bytes(s.selected_bytes)],
+                ),
                 ratio,
                 Some((
                     format!("{} {}", s.items.len(), tr(lang, "dash.items")),
@@ -1008,10 +998,7 @@ fn render_metrics_grid<S: GuiHost>(
         .h_full();
 
     // Tile 2: Disk Free (replaces duplicate Health Score tile; preserves `metric-health` key) -> Disk
-    let disk_free_title = match lang {
-        Language::En => "Disk Free",
-        Language::Vi => "Dung lượng trống",
-    };
+    let disk_free_title = tr(lang, "gui.dash.disk_free");
     let (disk_val, disk_detail, disk_used_frac, disk_accent, disk_delta) = state
         .resources
         .as_ref()
@@ -1036,10 +1023,11 @@ fn render_metrics_grid<S: GuiHost>(
                 used_frac,
                 style.fill,
                 Some((
-                    match lang {
-                        Language::En => format!("{free_pct:.0}% free"),
-                        Language::Vi => format!("còn {free_pct:.0}%"),
-                    },
+                    tr_fmt(
+                        lang,
+                        "gui.dash.free",
+                        &[("free_pct", &format!("{free_pct:.0}"))],
+                    ),
                     style.fill,
                 )),
             )
@@ -1087,26 +1075,22 @@ fn render_metrics_grid<S: GuiHost>(
                 (a.active_count as f32 / a.total_agents as f32).clamp(0.0, 1.0)
             };
             (
-                match lang {
-                    Language::En => format!("{} agents", a.total_agents),
-                    Language::Vi => format!("{} agent", a.total_agents),
-                },
-                match lang {
-                    Language::En => format!("{} active · {anomalies} anomalies", a.active_count),
-                    Language::Vi => {
-                        format!("{} đang chạy · {anomalies} bất thường", a.active_count)
-                    }
-                },
+                tr_args(lang, "gui.dash.agents", &[&a.total_agents.to_string()]),
+                tr_fmt(
+                    lang,
+                    "gui.dash.active_anomalies",
+                    &[
+                        ("0", &a.active_count.to_string()),
+                        ("anomalies", &anomalies.to_string()),
+                    ],
+                ),
                 ratio,
                 color,
                 Some((
                     if anomalies > 0 {
                         format!("{anomalies}!")
                     } else {
-                        match lang {
-                            Language::En => format!("{} ok", a.active_count),
-                            Language::Vi => format!("{} ổn", a.active_count),
-                        }
+                        tr_args(lang, "gui.dash.ok", &[&a.active_count.to_string()])
                     },
                     color,
                 )),
@@ -1114,10 +1098,7 @@ fn render_metrics_grid<S: GuiHost>(
         })
         .unwrap_or_else(|| {
             (
-                match lang {
-                    Language::En => "0 agents".to_string(),
-                    Language::Vi => "0 agent".to_string(),
-                },
+                tr(lang, "gui.dash.0_agents").to_string(),
                 tr(lang, "gui.dash.not_scanned").to_string(),
                 0.0,
                 k.c.text_muted,
@@ -1524,23 +1505,26 @@ fn render_quick_actions_card<S: GuiHost>(
     let agents_meta = state
         .agents
         .as_ref()
-        .map(|a| match lang {
-            Language::En => format!("{} / {} active", a.active_count, a.total_agents),
-            Language::Vi => format!("{} / {} đang chạy", a.active_count, a.total_agents),
+        .map(|a| {
+            tr_args(
+                lang,
+                "gui.dash.active",
+                &[&a.active_count.to_string(), &a.total_agents.to_string()],
+            )
         })
         .unwrap_or_else(|| tr(lang, "gui.dash.not_scanned").to_string());
 
     let opt_meta = state
         .optimizations
         .as_ref()
-        .map(|o| match lang {
-            Language::En => format!("{} rec(s)", o.recommendations.len()),
-            Language::Vi => format!("{} gợi ý", o.recommendations.len()),
+        .map(|o| {
+            tr_args(
+                lang,
+                "gui.dash.rec_s",
+                &[&o.recommendations.len().to_string()],
+            )
         })
-        .unwrap_or_else(|| match lang {
-            Language::En => "23 rules".to_string(),
-            Language::Vi => "23 quy tắc".to_string(),
-        });
+        .unwrap_or_else(|| tr(lang, "gui.dash.23_rules").to_string());
 
     let rows = col()
         .w_full()
@@ -1697,14 +1681,7 @@ fn render_analytics_zero_data_card<S: GuiHost>(
         .build(k)
         .key("dashboard-analytics-scan-cta");
 
-    let desc = match lang {
-        Language::En => {
-            "No reclaimed space recorded yet. Run a Smart Care scan to preview safe junk and track daily savings."
-        }
-        Language::Vi => {
-            "Chưa có dữ liệu dung lượng đã giải phóng. Quét Smart Care để xem rác an toàn và theo dõi lịch sử dọn dẹp."
-        }
-    };
+    let desc = tr(lang, "gui.dash.no_reclaimed_space_recorded_yet");
 
     empty_state_card(
         theme,
@@ -1732,21 +1709,18 @@ fn render_analytics_card<S: GuiHost>(
     let mut analytics_actions = Vec::new();
     for &days in &[7i64, 30, 90] {
         analytics_actions.push(
-            Button::new(match lang {
-                Language::En => format!("{days}d"),
-                Language::Vi => format!("{days}n"),
-            })
-            .variant(if active_analytics_days == days {
-                ButtonVariant::Submit
-            } else {
-                ButtonVariant::Outline
-            })
-            .control_size(ControlSize::Mini)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::RefreshSpaceReclaimedAnalytics { days });
-            })
-            .build(k)
-            .key(format!("dashboard-analytics-{days}d-btn")),
+            Button::new(tr_fmt(lang, "gui.dash.d", &[("days", &days.to_string())]))
+                .variant(if active_analytics_days == days {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RefreshSpaceReclaimedAnalytics { days });
+                })
+                .build(k)
+                .key(format!("dashboard-analytics-{days}d-btn")),
         );
     }
 
@@ -1771,14 +1745,8 @@ fn render_analytics_card<S: GuiHost>(
                 )
                 .key("dashboard-analytics-hover-readout")
             } else {
-                neutral_badge(
-                    theme,
-                    match lang {
-                        Language::En => "Hover bar for daily detail",
-                        Language::Vi => "Di chuột vào cột xem chi tiết",
-                    },
-                )
-                .key("dashboard-analytics-hover-readout")
+                neutral_badge(theme, tr(lang, "gui.dash.hover_bar_for_daily_detail"))
+                    .key("dashboard-analytics-hover-readout")
             };
 
             analytics_body = analytics_body.child(
@@ -1800,16 +1768,14 @@ fn render_analytics_card<S: GuiHost>(
                         .build(k),
                     )
                     .child(
-                        text(match lang {
-                            Language::En => format!(
-                                "{} item(s) over {}d",
-                                analytics.total_items, analytics.days
-                            ),
-                            Language::Vi => format!(
-                                "{} mục trong {} ngày",
-                                analytics.total_items, analytics.days
-                            ),
-                        })
+                        text(tr_args(
+                            lang,
+                            "gui.dash.item_s_over_d",
+                            &[
+                                &analytics.total_items.to_string(),
+                                &analytics.days.to_string(),
+                            ],
+                        ))
                         .font(k.ty.small)
                         .color(k.c.text_muted),
                     )
@@ -1941,27 +1907,20 @@ fn render_telemetry_card<S: GuiHost>(
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let subtitle = state.resources.as_ref().map(|r| match lang {
-        Language::En => format!(
-            "CPU {:.1}% · Load {:.2} · ↓ {} · ↑ {}",
-            r.cpu_total_percent,
-            r.load_avg[0],
-            format_rate(r.net_rx_bytes_per_sec),
-            format_rate(r.net_tx_bytes_per_sec)
-        ),
-        Language::Vi => format!(
-            "CPU {:.1}% · Tải {:.2} · ↓ {} · ↑ {}",
-            r.cpu_total_percent,
-            r.load_avg[0],
-            format_rate(r.net_rx_bytes_per_sec),
-            format_rate(r.net_tx_bytes_per_sec)
-        ),
+    let subtitle = state.resources.as_ref().map(|r| {
+        tr_args(
+            lang,
+            "gui.dash.cpu_load",
+            &[
+                &format!("{:.1}", r.cpu_total_percent),
+                &format!("{:.2}", r.load_avg[0]),
+                &format_rate(r.net_rx_bytes_per_sec),
+                &format_rate(r.net_tx_bytes_per_sec),
+            ],
+        )
     });
 
-    let net_label = match lang {
-        Language::En => "Network KiB/s",
-        Language::Vi => "Mạng KiB/s",
-    };
+    let net_label = tr(lang, "gui.dash.network_kib_s");
 
     bento_card(
         theme,
@@ -2068,6 +2027,7 @@ pub fn render<S: GuiHost>(
 
     let metrics_row =
         render_metrics_grid(state, theme, lang, is_wide_2col, reduced_motion, dispatch);
+    let agent_cost_widget = render_agent_cost_mini_widget(state, theme, lang, dispatch);
 
     let storage_card = render_storage_card(state, theme, lang, dispatch);
     let quick_actions_card =
@@ -2147,7 +2107,147 @@ pub fn render<S: GuiHost>(
     root.child(hero_row)
         .child(metrics_row)
         .child(overview_row)
+        .child(agent_cost_widget)
         .child(bottom_row)
+}
+
+fn render_agent_cost_mini_widget<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let header_action = Button::new(tr(lang, "agent_usage.widget_open_details"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Mini)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::SetAgentsSubView(AgentsSubView::UsageCost));
+            dispatch(s, tx, GuiAction::Navigate(GuiSection::Agents));
+        })
+        .build(k)
+        .key("dashboard-agent-cost-open-btn");
+
+    let body = if let Some(rep) = &state.agent_usage {
+        let burn_5h_usd = format!("${:.2}", rep.rolling_window.window_usd);
+        let burn_rate = format!("${:.2}/h", rep.rolling_window.burn_rate_usd_per_hour);
+        let cache_pct = format!("{:.1}%", rep.totals.prompt_cache_hit_ratio_pct);
+        let bloat_count = rep.mcp_bloat_alerts.len();
+        let bloat_pill = if bloat_count > 0 {
+            let count_str = bloat_count.to_string();
+            Button::new(tr_fmt(
+                lang,
+                "agent_usage.widget_bloat_alert",
+                &[("count", &count_str)],
+            ))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Mini)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::SetAgentsSubView(AgentsSubView::UsageCost));
+                dispatch(s, tx, GuiAction::Navigate(GuiSection::Agents));
+            })
+            .build(k)
+            .key("dashboard-agent-cost-bloat-link")
+        } else {
+            status_pill(
+                theme,
+                tr(lang, "agent_usage.widget_bloat_none"),
+                k.c.success.fg,
+                k.c.success.bg,
+                k.c.success.border,
+            )
+            .key("dashboard-agent-cost-bloat-ok")
+        };
+
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(12.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                col()
+                    .gap(2.0)
+                    .child(
+                        text(tr(lang, "agent_usage.widget_rolling_5h"))
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    )
+                    .child(
+                        text(burn_5h_usd)
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_accent),
+                    ),
+            )
+            .child(
+                col()
+                    .gap(2.0)
+                    .child(
+                        text(tr(lang, "agent_usage.widget_cache_hit"))
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    )
+                    .child(
+                        text(cache_pct)
+                            .font(theme.ty_mono_num)
+                            .color(k.c.success.fg),
+                    ),
+            )
+            .child(
+                col()
+                    .gap(2.0)
+                    .child(
+                        text(tr(lang, "agent_usage.widget_burn_rate"))
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    )
+                    .child(text(burn_rate).font(theme.ty_mono_num).color(k.c.text_base)),
+            )
+            .child(spacer())
+            .child(bloat_pill)
+    } else {
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                text(tr(lang, "agent_usage.widget_empty"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(
+                Button::new(tr(lang, "agent_usage.scan_btn"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Mini)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::ScanAgentUsage {
+                                persist_offsets: false,
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key("dashboard-agent-cost-scan-btn"),
+            )
+    };
+
+    bento_card(
+        theme,
+        "dashboard-agent-cost-widget",
+        tr(lang, "agent_usage.widget_title"),
+        Some(tr(lang, "agent_usage.widget_subtitle").to_string()),
+        Some(theme.chart_palette[0]),
+        Some(&glyphs::FILE_CODE),
+        vec![header_action],
+        body,
+    )
 }
 
 #[cfg(test)]

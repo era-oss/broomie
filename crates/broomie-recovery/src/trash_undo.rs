@@ -1411,6 +1411,67 @@ fn try_atomic_same_fs_single(
     }
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn volume_serials_match(a: Option<u32>, b: Option<u32>) -> bool {
+    matches!((a, b), (Some(sa), Some(sb)) if sa != 0 && sa == sb)
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn ensure_trailing_backslash(path: &str) -> String {
+    if path.ends_with('\\') || path.ends_with('/') {
+        path.to_string()
+    } else {
+        format!("{path}\\")
+    }
+}
+
+#[cfg(windows)]
+fn windows_volume_serial_number(path: &Path) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+
+    let mut wide_path: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide_path.push(0);
+
+    let mut vol_buf = vec![0u16; 260];
+    // SAFETY: `wide_path` is null-terminated UTF-16 and `vol_buf` has capacity 260 `u16`.
+    let ok_path = unsafe {
+        GetVolumePathNameW(
+            wide_path.as_ptr(),
+            vol_buf.as_mut_ptr(),
+            u32::try_from(vol_buf.len()).unwrap_or(260),
+        )
+    };
+    if ok_path == 0 {
+        return None;
+    }
+    let len = vol_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(vol_buf.len());
+    let vol_root = ensure_trailing_backslash(&String::from_utf16_lossy(&vol_buf[..len]));
+    let mut wide_root: Vec<u16> = std::ffi::OsStr::new(&vol_root).encode_wide().collect();
+    wide_root.push(0);
+
+    let mut serial: u32 = 0;
+    let mut max_comp: u32 = 0;
+    let mut flags: u32 = 0;
+    // SAFETY: `wide_root` is null-terminated UTF-16 and `serial`/`max_comp`/`flags` are stack out-pointers.
+    let ok_info = unsafe {
+        GetVolumeInformationW(
+            wide_root.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            &mut serial,
+            &mut max_comp,
+            &mut flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (ok_info != 0 && serial != 0).then_some(serial)
+}
+
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn same_filesystem_dev(src: &Path, dest_dir: &Path) -> bool {
     #[cfg(unix)]
@@ -1421,7 +1482,14 @@ fn same_filesystem_dev(src: &Path, dest_dir: &Path) -> bool {
         }
         false
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        volume_serials_match(
+            windows_volume_serial_number(src),
+            windows_volume_serial_number(dest_dir),
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (src, dest_dir);
         false
@@ -2415,6 +2483,8 @@ fn remove_dir_tree_nofollow_unix(root_path: &Path) -> RemoveOutcome {
     use nix::sys::stat::{FchmodatFlags, Mode, SFlag, fchmod, fchmodat, fstat, fstatat};
     use nix::unistd::{UnlinkatFlags, unlinkat};
     use std::os::fd::AsFd;
+    #[cfg(target_os = "linux")]
+    use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
 
     fn ensure_fd_u_rwx(fd: impl AsFd) {
@@ -2425,6 +2495,52 @@ fn remove_dir_tree_nofollow_unix(root_path: &Path) -> RemoveOutcome {
             {
                 tracing::debug!(error = %err, "failed to grant u+rwx on trashed directory fd");
             }
+        }
+    }
+
+    fn chmod_dir_nofollow<P: ?Sized + nix::NixPath>(
+        dir_fd: std::os::fd::BorrowedFd<'_>,
+        target: &P,
+        mode: Mode,
+    ) -> Result<(), Errno> {
+        match fchmodat(dir_fd, target, mode, FchmodatFlags::NoFollowSymlink) {
+            Ok(()) => Ok(()),
+            Err(Errno::EOPNOTSUPP) | Err(Errno::ENOSYS) => {
+                // Linux glibc < 2.39 / kernels < 6.6 reject AT_SYMLINK_NOFOLLOW in `fchmodat`.
+                // Open with `O_PATH | O_NOFOLLOW` so symlinks fail cleanly with ELOOP, verify
+                // `S_IFDIR`, and chmod via the pinned inode fd (`/proc/self/fd/<n>` on Linux).
+                #[cfg(target_os = "linux")]
+                let path_flags = OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+                #[cfg(not(target_os = "linux"))]
+                let path_flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+
+                let pfd = openat(dir_fd, target, path_flags, Mode::empty())?;
+                let st = fstat(&pfd)?;
+                if (st.st_mode & SFlag::S_IFMT.bits()) != SFlag::S_IFDIR.bits() {
+                    return Err(Errno::ENOTDIR);
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let proc_fd = PathBuf::from(format!("/proc/self/fd/{}", pfd.as_raw_fd()));
+                    match fchmodat(
+                        nix::fcntl::AT_FDCWD,
+                        &proc_fd,
+                        mode,
+                        FchmodatFlags::FollowSymlink,
+                    ) {
+                        Ok(()) => Ok(()),
+                        Err(Errno::ENOENT) => {
+                            fchmodat(dir_fd, target, mode, FchmodatFlags::FollowSymlink)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    fchmod(&pfd, mode)
+                }
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -2470,13 +2586,8 @@ fn remove_dir_tree_nofollow_unix(root_path: &Path) -> RemoveOutcome {
                         ));
                     }
                     let target_mode = Mode::from_bits_truncate(st.st_mode) | Mode::S_IRWXU;
-                    fchmodat(
-                        parent_fd.as_fd(),
-                        c_name.as_c_str(),
-                        target_mode,
-                        FchmodatFlags::NoFollowSymlink,
-                    )
-                    .map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
+                    chmod_dir_nofollow(parent_fd.as_fd(), c_name.as_c_str(), target_mode)
+                        .map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
                     let fd = openat(
                         parent_fd.as_fd(),
                         c_name.as_c_str(),
@@ -2496,13 +2607,8 @@ fn remove_dir_tree_nofollow_unix(root_path: &Path) -> RemoveOutcome {
                         ));
                     }
                     let target_mode = Mode::from_bits_truncate(st.st_mode) | Mode::S_IRWXU;
-                    fchmodat(
-                        nix::fcntl::AT_FDCWD,
-                        path,
-                        target_mode,
-                        FchmodatFlags::NoFollowSymlink,
-                    )
-                    .map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
+                    chmod_dir_nofollow(nix::fcntl::AT_FDCWD, path, target_mode)
+                        .map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
                     Dir::open(path, open_flags, Mode::empty())
                         .map_err(|e| std::io::Error::from_raw_os_error(e as i32))
                 }
@@ -2607,15 +2713,12 @@ fn remove_dir_tree_nofollow_unix(root_path: &Path) -> RemoveOutcome {
                     Ok(fd) => Ok(fd),
                     Err(Errno::EACCES) | Err(Errno::EPERM) => {
                         let target_mode = Mode::from_bits_truncate(st.st_mode) | Mode::S_IRWXU;
-                        if let Err(err) = fchmodat(
-                            top.dir.as_fd(),
-                            next_child.as_c_str(),
-                            target_mode,
-                            FchmodatFlags::NoFollowSymlink,
-                        ) {
+                        if let Err(err) =
+                            chmod_dir_nofollow(top.dir.as_fd(), next_child.as_c_str(), target_mode)
+                        {
                             tracing::debug!(
                                 error = %err,
-                                "fchmodat(AT_SYMLINK_NOFOLLOW) u+rwx before openat failed"
+                                "chmod_dir_nofollow u+rwx before openat failed"
                             );
                         }
                         openat(
@@ -3390,5 +3493,15 @@ mod tests {
         assert_eq!(fs::read(&outside_file)?, b"external-intact");
 
         Ok(())
+    }
+
+    #[test]
+    fn windows_volume_serial_comparison_handles_match_mismatch_and_zero() {
+        assert!(volume_serials_match(Some(0xA1B2_C3D4), Some(0xA1B2_C3D4)));
+        assert!(!volume_serials_match(Some(0xA1B2_C3D4), Some(0x1111_2222)));
+        assert!(!volume_serials_match(Some(0), Some(0)));
+        assert!(!volume_serials_match(None, Some(0xA1B2_C3D4)));
+        assert_eq!(ensure_trailing_backslash(r"C:"), r"C:\");
+        assert_eq!(ensure_trailing_backslash(r"C:\"), r"C:\");
     }
 }

@@ -1,27 +1,9 @@
 id = "app.cloud_office"
 name = "Cloud Storage & Office Caches"
-description = "Cache and log folders for OneDrive, Google Drive, Dropbox, and Microsoft Office (preserves all sync folders and user documents)"
+description = "Cache and log folders for OneDrive, Google Drive, Dropbox, and Microsoft Office (preserves all sync folders, pending uploads, and user documents)"
 category = "App"
 risk = "Safe"
 os = ["linux", "macos", "windows"]
-process_names = [
-  "OneDrive",
-  "OneDrive.exe",
-  "onedrive",
-  "Google Drive",
-  "GoogleDriveFS.exe",
-  "Dropbox",
-  "dropbox",
-  "Dropbox.exe",
-  "Microsoft Word",
-  "Microsoft Excel",
-  "Microsoft PowerPoint",
-  "Microsoft Outlook",
-  "WINWORD.EXE",
-  "EXCEL.EXE",
-  "POWERPNT.EXE",
-  "OUTLOOK.EXE",
-]
 
 [[targets]]
 label = "OneDrive Caches & Logs"
@@ -33,6 +15,7 @@ paths = [
   "%LOCALAPPDATA%/Microsoft/OneDrive/logs",
 ]
 risk = "Safe"
+process_names = ["OneDrive", "OneDrive.exe", "onedrive"]
 notes = "Caches and logs only; synced user files are untouched"
 
 [[targets]]
@@ -43,6 +26,7 @@ paths = [
   "%LOCALAPPDATA%/Google/DriveFS/Logs",
 ]
 risk = "Safe"
+process_names = ["Google Drive", "GoogleDriveFS.exe"]
 notes = "Caches and diagnostic logs only; synced Drive files are untouched"
 
 [[targets]]
@@ -55,6 +39,7 @@ paths = [
   "%LOCALAPPDATA%/Dropbox/logs",
 ]
 risk = "Safe"
+process_names = ["Dropbox", "dropbox", "Dropbox.exe"]
 notes = "Internal Dropbox cache and logs only; synced files are untouched"
 
 [[targets]]
@@ -65,8 +50,33 @@ paths = [
   "~/Library/Containers/com.microsoft.Powerpoint/Data/Library/Caches",
   "~/Library/Containers/com.microsoft.Outlook/Data/Library/Caches",
   "~/Library/Logs/Microsoft",
-  "%LOCALAPPDATA%/Microsoft/Office/16.0/OfficeFileCache",
   "%LOCALAPPDATA%/Microsoft/Outlook/RoamCache",
 ]
 risk = "Safe"
-notes = "Temporary Office/Outlook caches and logs only; documents and mail profiles are untouched"
+process_names = [
+  "Microsoft Word",
+  "Microsoft Excel",
+  "Microsoft PowerPoint",
+  "Microsoft Outlook",
+  "WINWORD.EXE",
+  "EXCEL.EXE",
+  "POWERPNT.EXE",
+  "OUTLOOK.EXE",
+  "MSOSYNC.EXE",
+  "OfficeClickToRun.exe",
+]
+notes = "Temporary Office/Outlook caches and logs only; documents, OfficeFileCache pending uploads, and mail profiles are untouched"
+
+[[targets]]
+label = "Microsoft Office Document Sync Cache (OfficeFileCache)"
+paths = ["%LOCALAPPDATA%/Microsoft/Office/16.0/OfficeFileCache"]
+risk = "Caution"
+process_names = [
+  "MSOSYNC.EXE",
+  "OfficeClickToRun.exe",
+  "WINWORD.EXE",
+  "EXCEL.EXE",
+  "POWERPNT.EXE",
+  "OUTLOOK.EXE",
+]
+notes = "Contains SharePoint/OneDrive upload cache; deleting while offline or unsynced discards pending Office edits"

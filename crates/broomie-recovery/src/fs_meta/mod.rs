@@ -5,6 +5,8 @@
 //! Adapted from `sudo-py-dev/reclaim` (`allocation/*`, `ntfs.rs`) under the MIT License,
 //! with Broomie extensions for virtual directory reconstruction and Recoverability scoring.
 
+pub mod apfs;
+pub mod btrfs_meta;
 pub mod dir_tree;
 pub mod exfat;
 pub mod ext_indirect;
@@ -12,6 +14,7 @@ pub mod ext_journal;
 pub mod fat;
 pub mod hfs;
 pub mod ntfs;
+pub mod xfs;
 
 use std::fmt;
 
@@ -51,6 +54,12 @@ pub enum FilesystemKind {
     Ext4,
     /// Apple HFS+ / HFSX.
     HfsPlus,
+    /// Apple APFS container (`NXSB`).
+    Apfs,
+    /// Linux Btrfs (`_BHRfS_M`).
+    Btrfs,
+    /// SGI / Linux XFS (`XFSB`).
+    Xfs,
     /// Microsoft ReFS (explicitly unsupported; rejected cleanly).
     Refs,
     /// Unrecognized or raw partitionless data.
@@ -69,6 +78,9 @@ impl fmt::Display for FilesystemKind {
             Self::Ext3 => "ext3",
             Self::Ext4 => "ext4",
             Self::HfsPlus => "HFS+",
+            Self::Apfs => "APFS",
+            Self::Btrfs => "Btrfs",
+            Self::Xfs => "XFS",
             Self::Refs => "ReFS",
             Self::Unknown => "Unknown",
         };
@@ -102,33 +114,137 @@ impl FreeExtentMap {
         let mut run_start: Option<u64> = None;
         let max_bits = (bitmap.len() as u64).saturating_mul(8).min(total_clusters);
 
-        for cluster_idx in 0..max_bits {
-            let byte_idx = (cluster_idx / 8) as usize;
-            let bit_idx = (cluster_idx % 8) as u8;
-            let mask = if msb_first {
-                0x80u8 >> bit_idx
-            } else {
-                1u8 << bit_idx
-            };
-            let is_used = (bitmap[byte_idx] & mask) != 0;
+        let mut word_idx = 0usize;
+        let total_bytes_needed = max_bits.div_ceil(8) as usize;
+        let used_slice = &bitmap[..bitmap.len().min(total_bytes_needed)];
 
-            if !is_used {
-                if run_start.is_none() {
-                    run_start = Some(cluster_idx);
+        for chunk in used_slice.chunks(8) {
+            let base_bit = (word_idx as u64).saturating_mul(64);
+            if base_bit >= max_bits {
+                break;
+            }
+            let valid_bits = usize::try_from((max_bits - base_bit).min(64)).unwrap_or(64);
+            let mut raw = [0u8; 8];
+            raw[..chunk.len()].copy_from_slice(chunk);
+
+            if msb_first {
+                let word = u64::from_be_bytes(raw);
+                if valid_bits == 64 && word == 0 {
+                    if run_start.is_none() {
+                        run_start = Some(base_bit);
+                    }
+                    word_idx += 1;
+                    continue;
                 }
-            } else if let Some(start_c) = run_start.take() {
-                Self::push_cluster_run(
-                    &mut free_ranges,
-                    data_start_offset,
-                    cluster_size,
-                    start_c,
-                    cluster_idx,
-                    source_len,
-                );
-                if free_ranges.len() >= MAX_FREE_RANGES {
-                    break;
+                if valid_bits == 64 && word == u64::MAX {
+                    if let Some(start_c) = run_start.take() {
+                        Self::push_cluster_run(
+                            &mut free_ranges,
+                            data_start_offset,
+                            cluster_size,
+                            start_c,
+                            base_bit,
+                            source_len,
+                        );
+                        if free_ranges.len() >= MAX_FREE_RANGES {
+                            break;
+                        }
+                    }
+                    word_idx += 1;
+                    continue;
+                }
+
+                let mut bit = 0usize;
+                while bit < valid_bits {
+                    if let Some(start_c) = run_start {
+                        let used_off = (word << bit).leading_zeros() as usize;
+                        if bit + used_off >= valid_bits {
+                            break;
+                        }
+                        bit += used_off;
+                        Self::push_cluster_run(
+                            &mut free_ranges,
+                            data_start_offset,
+                            cluster_size,
+                            start_c,
+                            base_bit + bit as u64,
+                            source_len,
+                        );
+                        run_start = None;
+                        if free_ranges.len() >= MAX_FREE_RANGES {
+                            break;
+                        }
+                    } else {
+                        let free_off = ((!word) << bit).leading_zeros() as usize;
+                        bit += free_off;
+                        if bit >= valid_bits {
+                            break;
+                        }
+                        run_start = Some(base_bit + bit as u64);
+                    }
+                }
+            } else {
+                let word = u64::from_le_bytes(raw);
+                if valid_bits == 64 && word == 0 {
+                    if run_start.is_none() {
+                        run_start = Some(base_bit);
+                    }
+                    word_idx += 1;
+                    continue;
+                }
+                if valid_bits == 64 && word == u64::MAX {
+                    if let Some(start_c) = run_start.take() {
+                        Self::push_cluster_run(
+                            &mut free_ranges,
+                            data_start_offset,
+                            cluster_size,
+                            start_c,
+                            base_bit,
+                            source_len,
+                        );
+                        if free_ranges.len() >= MAX_FREE_RANGES {
+                            break;
+                        }
+                    }
+                    word_idx += 1;
+                    continue;
+                }
+
+                let mut bit = 0usize;
+                while bit < valid_bits {
+                    if let Some(start_c) = run_start {
+                        let used_off = (word >> bit).trailing_zeros() as usize;
+                        if bit + used_off >= valid_bits {
+                            break;
+                        }
+                        bit += used_off;
+                        Self::push_cluster_run(
+                            &mut free_ranges,
+                            data_start_offset,
+                            cluster_size,
+                            start_c,
+                            base_bit + bit as u64,
+                            source_len,
+                        );
+                        run_start = None;
+                        if free_ranges.len() >= MAX_FREE_RANGES {
+                            break;
+                        }
+                    } else {
+                        let free_off = ((!word) >> bit).trailing_zeros() as usize;
+                        bit += free_off;
+                        if bit >= valid_bits {
+                            break;
+                        }
+                        run_start = Some(base_bit + bit as u64);
+                    }
                 }
             }
+
+            if free_ranges.len() >= MAX_FREE_RANGES {
+                break;
+            }
+            word_idx += 1;
         }
 
         if let Some(start_c) = run_start
@@ -235,7 +351,7 @@ pub struct FsMetadataScan {
     pub warnings: Vec<String>,
 }
 
-/// Detects the filesystem kind from the first 4 KiB of `reader`.
+/// Detects the filesystem kind from volume boot sector / superblock signatures.
 pub fn detect_filesystem(reader: &dyn ReadAt) -> Result<FilesystemKind, RecoveryError> {
     let mut buf = [0u8; 4096];
     let n = reader.read_exact_or_eof(0, &mut buf)?;
@@ -249,6 +365,12 @@ pub fn detect_filesystem(reader: &dyn ReadAt) -> Result<FilesystemKind, Recovery
     }
     if head.len() >= 11 && &head[3..11] == b"EXFAT   " {
         return Ok(FilesystemKind::ExFat);
+    }
+    if head.len() >= 4 && &head[0..4] == b"XFSB" {
+        return Ok(FilesystemKind::Xfs);
+    }
+    if head.len() >= 36 && &head[32..36] == b"NXSB" {
+        return Ok(FilesystemKind::Apfs);
     }
     if head.len() >= 1024 + 0x64 && head[1024 + 0x38] == 0x53 && head[1024 + 0x39] == 0xEF {
         let sb = &head[1024..];
@@ -264,6 +386,17 @@ pub fn detect_filesystem(reader: &dyn ReadAt) -> Result<FilesystemKind, Recovery
     }
     if head.len() >= 1026 && (&head[1024..1026] == b"H+" || &head[1024..1026] == b"HX") {
         return Ok(FilesystemKind::HfsPlus);
+    }
+
+    // Btrfs primary superblock sits at 0x10000 with magic `_BHRfS_M` at +0x40 (0x10040).
+    // Gracefully skip the probe on sources shorter than 0x10050 bytes.
+    if reader.len()? >= 0x10050 {
+        let mut btrfs_sb = [0u8; 0x50];
+        if reader.read_exact_or_eof(0x10000, &mut btrfs_sb)? >= 0x48
+            && &btrfs_sb[0x40..0x48] == b"_BHRfS_M"
+        {
+            return Ok(FilesystemKind::Btrfs);
+        }
     }
     if head.len() >= 512 && head[510] == 0x55 && head[511] == 0xAA {
         let bps = u16::from_le_bytes([head[11], head[12]]);
@@ -341,6 +474,9 @@ pub fn scan_filesystem_metadata(
             ext_journal::scan_ext(reader, fs_kind, next_candidate_id, cancel)
         }
         FilesystemKind::HfsPlus => hfs::scan_hfs(reader, next_candidate_id, cancel),
+        FilesystemKind::Apfs => apfs::scan_apfs(reader, next_candidate_id, cancel),
+        FilesystemKind::Btrfs => btrfs_meta::scan_btrfs(reader, next_candidate_id, cancel),
+        FilesystemKind::Xfs => xfs::scan_xfs(reader, next_candidate_id, cancel),
         FilesystemKind::Unknown => Ok(FsMetadataScan {
             filesystem: FilesystemKind::Unknown,
             free_map: None,

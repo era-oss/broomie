@@ -6,7 +6,7 @@
 //! partition tables on disk. All discovered partitions are virtual read-only candidates that can
 //! be scanned via [`crate::SliceReadAt`] or [`crate::scan_partition_slice`].
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 
 use tokio_util::sync::CancellationToken;
@@ -185,7 +185,7 @@ pub fn search_lost_partitions_from_reader(
         .collect();
 
     // 3. Filesystem superblock / boot-sector signature scan across unreferenced regions.
-    let probe_offsets = build_scan_offsets(total_bytes, sec, &referenced_spans);
+    let probe_offsets = iter_scan_offsets(total_bytes, sec, &referenced_spans);
     let mut scan_buf = vec![0u8; 4096 + 2048];
 
     for off in probe_offsets {
@@ -442,54 +442,117 @@ fn parse_backup_gpt(
     Some(out)
 }
 
-fn build_scan_offsets(
+struct ScanOffsetsIter<'a> {
+    total_bytes: u64,
+    referenced_spans: &'a [(u64, u64)],
+    fine_mode: bool,
+    priority: Vec<u64>,
+    priority_idx: usize,
+    stride_off: u64,
+    pending_before: Option<u64>,
+}
+
+impl Iterator for ScanOffsetsIter<'_> {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.total_bytes < 512 {
+            return None;
+        }
+        if self.fine_mode {
+            while self.stride_off + 512 <= self.total_bytes {
+                let off = self.stride_off;
+                self.stride_off = self.stride_off.saturating_add(FINE_SCAN_STEP);
+                if !is_inside_any_span(off, self.referenced_spans) {
+                    return Some(off);
+                }
+            }
+            return None;
+        }
+
+        while self.priority_idx < self.priority.len() {
+            let off = self.priority[self.priority_idx];
+            self.priority_idx += 1;
+            if !is_inside_any_span(off, self.referenced_spans) {
+                return Some(off);
+            }
+        }
+
+        loop {
+            if let Some(before) = self.pending_before.take()
+                && !self.priority.contains(&before)
+                && !is_inside_any_span(before, self.referenced_spans)
+            {
+                return Some(before);
+            }
+            if self.stride_off + 512 > self.total_bytes {
+                return None;
+            }
+            let off = self.stride_off;
+            self.stride_off = self.stride_off.saturating_add(COARSE_SCAN_STEP);
+            if off >= 512 {
+                self.pending_before = Some(off - 512);
+            }
+            if !self.priority.contains(&off) && !is_inside_any_span(off, self.referenced_spans) {
+                return Some(off);
+            }
+        }
+    }
+}
+
+fn iter_scan_offsets(
     total_bytes: u64,
     sector_size: u64,
     referenced_spans: &[(u64, u64)],
-) -> Vec<u64> {
+) -> ScanOffsetsIter<'_> {
     if total_bytes < 512 {
-        return Vec::new();
+        return ScanOffsetsIter {
+            total_bytes,
+            referenced_spans,
+            fine_mode: true,
+            priority: Vec::new(),
+            priority_idx: 0,
+            stride_off: 0,
+            pending_before: None,
+        };
     }
 
     if total_bytes <= FINE_SCAN_THRESHOLD_BYTES {
-        let mut out = Vec::new();
-        let mut off = 0u64;
-        while off + 512 <= total_bytes {
-            if !is_inside_any_span(off, referenced_spans) {
-                out.push(off);
-            }
-            off = off.saturating_add(FINE_SCAN_STEP);
-        }
-        return out;
+        return ScanOffsetsIter {
+            total_bytes,
+            referenced_spans,
+            fine_mode: true,
+            priority: Vec::new(),
+            priority_idx: 0,
+            stride_off: 0,
+            pending_before: None,
+        };
     }
 
-    // Larger sources: 1 MiB grid + common partition-aligned offsets.
-    let mut set = BTreeSet::new();
+    // Larger sources: O(1) priority partition-aligned offsets + lazy 1 MiB stride.
+    let mut priority = Vec::with_capacity(16);
     for aligned_sectors in [34u64, 63, 64, 128, 256, 512, 1024, 2048] {
         let off = aligned_sectors.saturating_mul(sector_size);
-        if off + 512 <= total_bytes {
-            set.insert(off);
+        if off + 512 <= total_bytes && !priority.contains(&off) {
+            priority.push(off);
         }
         if sector_size != 512 {
             let off_512 = aligned_sectors.saturating_mul(512);
-            if off_512 + 512 <= total_bytes {
-                set.insert(off_512);
+            if off_512 + 512 <= total_bytes && !priority.contains(&off_512) {
+                priority.push(off_512);
             }
         }
     }
 
-    let mut off = 0u64;
-    while off + 512 <= total_bytes {
-        set.insert(off);
-        if off >= 512 {
-            set.insert(off - 512);
-        }
-        off = off.saturating_add(COARSE_SCAN_STEP);
+    ScanOffsetsIter {
+        total_bytes,
+        referenced_spans,
+        fine_mode: false,
+        priority,
+        priority_idx: 0,
+        stride_off: 0,
+        pending_before: None,
     }
-
-    set.into_iter()
-        .filter(|&o| !is_inside_any_span(o, referenced_spans))
-        .collect()
 }
 
 fn is_inside_any_span(offset: u64, spans: &[(u64, u64)]) -> bool {
@@ -933,4 +996,29 @@ const fn arr8(b: &[u8], off: usize) -> [u8; 8] {
         b[off + 6],
         b[off + 7],
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn iter_scan_offsets_streams_multi_tb_without_eager_allocation_or_duplicates() {
+        // 16 TiB virtual disk size must construct lazily without OOM and yield expected priority
+        // + 1 MiB grid offsets without duplicates or referenced-span hits.
+        let total_16_tb = 16u64 * 1024 * 1024 * 1024 * 1024;
+        let spans = [(0u64, 64 * 512)];
+        let mut iter = iter_scan_offsets(total_16_tb, 512, &spans);
+        assert!(iter.priority.len() <= 16);
+
+        let first_30: Vec<u64> = iter.by_ref().take(30).collect();
+        let unique: HashSet<u64> = first_30.iter().copied().collect();
+        assert_eq!(unique.len(), first_30.len());
+        assert!(first_30.contains(&(64 * 512)));
+        assert!(first_30.contains(&(2048 * 512)));
+        assert!(first_30.contains(&COARSE_SCAN_STEP));
+        assert!(first_30.contains(&(COARSE_SCAN_STEP - 512)));
+        assert!(!first_30.iter().any(|&o| o < 64 * 512));
+    }
 }

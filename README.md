@@ -2,9 +2,9 @@
 
 <img src="assets/icons/broomie.svg" width="96" alt="Broomie" />
 
-# Broomie
+# Broomie `v1.0.0 GA`
 
-**Cross-platform Rust system & developer-cache cleaner, 4-tier data recovery suite, live telemetry monitor, coding-agent zombie reaper, disk analyzer, and safe MCP server — with a native GPU Desktop GUI, TUI, and CLI.**
+**Cross-platform Rust system & developer-cache cleaner, Pro 4-tier data recovery suite, live resource & homelab monitor, coding-agent command center, Space Lens 3.0 analyzer, and strictly read-only MCP server — with a native GPU Desktop GUI, 10-tab TUI, and scriptable CLI.**
 
 [![CI](https://github.com/era-oss/broomie/actions/workflows/ci.yml/badge.svg)](https://github.com/era-oss/broomie/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/era-oss/broomie)](https://github.com/era-oss/broomie/releases/latest)
@@ -12,7 +12,7 @@
 [![Rust Edition](https://img.shields.io/badge/rust-Edition%202024-orange)](#workspace-architecture)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-informational)](#installation)
 
-[Features](#features) · [Install](#installation) · [Desktop GUI](#desktop-gui) · [CLI & TUI](#quick-start) · [Safety](#safety-first) · [Architecture](#workspace-architecture)
+[Interfaces](#interfaces-at-a-glance) · [Features](#features) · [Install](#installation) · [Quick Start](#quick-start) · [Safety](#safety-first) · [Architecture](#workspace-architecture) · [Docs](#documentation)
 
 </div>
 
@@ -20,83 +20,83 @@
 
 ## Interfaces at a Glance
 
-Broomie pairs a single UI-agnostic Rust core (`broomie-core`) with four specialized frontends so you can clean, inspect, and monitor from anywhere:
+Broomie pairs a UI-agnostic 13-crate Rust Edition 2024 core (`broomie-core`) with four specialized interfaces and an optional minimal-privilege helper:
 
-| Interface | Binary | Built With | Highlights |
+| Interface / Service | Binary | Built With | Highlights |
 | :--- | :--- | :--- | :--- |
-| **Desktop GUI** | `broomie-gui` | `anomalyco/rune` + `rune-kit` | GPU-accelerated native app · 5-group, 13-section sidebar incl. 4-tier `Recovery`, CoW Vault & MP4 Repair · Space Lens treemap · live charts & analytics · 7 themes · EN/VI · opt-in System Tray |
-| **Terminal UI** | `broomie` | `ratatui` + `crossterm` | Hybrid Rail TUI with `Recovery` + `Vault` · Vim & mouse nav · `80×24` compact Monitor · command palette · `dust`-style bar tree & Package Lens · 7 themes · EN/VI |
-| **CLI** | `broomie <cmd>` | `clap` | Full scriptable CLI (`clean`, `care`, `dev`, `analyze`, `dupes`, `agents`, `recover`, `vault`, `uninstall trace`, `upgrade`, `analytics`, `audit`, `rules`, `bundle`, `plan`) · `--json` · `--dry-run` · `--elevate` · `--detach` |
-| **MCP Server** | `broomie mcp` | stdio JSON-RPC 2.0 | **35 strictly read-only** inspection, health, analytics, coding-agent, security-audit & recovery-discovery tools · isolated from daemon · safe for AI assistants |
+| **Desktop GUI** | `broomie-gui` | `anomalyco/rune` + `rune-kit` | Native GPU app · **6-Hub IA** (`Overview`, `Clean`, `Storage`, `Recovery`, `Live`, `System` + pinned `Logs`/`Jobs`, keeping `Clean` & `Recovery` strictly separate) · **Ambient Tray Popover** (`< 80 ms`) + Floating Mini-Widget + **15s Screen Clean** · 8 themes (`Adaptive`, `StudioLight`, `Catppuccin`, `TokyoNight`, `Gruvbox`, `Dracula`, `Nord`, `HighContrast`) · EN/VI |
+| **Terminal UI** | `broomie` | `ratatui` + `crossterm` | **10-tab + `Logs`/`Jobs` overlay** TUI · Vim & mouse nav · Unicode Braille graphs (`'p'` / `Alt+0..9` presets) · `80×24` compact Monitor · Command Palette · 8 themes · EN/VI |
+| **CLI** | `broomie <cmd>` | `clap` | Full scriptable CLI (`care`, `clean`, `dev`, `analyze`, `dupes`, `agents`, `recover`, `vault`, `network`, `quarantine`, `sleep`, `triggers`, `hygiene-deep`, `smart`, `upgrade`, `plan`, `secret-run`, `helper`, `completions`, `manpage`) · `--json` · `--dry-run` · `--emit-script` · `--detach` |
+| **MCP Server** | `broomie mcp` | stdio JSON-RPC 2.0 | **41 strictly read-only** inspection, health, analytics, AI-agent, security-audit, signed-proposal & recovery-discovery tools · zero `broomie-helper` dependency · zero disk writes |
+| **Opt-In Helper** | `broomie-helper` | Unix socket / Named Pipe | 100% opt-in minimal-privilege service · `SO_PEERCRED`/`LOCAL_PEERCRED` & Windows SID SDDL peer auth · strictly **4 typed RPCs** + `Ping` · Linux CO-RE eBPF with automatic `UserSpaceFallback` |
 
 ---
 
-## Desktop GUI
+## Desktop GUI (6-Hub IA)
 
 `broomie-gui` delivers full feature parity with the CLI and core engine in an adaptive native desktop window (client-side `WindowTitlebar` on macOS, Windows, and GNOME CSD; native server-side decorations on Hyprland, Sway, KDE, and X11):
 
-- **5 Sidebar Groups, 13 Sections (incl. `Recovery` & `Update`)**:
-  - **Overview**: `Dashboard` (0–100 Health Score radial gauge, Smart Care 1-Click card, Space-Reclaimed Analytics trend bars, Context-Aware Smart Care deferral & low-disk alerts, live KPIs, Start with System card)
-  - **Cleanup**: `Cleaner` (System, Browser, App, Privacy, OS Traces, Installers, External Volume picker, Export Report) · `Dev Caches` (Global toolchains, AI/LLM models, Coding Agent storage & SQLite VACUUM, Git Worktrees, Containers/VMs/K8s/Android, `$HOME` artifacts, Rust `cargo sweep`)
-  - **Storage**: `Disk & Space Lens` (Interactive Squarified Treemap with click drill-down, Color-by-Type/Age/Extension, Collector Basket, Volume Space Breakdown, Disk Snapshots & Diff, Package-Aware Linux Lens, Large/Old files, Zero-Loss Reflink/Hardlink Exact & Perceptual Media Dupes, Broken Files & Bad Extensions) · `Recovery` (4 sub-tabs: `Trash, Undo & Opt-In CoW Vault`, `Snapshots`, `Deep Scan & 79-Format Carving` + Reference-Guided MP4/MOV Repair with Virtual Tree / Type List & Live Preview, `Drive Check, ddrescue v2 & Lost Partitions` with MBR/GPT, `.img` + `.map` heatmap & Sector Hex Viewer)
-  - **Live**: `Monitor` (2s live CPU & Network `LineChart`, per-core bars, Deep Hardware Sensors, Per-Process Bandwidth, Boot Time Gantt, SMART/Battery, sortable Top Processes, active TCP/UDP sockets) · `Coding Agents` (40+ harness process tree, Duplicate MCP Storm detector, ACP/Sandbox/Daemon badges & safe reaper) · `Junk Radar & Sentinel` (disk writers, directory growth, read-only Sentinel events, SQLite audit logs)
-  - **System**: `Apps & Startup` (searchable/sortable Uninstaller with app size + install date + Install Trace Snapshots, Universal Upgrade & Machine Bundle, Persistence Audit incl. Agent Hooks & VirusTotal opt-in, Startup Manager) · `Optimize & Utilities` (24-rule optimizer, Secret & Agent Config Hygiene Audit, Privacy/Permissions Audit, Auto-Hygiene timers, System Doctor, macOS Touch ID & Universal App Slimmer) · `Settings` (live theme/language switching, exclusions, CoW Vault & Context-Aware Smart Care policies, CleanerML/Community Rule Pack linter, daemon/tray controls) · `Update` (verified GitHub release self-updater) · `Error Logs` (module/feature traceable diagnostics, unread badge & Copy Bug Report)
-- **Safety & Background Ergonomics**:
-  - Supports all **4 deletion modes** (`Dry-Run`, `Trash` default, `Permanent`, `Shred`) with unified `ConfirmModal` dialogs, irreversible red danger checkboxes, and automatic reset back to `Trash` after destructive runs.
-  - Non-blocking multi-slot `GuiTaskManager` + **Daemon Background Jobs Drawer** (`Run in Background`, attach, cancel) and **Command Palette** (`Ctrl+P`).
-  - **Opt-in System Tray** (`minimize_to_tray`) showing Health Score, Daemon/Sentinel status, quick Smart Care scan, and restore/quit actions.
-  - **7 Themes** (`Adaptive` following OS dark/light, `Catppuccin`, `TokyoNight`, `Gruvbox`, `Dracula`, `Nord`, `HighContrast`) + **EN / VI** localization powered by `broomie-i18n`.
+- **6 Hubs, 12 Sections + Pinned `Logs` / `Jobs` Footer** (`Clean` and `Recovery` are strictly separate top-level Hubs):
+  - **Overview**: `Dashboard` (0–100 Health Score radial gauge, Smart Care 1-Click, Space-Reclaimed Analytics trends, Context-Aware Smart Care deferral & low-disk alerts, live KPIs, Start with System).
+  - **Clean**: `System & Privacy` (System, Browser, App, Privacy, OS Traces, Installers, External Volume picker, `Winapp2.ini` & CleanerML packs, `--emit-script`, Export Report) · `Dev & AI Caches` (toolchains, local AI/LLM models, coding-agent storage & SQLite `VACUUM`, Git Worktree CoW Reflink, Containers/VMs/K8s/Android, `$HOME` artifacts, Rust `cargo sweep`, Deep Hygiene Pack).
+  - **Storage**: `Disk & Space Lens` (**Space Lens 3.0** with 4 views — `Treemap`, `Sunburst`, `MillerColumns`, `FlatFiles` — plus `Allocated` vs `Apparent` byte basis, Volume Space Reconciler, `ncdu2` Zstd snapshots & diffs, Package-Aware Linux Lens, Large/Old files, Collector Basket, **Media Dupes 2.0** with zero auto-select for similars, difference badges & adaptive learning, Broken Files & Bad Extensions).
+  - **Recovery**: Dedicated 6-sub-tab Recovery Hub (`Trash & Undo`, `CoW Vault`, `Quarantine Vault` `.bqv`, `Snapshots` incl. `snapper diff`/rollback, `Deep Scan` Stages A/B/C with 79+ format carver + external `carving_rules.toml` + `untrunc` + MACB + keyword search + NSRL + ACR camera stitcher + Virtual RAID + in-RAM Unlock, and `Disk Imaging` with `ddrescue -m`/thermal pause/DriveDx SMART/RMA PDF/Emergency Evacuation).
+  - **Live**: `Monitor` (4 sub-views: `Overview`, `Processes & Bandwidth`, `Hardware & Sensors` incl. Bluetooth batteries & Energy Impact `PowerScore`, `Sockets & Boot` incl. Network Time Machine + GeoIP `.mmdb` + Anomaly Alerts + Silent Mode + ECMP + Prometheus `/metrics`, plus Causal Forensics, Trigger Rules, App Sleep & ProBalance-Lite) · `Coding Agents` (AI Command Center 2.0: 40+ harnesses, `ccusage` token/USD telemetry, Duplicate MCP Storm detector, MCP Supply-Chain Security 2.0 & Behavioral Firewall, Agent Flight Recorder, `broomie secret-run` Keychain migration) · `Junk Radar & Forensics` (disk writers, directory growth, read-only Sentinel, SQLite audit logs).
+  - **System**: `Apps & Startup` (Uninstaller 2.0 with 300+ blueprints, 4-tier BCU confidence, batch queue, `--reset`, `--force`, Install Trace Snapshots; Universal Upgrade & `--remote` SSH cascading upgrades; Machine Bundle export/diff/verify; Persistence Audit; Startup Manager) · `Optimize & Security` (36-rule optimizer, Secret Hygiene 2.0, Privacy/Permissions, local PUP scanner, Auto-Hygiene timers, System Doctor, macOS Touch ID & Universal App Slimmer) · `Settings` (8 tabs: Appearance, Cleaning & Vault, Smart Care & Rules, Daemon & Startup, Permissions, Datasets, Updates & About, System Helper).
+- **Ambient Tray Popover & Screen Clean Mode**:
+  - Prewarmed Tray Live Popover (`< 80 ms` open, `< 1%` idle CPU via state fingerprinting), Floating Mini-Widget, and **15-second Screen Cleaning Mode** overlay (clean your keyboard/display safely with double-`Esc` or hold-`Esc` early exit).
+  - All **4 deletion modes** (`DryRun`, `Trash` default, `Permanent`, `Shred`) with 5-second irreversible countdown guardrails, `ConfirmModal` dialogs, and automatic reset back to `Trash`.
 
 ---
 
 ## Features
 
-### Smart Care & Hybrid Cleaning
-- **Smart Care 1-Click** (`broomie care`): Strictly `Safe`, non-elevated, non-active cleanup paired with a hardware-aware 0–100 health score, optimization summary, and coding-agent overview.
-- **Hybrid Cleaner Engine**: Combines Rust `CleanerModule` plugins with declarative TOML rules (`rules/browsers/*`, `rules/apps/*`, `rules/agents/*`) and per-user overrides (`~/.config/broomie/rules/`).
-- **Scheduled Auto-Hygiene** (`broomie hygiene`): Opt-in `daily-safe`, `weekly-dev`, and `privacy-safe` profiles backed by native `systemd`, `launchd`, or Windows Task Scheduler timers.
-- **Targeted Cleaners**: OS installer package cleanup (`broomie installers` for `.dmg`, `.pkg`, `.deb`, `.AppImage`, `.msi`), explicit external-volume metadata debris (`broomie clean --external <PATH>`), heavy Mail/Thunderbird attachments, per-origin Service Worker cache protection, and deduplicated audit ledgers (`--report-file <PATH>`).
+### Smart Care, Hybrid Cleaning & Community Rules
+- **Smart Care 1-Click (`broomie care`)**: Strictly `Safe`, non-elevated, non-active cleanup paired with a hardware-aware 0–100 health score and context-aware deferral (`--check-context` for battery, quiet hours, active coding agents, and low-disk alerts).
+- **Hybrid Cleaner Engine & `Winapp2.ini` Linter**: Combines Rust `CleanerModule` plugins with declarative TOML rules (`rules/browsers/*`, `rules/apps/*`, `rules/agents/*`), CleanerML XML import (`broomie rules import-cleanerml`), and strict `Winapp2.ini` transpilation (`broomie rules import-winapp2`) with optional SHA-256 pinning, zero broad user-folder globs, and zero `RegKey#` registry cleaners.
+- **Auditable Script Export (`--emit-script`)**: Generate POSIX `.sh` or PowerShell `.ps1` cleanup/dedupe scripts for peer review before executing anything.
+- **Scheduled Auto-Hygiene (`broomie hygiene`)**: Opt-in `daily-safe`, `weekly-dev`, `dev-cache-sweep`, and `privacy-safe` profiles backed by `systemd`, `launchd`, or Windows Task Scheduler.
 
-### Single-Pass `$HOME` Dev Cache Scanner
-- Parallel `jwalk` + `rayon` discovery of `target/`, `node_modules/`, `.venv/`, `build/`, `vendor/`, and polyglot/game-engine caches (Terraform, Unity, Unreal, Godot, Elixir, Haskell, SwiftPM, CMake).
-- **Container & Local LLM Caches**: Docker/Podman cleanup including inactive `buildx` builders (`DockerDevCleaner`), plus LM Studio, GPT4All, ComfyUI, llama.cpp, and MLX caches/models.
-- **Incremental `cargo sweep` Pruning**: Reclaim stale Rust `target/` artifacts by age (`broomie dev --sweep-days <DAYS>`) with 14-day idle classification and active-build protection.
+### Space Lens 3.0, Media Dupes 2.0 & Dev Hygiene
+- **Space Lens 3.0**: 4 interactive views (`Treemap`, `Sunburst`, `MillerColumns`, `FlatFiles`), `Allocated` vs `Apparent` byte basis, Volume Space Reconciler (purgeable, APFS local snapshots, container siblings, Btrfs `compsize`/`qgroups`, hidden space), `ncdu` JSON & `ncdu 2.6+` Zstd block-indexed snapshot export/import (`--export-ncdu2` / `--import-ncdu2`), Windows NTFS `$MFT` fast scan, and Package-Aware Linux Lens (`--packages`).
+- **Media Dupes 2.0 & Integrity**: 2-phase BLAKE3 exact matching (`reflink` / `hardlink` / `extent-dedupe` / `trash`), perceptual image/audio/video duplicates (`--media`) with **zero auto-selection** for similars, difference badges (`RAW`, `+MP`, `× larger`), adaptive selection learning, plus broken PNG/JPEG/ZIP/PDF and magic-byte mismatch detection (`--broken-files --bad-extensions`).
+- **Git Worktree CoW Reflink & Deep Dev Hygiene**: `broomie dev worktree-create` / `worktree-dedupe` / `worktree-prune` share `node_modules`/`.venv`/`target` via CoW reflinks across sibling worktrees without hardlink corruption; `broomie hygiene-deep` detects Bidi/control-char filenames (`sanitize-names`), `ffprobe` corrupted videos & non-stripped ELF binaries (`scan-media-elf`), and runs bounded cancellable free-space wipes (`wipe-free`) with mandatory SSD/NVMe wear warnings.
 
-### Disk Space Lens, Deduplication & Integrity
-- **Space Lens & Nested Tree**: Squarified treemap in `broomie-gui`, `dust`-style nested proportional bar tree (`b` in TUI `Disk`), interactive `ncdu`-style tree with **Hidden-Space Insights**, and a **Windows NTFS `$MFT` fast scanner** (`FSCTL_ENUM_USN_DATA` when elevated, with automatic `jwalk` fallback).
-- **Exact & Perceptual Media Deduplication**: 2-phase BLAKE3 exact matching plus perceptual image/audio/video deduplication (`broomie dupes --media --max-distance <N> --include-video`) with persistent SQLite `media_hashes` caching, `[Keep]` best-quality protection + keep-≥1-copy invariant, and optional external `ffmpeg` CLI support.
-- **Broken File & Bad-Extension Detector**: `broomie dupes --broken-files --bad-extensions` validates PNG/JPEG/ZIP/PDF structure and detects `infer` magic-byte extension mismatches, alongside empty directory and broken symlink cleanup.
+### AI Command Center 2.0 & Secret Isolation
+- **40+ Coding Agent Harnesses & Zombie Reaper**: Tracks Claude Code, Codex, Gemini CLI, Cursor, Windsurf, Zed, Antigravity, OpenCode, Cline, Roo, Kilo, Amp, Goose, Kiro, Amazon Q, Devin, Aider, Copilot, Pi, Hermes, OpenClaw, and more; flags **Duplicate MCP Server Storms**, stale worktrees, and agent SQLite bloat.
+- **`ccusage` Telemetry (`broomie agents usage`)**: Incremental byte-offset JSONL parser (`500+ MiB` logs refreshed in `< 50 ms`, `< 5 ms` stat hit) tracking tokens, prompt-cache hit ratios, 5-hour rolling burn-rate, and USD spend.
+- **`broomie secret-run` & CoW Keychain Migration**: Pre-runtime standalone secret injector fetching credentials from the OS Keychain (`security` stdin, `secret-tool` stdin, Win32 `CredReadW`) into `Zeroizing<String>` and passing them exclusively via child `Command::env` — bypassing daemon IPC and update notices to keep raw JSON-RPC stdio spotless.
+- **Agent Flight Recorder (`broomie agents flight`) & MCP Behavioral Firewall**: Captures CoW checkpoints in an isolated `flight_vault` for high-autonomy sessions (`rewind` restores workspaces safely), monitors MCP runtime behaviors, and audits configs for BLAKE3 schema drift, prompt-injection/Unicode steganography, and toxic data flows (`broomie audit mcp`).
+- **Signed Cleanup Proposals (`broomie://plan/<hash>`)**: Read-only MCP/CLI plans emit canonical `CleanupPlan` payloads hashed with BLAKE3 (and keyed-MAC signed when writable `proposal.key` exists); `broomie plan verify` and `broomie plan apply` verify fail-closed before human confirmation.
 
-### 4-Tier Data Recovery, Opt-In CoW Vault & Disk Imaging
-- **Tier 1 — Trash, Audit-Log 1-Click Undo & Opt-In CoW Recovery Vault**: Correlates `telemetry.db` (`audit_logs`) cleanup sessions with live OS Trash entries for 1-click batch undo (Linux FreeDesktop `.trashinfo`, Windows `$Recycle.Bin` `$I`/`$R` v1+v2, macOS `~/.Trash` + `.DS_Store`), paired with an **Opt-In CoW Recovery Vault** (`broomie vault`, Linux `FICLONE` / macOS `clonefile` zero-extra-space clones with bounded quota & retention, zero kernel drivers).
-- **Tier 2 — Read-Only CoW Snapshots & Shadow Copies**: Discovers, browses, and safely restores files from read-only point-in-time snapshots across Btrfs / Snapper / Timeshift, ZFS (`.zfs/snapshot`), macOS APFS Time Machine local snapshots (`tmutil`), and Windows Volume Shadow Copies (VSS).
-- **Tier 3 — Filesystem Metadata Undelete & Lost Partition Search**: Elevated read-only metadata recovery for NTFS (`$MFT` + `$Bitmap`), FAT12/16/32 (LFN checksum recovery), exFAT, ext2/3/4 (JBD2 journal & freed indirect block maps), and HFS+ — reconstructing a cycle-safe **Virtual Directory Tree** (`[Orphaned Files]` fallback) with per-file **Recoverability Scores** (`High`, `Partial`, `Overwritten`, `TrimSuspected`, `Unverified`), plus deleted MBR/GPT/backup-boot-sector **Lost Partition Discovery**.
-- **Tier 4 — 79-Format Signature Carving, `ddrescue` v2 Imaging & MP4 `moov` Repair**: Safe-by-default `UnusedOnly` signature carving across **79 supported formats** with metadata-aware filename reconstruction (EXIF, PDF `/Title`, ID3v2, Office XML, MP4), **reference-guided pure-Rust MP4/MOV `moov` header repair** (`broomie recover repair-mp4`), 4-phase GNU `ddrescue`-compatible `.img` + `.map` bad-sector imaging with live heatmap, independent-handle live preview (32 MiB cap), and SQLite `SCHEMA_V7` persistence (`Pause`/`Resume`).
-- **Recovery Frontends**: Full 4-sub-tab **Recovery** view in `broomie-gui`, **Recovery** + **Vault** subviews in `broomie` TUI, `broomie recover` & `broomie vault` CLI (with `--detach` daemon jobs), and strictly read-only MCP discovery tools (`broomie_list_trash`, `broomie_list_snapshots`, `broomie_list_vault_entries`, `broomie_search_lost_partitions`).
+### Pro Data Recovery Suite (Stages A, B & C)
+Strictly `O_RDONLY` across every recovery engine (`0` bytes written to source media), enforced by a **Different-Volume Destination Guard** (`SameDrive` hard-blocked), `portable_name` Unicode Bidi sanitization, and atomic `0o600` no-clobber writes:
 
-### Live Monitor, 40+ Coding Agents, Junk Radar & Sentinel
-- **Resource Monitor & Deep Telemetry**: Live total & per-core CPU, RAM/Swap, Network RX/TX, Per-Process Bandwidth (`broomie monitor bandwidth`), Deep Hardware Sensors (CPU/GPU/NVMe/Apple ANE/fans), Boot Time Gantt Profiler, Disk space/I/O, **NVMe S.M.A.R.T. & battery health**, and **per-process TCP/UDP sockets & remote endpoints**.
-- **Coding Agent Ecosystem & Zombie Reaper (40+ Harnesses)**: Detects and manages 40+ coding agents, AI IDEs, MCP servers, ACP adapters, sandboxes, and daemons (Claude Code, Codex, Gemini CLI, Cursor, Windsurf, Zed, Antigravity, OpenCode, Cline, Roo, Kilo, Amp, Goose, Kiro, Amazon Q, Devin, Aider, Copilot, Pi, Hermes, OpenClaw, and more). Enriches process trees with CWD, Git branch/worktree, and ports; flags **Duplicate MCP Server Storms**, stale agent git worktrees, agent shadow-git bloat, SQLite/VS Code workspace bloat (protecting Zed LMDB & auth/memory files), and **Agent Config Security Audits** (plaintext MCP secrets, YOLO auto-approve flags, untrusted hooks, weak auth file permissions).
-- **Space-Reclaimed Analytics, Context-Aware Smart Care, Junk Radar & Sentinel**: Tracks Space-Reclaimed trends in `telemetry.db` (`broomie analytics`), evaluates battery/quiet-hours/active-agent deferral and low-disk alerts (`broomie care --check-context`), tracks disk-write velocity, and runs strictly read-only Sentinel notifications (`broomie sentinel`).
+- **Stage A**: 1-click Undo + OS Trash (`.trashinfo` / `$I`/`$R` / `.DS_Store`), CoW/VSS/Snapper diff & rollback (`broomie recover snapper`), **Opt-In CoW Recovery Vault** (`broomie vault`), 79+ format SIMD/Aho-Corasick carver + external `rules/data/carving_rules.toml`, 4-phase GNU `ddrescue` with `-m` domain mapfiles (`--domain-map` / `--allocated-only`), destination-only `--fill-mode`, and thermal pause (`> 55°C` / resume `<= 48°C`), pure-Rust streaming `untrunc` (`broomie recover repair-mp4`), SleuthKit `mactime`-compatible MACB timelines (`broomie recover macb`), bounded 4 MiB unallocated keyword/regex search (`broomie recover search`), and `BNSRLB01` NSRL known-good skipping.
+- **Stage B**: Read-only filesystem metadata undelete across **7 filesystem families** (`NTFS`, `FAT12/16/32` & `exFAT`, `ext2/3/4` incl. HTree & JBD2, `HFS+`/`HFSX`, `APFS`, `Btrfs`, `XFS`) + pure-Rust **in-RAM unlock** (`broomie recover unlock`) for **LUKS2**, **BitLocker**, and **FileVault** (`ZeroizeOnDrop`, zero disk key/plaintext persistence).
+- **Stage C**: **Reference-free ACR camera video stitcher** (`broomie recover acr-stitch` for GoPro/DJI/Sony/Insta360 with SPS/PPS/VPS synthesis and LRV separation), **Virtual Software RAID / NAS Builder** (`broomie recover raid-scan` for RAID `0`/`1`/`5`/`6` `GF(2^8)` Reed-Solomon/`10`/`mdadm` v1.2/Synology SHR), and **DriveDx SMART Storytelling**, SSD TRIM/healthy-only benchmark, pure-Rust **PDF 1.4 RMA Diagnostic Bundles**, and **Emergency Pre-Failure Evacuation** (`broomie smart`).
 
-### Apps, Universal Upgrade, Community Rules & Shared Daemon
-- **Searchable/Sortable App Uninstaller & Install Trace**: Searchable, sortable (Name/Size/Install Date/Source), viewport-adaptive App Uninstaller with app + remnants footprint sizing, **Pre/Post-Install Filesystem Trace Snapshots** (`broomie uninstall trace`), official-uninstaller warnings, `--keep-data`, `--orphans`, and post-uninstall config-reference scans; **Universal Upgrade Hub** (`broomie upgrade`) with cooldown/pinning/pre-upgrade snapshot & **Machine Bundle Export** (`broomie bundle`); verified GitHub release self-updater (`broomie update`); Startup Manager; and macOS `touchid` + hardened `slim`.
-- **24-Rule Optimization Engine, CleanerML & Package-Aware Linux Lens**: Cross-platform `broomie optimize`, static-linted **CleanerML XML & Community Rule Pack** importer (`broomie rules`), and **Package-Aware Disk Lens** (`broomie analyze --packages` via `pacman`/`dpkg`/`rpm`).
-- **Shared On-Demand Daemon & Start with System**: CLI, TUI, and Desktop GUI share a single per-user daemon (auto-exits after `300s` idle; opt out with `--standalone` or `BROOMIE_NO_DAEMON=1`), supporting `--detach` background jobs and opt-in login launch (`broomie autostart enable --mode [daemon|gui|sentinel]`).
+### Homelab, Network Intelligence, Apps & Quarantine
+- **Network Time Machine & Pure-Rust GeoIP/ASN `.mmdb`**: 6,000+ embedded service/port catalog, 24h/7d/30d historical rollups (`broomie network timeline`), opt-in `.mmdb` GeoIP/ASN resolution, first-seen binary / Wi-Fi Evil-Twin / new LAN device anomaly alerts with Silent Mode (`broomie network anomalies`), bounded `.pcap` export/inspect (`pcap-export` / `pcap-inspect`), and **ECMP multi-flow traceroute** (`broomie network ecmp`).
+- **Homelab Monitoring & Remote SSH**: Read-only remote disk analysis (`broomie analyze ssh://[user@]host[:port]/path` with strict host-key verification and non-shell `ssh`), cascading multi-host upgrades (`broomie upgrade --remote`), opt-in localhost-default **OpenMetrics / Prometheus `/metrics`** (`broomie status --prometheus :9100`), Bluetooth peripheral batteries, and per-process **Energy Impact (`PowerScore`)**.
+- **Uninstaller 2.0, Triggers, App Sleep & `.bqv` Quarantine**: 300+ embedded app blueprints, 4-tier BCU remnant confidence, sequential batch uninstall, `--reset` & `--force`, Install Trace Snapshots, sustained-window Trigger Rules (`broomie triggers`), ProBalance-Lite restraint, Reversible App Sleep (`broomie sleep`), local offline PUP/adware scanner, and **ChaCha20-Poly1305 `.bqv` Quarantine Vault** (`broomie quarantine`).
 
 <details>
-<summary><strong>35 Strictly Read-Only MCP Tools (<code>broomie mcp</code>)</strong></summary>
+<summary><strong>41 Strictly Read-Only MCP Tools (<code>broomie mcp</code>)</strong></summary>
 
-`broomie mcp` runs over stdio JSON-RPC 2.0, strictly isolated from the background daemon, and enforces `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true` across all **35 tools** — exposing zero delete, restore, repair, write, or raw block-device mutation tools:
+`broomie mcp` runs over bounded stdio JSON-RPC 2.0, has **zero** dependency on `broomie-helper`, writes **zero** bytes to disk/`telemetry.db`/`proposal.key`, and sets `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`, and `additionalProperties: false` across all **41 tools**:
 
-| Category | Read-Only Tools |
+| Category | Read-Only Tools (41 Total) |
 | :--- | :--- |
-| **Health & Telemetry** | `broomie_system_health`, `broomie_smart_care`, `broomie_smart_care_context`, `broomie_space_reclaimed_analytics`, `broomie_sample_process_bandwidth`, `broomie_sample_deep_sensors`, `broomie_profile_boot_time` |
-| **Cleaning & Rules** | `broomie_scan_junk`, `broomie_junk_report`, `broomie_plan_cleanup`, `broomie_lint_cleanerml`, `scan_optimizations` |
-| **Disk, Cloud & Packages** | `find_large_files`, `scan_media_duplicates`, `scan_broken_files`, `broomie_volume_space_breakdown`, `broomie_cloud_storage_summary`, `broomie_diff_disk_snapshots`, `broomie_package_disk_ownership` |
-| **Coding Agents & Dev** | `broomie_list_agents`, `broomie_scan_agent_storage`, `broomie_list_ai_models`, `broomie_list_git_worktrees`, `broomie_dev_infra_summary` |
-| **Apps, Browsers & Security** | `broomie_list_browser_extensions`, `broomie_list_install_traces`, `broomie_plan_universal_upgrade`, `broomie_export_machine_bundle`, `broomie_audit_persistence`, `broomie_audit_secret_hygiene`, `broomie_audit_permissions` |
-| **Recovery Discovery** | `broomie_list_trash`, `broomie_list_snapshots`, `broomie_list_vault_entries`, `broomie_search_lost_partitions` |
+| **Health, Telemetry & Homelab (7)** | `broomie_system_health`, `broomie_smart_care`, `broomie_smart_care_context`, `broomie_space_reclaimed_analytics`, `broomie_sample_process_bandwidth`, `broomie_sample_deep_sensors`, `broomie_profile_boot_time` |
+| **Cleaning, Plans & Rules (6)** | `broomie_scan_junk`, `broomie_junk_report`, `broomie_plan_cleanup`, `broomie_propose_cleanup_plan` *(non-destructive `trash`/`dry_run`, `persist: false`)*, `broomie_lint_cleanerml`, `scan_optimizations` |
+| **Disk, Cloud & Packages (7)** | `find_large_files`, `scan_media_duplicates`, `scan_broken_files`, `broomie_volume_space_breakdown`, `broomie_cloud_storage_summary`, `broomie_diff_disk_snapshots`, `broomie_package_disk_ownership` |
+| **Coding Agents & Dev (6)** | `broomie_list_agents`, `broomie_agent_usage_summary`, `broomie_scan_agent_storage`, `broomie_list_ai_models`, `broomie_list_git_worktrees`, `broomie_dev_infra_summary` |
+| **Apps, Network & Locks (6)** | `broomie_list_browser_extensions`, `broomie_list_install_traces`, `broomie_plan_universal_upgrade`, `broomie_export_machine_bundle`, `broomie_file_locks`, `broomie_network_timeline_summary` |
+| **Security & Quarantine (5)** | `broomie_audit_persistence`, `broomie_audit_secret_hygiene`, `broomie_audit_permissions`, `broomie_mcp_security_audit`, `broomie_quarantine_list` *(metadata only; never decrypts)* |
+| **Recovery Discovery (4)** | `broomie_list_trash`, `broomie_list_snapshots`, `broomie_list_vault_entries`, `broomie_search_lost_partitions` |
+
+See [MCP & Helper Guide](docs/mcp-and-helper-guide.md) for schemas, bounds, and client configuration.
 
 </details>
 
@@ -104,102 +104,46 @@ Broomie pairs a single UI-agnostic Rust core (`broomie-core`) with four speciali
 
 ## Installation
 
-### CLI & TUI (`broomie`) — Quick Install Script
+### Quick Install Script (Latest `v1.0.0` Release)
 
-Installs the **latest GitHub Release** by default with automatic OS/architecture detection and mandatory SHA-256 verification. Pass `--version` (or `BROOMIE_VERSION`) to pin any specific release:
+Installs the latest GitHub Release with automatic OS/architecture detection and mandatory SHA-256 verification:
 
 ```bash
-# Linux & macOS — latest GitHub release
+# Linux & macOS — CLI + 10-tab TUI (broomie)
 curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh
 
-# Linux & macOS — custom version (with or without leading "v")
-curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --version v0.3.2
-BROOMIE_VERSION=0.3.2 curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh
-
-# Custom install directory (default: ~/.local/bin)
-curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --dir /usr/local/bin
-```
-
-```powershell
-# Windows (PowerShell) — latest GitHub release
-irm https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.ps1 | iex
-
-# Windows (PowerShell) — custom version
-$env:BROOMIE_VERSION = "v0.3.2"; irm https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.ps1 | iex
-```
-
-<details>
-<summary><strong>Alternative: Release-hosted <code>cargo-dist</code> installers</strong></summary>
-
-```bash
-# Linux & macOS
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/era-oss/broomie/releases/latest/download/broomie-cli-installer.sh | sh
-```
-
-```powershell
-# Windows (PowerShell)
-powershell -ExecutionPolicy ByPass -c "irm https://github.com/era-oss/broomie/releases/latest/download/broomie-cli-installer.ps1 | iex"
-```
-
-</details>
-
-### Desktop GUI (`broomie-gui`)
-
-```bash
-# Linux & macOS (latest or add --version v0.3.2)
+# Linux & macOS — Desktop GUI (broomie-gui)
 curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --gui
 
-# Or via cargo-dist installer
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/era-oss/broomie/releases/latest/download/broomie-gui-installer.sh | sh
+# Pin a specific version or custom directory
+curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --version v1.0.0 --dir /usr/local/bin
 ```
 
 ```powershell
-# Windows (PowerShell)
+# Windows (PowerShell) — CLI + TUI or cargo-dist installers
+irm https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.ps1 | iex
 powershell -ExecutionPolicy ByPass -c "irm https://github.com/era-oss/broomie/releases/latest/download/broomie-gui-installer.ps1 | iex"
 ```
 
-### OS-Native Desktop Bundles
+### Package Managers & Native OS Bundles
 
-Download native desktop packages directly from [GitHub Releases](https://github.com/era-oss/broomie/releases/latest):
+| Platform | Channels & Packaging Files | Notes |
+| :--- | :--- | :--- |
+| **Linux** | **AUR** (`packaging/linux/aur/PKGBUILD` — `broomie` & `broomie-gui`)<br/>**AppImage** (`broomie-gui-*-*.AppImage`)<br/>**Flatpak** (`packaging/linux/flatpak/dev.broomie.app.yml`)<br/>**Debian/Ubuntu `.deb`** (`packaging/linux/deb/control`)<br/>**Fedora/RHEL `.rpm`** (`packaging/linux/rpm/broomie.spec`) | Bundles `dev.broomie.app.metainfo.xml`, `broomie.desktop`, systemd user unit (`packaging/linux/broomie.service`), manpage (`broomie manpage`), and `bash`/`zsh`/`fish` completions. |
+| **macOS** | **Homebrew Formula** (`packaging/macos/Formula/broomie.rb`)<br/>**Homebrew Cask** (`packaging/macos/Casks/broomie.rb`)<br/>**`.dmg`** (`Broomie.app` for `aarch64` & `x86_64`) | Ad-hoc signed by default; if Gatekeeper blocks first launch, run:<br/>`xattr -dr com.apple.quarantine /Applications/Broomie.app`<br/>Optional helper template: `packaging/macos/dev.broomie.helper.plist`. |
+| **Windows** | **WinGet** (`packaging/windows/winget/EraOss.Broomie.yaml`)<br/>**Scoop** (`packaging/windows/scoop/broomie.json`)<br/>**`.msi`** (`broomie-gui-x86_64-pc-windows-msvc.msi`) | Every `.msi`, `.zip`, `.dmg`, and `.AppImage` ships with a matching `.sha256` checksum file. |
 
-| Platform | Architectures | Package | Notes |
-| :--- | :--- | :--- | :--- |
-| **macOS** | Apple Silicon (`aarch64`), Intel (`x86_64`) | `broomie-gui-<tag>-<target>.dmg` (`Broomie.app`) | Bundles sibling `broomie` CLI. Ad-hoc signed by default; if Gatekeeper blocks first launch, run:<br/>`xattr -dr com.apple.quarantine /Applications/Broomie.app` |
-| **Linux** | `x86_64`, `aarch64` | `broomie-gui-<tag>-<target>.AppImage` | Includes `broomie.desktop`, icon, and sibling `broomie` CLI (`chmod +x` and run) |
-| **Windows** | `x86_64` | `broomie-gui-x86_64-pc-windows-msvc.msi` | Standard Windows Installer package (`broomie-gui.exe`) |
+### Shell Completions & Manpage
 
-### Desktop GUI Installation & Verification Notes
+```bash
+# Generate shell completions (bash, zsh, fish, powershell, elvish)
+broomie completions bash > ~/.local/share/bash-completion/completions/broomie
+broomie completions zsh  > ~/.zfunc/_broomie
+broomie completions fish > ~/.config/fish/completions/broomie.fish
 
-Each GitHub Release provides separate packages for the **CLI/TUI (`broomie-cli`)** and the **Desktop GUI (`broomie-gui`)**:
-
-- **CLI/TUI (`broomie-cli`)**: Lightweight terminal & daemon binary (`broomie`). Install via `scripts/install.sh`, `scripts/install.ps1`, `broomie-cli-installer.sh`, `broomie-cli-installer.ps1`, or the platform archive (`broomie-cli-<target>.*`).
-- **Desktop GUI (`broomie-gui`)**: Native GPU desktop application (`broomie-gui`) with bundled sibling `broomie` daemon/CLI in desktop bundles:
-  - **macOS (`.dmg`)**: Open `broomie-gui-<tag>-<target>.dmg` and drag `Broomie.app` into `Applications`.
-    - Unsigned / ad-hoc builds trigger Gatekeeper on first launch; clear the quarantine attribute after copying to `/Applications`:
-      ```sh
-      xattr -dr com.apple.quarantine /Applications/Broomie.app
-      ```
-  - **Linux (`.AppImage`)**: Download `broomie-gui-<tag>-<target>.AppImage`, mark it executable, and run:
-    ```sh
-    chmod +x broomie-gui-*.AppImage
-    ./broomie-gui-*.AppImage
-    ```
-    - Standalone archive users can also install `assets/linux/broomie.desktop` and `assets/icons/broomie.svg`.
-  - **Windows (`.msi` / `.zip`)**: Run the `broomie-gui-*.msi` installer (or `broomie-gui-installer.ps1`).
-    - Unsigned builds may display a Windows SmartScreen prompt (**More info** → **Run anyway**).
-- **Checksum Verification**: Every archive, installer, `.dmg`, `.AppImage`, and `.msi` ships with a matching `.sha256` file (and `sha256.sum` for `cargo-dist` artifacts). Verify before running:
-  ```sh
-  # Linux
-  sha256sum -c broomie-gui-*.AppImage.sha256
-
-  # macOS
-  shasum -a 256 -c broomie-gui-*.dmg.sha256
-  ```
-  ```powershell
-  # Windows (PowerShell)
-  Get-FileHash .\broomie-gui-x86_64-pc-windows-msvc.msi -Algorithm SHA256
-  Get-Content .\broomie-gui-x86_64-pc-windows-msvc.msi.sha256
-  ```
+# Generate deterministic man(1) page (also shipped at packaging/man/broomie.1)
+broomie manpage | sudo tee /usr/local/share/man/man1/broomie.1 >/dev/null
+```
 
 ### Build from Source
 
@@ -214,14 +158,17 @@ sudo apt-get update && sudo apt-get install -y --no-install-recommends \
   libxcb-shape0-dev libxcb-xfixes0-dev libfontconfig1-dev pkg-config
 ```
 
-Then build either or both binaries:
+Then build the binaries:
 
 ```bash
-# Lightweight CLI + 11-tab TUI
+# Lightweight CLI + 10-tab TUI
 cargo build --release -p broomie-cli
 
 # Native GPU Desktop GUI
 cargo build --release -p broomie-gui
+
+# Optional minimal-privilege helper
+cargo build --release -p broomie-helper
 ```
 
 </details>
@@ -231,100 +178,51 @@ cargo build --release -p broomie-gui
 ## Quick Start
 
 ```bash
-# Launch the 11-tab TUI (default) or Desktop GUI
-broomie
-broomie-gui
+broomie                                             # Launch the 10-tab + overlay TUI
+broomie-gui                                         # Launch the 6-Hub Desktop GUI
 ```
 
 <details open>
-<summary><strong>Smart Care & Cleaning</strong></summary>
+<summary><strong>Essential v1.0.0 GA Workflows</strong></summary>
 
 ```bash
-broomie doctor                                      # Check platform, toolchains & paths
+# Smart Care, Script Export & Hygiene
+broomie doctor                                      # Inspect platform, toolchains & paths
 broomie care                                        # 1-Click Smart Care assessment
-broomie care --apply --dry-run                      # Preview strictly safe cleanups
-broomie hygiene list                                # Inspect auto-hygiene profiles
-broomie hygiene run --profile daily-safe --dry-run  # Dry-run scheduled hygiene profile
-broomie clean --dry-run --elevate                   # Preview including elevated targets
-broomie clean --elevate --report-file report.txt    # Clean + save deduplicated audit ledger
-broomie clean --external /mnt/usb --dry-run         # Preview external-volume metadata debris
-broomie installers --dry-run                        # Scan downloaded OS installers
-printf '%s\n' "$SUDO_PASS" | broomie clean --elevate -y --password-stdin --json
-```
+broomie care --check-context                        # Evaluate battery / quiet hours / active agents
+broomie clean --dry-run --emit-script cleanup.sh    # Preview & export auditable cleanup script
+broomie rules import-winapp2 Winapp2.ini --dry-run  # Lint Winapp2.ini safely (zero RegKey#)
 
-</details>
+# Space Lens, Worktrees & Deep Dev Hygiene
+broomie analyze ~/Projects                          # Interactive disk tree & large/old files
+broomie analyze ssh://ops@homelab:/var/log          # Read-only remote SSH disk analysis
+broomie dupes ~/Pictures --media --max-distance 6   # Media Dupes 2.0 (zero auto-select for similars)
+broomie dev worktree-create . feat/agent-x          # Isolated Git worktree with CoW seeding
+broomie hygiene-deep sanitize-names ~/Downloads     # Detect Bidi/control chars in filenames
 
-<details>
-<summary><strong>Dev Caches, Disk Analysis & Deduplication</strong></summary>
+# AI Command Center 2.0, MCP & Secret Isolation
+broomie agents usage                                # Incremental ccusage token & USD telemetry
+broomie agents flight list                          # List Agent Flight Recorder checkpoints
+broomie audit mcp                                   # MCP Supply-Chain Security 2.0 audit
+broomie secret-run --service openai --key API_KEY -- your-mcp-server
+broomie mcp                                         # Start 41-tool read-only MCP stdio server
+broomie plan verify broomie://plan/<hash>           # Verify signed MCP cleanup proposal
 
-```bash
-broomie dev --sweep-days 30 --dry-run               # Scan dev caches + stale Rust target/ artifacts
-broomie analyze .                                   # Interactive disk tree & large/old files
-broomie dupes ~/Pictures --media --max-distance 6 --include-video
-broomie dupes ~/Downloads --broken-files --bad-extensions
-broomie uninstall --orphans                         # Find orphaned application data
-broomie uninstall <APP> --keep-data --dry-run       # Preview app removal preserving user data
-```
+# Network, Homelab, Quarantine & Smart Diagnostics
+broomie network timeline --since 24h                # Network Time Machine rollups
+broomie network ecmp 1.1.1.1                        # ECMP multi-flow traceroute
+broomie status --prometheus :9100                   # Opt-in localhost 127.0.0.1:9100 /metrics
+broomie smart story                                 # DriveDx SMART narrative & lifetime left
+broomie smart rma-bundle ./rma-report.pdf           # Export pure-Rust PDF 1.4 RMA bundle
+broomie quarantine scan                             # Offline PUP/adware hotspot scan
+broomie upgrade --remote ops@node1 ops@node2        # Cascading non-shell SSH upgrade preview
 
-</details>
-
-<details>
-<summary><strong>Monitor, Agents, Radar, Sentinel & System Utilities</strong></summary>
-
-```bash
-broomie status --json --watch                       # Live telemetry, SMART/Battery & sockets
-broomie agents list                                 # Inspect coding-agent process trees
-broomie report --since 7d                           # Generate Junk Radar report
-broomie sentinel status                             # Inspect read-only Sentinel Trash-Watcher
-broomie sentinel events                             # List recorded filesystem events
-broomie outdated                                    # Check package managers for updates
-broomie optimize                                    # Scan host-specific optimizations
-broomie optimize apply <ID>                         # Apply an optimization recommendation
-broomie touchid status                              # macOS: inspect Touch ID sudo status
-broomie slim --dry-run                              # macOS ARM64: preview Universal app slimming
-broomie update --check                              # Check GitHub Releases (SHA-256 verified)
-broomie history                                     # View SQLite cleaning & optimization log
-```
-
-</details>
-
-<details>
-<summary><strong>4-Tier Data Recovery (<code>broomie recover</code>)</strong></summary>
-
-```bash
-broomie recover undo --dry-run                      # Preview 1-click Undo for latest Broomie Trash session
-broomie recover trash --search invoice              # Search OS Trash (.trashinfo / $I/$R / .DS_Store)
-broomie recover snapshots list                      # List Btrfs/Snapper/Timeshift, ZFS, APFS, or VSS snapshots
-broomie recover snapshots restore <ID> <REL_PATH> --dest /mnt/recovery
-broomie recover drives --inspect /dev/sdb1          # Inspect partition table (MBR/GPT), SSD TRIM & encryption
-broomie recover scan /dev/sdb1 --mode unused --types image,doc --detach
-broomie recover image /dev/sdb --out /mnt/backup/disk.img --map /mnt/backup/disk.map --detach
-broomie recover export <SESSION_ID> --dest /mnt/recovery/out --dry-run
-```
-
-</details>
-
-<details>
-<summary><strong>Daemon, Detached Background Jobs, Auto-Start & MCP</strong></summary>
-
-```bash
-broomie daemon status                               # Inspect running daemon & build fingerprint
-broomie daemon start --no-idle-exit                 # Run persistent background daemon
-broomie analyze . --detach                          # Offload heavy scan to daemon
-broomie dupes ~/Pictures --detach
-broomie scan --profile dev --detach
-broomie daemon jobs                                 # List background jobs
-broomie daemon attach <JOB_ID>                      # Stream job progress (Ctrl+C detaches cleanly)
-broomie daemon cancel <JOB_ID>                      # Cancel a background job
-broomie daemon stop                                 # Stop daemon cleanly
-broomie --standalone doctor                         # Bypass daemon for a single invocation
-
-broomie autostart enable                            # Start daemon on OS login (default mode)
-broomie autostart enable --mode gui                 # Start Desktop GUI on OS login
-broomie autostart enable --mode sentinel            # Start Sentinel watcher on OS login
-broomie autostart disable
-
-broomie mcp                                         # Start isolated read-only MCP stdio server
+# Pro Data Recovery (Strictly O_RDONLY)
+broomie recover drives --inspect /dev/sdb1          # MBR/GPT, encryption & TRIM inspection
+broomie recover unlock /dev/sdb1 --passphrase-stdin # In-RAM LUKS2/BitLocker/FileVault unlock
+broomie recover raid-scan --level raid5 --disk d0.img --disk d1.img --disk missing --disk d3.img
+broomie recover acr-stitch /dev/sdc1 --out /mnt/recovery/video
+broomie recover image /dev/sdb --ddrescue --allocated-only --out /mnt/backup/disk.img --map /mnt/backup/disk.map
 ```
 
 </details>
@@ -333,65 +231,78 @@ broomie mcp                                         # Start isolated read-only M
 
 ## Safety First
 
-Broomie treats filesystem mutation and process signaling conservatively by default:
+Broomie treats filesystem mutation, process signaling, secrets, and data recovery conservatively by default:
 
-- **Trash-by-Default & 4 Deletion Modes**: `Trash` (`trash` crate) is always the default. `DryRun` simulates without mutating; `Permanent` and `Shred` require explicit flags or red confirmation checkboxes in the GUI (and auto-reset to `Trash` after execution).
-- **Protected Path & Symlink-Escape Guards**: `SafetyGuard` unconditionally blocks system roots, `$HOME`, `~/.ssh`, `~/.gnupg`, `~/.aws`, `.git`, and `.env*`, and verifies `symlink_metadata()` before touching targets so symlinks cannot escape `allowed_root`.
-- **Active-Process & Fail-Closed Guards**: Active browser profiles, IDEs, SQLite WAL files, and running build workspaces are skipped by automatic cleanups.
-- **Local-Only Privilege Elevation**: Broomie never runs as root by default. Elevation prompts (`pkexec`/`sudo`, `osascript`, UAC) stay strictly local — admin passwords are `Zeroize`d in memory and never traverse daemon IPC. Unix sockets enforce `0700`/`0600` + `peer_cred()` UID checks; Windows Named Pipes enforce per-user SDDL ACLs with `PIPE_REJECT_REMOTE_CLIENTS`.
-- **SQLite Audit Trail & Read-Only Isolation**: Every cleaned or skipped path is logged in `telemetry.db`. Both `broomie mcp` and `broomie sentinel` are strictly read-only.
-- **Data Recovery Guardrails**: Recovery enforces strict read-only source access (`O_NONBLOCK`, Windows `GENERIC_READ` + `FSCTL_ALLOW_EXTENDED_DASD_IO`), a **Different-Volume Destination Guard** (hard-blocking `SameDrive` and requiring explicit confirmation for `Unknown`), untrusted metadata & Unicode Bidi sanitization (`portable_name`) with atomic `0o600` no-clobber writes, and upfront SSD TRIM / locked-encryption gates.
+- **Trash-by-Default, `--emit-script` & 5s Irreversible Countdown**: `Trash` is always the default (`DryRun` simulates; `Permanent`/`Shred` require explicit confirmation plus a 5-second GUI countdown and auto-reset back to `Trash`).
+- **`SafetyGuard` & `openat(O_NOFOLLOW | O_CLOEXEC)`**: Unconditionally blocks system roots, `$HOME`, `~/.ssh`, `~/.gnupg`, `~/.aws`, `.git`, `.env*`, active swapfiles, mount boundaries (`st_dev`), and symlink escapes; writes dual audit logs (`telemetry.db` `SCHEMA_V11` + `operations.log` via `StandardPaths`).
+- **41 Read-Only MCP Tools & Signed Proposals (`broomie://plan/<hash>`)**: `broomie mcp` writes `0` bytes to disk, never spawns `broomie-helper`, and rejects destructive modes (`permanent`/`shred`). Plans require human approval via `broomie plan apply` or the UI.
+- **Opt-In Minimal-Privilege `broomie-helper` & `broomie secret-run`**: Broomie runs unprivileged by default. `broomie-helper` exposes strictly 4 typed RPCs over peer-authenticated sockets/Named Pipes; `broomie secret-run` injects OS Keychain secrets solely into child `Command::env` using `Zeroizing<String>`.
+- **Zero-Write `O_RDONLY` Recovery & `.bqv` AEAD Quarantine**: Every Stage A/B/C recovery engine writes `0` bytes to source media, enforces the Different-Volume Destination Guard (`SameDrive` blocked), keeps unlocked encryption keys strictly in RAM (`ZeroizeOnDrop`), and encrypts quarantined files with ChaCha20-Poly1305 AEAD.
 
-See [docs/safety-model.md](docs/safety-model.md) for the complete specification.
+See [Safety Model](docs/safety-model.md) for the full specification.
 
 ---
 
 ## Workspace Architecture
 
-Broomie is structured as an acyclic 12-crate Cargo workspace (Rust Edition 2024, `resolver = "3"`):
+Broomie is an acyclic **13-crate** Rust Edition 2024 workspace (`resolver = "3"`):
 
 | Crate | Layer | Responsibility |
 | :--- | :--- | :--- |
-| [`broomie-platform`](crates/broomie-platform) | Layer 0 | OS/distro/toolchain detection, `StandardPaths`, `ElevationPlan`, process inspection & signaling |
-| [`broomie-storage`](crates/broomie-storage) | Layer 0 | Bundled SQLite (`rusqlite`) `SCHEMA_V4` audit log, Junk Radar snapshots, `media_hashes` cache, Sentinel events, `recovery_sessions` & `recovery_candidates` |
-| [`broomie-cleaners`](crates/broomie-cleaners) | Layer 1 | `CleanerModule` trait, `CleanerRegistry`, TOML rule engine, system/dev/privacy cleaners |
-| [`broomie-monitor`](crates/broomie-monitor) | Layer 1 | Resource telemetry, `SystemHealthScore`, Coding Agent Reaper, Junk Radar, Sentinel Trash-Watcher |
-| [`broomie-analyzer`](crates/broomie-analyzer) | Layer 1 | Disk space tree (with Windows NTFS `$MFT` fast path), squarified treemap, large/old files, BLAKE3 & perceptual media dupes, broken files / bad extensions, remnants, startup entries |
-| [`broomie-recovery`](crates/broomie-recovery) | Layer 1 | 4-tier data recovery engine: Trash/audit undo, CoW/VSS snapshots, NTFS/FAT/exFAT/ext/HFS+ metadata undelete, unused-space carving, `.img`/`.map` disk imaging & recovery safety guards |
-| [`broomie-core`](crates/broomie-core) | Layer 2 | UI-agnostic async `CoreCommand`/`CoreEvent` bus (incl. 16 Recovery commands / 17 events), `DaemonControl`, shared build fingerprint, `SafetyGuard`, 24-rule optimizer, config & profiles |
-| [`broomie-i18n`](crates/broomie-i18n) | Layer 2.5 | Shared English & Vietnamese (`EN`/`VI`) translations for `broomie-tui` and `broomie-gui` |
-| [`broomie-mcp`](crates/broomie-mcp) | Layer 3 | Isolated strictly read-only stdio MCP server (11 tools, incl. `broomie_list_trash` & `broomie_list_snapshots`) |
-| [`broomie-tui`](crates/broomie-tui) | Layer 3 | Hybrid Rail `ratatui` TUI with `Recovery` tab, Vim/mouse nav, command palette, 7 themes & `IconSet` |
-| [`broomie-gui`](crates/broomie-gui) | Layer 3 | Native GPU desktop UI (`anomalyco/rune` + `rune-kit`) with 4-tier `Recovery` view sharing the `broomie` daemon |
-| [`broomie-cli`](crates/broomie-cli) | Layer 3 | `broomie` binary (default TUI + 28 CLI subcommands incl. `recover` + `--json` + `mcp` + `daemon`) |
+| [`broomie-platform`](crates/broomie-platform) | Layer 0 | OS/distro/toolchain detection, `StandardPaths`, `ElevationPlan`, CoW clones, OS `KeychainBackend`, File Locksmith, `ProcessInspector`/`Signaler`, pure-Rust `Sha256` |
+| [`broomie-storage`](crates/broomie-storage) | Layer 0 | Bundled SQLite (`rusqlite`) `SCHEMA_V11` (`audit_logs`, `media_hashes`, `recovery_sessions`, `disk_snapshots`, `agent_usage_offsets`, `mcp_baselines`, `agent_flight_sessions`, `signed_cleanup_proposals`, `network_flow_rollups`, `trigger_rules`, `app_sleep_state`, `quarantine_entries`) |
+| [`broomie-helper`](crates/broomie-helper) | Layer 0.5 | 100% opt-in minimal-privilege service (peer auth, 4 typed RPCs + `Ping`, Linux CO-RE eBPF + `UserSpaceFallback`) |
+| [`broomie-cleaners`](crates/broomie-cleaners) | Layer 1 | Hybrid TOML/Rust cleaners, CleanerML & strict `Winapp2.ini` linter, Git worktree hygiene, bounded `WipeFreeSpace` |
+| [`broomie-monitor`](crates/broomie-monitor) | Layer 1 | Live telemetry, 40+ Coding Agents, `ccusage`, MCP Firewall, Flight Recorder, Network Time Machine, `.mmdb` GeoIP/ASN, Anomaly Alerts, `.pcap`, Prometheus `/metrics`, ECMP, DriveDx SMART/RMA PDF, Bluetooth batteries, Energy Impact |
+| [`broomie-analyzer`](crates/broomie-analyzer) | Layer 1 | Space Lens 3.0, NTFS `$MFT`, `ncdu2`, remote `ssh://` analyzer, Media Dupes 2.0, Uninstaller 2.0 (300+ blueprints), Deep Hygiene Pack, PUP scanner, MCP Security 2.0, Secret Hygiene 2.0 |
+| [`broomie-recovery`](crates/broomie-recovery) | Layer 1 | Pro Data Recovery Stages A/B/C (`O_RDONLY`), 7-FS undelete, in-RAM LUKS2/BitLocker/FileVault unlock, ACR stitcher, Virtual RAID/SHR, `ddrescue -m`/thermal pause, `untrunc`, MACB, NSRL, CoW Vault, `.bqv` AEAD Quarantine |
+| [`broomie-core`](crates/broomie-core) | Layer 2 | UI-agnostic `CoreCommand`/`CoreEvent` bus, `SafetyGuard`, `--emit-script`, `SignedCleanupProposal`, App Sleep, remote upgrade, Emergency Evacuation, daemon & shared build fingerprint |
+| [`broomie-i18n`](crates/broomie-i18n) | Layer 2.5 | Shared English & Vietnamese (`EN`/`VI`) localization with 100% key parity |
+| [`broomie-mcp`](crates/broomie-mcp) | Layer 3 | Strictly read-only stdio JSON-RPC 2.0 server (**41 tools**, zero `broomie-helper` dependency) |
+| [`broomie-tui`](crates/broomie-tui) | Layer 3 | **10-tab + overlay** `ratatui` TUI with Unicode Braille graphs, command palette & 8 themes |
+| [`broomie-gui`](crates/broomie-gui) | Layer 3 | Native GPU **6-Hub** desktop UI (`anomalyco/rune` + `rune-kit`) + Ambient Tray Popover & 15s Screen Clean |
+| [`broomie-cli`](crates/broomie-cli) | Layer 3 | `broomie` binary (default TUI + full CLI subcommands + `mcp` + `secret-run` + `completions` + `manpage`) |
 
 ---
 
-## Development & Releases
-
-```bash
-# Install mise tools, Rust components & dependency sources, then wire lefthook git hooks
-mise run setup
-
-# Format check, clippy (-D warnings), TOML lint & typo checks
-mise run check
-
-# Run workspace test suite (cargo-nextest)
-mise run test
-
-# Preview next SemVer version or regenerate CHANGELOG.md
-mise run next-version
-mise run changelog
-```
-
-- **Git Hooks**: [lefthook](https://lefthook.dev/) (`lefthook.yml`) runs formatting, build, `clippy`, `typos`, and tests on `pre-commit` / `pre-push`. Skip once with `LEFTHOOK=0 git commit …`.
-- **Dual Releases**: [Conventional Commits](https://www.conventionalcommits.org/) + [git-cliff](https://git-cliff.org/) (`cliff.toml`) + [cargo-dist](https://opensource.axo.dev/cargo-dist/) (`dist-workspace.toml`) drive automated SemVer releases via [`.github/workflows/auto-release.yml`](.github/workflows/auto-release.yml) and [`.github/workflows/release.yml`](.github/workflows/release.yml), publishing both `broomie-cli` and `broomie-gui` binaries alongside macOS `.dmg`, Linux `.AppImage`, and Windows `.msi` bundles.
-
 ## Documentation
 
+### English Guides
 - [Architecture Overview](docs/architecture.md)
 - [Safety Model](docs/safety-model.md)
+- [CLI Reference](docs/cli-reference.md)
+- [MCP & Minimal-Privilege Helper Guide](docs/mcp-and-helper-guide.md)
+- [Pro Data Recovery & Homelab Guide](docs/recovery-and-homelab-guide.md)
+- [Release Benchmarks & Cross-OS Verification Matrix](docs/benchmarks.md)
 - [Writing a Cleaner](docs/writing-a-cleaner.md)
+
+### Tài liệu Tiếng Việt (Vietnamese)
+- [Tổng quan Broomie](docs/vi/README.md)
+- [Kiến trúc hệ thống](docs/vi/architecture.md)
+- [Mô hình an toàn](docs/vi/safety-model.md)
+- [Tham chiếu CLI](docs/vi/cli-reference.md)
+- [Hướng dẫn MCP & Helper](docs/vi/mcp-and-helper-guide.md)
+- [Hướng dẫn Phục hồi Dữ liệu & Homelab](docs/vi/recovery-and-homelab-guide.md)
+
+---
+
+## Development & Release Verification
+
+```bash
+# Offline formatting, clippy (-D warnings), and typos check
+cargo fmt --all -- --check
+cargo clippy --workspace --offline --all-targets -- -D warnings
+cargo clippy -p broomie-gui --no-default-features --offline --all-targets -- -D warnings
+typos
+
+# Full offline locked test suite + v1.0.0 security, supply-chain & IA audits
+cargo test --workspace --offline --locked
+cargo nextest run --workspace --offline --locked
+
+# Offline supply-chain audit & --release benchmark suite (9 canonical SLAs)
+bash scripts/audit/supply_chain_audit.sh
+bash scripts/bench/run_v100_benchmarks.sh
+```
 
 ## License
 

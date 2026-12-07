@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use chrono::DateTime;
 use tokio_util::sync::CancellationToken;
 
-use crate::fs_meta::dir_tree::DirNodeInput;
+use crate::fs_meta::dir_tree::{DirNodeInput, resolve_parent_paths};
 use crate::fs_meta::ext_indirect::scan_freed_indirect_maps;
 use crate::fs_meta::{
     FilesystemKind, FreeExtentMap, FsMetadataScan, MAX_FREE_RANGES, classify_filename,
@@ -28,9 +28,14 @@ const JBD2_SUPERBLOCK_V1: u32 = 3;
 const JBD2_SUPERBLOCK_V2: u32 = 4;
 const JBD2_FEATURE_INCOMPAT_64BIT: u32 = 0x02;
 const JBD2_FEATURE_INCOMPAT_CSUM_V3: u32 = 0x10;
+const JBD2_FLAG_ESCAPE: u32 = 0x01;
 const JBD2_FLAG_SAME_UUID: u32 = 0x02;
 const JBD2_FLAG_LAST_TAG: u32 = 0x08;
+const EXT4_INDEX_FL: u32 = 0x1000;
 const MAX_EXTENTS_PER_INODE: usize = 65_536;
+const MAX_DIR_INODES_WALKED: usize = 200_000;
+const MAX_INODE_TABLE_SCAN_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DIR_BLOCKS_PER_DIR: usize = 65_536;
 
 /// Parsed ext2/3/4 superblock geometry.
 #[derive(Debug, Clone)]
@@ -82,16 +87,11 @@ pub fn scan_ext(
 
     let mut candidates = Vec::new();
     let mut warnings = Vec::new();
-    let dir_nodes = vec![DirNodeInput {
-        id: 2,
-        parent_id: 2,
-        name: String::new(),
-        is_root: true,
-    }];
+    let mut dir_tree_ctx = collect_live_directory_tree(reader, &sb, cancel);
 
     // Scan JBD2 journal if journal inode is present.
     if sb.journal_inum >= 2 && !cancel.is_cancelled() {
-        match scan_jbd2_journal(reader, &sb, next_candidate_id, cancel) {
+        match scan_jbd2_journal(reader, &sb, &mut dir_tree_ctx, next_candidate_id, cancel) {
             Ok(mut j_cands) => candidates.append(&mut j_cands),
             Err(err) => warnings.push(format!("JBD2 journal scan skipped: {err}")),
         }
@@ -103,6 +103,8 @@ pub fn scan_ext(
             scan_freed_indirect_maps(reader, &sb, &free_map, next_candidate_id, cancel);
         candidates.append(&mut ind_cands);
     }
+
+    let dir_nodes = dir_tree_ctx.into_dir_nodes();
 
     Ok(FsMetadataScan {
         filesystem: kind,
@@ -267,9 +269,379 @@ fn build_ext_free_map(
     })
 }
 
+#[derive(Debug, Default)]
+struct ExtDirTreeContext {
+    /// Directory node links: `child_dir_inum -> (parent_dir_inum, name)`.
+    dir_links: HashMap<u32, (u32, String)>,
+    /// Regular/any child name & parent dir: `child_inum -> (Option<parent_dir_inum>, name)`.
+    entry_names: HashMap<u32, (Option<u32>, String)>,
+    /// Reverse lookup from physical disk block number to owning directory inode.
+    phys_block_to_dir: HashMap<u64, u32>,
+    /// Known directory inode numbers (from live inode tables & directory entries).
+    known_dir_inums: HashSet<u32>,
+}
+
+impl ExtDirTreeContext {
+    fn record_dir_link(&mut self, child_inum: u32, parent_inum: u32, name: String) {
+        if child_inum < 2 || parent_inum < 2 || name.is_empty() || name == "." || name == ".." {
+            return;
+        }
+        self.known_dir_inums.insert(child_inum);
+        self.known_dir_inums.insert(parent_inum);
+        if child_inum != 2 {
+            self.dir_links
+                .entry(child_inum)
+                .or_insert((parent_inum, name));
+        }
+    }
+
+    fn record_entry(&mut self, child_inum: u32, parent_inum: Option<u32>, name: String) {
+        if child_inum == 0 || name.is_empty() || name == "." || name == ".." {
+            return;
+        }
+        match self.entry_names.get_mut(&child_inum) {
+            Some((existing_parent, existing_name)) => {
+                if existing_parent.is_none() && parent_inum.is_some() {
+                    *existing_parent = parent_inum;
+                    *existing_name = name;
+                }
+            }
+            None => {
+                self.entry_names.insert(child_inum, (parent_inum, name));
+            }
+        }
+    }
+
+    fn into_dir_nodes(self) -> Vec<DirNodeInput> {
+        let mut nodes = Vec::with_capacity(self.dir_links.len() + 1);
+        nodes.push(DirNodeInput {
+            id: 2,
+            parent_id: 2,
+            name: String::new(),
+            is_root: true,
+        });
+        let mut sorted: Vec<(u32, (u32, String))> = self.dir_links.into_iter().collect();
+        sorted.sort_by_key(|(id, _)| *id);
+        for (id, (parent_id, name)) in sorted {
+            if id == 2 {
+                continue;
+            }
+            nodes.push(DirNodeInput {
+                id: u64::from(id),
+                parent_id: u64::from(parent_id),
+                name,
+                is_root: false,
+            });
+        }
+        nodes
+    }
+}
+
+fn collect_live_directory_tree(
+    reader: &dyn ReadAt,
+    sb: &ExtSuperblock,
+    cancel: &CancellationToken,
+) -> ExtDirTreeContext {
+    let mut ctx = ExtDirTreeContext::default();
+    ctx.known_dir_inums.insert(2);
+
+    let max_inodes = sb
+        .inodes_per_group
+        .saturating_mul(sb.groups.len() as u64)
+        .min(u64::from(u32::MAX));
+
+    // 1. Scan group inode tables (bounded) to discover all directory inodes (root + nested +
+    //    orphaned/unlinked directories) and register their physical directory blocks.
+    let mut dir_inodes: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut seen_dir_inums = HashSet::new();
+    let mut bytes_scanned = 0usize;
+
+    for (g_idx, grp) in sb.groups.iter().enumerate() {
+        if cancel.is_cancelled()
+            || dir_inodes.len() >= MAX_DIR_INODES_WALKED
+            || bytes_scanned >= MAX_INODE_TABLE_SCAN_BYTES
+        {
+            break;
+        }
+        let table_bytes_u64 = sb.inodes_per_group.saturating_mul(sb.inode_size as u64);
+        let remaining_budget = MAX_INODE_TABLE_SCAN_BYTES.saturating_sub(bytes_scanned);
+        let to_read = usize::try_from(table_bytes_u64)
+            .unwrap_or(remaining_budget)
+            .min(remaining_budget);
+        if to_read < sb.inode_size {
+            break;
+        }
+        let mut table_buf = vec![0u8; to_read];
+        let table_off = grp.inode_table.saturating_mul(sb.block_size);
+        let got = reader
+            .read_exact_or_eof(table_off, &mut table_buf)
+            .unwrap_or(0);
+        if got < sb.inode_size {
+            continue;
+        }
+        bytes_scanned = bytes_scanned.saturating_add(got);
+        let num_slots = got / sb.inode_size;
+        for slot in 0..num_slots {
+            let inum_u64 = (g_idx as u64)
+                .saturating_mul(sb.inodes_per_group)
+                .saturating_add(slot as u64)
+                .saturating_add(1);
+            let Ok(inum) = u32::try_from(inum_u64) else {
+                break;
+            };
+            let off = slot * sb.inode_size;
+            let raw_inode = &table_buf[off..off + sb.inode_size];
+            let mode = u16::from_le_bytes([raw_inode[0], raw_inode[1]]);
+            if (mode & 0xF000) == 0x4000 && seen_dir_inums.insert(inum) {
+                ctx.known_dir_inums.insert(inum);
+                dir_inodes.push((inum, raw_inode.to_vec()));
+                if dir_inodes.len() >= MAX_DIR_INODES_WALKED {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Ensure root inode 2 is checked even if group scan hit a budget boundary.
+    if !seen_dir_inums.contains(&2)
+        && let Ok(Some(root_inode)) = read_inode(reader, sb, 2)
+    {
+        let mode = u16::from_le_bytes([root_inode[0], root_inode[1]]);
+        if (mode & 0xF000) == 0x4000 {
+            seen_dir_inums.insert(2);
+            dir_inodes.push((2, root_inode));
+        }
+    }
+
+    // 2. Walk every discovered directory inode (supporting both linear and HTree blocks).
+    for (dir_inum, raw_inode) in &dir_inodes {
+        if cancel.is_cancelled() {
+            break;
+        }
+        walk_directory_inode(reader, sb, *dir_inum, raw_inode, max_inodes, &mut ctx);
+    }
+
+    ctx
+}
+
+fn walk_directory_inode(
+    reader: &dyn ReadAt,
+    sb: &ExtSuperblock,
+    dir_inum: u32,
+    raw_inode: &[u8],
+    max_inodes: u64,
+    ctx: &mut ExtDirTreeContext,
+) {
+    if raw_inode.len() < 100 {
+        return;
+    }
+    let extents = extract_inode_extents(reader, sb, raw_inode);
+    if extents.is_empty() {
+        return;
+    }
+
+    let bs = usize::try_from(sb.block_size).unwrap_or(4096);
+    // Flatten extents into logical block -> physical block offset mapping (bounded).
+    let mut logical_blocks: Vec<u64> = Vec::new();
+    for ext in &extents {
+        if ext.is_sparse() {
+            let count = (ext.length / sb.block_size.max(1)).min(MAX_DIR_BLOCKS_PER_DIR as u64);
+            for _ in 0..count {
+                if logical_blocks.len() >= MAX_DIR_BLOCKS_PER_DIR {
+                    break;
+                }
+                logical_blocks.push(0);
+            }
+            continue;
+        }
+        let start_pblk = ext.offset / sb.block_size.max(1);
+        let blk_count = (ext.length / sb.block_size.max(1)).min(MAX_DIR_BLOCKS_PER_DIR as u64);
+        for i in 0..blk_count {
+            if logical_blocks.len() >= MAX_DIR_BLOCKS_PER_DIR {
+                break;
+            }
+            let pblk = start_pblk.saturating_add(i);
+            if pblk > 0 && pblk < sb.total_blocks {
+                ctx.phys_block_to_dir.entry(pblk).or_insert(dir_inum);
+                logical_blocks.push(pblk);
+            }
+        }
+    }
+
+    if logical_blocks.is_empty() {
+        return;
+    }
+
+    let flags = u32::from_le_bytes([raw_inode[32], raw_inode[33], raw_inode[34], raw_inode[35]]);
+    let is_htree = (flags & EXT4_INDEX_FL) != 0;
+
+    let mut leaf_logical_indices: Vec<usize> = Vec::new();
+    let mut blk_buf = vec![0u8; bs];
+
+    if is_htree && logical_blocks[0] != 0 {
+        let p0 = logical_blocks[0];
+        if reader
+            .read_exact_or_eof(p0.saturating_mul(sb.block_size), &mut blk_buf)
+            .unwrap_or(0)
+            >= 40
+            && looks_like_dx_root(&blk_buf, bs)
+        {
+            collect_htree_leaf_blocks(
+                reader,
+                sb,
+                &logical_blocks,
+                &blk_buf,
+                bs,
+                &mut leaf_logical_indices,
+            );
+        }
+    }
+
+    if leaf_logical_indices.is_empty() {
+        // Linear directory (or fallback if HTree root was damaged/empty).
+        for idx in 0..logical_blocks.len() {
+            leaf_logical_indices.push(idx);
+        }
+    }
+
+    let mut seen_leaf = HashSet::new();
+    for l_idx in leaf_logical_indices {
+        if !seen_leaf.insert(l_idx) {
+            continue;
+        }
+        let Some(&pblk) = logical_blocks.get(l_idx) else {
+            continue;
+        };
+        if pblk == 0 {
+            continue;
+        }
+        let got = reader
+            .read_exact_or_eof(pblk.saturating_mul(sb.block_size), &mut blk_buf)
+            .unwrap_or(0);
+        if got < 8 {
+            continue;
+        }
+        parse_ext_dir_block_into_ctx(reader, sb, &blk_buf[..got], Some(dir_inum), max_inodes, ctx);
+    }
+}
+
+fn looks_like_dx_root(blk: &[u8], block_size: usize) -> bool {
+    if blk.len() < 40 {
+        return false;
+    }
+    // fake_dirent dot (12B) + fake_dirent dotdot (rec_len == block_size - 12) + dx_root_info
+    let dot_rec_len = u16::from_le_bytes([blk[4], blk[5]]) as usize;
+    let dotdot_rec_len = u16::from_le_bytes([blk[16], blk[17]]) as usize;
+    let reserved_zero = u32::from_le_bytes([blk[24], blk[25], blk[26], blk[27]]);
+    let info_len = usize::from(blk[29]);
+    let indirect_levels = blk[30];
+    dot_rec_len == 12
+        && dotdot_rec_len == block_size.saturating_sub(12)
+        && reserved_zero == 0
+        && info_len >= 8
+        && indirect_levels <= 3
+        && 24 + info_len + 8 <= blk.len()
+}
+
+fn collect_htree_leaf_blocks(
+    reader: &dyn ReadAt,
+    sb: &ExtSuperblock,
+    logical_blocks: &[u64],
+    dx_root_blk: &[u8],
+    bs: usize,
+    out_leaf_indices: &mut Vec<usize>,
+) {
+    let info_len = usize::from(dx_root_blk[29]);
+    let indirect_levels = dx_root_blk[30];
+    let entries_off = 24 + info_len;
+    let child_blocks = parse_dx_entries(&dx_root_blk[entries_off..]);
+
+    if indirect_levels == 0 {
+        for blk_idx in child_blocks {
+            if let Ok(idx) = usize::try_from(blk_idx)
+                && idx < logical_blocks.len()
+            {
+                out_leaf_indices.push(idx);
+            }
+        }
+        return;
+    }
+
+    let mut frontier: Vec<u32> = child_blocks;
+    let mut visited_nodes = HashSet::new();
+    let mut node_buf = vec![0u8; bs];
+
+    for level in (0..indirect_levels).rev() {
+        let mut next_frontier = Vec::new();
+        for l_blk in frontier {
+            let Ok(l_idx) = usize::try_from(l_blk) else {
+                continue;
+            };
+            if l_idx == 0 || !visited_nodes.insert(l_idx) {
+                continue;
+            }
+            let Some(&pblk) = logical_blocks.get(l_idx) else {
+                continue;
+            };
+            if pblk == 0 {
+                continue;
+            }
+            let got = reader
+                .read_exact_or_eof(pblk.saturating_mul(sb.block_size), &mut node_buf)
+                .unwrap_or(0);
+            if got < 16 {
+                continue;
+            }
+            // dx_node starts with an 8-byte fake_dirent (`inode == 0`, `rec_len == bs`).
+            let entries = parse_dx_entries(&node_buf[8..got]);
+            if level == 0 {
+                for leaf_blk in entries {
+                    if let Ok(idx) = usize::try_from(leaf_blk)
+                        && idx < logical_blocks.len()
+                    {
+                        out_leaf_indices.push(idx);
+                    }
+                }
+            } else {
+                next_frontier.extend(entries);
+            }
+        }
+        frontier = next_frontier;
+        if frontier.is_empty() {
+            break;
+        }
+    }
+}
+
+fn parse_dx_entries(slice: &[u8]) -> Vec<u32> {
+    if slice.len() < 8 {
+        return Vec::new();
+    }
+    let limit = usize::from(u16::from_le_bytes([slice[0], slice[1]]));
+    let count = usize::from(u16::from_le_bytes([slice[2], slice[3]]));
+    let max_slots = slice.len() / 8;
+    let valid_count = count.min(limit.max(count)).min(max_slots);
+    let mut blocks = Vec::with_capacity(valid_count);
+    for i in 0..valid_count {
+        let off = i * 8;
+        let raw_blk = u32::from_le_bytes([
+            slice[off + 4],
+            slice[off + 5],
+            slice[off + 6],
+            slice[off + 7],
+        ]);
+        let blk = raw_blk & 0x0FFF_FFFF;
+        if blk > 0 {
+            blocks.push(blk);
+        }
+    }
+    blocks
+}
+
 fn scan_jbd2_journal(
     reader: &dyn ReadAt,
     sb: &ExtSuperblock,
+    ctx: &mut ExtDirTreeContext,
     next_candidate_id: &mut u64,
     cancel: &CancellationToken,
 ) -> Result<Vec<RecoveryCandidate>, RecoveryError> {
@@ -338,9 +710,9 @@ fn scan_jbd2_journal(
     };
 
     // Map backed-up inode table block numbers -> per-transaction copies `(h_sequence, data)`,
-    // plus directory entries.
+    // plus journaled directory blocks `(fs_blk, data)`.
     let mut inode_table_blocks: BTreeMap<u64, Vec<(u32, Vec<u8>)>> = BTreeMap::new();
-    let mut dir_names: HashMap<u32, String> = HashMap::new();
+    let mut journal_dir_blocks: Vec<(u64, Vec<u8>)> = Vec::new();
     let inode_blocks_per_group =
         (sb.inodes_per_group * sb.inode_size as u64).div_ceil(sb.block_size);
     let mut sorted_inode_tables: Vec<(u64, usize)> = sb
@@ -397,7 +769,10 @@ fn scan_jbd2_journal(
                 (fl, fs_blk_lo)
             };
 
-            let data_blk = &journal_blocks[data_idx * j_bs..(data_idx + 1) * j_bs];
+            let mut data_blk = journal_blocks[data_idx * j_bs..(data_idx + 1) * j_bs].to_vec();
+            if (flags & JBD2_FLAG_ESCAPE) != 0 && data_blk.len() >= 4 {
+                data_blk[0..4].copy_from_slice(&JBD2_MAGIC.to_be_bytes());
+            }
             let is_inode_tbl =
                 find_inode_table_group(&sorted_inode_tables, fs_blk, inode_blocks_per_group)
                     .is_some();
@@ -406,9 +781,9 @@ fn scan_jbd2_journal(
                 inode_table_blocks
                     .entry(fs_blk)
                     .or_default()
-                    .push((h_sequence, data_blk.to_vec()));
+                    .push((h_sequence, data_blk));
             } else {
-                parse_ext_dir_block(data_blk, &mut dir_names);
+                journal_dir_blocks.push((fs_blk, data_blk));
             }
 
             // JBD2_FLAG_SAME_UUID = 0x02 (omits 16-byte UUID); JBD2_FLAG_LAST_TAG = 0x08.
@@ -434,9 +809,91 @@ fn scan_jbd2_journal(
         j_idx = data_idx.max(j_idx + 1);
     }
 
+    let max_inodes = sb
+        .inodes_per_group
+        .saturating_mul(sb.groups.len() as u64)
+        .min(u64::from(u32::MAX));
+    let inodes_per_block = j_bs / sb.inode_size;
+
+    // Inspect journaled inode table snapshots for directory inodes so we can resolve deleted
+    // subdirectory extents & parent links before resolving file paths.
+    for (&blk_num, snapshots) in &inode_table_blocks {
+        let Some(g_idx) =
+            find_inode_table_group(&sorted_inode_tables, blk_num, inode_blocks_per_group)
+        else {
+            continue;
+        };
+        let grp = &sb.groups[g_idx];
+        let rel_blk = blk_num - grp.inode_table;
+        for slot in 0..inodes_per_block {
+            let inum_u64 = (g_idx as u64) * sb.inodes_per_group
+                + rel_blk * (inodes_per_block as u64)
+                + (slot as u64)
+                + 1;
+            let Ok(inum) = u32::try_from(inum_u64) else {
+                continue;
+            };
+            let off = slot * sb.inode_size;
+            for (_, blk_data) in snapshots {
+                let raw_inode = &blk_data[off..off + sb.inode_size];
+                let mode = u16::from_le_bytes([raw_inode[0], raw_inode[1]]);
+                if (mode & 0xF000) == 0x4000 {
+                    ctx.known_dir_inums.insert(inum);
+                    for ext in extract_inode_extents(reader, sb, raw_inode) {
+                        if ext.is_sparse() {
+                            continue;
+                        }
+                        let start_pblk = ext.offset / sb.block_size.max(1);
+                        let count =
+                            (ext.length / sb.block_size.max(1)).min(MAX_DIR_BLOCKS_PER_DIR as u64);
+                        for i in 0..count {
+                            ctx.phys_block_to_dir
+                                .entry(start_pblk.saturating_add(i))
+                                .or_insert(inum);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // Parse all JBD2-journaled directory blocks with parent directory tracking.
+    for (fs_blk, data_blk) in &journal_dir_blocks {
+        let parent_hint = ctx
+            .phys_block_to_dir
+            .get(fs_blk)
+            .copied()
+            .or_else(|| infer_dir_inum_from_dot(data_blk));
+        if !looks_like_dx_root(data_blk, j_bs) {
+            parse_ext_dir_block_into_ctx(reader, sb, data_blk, parent_hint, max_inodes, ctx);
+        }
+    }
+
+    // Build resolved directory path map (`dir_inum -> "<Deleted Root>/..."`).
+    let dir_nodes_snapshot: Vec<DirNodeInput> = {
+        let mut nodes = vec![DirNodeInput {
+            id: 2,
+            parent_id: 2,
+            name: String::new(),
+            is_root: true,
+        }];
+        for (&id, (parent_id, name)) in &ctx.dir_links {
+            if id != 2 {
+                nodes.push(DirNodeInput {
+                    id: u64::from(id),
+                    parent_id: u64::from(*parent_id),
+                    name: name.clone(),
+                    is_root: false,
+                });
+            }
+        }
+        nodes
+    };
+    let dir_paths = resolve_parent_paths(&dir_nodes_snapshot);
+
     // Inspect journaled inode table blocks for deleted regular files whose current live inode is
     // zeroed/unlinked (links_count == 0 or dtime != 0).
-    let inodes_per_block = j_bs / sb.inode_size;
     let mut seen_inodes = HashSet::new();
     let mut candidates = Vec::new();
 
@@ -517,12 +974,21 @@ fn scan_jbd2_journal(
                 }
 
                 seen_inodes.insert(inum);
-                let orig_name = dir_names
-                    .get(&inum)
-                    .cloned()
-                    .unwrap_or_else(|| format!("ext_inode_{inum}.bin"));
+                let (parent_opt, orig_name, has_known_name) = match ctx.entry_names.get(&inum) {
+                    Some((parent_id, name)) => (*parent_id, name.clone(), true),
+                    None => (None, format!("ext_inode_{inum}.bin"), false),
+                };
                 let safe_leaf = portable_name(&orig_name);
                 let (category, ext) = classify_filename(&safe_leaf);
+
+                let virtual_path = match parent_opt {
+                    Some(2) => Some(format!("<Deleted Root>/{safe_leaf}")),
+                    Some(p) => match dir_paths.get(&u64::from(p)) {
+                        Some(parent_path) => Some(format!("{parent_path}/{safe_leaf}")),
+                        None => Some(format!("[Orphaned Files]/{safe_leaf}")),
+                    },
+                    None => Some(format!("[Orphaned Files]/{safe_leaf}")),
+                };
 
                 let mtime_secs = i64::from(u32::from_le_bytes([
                     raw_inode[16],
@@ -542,7 +1008,7 @@ fn scan_jbd2_journal(
                     id,
                     tier: RecoveryTier::FilesystemMetadata,
                     kind: format!("{} Journal Deleted File", sb.kind),
-                    category: if dir_names.contains_key(&inum) {
+                    category: if has_known_name {
                         category
                     } else {
                         MediaCategory::Other
@@ -553,8 +1019,11 @@ fn scan_jbd2_journal(
                         ext
                     },
                     original_name: Some(orig_name),
-                    virtual_path: Some(format!("[Orphaned Files]/{safe_leaf}")),
-                    offset: extents[0].offset,
+                    virtual_path,
+                    offset: extents
+                        .iter()
+                        .find(|e| !e.is_sparse())
+                        .map_or(0, |e| e.offset),
                     extents,
                     size_bytes: file_size,
                     validation: ValidationLevel::Heuristic,
@@ -587,21 +1056,99 @@ fn find_inode_table_group(
     }
 }
 
-fn parse_ext_dir_block(blk: &[u8], out: &mut HashMap<u32, String>) {
+fn infer_dir_inum_from_dot(blk: &[u8]) -> Option<u32> {
+    if blk.len() < 12 {
+        return None;
+    }
+    let inum = u32::from_le_bytes([blk[0], blk[1], blk[2], blk[3]]);
+    let rec_len = u16::from_le_bytes([blk[4], blk[5]]) as usize;
+    let name_len = usize::from(blk[6]);
+    if inum >= 2 && rec_len >= 12 && name_len == 1 && blk.get(8) == Some(&b'.') {
+        Some(inum)
+    } else {
+        None
+    }
+}
+
+fn parse_ext_dir_block_into_ctx(
+    reader: &dyn ReadAt,
+    sb: &ExtSuperblock,
+    blk: &[u8],
+    parent_hint: Option<u32>,
+    max_inodes: u64,
+    ctx: &mut ExtDirTreeContext,
+) {
+    let resolved_parent = parent_hint.or_else(|| infer_dir_inum_from_dot(blk));
     let mut pos = 0usize;
     while pos + 8 <= blk.len() {
         let inum = u32::from_le_bytes([blk[pos], blk[pos + 1], blk[pos + 2], blk[pos + 3]]);
         let rec_len = u16::from_le_bytes([blk[pos + 4], blk[pos + 5]]) as usize;
         let name_len = usize::from(blk[pos + 6]);
+        let file_type = blk[pos + 7];
         if rec_len < 8 || pos + rec_len > blk.len() {
             break;
         }
         if inum != 0 && name_len > 0 && 8 + name_len <= rec_len {
             let name = String::from_utf8_lossy(&blk[pos + 8..pos + 8 + name_len]).into_owned();
             if name != "." && name != ".." {
-                out.entry(inum).or_insert(name);
+                let is_dir = file_type == 2
+                    || ctx.known_dir_inums.contains(&inum)
+                    || (file_type == 0
+                        && read_inode(reader, sb, inum)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|raw| {
+                                (u16::from_le_bytes([raw[0], raw[1]]) & 0xF000) == 0x4000
+                            }));
+                if is_dir && let Some(p_inum) = resolved_parent {
+                    ctx.record_dir_link(inum, p_inum, name.clone());
+                }
+                ctx.record_entry(inum, resolved_parent, name);
             }
         }
+
+        // Inspect slack space inside `rec_len` for recently-unlinked `ext2_dir_entry_2` records
+        // whose `rec_len` was merged into the preceding entry.
+        let min_entry = (8 + name_len).div_ceil(4) * 4;
+        if inum != 0 && min_entry >= 8 && min_entry + 8 < rec_len {
+            let mut slack_pos = pos + min_entry;
+            let entry_end = pos + rec_len;
+            while slack_pos + 8 <= entry_end {
+                let s_inum = u32::from_le_bytes([
+                    blk[slack_pos],
+                    blk[slack_pos + 1],
+                    blk[slack_pos + 2],
+                    blk[slack_pos + 3],
+                ]);
+                let s_rec_len =
+                    u16::from_le_bytes([blk[slack_pos + 4], blk[slack_pos + 5]]) as usize;
+                let s_name_len = usize::from(blk[slack_pos + 6]);
+                let s_file_type = blk[slack_pos + 7];
+                if s_rec_len < 8 || slack_pos + s_rec_len > entry_end {
+                    break;
+                }
+                if s_inum != 0
+                    && u64::from(s_inum) <= max_inodes
+                    && s_name_len > 0
+                    && 8 + s_name_len <= s_rec_len
+                    && let Ok(name_str) =
+                        std::str::from_utf8(&blk[slack_pos + 8..slack_pos + 8 + s_name_len])
+                    && !name_str.contains('\0')
+                    && name_str != "."
+                    && name_str != ".."
+                {
+                    let name = name_str.to_string();
+                    if s_file_type == 2
+                        && let Some(p_inum) = resolved_parent
+                    {
+                        ctx.record_dir_link(s_inum, p_inum, name.clone());
+                    }
+                    ctx.record_entry(s_inum, resolved_parent, name);
+                }
+                slack_pos += s_rec_len;
+            }
+        }
+
         pos += rec_len;
     }
 }
@@ -647,8 +1194,17 @@ pub fn extract_inode_extents(
     // EXT4_EXTENTS_FL = 0x0008_0000 and extent header magic 0xF30A.
     if (flags & 0x0008_0000) != 0 && iblock[0] == 0x0A && iblock[1] == 0xF3 {
         let mut visited = HashSet::new();
+        let mut cursor_blk = 0u64;
         let mut out = Vec::new();
-        parse_extent_tree_node(reader, sb, iblock, 0, &mut visited, &mut out);
+        parse_extent_tree_node(
+            reader,
+            sb,
+            iblock,
+            0,
+            &mut visited,
+            &mut cursor_blk,
+            &mut out,
+        );
         return out;
     }
 
@@ -683,6 +1239,7 @@ fn parse_extent_tree_node(
     node: &[u8],
     depth_guard: u8,
     visited_blocks: &mut HashSet<u64>,
+    cursor_blk: &mut u64,
     out: &mut Vec<Extent>,
 ) {
     if depth_guard > 6
@@ -706,9 +1263,11 @@ fn parse_extent_tree_node(
                 break;
             }
             let e = &node[off..off + 12];
+            let ee_block = u64::from(u32::from_le_bytes([e[0], e[1], e[2], e[3]]));
             let ee_len = u16::from_le_bytes([e[4], e[5]]);
             // Per Linux ext4 EXT_INIT_MAX_LEN: 1..=0x8000 is initialized; > 0x8000 is unwritten.
-            let raw_len = if ee_len <= 0x8000 {
+            let is_unwritten = ee_len > 0x8000;
+            let raw_len = if !is_unwritten {
                 u64::from(ee_len)
             } else {
                 u64::from(ee_len - 0x8000)
@@ -716,11 +1275,21 @@ fn parse_extent_tree_node(
             let hi = u64::from(u16::from_le_bytes([e[6], e[7]]));
             let lo = u64::from(u32::from_le_bytes([e[8], e[9], e[10], e[11]]));
             let pblk = (hi << 32) | lo;
-            if raw_len > 0 && pblk < sb.total_blocks {
-                out.push(Extent {
-                    offset: pblk.saturating_mul(sb.block_size),
-                    length: raw_len.saturating_mul(sb.block_size),
-                });
+            if raw_len > 0 {
+                if ee_block > *cursor_blk {
+                    out.push(Extent::sparse(
+                        (ee_block - *cursor_blk).saturating_mul(sb.block_size),
+                    ));
+                }
+                if is_unwritten || pblk == 0 {
+                    out.push(Extent::sparse(raw_len.saturating_mul(sb.block_size)));
+                } else if pblk < sb.total_blocks {
+                    out.push(Extent {
+                        offset: pblk.saturating_mul(sb.block_size),
+                        length: raw_len.saturating_mul(sb.block_size),
+                    });
+                }
+                *cursor_blk = (*cursor_blk).max(ee_block.saturating_add(raw_len));
             }
         }
     } else {
@@ -750,6 +1319,7 @@ fn parse_extent_tree_node(
                     &child_buf,
                     depth_guard + 1,
                     visited_blocks,
+                    cursor_blk,
                     out,
                 );
             }

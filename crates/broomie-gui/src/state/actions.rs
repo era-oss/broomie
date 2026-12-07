@@ -1,21 +1,29 @@
 use std::path::PathBuf;
 
-use broomie_core::analyzer::{DedupeAction, DiskColorMode};
-use broomie_core::cleaners::RiskLevel;
-use broomie_core::monitor::ReapAction;
-use broomie_core::platform::CloudProvider;
-use broomie_core::recovery::{ConflictPolicy, MediaCategory, ScanMode};
-use broomie_core::{
-    AutoStartMode, DeletionMode, ElevationPreference, Language, OptimizationCategory,
-    OptimizationSeverity, ScanProfile, ThemeKind,
+use broomie_core::analyzer::{
+    BatchUninstallItem, DedupeAction, DiskColorMode, DiskSizeBasis, SmartSelectStrategy,
 };
+use broomie_core::cleaners::RiskLevel;
+use broomie_core::monitor::{ForensicsRemediationAction, ReapAction};
+use broomie_core::platform::CloudProvider;
+use broomie_core::recovery::{
+    ConflictPolicy, MdatStrategy, MediaCategory, ScanMode, VirtualRaidLayout, VirtualRaidLevel,
+};
+use broomie_core::script_emit::ScriptFormat;
+use broomie_core::storage::TriggerRuleRecord;
+use broomie_core::{
+    AutoStartMode, DatasetPackKind, DeletionMode, ElevationPreference, ExplainerKind, Language,
+    OptimizationCategory, OptimizationSeverity, ScanProfile, ThemeKind,
+};
+
+use super::agents::AgentsSubView;
 
 use super::cleaner::{
     AgentStorageSortBy, AiModelSortBy, CargoSweepOption, CleanerCategoryFilter, CleanerSortBy,
     CleanerSubView, CloudSortBy, DevCachesSubView, DevEcosystem, DevGroupBy, DevSortBy,
     DomainFilterMode, DomainSortBy, ExternalSortBy, GitHygieneSortBy, RiskFilter,
 };
-use super::disk::{AgeThresholdFilter, DiskSubView, DupesMode};
+use super::disk::{AgeThresholdFilter, DiskSortBy, DiskSubView, DupesMode, SpaceLensViewMode};
 use super::logs::{GuiLogFilter, GuiLogSessionFilter};
 use super::modals::CommandPaletteAction;
 use super::monitor::ProcessSort;
@@ -25,13 +33,19 @@ use super::recovery::{RecoveryInspectorTarget, RecoverySubTab, RecoveryViewMode}
 use super::tools::{
     AppSortBy, AppsSubView, OptimizeSubView, OrphanSortBy, RemnantConfidenceFilter,
 };
-use super::{GuiListKind, GuiSection, MonitorChartKind, MonitorSubView, SettingsTab, TaskSlot};
+use super::{
+    GuiListKind, GuiSection, GuiUiMode, MonitorChartKind, MonitorSubView, RmaExportFormat,
+    SettingsTab, TaskSlot,
+};
 
-/// Unified action enum dispatched by all 13 views, global overlays, keyboard shortcuts, and tray.
+/// Unified action enum dispatched by all 12 views, global overlays, keyboard shortcuts, and tray.
 #[derive(Debug, Clone)]
 pub enum GuiAction {
     // Navigation & Shell
     Navigate(GuiSection),
+    OpenSettingsTab(SettingsTab),
+    SetUiMode(GuiUiMode),
+    ToggleUiMode,
     RefreshActiveSection,
     CancelActiveSlot,
     SetSearchQuery(String),
@@ -184,6 +198,7 @@ pub enum GuiAction {
     RequestCleanLargeFiles,
     SetDupesMode(DupesMode),
     ScanExactDuplicates,
+    ScanHygiene,
     ToggleExactDuplicate(PathBuf),
     RequestCleanExactDuplicates,
     ToggleHygienePath(PathBuf),
@@ -636,6 +651,348 @@ pub enum GuiAction {
     KeyboardNavBack,
     CommandPaletteMove(i32),
     CommandPaletteActivate,
+
+    // v0.11.0: Space Lens 3.0 Evolutionary Overlay, Media Dupes 2.0, Countdown & WSL Compaction
+    SetSpaceLensViewMode(SpaceLensViewMode),
+    SetDiskSizeBasis(DiskSizeBasis),
+    SetDiskSortBy(DiskSortBy),
+    ToggleDiskSortDir,
+    SetDiskSelectedPath(Option<PathBuf>),
+    ToggleDiskTreemapOtherExpanded,
+    ToggleDiskWideTree,
+    ToggleDiskUnreadableDrawer,
+    ToggleDiskIncludeReadonlyMounts,
+    RefreshMountedVolumes,
+    SelectMountedVolume(PathBuf),
+    SwitchDiskSessionCache(PathBuf),
+    OpenPrivacySettings,
+    RevealAppBundle,
+    MillerMoveColumn(i32),
+    MillerMoveRow(i32),
+    SetDiskExtensionFilter(Option<String>),
+    SetDiskAgeYmFilter(Option<(i32, u8)>),
+    SetDiskMimeGroupFilter(Option<String>),
+    ClearSpaceLensFilters,
+    ExportDiskSnapshotNcdu2 {
+        root: Option<PathBuf>,
+        out_path: Option<PathBuf>,
+    },
+    InspectBtrfsCompsize(Option<PathBuf>),
+    SetCustomDiskHookLabelDraft(String),
+    SetCustomDiskHookTemplateDraft(String),
+    SaveCustomDiskHook,
+    DeleteCustomDiskHook(String),
+    RunCustomDiskHook {
+        hook_id: String,
+        command_template: String,
+        target_path: PathBuf,
+    },
+    SelectMediaSimilars(SmartSelectStrategy),
+    SelectAllMediaNonKeep,
+    ApplyMediaLearningPreference(bool),
+    LoadVisibleMediaThumbnails,
+    TickIrreversibleCountdown,
+    CancelIrreversibleCountdown,
+    FlushIrreversibleCountdownNow,
+    CompactWslVhdx {
+        prune_docker: bool,
+        distros: Vec<String>,
+    },
+
+    // v0.12.0: AI Command Center 2.0, Forensics, Worktree Reflinks & System Helper
+    SetAgentsSubView(AgentsSubView),
+    OpenSupportedAgentsCatalog,
+    CloseSupportedAgentsCatalog,
+    ScanAgentUsage {
+        persist_offsets: bool,
+    },
+    AuditMcpSecurity {
+        probe_live_schemas: bool,
+    },
+    ToggleMcpProbeLive,
+    PinMcpBaseline {
+        server_id: String,
+        approve: bool,
+    },
+    MigrateMcpSecret {
+        config_path: PathBuf,
+        server_name: String,
+        env_var: String,
+        dry_run: bool,
+    },
+    SetSecretCelFilter(Option<String>),
+    ToggleSecretVerifyLive,
+    AuditSecretHygieneAdvanced,
+    SampleMcpFirewall,
+    RefreshAgentFlightSessions,
+    CaptureAgentFlightCheckpoint(u32),
+    RequestRewindAgentFlightSession {
+        session_id: String,
+        harness_id: String,
+        checkpoint_file_count: usize,
+    },
+    DryRunRewindAgentFlightSession {
+        session_id: String,
+    },
+    ToggleAgentFlightRecorderEnabled,
+    ToggleMcpFirewallEnabled,
+    ToggleTerminateOnFlightRewind,
+    ProposeSignedCleanupPlan {
+        profile: ScanProfile,
+        summary: String,
+    },
+    VerifySignedCleanupProposal {
+        uri_or_hash: String,
+    },
+    SetProposalUriDraft(String),
+    RequestApplySignedProposal,
+    DryRunSignedProposal {
+        proposal_hash: String,
+    },
+    BuildCausalForensicsGraph {
+        since_hours: i64,
+    },
+    RequestForensicsRemediate(ForensicsRemediationAction),
+    ToggleDiskReflinkOverlay,
+    RequestDeduplicateWorktreeReflinks {
+        repo_root: Option<PathBuf>,
+    },
+    DryRunDeduplicateWorktreeReflinks {
+        repo_root: Option<PathBuf>,
+    },
+    RefreshHelperStatus,
+    ToggleHelperOptIn,
+    RequestInstallHelperService,
+    RequestUninstallHelperService,
+    DryRunInstallHelperService,
+
+    // v0.13.0: Ambient Tray Popover, 15s Screen Clean, Locksmith, App Aggregation, Triggers, Sleep, ProBalance, Network Time Machine, Winapp2, Explainer, Uninstaller 2.0, Hygiene, PUP, Quarantine Vault & Datasets
+    ToggleTrayPopover,
+    ShowTrayPopover,
+    HideTrayPopover,
+    ToggleTrayPopoverEnabled,
+    ToggleTrayFloatingWidget,
+    StartScreenCleanMode,
+    StopScreenCleanMode {
+        cancelled: bool,
+    },
+    KillProcessPid(u32),
+    SafeRenicePid {
+        pid: u32,
+        nice: i8,
+    },
+    SetMonitorAppsView(bool),
+    ToggleMonitorShowBgServices,
+    SetMonitorPortFilter(String),
+    RefreshAggregatedApps,
+    SetFileLockInspectPath(String),
+    InspectFileLocks(Vec<PathBuf>),
+    ToggleTriggersModal(bool),
+    RefreshTriggerRules,
+    EvaluateTriggersNow,
+    UpsertTriggerRule(Box<TriggerRuleRecord>),
+    DeleteTriggerRule(String),
+    SetTriggerDraftName(String),
+    SetTriggerDraftMetric(broomie_core::monitor::TriggerMetric),
+    SetTriggerDraftComparator(broomie_core::monitor::TriggerComparator),
+    SetTriggerDraftThreshold(String),
+    SetTriggerDraftSustainedSecs(String),
+    SetTriggerDraftCooldownSecs(String),
+    SetTriggerDraftActionKind(broomie_core::monitor::TriggerActionKind),
+    SetTriggerDraftActionTarget(String),
+    SaveTriggerRuleDraft,
+    RequestSleepApp {
+        app_id: String,
+        display_name: String,
+        pids: Vec<u32>,
+        unit_names: Vec<String>,
+    },
+    WakeApp(String),
+    RefreshAppSleepStates,
+    ToggleProBalanceEnabled,
+    SetProBalanceThreshold(f32),
+    SetProBalanceSustainedSecs(u64),
+    SetProBalanceTargetNice(i8),
+    ToggleProBalanceFgPressure,
+    RunProBalancePass {
+        dry_run: bool,
+    },
+    SetNetworkTimeMachineWindow(i64),
+    SetNetworkTimeMachineBucket(Option<usize>),
+    SetNetworkTimeMachineProcessFilter(String),
+    SetNetworkTimeMachineCountryFilter(String),
+    RefreshNetworkTimeMachine,
+    RefreshNetworkAnomalies,
+    ToggleNetworkSilentMode,
+    ExportNetworkPcap {
+        out_path: Option<PathBuf>,
+        max_packets: usize,
+    },
+    InspectNetworkPcap {
+        path: PathBuf,
+        limit: usize,
+    },
+    EmitCleanAuditScript {
+        format: ScriptFormat,
+    },
+    ToggleWinapp2Panel(bool),
+    SetWinapp2IniDraft(String),
+    SetWinapp2Sha256Draft(String),
+    RequestImportWinapp2Ini {
+        source_label: String,
+        ini_content: String,
+        expected_sha256: Option<String>,
+    },
+    ImportWinapp2Ini {
+        source_label: String,
+        ini_content: String,
+        expected_sha256: Option<String>,
+        dry_run: bool,
+    },
+    SetWipeFreeTargetDir(PathBuf),
+    SetWipeFreeMaxMb(u64),
+    ToggleWipeFreeZeroFill,
+    RequestWipeFreeSpace {
+        dry_run: bool,
+    },
+    ExplainEntity {
+        kind: ExplainerKind,
+        identifier: String,
+        detail: Option<String>,
+        use_ai_fallback: bool,
+    },
+    ToggleExplainerAiOptIn,
+    PickWindowTarget,
+    AddToBatchUninstallQueue(Box<BatchUninstallItem>),
+    RemoveFromBatchUninstallQueue(String),
+    ClearBatchUninstallQueue,
+    RequestRunBatchSilentUninstall {
+        dry_run: bool,
+    },
+    SetHygieneScanRoot(PathBuf),
+    ScanFilenameSanitize,
+    RequestApplyFilenameSanitize {
+        dry_run: bool,
+    },
+    ScanCorruptedVideosAndElf,
+    ScanPupThreats,
+    RequestQuarantineFile {
+        path: PathBuf,
+        reason: String,
+        rule_id: String,
+        severity: String,
+    },
+    RefreshQuarantineEntries,
+    RequestRestoreQuarantinedFile {
+        entry_id: String,
+        original_path: PathBuf,
+        dest_override: Option<PathBuf>,
+        size_bytes: u64,
+        dry_run: bool,
+    },
+    RequestPurgeQuarantinedFile {
+        entry_id: String,
+        size_bytes: u64,
+    },
+    VerifyMachineBundle {
+        baseline_path: PathBuf,
+    },
+    RefreshDatasetStatuses,
+    SetDatasetSelectedKind(DatasetPackKind),
+    SetDatasetLocalPathDraft(String),
+    SetDatasetUrlDraft(String),
+    SetDatasetSha256Draft(String),
+    InstallSelectedDatasetPack,
+
+    // v0.14.0 Recovery Stage A: ddrescue domain mapfile, fill-mode, bad-sector impact & thermal pause
+    ToggleDdrescueDomainMapfile,
+    SetDdrescueDomainMapfilePath(Option<PathBuf>),
+    ToggleDdrescueAllocatedDomainFromFs,
+    GenerateDdrescueDomainMapfile,
+    SetDdrescueFillModeMarker(String),
+    RequestApplyDdrescueFillMode {
+        dry_run: bool,
+    },
+    AnalyzeDdrescueBadSectorImpact,
+    SetDdrescueThermalPauseCelsius(Option<i32>),
+    SetDdrescueThermalResumeCelsius(Option<i32>),
+
+    // v0.14.0 Emergency Pre-Failure Evacuation Wizard
+    ToggleEvacuationWizard(bool),
+    SetEvacuationDestDir(Option<PathBuf>),
+    ToggleEvacuationItem(usize),
+    ToggleEvacuationDiskImageFallback,
+    PlanEmergencyEvacuation,
+    RequestExecuteEmergencyEvacuation {
+        dry_run: bool,
+    },
+
+    // v0.14.0 Recovery Stage B/C: Streaming Untrunc, ACR, MACB, Keywords, NSRL, Rules, Unlock & RAID
+    SetMp4MdatStrategy(MdatStrategy),
+    RunMp4RepairStreaming {
+        dry_run: bool,
+    },
+    SetAcrOutputDir(Option<PathBuf>),
+    ToggleAcrIncludeLrvProxy,
+    StitchCameraVideoAcr {
+        dry_run: bool,
+    },
+    SetMacbClusterWindowSecs(i64),
+    BuildRecoveryMacbTimeline,
+    ExportMacbTimelineCsv(PathBuf),
+    SetKeywordSearchQuery(String),
+    ToggleKeywordSearchRegex,
+    ToggleKeywordSearchFreeMap,
+    SearchUnallocatedKeywords,
+    ToggleNsrlSkipKnownGood,
+    ReloadExternalCarvingRules,
+    SetUnlockPassphraseDraft(String),
+    ToggleUnlockUseRecoveryKey,
+    UnlockEncryptedVolume,
+    CloseUnlockedVolume,
+    SetRaidLevel(VirtualRaidLevel),
+    SetRaidLayout(VirtualRaidLayout),
+    SetRaidChunkSizeBytes(u64),
+    SetRaidMemberNewDraft(String),
+    AddRaidMemberPath(Option<PathBuf>),
+    ToggleRaidMemberMissingSlot(usize),
+    RemoveRaidMemberSlot(usize),
+    ScanVirtualRaid {
+        run_scan: bool,
+    },
+
+    // v0.14.0 Snapper Diff & Rollback
+    SetSnapperConfigName(String),
+    SetSnapperPreIdDraft(String),
+    SetSnapperPostIdDraft(String),
+    DiffSnapperSnapshots,
+    RequestRollbackSnapperSnapshot {
+        config_name: String,
+        snapshot_id: u64,
+        dry_run: bool,
+    },
+
+    // v0.14.0 Disk, SMART Story/Benchmark, RMA, SSH Remote, ECMP & Prometheus
+    SetRemoteSshUri(String),
+    ScanRemoteDiskSsh,
+    ProbeSmartStoryAndBenchmark {
+        run_benchmark: bool,
+        benchmark_dir: Option<PathBuf>,
+    },
+    SetRmaExportFormat(RmaExportFormat),
+    ExportRmaDiagnosticBundle {
+        out_path: PathBuf,
+    },
+    SetEcmpTargetHost(String),
+    RunEcmpTraceroute,
+    SetPrometheusBindDraft(String),
+    ApplyPrometheusBindSetting,
+    RenderPrometheusMetrics,
+    SetRemoteUpgradeHostsDraft(String),
+    PlanRemoteUpgrade,
+    ApplyRemoteUpgrade {
+        dry_run: bool,
+    },
 }
 
 /// Target slot for a native folder-picker dialog.
@@ -648,6 +1005,11 @@ pub enum FolderPickTarget {
     RecoveryTrashDest,
     RecoverySnapshotDest,
     RecoveryExportDest,
+    HygieneRoot,
+    WipeFreeDir,
+    RecoveryAcrOutputDir,
+    EmergencyEvacuationDest,
+    SsdBenchmarkDir,
 }
 
 /// Target slot for a native file-picker dialog.
@@ -661,6 +1023,15 @@ pub enum FilePickTarget {
     Mp4BrokenFile,
     Mp4ReferenceFile,
     CleanerMlXmlFile,
+    Winapp2IniFile,
+    DatasetLocalPackFile,
+    NetworkPcapInspectFile,
+    MachineBundleVerifyFile,
+    RecoveryDomainMapfile,
+    ExternalCarvingRulesToml,
+    VirtualRaidMemberFile,
+    RmaBundleSaveFile,
+    MacbCsvSaveFile,
 }
 
 /// Risk level filter alias for clean type exports.

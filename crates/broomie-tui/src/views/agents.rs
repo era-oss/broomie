@@ -1,5 +1,6 @@
-use broomie_core::monitor::{AgentNode, AgentState};
-use broomie_core::{Language, resolve_supported_coding_agents};
+use broomie_core::analyzer::{McpBaselineStatus, McpFindingCategory, McpSecuritySeverity};
+use broomie_core::monitor::{AgentNode, AgentState, McpAlertSeverity, McpViolationKind};
+use broomie_core::{Language, ProposalVerifyStatus, resolve_supported_coding_agents};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -7,41 +8,141 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, Paragraph, Wrap};
 use tui_tree_widget::{Tree, TreeItem};
 
-use crate::app::{AppState, FocusPane, agent_node_or_descendant_matches};
+use crate::app::{AgentsSubView, AppState, FocusPane, agent_node_or_descendant_matches};
 use crate::components::widgets::{
     agent_state_badge, format_agent_role_label, format_bytes, format_compact_bytes,
     format_pids_label, format_ports_label, glyphs, render_inline_search_bar,
-    render_scrollable_paragraph,
+    render_scrollable_paragraph, render_subview_strip,
 };
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_fmt, tr_pick};
 use crate::theme::ThemePalette;
 
-/// Renders `[6] Agents`: Coding Agent Harness tree + MCP/Browser/LSP children,
-/// inline `/search`, responsive Inspector with anomaly callouts and state-scoped `[x]`/`[X]`/`[z]`/`[R]` hints.
+/// Renders `[8] Agents`: Command Center 2.0 (`Live Tree`, `Usage & Cost`, `MCP Security`,
+/// `Flight & Firewall`, `Proposals`, `Junk Radar`), plus toggleable `[g]` Supported Agents (40+) overlay.
 pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     if area.width < 4 || area.height < 4 {
         state.list_body_area = Rect::default();
         return;
     }
 
-    let show_split_inspector = state.last_layout_tier.shows_inspector();
-    if !show_split_inspector {
-        if state.focus_pane == FocusPane::Inspector {
-            state.list_body_area = Rect::default();
-            render_inspector_pane(frame, area, state, true);
+    let body_area = if state.agents_subview == AgentsSubView::JunkRadar || area.height >= 8 {
+        let palette = state.palette();
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(3)])
+            .split(area);
+        let sub_labels = [
+            tr(state.language, "agents.tab_live_tree"),
+            tr(state.language, "agents.tab_usage_cost"),
+            tr(state.language, "agents.tab_mcp_security"),
+            tr(state.language, "agents.tab_flight_recorder"),
+            tr(state.language, "agents.tab_proposals"),
+            tr(state.language, "tab.junk_radar"),
+        ];
+        let active_idx = match state.agents_subview {
+            AgentsSubView::Agents => 0,
+            AgentsSubView::UsageCost => 1,
+            AgentsSubView::McpSecurity => 2,
+            AgentsSubView::FlightRecorder => 3,
+            AgentsSubView::Proposals => 4,
+            AgentsSubView::JunkRadar => 5,
+        };
+        let right_badge = if state.agents_subview != AgentsSubView::JunkRadar {
+            let lbl = if state.agents_catalog_open {
+                format!(
+                    " [g] {} ",
+                    tr(state.language, "agents.supported_catalog_close")
+                )
+            } else {
+                format!(
+                    " [g] {} ",
+                    tr(state.language, "agents.supported_catalog_btn")
+                )
+            };
+            Some(Span::styled(
+                lbl,
+                if state.agents_catalog_open {
+                    palette.pill_accent_style()
+                } else {
+                    palette.elevated_surface_style()
+                },
+            ))
         } else {
-            render_tree_pane(frame, area, state);
-        }
+            None
+        };
+        let mut subview_areas = std::mem::take(&mut state.subview_bar_areas);
+        render_subview_strip(
+            frame,
+            rows[0],
+            &sub_labels,
+            active_idx,
+            right_badge,
+            &palette,
+            &mut subview_areas,
+        );
+        state.subview_bar_areas = subview_areas;
+        rows[1]
+    } else {
+        area
+    };
+
+    if state.agents_subview == AgentsSubView::JunkRadar {
+        crate::views::junk_radar::render(frame, body_area, state);
         return;
     }
 
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
-        .split(area);
+    let show_split_inspector = state.last_layout_tier.shows_inspector();
+    if state.agents_catalog_open {
+        if !show_split_inspector {
+            if state.focus_pane == FocusPane::Inspector {
+                state.list_body_area = Rect::default();
+                render_inspector_pane(frame, body_area, state, true);
+            } else {
+                render_catalog_pane(frame, body_area, state);
+            }
+            return;
+        }
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+            .split(body_area);
+        render_catalog_pane(frame, cols[0], state);
+        render_inspector_pane(frame, cols[1], state, false);
+        return;
+    }
 
-    render_tree_pane(frame, cols[0], state);
-    render_inspector_pane(frame, cols[1], state, false);
+    match state.agents_subview {
+        AgentsSubView::Agents => {
+            if !show_split_inspector {
+                if state.focus_pane == FocusPane::Inspector {
+                    state.list_body_area = Rect::default();
+                    render_inspector_pane(frame, body_area, state, true);
+                } else {
+                    render_tree_pane(frame, body_area, state);
+                }
+                return;
+            }
+
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+                .split(body_area);
+
+            render_tree_pane(frame, cols[0], state);
+            render_inspector_pane(frame, cols[1], state, false);
+        }
+        AgentsSubView::UsageCost => {
+            render_usage_cost(frame, body_area, state, show_split_inspector)
+        }
+        AgentsSubView::McpSecurity => {
+            render_mcp_security(frame, body_area, state, show_split_inspector)
+        }
+        AgentsSubView::FlightRecorder => {
+            render_flight_recorder(frame, body_area, state, show_split_inspector)
+        }
+        AgentsSubView::Proposals => render_proposals(frame, body_area, state, show_split_inspector),
+        AgentsSubView::JunkRadar => {}
+    }
 }
 
 fn render_tree_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -56,13 +157,12 @@ fn render_tree_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         return;
     }
 
-    let total_lbl = match state.language {
-        Language::En => "total",
-        Language::Vi => "tổng",
-    };
+    let total_lbl = tr_pick(state.language, "total", "tổng");
+    let catalog_lbl = tr_pick(state.language, "Catalog", "Danh mục");
+    let dry_reap_lbl = tr_pick(state.language, "Dry-Reap", "Dọn thử");
     let title = if let Some(snap) = &state.agents {
         format!(
-            " {} ({} {total_lbl} · A:{} Z:{} O:{} R:{}) [g] Catalog [D] Dry-Reap ",
+            " {} ({} {total_lbl} · A:{} Z:{} O:{} R:{}) [g] {catalog_lbl} [D] {dry_reap_lbl} ",
             tr(state.language, "agents.title"),
             snap.total_agents,
             snap.active_count,
@@ -71,7 +171,7 @@ fn render_tree_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             snap.runaway_count
         )
     } else {
-        format!(" {} [g] Catalog ", tr(state.language, "agents.title"))
+        format!(" {} [g] {catalog_lbl} ", tr(state.language, "agents.title"))
     };
 
     let border_style = if state.focus_pane == FocusPane::Master {
@@ -302,28 +402,33 @@ fn render_inspector_pane(
                 .iter()
                 .map(|c| tr(state.language, c.i18n_key()))
                 .collect();
-            let hint = match state.language {
-                broomie_core::Language::En => entry.agent.hint_en.as_str(),
-                broomie_core::Language::Vi => entry.agent.hint_vi.as_str(),
-            };
-            let stats_line = match state.language {
-                broomie_core::Language::En => format!(
+            let hint = tr_pick(
+                state.language,
+                entry.agent.hint_en.as_str(),
+                entry.agent.hint_vi.as_str(),
+            );
+            let stats_line = tr_pick(
+                state.language,
+                &format!(
                     "Running: {} · Storage entries: {} ({})",
                     entry.running_process_count,
                     entry.detected_storage_count,
                     format_bytes(entry.detected_storage_bytes)
                 ),
-                broomie_core::Language::Vi => format!(
+                &format!(
                     "Đang chạy: {} · Mục lưu trữ: {} ({})",
                     entry.running_process_count,
                     entry.detected_storage_count,
                     format_bytes(entry.detected_storage_bytes)
                 ),
-            };
-            let caps_line = match state.language {
-                broomie_core::Language::En => format!("Capabilities: {}", caps.join(", ")),
-                broomie_core::Language::Vi => format!("Khả năng: {}", caps.join(", ")),
-            };
+            )
+            .to_string();
+            let caps_line = tr_pick(
+                state.language,
+                &format!("Capabilities: {}", caps.join(", ")),
+                &format!("Khả năng: {}", caps.join(", ")),
+            )
+            .to_string();
             lines.extend([
                 Line::from(Span::styled(
                     entry.agent.display_name.to_string(),
@@ -338,10 +443,11 @@ fn render_inspector_pane(
                 Line::from(hint.to_string()),
             ]);
         } else {
-            let empty_msg = match state.language {
-                broomie_core::Language::En => "No matching coding agents.",
-                broomie_core::Language::Vi => "Không có coding agent phù hợp.",
-            };
+            let empty_msg = tr_pick(
+                state.language,
+                "No matching coding agents.",
+                "Không có coding agent phù hợp.",
+            );
             lines.push(Line::from(Span::styled(empty_msg, palette.muted_style())));
         }
         let max_scroll = render_scrollable_paragraph(
@@ -372,21 +478,24 @@ fn render_inspector_pane(
         // Anomaly callout banner + state-scoped action hints
         match node.state {
             AgentState::TrueZombie => {
-                let msg = match state.language {
-                    Language::En => format!(
+                let msg = tr_pick(
+                    state.language,
+                    &format!(
                         " {} TrueZombie — defunct child awaiting parent reap ",
                         g.error
                     ),
-                    Language::Vi => format!(
+                    &format!(
                         " {} TrueZombie — tiến trình chết chờ tiến trình cha thu hồi ",
                         g.error
                     ),
-                };
+                )
+                .to_string();
                 lines.push(Line::from(Span::styled(msg, palette.pill_danger_style())));
-                let hint_z = match state.language {
-                    Language::En => "[z] Reap Parent  [x] Graceful Kill  [X] Force Tree",
-                    Language::Vi => "[z] Thu hồi tiến trình cha  [x] Dừng êm  [X] Buộc dừng cây",
-                };
+                let hint_z = tr_pick(
+                    state.language,
+                    "[z] Reap Parent  [x] Graceful Kill  [X] Force Tree",
+                    "[z] Thu hồi tiến trình cha  [x] Dừng êm  [X] Buộc dừng cây",
+                );
                 lines.push(Line::from(Span::styled(
                     hint_z,
                     Style::default()
@@ -396,17 +505,18 @@ fn render_inspector_pane(
                 lines.push(Line::from(""));
             }
             AgentState::OrphanedHelper => {
-                let msg = match state.language {
-                    Language::En => format!(" {} OrphanedHelper — parent process exited ", g.warn),
-                    Language::Vi => {
-                        format!(" {} Tiến trình mồ côi — tiến trình cha đã thoát ", g.warn)
-                    }
-                };
+                let msg = tr_pick(
+                    state.language,
+                    &format!(" {} OrphanedHelper — parent process exited ", g.warn),
+                    &format!(" {} Tiến trình mồ côi — tiến trình cha đã thoát ", g.warn),
+                )
+                .to_string();
                 lines.push(Line::from(Span::styled(msg, palette.pill_warning_style())));
-                let hint_o = match state.language {
-                    Language::En => "[x] Graceful Kill  [X] Force Tree  [R] Reap All Orphans",
-                    Language::Vi => "[x] Dừng êm  [X] Buộc dừng cây  [R] Dọn toàn bộ mồ côi",
-                };
+                let hint_o = tr_pick(
+                    state.language,
+                    "[x] Graceful Kill  [X] Force Tree  [R] Reap All Orphans",
+                    "[x] Dừng êm  [X] Buộc dừng cây  [R] Dọn toàn bộ mồ côi",
+                );
                 lines.push(Line::from(Span::styled(
                     hint_o,
                     Style::default()
@@ -416,17 +526,18 @@ fn render_inspector_pane(
                 lines.push(Line::from(""));
             }
             AgentState::Runaway => {
-                let msg = match state.language {
-                    Language::En => {
-                        format!(" {} Runaway — exceeded CPU/RAM safety threshold ", g.error)
-                    }
-                    Language::Vi => format!(" {} Quá tải — vượt ngưỡng CPU/RAM an toàn ", g.error),
-                };
+                let msg = tr_pick(
+                    state.language,
+                    &format!(" {} Runaway — exceeded CPU/RAM safety threshold ", g.error),
+                    &format!(" {} Quá tải — vượt ngưỡng CPU/RAM an toàn ", g.error),
+                )
+                .to_string();
                 lines.push(Line::from(Span::styled(msg, palette.pill_danger_style())));
-                let hint_r = match state.language {
-                    Language::En => "[x] Graceful Kill  [X] Force Tree  [R] Reap All Orphans",
-                    Language::Vi => "[x] Dừng êm  [X] Buộc dừng cây  [R] Dọn toàn bộ mồ côi",
-                };
+                let hint_r = tr_pick(
+                    state.language,
+                    "[x] Graceful Kill  [X] Force Tree  [R] Reap All Orphans",
+                    "[x] Dừng êm  [X] Buộc dừng cây  [R] Dọn toàn bộ mồ côi",
+                );
                 lines.push(Line::from(Span::styled(
                     hint_r,
                     Style::default()
@@ -436,50 +547,38 @@ fn render_inspector_pane(
                 lines.push(Line::from(""));
             }
             AgentState::Active => {
-                let msg = match state.language {
-                    Language::En => format!("{} Active — healthy agent process", g.active),
-                    Language::Vi => {
-                        format!("{} Đang chạy — tiến trình hoạt động bình thường", g.active)
-                    }
-                };
+                let msg = tr_pick(
+                    state.language,
+                    &format!("{} Active — healthy agent process", g.active),
+                    &format!("{} Đang chạy — tiến trình hoạt động bình thường", g.active),
+                )
+                .to_string();
                 lines.push(Line::from(Span::styled(
                     msg,
                     Style::default()
                         .fg(palette.success)
                         .add_modifier(Modifier::BOLD),
                 )));
-                let hint_a = match state.language {
-                    Language::En => "[x] Graceful Kill  [X] Force Tree",
-                    Language::Vi => "[x] Dừng êm  [X] Buộc dừng cây",
-                };
+                let hint_a = tr_pick(
+                    state.language,
+                    "[x] Graceful Kill  [X] Force Tree",
+                    "[x] Dừng êm  [X] Buộc dừng cây",
+                );
                 lines.push(Line::from(Span::styled(hint_a, palette.muted_style())));
                 lines.push(Line::from(""));
             }
         }
 
-        let (lbl_harness, lbl_proc, lbl_state, lbl_reason, lbl_ports, lbl_res, age_lbl, wt_lbl) =
-            match state.language {
-                Language::En => (
-                    "Harness:    ",
-                    "Process:    ",
-                    "State:      ",
-                    "Reason:     ",
-                    "Ports:      ",
-                    "Resources:  ",
-                    "age",
-                    " (worktree)",
-                ),
-                Language::Vi => (
-                    "Công cụ:    ",
-                    "Tiến trình: ",
-                    "Trạng thái: ",
-                    "Lý do:      ",
-                    "Cổng mạng:  ",
-                    "Tài nguyên: ",
-                    "tuổi",
-                    " (worktree)",
-                ),
-            };
+        let (lbl_harness, lbl_proc, lbl_state, lbl_reason, lbl_ports, lbl_res, age_lbl, wt_lbl) = (
+            tr_pick(state.language, "Harness:    ", "Công cụ:    "),
+            tr_pick(state.language, "Process:    ", "Tiến trình: "),
+            tr_pick(state.language, "State:      ", "Trạng thái: "),
+            tr_pick(state.language, "Reason:     ", "Lý do:      "),
+            tr_pick(state.language, "Ports:      ", "Cổng mạng:  "),
+            tr_pick(state.language, "Resources:  ", "Tài nguyên: "),
+            tr_pick(state.language, "age", "tuổi"),
+            " (worktree)",
+        );
         lines.extend([
             Line::from(vec![
                 Span::styled(lbl_harness, palette.muted_style()),
@@ -502,7 +601,7 @@ fn render_inspector_pane(
             ]),
             Line::from(vec![
                 Span::styled(lbl_state, palette.muted_style()),
-                agent_state_badge(node.state, &palette),
+                agent_state_badge(node.state, state.language, &palette),
             ]),
             Line::from(vec![
                 Span::styled(lbl_reason, palette.muted_style()),
@@ -574,20 +673,22 @@ fn render_inspector_pane(
 
         if let Some(report) = &state.last_reap_report {
             lines.push(Line::from(""));
-            let reap_msg = match state.language {
-                Language::En => format!(
+            let reap_msg = tr_pick(
+                state.language,
+                &format!(
                     "Last Reap: attempted {}, reaped {}, protected {}",
                     format_pids_label(&report.attempted_pids),
                     format_pids_label(&report.reaped_pids),
                     format_pids_label(&report.skipped_protected_pids),
                 ),
-                Language::Vi => format!(
+                &format!(
                     "Thu hồi gần nhất: đã thử {}, thu hồi {}, được bảo vệ {}",
                     format_pids_label(&report.attempted_pids),
                     format_pids_label(&report.reaped_pids),
                     format_pids_label(&report.skipped_protected_pids),
                 ),
-            };
+            )
+            .to_string();
             lines.push(Line::from(Span::styled(
                 reap_msg,
                 Style::default().fg(palette.info),
@@ -631,7 +732,7 @@ fn build_agent_tree_items<'a>(
         };
         let role_label = format_agent_role_label(node.role, lang);
         let line = Line::from(vec![
-            agent_state_badge(node.state, palette),
+            agent_state_badge(node.state, lang, palette),
             Span::raw(" "),
             Span::styled(format!("{} ", node.name), Style::default().fg(palette.fg)),
             Span::styled(
@@ -659,6 +760,7 @@ fn render_catalog_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
     let palette = state.palette();
     let searching = state.search_active || !state.search_input.value().is_empty();
     let entries = state.filtered_agent_catalog();
+    let total_supported = state.supported_agent_catalog_total();
     let row_count = entries.len();
     let border_style = if state.focus_pane == FocusPane::Master {
         palette.focused_border_style()
@@ -666,8 +768,9 @@ fn render_catalog_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
         palette.border_style()
     };
     let title = format!(
-        " {} ({row_count}/41) · [g] Live Tree ",
-        tr(state.language, "agents.supported.title")
+        " {} ({row_count}/{total_supported}) · [g] {} ",
+        tr(state.language, "agents.supported_catalog_title"),
+        tr(state.language, "agents.supported_catalog_close"),
     );
     let block = Block::default()
         .borders(Borders::ALL)
@@ -692,7 +795,7 @@ fn render_catalog_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
             state.search_input.value(),
             state.search_active,
             row_count,
-            41,
+            total_supported,
             state.icon_set,
             state.language,
             &palette,
@@ -742,4 +845,1160 @@ fn render_catalog_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
         &mut ls,
     );
     state.agents_catalog_list_state = ls;
+}
+
+fn render_usage_cost(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    show_split_inspector: bool,
+) {
+    if !show_split_inspector {
+        if state.focus_pane == FocusPane::Inspector {
+            state.list_body_area = Rect::default();
+            render_usage_inspector(frame, area, state, true);
+        } else {
+            render_usage_master(frame, area, state);
+        }
+        return;
+    }
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+        .split(area);
+    render_usage_master(frame, cols[0], state);
+    render_usage_inspector(frame, cols[1], state, false);
+}
+
+fn render_usage_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let lang = state.language;
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(lang, "agent_usage.title")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+    let Some(report) = &state.agent_usage else {
+        state.list_body_area = Rect::default();
+        state.agent_usage_list_state.select(None);
+        frame.render_widget(
+            Paragraph::new(format!(
+                "{} ([s] {})",
+                tr(lang, "agent_usage.empty"),
+                tr(lang, "agent_usage.scan_btn")
+            ))
+            .wrap(Wrap { trim: false })
+            .style(palette.muted_style()),
+            inner,
+        );
+        return;
+    };
+
+    let mut summary_lines = vec![
+        Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(lang, "agent_usage.estimated_usd")),
+                palette.muted_style(),
+            ),
+            Span::styled(
+                format!("${:.4} ", report.totals.estimated_usd),
+                Style::default()
+                    .fg(palette.success)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("· "),
+            Span::styled(
+                format!("{}: ", tr(lang, "agent_usage.total_tokens")),
+                palette.muted_style(),
+            ),
+            Span::raw(format!("{} ", report.totals.total_tokens)),
+            Span::raw("· "),
+            Span::styled(
+                format!("{}: ", tr(lang, "agent_usage.cache_hit_pct")),
+                palette.muted_style(),
+            ),
+            Span::styled(
+                format!("{:.1}%", report.totals.prompt_cache_hit_ratio_pct),
+                Style::default().fg(palette.info),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(lang, "agent_usage.rolling_window_title")),
+                palette.muted_style(),
+            ),
+            Span::raw(format!(
+                "${:.4} (${:.2}/hr, {:.0} tok/min)",
+                report.rolling_window.window_usd,
+                report.rolling_window.burn_rate_usd_per_hour,
+                report.rolling_window.burn_rate_tokens_per_min
+            )),
+            Span::raw(" · "),
+            Span::styled(
+                if report.mcp_bloat_alerts.is_empty() {
+                    tr(lang, "agent_usage.widget_bloat_none").to_string()
+                } else {
+                    tr_fmt(
+                        lang,
+                        "agent_usage.widget_bloat_alert",
+                        &[("count", &report.mcp_bloat_alerts.len().to_string())],
+                    )
+                },
+                if report.mcp_bloat_alerts.is_empty() {
+                    palette.muted_style()
+                } else {
+                    palette.pill_warning_style()
+                },
+            ),
+        ]),
+    ];
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(1)])
+        .split(inner);
+    summary_lines.push(Line::from(Span::styled(
+        format!("{}:", tr(lang, "agent_usage.by_harness")),
+        palette.title_style(),
+    )));
+    frame.render_widget(Paragraph::new(summary_lines), chunks[0]);
+
+    let rows: Vec<ListItem<'_>> = report
+        .by_harness
+        .iter()
+        .map(|h| {
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    format!("{:<12} ", h.harness_id),
+                    Style::default()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("${:.4} ", h.totals.estimated_usd),
+                    Style::default().fg(palette.success),
+                ),
+                Span::raw(format!(
+                    "· {} tok · {:.1}% cache · {} files",
+                    h.totals.total_tokens, h.totals.prompt_cache_hit_ratio_pct, h.file_count
+                )),
+            ]))
+        })
+        .collect();
+    if rows.is_empty() {
+        state.list_body_area = Rect::default();
+        state.agent_usage_list_state.select(None);
+        return;
+    }
+    state.list_body_area = chunks[1];
+    let selected = state.agent_usage_selected.min(rows.len() - 1);
+    let mut ls = std::mem::take(&mut state.agent_usage_list_state);
+    ls.select(Some(selected));
+    frame.render_stateful_widget(
+        List::new(rows)
+            .highlight_style(palette.highlight_style())
+            .highlight_symbol("▶ "),
+        chunks[1],
+        &mut ls,
+    );
+    state.agent_usage_list_state = ls;
+}
+
+fn render_usage_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    compact_back_hint: bool,
+) {
+    let palette = state.palette();
+    let lang = state.language;
+    let border_style = if state.focus_pane == FocusPane::Inspector {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(lang, "agent_usage.rolling_window_title")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if compact_back_hint {
+        lines.push(Line::from(Span::styled(
+            tr(lang, "cleaner.back_list_hint"),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+    }
+    let Some(report) = &state.agent_usage else {
+        lines.push(Line::from(Span::styled(
+            tr(lang, "agent_usage.empty"),
+            palette.muted_style(),
+        )));
+        let max_scroll =
+            render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+        state.inspector_max_scroll = Some(max_scroll);
+        return;
+    };
+    lines.extend([
+        Line::from(format!(
+            "{}: {} · {}: {}",
+            tr(lang, "agent_usage.input_tokens"),
+            report.totals.input_tokens,
+            tr(lang, "agent_usage.output_tokens"),
+            report.totals.output_tokens,
+        )),
+        Line::from(format!(
+            "{}: {} · {}: {}",
+            tr(lang, "agent_usage.cache_create_tokens"),
+            report.totals.cache_create_tokens,
+            tr(lang, "agent_usage.cache_read_tokens"),
+            report.totals.cache_read_tokens,
+        )),
+        Line::from(format!(
+            "{}: {} · {}: {}",
+            tr(lang, "agent_usage.eta_limit"),
+            report
+                .rolling_window
+                .estimated_minutes_to_limit
+                .map_or_else(|| "—".to_string(), |m| format!("{m} min")),
+            tr(lang, "agent_usage.unpriced_models"),
+            report.unpriced_model_count,
+        )),
+    ]);
+    if !report.by_project.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            tr(lang, "agent_usage.by_project"),
+            palette.title_style(),
+        )));
+        for p in report.by_project.iter().take(6) {
+            lines.push(Line::from(format!(
+                "  {} [{}] — ${:.4} ({} tok)",
+                p.project_path, p.harness_id, p.totals.estimated_usd, p.totals.total_tokens
+            )));
+        }
+    }
+    if !report.by_day.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            tr(lang, "agent_usage.by_day"),
+            palette.title_style(),
+        )));
+        for d in report.by_day.iter().take(5) {
+            lines.push(Line::from(format!(
+                "  {} — ${:.4} ({} tok, {:.1}% cache)",
+                d.day,
+                d.totals.estimated_usd,
+                d.totals.total_tokens,
+                d.totals.prompt_cache_hit_ratio_pct
+            )));
+        }
+    }
+    if !report.mcp_bloat_alerts.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            tr(lang, "agent_usage.mcp_bloat_title"),
+            Style::default()
+                .fg(palette.warning)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for a in report.mcp_bloat_alerts.iter().take(5) {
+            lines.push(Line::from(format!(
+                "  • {} ({}): {}",
+                a.harness_id, a.session_id, a.reason
+            )));
+        }
+    }
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    state.inspector_max_scroll = Some(max_scroll);
+}
+
+fn render_mcp_security(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    show_split_inspector: bool,
+) {
+    if !show_split_inspector {
+        if state.focus_pane == FocusPane::Inspector {
+            state.list_body_area = Rect::default();
+            render_mcp_inspector(frame, area, state, true);
+        } else {
+            render_mcp_master(frame, area, state);
+        }
+        return;
+    }
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+        .split(area);
+    render_mcp_master(frame, cols[0], state);
+    render_mcp_inspector(frame, cols[1], state, false);
+}
+
+fn render_mcp_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let lang = state.language;
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let live_tag = if state.mcp_probe_live_schemas {
+        tr(lang, "tui.agents.on")
+    } else {
+        tr(lang, "tui.agents.off")
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(
+                " {} · [v] {}: {live_tag} ",
+                tr(lang, "mcp_sec.title"),
+                tr(lang, "tui.agents.live_schema"),
+            ),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+    let Some(report) = &state.mcp_security else {
+        state.list_body_area = Rect::default();
+        state.mcp_sec_list_state.select(None);
+        frame.render_widget(
+            Paragraph::new(format!(
+                "{} ([s] {})",
+                tr(lang, "mcp_sec.empty"),
+                tr(lang, "mcp_sec.audit_btn")
+            ))
+            .wrap(Wrap { trim: false })
+            .style(palette.muted_style()),
+            inner,
+        );
+        return;
+    };
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(2), Constraint::Min(1)])
+        .split(inner);
+    let summary = Line::from(vec![
+        Span::styled(
+            tr_fmt(
+                lang,
+                "tui.agents.mcp_summary_crit_high",
+                &[
+                    ("crit", &report.critical_count.to_string()),
+                    ("high", &report.high_count.to_string()),
+                ],
+            ),
+            if report.critical_count > 0 || report.high_count > 0 {
+                palette.pill_danger_style()
+            } else {
+                palette.pill_success_style()
+            },
+        ),
+        Span::raw(tr_fmt(
+            lang,
+            "tui.agents.mcp_summary_rest",
+            &[
+                ("med", &report.medium_count.to_string()),
+                ("low", &report.low_count.to_string()),
+                ("servers", &report.servers.len().to_string()),
+                ("skills", &report.scanned_skill_files.to_string()),
+            ],
+        )),
+    ]);
+    let hint_line = Line::from(Span::styled(
+        format!(
+            "[p] {} · [m] {} · [v] {}",
+            tr(lang, "mcp_sec.pin_approve_btn"),
+            tr(lang, "mcp_sec.keychain_migrate_btn"),
+            tr(lang, "mcp_sec.probe_live_toggle")
+        ),
+        palette.muted_style(),
+    ));
+    frame.render_widget(Paragraph::new(vec![summary, hint_line]), chunks[0]);
+
+    let items: Vec<ListItem<'_>> = if !report.findings.is_empty() {
+        report
+            .findings
+            .iter()
+            .map(|f| {
+                let (sev_lbl, sev_style) = match f.severity {
+                    McpSecuritySeverity::Critical => ("CRIT", palette.pill_danger_style()),
+                    McpSecuritySeverity::High => ("HIGH", palette.pill_warning_style()),
+                    McpSecuritySeverity::Medium => ("MED", Style::default().fg(palette.warning)),
+                    McpSecuritySeverity::Low => ("LOW", palette.muted_style()),
+                };
+                let cat_lbl = match f.category {
+                    McpFindingCategory::RugPullDrift => tr(lang, "mcp_sec.rug_pull_badge"),
+                    McpFindingCategory::UnpinnedDynamicLauncher => {
+                        tr(lang, "mcp_sec.unpinned_launcher_badge")
+                    }
+                    McpFindingCategory::UnicodeSteganography => {
+                        tr(lang, "mcp_sec.unicode_bidi_badge")
+                    }
+                    McpFindingCategory::ToolPoisoning | McpFindingCategory::SkillPoisoning => {
+                        tr(lang, "mcp_sec.prompt_injection_badge")
+                    }
+                    McpFindingCategory::ToxicDataFlowAlert => tr(lang, "mcp_sec.toxic_alert_badge"),
+                    McpFindingCategory::PlaintextSecretInConfig => {
+                        tr(lang, "mcp_sec.keychain_migrate_btn")
+                    }
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!(" {sev_lbl} "), sev_style),
+                    Span::raw(format!(
+                        " [{cat_lbl}] {} — {}",
+                        f.server_name.as_deref().unwrap_or(&f.rule_id),
+                        f.detail
+                    )),
+                ]))
+            })
+            .collect()
+    } else {
+        report
+            .servers
+            .iter()
+            .map(|srv| {
+                let (badge, style) = match srv.baseline_status {
+                    McpBaselineStatus::PinnedMatch => (
+                        tr(lang, "mcp_sec.baseline_pinned"),
+                        palette.pill_success_style(),
+                    ),
+                    McpBaselineStatus::Drifted => (
+                        tr(lang, "mcp_sec.rug_pull_badge"),
+                        palette.pill_danger_style(),
+                    ),
+                    McpBaselineStatus::Unpinned => {
+                        (tr(lang, "mcp_sec.baseline_unpinned"), palette.muted_style())
+                    }
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!(" {badge} "), style),
+                    Span::raw(format!(
+                        " {} ({}) — {} tools",
+                        srv.server_name, srv.harness_source, srv.tools_count
+                    )),
+                ]))
+            })
+            .collect()
+    };
+
+    if items.is_empty() {
+        state.list_body_area = Rect::default();
+        state.mcp_sec_list_state.select(None);
+        return;
+    }
+    state.list_body_area = chunks[1];
+    let selected = state.mcp_sec_selected.min(items.len() - 1);
+    let mut ls = std::mem::take(&mut state.mcp_sec_list_state);
+    ls.select(Some(selected));
+    frame.render_stateful_widget(
+        List::new(items)
+            .highlight_style(palette.highlight_style())
+            .highlight_symbol("▶ "),
+        chunks[1],
+        &mut ls,
+    );
+    state.mcp_sec_list_state = ls;
+}
+
+fn render_mcp_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    compact_back_hint: bool,
+) {
+    let palette = state.palette();
+    let lang = state.language;
+    let border_style = if state.focus_pane == FocusPane::Inspector {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(lang, "mcp_sec.rug_pull_title")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if compact_back_hint {
+        lines.push(Line::from(Span::styled(
+            tr(lang, "cleaner.back_list_hint"),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+    }
+    let Some(report) = &state.mcp_security else {
+        lines.push(Line::from(Span::styled(
+            tr(lang, "mcp_sec.empty"),
+            palette.muted_style(),
+        )));
+        let max_scroll =
+            render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+        state.inspector_max_scroll = Some(max_scroll);
+        return;
+    };
+    if !report.findings.is_empty() {
+        let idx = state
+            .mcp_sec_selected
+            .min(report.findings.len().saturating_sub(1));
+        let f = &report.findings[idx];
+        lines.extend([
+            Line::from(Span::styled(
+                f.detail.clone(),
+                Style::default().add_modifier(Modifier::BOLD),
+            )),
+            Line::from(format!(
+                "{}: {} · {}",
+                tr(lang, "quarantine.rule_label"),
+                f.rule_id,
+                f.path.display()
+            )),
+            Line::from(format!(
+                "{}: {}",
+                tr(lang, "tui.agents.fix_label"),
+                f.remediation
+            )),
+        ]);
+    }
+    if let Some(srv_id) = state.selected_mcp_server_id()
+        && let Some(srv) = report.servers.iter().find(|s| s.server_id == srv_id)
+    {
+        lines.push(Line::from(""));
+        lines.push(Line::from(format!(
+            "{}: {}",
+            tr(lang, "mcp_sec.entrypoint_blake3"),
+            srv.entrypoint_blake3
+        )));
+        lines.push(Line::from(format!(
+            "{}: {}",
+            tr(lang, "mcp_sec.schema_blake3"),
+            srv.schema_blake3.as_deref().unwrap_or("—")
+        )));
+        lines.push(Line::from(format!(
+            "{}: {}",
+            tr(lang, "mcp_sec.lockfile_blake3"),
+            srv.lockfile_blake3.as_deref().unwrap_or("—")
+        )));
+    }
+    if !report.toxic_flows.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            tr(lang, "mcp_sec.toxic_matrix_title"),
+            Style::default()
+                .fg(palette.danger)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for tf in &report.toxic_flows {
+            lines.push(Line::from(format!(
+                "  [{}] {}: {}",
+                tf.profile_scope, tf.attack_chain_summary, tf.remediation
+            )));
+        }
+    }
+    if let Some(mig) = &state.last_mcp_migration {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{}: {} -> {} ({})",
+                mig.server_name, mig.env_var, mig.keychain_service, mig.rewritten_command
+            ),
+            Style::default().fg(palette.success),
+        )));
+        lines.push(Line::from(Span::styled(
+            tr(lang, "mcp_sec.secret_run_note"),
+            palette.muted_style(),
+        )));
+    }
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    state.inspector_max_scroll = Some(max_scroll);
+}
+
+fn render_flight_recorder(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    show_split_inspector: bool,
+) {
+    if !show_split_inspector {
+        if state.focus_pane == FocusPane::Inspector {
+            state.list_body_area = Rect::default();
+            render_flight_inspector(frame, area, state, true);
+        } else {
+            render_flight_master(frame, area, state);
+        }
+        return;
+    }
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+        .split(area);
+    render_flight_master(frame, cols[0], state);
+    render_flight_inspector(frame, cols[1], state, false);
+}
+
+fn render_flight_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let lang = state.language;
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let term_tag = if state.flight_terminate_on_rewind {
+        tr(lang, "tui.agents.on")
+    } else {
+        tr(lang, "tui.agents.off")
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(
+                " {} · [v] {}: {term_tag} ",
+                tr(lang, "flight.title"),
+                tr(lang, "tui.agents.terminate_on_rewind"),
+            ),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(3),
+            Constraint::Length(6),
+        ])
+        .split(inner);
+
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(
+                tr(lang, "flight.recorder_desc"),
+                palette.muted_style(),
+            )),
+            Line::from(Span::styled(
+                format!(
+                    "[p] {} · [R] {} · [f] {} · [x] {}",
+                    tr(lang, "flight.cow_checkpoint_btn"),
+                    tr(lang, "flight.rewind_btn"),
+                    tr(lang, "firewall.sample_btn"),
+                    tr(lang, "firewall.isolate_reap_btn"),
+                ),
+                Style::default().fg(palette.info),
+            )),
+        ]),
+        chunks[0],
+    );
+
+    if state.flight_sessions.is_empty() {
+        state.list_body_area = Rect::default();
+        state.flight_list_state.select(None);
+        frame.render_widget(
+            Paragraph::new(tr(lang, "flight.empty"))
+                .wrap(Wrap { trim: false })
+                .style(palette.muted_style()),
+            chunks[1],
+        );
+    } else {
+        state.list_body_area = chunks[1];
+        let items: Vec<ListItem<'_>> = state
+            .flight_sessions
+            .iter()
+            .map(|s| {
+                let status_lbl = match s.status.as_str() {
+                    "rewound" => tr(lang, "flight.status_rewound"),
+                    "closed" => tr(lang, "flight.status_closed"),
+                    _ => tr(lang, "flight.status_recording"),
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        format!("[{status_lbl}] "),
+                        Style::default().fg(palette.accent),
+                    ),
+                    Span::raw(format!(
+                        "{} (PID {}) · {} files ({}) · ${:.3}",
+                        s.harness_id,
+                        s.pid,
+                        s.checkpoint_file_count,
+                        format_compact_bytes(s.checkpoint_total_bytes),
+                        s.estimated_usd
+                    )),
+                ]))
+            })
+            .collect();
+        let selected = state.flight_selected.min(items.len() - 1);
+        let mut ls = std::mem::take(&mut state.flight_list_state);
+        ls.select(Some(selected));
+        frame.render_stateful_widget(
+            List::new(items)
+                .highlight_style(palette.highlight_style())
+                .highlight_symbol("▶ "),
+            chunks[1],
+            &mut ls,
+        );
+        state.flight_list_state = ls;
+    }
+
+    let fw_title = format!(
+        " {} ({}) ",
+        tr(lang, "firewall.title"),
+        state.mcp_firewall.as_ref().map_or(0, |r| r.alerts.len())
+    );
+    let fw_block = Block::default()
+        .borders(Borders::TOP)
+        .border_style(palette.border_style())
+        .title(Line::from(Span::styled(fw_title, palette.title_style())));
+    let fw_inner = fw_block.inner(chunks[2]);
+    frame.render_widget(fw_block, chunks[2]);
+    if let Some(fw) = &state.mcp_firewall
+        && !fw.alerts.is_empty()
+    {
+        let fw_items: Vec<ListItem<'_>> = fw
+            .alerts
+            .iter()
+            .map(|a| {
+                let sev_style = match a.severity {
+                    McpAlertSeverity::Critical => palette.pill_danger_style(),
+                    McpAlertSeverity::High => palette.pill_warning_style(),
+                    McpAlertSeverity::Medium => Style::default().fg(palette.warning),
+                };
+                let kind_lbl = match a.violation_kind {
+                    McpViolationKind::SensitiveCredentialRead => {
+                        tr(lang, "firewall.cred_read_alert")
+                    }
+                    McpViolationKind::UnexpectedPublicOutboundSocket => {
+                        tr(lang, "firewall.outbound_socket_alert")
+                    }
+                    McpViolationKind::UnexpectedShellSpawn => {
+                        tr(lang, "firewall.shell_spawn_alert")
+                    }
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!(" {} ", tr(lang, "firewall.alert_badge")), sev_style),
+                    Span::raw(format!(
+                        " {} (PID {}) [{kind_lbl}] -> {}",
+                        a.server_name, a.mcp_pid, a.target
+                    )),
+                ]))
+            })
+            .collect();
+        let fw_sel = state.firewall_selected.min(fw_items.len() - 1);
+        let mut fw_ls = std::mem::take(&mut state.firewall_list_state);
+        fw_ls.select(Some(fw_sel));
+        frame.render_stateful_widget(
+            List::new(fw_items)
+                .highlight_style(palette.highlight_style())
+                .highlight_symbol("▶ "),
+            fw_inner,
+            &mut fw_ls,
+        );
+        state.firewall_list_state = fw_ls;
+    } else {
+        frame.render_widget(
+            Paragraph::new(tr(lang, "firewall.empty")).style(palette.muted_style()),
+            fw_inner,
+        );
+    }
+}
+
+fn render_flight_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    compact_back_hint: bool,
+) {
+    let palette = state.palette();
+    let lang = state.language;
+    let border_style = if state.focus_pane == FocusPane::Inspector {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(lang, "flight.blast_radius_title")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if compact_back_hint {
+        lines.push(Line::from(Span::styled(
+            tr(lang, "cleaner.back_list_hint"),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+    }
+    if let Some(sess) = state.flight_sessions.get(
+        state
+            .flight_selected
+            .min(state.flight_sessions.len().saturating_sub(1)),
+    ) {
+        lines.extend([
+            Line::from(Span::styled(
+                format!("{} ({})", sess.session_id, sess.harness_id),
+                Style::default().add_modifier(Modifier::BOLD),
+            )),
+            Line::from(format!(
+                "{}: {} · {}: ${:.4}",
+                tr(lang, "flight.blast_tokens"),
+                sess.total_tokens,
+                tr(lang, "flight.blast_usd"),
+                sess.estimated_usd
+            )),
+            Line::from(format!(
+                "{}: {} · {}: {} · {}: {}",
+                tr(lang, "flight.blast_disk"),
+                format_bytes(sess.disk_written_bytes),
+                tr(lang, "flight.blast_sockets"),
+                sess.outbound_sockets,
+                tr(lang, "flight.blast_files"),
+                sess.files_mutated
+            )),
+            Line::from(format!(
+                "{}: {}",
+                tr(lang, "flight.autonomy_flags_label"),
+                if sess.autonomy_flags.is_empty() {
+                    "—".to_string()
+                } else {
+                    sess.autonomy_flags.join(", ")
+                }
+            )),
+            Line::from(format!(
+                "CWD: {}",
+                sess.cwd
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "—".to_string())
+            )),
+            Line::from(sess.summary.clone()),
+        ]);
+    } else {
+        lines.push(Line::from(Span::styled(
+            tr(lang, "flight.empty"),
+            palette.muted_style(),
+        )));
+    }
+    if let Some(rw) = &state.last_flight_rewind {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            tr_fmt(
+                lang,
+                "flight.rewind_done",
+                &[
+                    ("id", &rw.session_id),
+                    ("restored", &rw.restored_count.to_string()),
+                ],
+            ),
+            Style::default().fg(palette.success),
+        )));
+    }
+    if let Some(fw) = &state.mcp_firewall
+        && let Some(alert) = fw.alerts.get(
+            state
+                .firewall_selected
+                .min(fw.alerts.len().saturating_sub(1)),
+        )
+    {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            tr(lang, "firewall.title"),
+            Style::default()
+                .fg(palette.danger)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(format!(
+            "{} (PID {}) · {}",
+            alert.server_name, alert.mcp_pid, alert.detail
+        )));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{}: {}",
+                tr(lang, "tui.agents.hint_label"),
+                alert.remediation_hint
+            ),
+            palette.muted_style(),
+        )));
+    }
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    state.inspector_max_scroll = Some(max_scroll);
+}
+
+fn render_proposals(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    show_split_inspector: bool,
+) {
+    if !show_split_inspector {
+        if state.focus_pane == FocusPane::Inspector {
+            state.list_body_area = Rect::default();
+            render_proposals_inspector(frame, area, state, true);
+        } else {
+            render_proposals_master(frame, area, state);
+        }
+        return;
+    }
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+        .split(area);
+    render_proposals_master(frame, cols[0], state);
+    render_proposals_inspector(frame, cols[1], state, false);
+}
+
+fn render_proposals_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let lang = state.language;
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(lang, "proposal.title")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(2), Constraint::Min(1)])
+        .split(inner);
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(
+                tr(lang, "proposal.readonly_mcp_hint"),
+                palette.muted_style(),
+            )),
+            Line::from(Span::styled(
+                format!(
+                    "[n] {} · [v] {} · [D] {} · [Enter/p] {}",
+                    tr(lang, "proposal.create_btn"),
+                    tr(lang, "proposal.verify_btn"),
+                    tr(lang, "proposal.dry_run_btn"),
+                    tr(lang, "proposal.approve_apply_btn"),
+                ),
+                Style::default().fg(palette.info),
+            )),
+        ]),
+        chunks[0],
+    );
+
+    if state.signed_proposals.is_empty() {
+        state.list_body_area = Rect::default();
+        state.proposal_list_state.select(None);
+        frame.render_widget(
+            Paragraph::new(tr(lang, "proposal.empty"))
+                .wrap(Wrap { trim: false })
+                .style(palette.muted_style()),
+            chunks[1],
+        );
+        return;
+    }
+    state.list_body_area = chunks[1];
+    let items: Vec<ListItem<'_>> = state
+        .signed_proposals
+        .iter()
+        .map(|p| {
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    format!("[{}] ", p.signature_kind),
+                    Style::default().fg(palette.accent),
+                ),
+                Span::raw(format!(
+                    "{} ({} items, {}) — {}",
+                    p.uri,
+                    p.plan.items.len(),
+                    format_bytes(p.plan.total_bytes),
+                    p.summary
+                )),
+            ]))
+        })
+        .collect();
+    let selected = state.proposal_selected.min(items.len() - 1);
+    let mut ls = std::mem::take(&mut state.proposal_list_state);
+    ls.select(Some(selected));
+    frame.render_stateful_widget(
+        List::new(items)
+            .highlight_style(palette.highlight_style())
+            .highlight_symbol("▶ "),
+        chunks[1],
+        &mut ls,
+    );
+    state.proposal_list_state = ls;
+}
+
+fn render_proposals_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    compact_back_hint: bool,
+) {
+    let palette = state.palette();
+    let lang = state.language;
+    let border_style = if state.focus_pane == FocusPane::Inspector {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(lang, "proposal.uri_label")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if compact_back_hint {
+        lines.push(Line::from(Span::styled(
+            tr(lang, "cleaner.back_list_hint"),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+    }
+    if let Some(p) = state.signed_proposals.get(
+        state
+            .proposal_selected
+            .min(state.signed_proposals.len().saturating_sub(1)),
+    ) {
+        lines.extend([
+            Line::from(Span::styled(
+                p.uri.clone(),
+                Style::default().add_modifier(Modifier::BOLD),
+            )),
+            Line::from(format!(
+                "{}: {} · {}: {}",
+                tr(lang, "proposal.signature_kind"),
+                p.signature_kind,
+                tr(lang, "proposal.source_tool"),
+                p.source_tool
+            )),
+            Line::from(format!(
+                "{}: {} · {} items ({})",
+                tr(lang, "proposal.expires_at"),
+                p.expires_at,
+                p.plan.items.len(),
+                format_bytes(p.plan.total_bytes)
+            )),
+            Line::from(p.summary.clone()),
+        ]);
+    } else {
+        lines.push(Line::from(Span::styled(
+            tr(lang, "proposal.empty"),
+            palette.muted_style(),
+        )));
+    }
+    if let Some(insp) = &state.last_proposal_inspection {
+        lines.push(Line::from(""));
+        let (verdict, style) = match insp.status {
+            ProposalVerifyStatus::Verified => (
+                tr(lang, "proposal.mac_verified"),
+                palette.pill_success_style(),
+            ),
+            ProposalVerifyStatus::UnsignedNoDeviceKey => (
+                tr(lang, "proposal.mac_unverified_readonly"),
+                palette.pill_warning_style(),
+            ),
+            ProposalVerifyStatus::Expired => (
+                tr(lang, "proposal.expired_warning"),
+                palette.pill_warning_style(),
+            ),
+            ProposalVerifyStatus::SignatureMismatch | ProposalVerifyStatus::HashMismatch => (
+                tr(lang, "proposal.tampered_warning"),
+                palette.pill_danger_style(),
+            ),
+        };
+        lines.push(Line::from(Span::styled(format!(" {verdict} "), style)));
+    }
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    state.inspector_max_scroll = Some(max_scroll);
 }

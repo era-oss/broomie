@@ -12,18 +12,25 @@
 //!   `.img` + `.map` pause/resume disk imaging, unused-space signature carving, structural
 //!   container validation, independent-offset preview, and Different-Volume Destination Guard.
 
+pub mod acr_stitcher;
+pub mod aead;
 pub mod carver;
+pub mod crypto_unlock;
 pub mod drives;
+pub mod forensics;
 pub mod fs_meta;
 pub mod io_engine;
 pub mod model;
 pub mod mp4_repair;
+pub mod nsrl;
 pub mod partitions;
 pub mod preview;
+pub mod quarantine;
 pub mod safety;
 pub mod snapshots;
 pub mod trash_undo;
 pub mod vault;
+pub mod virtual_raid;
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -31,33 +38,59 @@ use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 
-pub use carver::{
-    export_candidates, extract_metadata_filename, supported_carving_format_count,
-    supported_carving_formats,
+pub use acr_stitcher::{
+    AcrVideoCodec, ParsedAvcSps, ParsedHevcSps, parse_avc_sps, parse_hevc_sps,
+    stitch_camera_video_acr, stitch_camera_video_acr_from_reader, synthesize_avcc_stsd_payload,
+    synthesize_hvcc_stsd_payload, synthesize_mp4a_stsd_payload,
 };
+pub use aead::{
+    CHACHA20_KEY_LEN, CHACHA20_NONCE_LEN, POLY1305_TAG_LEN, decrypt_chacha20_poly1305,
+    encrypt_chacha20_poly1305, fill_os_csprng,
+};
+pub use carver::{
+    CompiledExternalRule, EMBEDDED_CARVING_RULES_TOML, ExternalCarvingMatcher,
+    MAX_EXTERNAL_HEADER_OFFSET, carve_source, carve_source_from_offset,
+    carve_source_with_external_matcher, export_candidates, extract_metadata_filename,
+    load_external_carving_rules, loaded_external_carving_rule_count, parse_external_carving_rules,
+    supported_carving_format_count, supported_carving_formats,
+};
+pub use crypto_unlock::{UnlockedVolumeReadAt, unlock_encrypted_source_in_ram};
 pub use drives::{
     check_destination, enforce_smart_recovery_gate, evaluate_smartctl_json_status, inspect_source,
     is_raw_block_device_path, list_drives, open_source_readonly, probe_source_smart_status,
     read_sector_hex,
 };
+pub use forensics::{build_macb_timeline, format_mactime_csv, search_unallocated_keywords};
 pub use io_engine::{
     MemorySource, ReadAt, ResilientReader, SliceReadAt, SourceFile, SourceReader,
-    build_bad_sector_heatmap, create_ddrescue_image, create_ddrescue_image_from_reader,
-    create_disk_image, format_gnu_mapfile, parse_gnu_mapfile,
+    analyze_bad_sector_impact, build_bad_sector_heatmap, create_ddrescue_image,
+    create_ddrescue_image_from_reader, create_ddrescue_image_with_thermal, create_disk_image,
+    fill_bad_sectors_in_image, format_gnu_mapfile, generate_domain_mapfile_from_free_map,
+    intersect_domain_mapfile, parse_gnu_mapfile,
 };
 pub use model::*;
 pub use mp4_repair::{
     Mp4AtomInfo, Mp4RepairReport, Mp4TrackTemplate, extract_reference_moov_templates,
-    parse_isobmff_atoms, repair_mp4_bytes, repair_mp4_file, scan_mdat_nalu_samples,
+    parse_isobmff_atoms, repair_mp4_bytes, repair_mp4_file, repair_mp4_streaming,
+    scan_mdat_nalu_samples,
+};
+pub use nsrl::{
+    NSRL_BLOOM_HEADER_LEN, NSRL_BLOOM_MAGIC, NsrlBloomFilter, filter_known_good_candidates,
 };
 pub use partitions::{search_lost_partitions, search_lost_partitions_from_reader};
 pub use preview::preview_candidate;
+pub use quarantine::{
+    BQV_CHUNK_SIZE, BQV_MAGIC, QUARANTINE_CIPHER_SUITE, QuarantineMetadata,
+    QuarantineProtectOutcome, QuarantineRestoreOutcome, QuarantineRestoreRequest,
+    purge_quarantined_file, quarantine_file, restore_quarantined_file,
+};
 pub use safety::{
     lexical_normalize, portable_name, validate_safe_restore_target, write_atomic_noclobber,
 };
 pub use snapshots::{
-    browse_snapshot_dir, discover_snapshots_in_roots, list_snapshots, parse_tmutil_output,
-    parse_vssadmin_output, restore_snapshot_items,
+    browse_snapshot_dir, diff_snapper_snapshots, diff_snapshot_trees_pure,
+    discover_snapshots_in_roots, list_snapshots, parse_snapper_status_output, parse_tmutil_output,
+    parse_vssadmin_output, restore_snapshot_items, rollback_snapper_snapshot,
 };
 pub use trash_undo::{
     DsStorePutBack, MACOS_TRASH_FDA_HINT, correlate_audit_undo_sessions, empty_linux_trash_roots,
@@ -67,8 +100,14 @@ pub use trash_undo::{
     scan_macos_trash_roots, scan_trash_items,
 };
 pub use vault::{
-    VaultConfig, VaultProtectOutcome, VaultPruneSummary, VaultRestoreOutcome, VaultSnapshotItem,
-    try_cow_clone_file, vault_protect_file, vault_prune_entries, vault_restore_entry,
+    VaultConfig, VaultProtectOutcome, VaultProtectWithEvictions, VaultPruneSummary,
+    VaultRestoreOutcome, VaultSnapshotItem, try_cow_clone_file, vault_protect_file,
+    vault_protect_file_with_total, vault_prune_entries, vault_restore_entry,
+};
+pub use virtual_raid::{
+    MDADM_V12_MAGIC, MDADM_V12_OFFSET, MdadmV12Superblock, ShrSliceBand, SynologyShrLayer,
+    SynologyShrMember, VirtualRaidIoCursor, VirtualRaidReader, compute_raid6_pq_into,
+    parse_mdadm_v12_superblock, parse_mdadm_v12_superblock_from_reader,
 };
 
 use drives::detect_encryption_from_header;
@@ -95,6 +134,30 @@ where
 pub fn scan_source_with_smart_override<P, C>(
     config: &RecoveryScanConfig,
     allow_failing_drive: bool,
+    cancel: &CancellationToken,
+    on_progress: P,
+    on_candidate: C,
+) -> Result<RecoveryScanSummary, RecoveryError>
+where
+    P: FnMut(RecoveryScanProgress),
+    C: FnMut(&RecoveryCandidate),
+{
+    scan_source_with_smart_override_from_offset(
+        config,
+        allow_failing_drive,
+        0,
+        cancel,
+        on_progress,
+        on_candidate,
+    )
+}
+
+/// Resumable variant of [`scan_source_with_smart_override`] starting Tier 4 carving from
+/// `start_offset`.
+pub fn scan_source_with_smart_override_from_offset<P, C>(
+    config: &RecoveryScanConfig,
+    allow_failing_drive: bool,
+    start_offset: u64,
     cancel: &CancellationToken,
     on_progress: P,
     on_candidate: C,
@@ -136,10 +199,11 @@ where
         EncryptionStatus::Unencrypted | EncryptionStatus::DmCrypt | EncryptionStatus::Unknown => {}
     }
 
-    scan_source_reader(
+    scan_source_reader_from_offset(
         &source,
         sector_size,
         config,
+        start_offset,
         cancel,
         on_progress,
         on_candidate,
@@ -152,6 +216,31 @@ pub fn scan_source_reader<P, C>(
     reader: &dyn ReadAt,
     sector_size: u32,
     config: &RecoveryScanConfig,
+    cancel: &CancellationToken,
+    on_progress: P,
+    on_candidate: C,
+) -> Result<RecoveryScanSummary, RecoveryError>
+where
+    P: FnMut(RecoveryScanProgress),
+    C: FnMut(&RecoveryCandidate),
+{
+    scan_source_reader_from_offset(
+        reader,
+        sector_size,
+        config,
+        0,
+        cancel,
+        on_progress,
+        on_candidate,
+    )
+}
+
+/// Resumable variant of [`scan_source_reader`] starting Tier 4 carving at `start_offset`.
+pub fn scan_source_reader_from_offset<P, C>(
+    reader: &dyn ReadAt,
+    sector_size: u32,
+    config: &RecoveryScanConfig,
+    start_offset: u64,
     cancel: &CancellationToken,
     mut on_progress: P,
     mut on_candidate: C,
@@ -192,7 +281,13 @@ where
         if cand.offset > 0 {
             existing_offsets.insert(cand.offset);
         }
-        on_candidate(cand);
+        if start_offset == 0 || cand.offset >= start_offset {
+            on_candidate(cand);
+        }
+    }
+
+    if start_offset > 0 {
+        candidates.retain(|c| c.offset >= start_offset);
     }
 
     let mut warnings = meta_scan.warnings;
@@ -218,13 +313,14 @@ where
     let mut carve_config = config.clone();
     carve_config.max_candidates = remaining_cap;
 
-    let carve_out = carver::carve_source(
+    let carve_out = carver::carve_source_from_offset(
         reader,
         sector_size,
         &carve_config,
         meta_scan.free_map.as_ref(),
         &existing_offsets,
         &mut next_id,
+        start_offset,
         cancel,
         &mut on_progress,
         &mut on_candidate,

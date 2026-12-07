@@ -11,7 +11,7 @@ use crate::fs_util::current_unix_uid;
 use crate::fs_util::{
     MIN_TEMP_ENTRY_AGE, ProtectedScanContext, emit_progress, is_excluded,
     is_protected_cleaner_target, is_real_dir, is_temp_entry_aged_at_least, make_item_id,
-    measure_dir_if_safe_for_clean, measure_path, run_blocking_scan,
+    measure_dir_if_safe_for_clean, measure_path, run_blocking_scan, shared_protected_scan_context,
 };
 use crate::system::linux::{
     LinuxTempRootSpec, collect_linux_tmp_candidates_with_roots_and_cancel,
@@ -35,7 +35,7 @@ pub struct CommonCandidate {
 
 /// Collects pure candidate paths for [`CommonSystemCleaner`] from [`StandardPaths`].
 pub fn collect_common_candidates(paths: &StandardPaths) -> Vec<CommonCandidate> {
-    let protected_ctx = ProtectedScanContext::for_paths(paths);
+    let protected_ctx = shared_protected_scan_context(paths);
     collect_common_candidates_inner(
         paths,
         true,
@@ -57,7 +57,7 @@ pub fn collect_common_candidates_for_profile(
     profile: &PlatformProfile,
     paths: &StandardPaths,
 ) -> Vec<CommonCandidate> {
-    let protected_ctx = ProtectedScanContext::for_paths(paths);
+    let protected_ctx = shared_protected_scan_context(paths);
     collect_common_candidates_for_profile_with_cancel(
         profile,
         paths,
@@ -511,7 +511,7 @@ impl CleanerModule for CommonSystemCleaner {
         let cancel_bg = cancel.clone();
 
         let (items, total_files, total_bytes) = run_blocking_scan(move || {
-            let protected_ctx = ProtectedScanContext::for_paths(&paths);
+            let protected_ctx = shared_protected_scan_context(&paths);
             let mut premeasured = HashMap::new();
             let candidates = collect_common_candidates_for_profile_with_cancel(
                 &profile,
@@ -571,10 +571,21 @@ pub fn scan_linux_tmp_items_with_roots(
             notes: Some(cand.notes),
         })
         .collect();
-    let protected_ctx = ProtectedScanContext::for_paths(paths);
+    let protected_ctx = shared_protected_scan_context(paths);
     let (items, _, _) =
         common_candidates_to_clean_items(candidates, &protected_ctx, None, excludes, cancel)?;
     Ok(items)
+}
+
+fn escape_find_path_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | '*' | '?' | '[' | ']') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn common_candidates_to_clean_items(
@@ -753,6 +764,10 @@ fn collect_empty_trash_items(
                     continue;
                 }
 
+                let trash_str = trash_dir.to_string_lossy();
+                let escaped_trash_base = escape_find_path_pattern(trash_str.trim_end_matches('/'));
+                let top_localized_path = format!("{escaped_trash_base}/.localized");
+
                 items.push(CleanItem {
                     id: make_item_id(
                         "system.common",
@@ -774,8 +789,8 @@ fn collect_empty_trash_items(
                             "-mindepth".to_string(),
                             "1".to_string(),
                             "!".to_string(),
-                            "-name".to_string(),
-                            ".localized".to_string(),
+                            "-path".to_string(),
+                            top_localized_path,
                             "-delete".to_string(),
                         ],
                     },
@@ -792,8 +807,153 @@ fn collect_empty_trash_items(
                 });
             }
         }
-        OsKind::Windows { .. } => {}
+        OsKind::Windows { .. } => {
+            if cancel.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
+            if let Some(stats) = query_windows_recycle_bin() {
+                let trash_dir = paths
+                    .trash_dirs
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| PathBuf::from(r"C:\$Recycle.Bin"));
+                if let Some(item) = build_windows_recycle_bin_item(stats, trash_dir, excludes) {
+                    items.push(item);
+                }
+            }
+        }
     }
 
     Ok(items)
+}
+
+/// Measured Recycle Bin size and item count returned by [`parse_recycle_bin_query_result`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecycleBinStats {
+    pub size_bytes: u64,
+    pub item_count: u64,
+}
+
+/// Converts raw `SHQueryRecycleBinW` `(HRESULT, i64Size, i64NumItems)` outputs into
+/// [`RecycleBinStats`], returning `None` on failure (`hr < 0`) or when the bin is empty.
+#[must_use]
+pub fn parse_recycle_bin_query_result(
+    hr: i32,
+    size_bytes: i64,
+    num_items: i64,
+) -> Option<RecycleBinStats> {
+    if hr < 0 {
+        return None;
+    }
+    let size = u64::try_from(size_bytes).unwrap_or(0);
+    let count = u64::try_from(num_items).unwrap_or(0);
+    if size == 0 && count == 0 {
+        return None;
+    }
+    Some(RecycleBinStats {
+        size_bytes: size,
+        item_count: count.max(u64::from(size > 0)),
+    })
+}
+
+/// Builds the [`CleanItem`] representing the Windows Recycle Bin from queried [`RecycleBinStats`].
+#[must_use]
+pub fn build_windows_recycle_bin_item(
+    stats: RecycleBinStats,
+    trash_dir: PathBuf,
+    excludes: &[String],
+) -> Option<CleanItem> {
+    if stats.size_bytes == 0 && stats.item_count == 0 {
+        return None;
+    }
+    if is_excluded(&trash_dir, excludes) {
+        return None;
+    }
+
+    Some(CleanItem {
+        id: make_item_id(
+            "system.common",
+            &format!("empty_trash:{}", trash_dir.to_string_lossy()),
+        ),
+        cleaner_id: "system.common".to_string(),
+        label: "Empty Recycle Bin".to_string(),
+        path: trash_dir,
+        allowed_root: None,
+        size_bytes: stats.size_bytes,
+        file_count: stats.item_count.max(u64::from(stats.size_bytes > 0)),
+        category: CleanerCategory::System,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::NativeRecycleBin,
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: Some(
+            "Empties the Windows Recycle Bin via native Shell API (SHEmptyRecycleBinW)".to_string(),
+        ),
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_recycle_bin() -> Option<RecycleBinStats> {
+    use windows_sys::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
+
+    let mut info = SHQUERYRBINFO {
+        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+        i64Size: 0,
+        i64NumItems: 0,
+    };
+    // SAFETY: `pszRootPath` is null to query across all Recycle Bin drives, and `info`
+    // is a properly initialized, stack-pinned `SHQUERYRBINFO` with `cbSize` set.
+    let hr = unsafe { SHQueryRecycleBinW(std::ptr::null(), &mut info) };
+    parse_recycle_bin_query_result(hr, info.i64Size, info.i64NumItems)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn query_windows_recycle_bin() -> Option<RecycleBinStats> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_recycle_bin_parser_and_item_builder() {
+        assert_eq!(parse_recycle_bin_query_result(-2147467259, 1024, 2), None);
+        assert_eq!(parse_recycle_bin_query_result(0, 0, 0), None);
+        assert_eq!(parse_recycle_bin_query_result(0, -1, 0), None);
+
+        let stats = parse_recycle_bin_query_result(0, 4096, 3).expect("non-empty bin");
+        assert_eq!(
+            stats,
+            RecycleBinStats {
+                size_bytes: 4096,
+                item_count: 3,
+            }
+        );
+
+        let size_only = parse_recycle_bin_query_result(0, 512, 0).expect("size-only bin");
+        assert_eq!(size_only.item_count, 1);
+
+        let item = build_windows_recycle_bin_item(stats, PathBuf::from(r"C:\$Recycle.Bin"), &[])
+            .expect("recycle bin item");
+        assert_eq!(item.cleaner_id, "system.common");
+        assert_eq!(item.method, CleanMethod::NativeRecycleBin);
+        assert_eq!(item.risk, RiskLevel::Moderate);
+        assert!(!item.selected_by_default);
+        assert_eq!(item.size_bytes, 4096);
+        assert_eq!(item.file_count, 3);
+
+        assert!(
+            build_windows_recycle_bin_item(
+                stats,
+                PathBuf::from(r"C:\$Recycle.Bin"),
+                &[r"C:\$Recycle.Bin".to_string()],
+            )
+            .is_none()
+        );
+    }
 }

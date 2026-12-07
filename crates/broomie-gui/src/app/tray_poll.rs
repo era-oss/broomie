@@ -16,13 +16,14 @@ use tokio::sync::mpsc;
 use super::dispatch::dispatch_live;
 use super::tasks::{GuiTaskManager, TaskSlot, on_slot_cancelled, sync_task_state};
 use crate::state::{
-    AppsSubView, DevCachesSubView, DiskSubView, FilePickTarget, FolderPickTarget, GuiAction,
-    GuiHub, GuiSection, GuiState, GuiToastLevel, RecoverySubTab, format_tray_menu_summary,
-    format_tray_tooltip, now_epoch_ms,
+    AppsSubView, DevCachesSubView, DiskSubView, DupesMode, FilePickTarget, FolderPickTarget,
+    GUI_LIST_PAGE_SIZE, GuiAction, GuiHub, GuiListKind, GuiSection, GuiState, GuiToastLevel,
+    RecoverySubTab, SpaceLensViewMode, format_tray_menu_summary, format_tray_tooltip, now_epoch_ms,
 };
 use crate::widgets::GuiHost;
 
 const EMBEDDED_TRAY_PNG: &[u8] = include_bytes!("../../../../assets/icons/broomie-128.png");
+pub const DATASET_PACK_EXTENSIONS: &[&str] = &["mmdb", "ini", "toml", "bin"];
 pub(super) const LIVE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 pub(super) const TRAY_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const JOBS_DRAWER_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -84,7 +85,8 @@ pub(crate) fn fallback_to_standalone_with(
     sync_task_state(gui, tasks);
     gui.busy = !gui.running_tasks.is_empty();
     if let Some(msg) = toast_msg {
-        gui.push_toast(toast_level, "Daemon", msg, None);
+        let lang = gui.active_lang();
+        gui.push_toast(toast_level, tr(lang, "toast.source.daemon"), msg, None);
     }
     true
 }
@@ -181,6 +183,7 @@ pub struct RuneAppState {
     pub(super) last_auto_fetched_source: Option<PathBuf>,
     pub(super) force_update_detaching_gen: Option<u64>,
     pub(super) force_update_prep_gen: u64,
+    pub(super) tray_overlays: super::tray_overlay::TrayOverlays,
     pub(super) app_handle: AppHandle<RuneAppState>,
 }
 
@@ -256,10 +259,15 @@ impl RuneAppState {
                 Ok(local) => Arc::new(local),
                 Err(err) => {
                     tracing::error!(%err, "failed to create local RealCoreBackend fallback");
+                    let lang = self.gui.active_lang();
                     self.gui.push_toast(
                         GuiToastLevel::Error,
-                        "Daemon",
-                        format!("Daemon disconnected and local fallback failed: {err}"),
+                        tr(lang, "toast.source.daemon"),
+                        broomie_i18n::tr_fmt(
+                            lang,
+                            "toast.daemon.fallback_failed",
+                            &[("err", &err.to_string())],
+                        ),
                         None,
                     );
                     schedule_toast_prune(&self.gui, tx);
@@ -313,6 +321,7 @@ impl RuneAppState {
             if self.gui.recovery.inspection.is_none() {
                 cmds.push(CoreCommand::InspectRecoverySource {
                     source_path: src.clone(),
+                    unlocked_session_id: self.gui.recovery.active_unlocked_session_id.clone(),
                 });
             }
             let blocked_by_perm = self
@@ -394,13 +403,8 @@ impl RuneAppState {
             vec![
                 CoreCommand::ListHiddenSpaceInsights,
                 CoreCommand::ScanDisk {
-                    root: root.clone(),
-                    max_depth: Some(3),
-                },
-                CoreCommand::InspectVolumeSpaceBreakdown {
                     root,
-                    scanned_bytes: 0,
-                    cloud_apparent_bytes: 0,
+                    max_depth: Some(3),
                 },
             ],
         );
@@ -449,6 +453,7 @@ impl RuneAppState {
     }
 
     pub(super) fn sync_tray_menu(&mut self) {
+        self.tray_overlays.sync_from_gui(&self.gui);
         let Some(tray) = &self.tray else {
             self.last_tray_fingerprint = None;
             return;
@@ -471,17 +476,41 @@ impl RuneAppState {
         for ev in collected {
             match ev {
                 TrayEvent::Activate { .. } => {
-                    self.app_handle.open();
-                    self.app_handle.focus();
-                    self.window_visible = true;
+                    if self.gui.config.tray_popover_enabled {
+                        self.tray_overlays
+                            .ensure_prewarmed(&self.app_handle, &self.gui);
+                        self.tray_overlays.toggle_popover(&mut self.gui);
+                        if self.gui.tray_popover_open {
+                            self.spawn_command(TaskSlot::MonitorTick, CoreCommand::SampleResources);
+                        }
+                    } else {
+                        self.app_handle.open();
+                        self.app_handle.focus();
+                        self.window_visible = true;
+                    }
                 }
                 TrayEvent::Menu(id) => match id.as_str() {
+                    "popover" => {
+                        self.tray_overlays
+                            .ensure_prewarmed(&self.app_handle, &self.gui);
+                        self.tray_overlays.toggle_popover(&mut self.gui);
+                        if self.gui.tray_popover_open {
+                            self.spawn_command(TaskSlot::MonitorTick, CoreCommand::SampleResources);
+                        }
+                    }
+                    "screen_clean" => {
+                        self.tray_overlays
+                            .ensure_prewarmed(&self.app_handle, &self.gui);
+                        self.tray_overlays.start_screen_clean(&mut self.gui);
+                    }
                     "open" => {
+                        self.tray_overlays.hide_popover(&mut self.gui);
                         self.app_handle.open();
                         self.app_handle.focus();
                         self.window_visible = true;
                     }
                     "smart_care" => {
+                        self.tray_overlays.hide_popover(&mut self.gui);
                         self.app_handle.open();
                         self.app_handle.focus();
                         self.window_visible = true;
@@ -490,6 +519,7 @@ impl RuneAppState {
                     "quit" => {
                         self.gui.clear_session_elevation_password();
                         self.gui.widgets.clear_password();
+                        self.tray_overlays.close_all(&mut self.gui);
                         self.tray = None;
                         self.last_tray_fingerprint = None;
                         tx.quit();
@@ -554,6 +584,7 @@ fn build_tray_tooltip(gui: &GuiState) -> String {
 
 fn build_tray_menu(gui: &GuiState) -> Vec<TrayItem> {
     let summary = format_tray_menu_summary(gui);
+    let lang = gui.active_lang();
     let mut items = vec![
         TrayItem::action("status_health", summary.health_text).enabled(false),
         TrayItem::action("status_reclaimed_30d", summary.reclaimed_30d_text).enabled(false),
@@ -565,6 +596,8 @@ fn build_tray_menu(gui: &GuiState) -> Vec<TrayItem> {
         TrayItem::action("status_daemon", summary.daemon_text).enabled(false),
         TrayItem::action("status_sentinel", summary.sentinel_text).enabled(false),
         TrayItem::Separator,
+        TrayItem::action("popover", tr(lang, "tray.popover.title")),
+        TrayItem::action("screen_clean", tr(lang, "tray.popover.screen_clean_btn")),
         TrayItem::action("open", summary.open_label),
         TrayItem::action("smart_care", summary.smart_care_label),
         TrayItem::Separator,
@@ -606,10 +639,7 @@ pub(crate) fn contextual_search_focus_key(gui: &GuiState) -> Option<&'static str
         | GuiSection::Monitor
         | GuiSection::Agents
         | GuiSection::Logs => Some("header-search-input"),
-        GuiSection::Dashboard
-        | GuiSection::JunkRadar
-        | GuiSection::Settings
-        | GuiSection::Update => None,
+        GuiSection::Dashboard | GuiSection::JunkRadar | GuiSection::Settings => None,
     }
 }
 
@@ -621,6 +651,9 @@ fn has_blocking_modal_or_drawer(g: &GuiState) -> bool {
         || g.onboarding_open
         || g.jobs_drawer_open
         || g.log_detail_modal_open
+        || g.supported_agents_catalog_open
+        || g.triggers_modal_open
+        || g.recovery.evacuation_wizard_open
 }
 
 fn is_bare_question_mark(ev: &KeyEvent) -> bool {
@@ -729,6 +762,18 @@ pub(crate) fn handle_key_capture<S: GuiHost>(
             dispatch(host, tx, GuiAction::CloseLogDetailModal);
             return true;
         }
+        if g.supported_agents_catalog_open {
+            dispatch(host, tx, GuiAction::CloseSupportedAgentsCatalog);
+            return true;
+        }
+        if g.triggers_modal_open {
+            dispatch(host, tx, GuiAction::ToggleTriggersModal(false));
+            return true;
+        }
+        if g.recovery.evacuation_wizard_open {
+            dispatch(host, tx, GuiAction::ToggleEvacuationWizard(false));
+            return true;
+        }
         if g.dev_settings_popover_open {
             dispatch(host, tx, GuiAction::CloseDevSettingsPopover);
             return true;
@@ -743,12 +788,10 @@ pub(crate) fn handle_key_capture<S: GuiHost>(
         }
     }
 
-    // `⌘1..8` (`Ctrl+1..8` on Linux/Windows) switch directly among the 8 top-level hubs.
-    if host.gui().confirm_modal.is_none()
-        && host.gui().running_apps_modal.is_none()
-        && host.gui().update_available_modal.is_none()
-        && host.gui().elevation_prompt.is_none()
-        && !host.gui().onboarding_open
+    // `⌘1..6` (`Ctrl+1..6` on Linux/Windows) switch directly among the 6 top-level hubs.
+    if !has_blocking_modal_or_drawer(host.gui())
+        && !host.gui().command_palette.open
+        && !host.gui().shortcuts_modal_open
     {
         for (idx, hub) in GuiHub::ALL.iter().enumerate() {
             let spec = format!("mod+{}", idx + 1);
@@ -770,15 +813,8 @@ pub(crate) fn handle_key_capture<S: GuiHost>(
         return true;
     }
 
-    let no_overlay_blocking = g.confirm_modal.is_none()
-        && g.running_apps_modal.is_none()
-        && g.update_available_modal.is_none()
-        && g.elevation_prompt.is_none()
-        && !g.command_palette.open
-        && !g.jobs_drawer_open
-        && !g.log_detail_modal_open
-        && !g.shortcuts_modal_open
-        && !g.onboarding_open;
+    let no_overlay_blocking =
+        !has_blocking_modal_or_drawer(g) && !g.command_palette.open && !g.shortcuts_modal_open;
     if !no_overlay_blocking {
         return false;
     }
@@ -791,11 +827,11 @@ pub(crate) fn handle_key_capture<S: GuiHost>(
         dispatch(host, tx, GuiAction::KeyboardNavMove(-1));
         return true;
     }
-    if Chord::parse("space").is_ok_and(|c| c.matches_tx(ev, tx)) && tx.focused().is_none() {
+    if Chord::parse("space").is_ok_and(|c| c.matches_tx(ev, tx)) {
         dispatch(host, tx, GuiAction::KeyboardNavToggle);
         return true;
     }
-    if Chord::parse("enter").is_ok_and(|c| c.matches_tx(ev, tx)) && tx.focused().is_none() {
+    if Chord::parse("enter").is_ok_and(|c| c.matches_tx(ev, tx)) {
         dispatch(host, tx, GuiAction::KeyboardNavActivate);
         return true;
     }
@@ -806,6 +842,28 @@ pub(crate) fn handle_key_capture<S: GuiHost>(
     {
         dispatch(host, tx, GuiAction::KeyboardNavBack);
         return true;
+    }
+
+    if g.section == GuiSection::Disk
+        && g.disk_subview == DiskSubView::SpaceLens
+        && g.disk_view_mode == SpaceLensViewMode::MillerColumns
+    {
+        if Chord::parse("up").is_ok_and(|c| c.matches_tx(ev, tx)) {
+            dispatch(host, tx, GuiAction::MillerMoveRow(-1));
+            return true;
+        }
+        if Chord::parse("down").is_ok_and(|c| c.matches_tx(ev, tx)) {
+            dispatch(host, tx, GuiAction::MillerMoveRow(1));
+            return true;
+        }
+        if Chord::parse("left").is_ok_and(|c| c.matches_tx(ev, tx)) {
+            dispatch(host, tx, GuiAction::MillerMoveColumn(-1));
+            return true;
+        }
+        if Chord::parse("right").is_ok_and(|c| c.matches_tx(ev, tx)) {
+            dispatch(host, tx, GuiAction::MillerMoveColumn(1));
+            return true;
+        }
     }
 
     false
@@ -836,6 +894,37 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
     }
     schedule_toast_prune(&s.gui, tx);
 
+    if s.gui.pending_irreversible_countdown.is_some() {
+        dispatch_live(s, tx, GuiAction::TickIrreversibleCountdown);
+        changed = true;
+        if s.gui.pending_irreversible_countdown.is_some() {
+            tx.wake_after(Duration::from_millis(200));
+        }
+    }
+
+    if s.window_visible
+        && s.gui.section == GuiSection::Disk
+        && s.gui.disk_subview == DiskSubView::Duplicates
+        && s.gui.dupes_mode == DupesMode::Media
+        && let Some(rep) = &s.gui.media_duplicates
+    {
+        let (_, _, m_start, m_end) = s.gui.list_page_window(
+            GuiListKind::DiskMediaDupes,
+            rep.groups.len(),
+            GUI_LIST_PAGE_SIZE,
+        );
+        let needs_thumbs = rep.groups[m_start..m_end].iter().any(|grp| {
+            grp.items.iter().any(|item| {
+                !s.gui.has_media_thumbnail(&item.path)
+                    && !s.gui.media_thumbnails_requested.contains(&item.path)
+            })
+        });
+        if needs_thumbs {
+            dispatch_live(s, tx, GuiAction::LoadVisibleMediaThumbnails);
+            changed = true;
+        }
+    }
+
     let now = Instant::now();
     let is_live_section = matches!(
         s.gui.section,
@@ -853,6 +942,14 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
                 _ => vec![CoreCommand::SampleResources],
             };
             s.tasks.spawn_commands(TaskSlot::MonitorTick, cmds);
+            s.sync_task_state();
+        }
+        tx.wake_after(LIVE_POLL_INTERVAL);
+    } else if s.gui.tray_popover_open || s.gui.config.tray_floating_widget_enabled {
+        if now.duration_since(s.last_live_poll) >= LIVE_POLL_INTERVAL {
+            s.last_live_poll = now;
+            s.tasks
+                .spawn_commands(TaskSlot::MonitorTick, vec![CoreCommand::SampleResources]);
             s.sync_task_state();
         }
         tx.wake_after(LIVE_POLL_INTERVAL);
@@ -874,13 +971,35 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
         tx.wake_after(TRAY_POLL_INTERVAL);
     }
 
+    s.tray_overlays.sync_from_gui(&s.gui);
+
+    let res_fp = s.gui.resources_fingerprint();
+    if res_fp != s.gui.last_resources_fp {
+        s.gui.last_resources_fp = res_fp;
+        changed = true;
+    }
+    let agents_fp = s.gui.agents_fingerprint();
+    if agents_fp != s.gui.last_agents_fp {
+        s.gui.last_agents_fp = agents_fp;
+        changed = true;
+    }
+    let net_fp = s.gui.process_network_fingerprint();
+    if net_fp != s.gui.last_network_fp {
+        s.gui.last_network_fp = net_fp;
+        changed = true;
+    }
+
     if s.window_visible && s.gui.jobs_drawer_open {
         if now.duration_since(s.tasks.last_jobs_poll) >= JOBS_DRAWER_POLL_INTERVAL {
             s.tasks.last_jobs_poll = now;
             s.refresh_daemon_jobs_async();
         }
-        changed = true;
-        tx.wake_after(JOBS_DRAWER_TICK_INTERVAL);
+        if s.gui.active_jobs_and_tasks_count() > 0 {
+            changed = true;
+            tx.wake_after(JOBS_DRAWER_TICK_INTERVAL);
+        } else {
+            tx.wake_after(JOBS_DRAWER_POLL_INTERVAL);
+        }
     }
 
     changed
@@ -932,6 +1051,28 @@ pub(super) fn handle_pick_folder(s: &mut RuneAppState, tx: &mut Tx, target: Fold
                 FolderPickTarget::RecoveryExportDest => {
                     dispatch_live(app, inner_tx, GuiAction::SetRecoveryExportDest(path));
                 }
+                FolderPickTarget::HygieneRoot => {
+                    dispatch_live(app, inner_tx, GuiAction::SetHygieneScanRoot(path));
+                }
+                FolderPickTarget::WipeFreeDir => {
+                    dispatch_live(app, inner_tx, GuiAction::SetWipeFreeTargetDir(path));
+                }
+                FolderPickTarget::RecoveryAcrOutputDir => {
+                    dispatch_live(app, inner_tx, GuiAction::SetAcrOutputDir(Some(path)));
+                }
+                FolderPickTarget::EmergencyEvacuationDest => {
+                    dispatch_live(app, inner_tx, GuiAction::SetEvacuationDestDir(Some(path)));
+                }
+                FolderPickTarget::SsdBenchmarkDir => {
+                    dispatch_live(
+                        app,
+                        inner_tx,
+                        GuiAction::ProbeSmartStoryAndBenchmark {
+                            run_benchmark: true,
+                            benchmark_dir: Some(path),
+                        },
+                    );
+                }
             },
             Ok(None) => {}
             Err(err) => {
@@ -976,6 +1117,85 @@ pub(super) fn handle_pick_file(s: &mut RuneAppState, tx: &mut Tx, target: FilePi
         FilePickTarget::CleanerMlXmlFile => {
             opts.title = tr(s.gui.active_lang(), "rules.import_cleanerml").to_string();
             opts = opts.filter("CleanerML XML", &["xml"]);
+        }
+        FilePickTarget::Winapp2IniFile => {
+            opts.title = tr(s.gui.active_lang(), "winapp2.title").to_string();
+            opts = opts.filter("Winapp2 INI", &["ini"]);
+        }
+        FilePickTarget::DatasetLocalPackFile => {
+            opts.title = tr(s.gui.active_lang(), "datasets.local_path_label").to_string();
+            opts = opts.filter("Dataset Pack", DATASET_PACK_EXTENSIONS);
+        }
+        FilePickTarget::NetworkPcapInspectFile => {
+            opts.title = tr(s.gui.active_lang(), "pcap.inspect_btn").to_string();
+            opts = opts.filter("PCAP Capture", &["pcap"]);
+        }
+        FilePickTarget::MachineBundleVerifyFile => {
+            opts.title = tr(s.gui.active_lang(), "upgrade.bundle_diff").to_string();
+            opts = opts.filter("Machine Bundle JSON", &["json"]);
+        }
+        FilePickTarget::RecoveryDomainMapfile => {
+            opts.title = tr(s.gui.active_lang(), "ddrescue.domain_map_path").to_string();
+            opts = opts.filter("ddrescue Mapfile", &["map", "mapfile", "txt"]);
+        }
+        FilePickTarget::ExternalCarvingRulesToml => {
+            opts.title = tr(s.gui.active_lang(), "carver_rules.external_rules_loaded").to_string();
+            opts = opts.filter("Carving Rules TOML", &["toml"]);
+        }
+        FilePickTarget::VirtualRaidMemberFile => {
+            opts.title = tr(s.gui.active_lang(), "raid.members").to_string();
+            opts = opts.filter("Disk Images", &["img", "raw", "dd", "bin"]);
+        }
+        FilePickTarget::RmaBundleSaveFile => {
+            opts.title = tr(s.gui.active_lang(), "rma.export_btn").to_string();
+            let ext = s.gui.rma_export_format.extension();
+            opts = opts.filter("RMA Diagnostic Bundle", &[ext]);
+            opts.file_name = Some(format!("broomie-rma-diagnostic.{ext}"));
+            tx.save_file(
+                opts,
+                move |app: &mut RuneAppState, res, inner_tx: &mut Tx| match res {
+                    Ok(Some(path)) => {
+                        dispatch_live(
+                            app,
+                            inner_tx,
+                            GuiAction::ExportRmaDiagnosticBundle { out_path: path },
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        surface_file_dialog_error(
+                            app,
+                            "RMA bundle save dialog failed",
+                            &err.to_string(),
+                            inner_tx,
+                        );
+                    }
+                },
+            );
+            return;
+        }
+        FilePickTarget::MacbCsvSaveFile => {
+            opts.title = tr(s.gui.active_lang(), "forensics.macb_export_csv").to_string();
+            opts = opts.filter("MACB mactime CSV", &["csv"]);
+            opts.file_name = Some("broomie-macb-timeline.csv".to_string());
+            tx.save_file(
+                opts,
+                move |app: &mut RuneAppState, res, inner_tx: &mut Tx| match res {
+                    Ok(Some(path)) => {
+                        dispatch_live(app, inner_tx, GuiAction::ExportMacbTimelineCsv(path));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        surface_file_dialog_error(
+                            app,
+                            "MACB CSV save dialog failed",
+                            &err.to_string(),
+                            inner_tx,
+                        );
+                    }
+                },
+            );
+            return;
         }
     }
     tx.open_file(
@@ -1039,6 +1259,72 @@ pub(super) fn handle_pick_file(s: &mut RuneAppState, tx: &mut Tx, target: FilePi
                         );
                     }
                 },
+                FilePickTarget::Winapp2IniFile => match std::fs::read_to_string(&path) {
+                    Ok(ini) => {
+                        let label = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("Winapp2.ini")
+                            .to_string();
+                        dispatch_live(app, inner_tx, GuiAction::SetWinapp2IniDraft(ini.clone()));
+                        dispatch_live(
+                            app,
+                            inner_tx,
+                            GuiAction::ImportWinapp2Ini {
+                                source_label: label,
+                                ini_content: ini,
+                                expected_sha256: None,
+                                dry_run: true,
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        surface_file_dialog_error(
+                            app,
+                            "Winapp2.ini read failed",
+                            &err.to_string(),
+                            inner_tx,
+                        );
+                    }
+                },
+                FilePickTarget::DatasetLocalPackFile => {
+                    dispatch_live(
+                        app,
+                        inner_tx,
+                        GuiAction::SetDatasetLocalPathDraft(path.display().to_string()),
+                    );
+                }
+                FilePickTarget::NetworkPcapInspectFile => {
+                    dispatch_live(
+                        app,
+                        inner_tx,
+                        GuiAction::InspectNetworkPcap { path, limit: 200 },
+                    );
+                }
+                FilePickTarget::MachineBundleVerifyFile => {
+                    dispatch_live(
+                        app,
+                        inner_tx,
+                        GuiAction::VerifyMachineBundle {
+                            baseline_path: path,
+                        },
+                    );
+                }
+                FilePickTarget::RecoveryDomainMapfile => {
+                    dispatch_live(
+                        app,
+                        inner_tx,
+                        GuiAction::SetDdrescueDomainMapfilePath(Some(path)),
+                    );
+                }
+                FilePickTarget::ExternalCarvingRulesToml => {
+                    app.gui.recovery.external_carving_rules_path = Some(path);
+                    dispatch_live(app, inner_tx, GuiAction::ReloadExternalCarvingRules);
+                }
+                FilePickTarget::VirtualRaidMemberFile => {
+                    dispatch_live(app, inner_tx, GuiAction::AddRaidMemberPath(Some(path)));
+                }
+                FilePickTarget::RmaBundleSaveFile | FilePickTarget::MacbCsvSaveFile => {}
             },
             Ok(None) => {}
             Err(err) => {
@@ -1075,10 +1361,11 @@ pub(super) fn handle_pick_export_report_path(s: &mut RuneAppState, tx: &mut Tx) 
             .map(|res| res.clean_summary.clone())
     });
     let Some(summary) = clean_summary else {
+        let lang = s.gui.active_lang();
         s.gui.push_toast(
             GuiToastLevel::Warn,
-            "Report",
-            tr(s.gui.active_lang(), "report.no_records"),
+            tr(lang, "toast.source.report"),
+            tr(lang, "report.no_records"),
             None,
         );
         schedule_toast_prune(&s.gui, tx);
@@ -1111,7 +1398,7 @@ pub(super) fn handle_pick_export_report_path(s: &mut RuneAppState, tx: &mut Tx) 
                         match write_res {
                             Ok(Ok(())) => state.gui.push_toast(
                                 GuiToastLevel::Success,
-                                "Report",
+                                tr(lang, "toast.source.report"),
                                 tr(lang, "report.export_success"),
                                 Some(path.display().to_string()),
                             ),
@@ -1126,7 +1413,7 @@ pub(super) fn handle_pick_export_report_path(s: &mut RuneAppState, tx: &mut Tx) 
                                 state.gui.push_diagnostic(entry, true);
                                 state.gui.push_toast(
                                     GuiToastLevel::Error,
-                                    "Report",
+                                    tr(lang, "toast.source.report"),
                                     tr(lang, "report.export_failed"),
                                     Some(detail),
                                 );
@@ -1134,7 +1421,7 @@ pub(super) fn handle_pick_export_report_path(s: &mut RuneAppState, tx: &mut Tx) 
                             Err(join_err) => {
                                 state.gui.push_toast(
                                     GuiToastLevel::Error,
-                                    "Report",
+                                    tr(lang, "toast.source.report"),
                                     tr(lang, "report.export_failed"),
                                     Some(join_err.to_string()),
                                 );

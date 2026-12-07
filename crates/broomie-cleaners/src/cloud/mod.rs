@@ -21,7 +21,8 @@ use tokio_util::sync::CancellationToken;
 use crate::error::CleanerError;
 use crate::fs_util::{
     emit_progress, expand_glob_path_with_cancel, is_excluded, is_protected_cleaner_target,
-    is_real_dir, make_item_id, measure_path, run_blocking_scan,
+    is_real_dir, list_processes_blocking_safe, make_item_id, matching_process_pids, measure_path,
+    run_blocking_scan,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
@@ -344,7 +345,10 @@ pub fn scan_hydratable_cloud_files_in(
                     }
                     continue;
                 }
-                if !meta.is_file() || is_cloud_placeholder_metadata(&meta) {
+                if !meta.is_file()
+                    || is_cloud_placeholder_metadata(&meta)
+                    || is_windows_pinned_cloud_metadata(&meta)
+                {
                     continue;
                 }
                 let size_bytes = meta.len();
@@ -410,6 +414,20 @@ pub fn scan_hydratable_cloud_files_in(
     let mut items = walk_hydratable_dir(root.to_path_buf(), root, criteria, cancel);
     items.sort_by(|a, b| a.path.cmp(&b.path));
     items
+}
+
+fn is_windows_pinned_cloud_metadata(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_PINNED: u32 = 0x0008_0000;
+        (meta.file_attributes() & FILE_ATTRIBUTE_PINNED) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
 }
 
 fn should_skip_cloud_entry(path: &Path) -> bool {
@@ -617,6 +635,7 @@ impl CleanerModule for CloudDehydrationCleaner {
             return Err(CleanerError::Cancelled);
         }
 
+        let processes = list_processes_blocking_safe(ctx.inspector)?;
         let os_supports_dehydrate = matches!(
             ctx.profile.os,
             OsKind::MacOs { .. } | OsKind::Windows { .. }
@@ -679,6 +698,34 @@ impl CleanerModule for CloudDehydrationCleaner {
                 total_files = total_files.saturating_add(file_count);
                 total_bytes = total_bytes.saturating_add(size_bytes);
 
+                let (guard_process_names, risk) = match cache.provider {
+                    CloudProvider::Dropbox => (
+                        vec![
+                            "Dropbox".to_string(),
+                            "dropbox".to_string(),
+                            "Dropbox.exe".to_string(),
+                        ],
+                        RiskLevel::Safe,
+                    ),
+                    CloudProvider::GoogleDrive => (
+                        vec![
+                            "Google Drive".to_string(),
+                            "GoogleDriveFS.exe".to_string(),
+                        ],
+                        RiskLevel::Moderate,
+                    ),
+                    CloudProvider::OneDrive => (
+                        vec![
+                            "OneDrive".to_string(),
+                            "OneDrive.exe".to_string(),
+                            "onedrive".to_string(),
+                        ],
+                        RiskLevel::Safe,
+                    ),
+                    _ => (Vec::new(), RiskLevel::Safe),
+                };
+                let active_pids = matching_process_pids(&processes, &guard_process_names);
+
                 items.push(CleanItem {
                     id: make_item_id("system.cloud_dehydrate", &cache.path.to_string_lossy()),
                     cleaner_id: "system.cloud_dehydrate".to_string(),
@@ -688,14 +735,14 @@ impl CleanerModule for CloudDehydrationCleaner {
                     size_bytes,
                     file_count,
                     category: CleanerCategory::System,
-                    risk: RiskLevel::Safe,
+                    risk,
                     method: CleanMethod::FileDelete,
                     selected_by_default: false,
                     requires_elevation: None,
-                    active_pids: Vec::new(),
+                    active_pids,
                     activity: None,
-                    guard_process_names: Vec::new(),
-                    guard_app_label: None,
+                    guard_process_names,
+                    guard_app_label: Some(cache.provider.display_name().to_string()),
                     notes: Some(format!(
                         "Internal {} local cache only; authoritative cloud and synced user files are preserved",
                         cache.provider.display_name()

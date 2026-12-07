@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use broomie_platform::{OsKind, PlatformProfile, StandardPaths, SupportStatus};
+use broomie_platform::{
+    OsKind, PlatformProfile, StandardPaths, SupportStatus, is_cloud_placeholder,
+    is_cloud_placeholder_metadata,
+};
 use chrono::{DateTime, Utc};
 use tokio_util::sync::CancellationToken;
 
@@ -319,19 +322,23 @@ impl CleanerModule for InstallerCleaner {
                         continue;
                     }
 
+                    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    if !meta.file_type().is_file()
+                        || meta.len() == 0
+                        || is_cloud_placeholder_metadata(&meta)
+                        || is_cloud_placeholder(&path)
+                    {
+                        continue;
+                    }
+
                     let is_zip = path
                         .extension()
                         .and_then(|e| e.to_str())
                         .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
                     let is_installer_zip = is_zip && zip_contains_installer(&path);
                     if !is_direct_installer_extension(&path) && !is_installer_zip {
-                        continue;
-                    }
-
-                    let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                        continue;
-                    };
-                    if !meta.file_type().is_file() || meta.len() == 0 {
                         continue;
                     }
 

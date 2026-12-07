@@ -161,227 +161,18 @@ pub(crate) fn parse_utc_rfc3339(raw: &str) -> Result<DateTime<Utc>, StorageError
 }
 
 fn encode_string_vec(items: &[String]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-
-    let mut out = String::with_capacity(items.iter().map(|s| s.len() + 4).sum::<usize>() + 2);
-    out.push('[');
-    for (idx, item) in items.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        out.push('"');
-        for ch in item.chars() {
-            match ch {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                '\x08' => out.push_str("\\b"),
-                '\x0c' => out.push_str("\\f"),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                c if (c as u32) < 0x20 => {
-                    let b = c as u8;
-                    out.push_str("\\u00");
-                    out.push(HEX[usize::from(b >> 4)] as char);
-                    out.push(HEX[usize::from(b & 0x0f)] as char);
-                }
-                c => out.push(c),
-            }
-        }
-        out.push('"');
+    match serde_json::to_string(items) {
+        Ok(json) => json,
+        Err(_) => "[]".to_string(),
     }
-    out.push(']');
-    out
 }
 
 fn decode_string_vec(input: &str) -> Result<Vec<String>, StorageError> {
-    let mut cursor = JsonArrayParser::new(input);
-    cursor.parse_string_array()
-}
-
-struct JsonArrayParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonArrayParser<'a> {
-    fn new(input: &'a str) -> Self {
-        Self {
-            bytes: input.as_bytes(),
-            pos: 0,
-        }
-    }
-
-    fn skip_ws(&mut self) {
-        while let Some(&b) = self.bytes.get(self.pos) {
-            if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn parse_string_array(&mut self) -> Result<Vec<String>, StorageError> {
-        self.skip_ws();
-        self.expect_byte(b'[')?;
-        self.skip_ws();
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            self.skip_ws();
-            if self.pos != self.bytes.len() {
-                return Err(StorageError::DataCorruption(
-                    "trailing characters after JSON array".to_string(),
-                ));
-            }
-            return Ok(items);
-        }
-
-        loop {
-            self.skip_ws();
-            items.push(self.parse_string()?);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    break;
-                }
-                _ => {
-                    return Err(StorageError::DataCorruption(
-                        "expected ',' or ']' in JSON string array".to_string(),
-                    ));
-                }
-            }
-        }
-
-        self.skip_ws();
-        if self.pos != self.bytes.len() {
-            return Err(StorageError::DataCorruption(
-                "trailing characters after JSON array".to_string(),
-            ));
-        }
-        Ok(items)
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn expect_byte(&mut self, expected: u8) -> Result<(), StorageError> {
-        match self.peek() {
-            Some(b) if b == expected => {
-                self.pos += 1;
-                Ok(())
-            }
-            _ => Err(StorageError::DataCorruption(format!(
-                "expected '{}' at byte offset {}",
-                expected as char, self.pos
-            ))),
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String, StorageError> {
-        self.expect_byte(b'"')?;
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            match b {
-                b'"' => {
-                    self.pos += 1;
-                    return Ok(out);
-                }
-                b'\\' => {
-                    self.pos += 1;
-                    let esc = self.bytes.get(self.pos).copied().ok_or_else(|| {
-                        StorageError::DataCorruption("unterminated JSON escape".to_string())
-                    })?;
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\x08'),
-                        b'f' => out.push('\x0c'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let code = self.parse_hex4()?;
-                            if (0xD800..=0xDBFF).contains(&code) {
-                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
-                                    return Err(StorageError::DataCorruption(
-                                        "unpaired high surrogate in JSON string".to_string(),
-                                    ));
-                                }
-                                self.pos += 2;
-                                let low = self.parse_hex4()?;
-                                if !(0xDC00..=0xDFFF).contains(&low) {
-                                    return Err(StorageError::DataCorruption(
-                                        "invalid low surrogate in JSON string".to_string(),
-                                    ));
-                                }
-                                let combined = 0x10000
-                                    + (((u32::from(code) - 0xD800) << 10)
-                                        | (u32::from(low) - 0xDC00));
-                                let ch = char::from_u32(combined).ok_or_else(|| {
-                                    StorageError::DataCorruption(
-                                        "invalid Unicode scalar in JSON string".to_string(),
-                                    )
-                                })?;
-                                out.push(ch);
-                            } else {
-                                let ch = char::from_u32(u32::from(code)).ok_or_else(|| {
-                                    StorageError::DataCorruption(
-                                        "unpaired surrogate in JSON string".to_string(),
-                                    )
-                                })?;
-                                out.push(ch);
-                            }
-                        }
-                        other => {
-                            return Err(StorageError::DataCorruption(format!(
-                                "invalid JSON escape '\\{}'",
-                                other as char
-                            )));
-                        }
-                    }
-                }
-                0x00..=0x1F => {
-                    return Err(StorageError::DataCorruption(
-                        "unescaped control character in JSON string".to_string(),
-                    ));
-                }
-                _ => {
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..]).map_err(|err| {
-                        StorageError::DataCorruption(format!("invalid UTF-8 in JSON: {err}"))
-                    })?;
-                    let ch = rest.chars().next().ok_or_else(|| {
-                        StorageError::DataCorruption("unexpected EOF in JSON string".to_string())
-                    })?;
-                    out.push(ch);
-                    self.pos += ch.len_utf8();
-                }
-            }
-        }
-        Err(StorageError::DataCorruption(
-            "unterminated JSON string".to_string(),
+    serde_json::from_str::<Vec<String>>(input).map_err(|err| {
+        StorageError::DataCorruption(format!(
+            "invalid JSON string array in install_traces: {err}"
         ))
-    }
-
-    fn parse_hex4(&mut self) -> Result<u16, StorageError> {
-        let slice = self.bytes.get(self.pos..self.pos + 4).ok_or_else(|| {
-            StorageError::DataCorruption("truncated \\uXXXX escape in JSON".to_string())
-        })?;
-        let hex = std::str::from_utf8(slice).map_err(|_| {
-            StorageError::DataCorruption("non-UTF-8 \\uXXXX escape in JSON".to_string())
-        })?;
-        let val = u16::from_str_radix(hex, 16)
-            .map_err(|_| StorageError::DataCorruption(format!("invalid hex in \\u{hex} escape")))?;
-        self.pos += 4;
-        Ok(val)
-    }
+    })
 }
 
 #[cfg(test)]
@@ -426,5 +217,16 @@ mod tests {
         ] {
             assert!(decode_string_vec(bad).is_err(), "must reject: {bad}");
         }
+    }
+
+    #[test]
+    fn large_install_trace_decodes_in_linear_time() {
+        let large: Vec<String> = (0..10_000)
+            .map(|i| format!("/Applications/TestApp{i:05}/Contents/Resources/file_{i}.dat"))
+            .collect();
+        let encoded = encode_string_vec(&large);
+        assert!(encoded.len() > 500_000);
+        let decoded = decode_string_vec(&encoded).expect("decode large trace");
+        assert_eq!(decoded, large);
     }
 }

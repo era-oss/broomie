@@ -1,20 +1,19 @@
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use broomie_platform::{
     ElevationPlan, OsKind, PackageManager, PlatformProfile, PrivilegeLevel, StandardPaths,
-    SupportStatus,
+    SupportStatus, run_command_bounded,
 };
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
 use crate::fs_util::{
-    MIN_TEMP_ENTRY_AGE, ProtectedScanContext, emit_progress, is_excluded,
-    is_protected_cleaner_target, is_real_dir, is_temp_entry_aged_at_least, make_item_id,
-    measure_dir_if_safe_for_clean, measure_path, run_blocking_scan,
+    MIN_TEMP_ENTRY_AGE, emit_progress, is_excluded, is_protected_cleaner_target, is_real_dir,
+    is_temp_entry_aged_at_least, list_processes_blocking_safe, make_item_id, matching_process_pids,
+    measure_dir_if_safe_for_clean, measure_path, run_blocking_scan, shared_protected_scan_context,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
@@ -22,6 +21,36 @@ use crate::traits::{
 
 const GPU_SHADER_STALE_AGE: Duration = Duration::from_secs(14 * 86_400);
 const DISM_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn build_reparse_safe_ps_clear_script(
+    path_expr: &str,
+    remove_self: bool,
+    take_admin_acl: bool,
+    service_name: Option<&str>,
+    stop_error_action_stop: bool,
+) -> String {
+    let remove_self_ps = if remove_self { "$true" } else { "$false" };
+    let take_acl_ps = if take_admin_acl { "$true" } else { "$false" };
+    let clear_fn = "$rp=[System.IO.FileAttributes]::ReparsePoint;$ro=[System.IO.FileAttributes]::ReadOnly;\
+$grantAcl={param([string]$ip) & icacls $ip /setowner '*S-1-5-32-544' /L /C /Q | Out-Null; & icacls $ip /grant '*S-1-5-32-544:(F)' /L /C /Q | Out-Null};\
+$unlinkFile={param([string]$fp) try{$a=[System.IO.File]::GetAttributes($fp);if(($a -band $rp) -eq 0 -and ($a -band $ro) -ne 0){[System.IO.File]::SetAttributes($fp,[System.IO.FileAttributes]::Normal)};[System.IO.File]::Delete($fp)}catch{if($takeAcl){& $grantAcl $fp;$a=[System.IO.File]::GetAttributes($fp);if(($a -band $rp) -eq 0){[System.IO.File]::SetAttributes($fp,[System.IO.FileAttributes]::Normal)};[System.IO.File]::Delete($fp)}else{throw}}};\
+$unlinkDir={param([string]$dp) try{$a=[System.IO.File]::GetAttributes($dp);if(($a -band $rp) -eq 0 -and ($a -band $ro) -ne 0){[System.IO.File]::SetAttributes($dp,[System.IO.FileAttributes]::Directory)};[System.IO.Directory]::Delete($dp,$false)}catch{if($takeAcl){& $grantAcl $dp;[System.IO.Directory]::Delete($dp,$false)}else{throw}}};\
+$clearTree={param([string]$target,[bool]$remSelf,[bool]$takeAcl) if(-not (Test-Path -LiteralPath $target)){return};if(([System.IO.File]::GetAttributes($target) -band $rp) -ne 0){throw \"Refusing reparse-point root: $target\"};$stk=New-Object System.Collections.Generic.Stack[string];$post=New-Object System.Collections.Generic.Stack[string];$stk.Push($target);while($stk.Count -gt 0){$cur=$stk.Pop();if(([System.IO.File]::GetAttributes($cur) -band $rp) -ne 0){continue};if($cur -ne $target -or $remSelf){$post.Push($cur)};$di=New-Object System.IO.DirectoryInfo($cur);try{$entries=$di.GetFileSystemInfos()}catch{if($takeAcl){& $grantAcl $cur;$entries=$di.GetFileSystemInfos()}else{throw}};foreach($e in $entries){if(($e.Attributes -band $rp) -ne 0){if(($e.Attributes -band [System.IO.FileAttributes]::Directory) -ne 0){& $unlinkDir $e.FullName}else{& $unlinkFile $e.FullName};continue};if(($e.Attributes -band [System.IO.FileAttributes]::Directory) -ne 0){$stk.Push($e.FullName)}else{& $unlinkFile $e.FullName}}};while($post.Count -gt 0){& $unlinkDir $post.Pop()}};";
+
+    match service_name {
+        Some(svc) => {
+            let stop_ea = if stop_error_action_stop {
+                "Stop"
+            } else {
+                "SilentlyContinue"
+            };
+            format!(
+                "{clear_fn} {path_expr}; Stop-Service -Name '{svc}' -Force -ErrorAction {stop_ea}; try {{ & $clearTree $p {remove_self_ps} {take_acl_ps} }} finally {{ Start-Service -Name '{svc}' -ErrorAction SilentlyContinue }}"
+            )
+        }
+        None => format!("{clear_fn} {path_expr}; & $clearTree $p {remove_self_ps} {take_acl_ps}"),
+    }
+}
 
 /// Windows-specific system cleaner (`%TEMP%`, CrashDumps, GPU shader caches, Delivery
 /// Optimization, Windows Update, `Windows.old`, and Winget/Scoop/Choco).
@@ -38,6 +67,7 @@ pub struct WindowsCandidate {
     pub method: CleanMethod,
     pub selected_by_default: bool,
     pub requires_elevation: Option<ElevationPlan>,
+    pub guard_process_names: Vec<String>,
     pub notes: Option<String>,
 }
 
@@ -93,7 +123,10 @@ pub fn parse_dism_component_store_output(output: &str) -> Option<WinSxSComponent
             cache_and_temp_bytes = parse_dism_byte_size(val);
             saw_any |= cache_and_temp_bytes.is_some();
         } else if key.contains("number of reclaimable packages") {
-            reclaimable_packages = val.split_whitespace().next().and_then(|t| t.parse().ok());
+            reclaimable_packages = val
+                .split_whitespace()
+                .next()
+                .and_then(|t| t.replace(',', "").parse().ok());
             saw_any |= reclaimable_packages.is_some();
         } else if key.contains("component store cleanup recommended") {
             let lower_val = val.to_ascii_lowercase();
@@ -128,9 +161,10 @@ pub fn parse_dism_component_store_output(output: &str) -> Option<WinSxSComponent
 
 fn parse_dism_byte_size(raw: &str) -> Option<u64> {
     let mut tokens = raw.split_whitespace();
-    let num_str = tokens.next()?.replace(',', ".");
+    let num_token = tokens.next()?;
+    let normalized = normalize_locale_number(num_token);
     let unit = tokens.next().unwrap_or("b").to_ascii_lowercase();
-    let num: f64 = num_str.parse().ok()?;
+    let num: f64 = normalized.parse().ok()?;
     if !num.is_finite() || num < 0.0 {
         return None;
     }
@@ -145,55 +179,80 @@ fn parse_dism_byte_size(raw: &str) -> Option<u64> {
     Some((num * mult).round() as u64)
 }
 
-/// Runs a bounded read-only `DISM /Online /Cleanup-Image /AnalyzeComponentStore` probe on
-/// Windows and parses its output. Returns `None` on non-Windows hosts or if DISM fails/times out.
+fn is_thousands_grouped(s: &str, sep: char) -> bool {
+    let mut parts = s.split(sep);
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if first.is_empty() || first.len() > 3 || !first.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let rest: Vec<&str> = parts.collect();
+    !rest.is_empty()
+        && rest
+            .iter()
+            .all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn normalize_locale_number(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match (trimmed.rfind('.'), trimmed.rfind(',')) {
+        (Some(dot_pos), Some(comma_pos)) => {
+            if dot_pos > comma_pos {
+                // English thousands comma + dot decimal: `1,234.50`
+                trimmed.replace(',', "")
+            } else {
+                // European thousands dot + comma decimal: `1.234,50`
+                trimmed.replace('.', "").replace(',', ".")
+            }
+        }
+        (None, Some(_)) => {
+            if is_thousands_grouped(trimmed, ',') {
+                trimmed.replace(',', "")
+            } else {
+                trimmed.replace(',', ".")
+            }
+        }
+        (Some(_), None) => {
+            if trimmed.matches('.').count() > 1 && is_thousands_grouped(trimmed, '.') {
+                trimmed.replace('.', "")
+            } else {
+                trimmed.to_string()
+            }
+        }
+        (None, None) => trimmed.to_string(),
+    }
+}
+
+/// Runs a bounded read-only `DISM /English /Online /Cleanup-Image /AnalyzeComponentStore` probe
+/// on Windows (Administrator only) and parses its output. Returns `None` on non-Windows hosts,
+/// unprivileged sessions, or if DISM fails/times out.
 #[must_use]
 pub fn probe_winsxs_component_store(profile: &PlatformProfile) -> Option<WinSxSComponentStoreInfo> {
-    if !matches!(profile.os, OsKind::Windows { .. }) {
+    if !matches!(profile.os, OsKind::Windows { .. })
+        || profile.privilege != PrivilegeLevel::Administrator
+    {
         return None;
     }
 
-    let mut child = Command::new("dism.exe")
-        .args(["/Online", "/Cleanup-Image", "/AnalyzeComponentStore"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let deadline = Instant::now() + DISM_PROBE_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let output = child.wait_with_output().ok()?;
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                return parse_dism_component_store_output(&stdout);
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    if let Err(err) = child.kill() {
-                        tracing::debug!(error = %err, "failed to kill timed-out dism process");
-                    }
-                    if let Err(err) = child.wait() {
-                        tracing::debug!(error = %err, "failed to reap timed-out dism process");
-                    }
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(_) => {
-                if let Err(err) = child.kill() {
-                    tracing::debug!(error = %err, "failed to kill dism process after wait error");
-                }
-                if let Err(err) = child.wait() {
-                    tracing::debug!(error = %err, "failed to reap dism process after wait error");
-                }
-                return None;
-            }
-        }
+    let output = run_command_bounded(
+        "dism.exe",
+        &[
+            "/English",
+            "/Online",
+            "/Cleanup-Image",
+            "/AnalyzeComponentStore",
+        ],
+        &[],
+        DISM_PROBE_TIMEOUT,
+        512 * 1024,
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
     }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_dism_component_store_output(&stdout)
 }
 
 /// Normalizes a Windows drive root such as `"C:"` or `"C:\\"` into an absolute root path.
@@ -278,6 +337,7 @@ pub fn collect_windows_candidates_with_roots(
                 method: CleanMethod::FileDelete,
                 selected_by_default: true,
                 requires_elevation: None,
+                guard_process_names: Vec::new(),
                 notes: None,
             });
         }
@@ -296,7 +356,208 @@ pub fn collect_windows_candidates_with_roots(
             method: CleanMethod::FileDelete,
             selected_by_default: true,
             requires_elevation: None,
+            guard_process_names: Vec::new(),
             notes: None,
+        });
+    }
+
+    // Windows Error Reporting (WER): User ReportQueue / ReportArchive
+    for (id_suffix, label, template) in [
+        (
+            "wer:user_report_queue",
+            "Windows Error Reporting Queue (User)",
+            "%LOCALAPPDATA%/Microsoft/Windows/WER/ReportQueue",
+        ),
+        (
+            "wer:user_report_archive",
+            "Windows Error Reporting Archive (User)",
+            "%LOCALAPPDATA%/Microsoft/Windows/WER/ReportArchive",
+        ),
+    ] {
+        if let Some(wer_dir) = paths.expand_template(template)
+            && is_real_dir(&wer_dir)
+        {
+            candidates.push(WindowsCandidate {
+                id_suffix: id_suffix.to_string(),
+                label: label.to_string(),
+                allowed_root: wer_dir.parent().map(Path::to_path_buf),
+                path: wer_dir,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: true,
+                requires_elevation: None,
+                guard_process_names: Vec::new(),
+                notes: Some("Windows Error Reporting crash/diagnostic report payloads".to_string()),
+            });
+        }
+    }
+
+    // System-wide WER ReportQueue / ReportArchive under ProgramData
+    for (id_suffix, label, sub) in [
+        (
+            "wer:system_report_queue",
+            "Windows Error Reporting Queue (System)",
+            "ReportQueue",
+        ),
+        (
+            "wer:system_report_archive",
+            "Windows Error Reporting Archive (System)",
+            "ReportArchive",
+        ),
+    ] {
+        let wer_dir = system_drive
+            .join("ProgramData")
+            .join("Microsoft")
+            .join("Windows")
+            .join("WER")
+            .join(sub);
+        if is_real_dir(&wer_dir) {
+            let path_expr = format!(
+                "$root = if ($env:ProgramData) {{ $env:ProgramData }} else {{ Join-Path $env:SystemDrive 'ProgramData' }}; $p = Join-Path $root 'Microsoft\\Windows\\WER\\{sub}'"
+            );
+            let ps_script =
+                build_reparse_safe_ps_clear_script(&path_expr, false, false, None, false);
+            let elevation = if needs_elev {
+                ElevationPlan::for_command(
+                    profile,
+                    "powershell",
+                    &["-NoProfile", "-Command", &ps_script],
+                    format!("Clear system Windows Error Reporting {sub}"),
+                )
+            } else {
+                None
+            };
+            candidates.push(WindowsCandidate {
+                id_suffix: id_suffix.to_string(),
+                label: label.to_string(),
+                allowed_root: None,
+                path: wer_dir,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::CliCommand {
+                    program: "powershell".to_string(),
+                    args: vec!["-NoProfile".to_string(), "-Command".to_string(), ps_script],
+                },
+                selected_by_default: elevation.is_none(),
+                requires_elevation: elevation,
+                guard_process_names: Vec::new(),
+                notes: Some(format!(
+                    "Clears system-wide WER {sub} payloads safely without following NTFS junctions"
+                )),
+            });
+        }
+    }
+
+    // Windows Explorer thumbcache_*.db & iconcache_*.db
+    if let Some(explorer_dir) = paths.expand_template("%LOCALAPPDATA%/Microsoft/Windows/Explorer")
+        && is_real_dir(&explorer_dir)
+        && let Ok(entries) = std::fs::read_dir(&explorer_dir)
+    {
+        let mut cache_files: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let p = entry.path();
+                let meta = std::fs::symlink_metadata(&p).ok()?;
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return None;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let lower = name.to_ascii_lowercase();
+                if (lower.starts_with("thumbcache_") || lower.starts_with("iconcache_"))
+                    && lower.ends_with(".db")
+                {
+                    Some((name, p))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        cache_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (name, path) in cache_files {
+            candidates.push(WindowsCandidate {
+                id_suffix: format!("explorer_cache:{name}"),
+                label: format!("Windows Explorer Cache: {name}"),
+                allowed_root: Some(explorer_dir.clone()),
+                path,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: false,
+                requires_elevation: None,
+                guard_process_names: vec!["explorer".to_string(), "explorer.exe".to_string()],
+                notes: Some(
+                    "Explorer thumbnail/icon cache DB; regenerated automatically (actively locked by explorer.exe during desktop sessions)"
+                        .to_string(),
+                ),
+            });
+        }
+    }
+
+    // Windows FontCache (LocalService FontCache service directory + optional user FontCache)
+    let font_cache_service = windir
+        .join("ServiceProfiles")
+        .join("LocalService")
+        .join("AppData")
+        .join("Local")
+        .join("FontCache");
+    if is_real_dir(&font_cache_service) {
+        let ps_script = build_reparse_safe_ps_clear_script(
+            "$p = Join-Path $env:WINDIR 'ServiceProfiles\\LocalService\\AppData\\Local\\FontCache'",
+            false,
+            false,
+            Some("FontCache"),
+            false,
+        );
+        let elevation = if needs_elev {
+            ElevationPlan::for_command(
+                profile,
+                "powershell",
+                &["-NoProfile", "-Command", &ps_script],
+                "Clear Windows FontCache service cache",
+            )
+        } else {
+            None
+        };
+        candidates.push(WindowsCandidate {
+            id_suffix: "fontcache_service".to_string(),
+            label: "Windows Font Cache (FontCache Service)".to_string(),
+            allowed_root: None,
+            path: font_cache_service,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::CliCommand {
+                program: "powershell".to_string(),
+                args: vec![
+                    "-NoProfile".to_string(),
+                    "-Command".to_string(),
+                    ps_script.to_string(),
+                ],
+            },
+            selected_by_default: elevation.is_none(),
+            requires_elevation: elevation,
+            guard_process_names: Vec::new(),
+            notes: Some(
+                "Stops FontCache service, clears cached font glyph/metric files without following junctions, and restarts FontCache (installed fonts are untouched)"
+                    .to_string(),
+            ),
+        });
+    }
+
+    if let Some(user_font_cache) = paths.expand_template("%LOCALAPPDATA%/FontCache")
+        && is_real_dir(&user_font_cache)
+    {
+        candidates.push(WindowsCandidate {
+            id_suffix: "fontcache_user".to_string(),
+            label: "Windows User Font Cache".to_string(),
+            allowed_root: user_font_cache.parent().map(Path::to_path_buf),
+            path: user_font_cache,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::FileDelete,
+            selected_by_default: true,
+            requires_elevation: None,
+            guard_process_names: Vec::new(),
+            notes: Some(
+                "Regenerable per-user Windows font cache (installed fonts are untouched)"
+                    .to_string(),
+            ),
         });
     }
 
@@ -354,6 +615,7 @@ pub fn collect_windows_candidates_with_roots(
                 method: CleanMethod::FileDelete,
                 selected_by_default: stale,
                 requires_elevation: None,
+                guard_process_names: Vec::new(),
                 notes: Some(
                     "Compiled GPU shaders regenerate automatically on launch; selected by default only when >= 14 days stale to avoid shader-compile stutter"
                         .to_string(),
@@ -367,13 +629,19 @@ pub fn collect_windows_candidates_with_roots(
         .join("SoftwareDistribution")
         .join("DeliveryOptimization")
         .join("Cache");
-    if delivery_opt_legacy.exists() {
-        let ps_script = "Get-ChildItem -LiteralPath (Join-Path $env:WINDIR 'SoftwareDistribution\\DeliveryOptimization\\Cache') -Force -ErrorAction Stop | Remove-Item -Recurse -Force -ErrorAction Stop";
+    if is_real_dir(&delivery_opt_legacy) {
+        let ps_script = build_reparse_safe_ps_clear_script(
+            "$p = Join-Path $env:WINDIR 'SoftwareDistribution\\DeliveryOptimization\\Cache'",
+            false,
+            false,
+            None,
+            false,
+        );
         let elevation = if needs_elev {
             ElevationPlan::for_command(
                 profile,
                 "powershell",
-                &["-NoProfile", "-Command", ps_script],
+                &["-NoProfile", "-Command", &ps_script],
                 "Clear Windows Delivery Optimization cache",
             )
         } else {
@@ -395,8 +663,9 @@ pub fn collect_windows_candidates_with_roots(
             },
             selected_by_default: elevation.is_none(),
             requires_elevation: elevation,
+            guard_process_names: Vec::new(),
             notes: Some(
-                "Clears Delivery Optimization cache contents while preserving directory"
+                "Clears Delivery Optimization cache contents without following NTFS junctions"
                     .to_string(),
             ),
         });
@@ -411,13 +680,19 @@ pub fn collect_windows_candidates_with_roots(
         .join("Windows")
         .join("DeliveryOptimization")
         .join("Cache");
-    if delivery_opt_service.exists() {
-        let ps_script = "$p = Join-Path $env:WINDIR 'ServiceProfiles\\NetworkService\\AppData\\Local\\Microsoft\\Windows\\DeliveryOptimization\\Cache'; Stop-Service -Name dosvc -Force -ErrorAction SilentlyContinue; try { if (Test-Path -LiteralPath $p) { Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Remove-Item -Recurse -Force -ErrorAction Stop } } finally { Start-Service -Name dosvc -ErrorAction SilentlyContinue }";
+    if is_real_dir(&delivery_opt_service) {
+        let ps_script = build_reparse_safe_ps_clear_script(
+            "$p = Join-Path $env:WINDIR 'ServiceProfiles\\NetworkService\\AppData\\Local\\Microsoft\\Windows\\DeliveryOptimization\\Cache'",
+            false,
+            false,
+            Some("dosvc"),
+            false,
+        );
         let elevation = if needs_elev {
             ElevationPlan::for_command(
                 profile,
                 "powershell",
-                &["-NoProfile", "-Command", ps_script],
+                &["-NoProfile", "-Command", &ps_script],
                 "Clear Windows Delivery Optimization service cache",
             )
         } else {
@@ -439,8 +714,9 @@ pub fn collect_windows_candidates_with_roots(
             },
             selected_by_default: elevation.is_none(),
             requires_elevation: elevation,
+            guard_process_names: Vec::new(),
             notes: Some(
-                "Stops dosvc, clears NetworkService Delivery Optimization cache contents, and restarts dosvc"
+                "Stops dosvc, clears NetworkService Delivery Optimization cache contents safely, and restarts dosvc"
                     .to_string(),
             ),
         });
@@ -448,13 +724,19 @@ pub fn collect_windows_candidates_with_roots(
 
     // Windows Update Download Cache
     let wu_download = windir.join("SoftwareDistribution").join("Download");
-    if wu_download.exists() {
-        let ps_script = "Stop-Service -Name wuauserv -Force -ErrorAction Stop; try { Get-ChildItem -LiteralPath (Join-Path $env:WINDIR 'SoftwareDistribution\\Download') -Force -ErrorAction Stop | Remove-Item -Recurse -Force -ErrorAction Stop } finally { Start-Service -Name wuauserv }";
+    if is_real_dir(&wu_download) {
+        let ps_script = build_reparse_safe_ps_clear_script(
+            "$p = Join-Path $env:WINDIR 'SoftwareDistribution\\Download'",
+            false,
+            false,
+            Some("wuauserv"),
+            true,
+        );
         let elevation = if needs_elev {
             ElevationPlan::for_command(
                 profile,
                 "powershell",
-                &["-NoProfile", "-Command", ps_script],
+                &["-NoProfile", "-Command", &ps_script],
                 "Clear Windows Update download cache",
             )
         } else {
@@ -476,8 +758,10 @@ pub fn collect_windows_candidates_with_roots(
             },
             selected_by_default: false,
             requires_elevation: elevation,
+            guard_process_names: Vec::new(),
             notes: Some(
-                "Stops wuauserv, clears Download contents, and restarts wuauserv".to_string(),
+                "Stops wuauserv, clears Download contents without following junctions, and restarts wuauserv"
+                    .to_string(),
             ),
         });
     }
@@ -485,12 +769,18 @@ pub fn collect_windows_candidates_with_roots(
     // Windows.old Previous Windows Installation (Caution, elevation-gated, never auto-selected)
     let windows_old = system_drive.join("Windows.old");
     if is_real_dir(&windows_old) {
-        let ps_script = "$root = if ($env:SystemDrive.EndsWith(':')) { $env:SystemDrive + '\\' } else { $env:SystemDrive }; $p = Join-Path $root 'Windows.old'; if (Test-Path -LiteralPath $p) { takeown /F $p /R /D Y | Out-Null; icacls $p /grant Administrators:F /T /C /Q | Out-Null; Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Stop }";
+        let ps_script = build_reparse_safe_ps_clear_script(
+            "$root = if ($env:SystemDrive.EndsWith(':')) { $env:SystemDrive + '\\' } else { $env:SystemDrive }; $p = Join-Path $root 'Windows.old'",
+            true,
+            true,
+            None,
+            false,
+        );
         let elevation = if needs_elev {
             ElevationPlan::for_command(
                 profile,
                 "powershell",
-                &["-NoProfile", "-Command", ps_script],
+                &["-NoProfile", "-Command", &ps_script],
                 "Remove previous Windows installation (Windows.old)",
             )
         } else {
@@ -512,8 +802,9 @@ pub fn collect_windows_candidates_with_roots(
             },
             selected_by_default: false,
             requires_elevation: elevation,
+            guard_process_names: Vec::new(),
             notes: Some(
-                "Removes the previous Windows installation backup; deleting Windows.old prevents rolling back the Windows upgrade."
+                "Removes the previous Windows installation backup safely without following junctions; deleting Windows.old prevents rolling back the Windows upgrade."
                     .to_string(),
             ),
         });
@@ -524,7 +815,7 @@ pub fn collect_windows_candidates_with_roots(
         && let Some(winget_cache) = paths.expand_template(
             "%LOCALAPPDATA%/Packages/Microsoft.DesktopAppInstaller_8wekyb3d8bbwe/LocalCache",
         )
-        && winget_cache.exists()
+        && is_real_dir(&winget_cache)
     {
         candidates.push(WindowsCandidate {
             id_suffix: "winget".to_string(),
@@ -535,14 +826,14 @@ pub fn collect_windows_candidates_with_roots(
             method: CleanMethod::FileDelete,
             selected_by_default: true,
             requires_elevation: None,
+            guard_process_names: Vec::new(),
             notes: None,
         });
     }
 
     // Scoop cache
     if let Some(scoop_cache) = paths.expand_template("~/scoop/cache")
-        && (profile.has_pkg_manager(PackageManager::Scoop) || scoop_cache.exists())
-        && scoop_cache.exists()
+        && is_real_dir(&scoop_cache)
     {
         candidates.push(WindowsCandidate {
             id_suffix: "scoop".to_string(),
@@ -553,6 +844,7 @@ pub fn collect_windows_candidates_with_roots(
             method: CleanMethod::FileDelete,
             selected_by_default: true,
             requires_elevation: None,
+            guard_process_names: Vec::new(),
             notes: None,
         });
     }
@@ -560,7 +852,7 @@ pub fn collect_windows_candidates_with_roots(
     // Chocolatey cache / logs
     if profile.has_pkg_manager(PackageManager::Choco)
         && let Some(choco_temp) = paths.expand_template("%TEMP%/chocolatey")
-        && choco_temp.exists()
+        && is_real_dir(&choco_temp)
     {
         candidates.push(WindowsCandidate {
             id_suffix: "choco".to_string(),
@@ -571,6 +863,7 @@ pub fn collect_windows_candidates_with_roots(
             method: CleanMethod::FileDelete,
             selected_by_default: true,
             requires_elevation: None,
+            guard_process_names: Vec::new(),
             notes: None,
         });
     }
@@ -610,13 +903,14 @@ impl CleanerModule for WindowsSystemCleaner {
             return Err(CleanerError::Cancelled);
         }
 
+        let processes = list_processes_blocking_safe(ctx.inspector)?;
         let profile = ctx.profile.clone();
         let paths = ctx.paths.clone();
         let excludes = ctx.excludes.to_vec();
         let cancel_bg = cancel.clone();
 
         let (items, total_files, total_bytes) = run_blocking_scan(move || {
-            let protected_ctx = ProtectedScanContext::for_paths(&paths);
+            let protected_ctx = shared_protected_scan_context(&paths);
             let candidates = collect_windows_candidates(&profile, &paths);
             let mut items = Vec::new();
             let mut total_files = 0u64;
@@ -659,9 +953,11 @@ impl CleanerModule for WindowsSystemCleaner {
                 total_files = total_files.saturating_add(file_count);
                 total_bytes = total_bytes.saturating_add(size_bytes);
 
+                let active_pids = matching_process_pids(&processes, &cand.guard_process_names);
                 let selected_by_default = cand.selected_by_default
                     && cand.requires_elevation.is_none()
-                    && cand.risk == RiskLevel::Safe;
+                    && cand.risk == RiskLevel::Safe
+                    && active_pids.is_empty();
 
                 items.push(CleanItem {
                     id: make_item_id("system.windows", &cand.id_suffix),
@@ -676,12 +972,22 @@ impl CleanerModule for WindowsSystemCleaner {
                     method: cand.method,
                     selected_by_default,
                     requires_elevation: cand.requires_elevation,
-                    active_pids: Vec::new(),
+                    active_pids,
                     activity: None,
-                    guard_process_names: Vec::new(),
+                    guard_process_names: cand.guard_process_names,
                     guard_app_label: None,
                     notes: cand.notes,
                 });
+            }
+
+            if !cancel_bg.is_cancelled()
+                && let Some(winsxs_info) = probe_winsxs_component_store(&profile)
+                && let Some(winsxs_item) =
+                    build_winsxs_clean_item(&profile, &default_windir(), &winsxs_info, &excludes)
+            {
+                total_files = total_files.saturating_add(winsxs_item.file_count);
+                total_bytes = total_bytes.saturating_add(winsxs_item.size_bytes);
+                items.push(winsxs_item);
             }
 
             Ok((items, total_files, total_bytes))
@@ -693,5 +999,335 @@ impl CleanerModule for WindowsSystemCleaner {
         }
 
         Ok(items)
+    }
+}
+
+/// Converts [`WinSxSComponentStoreInfo`] probed from `DISM /AnalyzeComponentStore` into a
+/// [`CleanItem`] running `dism.exe /Online /Cleanup-Image /StartComponentCleanup`.
+#[must_use]
+pub fn build_winsxs_clean_item(
+    profile: &PlatformProfile,
+    windir: &Path,
+    info: &WinSxSComponentStoreInfo,
+    excludes: &[String],
+) -> Option<CleanItem> {
+    if !matches!(profile.os, OsKind::Windows { .. }) {
+        return None;
+    }
+    if info.reclaimable_bytes == 0 && !info.cleanup_recommended {
+        return None;
+    }
+    let winsxs_path = windir.join("WinSxS");
+    if is_excluded(&winsxs_path, excludes) {
+        return None;
+    }
+
+    let args = ["/Online", "/Cleanup-Image", "/StartComponentCleanup"];
+    let elevation = if profile.privilege != PrivilegeLevel::Administrator {
+        ElevationPlan::for_command(
+            profile,
+            "dism.exe",
+            &args,
+            "Clean superseded Windows Component Store (WinSxS) backups",
+        )
+    } else {
+        None
+    };
+
+    let mut notes = format!(
+        "Runs DISM /StartComponentCleanup to remove superseded WinSxS component backups ({} bytes reclaimable",
+        info.reclaimable_bytes
+    );
+    if let Some(pkgs) = info.reclaimable_packages {
+        notes.push_str(&format!(", {pkgs} reclaimable package(s)"));
+    }
+    if let Some(last) = &info.last_cleanup {
+        notes.push_str(&format!(", last cleanup: {last}"));
+    }
+    notes.push(')');
+
+    Some(CleanItem {
+        id: make_item_id("system.windows", "winsxs"),
+        cleaner_id: "system.windows".to_string(),
+        label: "Windows Component Store (WinSxS)".to_string(),
+        path: winsxs_path,
+        allowed_root: None,
+        size_bytes: info.reclaimable_bytes,
+        file_count: u64::from(info.reclaimable_packages.unwrap_or(1).max(1)),
+        category: CleanerCategory::System,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::CliCommand {
+            program: "dism.exe".to_string(),
+            args: args.iter().map(|s| (*s).to_string()).collect(),
+        },
+        selected_by_default: false,
+        requires_elevation: elevation,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: Some(notes),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use broomie_platform::ElevationTool;
+    use tempfile::TempDir;
+
+    fn win_profile(priv_level: PrivilegeLevel) -> PlatformProfile {
+        PlatformProfile {
+            os: OsKind::Windows {
+                build: "26100".to_string(),
+            },
+            arch: "x86_64".to_string(),
+            hostname: "win-test".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: priv_level,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: vec![ElevationTool::WindowsUac],
+        }
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn windows_wer_explorer_fontcache_and_winsxs_candidates() {
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path();
+        let home = root.join("Users/Alice");
+        let windir = root.join("Windows");
+        let system_drive = root.join("CDrive");
+        let paths = StandardPaths::for_home(home.clone());
+
+        let write = |p: &Path, b: &[u8]| {
+            std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            std::fs::write(p, b).expect("write");
+        };
+
+        write(
+            &home.join("AppData/Local/CrashDumps/app.exe.dmp"),
+            b"minidump",
+        );
+        write(
+            &home.join("AppData/Local/Microsoft/Windows/WER/ReportQueue/AppCrash_1/Report.wer"),
+            b"wer-q",
+        );
+        write(
+            &home.join("AppData/Local/Microsoft/Windows/WER/ReportArchive/AppCrash_2/Report.wer"),
+            b"wer-a",
+        );
+        write(
+            &system_drive.join("ProgramData/Microsoft/Windows/WER/ReportQueue/SysCrash/Report.wer"),
+            b"sys-wer-q",
+        );
+        write(
+            &system_drive
+                .join("ProgramData/Microsoft/Windows/WER/ReportArchive/SysCrash/Report.wer"),
+            b"sys-wer-a",
+        );
+        write(
+            &home.join("AppData/Local/Microsoft/Windows/Explorer/thumbcache_256.db"),
+            b"thumb",
+        );
+        write(
+            &home.join("AppData/Local/Microsoft/Windows/Explorer/iconcache_32.db"),
+            b"icon",
+        );
+        // Unrelated file in Explorer dir must NOT be matched
+        write(
+            &home.join("AppData/Local/Microsoft/Windows/Explorer/UserCustom.db"),
+            b"keep",
+        );
+        write(
+            &windir.join("ServiceProfiles/LocalService/AppData/Local/FontCache/FontCache-S-1.dat"),
+            b"fontcache-svc",
+        );
+        write(
+            &home.join("AppData/Local/FontCache/FontCache.dat"),
+            b"fontcache-usr",
+        );
+        // Installed fonts must NEVER be touched
+        write(&windir.join("Fonts/segoeui.ttf"), b"font-file");
+
+        let profile = win_profile(PrivilegeLevel::User);
+        let cands = collect_windows_candidates_with_roots(&profile, &paths, &windir, &system_drive);
+
+        for expected in [
+            "crashdumps",
+            "wer:user_report_queue",
+            "wer:user_report_archive",
+            "wer:system_report_queue",
+            "wer:system_report_archive",
+            "explorer_cache:thumbcache_256.db",
+            "explorer_cache:iconcache_32.db",
+            "fontcache_service",
+            "fontcache_user",
+        ] {
+            assert!(
+                cands.iter().any(|c| c.id_suffix == expected),
+                "missing candidate {expected}"
+            );
+        }
+        assert!(
+            !cands
+                .iter()
+                .any(|c| c.path.to_string_lossy().contains("UserCustom.db"))
+        );
+        assert!(
+            !cands
+                .iter()
+                .any(|c| c.path.to_string_lossy().contains("segoeui.ttf"))
+        );
+
+        let info = WinSxSComponentStoreInfo {
+            explorer_reported_bytes: Some(10_000_000_000),
+            actual_bytes: Some(9_000_000_000),
+            shared_with_windows_bytes: Some(5_000_000_000),
+            backups_and_disabled_features_bytes: Some(2_000_000_000),
+            cache_and_temp_bytes: Some(1_000_000_000),
+            reclaimable_bytes: 3_000_000_000,
+            reclaimable_packages: Some(3),
+            cleanup_recommended: true,
+            last_cleanup: Some("2026-01-01".to_string()),
+        };
+        let item = build_winsxs_clean_item(&profile, &windir, &info, &[]).expect("winsxs item");
+        assert_eq!(item.size_bytes, 3_000_000_000);
+        assert_eq!(item.file_count, 3);
+        assert!(!item.selected_by_default);
+        assert!(item.requires_elevation.is_some());
+        assert_eq!(
+            item.method,
+            CleanMethod::CliCommand {
+                program: "dism.exe".to_string(),
+                args: vec![
+                    "/Online".to_string(),
+                    "/Cleanup-Image".to_string(),
+                    "/StartComponentCleanup".to_string(),
+                ],
+            }
+        );
+
+        let admin_item = build_winsxs_clean_item(
+            &win_profile(PrivilegeLevel::Administrator),
+            &windir,
+            &info,
+            &[],
+        )
+        .expect("admin winsxs");
+        assert!(admin_item.requires_elevation.is_none());
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn cln01_cln23_reparse_safe_scripts_locale_dism_and_explorer_guards() {
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path();
+        let home = root.join("Users/Alice");
+        let windir = root.join("Windows");
+        let system_drive = root.join("CDrive");
+        let paths = StandardPaths::for_home(home.clone());
+
+        let write = |p: &Path, b: &[u8]| {
+            std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            std::fs::write(p, b).expect("write");
+        };
+
+        write(
+            &system_drive.join("ProgramData/Microsoft/Windows/WER/ReportQueue/SysCrash/Report.wer"),
+            b"sys-wer-q",
+        );
+        write(
+            &windir.join("SoftwareDistribution/DeliveryOptimization/Cache/do.dat"),
+            b"do",
+        );
+        write(&windir.join("SoftwareDistribution/Download/wu.cab"), b"wu");
+        write(&system_drive.join("Windows.old/Users/old.txt"), b"old");
+        write(
+            &home.join("AppData/Local/Microsoft/Windows/Explorer/thumbcache_256.db"),
+            b"thumb",
+        );
+
+        let profile = win_profile(PrivilegeLevel::User);
+        let cands = collect_windows_candidates_with_roots(&profile, &paths, &windir, &system_drive);
+
+        for id in [
+            "wer:system_report_queue",
+            "delivery_optimization",
+            "windows_update",
+            "windows_old",
+        ] {
+            let cand = cands
+                .iter()
+                .find(|c| c.id_suffix == id)
+                .unwrap_or_else(|| panic!("missing candidate {id}"));
+            let CleanMethod::CliCommand { program, args } = &cand.method else {
+                panic!("expected CliCommand for {id}, got {:?}", cand.method);
+            };
+            assert_eq!(program, "powershell");
+            let script = args.last().expect("powershell script arg");
+            assert!(
+                script.contains("ReparsePoint"),
+                "{id} script must skip junctions/reparse points: {script}"
+            );
+            assert!(
+                !script.contains("Remove-Item -Recurse"),
+                "{id} script must never use Remove-Item -Recurse: {script}"
+            );
+            assert!(
+                !script.contains("/D Y") && !script.contains("Administrators:F"),
+                "{id} script must not assume English locale (/D Y or Administrators:F): {script}"
+            );
+            if id == "windows_old" {
+                assert!(
+                    script.contains("*S-1-5-32-544"),
+                    "windows_old must grant ACL via locale-independent SID *S-1-5-32-544"
+                );
+            }
+        }
+
+        let thumb = cands
+            .iter()
+            .find(|c| c.id_suffix == "explorer_cache:thumbcache_256.db")
+            .expect("thumbcache candidate");
+        assert!(!thumb.selected_by_default);
+        assert!(
+            thumb
+                .guard_process_names
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case("explorer.exe")),
+            "thumbcache cleanup must guard against running explorer.exe"
+        );
+
+        // CLN-23: DISM parser handles English `10,234.50 MB` and European `1.234,50 MB`
+        let en = "\
+Windows Explorer Reported Size of Component Store : 10,234.50 MB
+Actual Size of Component Store : 9,000.00 MB
+Shared with Windows : 5,000.00 MB
+Backups and Disabled Features : 2,500.00 MB
+Cache and Temporary Data : 500.00 MB
+Date of Last Cleanup : 2026-01-01
+Number of Reclaimable Packages : 4
+Component Store Cleanup Recommended : Yes
+";
+        let parsed_en = parse_dism_component_store_output(en).expect("parse English DISM");
+        assert_eq!(parsed_en.reclaimable_packages, Some(4));
+        assert!(
+            parsed_en.explorer_reported_bytes.expect("reported") > 10_000_000_000,
+            "10,234.50 MB must parse > 10 GB"
+        );
+        assert_eq!(parsed_en.reclaimable_bytes, 3_000 * 1024 * 1024);
+
+        let eu = "\
+Windows Explorer Reported Size of Component Store : 1.234,50 MB
+Backups and Disabled Features : 1.000,00 MB
+Cache and Temporary Data : 234,50 MB
+";
+        let parsed_eu = parse_dism_component_store_output(eu).expect("parse European DISM");
+        assert!(parsed_eu.explorer_reported_bytes.expect("eu") > 1_200_000_000);
+        assert!(probe_winsxs_component_store(&profile).is_none());
     }
 }

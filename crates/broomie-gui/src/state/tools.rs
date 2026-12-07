@@ -140,6 +140,7 @@ impl OrphanSortBy {
 /// Confidence filter for Orphaned App Data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemnantConfidenceFilter {
+    Definite,
     High,
     Medium,
     Low,
@@ -148,6 +149,7 @@ pub enum RemnantConfidenceFilter {
 impl RemnantConfidenceFilter {
     pub const fn matches(self, c: RemnantConfidence) -> bool {
         match self {
+            Self::Definite => matches!(c, RemnantConfidence::Definite),
             Self::High => matches!(c, RemnantConfidence::High),
             Self::Medium => matches!(c, RemnantConfidence::Medium),
             Self::Low => matches!(c, RemnantConfidence::Low),
@@ -279,23 +281,50 @@ impl GuiState {
         self.pending_opt_confirm = None;
     }
 
-    /// Returns filtered & sorted installed apps based on `apps_search_query`, global
-    /// `search_query`, `apps_source_filter`, `apps_sort_by`, and `apps_sort_desc`.
-    pub fn filtered_installed_apps(&self) -> Vec<&InstalledApp> {
+    /// Rebuilds cached filtered & sorted installed app indices on [`GuiState`].
+    pub fn rebuild_apps_cache(&mut self) {
         let global_query = self.search_query.trim().to_ascii_lowercase();
         let local_query = self.apps_search_query.trim().to_ascii_lowercase();
-        let mut out: Vec<&InstalledApp> = self
+        let mut indices = self.compute_filtered_installed_app_indices(&global_query, &local_query);
+        let _ = &mut indices;
+        self.cached_filtered_app_indices = indices;
+        self.cached_app_filter_key = (
+            self.installed_apps.len(),
+            self.search_query.clone(),
+            self.apps_search_query.clone(),
+            self.apps_source_filter.clone(),
+            self.apps_sort_by,
+            self.apps_sort_desc,
+        );
+    }
+
+    fn is_apps_cache_valid(&self) -> bool {
+        self.cached_app_filter_key.0 == self.installed_apps.len()
+            && self.cached_app_filter_key.1 == self.search_query
+            && self.cached_app_filter_key.2 == self.apps_search_query
+            && self.cached_app_filter_key.3 == self.apps_source_filter
+            && self.cached_app_filter_key.4 == self.apps_sort_by
+            && self.cached_app_filter_key.5 == self.apps_sort_desc
+    }
+
+    fn compute_filtered_installed_app_indices(
+        &self,
+        global_query: &str,
+        local_query: &str,
+    ) -> Vec<usize> {
+        let mut out: Vec<usize> = self
             .installed_apps
             .iter()
-            .filter(|app| {
+            .enumerate()
+            .filter_map(|(idx, app)| {
                 if let Some(src) = &self.apps_source_filter
                     && !super::format_app_source(app.source).eq_ignore_ascii_case(src)
                     && !format!("{:?}", app.source).eq_ignore_ascii_case(src)
                 {
-                    return false;
+                    return None;
                 }
-                let hay = if !global_query.is_empty() || !local_query.is_empty() {
-                    format!(
+                if !global_query.is_empty() || !local_query.is_empty() {
+                    let hay = format!(
                         "{} {} {} {}",
                         app.name,
                         app.identifier,
@@ -305,22 +334,22 @@ impl GuiState {
                             .map(|p| p.display().to_string())
                             .unwrap_or_default()
                     )
-                    .to_ascii_lowercase()
-                } else {
-                    String::new()
-                };
-                if !global_query.is_empty() && !hay.contains(&global_query) {
-                    return false;
+                    .to_ascii_lowercase();
+                    if !global_query.is_empty() && !hay.contains(global_query) {
+                        return None;
+                    }
+                    if !local_query.is_empty() && !hay.contains(local_query) {
+                        return None;
+                    }
                 }
-                if !local_query.is_empty() && !hay.contains(&local_query) {
-                    return false;
-                }
-                true
+                Some(idx)
             })
             .collect();
 
         let desc = self.apps_sort_desc;
-        out.sort_by(|a, b| {
+        out.sort_by(|&ia, &ib| {
+            let a = &self.installed_apps[ia];
+            let b = &self.installed_apps[ib];
             let primary = match self.apps_sort_by {
                 AppSortBy::Name => {
                     let o = a
@@ -352,6 +381,52 @@ impl GuiState {
                 .then_with(|| a.identifier.cmp(&b.identifier))
         });
         out
+    }
+
+    /// Returns count of filtered installed apps in `O(1)` when cache is warm.
+    pub fn filtered_installed_apps_len(&self) -> usize {
+        if self.is_apps_cache_valid() {
+            self.cached_filtered_app_indices.len()
+        } else {
+            let global_query = self.search_query.trim().to_ascii_lowercase();
+            let local_query = self.apps_search_query.trim().to_ascii_lowercase();
+            self.compute_filtered_installed_app_indices(&global_query, &local_query)
+                .len()
+        }
+    }
+
+    /// Returns filtered installed app at `idx` in `O(1)` when cache is warm.
+    pub fn filtered_installed_app_at(&self, idx: usize) -> Option<&InstalledApp> {
+        if self.is_apps_cache_valid() {
+            self.cached_filtered_app_indices
+                .get(idx)
+                .and_then(|&src| self.installed_apps.get(src))
+        } else {
+            let global_query = self.search_query.trim().to_ascii_lowercase();
+            let local_query = self.apps_search_query.trim().to_ascii_lowercase();
+            let indices = self.compute_filtered_installed_app_indices(&global_query, &local_query);
+            indices
+                .get(idx)
+                .and_then(|&src| self.installed_apps.get(src))
+        }
+    }
+
+    /// Returns filtered & sorted installed apps based on `apps_search_query`, global
+    /// `search_query`, `apps_source_filter`, `apps_sort_by`, and `apps_sort_desc`.
+    pub fn filtered_installed_apps(&self) -> Vec<&InstalledApp> {
+        if self.is_apps_cache_valid() {
+            return self
+                .cached_filtered_app_indices
+                .iter()
+                .filter_map(|&idx| self.installed_apps.get(idx))
+                .collect();
+        }
+        let global_query = self.search_query.trim().to_ascii_lowercase();
+        let local_query = self.apps_search_query.trim().to_ascii_lowercase();
+        self.compute_filtered_installed_app_indices(&global_query, &local_query)
+            .into_iter()
+            .filter_map(|idx| self.installed_apps.get(idx))
+            .collect()
     }
 }
 
@@ -632,12 +707,17 @@ impl GuiState {
         }
     }
 
-    /// Selects all high-confidence orphaned app data entries.
+    /// Selects all high/definite-confidence orphaned app data entries.
     pub fn select_high_confidence_orphans(&mut self) {
         let ids: Vec<String> = self
             .orphaned_app_data
             .iter()
-            .filter(|e| e.confidence == RemnantConfidence::High)
+            .filter(|e| {
+                matches!(
+                    e.confidence,
+                    RemnantConfidence::Definite | RemnantConfidence::High
+                )
+            })
             .map(|e| e.id.clone())
             .collect();
         for id in ids {

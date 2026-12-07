@@ -1,4 +1,5 @@
-use std::cmp::Ordering;
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::sync::{Mutex, OnceLock};
@@ -14,6 +15,153 @@ use sysinfo::{
 use crate::error::MonitorError;
 
 const TOP_PROCESS_LIMIT: usize = 10;
+#[cfg(target_os = "linux")]
+const MAX_WAKEUP_SAMPLE_PIDS: usize = 64;
+
+/// Qualitative energy impact tier derived from [`ProcessEnergyImpact::power_score`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnergyImpactTier {
+    /// Minimal background power draw (`power_score < 8.0`).
+    #[default]
+    Low,
+    /// Noticeable sustained CPU, I/O, or wakeup activity (`8.0..25.0`).
+    Moderate,
+    /// Significant battery/thermal impact (`25.0..60.0`).
+    High,
+    /// Heavy multi-resource power draw (`>= 60.0`).
+    VeryHigh,
+}
+
+/// Per-process estimated energy impact combining CPU, wakeups, disk I/O, and GPU activity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProcessEnergyImpact {
+    /// Process identifier.
+    pub pid: u32,
+    /// Executable or process name.
+    pub name: String,
+    /// Composite deterministic energy impact score (`>= 0.0`).
+    pub power_score: f32,
+    /// CPU utilization percentage.
+    pub cpu_percent: f32,
+    /// Context-switch / timer wakeups per second.
+    pub wakeups_per_sec: f64,
+    /// Combined disk read + write throughput in bytes per second.
+    pub disk_io_bytes_per_sec: f64,
+    /// Optional GPU busy percentage (`0.0..=100.0`).
+    pub gpu_busy_percent: Option<f32>,
+    /// Qualitative impact tier derived from `power_score`.
+    pub impact_tier: EnergyImpactTier,
+}
+
+/// Input telemetry record for [`compute_process_energy_impacts`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcessEnergyInput {
+    /// Process identifier.
+    pub pid: u32,
+    /// Executable or process name.
+    pub name: String,
+    /// CPU utilization percentage.
+    pub cpu_percent: f32,
+    /// Context-switch / timer wakeups per second.
+    pub wakeups_per_sec: f64,
+    /// Combined disk read + write throughput in bytes per second.
+    pub disk_io_bytes_per_sec: f64,
+    /// Optional GPU busy percentage (`0.0..=100.0`).
+    pub gpu_busy_percent: Option<f32>,
+}
+
+fn sanitize_nonneg_f32(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
+fn sanitize_nonneg_f64(v: f64) -> f64 {
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
+/// Computes deterministic `(power_score, impact_tier)` from sanitized per-process metrics.
+#[must_use]
+pub fn compute_process_energy_score(
+    cpu_percent: f32,
+    wakeups_per_sec: f64,
+    disk_io_bytes_per_sec: f64,
+    gpu_busy_percent: Option<f32>,
+) -> (f32, EnergyImpactTier) {
+    let cpu = f64::from(sanitize_nonneg_f32(cpu_percent));
+    let wakeups = sanitize_nonneg_f64(wakeups_per_sec);
+    let disk_bytes = sanitize_nonneg_f64(disk_io_bytes_per_sec);
+    let gpu = gpu_busy_percent
+        .map(sanitize_nonneg_f32)
+        .map(|g| f64::from(g.min(100.0)))
+        .unwrap_or(0.0);
+
+    let wakeup_pts = (wakeups / 25.0).min(100.0);
+    let disk_mib_s = disk_bytes / (1024.0 * 1024.0);
+    let disk_pts = (disk_mib_s * 0.5).min(50.0);
+    let gpu_pts = gpu * 0.6;
+
+    let raw_score = cpu + wakeup_pts + disk_pts + gpu_pts;
+    let power_score = ((raw_score * 100.0).round() / 100.0) as f32;
+    let tier = if power_score >= 60.0 {
+        EnergyImpactTier::VeryHigh
+    } else if power_score >= 25.0 {
+        EnergyImpactTier::High
+    } else if power_score >= 8.0 {
+        EnergyImpactTier::Moderate
+    } else {
+        EnergyImpactTier::Low
+    };
+    (power_score, tier)
+}
+
+/// Deterministically scores and ranks processes by estimated energy impact descending.
+#[must_use]
+pub fn compute_process_energy_impacts(
+    inputs: &[ProcessEnergyInput],
+    limit: usize,
+) -> Vec<ProcessEnergyImpact> {
+    if limit == 0 || inputs.is_empty() {
+        return Vec::new();
+    }
+
+    let mut impacts: Vec<ProcessEnergyImpact> = inputs
+        .iter()
+        .map(|input| {
+            let cpu_percent = sanitize_nonneg_f32(input.cpu_percent);
+            let wakeups_per_sec = sanitize_nonneg_f64(input.wakeups_per_sec);
+            let disk_io_bytes_per_sec = sanitize_nonneg_f64(input.disk_io_bytes_per_sec);
+            let gpu_busy_percent = input
+                .gpu_busy_percent
+                .filter(|g| g.is_finite())
+                .map(|g| g.clamp(0.0, 100.0));
+            let (power_score, impact_tier) = compute_process_energy_score(
+                cpu_percent,
+                wakeups_per_sec,
+                disk_io_bytes_per_sec,
+                gpu_busy_percent,
+            );
+            ProcessEnergyImpact {
+                pid: input.pid,
+                name: input.name.clone(),
+                power_score,
+                cpu_percent,
+                wakeups_per_sec,
+                disk_io_bytes_per_sec,
+                gpu_busy_percent,
+                impact_tier,
+            }
+        })
+        .collect();
+
+    impacts.sort_by(|a, b| {
+        b.power_score
+            .total_cmp(&a.power_score)
+            .then_with(|| b.cpu_percent.total_cmp(&a.cpu_percent))
+            .then_with(|| b.disk_io_bytes_per_sec.total_cmp(&a.disk_io_bytes_per_sec))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    impacts.truncate(limit);
+    impacts
+}
 
 /// Per-disk capacity and I/O throughput statistics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,6 +193,9 @@ pub struct TopProcessEntry {
     pub mem_bytes: u64,
     /// Disk write rate in bytes per second since previous sample.
     pub disk_write_bytes_per_sec: f64,
+    /// Composite energy impact score (`PowerScore`), if computed.
+    #[serde(default)]
+    pub energy_impact_score: Option<f32>,
 }
 
 /// Point-in-time host resource telemetry snapshot.
@@ -80,6 +231,9 @@ pub struct ResourceSnapshot {
     pub disks: Vec<DiskStats>,
     /// Top processes ranked by CPU usage (tie-broken by memory).
     pub top_processes: Vec<TopProcessEntry>,
+    /// Top processes ranked by estimated energy impact (`PowerScore`).
+    #[serde(default)]
+    pub process_energy: Vec<ProcessEnergyImpact>,
     /// Best-effort CPU package/core temperature in Celsius.
     pub cpu_temp_celsius: Option<f32>,
     /// Best-effort GPU temperature in Celsius.
@@ -96,6 +250,8 @@ pub struct ResourceMonitor {
     components: Option<Components>,
     gpus: Option<Gpus>,
     last_sample_at: Instant,
+    #[cfg(target_os = "linux")]
+    prev_ctxt_switches: HashMap<u32, u64>,
 }
 
 impl std::fmt::Debug for ResourceMonitor {
@@ -143,6 +299,8 @@ impl ResourceMonitor {
             components,
             gpus,
             last_sample_at: baseline_at,
+            #[cfg(target_os = "linux")]
+            prev_ctxt_switches: HashMap::new(),
         })
     }
 
@@ -195,7 +353,7 @@ impl ResourceMonitor {
         let net_tx_bytes_per_sec = net_tx_bytes as f64 / dt_secs;
 
         let disks = self.collect_disks(dt_secs);
-        let top_processes = self.collect_top_processes(dt_secs);
+        let (top_processes, process_energy) = self.collect_top_processes_and_energy(dt_secs);
         let (cpu_temp_celsius, gpu_temp_celsius) = self.collect_temperatures();
         let gpu_usage_percent = self.collect_gpu_usage();
 
@@ -215,6 +373,7 @@ impl ResourceMonitor {
             net_total_tx_bytes,
             disks,
             top_processes,
+            process_energy,
             cpu_temp_celsius,
             gpu_temp_celsius,
             gpu_usage_percent,
@@ -276,54 +435,128 @@ impl ResourceMonitor {
     }
 
     fn collect_disks(&self, dt_secs: f64) -> Vec<DiskStats> {
-        let candidates = self
-            .disks
-            .iter()
-            .map(|disk| {
-                let usage = disk.usage();
-                DiskCandidate {
-                    stats: DiskStats {
-                        name: disk.name().to_string_lossy().into_owned(),
-                        mount_point: disk.mount_point().to_path_buf(),
-                        total_bytes: disk.total_space(),
-                        available_bytes: disk.available_space(),
-                        read_bytes_per_sec: usage.read_bytes as f64 / dt_secs,
-                        write_bytes_per_sec: usage.written_bytes as f64 / dt_secs,
-                    },
-                    file_system: disk.file_system().to_string_lossy().into_owned(),
-                    is_read_only: disk.is_read_only(),
-                }
-            })
-            .collect();
-        filter_and_dedup_disks(candidates)
+        collect_disks_from_sysinfo(&self.disks, Some(dt_secs))
     }
 
-    fn collect_top_processes(&self, dt_secs: f64) -> Vec<TopProcessEntry> {
-        let mut entries: Vec<TopProcessEntry> = self
+    fn collect_top_processes_and_energy(
+        &mut self,
+        dt_secs: f64,
+    ) -> (Vec<TopProcessEntry>, Vec<ProcessEnergyImpact>) {
+        struct RawProc {
+            pid: u32,
+            name: String,
+            cpu_percent: f32,
+            mem_bytes: u64,
+            disk_write_bytes_per_sec: f64,
+            disk_io_bytes_per_sec: f64,
+        }
+
+        let mut raw_procs: Vec<RawProc> = self
             .system
             .processes()
             .values()
             .map(|proc| {
                 let io = proc.disk_usage();
-                TopProcessEntry {
+                let write_rate = io.written_bytes as f64 / dt_secs;
+                let total_io_rate = io.read_bytes.saturating_add(io.written_bytes) as f64 / dt_secs;
+                RawProc {
                     pid: proc.pid().as_u32(),
                     name: proc.name().to_string_lossy().into_owned(),
                     cpu_percent: proc.cpu_usage(),
                     mem_bytes: proc.memory(),
-                    disk_write_bytes_per_sec: io.written_bytes as f64 / dt_secs,
+                    disk_write_bytes_per_sec: write_rate,
+                    disk_io_bytes_per_sec: total_io_rate,
                 }
             })
             .collect();
 
-        entries.sort_by(|a, b| {
-            b.cpu_percent
-                .partial_cmp(&a.cpu_percent)
-                .unwrap_or(Ordering::Equal)
+        raw_procs.sort_by(|a, b| {
+            let a_cpu = if a.cpu_percent.is_finite() {
+                a.cpu_percent
+            } else {
+                0.0
+            };
+            let b_cpu = if b.cpu_percent.is_finite() {
+                b.cpu_percent
+            } else {
+                0.0
+            };
+            b_cpu
+                .total_cmp(&a_cpu)
                 .then_with(|| b.mem_bytes.cmp(&a.mem_bytes))
                 .then_with(|| a.pid.cmp(&b.pid))
         });
-        entries.truncate(TOP_PROCESS_LIMIT);
-        entries
+
+        #[cfg(target_os = "linux")]
+        let top_pids: Vec<u32> = raw_procs
+            .iter()
+            .take(MAX_WAKEUP_SAMPLE_PIDS)
+            .map(|p| p.pid)
+            .collect();
+        #[cfg(target_os = "linux")]
+        let wakeups_by_pid = self.sample_linux_wakeups_per_sec(&top_pids, dt_secs);
+        #[cfg(not(target_os = "linux"))]
+        let wakeups_by_pid: std::collections::HashMap<u32, f64> = std::collections::HashMap::new();
+
+        let energy_inputs: Vec<ProcessEnergyInput> = raw_procs
+            .iter()
+            .map(|p| ProcessEnergyInput {
+                pid: p.pid,
+                name: p.name.clone(),
+                cpu_percent: p.cpu_percent,
+                wakeups_per_sec: wakeups_by_pid.get(&p.pid).copied().unwrap_or(0.0),
+                disk_io_bytes_per_sec: p.disk_io_bytes_per_sec,
+                gpu_busy_percent: None,
+            })
+            .collect();
+
+        let process_energy = compute_process_energy_impacts(&energy_inputs, TOP_PROCESS_LIMIT);
+
+        let top_processes = raw_procs
+            .into_iter()
+            .take(TOP_PROCESS_LIMIT)
+            .map(|p| {
+                let wakeups = wakeups_by_pid.get(&p.pid).copied().unwrap_or(0.0);
+                let (score, _) = compute_process_energy_score(
+                    p.cpu_percent,
+                    wakeups,
+                    p.disk_io_bytes_per_sec,
+                    None,
+                );
+                TopProcessEntry {
+                    pid: p.pid,
+                    name: p.name,
+                    cpu_percent: p.cpu_percent,
+                    mem_bytes: p.mem_bytes,
+                    disk_write_bytes_per_sec: p.disk_write_bytes_per_sec,
+                    energy_impact_score: Some(score),
+                }
+            })
+            .collect();
+
+        (top_processes, process_energy)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sample_linux_wakeups_per_sec(&mut self, pids: &[u32], dt_secs: f64) -> HashMap<u32, f64> {
+        let mut next_switches = HashMap::with_capacity(pids.len());
+        let mut rates = HashMap::with_capacity(pids.len());
+        for &pid in pids.iter().take(MAX_WAKEUP_SAMPLE_PIDS) {
+            let path = format!("/proc/{pid}/status");
+            if let Ok(raw) = std::fs::read_to_string(path)
+                && let Some(total) = crate::sensors::parse_linux_proc_status_ctxt_switches(&raw)
+            {
+                if let Some(&prev) = self.prev_ctxt_switches.get(&pid)
+                    && total >= prev
+                {
+                    rates.insert(pid, (total - prev) as f64 / dt_secs);
+                }
+                next_switches.insert(pid, total);
+            }
+        }
+        // Replace rather than accumulate so exited PIDs never leak memory.
+        self.prev_ctxt_switches = next_switches;
+        rates
     }
 
     fn collect_temperatures(&self) -> (Option<f32>, Option<f32>) {
@@ -439,6 +672,7 @@ mod linux_nvml {
 
     type NvmlDeviceHandle = *mut c_void;
     type NvmlInitFn = unsafe extern "C" fn() -> c_int;
+    type NvmlShutdownFn = unsafe extern "C" fn() -> c_int;
     type NvmlDeviceGetCountFn = unsafe extern "C" fn(*mut c_uint) -> c_int;
     type NvmlDeviceGetHandleByIndexFn =
         unsafe extern "C" fn(c_uint, *mut NvmlDeviceHandle) -> c_int;
@@ -501,8 +735,10 @@ mod linux_nvml {
         }
 
         unsafe fn load_from_handle(lib_handle: *mut c_void) -> Option<Self> {
-            // SAFETY: Symbol names match NVML C ABI signatures in `libnvidia-ml.so.1`.
+            // SAFETY: Matches `nvmlInit_v2` C ABI.
             let init: NvmlInitFn = unsafe { load_sym(lib_handle, c"nvmlInit_v2") }?;
+            // SAFETY: Matches `nvmlShutdown` C ABI.
+            let shutdown: Option<NvmlShutdownFn> = unsafe { load_sym(lib_handle, c"nvmlShutdown") };
             // SAFETY: Matches `nvmlDeviceGetCount_v2` C ABI.
             let get_count: NvmlDeviceGetCountFn =
                 unsafe { load_sym(lib_handle, c"nvmlDeviceGetCount_v2") }?;
@@ -517,9 +753,18 @@ mod linux_nvml {
             if unsafe { init() } != NVML_SUCCESS {
                 return None;
             }
+            let shutdown_nvml = || {
+                if let Some(sd) = shutdown {
+                    // SAFETY: `init` succeeded above, so `nvmlShutdown` pairs before `dlclose`.
+                    unsafe {
+                        let _ = sd();
+                    }
+                }
+            };
             let mut count: c_uint = 0;
             // SAFETY: `count` points to valid stack storage.
             if unsafe { get_count(&mut count) } != NVML_SUCCESS || count == 0 {
+                shutdown_nvml();
                 return None;
             }
             let mut devices = Vec::with_capacity(count as usize);
@@ -531,6 +776,7 @@ mod linux_nvml {
                 }
             }
             if devices.is_empty() {
+                shutdown_nvml();
                 return None;
             }
             Some(Self {
@@ -649,6 +895,37 @@ fn linux_sysfs_thermal_fallback() -> Option<f32> {
     {
         None
     }
+}
+
+pub(crate) fn collect_disks_from_sysinfo(disks: &Disks, dt_secs: Option<f64>) -> Vec<DiskStats> {
+    let candidates = disks
+        .iter()
+        .map(|disk| {
+            let (read_bytes_per_sec, write_bytes_per_sec) = match dt_secs {
+                Some(dt) => {
+                    let usage = disk.usage();
+                    (
+                        usage.read_bytes as f64 / dt,
+                        usage.written_bytes as f64 / dt,
+                    )
+                }
+                None => (0.0, 0.0),
+            };
+            DiskCandidate {
+                stats: DiskStats {
+                    name: disk.name().to_string_lossy().into_owned(),
+                    mount_point: disk.mount_point().to_path_buf(),
+                    total_bytes: disk.total_space(),
+                    available_bytes: disk.available_space(),
+                    read_bytes_per_sec,
+                    write_bytes_per_sec,
+                },
+                file_system: disk.file_system().to_string_lossy().into_owned(),
+                is_read_only: disk.is_read_only(),
+            }
+        })
+        .collect();
+    filter_and_dedup_disks(candidates)
 }
 
 struct DiskCandidate {
@@ -815,5 +1092,93 @@ mod tests {
             .find(|d| d.name == "/dev/nvme0n1p2")
             .expect("deduped root block device");
         assert_eq!(root.mount_point, std::path::Path::new("/"));
+    }
+
+    #[test]
+    fn process_energy_impact_ranks_deterministically_and_handles_non_finite_inputs() {
+        let inputs = vec![
+            ProcessEnergyInput {
+                pid: 10,
+                name: "idle".to_string(),
+                cpu_percent: 0.5,
+                wakeups_per_sec: 10.0,
+                disk_io_bytes_per_sec: 0.0,
+                gpu_busy_percent: None,
+            },
+            ProcessEnergyInput {
+                pid: 20,
+                name: "compiler".to_string(),
+                cpu_percent: 45.0,
+                wakeups_per_sec: 500.0,
+                disk_io_bytes_per_sec: 20.0 * 1024.0 * 1024.0,
+                gpu_busy_percent: Some(15.0),
+            },
+            ProcessEnergyInput {
+                pid: 30,
+                name: "browser".to_string(),
+                cpu_percent: 12.0,
+                wakeups_per_sec: 150.0,
+                disk_io_bytes_per_sec: 2.0 * 1024.0 * 1024.0,
+                gpu_busy_percent: Some(10.0),
+            },
+            ProcessEnergyInput {
+                pid: 40,
+                name: "nan_proc".to_string(),
+                cpu_percent: f32::NAN,
+                wakeups_per_sec: f64::INFINITY,
+                disk_io_bytes_per_sec: -100.0,
+                gpu_busy_percent: Some(f32::NEG_INFINITY),
+            },
+        ];
+
+        let ranked = compute_process_energy_impacts(&inputs, 10);
+        assert_eq!(ranked.len(), 4);
+        assert_eq!(ranked[0].pid, 20);
+        assert_eq!(ranked[0].impact_tier, EnergyImpactTier::VeryHigh);
+        assert!(ranked[0].power_score >= 60.0);
+
+        assert_eq!(ranked[1].pid, 30);
+        assert_eq!(ranked[1].impact_tier, EnergyImpactTier::High);
+
+        assert_eq!(ranked[2].pid, 10);
+        assert_eq!(ranked[2].impact_tier, EnergyImpactTier::Low);
+
+        assert_eq!(ranked[3].pid, 40);
+        assert_eq!(ranked[3].power_score, 0.0);
+        assert_eq!(ranked[3].impact_tier, EnergyImpactTier::Low);
+
+        let status_raw =
+            "Name:\trustc\nvoluntary_ctxt_switches:\t1200\nnonvoluntary_ctxt_switches:\t345\n";
+        assert_eq!(
+            crate::sensors::parse_linux_proc_status_ctxt_switches(status_raw),
+            Some(1545)
+        );
+
+        // Backward-compatible serde deserialization of TopProcessEntry without energy_impact_score.
+        let legacy_top: TopProcessEntry = serde_json::from_str(
+            r#"{"pid":1,"name":"init","cpu_percent":0.1,"mem_bytes":1024,"disk_write_bytes_per_sec":0.0}"#,
+        )
+        .expect("legacy TopProcessEntry");
+        assert_eq!(legacy_top.energy_impact_score, None);
+    }
+
+    #[test]
+    fn mon16_nan_cpu_percent_sorts_without_panicking() {
+        let mut procs = [
+            (1u32, 10.0f32),
+            (2u32, f32::NAN),
+            (3u32, 95.0f32),
+            (4u32, f32::INFINITY),
+            (5u32, 20.0f32),
+        ];
+        let sanitize = |v: f32| if v.is_finite() { v } else { 0.0 };
+        procs.sort_by(|a, b| {
+            sanitize(b.1)
+                .total_cmp(&sanitize(a.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        assert_eq!(procs[0].0, 3);
+        assert_eq!(procs[1].0, 5);
+        assert_eq!(procs[2].0, 1);
     }
 }

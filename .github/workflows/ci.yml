@@ -58,6 +58,16 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Install typos-cli (Linux)
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: typos-cli
+
+      - name: Check typos (Linux)
+        if: runner.os == 'Linux'
+        run: typos
+
       - name: Clippy (all targets)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -84,6 +94,20 @@ jobs:
       - name: Check cargo-deny (Linux)
         if: runner.os == 'Linux'
         run: cargo deny check
+
+      - name: Run v1.0.0 GA audit suites (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo nextest run --workspace --locked --profile ci -E 'binary(/^v100_/)'
+          cargo test --locked -p broomie-cli --test v100_packaging_and_docs_audit
+          cargo test --locked -p broomie-core --test v100_supply_chain_audit
+
+      - name: Validate packaging manifests & shell scripts (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          python3 scripts/release/update_packaging_manifests.py --check
+          bash -n scripts/audit/supply_chain_audit.sh scripts/bench/run_v100_benchmarks.sh scripts/release/package-linux-appimage.sh scripts/release/package-macos-dmg.sh
+          sh -n scripts/install.sh
 
   dist-plan:
     name: Validate cargo-dist Plan

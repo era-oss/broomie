@@ -102,11 +102,18 @@ impl CleanerModule for PythonDevCleaner {
         if ctx.profile.has_toolchain(DevToolchain::Uv) {
             let mut prune_items = Vec::new();
             for item in &mut uv_items {
+                let cache_dir_arg = item.path.to_string_lossy().into_owned();
+                let safe_selected = item.selected_by_default;
                 item.risk = RiskLevel::Moderate;
                 item.selected_by_default = false;
                 item.method = CleanMethod::CliCommand {
                     program: "uv".to_string(),
-                    args: vec!["cache".to_string(), "clean".to_string()],
+                    args: vec![
+                        "cache".to_string(),
+                        "clean".to_string(),
+                        "--cache-dir".to_string(),
+                        cache_dir_arg.clone(),
+                    ],
                 };
                 item.allowed_root = None;
                 let base_note = "Uses `uv cache clean` (removes full cache; active uv environments remain intact)";
@@ -121,16 +128,29 @@ impl CleanerModule for PythonDevCleaner {
                     &format!("{}:uv_cache_prune", item.path.to_string_lossy()),
                 );
                 prune_item.label = "uv Cache Prune (Unreferenced Only)".to_string();
+                prune_item.size_bytes = 0;
                 prune_item.risk = RiskLevel::Safe;
-                prune_item.selected_by_default = prune_item.active_pids.is_empty();
+                prune_item.selected_by_default = safe_selected;
                 prune_item.method = CleanMethod::CliCommand {
                     program: "uv".to_string(),
-                    args: vec!["cache".to_string(), "prune".to_string()],
+                    args: vec![
+                        "cache".to_string(),
+                        "prune".to_string(),
+                        "--cache-dir".to_string(),
+                        cache_dir_arg,
+                    ],
                 };
-                prune_item.notes = Some(
-                    "Non-destructive: runs `uv cache prune` to remove only unreferenced entries"
-                        .to_string(),
-                );
+                prune_item.notes = Some(match item.notes.as_deref() {
+                    Some(n) if n.contains("Active service") || n.contains("cloud") => {
+                        format!(
+                            "Non-destructive: runs `uv cache prune --cache-dir` to remove unreferenced entries; {n}"
+                        )
+                    }
+                    _ => {
+                        "Non-destructive: runs `uv cache prune --cache-dir` to remove unreferenced entries (total cache size shown on Clean item)"
+                            .to_string()
+                    }
+                });
                 prune_items.push(prune_item);
             }
             uv_items.extend(prune_items);
@@ -139,15 +159,22 @@ impl CleanerModule for PythonDevCleaner {
 
         let poetry_specs = [DevTargetSpec {
             label: "Poetry Cache",
-            env_overrides: &[("POETRY_CACHE_DIR", "")],
+            env_overrides: &[
+                ("POETRY_CACHE_DIR", "cache"),
+                ("POETRY_CACHE_DIR", "artifacts"),
+            ],
             templates: &[
-                "$XDG_CACHE_HOME/pypoetry",
-                "~/.cache/pypoetry",
-                "~/Library/Caches/pypoetry",
-                "%LOCALAPPDATA%/pypoetry/Cache",
+                "$XDG_CACHE_HOME/pypoetry/cache",
+                "$XDG_CACHE_HOME/pypoetry/artifacts",
+                "~/.cache/pypoetry/cache",
+                "~/.cache/pypoetry/artifacts",
+                "~/Library/Caches/pypoetry/cache",
+                "~/Library/Caches/pypoetry/artifacts",
+                "%LOCALAPPDATA%/pypoetry/Cache/cache",
+                "%LOCALAPPDATA%/pypoetry/Cache/artifacts",
             ],
             risk: RiskLevel::Safe,
-            notes: None,
+            notes: Some("Poetry HTTP/wheel artifacts only; virtualenvs/ is preserved"),
         }];
         items.extend(
             scan_dev_targets(

@@ -159,3 +159,40 @@ fn scan_disk_tree_handles_symlink_loops_and_precancelled_tokens() {
         Err(AnalyzerError::Cancelled)
     ));
 }
+
+#[test]
+fn find_duplicates_three_point_sample_rejects_middle_and_suffix_mismatches() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+
+    // 64 KiB files sharing identical 4 KiB prefix & suffix, differing ONLY in the middle.
+    let mut mid_a = vec![0xAAu8; 64 * 1024];
+    let mut mid_b = vec![0xAAu8; 64 * 1024];
+    mid_a[32 * 1024] = 0x11;
+    mid_b[32 * 1024] = 0x22;
+    write_bytes(&root.join("mid_a.bin"), &mid_a);
+    write_bytes(&root.join("mid_b.bin"), &mid_b);
+
+    // 64 KiB files sharing identical 4 KiB prefix & middle, differing ONLY at the very last byte.
+    let mut suf_a = vec![0xBBu8; 64 * 1024];
+    let mut suf_b = vec![0xBBu8; 64 * 1024];
+    suf_a[64 * 1024 - 1] = 0x33;
+    suf_b[64 * 1024 - 1] = 0x44;
+    write_bytes(&root.join("suf_a.bin"), &suf_a);
+    write_bytes(&root.join("suf_b.bin"), &suf_b);
+
+    // True 64 KiB duplicates.
+    let same = vec![0xCCu8; 64 * 1024];
+    write_bytes(&root.join("same_a.bin"), &same);
+    write_bytes(&root.join("same_b.bin"), &same);
+
+    let cancel = CancellationToken::new();
+    let report = find_duplicates(root, 1, &cancel).unwrap();
+    assert_eq!(report.scanned_files, 6);
+    assert_eq!(report.groups.len(), 1);
+    assert_eq!(report.groups[0].file_size, 64 * 1024);
+    assert_eq!(report.groups[0].paths.len(), 2);
+    assert!(report.groups[0].paths[0].ends_with("same_a.bin"));
+    assert!(report.groups[0].paths[1].ends_with("same_b.bin"));
+    assert_eq!(report.total_wasted_bytes, 64 * 1024);
+}

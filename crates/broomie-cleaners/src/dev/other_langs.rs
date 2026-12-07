@@ -79,15 +79,19 @@ impl CleanerModule for OtherLangsDevCleaner {
             },
             DevTargetSpec {
                 label: "Dart / Flutter Pub Cache",
-                env_overrides: &[("PUB_CACHE", "")],
+                env_overrides: &[("PUB_CACHE", "hosted"), ("PUB_CACHE", "git/cache")],
                 templates: &[
-                    "~/.pub-cache",
+                    "~/.pub-cache/hosted",
+                    "~/.pub-cache/git/cache",
                     "$XDG_CACHE_HOME/dart",
                     "~/.cache/dart",
-                    "%LOCALAPPDATA%/Pub/Cache",
+                    "%LOCALAPPDATA%/Pub/Cache/hosted",
+                    "%LOCALAPPDATA%/Pub/Cache/git/cache",
                 ],
-                risk: RiskLevel::Safe,
-                notes: Some("Dart and Flutter downloaded pub packages"),
+                risk: RiskLevel::Caution,
+                notes: Some(
+                    "Dart/Flutter downloaded package archives only (preserves bin/, global_packages/, and credentials.json; next build re-fetches dependencies)",
+                ),
             },
             DevTargetSpec {
                 label: "Zig Global Cache",
@@ -160,29 +164,34 @@ impl CleanerModule for OtherLangsDevCleaner {
             },
         ];
 
-        let mut items = scan_dev_targets(
-            "dev.other_langs",
-            CleanerCategory::DevGlobal,
-            &[
-                "dotnet",
-                "composer",
-                "bundle",
-                "gem",
-                "dart",
-                "flutter",
-                "zig",
-                "ccache",
-                "terraform",
-                "bazel",
-                "gh",
-                "nix",
-                "nix-daemon",
-            ],
-            &specs,
-            ctx,
-            cancel,
-        )
-        .await?;
+        let mut items = Vec::new();
+        for spec in &specs {
+            let procs: &[&str] = match spec.label {
+                ".NET NuGet Package Cache" => &["dotnet", "msbuild"],
+                "PHP Composer Cache" => &["composer", "php"],
+                "Ruby Bundler Cache" => &["bundle", "bundler", "ruby"],
+                "RubyGems Cache" => &["gem", "ruby"],
+                "Dart / Flutter Pub Cache" => &["dart", "flutter"],
+                "Zig Global Cache" => &["zig"],
+                "C/C++ ccache" => &["ccache", "gcc", "g++", "clang", "clang++"],
+                "Terraform Plugin Cache" => &["terraform", "tofu"],
+                "Bazel Output Cache" => &["bazel", "bazelisk"],
+                "GitHub CLI Cache" => &["gh"],
+                "Nix Evaluation & Tarball Cache" => &["nix", "nix-daemon"],
+                _ => &[],
+            };
+            items.extend(
+                scan_dev_targets(
+                    "dev.other_langs",
+                    CleanerCategory::DevGlobal,
+                    procs,
+                    std::slice::from_ref(spec),
+                    ctx,
+                    cancel,
+                )
+                .await?,
+            );
+        }
 
         let trivy_specs = [DevTargetSpec {
             label: "Trivy Vulnerability DB & Cache",

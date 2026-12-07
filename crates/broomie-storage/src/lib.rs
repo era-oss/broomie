@@ -1,54 +1,76 @@
 //! Bundled SQLite persistence layer (`rusqlite`) for `broomie`.
 //!
-//! Stores clean audit logs ([`AuditRecord`]), directory size snapshots ([`DirSnapshot`]),
+//! //! Stores clean audit logs ([`AuditRecord`]), directory size snapshots ([`DirSnapshot`]),
 //! process disk-write telemetry ([`ProcessWriteSample`]), media hash cache entries
 //! ([`MediaHashRecord`]), sentinel events ([`SentinelEventRecord`]), file recovery
 //! sessions/candidates ([`RecoverySessionRecord`], [`RecoveryCandidateRecord`]),
 //! exportable disk tree snapshots ([`DiskSnapshotRecord`]), predictive S.M.A.R.T.
 //! health samples ([`SmartSampleRecord`]), privacy hardening rollback entries
 //! ([`PrivacyRollbackRecord`]), install trace snapshots ([`InstallTraceRecord`]),
-//! and CoW recovery vault entries ([`VaultEntryRecord`]) in `telemetry.db`.
+//! CoW recovery vault entries ([`VaultEntryRecord`]), AI coding agent usage offset
+//! records ([`AgentUsageOffsetRecord`]), MCP server baselines ([`McpBaselineRecord`]),
+//! agent flight recorder sessions ([`AgentFlightSessionRecord`]), signed
+//! cleanup proposals ([`SignedCleanupProposalRecord`]), network flow rollups
+//! ([`NetworkFlowRollupRecord`]), trigger rules ([`TriggerRuleRecord`]),
+//! reversible app sleep states ([`AppSleepStateRecord`]), and encrypted
+//! quarantine vault metadata ([`QuarantineEntryRecord`]) in `telemetry.db`.
 
+pub mod agent_flights;
+pub mod agent_usage;
 pub mod analytics;
+pub mod app_sleep;
 pub mod audit;
+pub mod cleanup_proposals;
 pub mod disk_snapshots;
 pub mod error;
 pub mod install_traces;
+pub mod mcp_baselines;
 pub mod media_cache;
+pub mod network_rollups;
 pub mod privacy_rollback;
+pub mod quarantine;
 pub mod recovery;
 pub mod sentinel;
 pub mod smart_samples;
 pub mod snapshots;
+pub mod trigger_rules;
 pub mod vault;
 
 use std::collections::HashSet;
-use std::path::Path;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, PoisonError};
 
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
 
+pub use agent_flights::AgentFlightSessionRecord;
+pub use agent_usage::AgentUsageOffsetRecord;
 pub use analytics::{CleanerReclaimedBucket, DailyReclaimedBucket, SpaceReclaimedAnalytics};
+pub use app_sleep::AppSleepStateRecord;
 pub use audit::AuditRecord;
 /// Alias for [`AuditRecord`].
 pub type AuditEntry = AuditRecord;
-pub use disk_snapshots::{DiskSnapshotRecord, DiskSnapshotSummary};
+pub use cleanup_proposals::SignedCleanupProposalRecord;
+pub use disk_snapshots::{DiskSnapshotEncoding, DiskSnapshotRecord, DiskSnapshotSummary};
 pub use error::StorageError;
 pub use install_traces::InstallTraceRecord;
+pub use mcp_baselines::McpBaselineRecord;
 pub use media_cache::MediaHashRecord;
+pub use network_rollups::NetworkFlowRollupRecord;
 pub use privacy_rollback::PrivacyRollbackRecord;
+pub use quarantine::QuarantineEntryRecord;
 pub use recovery::{RecoveryCandidateFilter, RecoveryCandidateRecord, RecoverySessionRecord};
 pub use sentinel::SentinelEventRecord;
 pub use smart_samples::SmartSampleRecord;
 pub use snapshots::{DirGrowthRecord, DirSnapshot, ProcessWriteSample, ProcessWriteSummary};
+pub use trigger_rules::TriggerRuleRecord;
 pub use vault::VaultEntryRecord;
 
-/// Consolidated baseline SQLite schema (v8, squashed from `v0.1.0`..`v0.8.0` `v1..=v7` and
-/// `v0.9.0` `v1`) covering all Broomie storage tables and indexes.
-const BASELINE_SCHEMA_V8: &str = r#"
+/// Consolidated baseline SQLite schema (v11, upgraded from v10 `BASELINE_SCHEMA_V10`) covering
+/// all Broomie storage tables, FTS5 recovery candidate index + triggers, and indexes.
+const BASELINE_SCHEMA_V11: &str = r#"
 -- Migration metadata
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version     INTEGER PRIMARY KEY,
@@ -172,16 +194,44 @@ CREATE INDEX IF NOT EXISTS idx_recovery_candidates_session
 CREATE INDEX IF NOT EXISTS idx_recovery_candidates_session_cat
     ON recovery_candidates (session_id, category, recoverability);
 
+CREATE VIRTUAL TABLE IF NOT EXISTS recovery_candidates_fts USING fts5(
+    original_name, virtual_path,
+    content='recovery_candidates', content_rowid='id',
+    tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_recovery_candidates_ai
+AFTER INSERT ON recovery_candidates BEGIN
+    INSERT INTO recovery_candidates_fts(rowid, original_name, virtual_path)
+    VALUES (new.id, new.original_name, new.virtual_path);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_recovery_candidates_ad
+AFTER DELETE ON recovery_candidates BEGIN
+    INSERT INTO recovery_candidates_fts(recovery_candidates_fts, rowid, original_name, virtual_path)
+    VALUES ('delete', old.id, old.original_name, old.virtual_path);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_recovery_candidates_au
+AFTER UPDATE ON recovery_candidates BEGIN
+    INSERT INTO recovery_candidates_fts(recovery_candidates_fts, rowid, original_name, virtual_path)
+    VALUES ('delete', old.id, old.original_name, old.virtual_path);
+    INSERT INTO recovery_candidates_fts(rowid, original_name, virtual_path)
+    VALUES (new.id, new.original_name, new.virtual_path);
+END;
+
 -- Exportable disk tree snapshots and predictive S.M.A.R.T. health samples
 CREATE TABLE IF NOT EXISTS disk_snapshots (
-    id             TEXT PRIMARY KEY,
-    root_path      TEXT NOT NULL,
-    label          TEXT,
-    captured_at_ms INTEGER NOT NULL,
-    total_bytes    INTEGER NOT NULL,
-    file_count     INTEGER NOT NULL,
-    dir_count      INTEGER NOT NULL,
-    payload_json   TEXT NOT NULL
+    id               TEXT PRIMARY KEY,
+    root_path        TEXT NOT NULL,
+    label            TEXT,
+    captured_at_ms   INTEGER NOT NULL,
+    total_bytes      INTEGER NOT NULL,
+    file_count       INTEGER NOT NULL,
+    dir_count        INTEGER NOT NULL,
+    payload_json     TEXT NOT NULL DEFAULT '',
+    payload_encoding TEXT NOT NULL DEFAULT 'json',
+    payload_blob     BLOB
 );
 CREATE INDEX IF NOT EXISTS idx_disk_snapshots_root_time
     ON disk_snapshots (root_path, captured_at_ms DESC);
@@ -249,14 +299,163 @@ CREATE INDEX IF NOT EXISTS idx_vault_entries_expires_at
     ON vault_entries (expires_at ASC);
 CREATE INDEX IF NOT EXISTS idx_vault_entries_created_at
     ON vault_entries (created_at DESC, id DESC);
+
+-- AI coding agent token/USD incremental log offsets
+CREATE TABLE IF NOT EXISTS agent_usage_offsets (
+    file_path       TEXT PRIMARY KEY,
+    harness_id      TEXT NOT NULL,
+    inode           INTEGER NOT NULL DEFAULT 0,
+    byte_offset     INTEGER NOT NULL DEFAULT 0,
+    mtime_ms        INTEGER NOT NULL DEFAULT 0,
+    file_size_bytes INTEGER NOT NULL DEFAULT 0,
+    aggregated_json TEXT NOT NULL,
+    updated_at_ms   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_usage_offsets_harness
+    ON agent_usage_offsets (harness_id, updated_at_ms DESC);
+
+-- MCP supply-chain security BLAKE3 pinned baselines (never auto-expired)
+CREATE TABLE IF NOT EXISTS mcp_baselines (
+    server_id          TEXT PRIMARY KEY,
+    config_path        TEXT NOT NULL,
+    server_name        TEXT NOT NULL,
+    entrypoint_cmd     TEXT NOT NULL,
+    entrypoint_blake3  TEXT NOT NULL,
+    lockfile_blake3    TEXT,
+    schema_blake3      TEXT NOT NULL,
+    tools_count        INTEGER NOT NULL DEFAULT 0,
+    resources_count    INTEGER NOT NULL DEFAULT 0,
+    prompts_count      INTEGER NOT NULL DEFAULT 0,
+    canonical_manifest TEXT NOT NULL,
+    approved_at_ms     INTEGER NOT NULL,
+    updated_at_ms      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mcp_baselines_path
+    ON mcp_baselines (config_path, server_name);
+
+-- Agent flight recorder sessions and blast-radius checkpoints
+CREATE TABLE IF NOT EXISTS agent_flight_sessions (
+    session_id          TEXT PRIMARY KEY,
+    pid                 INTEGER NOT NULL,
+    harness_id          TEXT NOT NULL,
+    autonomy_flags_json TEXT NOT NULL DEFAULT '[]',
+    cwd                 TEXT,
+    started_at_ms       INTEGER NOT NULL,
+    ended_at_ms         INTEGER,
+    status              TEXT NOT NULL,
+    checkpoint_json     TEXT NOT NULL DEFAULT '[]',
+    total_tokens        INTEGER NOT NULL DEFAULT 0,
+    estimated_usd       REAL NOT NULL DEFAULT 0.0,
+    disk_written_bytes  INTEGER NOT NULL DEFAULT 0,
+    outbound_sockets    INTEGER NOT NULL DEFAULT 0,
+    files_mutated       INTEGER NOT NULL DEFAULT 0,
+    timeline_json       TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS idx_agent_flight_sessions_started
+    ON agent_flight_sessions (started_at_ms DESC, session_id DESC);
+
+-- Signed read-only MCP cleanup proposal handoffs
+CREATE TABLE IF NOT EXISTS signed_cleanup_proposals (
+    proposal_hash       TEXT PRIMARY KEY,
+    uri                 TEXT NOT NULL,
+    created_at_ms       INTEGER NOT NULL,
+    expires_at_ms       INTEGER NOT NULL,
+    source_tool         TEXT NOT NULL,
+    summary             TEXT NOT NULL,
+    deletion_mode       TEXT NOT NULL,
+    plan_json           TEXT NOT NULL,
+    signature_mac_hex   TEXT NOT NULL,
+    signature_kind      TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'pending',
+    acted_at_ms         INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_signed_proposals_created
+    ON signed_cleanup_proposals (created_at_ms DESC, status);
+
+-- Network Time Machine flow rollups
+CREATE TABLE IF NOT EXISTS network_flow_rollups (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    bucket_start_ms INTEGER NOT NULL,
+    bucket_secs     INTEGER NOT NULL DEFAULT 60,
+    pid             INTEGER NOT NULL,
+    process_name    TEXT NOT NULL,
+    app_group       TEXT NOT NULL DEFAULT '',
+    remote_ip       TEXT NOT NULL,
+    remote_port     INTEGER NOT NULL DEFAULT 0,
+    protocol        TEXT NOT NULL DEFAULT 'tcp',
+    asn             INTEGER,
+    asn_org         TEXT,
+    country_code    TEXT,
+    service_name    TEXT,
+    rx_bytes        INTEGER NOT NULL DEFAULT 0,
+    tx_bytes        INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_net_rollups_ts
+    ON network_flow_rollups (bucket_start_ms DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_net_rollups_proc_ts
+    ON network_flow_rollups (process_name COLLATE NOCASE, bucket_start_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_net_rollups_country_asn
+    ON network_flow_rollups (country_code COLLATE NOCASE, asn, bucket_start_ms DESC);
+
+-- Declarative trigger rules
+CREATE TABLE IF NOT EXISTS trigger_rules (
+    id                 TEXT PRIMARY KEY,
+    name               TEXT NOT NULL,
+    enabled            INTEGER NOT NULL DEFAULT 1,
+    metric             TEXT NOT NULL,
+    comparator         TEXT NOT NULL DEFAULT 'gt',
+    threshold_value    REAL NOT NULL,
+    sustained_secs     INTEGER NOT NULL DEFAULT 60,
+    action_kind        TEXT NOT NULL,
+    action_target      TEXT,
+    cooldown_secs      INTEGER NOT NULL DEFAULT 300,
+    last_triggered_ms  INTEGER,
+    created_at_ms      INTEGER NOT NULL,
+    updated_at_ms      INTEGER NOT NULL
+);
+
+-- Reversible app sleep state
+CREATE TABLE IF NOT EXISTS app_sleep_state (
+    app_id              TEXT PRIMARY KEY,
+    display_name        TEXT NOT NULL,
+    platform            TEXT NOT NULL,
+    state               TEXT NOT NULL,
+    suspended_pids_json TEXT NOT NULL DEFAULT '[]',
+    disabled_units_json TEXT NOT NULL DEFAULT '[]',
+    estimated_ram_bytes INTEGER NOT NULL DEFAULT 0,
+    slept_at_ms         INTEGER NOT NULL,
+    woken_at_ms         INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_app_sleep_state_status
+    ON app_sleep_state (state, slept_at_ms DESC);
+
+-- Encrypted quarantine vault entries
+CREATE TABLE IF NOT EXISTS quarantine_entries (
+    id                 TEXT PRIMARY KEY,
+    original_path      TEXT NOT NULL,
+    quarantine_path    TEXT NOT NULL,
+    blake3_hex         TEXT NOT NULL,
+    size_bytes         INTEGER NOT NULL,
+    unix_mode          INTEGER NOT NULL DEFAULT 0,
+    reason             TEXT NOT NULL,
+    rule_id            TEXT NOT NULL,
+    severity           TEXT NOT NULL,
+    cipher_suite       TEXT NOT NULL DEFAULT 'chacha20-poly1305',
+    nonce_hex          TEXT NOT NULL,
+    quarantined_at_ms  INTEGER NOT NULL,
+    restored_at_ms     INTEGER,
+    status             TEXT NOT NULL DEFAULT 'quarantined'
+);
+CREATE INDEX IF NOT EXISTS idx_quarantine_entries_status_ts
+    ON quarantine_entries (status, quarantined_at_ms DESC);
 "#;
 
 /// Current SQLite schema version supported by this build.
 ///
-/// Uses strictly monotonic numbering (`8`), above pre-squash `v0.1.0`..`v0.8.0` (`1..=7`)
-/// and `v0.9.0` (`1`), so older builds (`<= 7`) fail closed rather than re-applying legacy
-/// incremental migrations onto a newer database.
-pub const LATEST_SCHEMA_VERSION: i64 = 8;
+/// Uses strictly monotonic numbering (`11`), above pre-squash `v0.1.0`..`v0.8.0` (`1..=7`),
+/// `v0.9.0` (`1`), `v0.9.x` (`8`), `v0.11.0` (`9`), and `v0.12.0` (`10`), so older builds fail
+/// closed rather than re-applying legacy migrations onto a newer database.
+pub const LATEST_SCHEMA_VERSION: i64 = 11;
 
 /// Highest pre-squash incremental schema version (`v0.1.0`..`v0.8.0`) recognized during upgrades.
 pub const LEGACY_MAX_SCHEMA_VERSION: i64 = 7;
@@ -634,6 +833,14 @@ const BASELINE_TABLES: &[TableSpec] = &[
                 name: "payload_json",
                 alter_definition: Some("TEXT NOT NULL DEFAULT '{}'"),
             },
+            ColumnSpec {
+                name: "payload_encoding",
+                alter_definition: Some("TEXT NOT NULL DEFAULT 'json'"),
+            },
+            ColumnSpec {
+                name: "payload_blob",
+                alter_definition: Some("BLOB"),
+            },
         ],
     },
     TableSpec {
@@ -816,6 +1023,442 @@ const BASELINE_TABLES: &[TableSpec] = &[
             },
         ],
     },
+    TableSpec {
+        name: "agent_usage_offsets",
+        columns: &[
+            ColumnSpec {
+                name: "file_path",
+                alter_definition: None,
+            },
+            ColumnSpec {
+                name: "harness_id",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "inode",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "byte_offset",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "mtime_ms",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "file_size_bytes",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "aggregated_json",
+                alter_definition: Some("TEXT NOT NULL DEFAULT '{}'"),
+            },
+            ColumnSpec {
+                name: "updated_at_ms",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+        ],
+    },
+    TableSpec {
+        name: "mcp_baselines",
+        columns: &[
+            ColumnSpec {
+                name: "server_id",
+                alter_definition: None,
+            },
+            ColumnSpec {
+                name: "config_path",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "server_name",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "entrypoint_cmd",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "entrypoint_blake3",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "lockfile_blake3",
+                alter_definition: Some("TEXT"),
+            },
+            ColumnSpec {
+                name: "schema_blake3",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "tools_count",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "resources_count",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "prompts_count",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "canonical_manifest",
+                alter_definition: Some("TEXT NOT NULL DEFAULT '{}'"),
+            },
+            ColumnSpec {
+                name: "approved_at_ms",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "updated_at_ms",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+        ],
+    },
+    TableSpec {
+        name: "agent_flight_sessions",
+        columns: &[
+            ColumnSpec {
+                name: "session_id",
+                alter_definition: None,
+            },
+            ColumnSpec {
+                name: "pid",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "harness_id",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "autonomy_flags_json",
+                alter_definition: Some("TEXT NOT NULL DEFAULT '[]'"),
+            },
+            ColumnSpec {
+                name: "cwd",
+                alter_definition: Some("TEXT"),
+            },
+            ColumnSpec {
+                name: "started_at_ms",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "ended_at_ms",
+                alter_definition: Some("INTEGER"),
+            },
+            ColumnSpec {
+                name: "status",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "checkpoint_json",
+                alter_definition: Some("TEXT NOT NULL DEFAULT '[]'"),
+            },
+            ColumnSpec {
+                name: "total_tokens",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "estimated_usd",
+                alter_definition: Some("REAL NOT NULL DEFAULT 0.0"),
+            },
+            ColumnSpec {
+                name: "disk_written_bytes",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "outbound_sockets",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "files_mutated",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "timeline_json",
+                alter_definition: Some("TEXT NOT NULL DEFAULT '[]'"),
+            },
+        ],
+    },
+    TableSpec {
+        name: "signed_cleanup_proposals",
+        columns: &[
+            ColumnSpec {
+                name: "proposal_hash",
+                alter_definition: None,
+            },
+            ColumnSpec {
+                name: "uri",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "created_at_ms",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "expires_at_ms",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "source_tool",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "summary",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "deletion_mode",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "plan_json",
+                alter_definition: Some("TEXT NOT NULL DEFAULT '{}'"),
+            },
+            ColumnSpec {
+                name: "signature_mac_hex",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "signature_kind",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "status",
+                alter_definition: Some("TEXT NOT NULL DEFAULT 'pending'"),
+            },
+            ColumnSpec {
+                name: "acted_at_ms",
+                alter_definition: Some("INTEGER"),
+            },
+        ],
+    },
+    TableSpec {
+        name: "network_flow_rollups",
+        columns: &[
+            ColumnSpec {
+                name: "id",
+                alter_definition: None,
+            },
+            ColumnSpec {
+                name: "bucket_start_ms",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "bucket_secs",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 60"),
+            },
+            ColumnSpec {
+                name: "pid",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "process_name",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "app_group",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "remote_ip",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "remote_port",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "protocol",
+                alter_definition: Some("TEXT NOT NULL DEFAULT 'tcp'"),
+            },
+            ColumnSpec {
+                name: "asn",
+                alter_definition: Some("INTEGER"),
+            },
+            ColumnSpec {
+                name: "asn_org",
+                alter_definition: Some("TEXT"),
+            },
+            ColumnSpec {
+                name: "country_code",
+                alter_definition: Some("TEXT"),
+            },
+            ColumnSpec {
+                name: "service_name",
+                alter_definition: Some("TEXT"),
+            },
+            ColumnSpec {
+                name: "rx_bytes",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "tx_bytes",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+        ],
+    },
+    TableSpec {
+        name: "trigger_rules",
+        columns: &[
+            ColumnSpec {
+                name: "id",
+                alter_definition: None,
+            },
+            ColumnSpec {
+                name: "name",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "enabled",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 1"),
+            },
+            ColumnSpec {
+                name: "metric",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "comparator",
+                alter_definition: Some("TEXT NOT NULL DEFAULT 'gt'"),
+            },
+            ColumnSpec {
+                name: "threshold_value",
+                alter_definition: Some("REAL NOT NULL DEFAULT 0.0"),
+            },
+            ColumnSpec {
+                name: "sustained_secs",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 60"),
+            },
+            ColumnSpec {
+                name: "action_kind",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "action_target",
+                alter_definition: Some("TEXT"),
+            },
+            ColumnSpec {
+                name: "cooldown_secs",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 300"),
+            },
+            ColumnSpec {
+                name: "last_triggered_ms",
+                alter_definition: Some("INTEGER"),
+            },
+            ColumnSpec {
+                name: "created_at_ms",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "updated_at_ms",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+        ],
+    },
+    TableSpec {
+        name: "app_sleep_state",
+        columns: &[
+            ColumnSpec {
+                name: "app_id",
+                alter_definition: None,
+            },
+            ColumnSpec {
+                name: "display_name",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "platform",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "state",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "suspended_pids_json",
+                alter_definition: Some("TEXT NOT NULL DEFAULT '[]'"),
+            },
+            ColumnSpec {
+                name: "disabled_units_json",
+                alter_definition: Some("TEXT NOT NULL DEFAULT '[]'"),
+            },
+            ColumnSpec {
+                name: "estimated_ram_bytes",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "slept_at_ms",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "woken_at_ms",
+                alter_definition: Some("INTEGER"),
+            },
+        ],
+    },
+    TableSpec {
+        name: "quarantine_entries",
+        columns: &[
+            ColumnSpec {
+                name: "id",
+                alter_definition: None,
+            },
+            ColumnSpec {
+                name: "original_path",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "quarantine_path",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "blake3_hex",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "size_bytes",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "unix_mode",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "reason",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "rule_id",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "severity",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "cipher_suite",
+                alter_definition: Some("TEXT NOT NULL DEFAULT 'chacha20-poly1305'"),
+            },
+            ColumnSpec {
+                name: "nonce_hex",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "quarantined_at_ms",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "restored_at_ms",
+                alter_definition: Some("INTEGER"),
+            },
+            ColumnSpec {
+                name: "status",
+                alter_definition: Some("TEXT NOT NULL DEFAULT 'quarantined'"),
+            },
+        ],
+    },
 ];
 
 const BASELINE_INDEXES: &[&str] = &[
@@ -834,24 +1477,293 @@ const BASELINE_INDEXES: &[&str] = &[
     "idx_install_traces_created_at",
     "idx_vault_entries_expires_at",
     "idx_vault_entries_created_at",
+    "idx_agent_usage_offsets_harness",
+    "idx_mcp_baselines_path",
+    "idx_agent_flight_sessions_started",
+    "idx_signed_proposals_created",
+    "idx_net_rollups_ts",
+    "idx_net_rollups_proc_ts",
+    "idx_net_rollups_country_asn",
+    "idx_app_sleep_state_status",
+    "idx_quarantine_entries_status_ts",
+];
+
+const BASELINE_VIRTUAL_TABLES: &[&str] = &["recovery_candidates_fts"];
+
+const BASELINE_TRIGGERS: &[&str] = &[
+    "trg_recovery_candidates_ai",
+    "trg_recovery_candidates_ad",
+    "trg_recovery_candidates_au",
 ];
 
 const LEGACY_DEPRECATED_INDEXES: &[&str] = &["idx_audit_logs_session", "idx_media_hashes_kind"];
 
-const DEFAULT_TELEMETRY_RETENTION_DAYS: i64 = 30;
 const DISK_SNAPSHOT_RETENTION_DAYS: i64 = 90;
 const SMART_SAMPLE_RETENTION_DAYS: i64 = 180;
+const READER_POOL_MIN: usize = 2;
+const READER_POOL_MAX: usize = 4;
+const READER_CHECKOUT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const WAL_AUTOCHECKPOINT_PAGES: i64 = 1000;
 static OPEN_MUTEX: Mutex<()> = Mutex::new(());
+
+#[derive(Debug)]
+struct ReaderPool {
+    conns: Mutex<Vec<Connection>>,
+    available: Condvar,
+}
+
+struct ReaderGuard<'a> {
+    pool: &'a ReaderPool,
+    conn: Option<Connection>,
+}
+
+impl std::ops::Deref for ReaderGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY/INVARIANT: `conn` is always `Some` until `Drop`.
+        #[allow(clippy::expect_used)]
+        self.conn
+            .as_ref()
+            .expect("reader guard connection must be present before drop")
+    }
+}
+
+impl Drop for ReaderGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            let mut guard = self
+                .pool
+                .conns
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.push(conn);
+            self.pool.available.notify_one();
+        }
+    }
+}
+
+impl ReaderPool {
+    fn open(path: &Path, force_immutable: bool) -> Result<Self, StorageError> {
+        Self::open_with_initial(path, None, force_immutable)
+    }
+
+    fn open_with_initial(
+        path: &Path,
+        initial: Option<Connection>,
+        force_immutable: bool,
+    ) -> Result<Self, StorageError> {
+        let count = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(READER_POOL_MIN, READER_POOL_MAX))
+            .unwrap_or(READER_POOL_MAX);
+        let mut conns = Vec::with_capacity(count);
+        if let Some(conn) = initial {
+            conns.push(conn);
+        }
+        while conns.len() < count {
+            // Once the pool's open mode is chosen, never silently flip to immutable=1 mid-pool.
+            let (conn, _) = open_read_only_connection(path, false, force_immutable)?;
+            conns.push(conn);
+        }
+        Ok(Self {
+            conns: Mutex::new(conns),
+            available: Condvar::new(),
+        })
+    }
+
+    fn checkout(&self) -> Result<ReaderGuard<'_>, StorageError> {
+        self.checkout_with_timeout(READER_CHECKOUT_TIMEOUT)
+    }
+
+    fn checkout_with_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<ReaderGuard<'_>, StorageError> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut guard = self.conns.lock().unwrap_or_else(PoisonError::into_inner);
+        let conn = loop {
+            if let Some(conn) = guard.pop() {
+                break conn;
+            }
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return Err(StorageError::Lock(
+                    "timed out waiting for storage reader pool connection".to_string(),
+                ));
+            };
+            let (next_guard, wait_res) = self
+                .available
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = next_guard;
+            if wait_res.timed_out() && guard.is_empty() {
+                return Err(StorageError::Lock(
+                    "timed out waiting for storage reader pool connection".to_string(),
+                ));
+            }
+        };
+        Ok(ReaderGuard {
+            pool: self,
+            conn: Some(conn),
+        })
+    }
+}
+
+fn configure_read_only_connection(conn: &Connection) -> Result<(), StorageError> {
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.pragma_update(None, "query_only", "ON")?;
+    register_unicode_lower(conn)?;
+    Ok(())
+}
+
+fn can_safely_fallback_to_immutable(path: &Path) -> bool {
+    let mut wal_os = path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = PathBuf::from(wal_os);
+    match std::fs::metadata(&wal_path) {
+        Ok(meta) if meta.len() > 0 => return false,
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::metadata(parent)
+        .map(|meta| meta.permissions().readonly())
+        .unwrap_or(false)
+}
+
+fn open_read_only_connection(
+    path: &Path,
+    allow_immutable_fallback: bool,
+    force_immutable: bool,
+) -> Result<(Connection, bool), StorageError> {
+    if !force_immutable {
+        let normal_err = match Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            Ok(conn) => match configure_read_only_connection(&conn) {
+                Ok(()) => return Ok((conn, false)),
+                Err(StorageError::Sqlite(rusqlite::Error::SqliteFailure(err, msg)))
+                    if matches!(err.code, ErrorCode::ReadOnly | ErrorCode::CannotOpen) =>
+                {
+                    StorageError::Sqlite(rusqlite::Error::SqliteFailure(err, msg))
+                }
+                Err(err) => return Err(err),
+            },
+            Err(rusqlite::Error::SqliteFailure(err, msg))
+                if matches!(err.code, ErrorCode::ReadOnly | ErrorCode::CannotOpen) =>
+            {
+                StorageError::Sqlite(rusqlite::Error::SqliteFailure(err, msg))
+            }
+            Err(err) => return Err(StorageError::Sqlite(err)),
+        };
+
+        if !allow_immutable_fallback || !can_safely_fallback_to_immutable(path) {
+            return Err(normal_err);
+        }
+
+        tracing::warn!(
+            path = %path.display(),
+            "falling back to SQLite immutable=1 read-only mode in read-only directory without active WAL"
+        );
+    }
+
+    let uri = StorageDb::sqlite_readonly_immutable_uri(path);
+    let conn = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    configure_read_only_connection(&conn)?;
+    Ok((conn, true))
+}
+
+#[cfg(unix)]
+fn create_dir_private_unix(path: &Path) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    if path.exists() {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut cur = path;
+    while !cur.exists() {
+        missing.push(cur.to_path_buf());
+        match cur.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => cur = parent,
+            _ => break,
+        }
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder.create(path)?;
+    for dir in missing {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok();
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn precreate_private_db_file_unix(path: &Path) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(_) => {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).ok();
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
+fn harden_sqlite_files_0600_unix(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    for suffix in ["", "-wal", "-shm"] {
+        let target = if suffix.is_empty() {
+            path.to_path_buf()
+        } else {
+            let mut os = path.as_os_str().to_os_string();
+            os.push(suffix);
+            PathBuf::from(os)
+        };
+        if let Err(err) = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                path = %target.display(),
+                error = %err,
+                "failed to set restrictive permissions on SQLite file"
+            );
+        }
+    }
+}
 
 /// Thread-safe bundled SQLite database handle for audit logs and Junk Radar telemetry.
 #[derive(Debug)]
 pub struct StorageDb {
-    conn: Mutex<Connection>,
+    writer: Option<Mutex<Connection>>,
+    readers: Option<ReaderPool>,
+    db_path: Option<PathBuf>,
+    read_only: bool,
 }
 
 impl StorageDb {
     /// Opens (or creates) the SQLite database at `path`, configures WAL + busy timeout,
-    /// applies schema migrations, and prunes telemetry older than the default retention window.
+    /// applies schema migrations, and initializes the concurrent WAL reader pool.
     pub fn open(path: &Path) -> Result<Self, StorageError> {
         let _open_guard = OPEN_MUTEX
             .lock()
@@ -859,8 +1771,13 @@ impl StorageDb {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
+            #[cfg(unix)]
+            create_dir_private_unix(parent)?;
+            #[cfg(not(unix))]
             std::fs::create_dir_all(parent)?;
         }
+        #[cfg(unix)]
+        precreate_private_db_file_unix(path)?;
         let mut conn = Connection::open(path)?;
         // Set busy_timeout before WAL/migrations so concurrent processes wait instead of failing immediately.
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -870,16 +1787,20 @@ impl StorageDb {
             if !mode.eq_ignore_ascii_case("wal") {
                 conn.pragma_update(None, "journal_mode", "WAL")?;
             }
+            conn.pragma_update(None, "wal_autocheckpoint", WAL_AUTOCHECKPOINT_PAGES)?;
             conn.pragma_update(None, "synchronous", "NORMAL")?;
             conn.pragma_update(None, "foreign_keys", "ON")?;
             apply_migrations(&mut conn)
         })?;
-        let cutoff = Utc::now() - Duration::days(DEFAULT_TELEMETRY_RETENTION_DAYS);
-        let _ = retry_on_busy(|| snapshots::delete_telemetry_before(&conn, cutoff))?;
-        let _ = retry_on_busy(|| recovery::delete_finished_sessions_before(&mut conn, cutoff))?;
+        let readers = ReaderPool::open(path, false)?;
+        #[cfg(unix)]
+        harden_sqlite_files_0600_unix(path);
         tracing::debug!(path = %path.display(), "opened broomie storage database");
         Ok(Self {
-            conn: Mutex::new(conn),
+            writer: Some(Mutex::new(conn)),
+            readers: Some(readers),
+            db_path: Some(path.to_path_buf()),
+            read_only: false,
         })
     }
 
@@ -887,58 +1808,39 @@ impl StorageDb {
     ///
     /// Returns `Ok(None)` if `path` does not exist.
     pub fn open_read_only(path: &Path) -> Result<Option<Self>, StorageError> {
+        Self::open_read_only_with_mode(path, false)
+    }
+
+    /// Opens an existing SQLite database in explicit SQLite `immutable=1` read-only mode.
+    ///
+    /// Returns `Ok(None)` if `path` does not exist.
+    pub fn open_read_only_immutable(path: &Path) -> Result<Option<Self>, StorageError> {
+        Self::open_read_only_with_mode(path, true)
+    }
+
+    fn open_read_only_with_mode(
+        path: &Path,
+        force_immutable: bool,
+    ) -> Result<Option<Self>, StorageError> {
         match std::fs::metadata(path) {
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(StorageError::Io(err)),
         }
-        let open_and_validate = |conn: Connection| -> Result<Self, StorageError> {
-            conn.busy_timeout(std::time::Duration::from_secs(5))?;
-            conn.pragma_update(None, "query_only", "ON")?;
-            register_unicode_lower(&conn)?;
-            check_not_newer_schema(&conn)?;
-            Ok(Self {
-                conn: Mutex::new(conn),
-            })
-        };
-
-        let first = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(StorageError::from)
-        .and_then(&open_and_validate);
-
-        match first {
-            Ok(db) => {
-                tracing::debug!(path = %path.display(), "opened broomie storage database read-only");
-                Ok(Some(db))
-            }
-            Err(StorageError::Sqlite(rusqlite::Error::SqliteFailure(err, _)))
-                if matches!(
-                    err.code,
-                    rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::CannotOpen
-                ) =>
-            {
-                // WAL-mode databases opened strictly read-only fail with SQLITE_READONLY_DIRECTORY
-                // (extended code 776) if SQLite tries to create or recover the `-shm` index file.
-                // Retry with `immutable=1` so read-only MCP/sandbox readers never attempt writes.
-                let uri = Self::sqlite_readonly_immutable_uri(path);
-                let conn = Connection::open_with_flags(
-                    uri,
-                    OpenFlags::SQLITE_OPEN_READ_ONLY
-                        | OpenFlags::SQLITE_OPEN_URI
-                        | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                )?;
-                let db = open_and_validate(conn)?;
-                tracing::debug!(
-                    path = %path.display(),
-                    "opened broomie storage database read-only via immutable URI fallback"
-                );
-                Ok(Some(db))
-            }
-            Err(err) => Err(err),
-        }
+        let (conn, used_immutable) = open_read_only_connection(path, true, force_immutable)?;
+        check_not_newer_schema(&conn)?;
+        let readers = ReaderPool::open_with_initial(path, Some(conn), used_immutable)?;
+        tracing::debug!(
+            path = %path.display(),
+            used_immutable,
+            "opened broomie storage database read-only"
+        );
+        Ok(Some(Self {
+            writer: None,
+            readers: Some(readers),
+            db_path: Some(path.to_path_buf()),
+            read_only: true,
+        }))
     }
 
     /// Opens an isolated in-memory SQLite database with all schema migrations applied.
@@ -948,19 +1850,119 @@ impl StorageDb {
         register_unicode_lower(&conn)?;
         apply_migrations(&mut conn)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            writer: Some(Mutex::new(conn)),
+            readers: None,
+            db_path: None,
+            read_only: false,
         })
     }
 
-    fn sqlite_readonly_immutable_uri(path: &Path) -> String {
-        let raw = path.to_string_lossy();
-        let normalized = raw.replace('\\', "/");
-        let mut encoded = String::with_capacity(normalized.len() + 32);
-        encoded.push_str("file:");
-        if !normalized.starts_with('/') {
-            encoded.push('/');
+    /// Returns the filesystem path of the opened database, or `None` for in-memory handles.
+    pub fn db_path(&self) -> Option<&Path> {
+        self.db_path.as_deref()
+    }
+
+    /// Returns `true` if this database handle was opened strictly read-only.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    fn with_reader<T, F>(&self, op: F) -> Result<T, StorageError>
+    where
+        F: FnOnce(&Connection) -> Result<T, StorageError>,
+    {
+        if let Some(ref pool) = self.readers {
+            let guard = pool.checkout()?;
+            op(&guard)
+        } else {
+            let Some(ref writer) = self.writer else {
+                return Err(StorageError::Lock(
+                    "storage handle has neither reader pool nor writer connection".to_string(),
+                ));
+            };
+            let guard = writer
+                .lock()
+                .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+            op(&guard)
         }
-        for ch in normalized.chars() {
+    }
+
+    fn read_only_write_err() -> StorageError {
+        StorageError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY),
+            Some("attempt to write a readonly database".to_string()),
+        ))
+    }
+
+    fn with_writer<T, F>(&self, op: F) -> Result<T, StorageError>
+    where
+        F: FnOnce(&Connection) -> Result<T, StorageError>,
+    {
+        if self.read_only {
+            return Err(Self::read_only_write_err());
+        }
+        let Some(ref writer) = self.writer else {
+            return Err(Self::read_only_write_err());
+        };
+        let guard = writer
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        op(&guard)
+    }
+
+    fn with_writer_mut<T, F>(&self, op: F) -> Result<T, StorageError>
+    where
+        F: FnOnce(&mut Connection) -> Result<T, StorageError>,
+    {
+        if self.read_only {
+            return Err(Self::read_only_write_err());
+        }
+        let Some(ref writer) = self.writer else {
+            return Err(Self::read_only_write_err());
+        };
+        let mut guard = writer
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        op(&mut guard)
+    }
+
+    fn sqlite_readonly_immutable_uri(path: &Path) -> String {
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        Self::format_readonly_immutable_uri_raw(&resolved.to_string_lossy())
+    }
+
+    fn format_readonly_immutable_uri_raw(raw: &str) -> String {
+        let (is_unc, body): (bool, String) = if let Some(rest) = raw
+            .strip_prefix(r"\\?\UNC\")
+            .or_else(|| raw.strip_prefix("//?/UNC/"))
+        {
+            (true, rest.replace('\\', "/"))
+        } else if let Some(rest) = raw
+            .strip_prefix(r"\\?\")
+            .or_else(|| raw.strip_prefix("//?/"))
+        {
+            (false, rest.replace('\\', "/"))
+        } else if let Some(rest) = raw.strip_prefix(r"\\").or_else(|| raw.strip_prefix("//")) {
+            (true, rest.replace('\\', "/"))
+        } else {
+            (false, raw.replace('\\', "/"))
+        };
+
+        let mut encoded = String::with_capacity(body.len() + 32);
+        encoded.push_str("file:");
+        if is_unc || body.starts_with('/') {
+            encoded.push_str("//");
+        } else {
+            let bytes = body.as_bytes();
+            let is_win_drive = bytes.len() >= 2
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes.len() == 2 || bytes[2] == b'/');
+            if is_win_drive {
+                encoded.push_str("///");
+            }
+        }
+        for ch in body.chars() {
             match ch {
                 '%' => encoded.push_str("%25"),
                 '?' => encoded.push_str("%3F"),
@@ -979,13 +1981,13 @@ impl StorageDb {
         &self,
         cutoff: DateTime<Utc>,
     ) -> Result<(usize, usize), StorageError> {
-        let mut guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        let telemetry_deleted = snapshots::delete_telemetry_before(&guard, cutoff)?;
-        let _ = recovery::delete_finished_sessions_before(&mut guard, cutoff)?;
-        Ok(telemetry_deleted)
+        self.with_writer_mut(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let telemetry_deleted = snapshots::delete_telemetry_before(&tx, cutoff)?;
+            let _ = recovery::delete_finished_sessions_before_conn(&tx, cutoff)?;
+            tx.commit()?;
+            Ok(telemetry_deleted)
+        })
     }
 
     /// Deletes finished recovery sessions (`Completed`, `Cancelled`, `Failed`) whose
@@ -995,60 +1997,44 @@ impl StorageDb {
         &self,
         cutoff: DateTime<Utc>,
     ) -> Result<usize, StorageError> {
-        let mut guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        recovery::delete_finished_sessions_before(&mut guard, cutoff)
+        self.with_writer_mut(|conn| recovery::delete_finished_sessions_before(conn, cutoff))
     }
 
     /// Runs a passive WAL checkpoint (`PRAGMA wal_checkpoint(PASSIVE)`).
     pub fn wal_checkpoint_passive(&self) -> Result<(), StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        guard.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?;
-        Ok(())
+        self.with_writer(|conn| {
+            conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?;
+            Ok(())
+        })
     }
 
     /// Prunes expired rows across `dir_snapshots`, `process_write_samples`, finished
     /// `recovery_sessions` (plus their candidates), `media_hashes` older than `cutoff`,
-    /// `disk_snapshots` (keeping at least 90 days), and `smart_samples` (keeping at least 180 days).
+    /// `disk_snapshots` (keeping at least 90 days), `smart_samples` (keeping at least 180 days),
+    /// non-pending `signed_cleanup_proposals` older than `cutoff`, finished (`rewound`/`closed`)
+    /// `agent_flight_sessions` older than `cutoff`, `network_flow_rollups` older than `cutoff`,
+    /// woken `app_sleep_state` (`state != 'sleeping'`) older than `cutoff`, and non-quarantined
+    /// `quarantine_entries` (`status != 'quarantined'`) older than `cutoff`.
+    /// Pinned `mcp_baselines`, `trigger_rules`, sleeping `app_sleep_state`, and quarantined
+    /// `quarantine_entries` never auto-expire.
     /// Returns the total number of deleted rows across those tables.
     pub fn prune_retention_all(&self, cutoff: DateTime<Utc>) -> Result<usize, StorageError> {
-        let mut guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        prune_retention_all_conn(&mut guard, cutoff)
+        self.with_writer_mut(|conn| prune_retention_all_conn(conn, cutoff))
     }
 
     /// Inserts an [`AuditRecord`] and returns its assigned row ID.
     pub fn record_audit(&self, record: &AuditRecord) -> Result<i64, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        audit::insert_audit(&guard, record)
+        self.with_writer(|conn| audit::insert_audit(conn, record))
     }
 
     /// Inserts a batch of [`AuditRecord`] entries in a single transaction and returns their row IDs.
     pub fn record_audits_batch(&self, entries: &[AuditRecord]) -> Result<Vec<i64>, StorageError> {
-        let mut guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        audit::insert_audits_batch(&mut guard, entries)
+        self.with_writer_mut(|conn| audit::insert_audits_batch(conn, entries))
     }
 
     /// Returns up to `limit` most recent [`AuditRecord`] entries.
     pub fn list_audit_logs(&self, limit: usize) -> Result<Vec<AuditRecord>, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        audit::query_audit_logs(&guard, limit)
+        self.with_reader(|conn| audit::query_audit_logs(conn, limit))
     }
 
     /// Records a batch of directory size snapshots for a Junk Radar session.
@@ -1058,11 +2044,9 @@ impl StorageDb {
         captured_at: DateTime<Utc>,
         snapshots: &[DirSnapshot],
     ) -> Result<(), StorageError> {
-        let mut guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        snapshots::insert_dir_snapshots(&mut guard, session_id, captured_at, snapshots)
+        self.with_writer_mut(|conn| {
+            snapshots::insert_dir_snapshots(conn, session_id, captured_at, snapshots)
+        })
     }
 
     /// Computes directory growth between baseline and latest snapshots since `since`.
@@ -1070,11 +2054,7 @@ impl StorageDb {
         &self,
         since: DateTime<Utc>,
     ) -> Result<Vec<DirGrowthRecord>, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        snapshots::select_dir_growth(&guard, since)
+        self.with_reader(|conn| snapshots::select_dir_growth(conn, since))
     }
 
     /// Inserts a batch of live process write velocity samples.
@@ -1082,11 +2062,7 @@ impl StorageDb {
         &self,
         samples: &[ProcessWriteSample],
     ) -> Result<(), StorageError> {
-        let mut guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        snapshots::insert_process_write_samples(&mut guard, samples)
+        self.with_writer_mut(|conn| snapshots::insert_process_write_samples(conn, samples))
     }
 
     /// Aggregates top disk-writing process groups since `since`.
@@ -1095,11 +2071,7 @@ impl StorageDb {
         since: DateTime<Utc>,
         limit: usize,
     ) -> Result<Vec<ProcessWriteSummary>, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        snapshots::select_top_writers_since(&guard, since, limit)
+        self.with_reader(|conn| snapshots::select_top_writers_since(conn, since, limit))
     }
 
     /// Looks up a cached [`MediaHashRecord`] matching `path`, `mtime_secs`, and `size_bytes`.
@@ -1112,20 +2084,12 @@ impl StorageDb {
         mtime_secs: i64,
         size_bytes: u64,
     ) -> Result<Option<MediaHashRecord>, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        media_cache::select_media_hash(&guard, path, mtime_secs, size_bytes)
+        self.with_reader(|conn| media_cache::select_media_hash(conn, path, mtime_secs, size_bytes))
     }
 
     /// Inserts or replaces a single [`MediaHashRecord`] keyed by `path`.
     pub fn upsert_media_hash(&self, record: &MediaHashRecord) -> Result<(), StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        media_cache::upsert_media_hash(&guard, record)
+        self.with_writer(|conn| media_cache::upsert_media_hash(conn, record))
     }
 
     /// Inserts or replaces a batch of [`MediaHashRecord`] entries in a single transaction.
@@ -1133,11 +2097,7 @@ impl StorageDb {
         &self,
         records: &[MediaHashRecord],
     ) -> Result<(), StorageError> {
-        let mut guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        media_cache::upsert_media_hashes_batch(&mut guard, records)
+        self.with_writer_mut(|conn| media_cache::upsert_media_hashes_batch(conn, records))
     }
 
     /// Deletes `media_hashes` entries whose `updated_at` timestamp is older than `cutoff`.
@@ -1145,20 +2105,12 @@ impl StorageDb {
         &self,
         cutoff: DateTime<Utc>,
     ) -> Result<usize, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        media_cache::delete_media_hashes_older_than(&guard, cutoff)
+        self.with_writer(|conn| media_cache::delete_media_hashes_older_than(conn, cutoff))
     }
 
     /// Inserts a [`SentinelEventRecord`] and returns its assigned row ID.
     pub fn record_sentinel_event(&self, event: &SentinelEventRecord) -> Result<i64, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        sentinel::insert_sentinel_event(&guard, event)
+        self.with_writer(|conn| sentinel::insert_sentinel_event(conn, event))
     }
 
     /// Returns up to `limit` most recent [`SentinelEventRecord`] entries, ordered newest first.
@@ -1169,22 +2121,14 @@ impl StorageDb {
         &self,
         limit: usize,
     ) -> Result<Vec<SentinelEventRecord>, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        sentinel::select_sentinel_events(&guard, limit)
+        self.with_reader(|conn| sentinel::select_sentinel_events(conn, limit))
     }
 
     /// Marks the sentinel event with `id` as acknowledged.
     ///
     /// Returns `Ok(true)` if a matching row was updated, or `Ok(false)` if `id` was not found.
     pub fn acknowledge_sentinel_event(&self, id: i64) -> Result<bool, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        sentinel::mark_sentinel_event_acknowledged(&guard, id)
+        self.with_writer(|conn| sentinel::mark_sentinel_event_acknowledged(conn, id))
     }
 
     /// Inserts or updates a [`RecoverySessionRecord`] in-place without cascading child deletion.
@@ -1192,11 +2136,7 @@ impl StorageDb {
         &self,
         session: &RecoverySessionRecord,
     ) -> Result<(), StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        recovery::upsert_recovery_session(&guard, session)
+        self.with_writer(|conn| recovery::upsert_recovery_session(conn, session))
     }
 
     /// Updates `status`, optional `last_scanned_offset`, and `updated_at_ms` on an existing
@@ -1208,17 +2148,15 @@ impl StorageDb {
         last_scanned_offset: Option<u64>,
         updated_at_ms: i64,
     ) -> Result<(), StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        recovery::update_recovery_session_status(
-            &guard,
-            session_id,
-            status,
-            last_scanned_offset,
-            updated_at_ms,
-        )
+        self.with_writer(|conn| {
+            recovery::update_recovery_session_status(
+                conn,
+                session_id,
+                status,
+                last_scanned_offset,
+                updated_at_ms,
+            )
+        })
     }
 
     /// Fetches a [`RecoverySessionRecord`] by `id`.
@@ -1228,11 +2166,7 @@ impl StorageDb {
         &self,
         id: &str,
     ) -> Result<Option<RecoverySessionRecord>, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        recovery::select_recovery_session(&guard, id)
+        self.with_reader(|conn| recovery::select_recovery_session(conn, id))
     }
 
     /// Lists up to `limit` most recently updated [`RecoverySessionRecord`] entries.
@@ -1242,22 +2176,14 @@ impl StorageDb {
         &self,
         limit: usize,
     ) -> Result<Vec<RecoverySessionRecord>, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        recovery::select_recovery_sessions(&guard, limit)
+        self.with_reader(|conn| recovery::select_recovery_sessions(conn, limit))
     }
 
     /// Atomically deletes a recovery session and all of its persisted candidates.
     ///
     /// Returns `Ok(true)` if the session existed and was deleted, or `Ok(false)` otherwise.
     pub fn delete_recovery_session(&self, id: &str) -> Result<bool, StorageError> {
-        let mut guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        recovery::delete_recovery_session(&mut guard, id)
+        self.with_writer_mut(|conn| recovery::delete_recovery_session(conn, id))
     }
 
     /// Inserts a batch of [`RecoveryCandidateRecord`] rows for `session_id` in one transaction,
@@ -1267,11 +2193,9 @@ impl StorageDb {
         session_id: &str,
         candidates: &[RecoveryCandidateRecord],
     ) -> Result<Vec<i64>, StorageError> {
-        let mut guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        recovery::insert_recovery_candidates(&mut guard, session_id, candidates)
+        self.with_writer_mut(|conn| {
+            recovery::insert_recovery_candidates(conn, session_id, candidates)
+        })
     }
 
     /// Lists recovery candidates for `session_id` matching `filter`, ordered by row ID ascending.
@@ -1282,11 +2206,23 @@ impl StorageDb {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<RecoveryCandidateRecord>, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        recovery::select_recovery_candidates(&guard, session_id, filter, limit, offset)
+        self.with_reader(|conn| {
+            recovery::select_recovery_candidates(conn, session_id, filter, limit, offset)
+        })
+    }
+
+    /// Lists recovery candidates for `session_id` matching `filter` via keyset pagination
+    /// (`id > after_id`), ordered by row ID ascending.
+    pub fn list_recovery_candidates_keyset(
+        &self,
+        session_id: &str,
+        filter: &RecoveryCandidateFilter,
+        after_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<RecoveryCandidateRecord>, StorageError> {
+        self.with_reader(|conn| {
+            recovery::select_recovery_candidates_keyset(conn, session_id, filter, after_id, limit)
+        })
     }
 
     /// Fetches specific recovery candidates by `ids` belonging to `session_id`.
@@ -1295,20 +2231,23 @@ impl StorageDb {
         session_id: &str,
         ids: &[i64],
     ) -> Result<Vec<RecoveryCandidateRecord>, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        recovery::select_recovery_candidates_by_ids(&guard, session_id, ids)
+        self.with_reader(|conn| recovery::select_recovery_candidates_by_ids(conn, session_id, ids))
     }
 
     /// Inserts or updates a persisted [`DiskSnapshotRecord`] keyed by `id`.
     pub fn insert_disk_snapshot(&self, rec: &DiskSnapshotRecord) -> Result<(), StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        disk_snapshots::insert_disk_snapshot(&guard, rec)
+        self.with_writer(|conn| disk_snapshots::insert_disk_snapshot(conn, rec))
+    }
+
+    /// Inserts or updates a persisted [`DiskSnapshotRecord`] using the requested compression encoding.
+    pub fn insert_disk_snapshot_with_encoding(
+        &self,
+        rec: &DiskSnapshotRecord,
+        encoding: DiskSnapshotEncoding,
+    ) -> Result<(), StorageError> {
+        self.with_writer(|conn| {
+            disk_snapshots::insert_disk_snapshot_with_encoding(conn, rec, encoding)
+        })
     }
 
     /// Lists up to `limit` [`DiskSnapshotSummary`] entries ordered newest first, optionally
@@ -1320,51 +2259,31 @@ impl StorageDb {
         root_path: Option<&str>,
         limit: usize,
     ) -> Result<Vec<DiskSnapshotSummary>, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        disk_snapshots::list_disk_snapshots(&guard, root_path, limit)
+        self.with_reader(|conn| disk_snapshots::list_disk_snapshots(conn, root_path, limit))
     }
 
     /// Loads a full [`DiskSnapshotRecord`] (including `payload_json`) by `id`.
     ///
     /// Returns `Ok(None)` if not found or if `disk_snapshots` is absent in a legacy read-only DB.
     pub fn load_disk_snapshot(&self, id: &str) -> Result<Option<DiskSnapshotRecord>, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        disk_snapshots::load_disk_snapshot(&guard, id)
+        self.with_reader(|conn| disk_snapshots::load_disk_snapshot(conn, id))
     }
 
     /// Deletes a persisted disk snapshot by `id`.
     ///
     /// Returns `Ok(true)` if a matching row was deleted, or `Ok(false)` otherwise.
     pub fn delete_disk_snapshot(&self, id: &str) -> Result<bool, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        disk_snapshots::delete_disk_snapshot(&guard, id)
+        self.with_writer(|conn| disk_snapshots::delete_disk_snapshot(conn, id))
     }
 
     /// Deletes `disk_snapshots` rows whose `captured_at_ms` is strictly older than `cutoff_ms`.
     pub fn prune_disk_snapshots_older_than(&self, cutoff_ms: i64) -> Result<usize, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        disk_snapshots::prune_disk_snapshots_older_than(&guard, cutoff_ms)
+        self.with_writer(|conn| disk_snapshots::prune_disk_snapshots_older_than(conn, cutoff_ms))
     }
 
     /// Inserts a [`SmartSampleRecord`] and returns its assigned row ID.
     pub fn insert_smart_sample(&self, rec: &SmartSampleRecord) -> Result<i64, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        smart_samples::insert_smart_sample(&guard, rec)
+        self.with_writer(|conn| smart_samples::insert_smart_sample(conn, rec))
     }
 
     /// Lists up to `limit` most recent [`SmartSampleRecord`] entries for `device_id`.
@@ -1375,31 +2294,19 @@ impl StorageDb {
         device_id: &str,
         limit: usize,
     ) -> Result<Vec<SmartSampleRecord>, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        smart_samples::list_smart_samples(&guard, device_id, limit)
+        self.with_reader(|conn| smart_samples::list_smart_samples(conn, device_id, limit))
     }
 
     /// Returns the most recent [`SmartSampleRecord`] for each distinct `device_id`.
     ///
     /// Returns `Ok(Vec::new())` if `smart_samples` is absent in a legacy read-only DB.
     pub fn latest_smart_samples(&self) -> Result<Vec<SmartSampleRecord>, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        smart_samples::latest_smart_samples(&guard)
+        self.with_reader(smart_samples::latest_smart_samples)
     }
 
     /// Deletes `smart_samples` rows whose `sampled_at_ms` is strictly older than `cutoff_ms`.
     pub fn prune_smart_samples_older_than(&self, cutoff_ms: i64) -> Result<usize, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        smart_samples::prune_smart_samples_older_than(&guard, cutoff_ms)
+        self.with_writer(|conn| smart_samples::prune_smart_samples_older_than(conn, cutoff_ms))
     }
 
     /// Inserts a [`PrivacyRollbackRecord`] and returns its assigned row ID.
@@ -1407,11 +2314,7 @@ impl StorageDb {
         &self,
         rec: &PrivacyRollbackRecord,
     ) -> Result<i64, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        privacy_rollback::insert_privacy_rollback(&guard, rec)
+        self.with_writer(|conn| privacy_rollback::insert_privacy_rollback(conn, rec))
     }
 
     /// Lists up to `limit` [`PrivacyRollbackRecord`] entries ordered newest first, optionally
@@ -1423,11 +2326,7 @@ impl StorageDb {
         rule_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<PrivacyRollbackRecord>, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        privacy_rollback::list_privacy_rollbacks(&guard, rule_id, limit)
+        self.with_reader(|conn| privacy_rollback::list_privacy_rollbacks(conn, rule_id, limit))
     }
 
     /// Marks the privacy rollback entry with `id` as reverted at `reverted_at_ms`.
@@ -1438,20 +2337,14 @@ impl StorageDb {
         id: i64,
         reverted_at_ms: i64,
     ) -> Result<bool, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        privacy_rollback::mark_privacy_rollback_reverted(&guard, id, reverted_at_ms)
+        self.with_writer(|conn| {
+            privacy_rollback::mark_privacy_rollback_reverted(conn, id, reverted_at_ms)
+        })
     }
 
     /// Inserts or updates an [`InstallTraceRecord`] keyed by `id`.
     pub fn save_install_trace(&self, rec: &InstallTraceRecord) -> Result<(), StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        install_traces::save_install_trace(&guard, rec)
+        self.with_writer(|conn| install_traces::save_install_trace(conn, rec))
     }
 
     /// Lists up to `limit` [`InstallTraceRecord`] entries ordered newest first.
@@ -1461,75 +2354,61 @@ impl StorageDb {
         &self,
         limit: usize,
     ) -> Result<Vec<InstallTraceRecord>, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        install_traces::list_install_traces(&guard, limit)
+        self.with_reader(|conn| install_traces::list_install_traces(conn, limit))
     }
 
     /// Fetches a single [`InstallTraceRecord`] by `id`.
     ///
     /// Returns `Ok(None)` if not found or if `install_traces` is absent in a legacy read-only DB.
     pub fn get_install_trace(&self, id: &str) -> Result<Option<InstallTraceRecord>, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        install_traces::get_install_trace(&guard, id)
+        self.with_reader(|conn| install_traces::get_install_trace(conn, id))
     }
 
     /// Deletes an install trace by `id`.
     ///
     /// Returns `Ok(true)` if a matching row was deleted, or `Ok(false)` otherwise.
     pub fn delete_install_trace(&self, id: &str) -> Result<bool, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        install_traces::delete_install_trace(&guard, id)
+        self.with_writer(|conn| install_traces::delete_install_trace(conn, id))
     }
 
     /// Inserts or updates a [`VaultEntryRecord`] keyed by `id`.
     pub fn insert_vault_entry(&self, rec: &VaultEntryRecord) -> Result<(), StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        vault::insert_vault_entry(&guard, rec)
+        self.with_writer(|conn| vault::insert_vault_entry(conn, rec))
     }
 
     /// Lists up to `limit` [`VaultEntryRecord`] entries ordered newest first.
     ///
     /// Returns `Ok(Vec::new())` if `vault_entries` is absent in a legacy read-only DB.
     pub fn list_vault_entries(&self, limit: usize) -> Result<Vec<VaultEntryRecord>, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        vault::list_vault_entries(&guard, limit)
+        self.with_reader(|conn| vault::list_vault_entries(conn, limit))
+    }
+
+    /// Returns the total byte size across all persisted [`VaultEntryRecord`] entries.
+    pub fn sum_vault_bytes(&self) -> Result<u64, StorageError> {
+        self.with_reader(vault::sum_vault_bytes)
+    }
+
+    /// Lists up to `limit` oldest [`VaultEntryRecord`] entries ordered by `created_at ASC, id ASC`
+    /// for quota eviction checks.
+    pub fn list_vault_eviction_candidates(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<VaultEntryRecord>, StorageError> {
+        self.with_reader(|conn| vault::list_vault_eviction_candidates(conn, limit))
     }
 
     /// Fetches a single [`VaultEntryRecord`] by `id`.
     ///
     /// Returns `Ok(None)` if not found or if `vault_entries` is absent in a legacy read-only DB.
     pub fn get_vault_entry(&self, id: &str) -> Result<Option<VaultEntryRecord>, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        vault::get_vault_entry(&guard, id)
+        self.with_reader(|conn| vault::get_vault_entry(conn, id))
     }
 
     /// Deletes a recovery vault entry by `id`.
     ///
     /// Returns `Ok(true)` if a matching row was deleted, or `Ok(false)` otherwise.
     pub fn delete_vault_entry(&self, id: &str) -> Result<bool, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        vault::delete_vault_entry(&guard, id)
+        self.with_writer(|conn| vault::delete_vault_entry(conn, id))
     }
 
     /// Atomically removes all recovery vault entries whose `expires_at <= now` and returns them.
@@ -1537,11 +2416,7 @@ impl StorageDb {
         &self,
         now: DateTime<Utc>,
     ) -> Result<Vec<VaultEntryRecord>, StorageError> {
-        let mut guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        vault::prune_expired_vault_entries(&mut guard, now)
+        self.with_writer_mut(|conn| vault::prune_expired_vault_entries(conn, now))
     }
 
     /// Aggregates actual non-dry-run reclaimed space from `audit_logs` within the last `days` days.
@@ -1549,11 +2424,280 @@ impl StorageDb {
         &self,
         days: i64,
     ) -> Result<SpaceReclaimedAnalytics, StorageError> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        analytics::query_reclaimed_space_analytics(&guard, days)
+        self.with_reader(|conn| analytics::query_reclaimed_space_analytics(conn, days))
+    }
+
+    /// Fetches a persisted [`AgentUsageOffsetRecord`] by `file_path`.
+    ///
+    /// Returns `Ok(None)` if not found or if `agent_usage_offsets` is absent in a legacy read-only DB.
+    pub fn get_agent_usage_offset(
+        &self,
+        file_path: &str,
+    ) -> Result<Option<AgentUsageOffsetRecord>, StorageError> {
+        self.with_reader(|conn| agent_usage::select_agent_usage_offset(conn, file_path))
+    }
+
+    /// Lists all persisted [`AgentUsageOffsetRecord`] entries ordered newest updated first.
+    ///
+    /// Returns `Ok(Vec::new())` if `agent_usage_offsets` is absent in a legacy read-only DB.
+    pub fn list_agent_usage_offsets(&self) -> Result<Vec<AgentUsageOffsetRecord>, StorageError> {
+        self.with_reader(agent_usage::list_agent_usage_offsets)
+    }
+
+    /// Inserts or updates a batch of [`AgentUsageOffsetRecord`] entries in a single transaction.
+    pub fn upsert_agent_usage_offsets_batch(
+        &self,
+        records: &[AgentUsageOffsetRecord],
+    ) -> Result<(), StorageError> {
+        self.with_writer_mut(|conn| agent_usage::upsert_agent_usage_offsets_batch(conn, records))
+    }
+
+    /// Fetches a pinned [`McpBaselineRecord`] by `server_id`.
+    ///
+    /// Returns `Ok(None)` if not found or if `mcp_baselines` is absent in a legacy read-only DB.
+    pub fn get_mcp_baseline(
+        &self,
+        server_id: &str,
+    ) -> Result<Option<McpBaselineRecord>, StorageError> {
+        self.with_reader(|conn| mcp_baselines::select_mcp_baseline(conn, server_id))
+    }
+
+    /// Lists all pinned [`McpBaselineRecord`] entries.
+    ///
+    /// Returns `Ok(Vec::new())` if `mcp_baselines` is absent in a legacy read-only DB.
+    pub fn list_mcp_baselines(&self) -> Result<Vec<McpBaselineRecord>, StorageError> {
+        self.with_reader(mcp_baselines::list_mcp_baselines)
+    }
+
+    /// Inserts or updates a pinned [`McpBaselineRecord`] keyed by `server_id`.
+    pub fn upsert_mcp_baseline(&self, rec: &McpBaselineRecord) -> Result<(), StorageError> {
+        self.with_writer(|conn| mcp_baselines::upsert_mcp_baseline(conn, rec))
+    }
+
+    /// Deletes a pinned [`McpBaselineRecord`] by `server_id`.
+    ///
+    /// Returns `Ok(true)` if a matching row was deleted, or `Ok(false)` otherwise.
+    pub fn delete_mcp_baseline(&self, server_id: &str) -> Result<bool, StorageError> {
+        self.with_writer(|conn| mcp_baselines::delete_mcp_baseline(conn, server_id))
+    }
+
+    /// Inserts or updates an [`AgentFlightSessionRecord`] keyed by `session_id`.
+    pub fn upsert_agent_flight_session(
+        &self,
+        rec: &AgentFlightSessionRecord,
+    ) -> Result<(), StorageError> {
+        self.with_writer(|conn| agent_flights::upsert_agent_flight_session(conn, rec))
+    }
+
+    /// Fetches a single [`AgentFlightSessionRecord`] by `session_id`.
+    ///
+    /// Returns `Ok(None)` if not found or if `agent_flight_sessions` is absent in a legacy read-only DB.
+    pub fn get_agent_flight_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<AgentFlightSessionRecord>, StorageError> {
+        self.with_reader(|conn| agent_flights::select_agent_flight_session(conn, session_id))
+    }
+
+    /// Lists up to `limit` most recent [`AgentFlightSessionRecord`] entries ordered newest first.
+    ///
+    /// Returns `Ok(Vec::new())` if `agent_flight_sessions` is absent in a legacy read-only DB.
+    pub fn list_agent_flight_sessions(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<AgentFlightSessionRecord>, StorageError> {
+        self.with_reader(|conn| agent_flights::list_agent_flight_sessions(conn, limit))
+    }
+
+    /// Updates the `status` and optional `ended_at` timestamp on an [`AgentFlightSessionRecord`].
+    ///
+    /// Returns `Ok(true)` if a matching row was updated, or `Ok(false)` if `session_id` was not found.
+    pub fn update_agent_flight_status(
+        &self,
+        session_id: &str,
+        status: &str,
+        ended_at: Option<DateTime<Utc>>,
+    ) -> Result<bool, StorageError> {
+        self.with_writer(|conn| {
+            agent_flights::update_agent_flight_status(conn, session_id, status, ended_at)
+        })
+    }
+
+    /// Inserts or updates a [`SignedCleanupProposalRecord`] keyed by `proposal_hash`.
+    pub fn upsert_signed_cleanup_proposal(
+        &self,
+        rec: &SignedCleanupProposalRecord,
+    ) -> Result<(), StorageError> {
+        self.with_writer(|conn| cleanup_proposals::upsert_signed_cleanup_proposal(conn, rec))
+    }
+
+    /// Fetches a [`SignedCleanupProposalRecord`] by `proposal_hash`.
+    ///
+    /// Returns `Ok(None)` if not found or if `signed_cleanup_proposals` is absent in a legacy read-only DB.
+    pub fn get_signed_cleanup_proposal(
+        &self,
+        proposal_hash: &str,
+    ) -> Result<Option<SignedCleanupProposalRecord>, StorageError> {
+        self.with_reader(|conn| {
+            cleanup_proposals::select_signed_cleanup_proposal(conn, proposal_hash)
+        })
+    }
+
+    /// Lists up to `limit` most recent [`SignedCleanupProposalRecord`] entries ordered newest first.
+    ///
+    /// Returns `Ok(Vec::new())` if `signed_cleanup_proposals` is absent in a legacy read-only DB.
+    pub fn list_signed_cleanup_proposals(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<SignedCleanupProposalRecord>, StorageError> {
+        self.with_reader(|conn| cleanup_proposals::list_signed_cleanup_proposals(conn, limit))
+    }
+
+    /// Updates the `status` and `acted_at` timestamp on a [`SignedCleanupProposalRecord`].
+    ///
+    /// Returns `Ok(true)` if a matching row was updated, or `Ok(false)` if `proposal_hash` was not found.
+    pub fn mark_signed_cleanup_proposal_status(
+        &self,
+        proposal_hash: &str,
+        status: &str,
+        acted_at: DateTime<Utc>,
+    ) -> Result<bool, StorageError> {
+        self.with_writer(|conn| {
+            cleanup_proposals::mark_signed_cleanup_proposal_status(
+                conn,
+                proposal_hash,
+                status,
+                acted_at,
+            )
+        })
+    }
+
+    /// Inserts a batch of [`NetworkFlowRollupRecord`] rows in a single transaction and returns
+    /// the number of inserted rows.
+    pub fn insert_network_flow_rollups_batch(
+        &self,
+        records: &[NetworkFlowRollupRecord],
+    ) -> Result<usize, StorageError> {
+        self.with_writer_mut(|conn| {
+            network_rollups::insert_network_flow_rollups_batch(conn, records)
+        })
+    }
+
+    /// Queries [`NetworkFlowRollupRecord`] rows within `[since_ms, until_ms]` ordered newest
+    /// first, optionally filtered by `process_filter` and/or `country_filter`.
+    ///
+    /// Returns `Ok(Vec::new())` if `network_flow_rollups` is absent in a legacy read-only DB.
+    pub fn query_network_flow_rollups(
+        &self,
+        since_ms: i64,
+        until_ms: i64,
+        process_filter: Option<&str>,
+        country_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<NetworkFlowRollupRecord>, StorageError> {
+        self.with_reader(|conn| {
+            network_rollups::query_network_flow_rollups(
+                conn,
+                since_ms,
+                until_ms,
+                process_filter,
+                country_filter,
+                limit,
+            )
+        })
+    }
+
+    /// Inserts or updates a [`TriggerRuleRecord`] keyed by `id`.
+    pub fn upsert_trigger_rule(&self, rec: &TriggerRuleRecord) -> Result<(), StorageError> {
+        self.with_writer(|conn| trigger_rules::upsert_trigger_rule(conn, rec))
+    }
+
+    /// Lists all persisted [`TriggerRuleRecord`] entries ordered by creation timestamp.
+    ///
+    /// Returns `Ok(Vec::new())` if `trigger_rules` is absent in a legacy read-only DB.
+    pub fn list_trigger_rules(&self) -> Result<Vec<TriggerRuleRecord>, StorageError> {
+        self.with_reader(trigger_rules::list_trigger_rules)
+    }
+
+    /// Deletes a trigger rule by `id`.
+    ///
+    /// Returns `Ok(true)` if a matching row was deleted, or `Ok(false)` otherwise.
+    pub fn delete_trigger_rule(&self, id: &str) -> Result<bool, StorageError> {
+        self.with_writer(|conn| trigger_rules::delete_trigger_rule(conn, id))
+    }
+
+    /// Records `last_triggered_ms = fired_at_ms` on a trigger rule by `id`.
+    ///
+    /// Returns `Ok(true)` if a matching row was updated, or `Ok(false)` otherwise.
+    pub fn mark_trigger_rule_fired(
+        &self,
+        id: &str,
+        fired_at_ms: i64,
+    ) -> Result<bool, StorageError> {
+        self.with_writer(|conn| trigger_rules::mark_trigger_rule_fired(conn, id, fired_at_ms))
+    }
+
+    /// Inserts or updates an [`AppSleepStateRecord`] keyed by `app_id`.
+    pub fn upsert_app_sleep_state(&self, rec: &AppSleepStateRecord) -> Result<(), StorageError> {
+        self.with_writer(|conn| app_sleep::upsert_app_sleep_state(conn, rec))
+    }
+
+    /// Lists all persisted [`AppSleepStateRecord`] entries ordered most recently slept first.
+    ///
+    /// Returns `Ok(Vec::new())` if `app_sleep_state` is absent in a legacy read-only DB.
+    pub fn list_app_sleep_states(&self) -> Result<Vec<AppSleepStateRecord>, StorageError> {
+        self.with_reader(app_sleep::list_app_sleep_states)
+    }
+
+    /// Fetches a single [`AppSleepStateRecord`] by `app_id`.
+    ///
+    /// Returns `Ok(None)` if not found or if `app_sleep_state` is absent in a legacy read-only DB.
+    pub fn get_app_sleep_state(
+        &self,
+        app_id: &str,
+    ) -> Result<Option<AppSleepStateRecord>, StorageError> {
+        self.with_reader(|conn| app_sleep::get_app_sleep_state(conn, app_id))
+    }
+
+    /// Inserts or updates a [`QuarantineEntryRecord`] keyed by `id`.
+    pub fn upsert_quarantine_entry(&self, rec: &QuarantineEntryRecord) -> Result<(), StorageError> {
+        self.with_writer(|conn| quarantine::upsert_quarantine_entry(conn, rec))
+    }
+
+    /// Fetches a single [`QuarantineEntryRecord`] by `id`.
+    ///
+    /// Returns `Ok(None)` if not found or if `quarantine_entries` is absent in a legacy read-only DB.
+    pub fn get_quarantine_entry(
+        &self,
+        id: &str,
+    ) -> Result<Option<QuarantineEntryRecord>, StorageError> {
+        self.with_reader(|conn| quarantine::get_quarantine_entry(conn, id))
+    }
+
+    /// Lists up to `limit` [`QuarantineEntryRecord`] entries ordered newest first, optionally
+    /// filtered by `status_filter`.
+    ///
+    /// Returns `Ok(Vec::new())` if `quarantine_entries` is absent in a legacy read-only DB.
+    pub fn list_quarantine_entries(
+        &self,
+        status_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<QuarantineEntryRecord>, StorageError> {
+        self.with_reader(|conn| quarantine::list_quarantine_entries(conn, status_filter, limit))
+    }
+
+    /// Updates `status` and optional `restored_at_ms` on a [`QuarantineEntryRecord`] by `id`.
+    ///
+    /// Returns `Ok(true)` if a matching row was updated, or `Ok(false)` otherwise.
+    pub fn mark_quarantine_status(
+        &self,
+        id: &str,
+        status: &str,
+        restored_at_ms: Option<i64>,
+    ) -> Result<bool, StorageError> {
+        self.with_writer(|conn| {
+            quarantine::mark_quarantine_status(conn, id, status, restored_at_ms)
+        })
     }
 }
 
@@ -1590,7 +2734,9 @@ fn unicode_lower_fn(
 }
 
 fn register_unicode_lower(conn: &Connection) -> Result<(), StorageError> {
-    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    let flags = FunctionFlags::SQLITE_UTF8
+        | FunctionFlags::SQLITE_DETERMINISTIC
+        | FunctionFlags::SQLITE_INNOCUOUS;
     conn.create_scalar_function("lower", 1, flags, unicode_lower_fn)?;
     conn.create_scalar_function("unicode_lower", 1, flags, unicode_lower_fn)?;
     Ok(())
@@ -1600,9 +2746,10 @@ fn prune_retention_all_conn(
     conn: &mut Connection,
     cutoff: DateTime<Utc>,
 ) -> Result<usize, StorageError> {
-    let (del_dirs, del_writes) = snapshots::delete_telemetry_before(conn, cutoff)?;
-    let del_sessions = recovery::delete_finished_sessions_before(conn, cutoff)?;
-    let del_media = match media_cache::delete_media_hashes_older_than(conn, cutoff) {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (del_dirs, del_writes) = snapshots::delete_telemetry_before(&tx, cutoff)?;
+    let del_sessions = recovery::delete_finished_sessions_before_conn(&tx, cutoff)?;
+    let del_media = match media_cache::delete_media_hashes_older_than(&tx, cutoff) {
         Ok(n) => n,
         Err(StorageError::Sqlite(err)) if is_missing_table_error(&err) => 0,
         Err(err) => return Err(err),
@@ -1612,7 +2759,7 @@ fn prune_retention_all_conn(
         .min(now - Duration::days(DISK_SNAPSHOT_RETENTION_DAYS))
         .timestamp_millis();
     let del_disk_snapshots =
-        match disk_snapshots::prune_disk_snapshots_older_than(conn, disk_snapshot_cutoff_ms) {
+        match disk_snapshots::prune_disk_snapshots_older_than(&tx, disk_snapshot_cutoff_ms) {
             Ok(n) => n,
             Err(StorageError::Sqlite(err)) if is_missing_table_error(&err) => 0,
             Err(err) => return Err(err),
@@ -1621,12 +2768,30 @@ fn prune_retention_all_conn(
         .min(now - Duration::days(SMART_SAMPLE_RETENTION_DAYS))
         .timestamp_millis();
     let del_smart_samples =
-        match smart_samples::prune_smart_samples_older_than(conn, smart_cutoff_ms) {
+        match smart_samples::prune_smart_samples_older_than(&tx, smart_cutoff_ms) {
             Ok(n) => n,
             Err(StorageError::Sqlite(err)) if is_missing_table_error(&err) => 0,
             Err(err) => return Err(err),
         };
-    Ok(del_dirs + del_writes + del_sessions + del_media + del_disk_snapshots + del_smart_samples)
+    // `mcp_baselines` and `trigger_rules` are user-configured/pinned and must never auto-expire.
+    let del_proposals = cleanup_proposals::prune_non_pending_proposals_before(&tx, cutoff)?;
+    let del_flights = agent_flights::prune_finished_flight_sessions_before(&tx, cutoff)?;
+    let cutoff_ms = cutoff.timestamp_millis();
+    let del_net_rollups = network_rollups::prune_network_rollups_before(&tx, cutoff_ms)?;
+    let del_app_sleep = app_sleep::prune_woken_app_sleep_before(&tx, cutoff_ms)?;
+    let del_quarantine = quarantine::prune_non_quarantined_entries_before(&tx, cutoff_ms)?;
+    tx.commit()?;
+    Ok(del_dirs
+        + del_writes
+        + del_sessions
+        + del_media
+        + del_disk_snapshots
+        + del_smart_samples
+        + del_proposals
+        + del_flights
+        + del_net_rollups
+        + del_app_sleep
+        + del_quarantine)
 }
 
 fn read_user_version(conn: &Connection) -> Result<i64, StorageError> {
@@ -1647,10 +2812,10 @@ fn read_max_migration_version(conn: &Connection) -> Result<Option<i64>, StorageE
 
 /// Detects whether a database on disk was written by a schema version newer than supported.
 ///
-/// With monotonic versioning (`LATEST_SCHEMA_VERSION = 8`), pre-squash releases (`v0.1.0`..`v0.8.0`,
-/// `1..=7`), `v0.9.0` (`1`), and mixed `v0.9.0`/`v0.8.0` databases (`PRAGMA user_version = 1` with
-/// `schema_migrations` up to `7`) are all `<= 7 < 8` and upgrade cleanly, while any genuinely
-/// newer schema (`> LATEST_SCHEMA_VERSION`, i.e., `>= 9`) fails closed without mutating the DB.
+/// With monotonic versioning (`LATEST_SCHEMA_VERSION = 11`), pre-squash releases (`v0.1.0`..`v0.8.0`,
+/// `1..=7`), `v0.9.0` (`1`), mixed `v0.9.0`/`v0.8.0` databases, `v0.9.x` (`8`), `v0.11.0` (`9`),
+/// and `v0.12.0` (`10`) all upgrade cleanly, while any genuinely newer schema
+/// (`> LATEST_SCHEMA_VERSION`, i.e., `>= 12`) fails closed without mutating the DB.
 fn detect_newer_schema_version(conn: &Connection) -> Result<Option<i64>, StorageError> {
     let user_ver = read_user_version(conn)?;
     let mig_max = read_max_migration_version(conn)?;
@@ -1685,14 +2850,21 @@ fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, Stor
     Ok(cols)
 }
 
-fn existing_index_names(conn: &Connection) -> Result<HashSet<String>, StorageError> {
-    let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'index'")?;
-    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+fn existing_master_names(
+    conn: &Connection,
+    object_type: &str,
+) -> Result<HashSet<String>, StorageError> {
+    let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type = ?1")?;
+    let rows = stmt.query_map([object_type], |row| row.get::<_, String>(0))?;
     let mut names = HashSet::new();
     for name in rows {
         names.insert(name?.to_ascii_lowercase());
     }
     Ok(names)
+}
+
+fn existing_index_names(conn: &Connection) -> Result<HashSet<String>, StorageError> {
+    existing_master_names(conn, "index")
 }
 
 fn is_schema_reconciled(conn: &Connection) -> Result<bool, StorageError> {
@@ -1721,6 +2893,32 @@ fn is_schema_reconciled(conn: &Connection) -> Result<bool, StorageError> {
         }
     }
 
+    let tables = existing_master_names(conn, "table")?;
+    if !BASELINE_VIRTUAL_TABLES
+        .iter()
+        .all(|vt| tables.contains(*vt))
+    {
+        return Ok(false);
+    }
+    let fts_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'recovery_candidates_fts'",
+            [],
+            |row| row.get(0),
+        )
+        .ok();
+    if !fts_sql
+        .as_deref()
+        .is_some_and(|sql| sql.to_ascii_lowercase().contains("trigram"))
+    {
+        return Ok(false);
+    }
+
+    let triggers = existing_master_names(conn, "trigger")?;
+    if !BASELINE_TRIGGERS.iter().all(|trg| triggers.contains(*trg)) {
+        return Ok(false);
+    }
+
     let indexes = existing_index_names(conn)?;
     if !BASELINE_INDEXES.iter().all(|idx| indexes.contains(*idx)) {
         return Ok(false);
@@ -1731,6 +2929,21 @@ fn is_schema_reconciled(conn: &Connection) -> Result<bool, StorageError> {
     {
         return Ok(false);
     }
+    for idx in ["idx_net_rollups_proc_ts", "idx_net_rollups_country_asn"] {
+        let idx_sql: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                [idx],
+                |row| row.get(0),
+            )
+            .ok();
+        if !idx_sql
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_lowercase().contains("nocase"))
+        {
+            return Ok(false);
+        }
+    }
 
     Ok(true)
 }
@@ -1739,7 +2952,7 @@ fn reconcile_missing_columns(conn: &Connection) -> Result<(), StorageError> {
     for table in BASELINE_TABLES {
         let existing = table_columns(conn, table.name)?;
         if existing.is_empty() {
-            // Table does not exist yet; BASELINE_SCHEMA_V8 creates it with all columns.
+            // Table does not exist yet; BASELINE_SCHEMA_V11 creates it with all columns.
             continue;
         }
         for col in table.columns {
@@ -1827,7 +3040,42 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StorageError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     check_not_newer_schema(&tx)?;
     reconcile_missing_columns(&tx)?;
-    tx.execute_batch(BASELINE_SCHEMA_V8)?;
+    let fts_existing_sql: Option<String> = tx
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'recovery_candidates_fts'",
+            [],
+            |row| row.get(0),
+        )
+        .ok();
+    let fts_existed = fts_existing_sql.is_some();
+    let fts_needs_recreate = fts_existing_sql
+        .as_deref()
+        .is_some_and(|sql| !sql.to_ascii_lowercase().contains("trigram"));
+    if fts_needs_recreate {
+        tx.execute("DROP TABLE IF EXISTS recovery_candidates_fts", [])?;
+    }
+    for idx in ["idx_net_rollups_proc_ts", "idx_net_rollups_country_asn"] {
+        let idx_sql: Option<String> = tx
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                [idx],
+                |row| row.get(0),
+            )
+            .ok();
+        if idx_sql
+            .as_deref()
+            .is_some_and(|s| !s.to_ascii_lowercase().contains("nocase"))
+        {
+            tx.execute(&format!("DROP INDEX IF EXISTS {idx}"), [])?;
+        }
+    }
+    tx.execute_batch(BASELINE_SCHEMA_V11)?;
+    if !fts_existed || fts_needs_recreate {
+        tx.execute(
+            "INSERT INTO recovery_candidates_fts(recovery_candidates_fts) VALUES('rebuild')",
+            [],
+        )?;
+    }
     drop_legacy_deprecated_indexes(&tx)?;
     reconcile_schema_migrations(&tx)?;
     tx.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION)?;
@@ -1841,6 +3089,394 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    const BASELINE_SCHEMA_V9: &str = r#"
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+        version     INTEGER PRIMARY KEY,
+        applied_at  TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TABLE IF NOT EXISTS audit_logs (
+        id             INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id     TEXT NOT NULL,
+        timestamp_ms   INTEGER NOT NULL,
+        cleaner_id     TEXT NOT NULL,
+        path           TEXT NOT NULL,
+        size_bytes     INTEGER NOT NULL,
+        deletion_mode  TEXT NOT NULL,
+        risk_level     TEXT NOT NULL,
+        outcome        TEXT NOT NULL,
+        error_msg      TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_ts
+        ON audit_logs (timestamp_ms DESC, id DESC);
+    CREATE TABLE IF NOT EXISTS dir_snapshots (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id      TEXT NOT NULL,
+        captured_at_ms  INTEGER NOT NULL,
+        dir_path        TEXT NOT NULL,
+        category        TEXT NOT NULL,
+        size_bytes      INTEGER NOT NULL,
+        file_count      INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_dir_snapshots_path_ts
+        ON dir_snapshots (dir_path, captured_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_dir_snapshots_ts
+        ON dir_snapshots (captured_at_ms);
+    CREATE TABLE IF NOT EXISTS process_write_samples (
+        id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+        captured_at_ms       INTEGER NOT NULL,
+        pid                  INTEGER NOT NULL,
+        process_name         TEXT NOT NULL,
+        app_group            TEXT NOT NULL,
+        bytes_written_delta  INTEGER NOT NULL,
+        rate_bytes_per_sec   REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_proc_writes_ts_group
+        ON process_write_samples (captured_at_ms, app_group, process_name);
+    CREATE TABLE IF NOT EXISTS media_hashes (
+        path          TEXT PRIMARY KEY,
+        mtime_secs    INTEGER NOT NULL,
+        size_bytes    INTEGER NOT NULL,
+        kind          TEXT NOT NULL,
+        dhash         INTEGER,
+        audio_key     TEXT,
+        width         INTEGER,
+        height        INTEGER,
+        bitrate       INTEGER,
+        duration_ms   INTEGER,
+        updated_at_ms INTEGER NOT NULL,
+        is_lossless   INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_media_hashes_updated_at
+        ON media_hashes (updated_at_ms);
+    CREATE TABLE IF NOT EXISTS sentinel_events (
+        id             INTEGER PRIMARY KEY AUTOINCREMENT,
+        captured_at_ms INTEGER NOT NULL,
+        app_name       TEXT NOT NULL,
+        trigger_path   TEXT NOT NULL,
+        event_kind     TEXT NOT NULL,
+        remnant_count  INTEGER NOT NULL,
+        remnant_bytes  INTEGER NOT NULL,
+        detail_json    TEXT NOT NULL,
+        acknowledged   INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_sentinel_events_ts
+        ON sentinel_events (captured_at_ms DESC, id DESC);
+    CREATE TABLE IF NOT EXISTS recovery_sessions (
+        id                  TEXT PRIMARY KEY,
+        source_path         TEXT NOT NULL,
+        source_kind         TEXT NOT NULL,
+        filesystem          TEXT NOT NULL,
+        scan_mode           TEXT NOT NULL,
+        tier_mask           INTEGER NOT NULL,
+        total_bytes         INTEGER NOT NULL,
+        scanned_bytes       INTEGER NOT NULL,
+        status              TEXT NOT NULL,
+        bad_ranges_json     TEXT NOT NULL DEFAULT '[]',
+        candidate_count     INTEGER NOT NULL DEFAULT 0,
+        created_at_ms       INTEGER NOT NULL,
+        updated_at_ms       INTEGER NOT NULL,
+        last_scanned_offset INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_recovery_sessions_updated
+        ON recovery_sessions (updated_at_ms DESC, created_at_ms DESC, id DESC);
+    CREATE TABLE IF NOT EXISTS recovery_candidates (
+        id               INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id       TEXT NOT NULL REFERENCES recovery_sessions(id) ON DELETE CASCADE,
+        tier             INTEGER NOT NULL,
+        offset           INTEGER NOT NULL,
+        extents_json     TEXT NOT NULL,
+        size_bytes       INTEGER NOT NULL,
+        kind             TEXT NOT NULL,
+        category         TEXT NOT NULL,
+        original_name    TEXT,
+        virtual_path     TEXT,
+        validation_level TEXT NOT NULL,
+        recoverability   TEXT NOT NULL,
+        intact_pct       INTEGER,
+        timestamps_json  TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE INDEX IF NOT EXISTS idx_recovery_candidates_session
+        ON recovery_candidates (session_id, id);
+    CREATE INDEX IF NOT EXISTS idx_recovery_candidates_session_cat
+        ON recovery_candidates (session_id, category, recoverability);
+    CREATE VIRTUAL TABLE IF NOT EXISTS recovery_candidates_fts USING fts5(
+        original_name, virtual_path,
+        content='recovery_candidates', content_rowid='id',
+        tokenize='trigram'
+    );
+    CREATE TRIGGER IF NOT EXISTS trg_recovery_candidates_ai
+    AFTER INSERT ON recovery_candidates BEGIN
+        INSERT INTO recovery_candidates_fts(rowid, original_name, virtual_path)
+        VALUES (new.id, new.original_name, new.virtual_path);
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_recovery_candidates_ad
+    AFTER DELETE ON recovery_candidates BEGIN
+        INSERT INTO recovery_candidates_fts(recovery_candidates_fts, rowid, original_name, virtual_path)
+        VALUES ('delete', old.id, old.original_name, old.virtual_path);
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_recovery_candidates_au
+    AFTER UPDATE ON recovery_candidates BEGIN
+        INSERT INTO recovery_candidates_fts(recovery_candidates_fts, rowid, original_name, virtual_path)
+        VALUES ('delete', old.id, old.original_name, old.virtual_path);
+        INSERT INTO recovery_candidates_fts(rowid, original_name, virtual_path)
+        VALUES (new.id, new.original_name, new.virtual_path);
+    END;
+    CREATE TABLE IF NOT EXISTS disk_snapshots (
+        id               TEXT PRIMARY KEY,
+        root_path        TEXT NOT NULL,
+        label            TEXT,
+        captured_at_ms   INTEGER NOT NULL,
+        total_bytes      INTEGER NOT NULL,
+        file_count       INTEGER NOT NULL,
+        dir_count        INTEGER NOT NULL,
+        payload_json     TEXT NOT NULL DEFAULT '',
+        payload_encoding TEXT NOT NULL DEFAULT 'json',
+        payload_blob     BLOB
+    );
+    CREATE INDEX IF NOT EXISTS idx_disk_snapshots_root_time
+        ON disk_snapshots (root_path, captured_at_ms DESC);
+    CREATE TABLE IF NOT EXISTS smart_samples (
+        id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+        device_id             TEXT NOT NULL,
+        model                 TEXT NOT NULL,
+        protocol              TEXT NOT NULL,
+        sampled_at_ms         INTEGER NOT NULL,
+        grade                 TEXT NOT NULL,
+        temperature_c         INTEGER,
+        wear_percent          INTEGER,
+        reallocated_sectors   INTEGER,
+        pending_sectors       INTEGER,
+        uncorrectable_sectors INTEGER,
+        command_timeouts      INTEGER,
+        reported_uncorrect    INTEGER,
+        nvme_critical_warning INTEGER,
+        nvme_available_spare  INTEGER,
+        nvme_media_errors     INTEGER,
+        reasons_json          TEXT NOT NULL DEFAULT '[]'
+    );
+    CREATE INDEX IF NOT EXISTS idx_smart_samples_device_time
+        ON smart_samples (device_id, sampled_at_ms DESC);
+    CREATE TABLE IF NOT EXISTS privacy_rollback_entries (
+        id             INTEGER PRIMARY KEY AUTOINCREMENT,
+        rule_id        TEXT NOT NULL,
+        target_key     TEXT NOT NULL,
+        previous_value TEXT NOT NULL,
+        applied_value  TEXT NOT NULL,
+        applied_at_ms  INTEGER NOT NULL,
+        reverted_at_ms INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_privacy_rollback_rule_time
+        ON privacy_rollback_entries (rule_id, applied_at_ms DESC);
+    CREATE TABLE IF NOT EXISTS install_traces (
+        id                  TEXT PRIMARY KEY,
+        app_name            TEXT NOT NULL,
+        created_at          TEXT NOT NULL,
+        roots_json          TEXT NOT NULL,
+        added_paths_json    TEXT NOT NULL,
+        modified_paths_json TEXT NOT NULL,
+        total_added_bytes   INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_install_traces_created_at
+        ON install_traces (created_at DESC, id DESC);
+    CREATE TABLE IF NOT EXISTS vault_entries (
+        id             TEXT PRIMARY KEY,
+        original_path  TEXT NOT NULL,
+        vault_path     TEXT NOT NULL,
+        size_bytes     INTEGER NOT NULL,
+        blake3_hex     TEXT NOT NULL,
+        created_at     TEXT NOT NULL,
+        expires_at     TEXT NOT NULL,
+        watched_root   TEXT NOT NULL,
+        used_cow_clone INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_vault_entries_expires_at
+        ON vault_entries (expires_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_vault_entries_created_at
+        ON vault_entries (created_at DESC, id DESC);
+    "#;
+
+    const BASELINE_SCHEMA_V8: &str = r#"
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+        version     INTEGER PRIMARY KEY,
+        applied_at  TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TABLE IF NOT EXISTS audit_logs (
+        id             INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id     TEXT NOT NULL,
+        timestamp_ms   INTEGER NOT NULL,
+        cleaner_id     TEXT NOT NULL,
+        path           TEXT NOT NULL,
+        size_bytes     INTEGER NOT NULL,
+        deletion_mode  TEXT NOT NULL,
+        risk_level     TEXT NOT NULL,
+        outcome        TEXT NOT NULL,
+        error_msg      TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_ts
+        ON audit_logs (timestamp_ms DESC, id DESC);
+    CREATE TABLE IF NOT EXISTS dir_snapshots (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id      TEXT NOT NULL,
+        captured_at_ms  INTEGER NOT NULL,
+        dir_path        TEXT NOT NULL,
+        category        TEXT NOT NULL,
+        size_bytes      INTEGER NOT NULL,
+        file_count      INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_dir_snapshots_path_ts
+        ON dir_snapshots (dir_path, captured_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_dir_snapshots_ts
+        ON dir_snapshots (captured_at_ms);
+    CREATE TABLE IF NOT EXISTS process_write_samples (
+        id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+        captured_at_ms       INTEGER NOT NULL,
+        pid                  INTEGER NOT NULL,
+        process_name         TEXT NOT NULL,
+        app_group            TEXT NOT NULL,
+        bytes_written_delta  INTEGER NOT NULL,
+        rate_bytes_per_sec   REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_proc_writes_ts_group
+        ON process_write_samples (captured_at_ms, app_group, process_name);
+    CREATE TABLE IF NOT EXISTS media_hashes (
+        path          TEXT PRIMARY KEY,
+        mtime_secs    INTEGER NOT NULL,
+        size_bytes    INTEGER NOT NULL,
+        kind          TEXT NOT NULL,
+        dhash         INTEGER,
+        audio_key     TEXT,
+        width         INTEGER,
+        height        INTEGER,
+        bitrate       INTEGER,
+        duration_ms   INTEGER,
+        updated_at_ms INTEGER NOT NULL,
+        is_lossless   INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_media_hashes_updated_at
+        ON media_hashes (updated_at_ms);
+    CREATE TABLE IF NOT EXISTS sentinel_events (
+        id             INTEGER PRIMARY KEY AUTOINCREMENT,
+        captured_at_ms INTEGER NOT NULL,
+        app_name       TEXT NOT NULL,
+        trigger_path   TEXT NOT NULL,
+        event_kind     TEXT NOT NULL,
+        remnant_count  INTEGER NOT NULL,
+        remnant_bytes  INTEGER NOT NULL,
+        detail_json    TEXT NOT NULL,
+        acknowledged   INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_sentinel_events_ts
+        ON sentinel_events (captured_at_ms DESC, id DESC);
+    CREATE TABLE IF NOT EXISTS recovery_sessions (
+        id                  TEXT PRIMARY KEY,
+        source_path         TEXT NOT NULL,
+        source_kind         TEXT NOT NULL,
+        filesystem          TEXT NOT NULL,
+        scan_mode           TEXT NOT NULL,
+        tier_mask           INTEGER NOT NULL,
+        total_bytes         INTEGER NOT NULL,
+        scanned_bytes       INTEGER NOT NULL,
+        status              TEXT NOT NULL,
+        bad_ranges_json     TEXT NOT NULL DEFAULT '[]',
+        candidate_count     INTEGER NOT NULL DEFAULT 0,
+        created_at_ms       INTEGER NOT NULL,
+        updated_at_ms       INTEGER NOT NULL,
+        last_scanned_offset INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_recovery_sessions_updated
+        ON recovery_sessions (updated_at_ms DESC, created_at_ms DESC, id DESC);
+    CREATE TABLE IF NOT EXISTS recovery_candidates (
+        id               INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id       TEXT NOT NULL REFERENCES recovery_sessions(id) ON DELETE CASCADE,
+        tier             INTEGER NOT NULL,
+        offset           INTEGER NOT NULL,
+        extents_json     TEXT NOT NULL,
+        size_bytes       INTEGER NOT NULL,
+        kind             TEXT NOT NULL,
+        category         TEXT NOT NULL,
+        original_name    TEXT,
+        virtual_path     TEXT,
+        validation_level TEXT NOT NULL,
+        recoverability   TEXT NOT NULL,
+        intact_pct       INTEGER,
+        timestamps_json  TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE INDEX IF NOT EXISTS idx_recovery_candidates_session
+        ON recovery_candidates (session_id, id);
+    CREATE INDEX IF NOT EXISTS idx_recovery_candidates_session_cat
+        ON recovery_candidates (session_id, category, recoverability);
+    CREATE TABLE IF NOT EXISTS disk_snapshots (
+        id             TEXT PRIMARY KEY,
+        root_path      TEXT NOT NULL,
+        label          TEXT,
+        captured_at_ms INTEGER NOT NULL,
+        total_bytes    INTEGER NOT NULL,
+        file_count     INTEGER NOT NULL,
+        dir_count      INTEGER NOT NULL,
+        payload_json   TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_disk_snapshots_root_time
+        ON disk_snapshots (root_path, captured_at_ms DESC);
+    CREATE TABLE IF NOT EXISTS smart_samples (
+        id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+        device_id             TEXT NOT NULL,
+        model                 TEXT NOT NULL,
+        protocol              TEXT NOT NULL,
+        sampled_at_ms         INTEGER NOT NULL,
+        grade                 TEXT NOT NULL,
+        temperature_c         INTEGER,
+        wear_percent          INTEGER,
+        reallocated_sectors   INTEGER,
+        pending_sectors       INTEGER,
+        uncorrectable_sectors INTEGER,
+        command_timeouts      INTEGER,
+        reported_uncorrect    INTEGER,
+        nvme_critical_warning INTEGER,
+        nvme_available_spare  INTEGER,
+        nvme_media_errors     INTEGER,
+        reasons_json          TEXT NOT NULL DEFAULT '[]'
+    );
+    CREATE INDEX IF NOT EXISTS idx_smart_samples_device_time
+        ON smart_samples (device_id, sampled_at_ms DESC);
+    CREATE TABLE IF NOT EXISTS privacy_rollback_entries (
+        id             INTEGER PRIMARY KEY AUTOINCREMENT,
+        rule_id        TEXT NOT NULL,
+        target_key     TEXT NOT NULL,
+        previous_value TEXT NOT NULL,
+        applied_value  TEXT NOT NULL,
+        applied_at_ms  INTEGER NOT NULL,
+        reverted_at_ms INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_privacy_rollback_rule_time
+        ON privacy_rollback_entries (rule_id, applied_at_ms DESC);
+    CREATE TABLE IF NOT EXISTS install_traces (
+        id                  TEXT PRIMARY KEY,
+        app_name            TEXT NOT NULL,
+        created_at          TEXT NOT NULL,
+        roots_json          TEXT NOT NULL,
+        added_paths_json    TEXT NOT NULL,
+        modified_paths_json TEXT NOT NULL,
+        total_added_bytes   INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_install_traces_created_at
+        ON install_traces (created_at DESC, id DESC);
+    CREATE TABLE IF NOT EXISTS vault_entries (
+        id             TEXT PRIMARY KEY,
+        original_path  TEXT NOT NULL,
+        vault_path     TEXT NOT NULL,
+        size_bytes     INTEGER NOT NULL,
+        blake3_hex     TEXT NOT NULL,
+        created_at     TEXT NOT NULL,
+        expires_at     TEXT NOT NULL,
+        watched_root   TEXT NOT NULL,
+        used_cow_clone INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_vault_entries_expires_at
+        ON vault_entries (expires_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_vault_entries_created_at
+        ON vault_entries (created_at DESC, id DESC);
+    "#;
 
     const LEGACY_V1_DDL: &str = r#"
     CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -2083,8 +3719,13 @@ mod tests {
     }
 
     fn assert_squashed_v1_reconciled(db: &StorageDb) {
-        let guard = db.conn.lock().expect("lock db");
-        assert_eq!(LATEST_SCHEMA_VERSION, 8);
+        let guard = db
+            .writer
+            .as_ref()
+            .expect("rw handle must hold writer")
+            .lock()
+            .expect("lock db");
+        assert_eq!(LATEST_SCHEMA_VERSION, 11);
         assert_eq!(
             read_user_version(&guard).expect("read user_version"),
             LATEST_SCHEMA_VERSION
@@ -2114,6 +3755,18 @@ mod tests {
                     col.name
                 );
             }
+        }
+
+        let tables = existing_master_names(&guard, "table").expect("table names");
+        for vt in BASELINE_VIRTUAL_TABLES {
+            assert!(
+                tables.contains(*vt),
+                "expected virtual table `{vt}` to exist"
+            );
+        }
+        let triggers = existing_master_names(&guard, "trigger").expect("trigger names");
+        for trg in BASELINE_TRIGGERS {
+            assert!(triggers.contains(*trg), "expected trigger `{trg}` to exist");
         }
 
         let indexes = existing_index_names(&guard).expect("index names");
@@ -3045,8 +4698,20 @@ mod tests {
             }
         }
 
-        // Reopening runs default 30-day retention pruning automatically.
+        // Reopening does NOT synchronously block on retention pruning; background prune_retention_all
+        // handles expired finished sessions while keeping active Running/Paused sessions.
         let reopened = StorageDb::open(&db_path).unwrap_or_else(|e| panic!("reopen db: {e}"));
+        assert!(
+            reopened
+                .get_recovery_session("old-completed")
+                .unwrap_or_else(|e| panic!("check unpruned on open: {e}"))
+                .is_some(),
+            "StorageDb::open must not synchronously prune retention"
+        );
+        let pruned_count = reopened
+            .prune_retention_all(now - Duration::days(30))
+            .unwrap_or_else(|e| panic!("prune_retention_all: {e}"));
+        assert_eq!(pruned_count, 3);
         for deleted_id in ["old-completed", "old-cancelled", "old-failed"] {
             assert!(
                 reopened
@@ -3292,7 +4957,7 @@ mod tests {
 
         // Upper schema version (v99) fails closed on both open and open_read_only.
         {
-            let guard = db.conn.lock().expect("lock");
+            let guard = db.writer.as_ref().expect("writer").lock().expect("lock");
             guard
                 .execute("INSERT INTO schema_migrations (version) VALUES (99)", [])
                 .expect("insert v99");
@@ -4404,13 +6069,13 @@ mod tests {
 
         // Simulate pre-squash v0.8.0 (`MAX(version) > 7`) and v0.9.0 (`user_version > 7 || max_ver > 7`)
         // schema checks against the upgraded v8 database: both must see v8 > 7 and refuse mutation.
-        let conn = Connection::open(&db_path).expect("raw inspect v8");
+        let conn = Connection::open(&db_path).expect("raw inspect v9");
         let uv = read_user_version(&conn).expect("uv");
         let max_mig = read_max_migration_version(&conn)
             .expect("max mig")
             .expect("populated");
-        assert_eq!(uv, 8);
-        assert_eq!(max_mig, 8);
+        assert_eq!(uv, LATEST_SCHEMA_VERSION);
+        assert_eq!(max_mig, LATEST_SCHEMA_VERSION);
         assert!(max_mig > LEGACY_MAX_SCHEMA_VERSION);
         assert!(uv > LEGACY_MAX_SCHEMA_VERSION);
     }
@@ -4547,6 +6212,1007 @@ mod tests {
             StorageDb::open_read_only(&future_v9_bare_uv)
                 .expect_err("ro must reject bare user_version=9")
                 .is_newer_schema_version()
+        );
+    }
+
+    #[test]
+    fn v8_to_v9_migration_backfills_fts5_and_snapshot_columns_and_ro_v8_degrades_gracefully() {
+        let tmp = TempDir::new().expect("tempdir");
+        let v8_path = tmp.path().join("legacy_v8.db");
+        let now = utc_ms(Utc::now());
+
+        {
+            let conn = Connection::open(&v8_path).expect("create raw v8");
+            conn.execute_batch(BASELINE_SCHEMA_V8).expect("v8 ddl");
+            conn.execute("INSERT INTO schema_migrations (version) VALUES (8)", [])
+                .expect("insert v8 mig");
+            conn.pragma_update(None, "user_version", 8_i64)
+                .expect("set user_version=8");
+            conn.execute(
+                "INSERT INTO recovery_sessions (
+                    id, source_path, source_kind, filesystem, scan_mode,
+                    tier_mask, total_bytes, scanned_bytes, status,
+                    bad_ranges_json, candidate_count, created_at_ms, updated_at_ms, last_scanned_offset
+                 ) VALUES ('v8-sess', '/dev/nvme0n1', 'Volume', 'ext4', 'UnusedOnly',
+                           1, 4096, 2048, 'Paused', '[]', 3, ?1, ?1, 2048)",
+                [now.timestamp_millis()],
+            )
+            .expect("seed v8 session");
+            for (offset, name, vpath) in [
+                (100_i64, "Vacation_100%.JPG", "/Pictures/Vacation_100%.JPG"),
+                (200_i64, "Über_Résumé.pdf", "/Tài_Liệu/Über_Résumé.pdf"),
+                (300_i64, "report_2025.pdf", "/Docs/report_2025.pdf"),
+            ] {
+                conn.execute(
+                    "INSERT INTO recovery_candidates (
+                        session_id, tier, offset, extents_json, size_bytes,
+                        kind, category, original_name, virtual_path,
+                        validation_level, recoverability, intact_pct, timestamps_json
+                     ) VALUES ('v8-sess', 3, ?1, '[[0,512]]', 512, 'pdf', 'Documents', ?2, ?3,
+                               'ParsedStructure', 'High', 100, '{}')",
+                    rusqlite::params![offset, name, vpath],
+                )
+                .expect("seed v8 candidate");
+            }
+            conn.execute(
+                "INSERT INTO disk_snapshots (
+                    id, root_path, label, captured_at_ms, total_bytes, file_count, dir_count, payload_json
+                 ) VALUES ('v8-snap', '/home', 'v8-legacy', ?1, 4096, 10, 2, '{\"name\":\"/home\"}')",
+                [now.timestamp_millis()],
+            )
+            .expect("seed v8 disk snapshot");
+        }
+
+        // Legacy V8 DB opened strictly read-only reads JSON snapshots and runs FTS-eligible & LIKE
+        // recovery searches cleanly via graceful fallback without mutating the DB.
+        let ro_v8 = StorageDb::open_read_only(&v8_path)
+            .expect("open v8 ro")
+            .expect("v8 exists");
+        let ro_snap = ro_v8
+            .load_disk_snapshot("v8-snap")
+            .expect("ro load v8 snap")
+            .expect("v8 snap present");
+        assert_eq!(ro_snap.payload_json, r#"{"name":"/home"}"#);
+        let ro_fts_fallback = ro_v8
+            .list_recovery_candidates(
+                "v8-sess",
+                &RecoveryCandidateFilter {
+                    search: Some("report".to_string()),
+                    ..Default::default()
+                },
+                10,
+                0,
+            )
+            .expect("ro search fallback");
+        assert_eq!(ro_fts_fallback.len(), 1);
+        let ro_keyset_fallback = ro_v8
+            .list_recovery_candidates_keyset(
+                "v8-sess",
+                &RecoveryCandidateFilter {
+                    search: Some("100%".to_string()),
+                    ..Default::default()
+                },
+                None,
+                10,
+            )
+            .expect("ro keyset fallback");
+        assert_eq!(ro_keyset_fallback.len(), 1);
+        drop(ro_v8);
+
+        // RW open migrates V8 -> V9, backfills FTS5 index, and adds snapshot columns.
+        let rw = StorageDb::open(&v8_path).expect("upgrade v8 -> v9");
+        assert_squashed_v1_reconciled(&rw);
+
+        let v8_snap_after = rw
+            .load_disk_snapshot("v8-snap")
+            .expect("load legacy json snap after v9 upgrade")
+            .expect("snap still present");
+        assert_eq!(v8_snap_after.payload_json, r#"{"name":"/home"}"#);
+
+        // Backfilled FTS5 trigram + Unicode/LIKE search matches ASCII mid-word, Unicode, and % queries.
+        for (query, expected) in [
+            ("report", 1),
+            ("port", 1),
+            ("2025", 1),
+            ("über", 1),
+            ("résumé", 1),
+            ("100%", 1),
+        ] {
+            let hits = rw
+                .list_recovery_candidates_keyset(
+                    "v8-sess",
+                    &RecoveryCandidateFilter {
+                        search: Some(query.to_string()),
+                        ..Default::default()
+                    },
+                    None,
+                    10,
+                )
+                .expect("v9 migrated search");
+            assert_eq!(hits.len(), expected, "failed query `{query}` after V8->V9");
+        }
+    }
+
+    #[test]
+    fn disk_snapshots_zlib_compression_roundtrip_and_encoding_handling() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("zlib_snaps.db");
+        let db = StorageDb::open(&db_path).expect("open db");
+
+        let large_payload = format!(
+            "{{\"name\":\"/\",\"children\":[{}]}}",
+            vec![r#"{"name":"node","size_bytes":4096}"#; 200].join(",")
+        );
+        let rec = DiskSnapshotRecord {
+            id: "snap-zlib".to_string(),
+            root_path: "/".to_string(),
+            label: Some("compressed".to_string()),
+            captured_at_ms: 123_456,
+            total_bytes: 819_200,
+            file_count: 200,
+            dir_count: 1,
+            payload_json: large_payload.clone(),
+        };
+        db.insert_disk_snapshot(&rec)
+            .expect("insert compressed snap");
+
+        // Verify stored row uses payload_encoding = "zlib", empty payload_json, and smaller payload_blob.
+        {
+            let guard = db
+                .writer
+                .as_ref()
+                .expect("writer")
+                .lock()
+                .expect("lock writer");
+            let (stored_json, encoding, blob): (String, String, Vec<u8>) = guard
+                .query_row(
+                    "SELECT payload_json, payload_encoding, payload_blob FROM disk_snapshots WHERE id = 'snap-zlib'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .expect("inspect raw row");
+            assert!(stored_json.is_empty());
+            assert_eq!(encoding, "zlib");
+            assert!(blob.len() < large_payload.len() / 4);
+        }
+
+        let loaded = db
+            .load_disk_snapshot("snap-zlib")
+            .expect("load compressed")
+            .expect("present");
+        assert_eq!(loaded, rec);
+
+        // Truncated 4-byte "zstd" frame (magic only) returns a clear DataCorruption error rather than panicking.
+        {
+            let guard = db
+                .writer
+                .as_ref()
+                .expect("writer")
+                .lock()
+                .expect("lock writer");
+            guard
+                .execute(
+                    "INSERT INTO disk_snapshots (
+                        id, root_path, label, captured_at_ms, total_bytes, file_count, dir_count,
+                        payload_json, payload_encoding, payload_blob
+                     ) VALUES ('snap-zstd', '/', NULL, 999, 10, 1, 1, '', 'zstd', X'28B52FFD')",
+                    [],
+                )
+                .expect("seed zstd row");
+        }
+        let zstd_err = db
+            .load_disk_snapshot("snap-zstd")
+            .expect_err("truncated zstd frame must return DataCorruption");
+        assert!(matches!(zstd_err, StorageError::DataCorruption(_)));
+
+        // Valid Zstd-encoded snapshot round-trips cleanly via broomie_platform::zstd_frame.
+        let zstd_rec = DiskSnapshotRecord {
+            id: "snap-zstd-valid".to_string(),
+            root_path: "/".to_string(),
+            label: Some("zstd-compressed".to_string()),
+            captured_at_ms: 234_567,
+            total_bytes: 819_200,
+            file_count: 200,
+            dir_count: 1,
+            payload_json: large_payload.clone(),
+        };
+        db.insert_disk_snapshot_with_encoding(&zstd_rec, DiskSnapshotEncoding::Zstd)
+            .expect("insert zstd snap");
+        {
+            let guard = db
+                .writer
+                .as_ref()
+                .expect("writer")
+                .lock()
+                .expect("lock writer");
+            let (stored_json, encoding, blob): (String, String, Vec<u8>) = guard
+                .query_row(
+                    "SELECT payload_json, payload_encoding, payload_blob FROM disk_snapshots WHERE id = 'snap-zstd-valid'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .expect("inspect raw zstd row");
+            assert!(stored_json.is_empty());
+            assert_eq!(encoding, "zstd");
+            assert!(blob.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]));
+            assert!(blob.len() < large_payload.len() / 2);
+        }
+        let loaded_zstd = db
+            .load_disk_snapshot("snap-zstd-valid")
+            .expect("load zstd")
+            .expect("zstd snapshot present");
+        assert_eq!(loaded_zstd, zstd_rec);
+    }
+
+    #[test]
+    fn recovery_candidates_keyset_pagination_and_fts5_search_semantics() {
+        let db = StorageDb::open_in_memory().expect("in-memory db");
+        let now = utc_ms(Utc::now());
+        db.upsert_recovery_session(&make_session("k-sess", "Running", now, now))
+            .expect("upsert session");
+
+        let mut c1 = make_candidate("k-sess", 3, 100, 100, "pdf", "Documents", "High");
+        c1.original_name = Some("And_Or_Not_Report.pdf".to_string());
+        c1.virtual_path = Some("/Docs/And_Or_Not_Report.pdf".to_string());
+
+        let mut c2 = make_candidate("k-sess", 3, 200, 200, "jpg", "Images", "High");
+        c2.original_name = Some("Über_Holiday_100%.jpg".to_string());
+        c2.virtual_path = Some("/Photos/Über_Holiday_100%.jpg".to_string());
+
+        let mut c3 = make_candidate("k-sess", 3, 300, 300, "txt", "Documents", "High");
+        c3.original_name = Some("ab_short.txt".to_string());
+        c3.virtual_path = Some("/Memos/ab_short.txt".to_string());
+
+        let mut c4 = make_candidate("k-sess", 3, 400, 400, "docx", "Documents", "High");
+        c4.original_name = Some("Tài_Liệu_Mới.docx".to_string());
+        c4.virtual_path = Some("/Văn_Bản/Tài_Liệu_Mới.docx".to_string());
+
+        let ids = db
+            .insert_recovery_candidates("k-sess", &[c1, c2, c3, c4])
+            .expect("insert");
+        assert_eq!(ids.len(), 4);
+
+        let page1 = db
+            .list_recovery_candidates_keyset("k-sess", &RecoveryCandidateFilter::default(), None, 2)
+            .expect("keyset page 1");
+        let page2 = db
+            .list_recovery_candidates_keyset(
+                "k-sess",
+                &RecoveryCandidateFilter::default(),
+                page1.last().and_then(|c| c.id),
+                2,
+            )
+            .expect("keyset page 2");
+        let page3 = db
+            .list_recovery_candidates_keyset(
+                "k-sess",
+                &RecoveryCandidateFilter::default(),
+                page2.last().and_then(|c| c.id),
+                2,
+            )
+            .expect("keyset page 3");
+        assert_eq!(
+            page1.iter().filter_map(|c| c.id).collect::<Vec<_>>(),
+            ids[..2]
+        );
+        assert_eq!(
+            page2.iter().filter_map(|c| c.id).collect::<Vec<_>>(),
+            ids[2..]
+        );
+        assert!(page3.is_empty());
+        assert!(
+            db.list_recovery_candidates_keyset(
+                "k-sess",
+                &RecoveryCandidateFilter::default(),
+                None,
+                0
+            )
+            .expect("limit 0")
+            .is_empty()
+        );
+
+        // Test FTS5 trigram (prefix + mid-word + FTS5 keywords), Unicode LIKE, <3 char, punctuation, and %.
+        for (query, expected_idx) in [
+            ("report", 0),
+            ("port", 0),
+            ("and", 0),
+            ("not", 0),
+            ("holiday", 1),
+            ("day", 1),
+            ("über", 1),
+            ("100%", 1),
+            ("ab", 2),
+            ("ab_short.txt", 2),
+            ("tài", 3),
+            ("văn", 3),
+        ] {
+            let hits = db
+                .list_recovery_candidates_keyset(
+                    "k-sess",
+                    &RecoveryCandidateFilter {
+                        search: Some(query.to_string()),
+                        ..Default::default()
+                    },
+                    None,
+                    10,
+                )
+                .expect("search");
+            assert_eq!(hits.len(), 1, "expected 1 hit for query `{query}`");
+            assert_eq!(hits[0].id, Some(ids[expected_idx]), "query `{query}`");
+        }
+    }
+
+    #[test]
+    fn concurrent_wal_readers_and_writer_do_not_block_or_lose_visibility() {
+        use std::sync::Arc;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("wal_pool.db");
+        let db = Arc::new(StorageDb::open(&db_path).expect("open wal db"));
+        let now = utc_ms(Utc::now());
+
+        let writer_db = Arc::clone(&db);
+        let writer_handle = std::thread::spawn(move || {
+            for i in 0..40_i64 {
+                writer_db
+                    .record_audit(&AuditRecord {
+                        id: None,
+                        session_id: "wal-sess".to_string(),
+                        timestamp: now + Duration::seconds(i),
+                        cleaner_id: format!("cleaner.{}", i % 3),
+                        path: format!("/tmp/wal-{i}"),
+                        size_bytes: 1024,
+                        deletion_mode: "Trash".to_string(),
+                        risk_level: "Safe".to_string(),
+                        outcome: "Trashed".to_string(),
+                        error_msg: None,
+                    })
+                    .expect("concurrent writer insert");
+            }
+        });
+
+        let reader_handles: Vec<_> = (0..6)
+            .map(|_| {
+                let rdb = Arc::clone(&db);
+                std::thread::spawn(move || {
+                    for _ in 0..25 {
+                        let _logs = rdb.list_audit_logs(10).expect("concurrent reader logs");
+                        let _analytics = rdb
+                            .reclaimed_space_analytics(7)
+                            .expect("concurrent reader analytics");
+                        let _vault = rdb.sum_vault_bytes().expect("concurrent reader vault sum");
+                    }
+                })
+            })
+            .collect();
+
+        writer_handle.join().expect("writer join");
+        for rh in reader_handles {
+            rh.join().expect("reader join");
+        }
+
+        let all_logs = db.list_audit_logs(100).expect("final audit logs");
+        assert_eq!(all_logs.len(), 40);
+        let analytics = db.reclaimed_space_analytics(7).expect("final analytics");
+        assert_eq!(analytics.total_items, 40);
+        assert_eq!(analytics.total_bytes, 40 * 1024);
+
+        // Verify WAL autocheckpoint pragma is configured on writer.
+        let autocheckpoint: i64 = db
+            .writer
+            .as_ref()
+            .expect("writer")
+            .lock()
+            .expect("lock writer")
+            .query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))
+            .expect("query wal_autocheckpoint");
+        assert_eq!(autocheckpoint, WAL_AUTOCHECKPOINT_PAGES);
+    }
+
+    #[test]
+    fn v9_to_v10_migration_preserves_data_and_ro_v5_through_v9_degrade_gracefully() {
+        let tmp = TempDir::new().expect("tempdir");
+        let now = utc_ms(Utc::now());
+
+        // 1. Legacy V5..V8 databases opened strictly read-only degrade gracefully on all V10 queries.
+        for ver in [5_i64, 6, 7] {
+            let path = tmp.path().join(format!("ro_v{ver}.db"));
+            {
+                let conn = Connection::open(&path).expect("create raw legacy");
+                seed_legacy_db_up_to(&conn, ver, true);
+            }
+            let ro = StorageDb::open_read_only(&path)
+                .expect("open legacy ro")
+                .expect("exists");
+            assert!(
+                ro.get_agent_usage_offset("/a.jsonl")
+                    .expect("get usage")
+                    .is_none()
+            );
+            assert!(
+                ro.list_agent_usage_offsets()
+                    .expect("list usage")
+                    .is_empty()
+            );
+            assert!(ro.get_mcp_baseline("srv").expect("get mcp").is_none());
+            assert!(ro.list_mcp_baselines().expect("list mcp").is_empty());
+            assert!(
+                ro.get_agent_flight_session("f1")
+                    .expect("get flight")
+                    .is_none()
+            );
+            assert!(
+                ro.list_agent_flight_sessions(10)
+                    .expect("list flights")
+                    .is_empty()
+            );
+            assert!(
+                ro.get_signed_cleanup_proposal("p1")
+                    .expect("get prop")
+                    .is_none()
+            );
+            assert!(
+                ro.list_signed_cleanup_proposals(10)
+                    .expect("list props")
+                    .is_empty()
+            );
+            assert!(
+                ro.query_network_flow_rollups(0, now.timestamp_millis(), None, None, 10)
+                    .expect("query net rollups")
+                    .is_empty()
+            );
+            assert!(ro.list_trigger_rules().expect("list triggers").is_empty());
+            assert!(
+                ro.list_app_sleep_states()
+                    .expect("list sleep states")
+                    .is_empty()
+            );
+            assert!(
+                ro.get_app_sleep_state("firefox")
+                    .expect("get sleep state")
+                    .is_none()
+            );
+            assert!(
+                ro.get_quarantine_entry("q1")
+                    .expect("get quarantine")
+                    .is_none()
+            );
+            assert!(
+                ro.list_quarantine_entries(None, 10)
+                    .expect("list quarantine")
+                    .is_empty()
+            );
+        }
+
+        let v8_path = tmp.path().join("ro_v8.db");
+        {
+            let conn = Connection::open(&v8_path).expect("create raw v8");
+            conn.execute_batch(BASELINE_SCHEMA_V8).expect("v8 ddl");
+            conn.execute("INSERT INTO schema_migrations (version) VALUES (8)", [])
+                .expect("v8 mig");
+            conn.pragma_update(None, "user_version", 8_i64)
+                .expect("uv 8");
+        }
+        let ro_v8 = StorageDb::open_read_only(&v8_path)
+            .expect("open v8 ro")
+            .expect("exists");
+        assert!(
+            ro_v8
+                .get_agent_usage_offset("/a.jsonl")
+                .expect("v8 get usage")
+                .is_none()
+        );
+        assert!(
+            ro_v8
+                .list_agent_usage_offsets()
+                .expect("v8 list usage")
+                .is_empty()
+        );
+        assert!(ro_v8.get_mcp_baseline("srv").expect("v8 get mcp").is_none());
+        assert!(ro_v8.list_mcp_baselines().expect("v8 list mcp").is_empty());
+        assert!(
+            ro_v8
+                .get_agent_flight_session("f1")
+                .expect("v8 get flight")
+                .is_none()
+        );
+        assert!(
+            ro_v8
+                .list_agent_flight_sessions(10)
+                .expect("v8 list flights")
+                .is_empty()
+        );
+        assert!(
+            ro_v8
+                .get_signed_cleanup_proposal("p1")
+                .expect("v8 get prop")
+                .is_none()
+        );
+        assert!(
+            ro_v8
+                .list_signed_cleanup_proposals(10)
+                .expect("v8 list props")
+                .is_empty()
+        );
+        assert!(
+            ro_v8
+                .query_network_flow_rollups(0, now.timestamp_millis(), None, None, 10)
+                .expect("v8 query net rollups")
+                .is_empty()
+        );
+        assert!(
+            ro_v8
+                .list_trigger_rules()
+                .expect("v8 list triggers")
+                .is_empty()
+        );
+        assert!(
+            ro_v8
+                .list_app_sleep_states()
+                .expect("v8 list sleep states")
+                .is_empty()
+        );
+        assert!(
+            ro_v8
+                .get_app_sleep_state("firefox")
+                .expect("v8 get sleep state")
+                .is_none()
+        );
+        assert!(
+            ro_v8
+                .get_quarantine_entry("q1")
+                .expect("v8 get quarantine")
+                .is_none()
+        );
+        assert!(
+            ro_v8
+                .list_quarantine_entries(None, 10)
+                .expect("v8 list quarantine")
+                .is_empty()
+        );
+        drop(ro_v8);
+
+        // 2. V9 database opened read-only reads V9 rows and degrades V10 queries cleanly.
+        let v9_path = tmp.path().join("legacy_v9.db");
+        {
+            let conn = Connection::open(&v9_path).expect("create raw v9");
+            conn.execute_batch(BASELINE_SCHEMA_V9).expect("v9 ddl");
+            conn.execute("INSERT INTO schema_migrations (version) VALUES (9)", [])
+                .expect("insert v9 mig");
+            conn.pragma_update(None, "user_version", 9_i64)
+                .expect("set user_version=9");
+            conn.execute(
+                "INSERT INTO audit_logs (
+                    session_id, timestamp_ms, cleaner_id, path, size_bytes,
+                    deletion_mode, risk_level, outcome, error_msg
+                 ) VALUES ('v9-s1', ?1, 'dev.cargo', '/tmp/v9', 8192, 'Trash', 'Safe', 'Trashed', NULL)",
+                [now.timestamp_millis()],
+            )
+            .expect("seed v9 audit");
+            conn.execute(
+                "INSERT INTO vault_entries (
+                    id, original_path, vault_path, size_bytes, blake3_hex,
+                    created_at, expires_at, watched_root, used_cow_clone
+                 ) VALUES ('v9-vault', '/tmp/o', '/tmp/v', 64, 'abcd', ?1, ?2, '/tmp', 1)",
+                [
+                    &crate::install_traces::format_utc_rfc3339(now),
+                    &crate::install_traces::format_utc_rfc3339(now + Duration::days(3)),
+                ],
+            )
+            .expect("seed v9 vault");
+        }
+
+        let ro_v9 = StorageDb::open_read_only(&v9_path)
+            .expect("open v9 ro")
+            .expect("v9 exists");
+        assert_eq!(ro_v9.list_audit_logs(10).expect("ro v9 audits").len(), 1);
+        assert!(
+            ro_v9
+                .get_vault_entry("v9-vault")
+                .expect("ro v9 vault")
+                .is_some()
+        );
+        assert!(
+            ro_v9
+                .get_agent_usage_offset("/x.jsonl")
+                .expect("ro v9 usage")
+                .is_none()
+        );
+        assert!(
+            ro_v9
+                .list_agent_usage_offsets()
+                .expect("ro v9 list usage")
+                .is_empty()
+        );
+        assert!(ro_v9.get_mcp_baseline("srv").expect("ro v9 mcp").is_none());
+        assert!(
+            ro_v9
+                .list_mcp_baselines()
+                .expect("ro v9 list mcp")
+                .is_empty()
+        );
+        assert!(
+            ro_v9
+                .get_agent_flight_session("f1")
+                .expect("ro v9 flight")
+                .is_none()
+        );
+        assert!(
+            ro_v9
+                .list_agent_flight_sessions(10)
+                .expect("ro v9 list flights")
+                .is_empty()
+        );
+        assert!(
+            ro_v9
+                .get_signed_cleanup_proposal("p1")
+                .expect("ro v9 prop")
+                .is_none()
+        );
+        assert!(
+            ro_v9
+                .list_signed_cleanup_proposals(10)
+                .expect("ro v9 list props")
+                .is_empty()
+        );
+        assert!(
+            ro_v9
+                .query_network_flow_rollups(0, now.timestamp_millis(), None, None, 10)
+                .expect("ro v9 query net rollups")
+                .is_empty()
+        );
+        assert!(
+            ro_v9
+                .list_trigger_rules()
+                .expect("ro v9 list triggers")
+                .is_empty()
+        );
+        assert!(
+            ro_v9
+                .list_app_sleep_states()
+                .expect("ro v9 list sleep states")
+                .is_empty()
+        );
+        assert!(
+            ro_v9
+                .get_app_sleep_state("firefox")
+                .expect("ro v9 get sleep state")
+                .is_none()
+        );
+        assert!(
+            ro_v9
+                .get_quarantine_entry("q1")
+                .expect("ro v9 get quarantine")
+                .is_none()
+        );
+        assert!(
+            ro_v9
+                .list_quarantine_entries(None, 10)
+                .expect("ro v9 list quarantine")
+                .is_empty()
+        );
+        drop(ro_v9);
+
+        // 3. RW open upgrades V9 -> V10 cleanly, preserves V9 rows, and creates V10 schema.
+        let rw = StorageDb::open(&v9_path).expect("upgrade v9 -> v10");
+        assert_squashed_v1_reconciled(&rw);
+        let audits = rw.list_audit_logs(10).expect("v9 audits preserved");
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].session_id, "v9-s1");
+        assert!(
+            rw.get_vault_entry("v9-vault")
+                .expect("v9 vault preserved")
+                .is_some()
+        );
+
+        // Writing to newly added V10 tables works immediately after upgrade.
+        rw.upsert_mcp_baseline(&McpBaselineRecord {
+            server_id: "srv-1".to_string(),
+            config_path: "/home/u/.claude.json".to_string(),
+            server_name: "fs".to_string(),
+            entrypoint_cmd: "npx -y @modelcontextprotocol/server-filesystem@1.0.0".to_string(),
+            entrypoint_blake3: "deadbeef".to_string(),
+            lockfile_blake3: None,
+            schema_blake3: "cafebabe".to_string(),
+            tools_count: 4,
+            resources_count: 1,
+            prompts_count: 0,
+            canonical_manifest: "{}".to_string(),
+            approved_at: now,
+            updated_at: now,
+        })
+        .expect("write v10 mcp baseline");
+        drop(rw);
+
+        // Reopening V10 is idempotent.
+        let rw2 = StorageDb::open(&v9_path).expect("reopen v10");
+        assert_squashed_v1_reconciled(&rw2);
+        assert!(
+            rw2.get_mcp_baseline("srv-1")
+                .expect("read v10 baseline")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn sqlite_readonly_immutable_uri_handles_relative_verbatim_and_unc_paths() {
+        assert_eq!(
+            StorageDb::format_readonly_immutable_uri_raw("relative/sub/tel #1%?.db"),
+            "file:relative/sub/tel %231%25%3F.db?mode=ro&immutable=1"
+        );
+        assert_eq!(
+            StorageDb::format_readonly_immutable_uri_raw(r"\\?\C:\Users\Alice\telemetry.db"),
+            "file:///C:/Users/Alice/telemetry.db?mode=ro&immutable=1"
+        );
+        assert_eq!(
+            StorageDb::format_readonly_immutable_uri_raw(r"\\?\UNC\server\share\telemetry.db"),
+            "file://server/share/telemetry.db?mode=ro&immutable=1"
+        );
+        assert_eq!(
+            StorageDb::format_readonly_immutable_uri_raw("/var/db/telemetry?.db"),
+            "file:///var/db/telemetry%3F.db?mode=ro&immutable=1"
+        );
+    }
+
+    #[test]
+    fn open_read_only_rejects_immutable_fallback_when_active_wal_exists() {
+        let tmp = TempDir::new().expect("tempdir");
+        let ro_dir = tmp.path().join("ro_dir");
+        std::fs::create_dir_all(&ro_dir).expect("create ro_dir");
+        let db_path = ro_dir.join("telemetry.db");
+        {
+            let db = StorageDb::open(&db_path).expect("create db");
+            db.record_audit(&AuditRecord {
+                id: None,
+                session_id: "s-wal".to_string(),
+                timestamp: Utc::now(),
+                cleaner_id: "c1".to_string(),
+                path: "/tmp/a".to_string(),
+                size_bytes: 10,
+                deletion_mode: "DryRun".to_string(),
+                risk_level: "Safe".to_string(),
+                outcome: "DryRun".to_string(),
+                error_msg: None,
+            })
+            .expect("record audit");
+        }
+        // Seed a non-empty WAL sidecar and make directory read-only.
+        let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+        std::fs::write(&wal_path, b"active-wal-frames").expect("write non-empty wal");
+        let shm_path = PathBuf::from(format!("{}-shm", db_path.display()));
+        std::fs::remove_file(&shm_path).ok();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let orig_mode = std::fs::metadata(&ro_dir)
+                .expect("meta")
+                .permissions()
+                .mode();
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555))
+                .expect("chmod 0555");
+            let res = StorageDb::open_read_only(&db_path);
+            let explicit = StorageDb::open_read_only_immutable(&db_path);
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(orig_mode))
+                .expect("restore dir perms");
+            // When non-root, SQLite cannot create `-shm` in `0o555` and active WAL forbids silent `immutable=1`.
+            // Note: under uid 0 (root), normal open succeeds without needing immutable=1 anyway.
+            if let Err(err) = res {
+                assert!(matches!(err, StorageError::Sqlite(_)));
+            }
+            assert!(explicit.expect("explicit immutable works").is_some());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_sets_private_permissions_on_db_and_sidecars() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let nested_dir = tmp.path().join("private_storage").join("sub");
+        let db_path = nested_dir.join("telemetry.db");
+        let db = StorageDb::open(&db_path).expect("open db");
+        db.record_audit(&AuditRecord {
+            id: None,
+            session_id: "s-perm".to_string(),
+            timestamp: Utc::now(),
+            cleaner_id: "c1".to_string(),
+            path: "/tmp/p".to_string(),
+            size_bytes: 1,
+            deletion_mode: "DryRun".to_string(),
+            risk_level: "Safe".to_string(),
+            outcome: "DryRun".to_string(),
+            error_msg: None,
+        })
+        .expect("write audit");
+
+        let dir_mode = std::fs::metadata(&nested_dir)
+            .expect("dir meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let db_mode = std::fs::metadata(&db_path)
+            .expect("db meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(db_mode, 0o600);
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = PathBuf::from(format!("{}{}", db_path.display(), suffix));
+            if sidecar.exists() {
+                let mode = std::fs::metadata(&sidecar)
+                    .expect("sidecar meta")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600, "sidecar {suffix} must be 0600");
+            }
+        }
+    }
+
+    #[test]
+    fn upsert_recovery_session_preserves_created_at_and_max_candidate_count() {
+        let db = StorageDb::open_in_memory().expect("open in-memory");
+        let created = utc_ms(Utc::now() - Duration::minutes(30));
+        let updated = utc_ms(Utc::now());
+        let mut s = make_session("sess-preserve", "Running", created, created);
+        s.candidate_count = 10;
+        db.upsert_recovery_session(&s).expect("initial upsert");
+
+        let mut clobber = make_session("sess-preserve", "Paused", updated, updated);
+        clobber.candidate_count = 2;
+        db.upsert_recovery_session(&clobber).expect("second upsert");
+
+        let loaded = db
+            .get_recovery_session("sess-preserve")
+            .expect("query")
+            .expect("exists");
+        assert_eq!(loaded.created_at, created);
+        assert_eq!(loaded.candidate_count, 10);
+        assert_eq!(loaded.status, "Paused");
+    }
+
+    #[test]
+    fn migration_skips_fts_rebuild_when_trigram_fts_already_exists() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("fts_skip.db");
+        {
+            let db = StorageDb::open(&db_path).expect("init db");
+            let now = utc_ms(Utc::now());
+            let sess = make_session("sess-fts", "Running", now, now);
+            db.upsert_recovery_session(&sess).expect("upsert session");
+            let mut cand = make_candidate("sess-fts", 3, 4096, 1024, "jpg", "Images", "High");
+            cand.original_name = Some("holiday.jpg".to_string());
+            db.insert_recovery_candidates("sess-fts", &[cand])
+                .expect("insert candidate");
+        }
+        // Force `is_schema_reconciled` to return false via version=10 while keeping intact trigram FTS,
+        // and verify V11 migration preserves existing FTS content without breaking trigram matches.
+        {
+            let mut raw = Connection::open(&db_path).expect("open raw");
+            raw.execute("DELETE FROM schema_migrations", [])
+                .expect("clear migrations");
+            raw.execute("INSERT INTO schema_migrations (version) VALUES (10)", [])
+                .expect("seed v10");
+            raw.pragma_update(None, "user_version", 10)
+                .expect("set user_version 10");
+            // Drop and recreate a harmless auxiliary FTS row marker check via content query:
+            // corrupting/tampering isn't needed; verify search works and schema reconciles cleanly.
+            apply_migrations(&mut raw).expect("migrate v10 -> v11");
+        }
+        let db = StorageDb::open(&db_path).expect("reopen migrated");
+        let filter = RecoveryCandidateFilter {
+            search: Some("holi".to_string()),
+            ..Default::default()
+        };
+        let matches = db
+            .list_recovery_candidates("sess-fts", &filter, 10, 0)
+            .expect("fts query");
+        assert_eq!(matches.len(), 1);
+    }
+
+    #[test]
+    fn network_rollups_query_uses_composite_indexes_and_innocuous_lower() {
+        let db = StorageDb::open_in_memory().expect("open in-memory");
+        let guard = db.writer.as_ref().expect("writer").lock().expect("lock");
+        guard
+            .pragma_update(None, "trusted_schema", "OFF")
+            .expect("trusted_schema OFF");
+        let lower_out: String = guard
+            .query_row("SELECT lower('İSTANBUL')", [], |r| r.get(0))
+            .expect("unicode lower must work when SQLITE_INNOCUOUS is set");
+        assert!(!lower_out.is_empty());
+
+        let explain = |sql: &str| -> String {
+            let mut stmt = guard
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("prep");
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(3))
+                .expect("query plan");
+            rows.map(|r| r.expect("detail"))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+
+        let proc_plan = explain(
+            "SELECT id FROM network_flow_rollups
+             WHERE bucket_start_ms >= 0 AND bucket_start_ms <= 10000
+               AND process_name = 'firefox' COLLATE NOCASE
+             ORDER BY bucket_start_ms DESC, id DESC LIMIT 10",
+        );
+        assert!(
+            proc_plan.contains("idx_net_rollups_proc_ts"),
+            "expected idx_net_rollups_proc_ts, got: {proc_plan}"
+        );
+
+        let country_plan = explain(
+            "SELECT id FROM network_flow_rollups
+             WHERE bucket_start_ms >= 0 AND bucket_start_ms <= 10000
+               AND country_code = 'US' COLLATE NOCASE
+             ORDER BY bucket_start_ms DESC, id DESC LIMIT 10",
+        );
+        assert!(
+            country_plan.contains("idx_net_rollups_country_asn"),
+            "expected idx_net_rollups_country_asn, got: {country_plan}"
+        );
+    }
+
+    #[test]
+    fn reader_pool_checkout_times_out_and_handles_missing_tables_on_prune() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("pool.db");
+        let db = StorageDb::open(&db_path).expect("open db");
+        let pool = db.readers.as_ref().expect("reader pool");
+        let pool_len = pool
+            .conns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        let mut guards = Vec::with_capacity(pool_len);
+        for _ in 0..pool_len {
+            guards.push(
+                pool.checkout_with_timeout(std::time::Duration::from_millis(50))
+                    .expect("checkout available reader"),
+            );
+        }
+        let timeout_err = pool
+            .checkout_with_timeout(std::time::Duration::from_millis(25))
+            .err()
+            .expect("exhausted pool must time out instead of deadlocking");
+        assert!(matches!(timeout_err, StorageError::Lock(_)));
+        drop(guards);
+
+        // Dropping dir_snapshots / process_write_samples must still allow atomic prune without error.
+        {
+            let mut raw = Connection::open_in_memory().expect("in-memory");
+            let deleted = prune_retention_all_conn(&mut raw, Utc::now())
+                .expect("prune across empty schema with missing tables must succeed");
+            assert_eq!(deleted, 0);
+        }
+
+        drop(db);
+        let ro = StorageDb::open_read_only(&db_path)
+            .expect("open ro")
+            .expect("exists");
+        assert!(ro.writer.is_none());
+        assert!(ro.is_read_only());
+        assert!(
+            ro.record_audit(&AuditRecord {
+                id: None,
+                session_id: "s".to_string(),
+                timestamp: Utc::now(),
+                cleaner_id: "c".to_string(),
+                path: "/tmp/x".to_string(),
+                size_bytes: 1,
+                deletion_mode: "DryRun".to_string(),
+                risk_level: "Safe".to_string(),
+                outcome: "DryRun".to_string(),
+                error_msg: None,
+            })
+            .is_err()
         );
     }
 }

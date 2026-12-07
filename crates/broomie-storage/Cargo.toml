@@ -11,12 +11,14 @@ description = "Bundled SQLite storage for broomie audit logs and Junk Radar tele
 workspace = true
 
 [dependencies]
+broomie-platform = { workspace = true }
 chrono = { workspace = true }
+flate2 = { workspace = true }
 rusqlite = { workspace = true, features = ["functions"] }
 serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
 tempfile = { workspace = true }

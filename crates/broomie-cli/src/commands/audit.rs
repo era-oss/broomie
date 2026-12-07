@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use broomie_core::analyzer::{
-    PersistenceAuditReport, PersistenceCategory, PrivacyPermissionsReport, SecretFindingKind,
-    SecretHygieneReport,
+    McpSecurityReport, PersistenceAuditReport, PersistenceCategory, PrivacyPermissionsReport,
+    SecretFindingKind, SecretHygieneReport,
 };
 use broomie_core::{CoreBackend, CoreCommand, CoreEvent, VirusTotalHashVerdict};
 use miette::{IntoDiagnostic, miette};
@@ -47,15 +47,32 @@ pub async fn run_audit(
         AuditSubcommand::Secrets {
             max_files,
             fix_ssh,
+            filter,
+            verify_live,
             dry_run,
             yes,
             json,
         } => {
             run_audit_secrets(
-                max_files, fix_ssh, dry_run, yes, json, backend, confirm, out,
+                max_files,
+                fix_ssh,
+                filter,
+                verify_live,
+                dry_run,
+                yes,
+                json,
+                backend,
+                confirm,
+                out,
             )
             .await
         }
+        AuditSubcommand::Mcp {
+            probe_live,
+            pin,
+            project_roots,
+            json,
+        } => run_audit_mcp(probe_live, pin, project_roots, json, backend, out).await,
         AuditSubcommand::Permissions { json } => run_audit_permissions(json, backend, out).await,
     }
 }
@@ -221,6 +238,8 @@ pub(crate) fn write_persistence_human(
 async fn run_audit_secrets(
     max_files: usize,
     fix_ssh: Option<PathBuf>,
+    filter: Option<String>,
+    verify_live: bool,
     dry_run: bool,
     yes: bool,
     json: bool,
@@ -268,7 +287,16 @@ async fn run_audit_secrets(
         return Ok(());
     }
 
-    let events = run_command(backend, CoreCommand::AuditSecretHygiene { max_files }).await?;
+    let cmd = if filter.is_some() || verify_live {
+        CoreCommand::AuditSecretHygieneAdvanced {
+            max_files,
+            cel_filter: filter,
+            verify_live,
+        }
+    } else {
+        CoreCommand::AuditSecretHygiene { max_files }
+    };
+    let events = run_command(backend, cmd).await?;
     let report = events
         .into_iter()
         .find_map(|ev| match ev {
@@ -281,6 +309,166 @@ async fn run_audit_secrets(
         return write_json(out, &report);
     }
     write_secret_hygiene_human(out, &report)
+}
+
+#[derive(Debug, Serialize)]
+struct McpPinOutput {
+    server_id: String,
+    pinned: bool,
+}
+
+async fn run_audit_mcp(
+    probe_live: bool,
+    pin: Option<String>,
+    project_roots: Vec<PathBuf>,
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    if let Some(server_id) = pin {
+        let events = run_command(
+            backend,
+            CoreCommand::PinMcpBaseline {
+                server_id,
+                approve: true,
+            },
+        )
+        .await?;
+        let output = events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::McpBaselineUpdated { server_id, pinned } => {
+                    Some(McpPinOutput { server_id, pinned })
+                }
+                _ => None,
+            })
+            .ok_or_else(|| miette!("backend did not emit McpBaselineUpdated event"))?;
+
+        if json {
+            return write_json(out, &output);
+        }
+        writeln!(
+            out,
+            "MCP baseline {}: {}",
+            if output.pinned { "pinned" } else { "unpinned" },
+            output.server_id
+        )
+        .into_diagnostic()?;
+        return Ok(());
+    }
+
+    let resolved_roots = project_roots
+        .into_iter()
+        .map(resolve_cwd_path)
+        .collect::<miette::Result<Vec<_>>>()?;
+
+    let events = run_command(
+        backend,
+        CoreCommand::AuditMcpSecurity {
+            probe_live_schemas: probe_live,
+            project_roots: resolved_roots,
+        },
+    )
+    .await?;
+
+    let report = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::McpSecurityAuditReady(r) => Some(*r),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit McpSecurityAuditReady event"))?;
+
+    if json {
+        return write_json(out, &report);
+    }
+    write_mcp_security_human(out, &report)
+}
+
+fn write_mcp_security_human(out: &mut dyn Write, report: &McpSecurityReport) -> miette::Result<()> {
+    writeln!(
+        out,
+        "MCP Supply-Chain Security Audit (configs: {}, servers: {}, skill_files: {}, findings: {} [crit={}, high={}, med={}, low={}], toxic_flows: {})",
+        report.discovered_configs.len(),
+        report.servers.len(),
+        report.scanned_skill_files,
+        report.findings.len(),
+        report.critical_count,
+        report.high_count,
+        report.medium_count,
+        report.low_count,
+        report.toxic_flows.len()
+    )
+    .into_diagnostic()?;
+
+    if !report.servers.is_empty() {
+        writeln!(out).into_diagnostic()?;
+        writeln!(
+            out,
+            "== Discovered MCP Servers ({}) ==",
+            report.servers.len()
+        )
+        .into_diagnostic()?;
+        writeln!(
+            out,
+            "  {:<24} {:<10} {:<12} {:<12} {:>5}  ENTRYPOINT",
+            "SERVER_ID", "HARNESS", "TRANSPORT", "BASELINE", "TOOLS"
+        )
+        .into_diagnostic()?;
+        for s in &report.servers {
+            writeln!(
+                out,
+                "  {} {} {} {} {:>5}  {}",
+                pad_display(&s.server_id, 24),
+                pad_display(&s.harness_source, 10),
+                pad_display(&s.transport, 12),
+                pad_display(&format!("{:?}", s.baseline_status), 12),
+                s.tools_count,
+                s.entrypoint_cmd
+            )
+            .into_diagnostic()?;
+        }
+    }
+
+    if !report.findings.is_empty() {
+        writeln!(out).into_diagnostic()?;
+        writeln!(out, "== Security Findings ({}) ==", report.findings.len()).into_diagnostic()?;
+        for f in &report.findings {
+            writeln!(
+                out,
+                "  [{:?}] {:?} ({}) {} — {} (fix: {})",
+                f.severity,
+                f.category,
+                f.rule_id,
+                f.path.display(),
+                f.detail,
+                f.remediation
+            )
+            .into_diagnostic()?;
+        }
+    } else {
+        writeln!(out, "(no MCP supply-chain security findings detected)").into_diagnostic()?;
+    }
+
+    if !report.toxic_flows.is_empty() {
+        writeln!(out).into_diagnostic()?;
+        writeln!(
+            out,
+            "== Toxic Data-Flow Alerts ({}) ==",
+            report.toxic_flows.len()
+        )
+        .into_diagnostic()?;
+        for flow in &report.toxic_flows {
+            writeln!(
+                out,
+                "  [{:?}] scope={} — {} (fix: {})",
+                flow.severity, flow.profile_scope, flow.attack_chain_summary, flow.remediation
+            )
+            .into_diagnostic()?;
+        }
+    }
+
+    Ok(())
 }
 
 pub(crate) fn write_secret_hygiene_human(

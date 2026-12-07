@@ -93,6 +93,13 @@ pub const fn is_windows_cloud_placeholder_attrs(attrs: u32) -> bool {
         != 0
 }
 
+/// Pure helper computing target Windows file attributes for cloud placeholder dehydration:
+/// clears `FILE_ATTRIBUTE_PINNED` (`0x0008_0000`) and sets `FILE_ATTRIBUTE_UNPINNED` (`0x0010_0000`).
+#[must_use]
+pub const fn resolve_windows_dehydrate_attributes(attrs: u32) -> u32 {
+    (attrs & !WIN_FILE_ATTRIBUTE_PINNED) | WIN_FILE_ATTRIBUTE_UNPINNED
+}
+
 /// Checks whether `metadata` represents a cloud-only placeholder whose contents are NOT stored
 /// locally (and therefore must NEVER be opened/read by scanners or hashers to avoid triggering
 /// unwanted cloud rehydration downloads).
@@ -101,11 +108,7 @@ pub fn is_cloud_placeholder_metadata(metadata: &std::fs::Metadata) -> bool {
     #[cfg(target_os = "macos")]
     {
         use std::os::macos::fs::MetadataExt;
-        if is_macos_dataless_flags(metadata.st_flags()) {
-            return true;
-        }
-        // Fallback: non-empty regular file occupying 0 allocated blocks inside a cloud container.
-        metadata.is_file() && metadata.len() > 0 && metadata.st_blocks() == 0
+        is_macos_dataless_flags(metadata.st_flags())
     }
 
     #[cfg(target_os = "windows")]
@@ -122,12 +125,37 @@ pub fn is_cloud_placeholder_metadata(metadata: &std::fs::Metadata) -> bool {
 }
 
 /// Checks via `symlink_metadata` (never following symlinks or opening file contents) whether
-/// `path` is a cloud-only placeholder (`SF_DATALESS` on macOS, Cloud Filter recall on Windows).
+/// `path` is a cloud-only placeholder (`SF_DATALESS` or zero-block file inside a cloud sync root
+/// on macOS; Cloud Filter recall attributes on Windows).
 #[must_use]
 pub fn is_cloud_placeholder(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .map(|meta| is_cloud_placeholder_metadata(&meta))
-        .unwrap_or(false)
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    is_cloud_placeholder_at(path, &meta)
+}
+
+#[must_use]
+fn is_cloud_placeholder_at(path: &Path, metadata: &std::fs::Metadata) -> bool {
+    if is_cloud_placeholder_metadata(metadata) {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        // Restrict the `st_blocks() == 0` heuristic strictly to known cloud sync containers so
+        // local sparse VM disk images and databases are never misclassified as placeholders.
+        if detect_cloud_provider_for_path(path).is_some()
+            && metadata.is_file()
+            && metadata.len() > 0
+            && metadata.st_blocks() == 0
+        {
+            return true;
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
+    false
 }
 
 /// Infers a [`CloudProvider`] from a filesystem path when it lies inside a known sync root.
@@ -176,7 +204,7 @@ pub fn dehydrate_cloud_file(path: &Path) -> Result<DehydrateOutcome, PlatformErr
             path.display()
         )));
     }
-    if is_cloud_placeholder_metadata(&meta) {
+    if is_cloud_placeholder_at(path, &meta) {
         return Ok(DehydrateOutcome {
             freed_bytes: 0,
             already_dataless: true,
@@ -187,24 +215,7 @@ pub fn dehydrate_cloud_file(path: &Path) -> Result<DehydrateOutcome, PlatformErr
 
     #[cfg(target_os = "macos")]
     {
-        // Use Swift/ObjC-bridge-free `swift` / `osascript` ObjC invocation of
-        // `NSFileManager.defaultManager.evictUbiquitousItemAtURL:` (Sonoma+ removed `brctl evict`).
-        let status = std::process::Command::new("osascript")
-            .args([
-                "-l",
-                "JavaScript",
-                "-e",
-                "ObjC.import('Foundation'); function run(argv) { var u = $.NSURL.fileURLWithPath(argv[0]); var err = Ref(); var ok = $.NSFileManager.defaultManager.evictUbiquitousItemAtURLError(u, err); if (!ok) { throw new Error(err[0] ? ObjC.unwrap(err[0].localizedDescription) : 'evict failed'); } }",
-                "--",
-            ])
-            .arg(path)
-            .status()
-            .map_err(PlatformError::Io)?;
-        if !status.success() {
-            return Err(PlatformError::System(format!(
-                "NSFileManager.evictUbiquitousItemAtURL failed with exit status {status}"
-            )));
-        }
+        dehydrate_macos_nsfilemanager(path)?;
         Ok(DehydrateOutcome {
             freed_bytes: pre_bytes,
             already_dataless: false,
@@ -214,20 +225,12 @@ pub fn dehydrate_cloud_file(path: &Path) -> Result<DehydrateOutcome, PlatformErr
 
     #[cfg(target_os = "windows")]
     {
-        let status = std::process::Command::new("attrib.exe")
-            .args(["+U", "-P"])
-            .arg(path)
-            .status()
-            .map_err(PlatformError::Io)?;
-        if !status.success() {
-            return Err(PlatformError::System(format!(
-                "attrib.exe +U -P failed with exit status {status}"
-            )));
-        }
+        let _ = pre_bytes;
+        let (method, freed_bytes) = dehydrate_windows_native(path)?;
         Ok(DehydrateOutcome {
-            freed_bytes: pre_bytes,
+            freed_bytes,
             already_dataless: false,
-            method: "windows-attrib-dehydrate".to_string(),
+            method: method.to_string(),
         })
     }
 
@@ -238,6 +241,395 @@ pub fn dehydrate_cloud_file(path: &Path) -> Result<DehydrateOutcome, PlatformErr
             "OS-native cloud placeholder dehydration requires macOS FileProvider/iCloud or Windows Cloud Filter".to_string(),
         ))
     }
+}
+
+#[cfg(target_os = "macos")]
+fn dehydrate_macos_nsfilemanager(path: &Path) -> Result<(), PlatformError> {
+    use std::ffi::{CStr, CString, c_char, c_void};
+    use std::os::unix::ffi::OsStrExt;
+
+    #[link(name = "objc")]
+    #[link(name = "Foundation", kind = "framework")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+
+    struct AutoreleasePoolGuard(*mut c_void, *mut c_void);
+    impl Drop for AutoreleasePoolGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() && !self.1.is_null() {
+                // SAFETY: `objc_msgSend` with `(id, SEL) -> void` matches `[NSAutoreleasePool drain]`.
+                let msg_send: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+                    unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+                // SAFETY: `self.0` is an initialized `NSAutoreleasePool` and `self.1` is `drain`.
+                unsafe { msg_send(self.0, self.1) };
+            }
+        }
+    }
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        PlatformError::System(format!(
+            "cannot convert path with interior NUL byte: {}",
+            path.display()
+        ))
+    })?;
+
+    // SAFETY: Transmuting `objc_msgSend` to fixed-arity C-ABI function pointers per signature is
+    // required on ARM64/x86_64 macOS to match the Objective-C runtime calling convention.
+    let send_0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+        unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+    // SAFETY: Same fixed-arity C-ABI transmute for single-pointer-argument Objective-C selectors.
+    let send_1: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
+        unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+    // SAFETY: Same fixed-arity C-ABI transmute for `evictUbiquitousItemAtURL:error:` returning BOOL (`i8`).
+    let send_2_bool: unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> i8 = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+
+    // SAFETY: Standard Foundation Objective-C class/selector lookups with static NUL-terminated names.
+    let pool_cls = unsafe { objc_getClass(c"NSAutoreleasePool".as_ptr()) };
+    // SAFETY: Same static selector registration.
+    let sel_alloc = unsafe { sel_registerName(c"alloc".as_ptr()) };
+    // SAFETY: Same static selector registration.
+    let sel_init = unsafe { sel_registerName(c"init".as_ptr()) };
+    // SAFETY: Same static selector registration.
+    let sel_drain = unsafe { sel_registerName(c"drain".as_ptr()) };
+    let pool = if !pool_cls.is_null() {
+        // SAFETY: `[[NSAutoreleasePool alloc] init]` creates an autorelease pool for this scope.
+        let alloced = unsafe { send_0(pool_cls, sel_alloc) };
+        if !alloced.is_null() {
+            // SAFETY: `alloced` is a freshly allocated `NSAutoreleasePool`.
+            unsafe { send_0(alloced, sel_init) }
+        } else {
+            std::ptr::null_mut()
+        }
+    } else {
+        std::ptr::null_mut()
+    };
+    let _pool_guard = AutoreleasePoolGuard(pool, sel_drain);
+
+    // SAFETY: Foundation classes and selectors exist when linked against `Foundation.framework`.
+    let ns_string_cls = unsafe { objc_getClass(c"NSString".as_ptr()) };
+    // SAFETY: Static NUL-terminated selector name.
+    let sel_utf8 = unsafe { sel_registerName(c"stringWithUTF8String:".as_ptr()) };
+    // SAFETY: Static NUL-terminated class name.
+    let ns_url_cls = unsafe { objc_getClass(c"NSURL".as_ptr()) };
+    // SAFETY: Static NUL-terminated selector name.
+    let sel_file_url = unsafe { sel_registerName(c"fileURLWithPath:".as_ptr()) };
+    // SAFETY: Static NUL-terminated class name.
+    let fm_cls = unsafe { objc_getClass(c"NSFileManager".as_ptr()) };
+    // SAFETY: Static NUL-terminated selector name.
+    let sel_default_mgr = unsafe { sel_registerName(c"defaultManager".as_ptr()) };
+    // SAFETY: Static NUL-terminated selector name.
+    let sel_evict = unsafe { sel_registerName(c"evictUbiquitousItemAtURL:error:".as_ptr()) };
+
+    if ns_string_cls.is_null() || ns_url_cls.is_null() || fm_cls.is_null() {
+        return Err(PlatformError::System(
+            "Foundation Objective-C classes unavailable".to_string(),
+        ));
+    }
+
+    // SAFETY: `c_path` is valid NUL-terminated UTF-8 for the duration of this call.
+    let ns_path = unsafe { send_1(ns_string_cls, sel_utf8, c_path.as_ptr().cast_mut().cast()) };
+    if ns_path.is_null() {
+        return Err(PlatformError::System(
+            "NSString stringWithUTF8String: returned null".to_string(),
+        ));
+    }
+    // SAFETY: `ns_path` is a valid `NSString`.
+    let ns_url = unsafe { send_1(ns_url_cls, sel_file_url, ns_path) };
+    if ns_url.is_null() {
+        return Err(PlatformError::System(
+            "NSURL fileURLWithPath: returned null".to_string(),
+        ));
+    }
+    // SAFETY: `fm_cls` is `NSFileManager` class object.
+    let fm = unsafe { send_0(fm_cls, sel_default_mgr) };
+    if fm.is_null() {
+        return Err(PlatformError::System(
+            "NSFileManager defaultManager returned null".to_string(),
+        ));
+    }
+
+    let mut ns_err: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `fm` is `NSFileManager`, `ns_url` is `NSURL`, and `&mut ns_err` is a valid `NSError**`.
+    let ok = unsafe { send_2_bool(fm, sel_evict, ns_url, &mut ns_err) };
+    if ok == 0 {
+        let mut detail = String::from("evictUbiquitousItemAtURL:error: returned NO");
+        if !ns_err.is_null() {
+            // SAFETY: Static NUL-terminated selector names on `NSError` / `NSString`.
+            let sel_desc = unsafe { sel_registerName(c"localizedDescription".as_ptr()) };
+            // SAFETY: Static NUL-terminated selector name.
+            let sel_cstr = unsafe { sel_registerName(c"UTF8String".as_ptr()) };
+            // SAFETY: `ns_err` is a non-null `NSError` populated by Cocoa.
+            let desc_ns = unsafe { send_0(ns_err, sel_desc) };
+            if !desc_ns.is_null() {
+                // SAFETY: `desc_ns` is an `NSString` and `UTF8String` returns a NUL-terminated UTF-8 pointer.
+                let c_ptr = unsafe { send_0(desc_ns, sel_cstr) }.cast::<c_char>();
+                if !c_ptr.is_null() {
+                    // SAFETY: `c_ptr` is NUL-terminated for the lifetime of the autorelease pool.
+                    detail = unsafe { CStr::from_ptr(c_ptr) }
+                        .to_string_lossy()
+                        .into_owned();
+                }
+            }
+        }
+        return Err(PlatformError::System(format!(
+            "NSFileManager.evictUbiquitousItemAtURL failed: {detail}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn dehydrate_windows_native(path: &Path) -> Result<(&'static str, u64), PlatformError> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::CloudFilters::{
+        CF_DEHYDRATE_FLAG_NONE, CF_DEHYDRATE_FLAGS, CF_OPEN_FILE_FLAG_NONE, CF_OPEN_FILE_FLAGS,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_STANDARD_INFO, FileAttributeTagInfo, FileStandardInfo, GetFileAttributesW,
+        GetFileInformationByHandleEx, OPEN_EXISTING, SetFileAttributesW,
+    };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+    const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+    const CF_PLACEHOLDER_STATE_PLACEHOLDER: u32 = 0x0000_0001;
+
+    fn query_windows_alloc_and_placeholder(
+        wide_path: &[u16],
+        cf_state_fn: Option<unsafe extern "system" fn(u32, u32) -> u32>,
+    ) -> Result<(u64, bool, u32), PlatformError> {
+        // SAFETY: `wide_path` is NUL-terminated UTF-16; `FILE_FLAG_OPEN_REPARSE_POINT` avoids
+        // following symlinks/reparse junctions.
+        let handle = unsafe {
+            CreateFileW(
+                wide_path.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut::<c_void>(),
+            )
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(PlatformError::Io(std::io::Error::last_os_error()));
+        }
+
+        let mut std_info = FILE_STANDARD_INFO::default();
+        // SAFETY: `handle` is valid and `std_info` is properly sized `FILE_STANDARD_INFO`.
+        let std_ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileStandardInfo,
+                (&mut std_info as *mut FILE_STANDARD_INFO).cast::<c_void>(),
+                u32::try_from(std::mem::size_of::<FILE_STANDARD_INFO>()).unwrap_or(0),
+            )
+        };
+        let alloc_bytes = if std_ok != 0 && std_info.AllocationSize > 0 {
+            std_info.AllocationSize as u64
+        } else {
+            0
+        };
+
+        let mut tag_info = FILE_ATTRIBUTE_TAG_INFO::default();
+        // SAFETY: `handle` is valid and `tag_info` is properly sized `FILE_ATTRIBUTE_TAG_INFO`.
+        let tag_ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileAttributeTagInfo,
+                (&mut tag_info as *mut FILE_ATTRIBUTE_TAG_INFO).cast::<c_void>(),
+                u32::try_from(std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>()).unwrap_or(0),
+            )
+        };
+        // SAFETY: `handle` was opened by `CreateFileW`.
+        unsafe { CloseHandle(handle) };
+
+        if tag_ok == 0 {
+            return Err(PlatformError::Io(std::io::Error::last_os_error()));
+        }
+        let is_cloud_reparse = if (tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            if let Some(get_state) = cf_state_fn {
+                // SAFETY: `CfGetPlaceholderStateFromAttributeTag` takes plain `u32` attributes and tag.
+                let state = unsafe { get_state(tag_info.FileAttributes, tag_info.ReparseTag) };
+                (state & CF_PLACEHOLDER_STATE_PLACEHOLDER) != 0
+            } else {
+                (tag_info.ReparseTag & 0xFFFF_0FFF) == 0x9000_001A
+            }
+        } else {
+            false
+        };
+        Ok((alloc_bytes, is_cloud_reparse, tag_info.FileAttributes))
+    }
+
+    let mut wide_path: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide_path.push(0);
+
+    // Load `cldapi.dll` strictly from System32 to avoid DLL planting (PLAT-10).
+    let dll_name: Vec<u16> = "cldapi.dll\0".encode_utf16().collect();
+    // SAFETY: `dll_name` is a NUL-terminated UTF-16 DLL name.
+    let cldapi = unsafe {
+        LoadLibraryExW(
+            dll_name.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
+
+    type FnCfGetState = unsafe extern "system" fn(u32, u32) -> u32;
+    let cf_state_fn: Option<FnCfGetState> = if !cldapi.is_null() {
+        // SAFETY: `cldapi` is valid and symbol name is NUL-terminated ASCII.
+        unsafe {
+            GetProcAddress(
+                cldapi,
+                c"CfGetPlaceholderStateFromAttributeTag".as_ptr().cast(),
+            )
+            .map(|p| std::mem::transmute(p))
+        }
+    } else {
+        None
+    };
+
+    let (pre_alloc, is_placeholder, _) =
+        match query_windows_alloc_and_placeholder(&wide_path, cf_state_fn) {
+            Ok(res) => res,
+            Err(err) => {
+                if !cldapi.is_null() {
+                    // SAFETY: `cldapi` was loaded with `LoadLibraryExW`.
+                    unsafe { FreeLibrary(cldapi) };
+                }
+                return Err(err);
+            }
+        };
+
+    if !is_placeholder {
+        if !cldapi.is_null() {
+            // SAFETY: `cldapi` was loaded with `LoadLibraryExW`.
+            unsafe { FreeLibrary(cldapi) };
+        }
+        return Err(PlatformError::Unsupported(format!(
+            "file is not a Windows Cloud Filter placeholder: {}",
+            path.display()
+        )));
+    }
+
+    if !cldapi.is_null() {
+        type FnCfOpen =
+            unsafe extern "system" fn(*const u16, CF_OPEN_FILE_FLAGS, *mut HANDLE) -> i32;
+        type FnCfDehydrate =
+            unsafe extern "system" fn(HANDLE, i64, i64, CF_DEHYDRATE_FLAGS, *mut OVERLAPPED) -> i32;
+        type FnCfClose = unsafe extern "system" fn(HANDLE);
+
+        // SAFETY: `cldapi` is a valid module handle and symbol names are NUL-terminated ASCII.
+        let p_open = unsafe { GetProcAddress(cldapi, c"CfOpenFileWithOplock".as_ptr().cast()) };
+        // SAFETY: Same module and static NUL-terminated ASCII symbol name.
+        let p_dehydrate =
+            unsafe { GetProcAddress(cldapi, c"CfDehydratePlaceholder".as_ptr().cast()) };
+        // SAFETY: Same module and static NUL-terminated ASCII symbol name.
+        let p_close = unsafe { GetProcAddress(cldapi, c"CfCloseHandle".as_ptr().cast()) };
+
+        let mut cldapi_dehydrated = false;
+        if let (Some(open_fn), Some(dehydrate_fn), Some(close_fn)) = (p_open, p_dehydrate, p_close)
+        {
+            // SAFETY: Function pointer signatures match `Win32::Storage::CloudFilters` definitions.
+            let cf_open: FnCfOpen = unsafe { std::mem::transmute(open_fn) };
+            // SAFETY: Same matching signature for `CfDehydratePlaceholder`.
+            let cf_dehydrate: FnCfDehydrate = unsafe { std::mem::transmute(dehydrate_fn) };
+            // SAFETY: Same matching signature for `CfCloseHandle`.
+            let cf_close: FnCfClose = unsafe { std::mem::transmute(close_fn) };
+
+            let mut handle: HANDLE = std::ptr::null_mut();
+            // SAFETY: `wide_path` is NUL-terminated UTF-16 and `handle` is an initialized out slot.
+            let open_hr =
+                unsafe { cf_open(wide_path.as_ptr(), CF_OPEN_FILE_FLAG_NONE, &mut handle) };
+            if open_hr >= 0 && !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                // SAFETY: `handle` was opened by `CfOpenFileWithOplock`; offset 0 and length -1 dehydrate the whole file.
+                let dehydrate_hr = unsafe {
+                    cf_dehydrate(handle, 0, -1, CF_DEHYDRATE_FLAG_NONE, std::ptr::null_mut())
+                };
+                // SAFETY: `handle` must be closed with `CfCloseHandle`.
+                unsafe { cf_close(handle) };
+                cldapi_dehydrated = dehydrate_hr >= 0;
+            } else {
+                // Fall back to `CreateFileW` (`FILE_FLAG_OPEN_REPARSE_POINT`) + `CfDehydratePlaceholder`.
+                // SAFETY: `wide_path` is NUL-terminated UTF-16.
+                let raw_handle = unsafe {
+                    CreateFileW(
+                        wide_path.as_ptr(),
+                        FILE_WRITE_ATTRIBUTES,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        std::ptr::null(),
+                        OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                        std::ptr::null_mut::<c_void>(),
+                    )
+                };
+                if !raw_handle.is_null() && raw_handle != INVALID_HANDLE_VALUE {
+                    // SAFETY: `raw_handle` is a valid open file handle.
+                    let dehydrate_hr = unsafe {
+                        cf_dehydrate(
+                            raw_handle,
+                            0,
+                            -1,
+                            CF_DEHYDRATE_FLAG_NONE,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    // SAFETY: `raw_handle` was opened with `CreateFileW`.
+                    unsafe { CloseHandle(raw_handle) };
+                    cldapi_dehydrated = dehydrate_hr >= 0;
+                }
+            }
+        }
+        if cldapi_dehydrated {
+            let post_alloc = query_windows_alloc_and_placeholder(&wide_path, cf_state_fn)
+                .map(|(a, _, _)| a)
+                .unwrap_or(pre_alloc);
+            // SAFETY: `cldapi` was loaded with `LoadLibraryExW`.
+            unsafe { FreeLibrary(cldapi) };
+            return Ok((
+                "windows-cldapi-dehydrate",
+                pre_alloc.saturating_sub(post_alloc),
+            ));
+        }
+        // SAFETY: `cldapi` was loaded with `LoadLibraryExW`.
+        unsafe { FreeLibrary(cldapi) };
+    }
+
+    // Fallback for verified Cloud Filter placeholders: update attributes (`+U -P`).
+    // SAFETY: `wide_path` is NUL-terminated UTF-16.
+    let current_attrs = unsafe { GetFileAttributesW(wide_path.as_ptr()) };
+    if current_attrs == INVALID_FILE_ATTRIBUTES {
+        return Err(PlatformError::Io(std::io::Error::last_os_error()));
+    }
+    let next_attrs = resolve_windows_dehydrate_attributes(current_attrs);
+    // SAFETY: `wide_path` is NUL-terminated UTF-16 and `next_attrs` is valid Win32 file attributes.
+    if unsafe { SetFileAttributesW(wide_path.as_ptr(), next_attrs) } == 0 {
+        return Err(PlatformError::Io(std::io::Error::last_os_error()));
+    }
+    let post_alloc = query_windows_alloc_and_placeholder(&wide_path, None)
+        .map(|(a, _, _)| a)
+        .unwrap_or(pre_alloc);
+    Ok((
+        "windows-attrib-dehydrate",
+        pre_alloc.saturating_sub(post_alloc),
+    ))
 }
 
 #[cfg(test)]
@@ -279,5 +671,17 @@ mod tests {
             detect_cloud_provider_for_path(Path::new("/home/alice/Projects/broomie")),
             None
         );
+    }
+
+    #[test]
+    fn resolve_windows_dehydrate_attributes_clears_pinned_and_sets_unpinned() {
+        let initial = WIN_FILE_ATTRIBUTE_PINNED | 0x20; // ARCHIVE | PINNED
+        let updated = resolve_windows_dehydrate_attributes(initial);
+        assert_eq!(updated & WIN_FILE_ATTRIBUTE_PINNED, 0);
+        assert_ne!(updated & WIN_FILE_ATTRIBUTE_UNPINNED, 0);
+        assert_ne!(updated & 0x20, 0);
+
+        // Idempotent when already unpinned
+        assert_eq!(resolve_windows_dehydrate_attributes(updated), updated);
     }
 }

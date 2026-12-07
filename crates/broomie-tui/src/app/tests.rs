@@ -223,6 +223,7 @@ async fn task_kind_does_not_alias_distinct_commands_or_cancel_siblings() {
         },
         CoreCommand::InspectRecoverySource {
             source_path: PathBuf::from("/dev/null"),
+            unlocked_session_id: None,
         },
         CoreCommand::CheckRecoveryDestination {
             source_path: PathBuf::from("/dev/null"),
@@ -236,6 +237,7 @@ async fn task_kind_does_not_alias_distinct_commands_or_cancel_siblings() {
         CoreCommand::PreviewRecoveryCandidate {
             session_id: "sess-1".to_string(),
             candidate_id: 1,
+            unlocked_session_id: None,
         },
         CoreCommand::ListRecoverySessions { limit: 10 },
         CoreCommand::LoadRecoverySession {
@@ -386,6 +388,7 @@ async fn task_kind_does_not_alias_distinct_commands_or_cancel_siblings() {
                 max_file_size: None,
                 include_resident_data: false,
             }),
+            unlocked_session_id: None,
         },
         CoreCommand::SampleProcessBandwidth {
             enable_packet_probe: Some(false),
@@ -483,6 +486,7 @@ async fn task_tracker_error_and_panic_termination_clear_is_busy() {
         err_backend,
         CoreCommand::InspectRecoverySource {
             source_path: PathBuf::from("/dev/null"),
+            unlocked_session_id: None,
         },
         tx,
     );
@@ -737,7 +741,7 @@ async fn structured_error_traceability_records_module_feature_and_detail() {
         mock.profile(),
         mock.config(),
         mock.paths(),
-        Some(TabId::Tools),
+        Some(TabId::AppsUpgrades),
     );
     let root_cancel = CancellationToken::new();
     let mut tracker = TaskTracker::new(root_cancel.clone());
@@ -769,7 +773,7 @@ async fn structured_error_traceability_records_module_feature_and_detail() {
     let detail = entry.detail.as_deref().expect("detail must be populated");
     assert!(detail.contains("module=broomie_analyzer::upgrade"));
     assert!(detail.contains("feature=Apps / Universal Upgrade -> PlanUniversalUpgrade"));
-    assert!(detail.contains("tab=Tools"));
+    assert!(detail.contains("tab=AppsUpgrades"));
     assert!(detail.contains("task=PlanUniversalUpgrade"));
     assert!(detail.contains("backend=Standalone"));
 
@@ -1003,7 +1007,7 @@ fn uninstaller_auto_reload_triggers_on_live_completion_but_not_dry_run() {
         mock.profile(),
         mock.config(),
         mock.paths(),
-        Some(TabId::Tools),
+        Some(TabId::AppsUpgrades),
     );
     state.tools_subview = ToolsSubView::Apps;
 
@@ -1078,8 +1082,10 @@ fn logs_clear_watermark_persists_and_filters_historical_origins() {
         mock.profile(),
         mock.config(),
         mock.paths(),
-        Some(TabId::Logs),
+        Some(TabId::Dashboard),
     );
+    state.show_logs_jobs_overlay = true;
+    state.logs_jobs_tab = LogsJobsOverlayTab::Logs;
     let now = Utc::now();
     state.diagnostic_logs.push(DiagnosticEntry {
         id: 1,
@@ -1310,7 +1316,7 @@ fn part2_tools_apps_review_orphans_extensions_upgrades_hygiene_settings_and_perm
         backend.profile(),
         backend.config(),
         backend.paths(),
-        Some(TabId::Tools),
+        Some(TabId::AppsUpgrades),
     );
     state.tools_subview = ToolsSubView::Apps;
     state.installed_apps = vec![InstalledApp {
@@ -1413,6 +1419,7 @@ fn part2_tools_apps_review_orphans_extensions_upgrades_hygiene_settings_and_perm
                 released_at: None,
                 release_notes_url: None,
                 requires_elevation: false,
+                semver_bucket: Default::default(),
             },
             decision: UpgradeDecision::Ready,
         }],
@@ -1480,17 +1487,18 @@ fn part2_tools_apps_review_orphans_extensions_upgrades_hygiene_settings_and_perm
         assert!(macos_eff.is_empty());
     }
 
-    // Expanded Settings (37) + Permissions subview
-    assert_eq!(SETTINGS_COUNT, 37);
+    // Expanded Settings (38 across 4 collapsible groups) + Permissions subview
+    assert_eq!(SETTINGS_COUNT, 38);
+    state.active_tab = TabId::SystemSettings;
     state.tools_subview = ToolsSubView::Settings;
-    state.settings_selected = 32;
+    state.expand_and_select_setting(32);
     let d_eff = state.apply_action(Action::EnterItem);
     assert!(
         d_eff
             .iter()
             .any(|e| matches!(e, TuiEffect::RefreshDaemonJobs))
     );
-    state.settings_selected = 33;
+    state.expand_and_select_setting(33);
     assert_eq!(
         state.config.elevation_preference,
         broomie_core::ElevationPreference::Auto
@@ -1613,6 +1621,7 @@ fn part2_disk_agents_monitor_radar_and_recovery_full_parity() {
             net_total_tx_bytes: 0,
             disks: Vec::new(),
             top_processes: Vec::<TopProcessEntry>::new(),
+            process_energy: Vec::new(),
             cpu_temp_celsius: None,
             gpu_temp_celsius: None,
             gpu_usage_percent: None,
@@ -1620,8 +1629,9 @@ fn part2_disk_agents_monitor_radar_and_recovery_full_parity() {
     )));
     assert_eq!(state.net_tx_history.last().copied(), Some(6));
 
+    state.agents_subview = AgentsSubView::JunkRadar;
     state.radar_subview = RadarSubView::Audit;
-    let radar_eff = state.apply_action(Action::SelectTab(TabId::JunkRadar));
+    let radar_eff = state.apply_action(Action::SelectTab(TabId::Agents));
     assert!(
         radar_eff
             .iter()
@@ -1998,9 +2008,9 @@ fn pass1_vi_prompts_and_mini_hud_hints_match_bindings() {
 
     // Vietnamese Settings prompt and Recovery prompt localization
     state.language = Language::Vi;
-    state.active_tab = TabId::Tools;
+    state.active_tab = TabId::SystemSettings;
     state.tools_subview = ToolsSubView::Settings;
-    state.settings_selected = 15;
+    state.expand_and_select_setting(15);
     state.apply_action(Action::EnterItem);
     let modal = state.prompt_modal.take().expect("vault quota prompt");
     assert!(modal.title.contains("Dung lượng tối đa Vault"));
@@ -2306,8 +2316,10 @@ async fn persistent_clipboard_worker_uses_injected_writer_and_updates_state() {
         backend.profile(),
         backend.config(),
         backend.paths(),
-        Some(TabId::Logs),
+        Some(TabId::Dashboard),
     );
+    state.show_logs_jobs_overlay = true;
+    state.logs_jobs_tab = LogsJobsOverlayTab::Logs;
     state.push_diagnostic(
         DiagnosticEntry {
             id: 42,
@@ -2450,8 +2462,9 @@ async fn daemon_busy_tagged_core_error_redirects_without_clobbering_banner_or_do
         backend.profile(),
         backend.config(),
         backend.paths(),
-        Some(TabId::Update),
+        Some(TabId::SystemSettings),
     );
+    state.tools_subview = ToolsSubView::Update;
     let cancel = CancellationToken::new();
     let mut tracker = TaskTracker::new(cancel);
     let (tx, _rx) = mpsc::channel(8);
@@ -2566,9 +2579,10 @@ async fn prepare_force_update_backend_stops_daemon_before_detaching_to_local() {
         backend.profile(),
         backend.config(),
         backend.paths(),
-        Some(TabId::Update),
+        Some(TabId::SystemSettings),
     )
     .with_runtime_info(backend.runtime_info());
+    state.tools_subview = ToolsSubView::Update;
     assert!(matches!(
         state.runtime_info.mode,
         BackendMode::Daemon { .. }
@@ -2755,7 +2769,7 @@ fn dev_cache_sweep_profile_schedule_cadence_and_palette_actions() {
     assert_eq!(profiles.len(), 4);
     assert_eq!(profiles[3].name, "dev-cache-sweep");
 
-    state.apply_action(Action::SelectTab(TabId::Tools));
+    state.apply_action(Action::SelectTab(TabId::SystemSettings));
     state.tools_subview = ToolsSubView::Optimize;
 
     // Cycle to dev-cache-sweep (index 3)
@@ -2782,7 +2796,7 @@ fn dev_cache_sweep_profile_schedule_cadence_and_palette_actions() {
     // Palette command selects dev-cache-sweep and enables schedule
     state.apply_action(Action::SelectTab(TabId::Dashboard));
     let toggle_eff = state.apply_action(Action::ToggleDevCacheSweepSchedule);
-    assert_eq!(state.active_tab, TabId::Tools);
+    assert_eq!(state.active_tab, TabId::SystemSettings);
     assert_eq!(state.tools_subview, ToolsSubView::Optimize);
     assert_eq!(state.hygiene_profile_selected, 3);
     assert!(toggle_eff.iter().any(|e| matches!(
@@ -2949,8 +2963,10 @@ fn diagnostic_report_saves_under_log_dir_prunes_to_30_and_falls_back_on_clipboar
         backend.profile(),
         backend.config(),
         paths.clone(),
-        Some(TabId::Logs),
+        Some(TabId::Dashboard),
     );
+    state.show_logs_jobs_overlay = true;
+    state.logs_jobs_tab = LogsJobsOverlayTab::Logs;
     state.push_diagnostic(
         DiagnosticEntry {
             id: 1,
@@ -3425,24 +3441,24 @@ async fn tui_settings_auto_check_updates_and_skipped_version_controls() {
         backend.profile(),
         backend.config(),
         backend.paths(),
-        Some(TabId::Tools),
+        Some(TabId::SystemSettings),
     );
     state.tools_subview = ToolsSubView::Settings;
-    assert_eq!(SETTINGS_COUNT, 37);
+    assert_eq!(SETTINGS_COUNT, 38);
     assert!(state.config.auto_check_updates);
     assert_eq!(state.config.skipped_update_version, None);
 
-    // Row 35 toggles auto_check_updates and marks config_dirty.
-    state.settings_selected = 35;
+    // Setting 35 toggles auto_check_updates and marks config_dirty.
+    state.expand_and_select_setting(35);
     let eff = state.apply_action(Action::EnterItem);
     assert!(eff.is_empty());
     assert!(!state.config.auto_check_updates);
     assert!(state.config_dirty);
 
-    // Row 36 clears skipped_update_version when set.
+    // Setting 36 clears skipped_update_version when set.
     state.config_dirty = false;
     state.config.skipped_update_version = Some("0.9.5".to_string());
-    state.settings_selected = 36;
+    state.expand_and_select_setting(36);
     let eff_clear = state.apply_action(Action::EnterItem);
     assert!(eff_clear.is_empty());
     assert_eq!(state.config.skipped_update_version, None);
@@ -3453,9 +3469,518 @@ async fn tui_settings_auto_check_updates_and_skipped_version_controls() {
     let _ = state.apply_action(Action::EnterItem);
     assert!(!state.config_dirty);
 
+    // Verify 4 collapsible groups partition all 38 setting IDs and toggle cleanly.
+    let mut all_ids: Vec<usize> = SettingsGroup::ALL
+        .iter()
+        .flat_map(|g| g.setting_ids().iter().copied())
+        .collect();
+    all_ids.sort_unstable();
+    all_ids.dedup();
+    assert_eq!(all_ids, (0..SETTINGS_COUNT).collect::<Vec<_>>());
+    state.settings_expanded_groups = [true, false, false, false];
+    assert_eq!(
+        state.visible_settings_rows().len(),
+        4 + SettingsGroup::GeneralAppearance.setting_ids().len()
+    );
+    state.settings_selected = 0; // GroupHeader(GeneralAppearance)
+    let _ = state.apply_action(Action::EnterItem);
+    assert!(!state.settings_expanded_groups[0]);
+    assert_eq!(state.visible_settings_rows().len(), 4);
+
     // Render Settings view across TestBackend to confirm both rows display cleanly.
+    state.expand_and_select_setting(35);
     let mut terminal = Terminal::new(TestBackend::new(110, 48)).expect("test terminal");
     terminal
         .draw(|frame| crate::render_app(frame, &mut state))
         .expect("render settings with Wave 5 rows");
+}
+
+#[test]
+fn v14_task_kind_covers_all_v14_commands_distinctly() {
+    use broomie_core::monitor::EcmpProbeConfig;
+    use broomie_core::recovery::{
+        AcrStitchOptions, EmergencyEvacuationPlan, KeywordSearchRequest, MdatStrategy, ScanMode,
+        SecretRecoveryKey, UnlockCredential, VirtualRaidConfig, VirtualRaidLayout,
+        VirtualRaidLevel, VirtualRaidMemberSpec,
+    };
+    use std::collections::HashSet;
+
+    let dummy_plan = EmergencyEvacuationPlan {
+        device_id: "/dev/sda".to_string(),
+        source_mount: PathBuf::from("/mnt/failing"),
+        dest_dir: Some(PathBuf::from("/tmp/evac")),
+        destination_check: None,
+        items: Vec::new(),
+        total_bytes: 0,
+        critical_count: 0,
+        documents_count: 0,
+        warnings: Vec::new(),
+    };
+    let dummy_raid = VirtualRaidConfig {
+        level: VirtualRaidLevel::Raid5,
+        layout: VirtualRaidLayout::LeftSymmetric,
+        chunk_size_bytes: 65536,
+        sector_size: 512,
+        members: vec![VirtualRaidMemberSpec {
+            slot_index: 0,
+            path: Some(PathBuf::from("/tmp/d0.img")),
+            data_offset_bytes: 0,
+            member_size_bytes: None,
+        }],
+        raid10_copies: 2,
+        array_size_bytes: None,
+    };
+
+    let v14_cmds = [
+        CoreCommand::UnlockEncryptedVolume {
+            source_path: PathBuf::from("/tmp/luks.img"),
+            partition_offset: Some(0),
+            partition_length: None,
+            credential: UnlockCredential::Passphrase(SecretRecoveryKey::new("pw".to_string())),
+        },
+        CoreCommand::CloseUnlockedVolume {
+            session_id: "unlock-1".to_string(),
+        },
+        CoreCommand::GenerateDdrescueDomainMapfile {
+            source_path: PathBuf::from("/tmp/fs.img"),
+            output_mapfile_path: PathBuf::from("/tmp/dom.map"),
+            rescue_allocated_only: true,
+            unlocked_session_id: None,
+        },
+        CoreCommand::ApplyDdrescueFillMode {
+            image_path: PathBuf::from("/tmp/out.img"),
+            mapfile_path: PathBuf::from("/tmp/out.map"),
+            marker: "BAD".to_string(),
+            dry_run: true,
+        },
+        CoreCommand::AnalyzeDdrescueBadSectorImpact {
+            mapfile_path: PathBuf::from("/tmp/out.map"),
+            session_id: "sess-1".to_string(),
+        },
+        CoreCommand::RepairMp4Streaming {
+            broken_path: PathBuf::from("/tmp/broken.mp4"),
+            reference_path: PathBuf::from("/tmp/ref.mp4"),
+            output_path: PathBuf::from("/tmp/repaired.mp4"),
+            strategy: MdatStrategy::InterleavedAvScan,
+            dry_run: true,
+        },
+        CoreCommand::BuildRecoveryMacbTimeline {
+            session_id: "sess-1".to_string(),
+            cluster_window_secs: 60,
+        },
+        CoreCommand::SearchUnallocatedKeywords {
+            source_path: PathBuf::from("/tmp/fs.img"),
+            request: KeywordSearchRequest {
+                patterns: vec!["needle".to_string()],
+                is_regex: false,
+                case_insensitive: true,
+                context_bytes: 16,
+                max_hits: 10,
+            },
+            use_free_map: true,
+            unlocked_session_id: None,
+        },
+        CoreCommand::DiffSnapperSnapshots {
+            config_name: "root".to_string(),
+            pre_id: 1,
+            post_id: 2,
+        },
+        CoreCommand::RollbackSnapperSnapshot {
+            config_name: "root".to_string(),
+            snapshot_id: 1,
+            dry_run: true,
+        },
+        CoreCommand::ReloadExternalCarvingRules { user_path: None },
+        CoreCommand::ProbeSmartStoryAndBenchmark {
+            device_id: None,
+            run_benchmark: false,
+            benchmark_dir: None,
+        },
+        CoreCommand::ExportRmaDiagnosticBundle {
+            out_path: PathBuf::from("/tmp/rma.zip"),
+            device_id: None,
+        },
+        CoreCommand::PlanEmergencyEvacuation {
+            device_id: "/dev/sda".to_string(),
+            source_mount: PathBuf::from("/mnt/failing"),
+            dest_dir: Some(PathBuf::from("/tmp/evac")),
+        },
+        CoreCommand::ExecuteEmergencyEvacuation {
+            plan: Box::new(dummy_plan),
+            dest_dir: PathBuf::from("/tmp/evac"),
+            allow_unknown_destination: false,
+            include_disk_image_fallback: false,
+            dry_run: true,
+        },
+        CoreCommand::StitchCameraVideoAcr {
+            source_path: PathBuf::from("/tmp/card.img"),
+            output_dir: PathBuf::from("/tmp/acr"),
+            options: AcrStitchOptions::default(),
+            unlocked_session_id: None,
+        },
+        CoreCommand::ScanVirtualRaid {
+            config: dummy_raid,
+            mode: Some(ScanMode::UnusedOnly),
+            categories: Vec::new(),
+            unlocked_session_id: None,
+            run_scan: true,
+        },
+        CoreCommand::ScanRemoteDiskSsh {
+            target_uri: "ssh://admin@nas:/srv".to_string(),
+        },
+        CoreCommand::PlanRemoteUpgrade {
+            hosts: vec!["admin@nas".to_string()],
+            pre_hook: None,
+            post_hook: None,
+        },
+        CoreCommand::ApplyRemoteUpgrade {
+            hosts: vec!["admin@nas".to_string()],
+            pre_hook: None,
+            post_hook: None,
+            confirmed: true,
+            dry_run: true,
+        },
+        CoreCommand::RunEcmpTraceroute {
+            config: EcmpProbeConfig {
+                target: "1.1.1.1".to_string(),
+                ..EcmpProbeConfig::default()
+            },
+        },
+        CoreCommand::RenderPrometheusMetrics,
+    ];
+
+    let mut seen = HashSet::new();
+    for cmd in &v14_cmds {
+        let kind = super::runtime::TaskKind::from_command(cmd);
+        assert!(
+            seen.insert(kind),
+            "duplicate TaskKind {kind:?} for v0.14.0 command"
+        );
+    }
+    assert_eq!(seen.len(), 22);
+}
+
+#[test]
+fn tui03_tui04_keybindings_and_footer_hints_match_actions() {
+    use crate::action::map_key_event;
+    use crate::components::mini_hud::footer_hints_for_state;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let mock = MockCoreBackend::new();
+    let mut state = AppState::new(mock.profile(), mock.config(), mock.paths(), None);
+
+    // Monitor -> NetworkIntel advertised hints map to real actions
+    state.active_tab = TabId::Monitor;
+    state.monitor_subview = MonitorSubView::NetworkIntel;
+    let net_hints = footer_hints_for_state(&state);
+    assert!(net_hints.iter().any(|(k, _)| *k == "W"));
+    assert!(net_hints.iter().any(|(k, _)| *k == "B"));
+    assert!(net_hints.iter().any(|(k, _)| *k == "v"));
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('W'), KeyModifiers::SHIFT),
+            &state
+        ),
+        Action::CycleNetworkTimelineWindow
+    );
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('B'), KeyModifiers::SHIFT),
+            &state
+        ),
+        Action::ToggleNetworkSilentMode
+    );
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+            &state
+        ),
+        Action::PromptExportNetworkPcap
+    );
+
+    // Monitor -> TriggersLocks advertised hints + ProBalance/Lock bindings
+    state.monitor_subview = MonitorSubView::TriggersLocks;
+    let trig_hints = footer_hints_for_state(&state);
+    assert!(trig_hints.iter().any(|(k, _)| *k == "F"));
+    assert!(trig_hints.iter().any(|(k, _)| *k == "u"));
+    assert!(trig_hints.iter().any(|(k, _)| *k == "P"));
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT),
+            &state
+        ),
+        Action::PromptInspectFileLocks
+    );
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('B'), KeyModifiers::SHIFT),
+            &state
+        ),
+        Action::ToggleProBalance
+    );
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE),
+            &state
+        ),
+        Action::WakeSelectedApp
+    );
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SHIFT),
+            &state
+        ),
+        Action::RunProBalancePass { dry_run: false }
+    );
+
+    // Apps -> Q/C/z/Z & ClearBatchUninstallQueue
+    state.active_tab = TabId::AppsUpgrades;
+    state.tools_subview = ToolsSubView::Apps;
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::SHIFT),
+            &state
+        ),
+        Action::RunBatchUninstallQueue { dry_run: false }
+    );
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('C'), KeyModifiers::SHIFT),
+            &state
+        ),
+        Action::ClearBatchUninstallQueue
+    );
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE),
+            &state
+        ),
+        Action::SleepSelectedApp
+    );
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::SHIFT),
+            &state
+        ),
+        Action::WakeSelectedApp
+    );
+
+    // Orphans -> 'c' hint
+    state.tools_subview = ToolsSubView::Orphans;
+    let orph_hints = footer_hints_for_state(&state);
+    assert!(orph_hints.iter().any(|(k, _)| *k == "c"));
+}
+
+#[test]
+fn tui09_emit_cleanup_script_warns_empty_and_filters_unsafe_items() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+    std::fs::create_dir_all(paths.home.join(".cache/tui09")).expect("mkdir cache");
+    let safe_file = paths.home.join(".cache/tui09/ok.tmp");
+    let active_file = paths.home.join(".cache/tui09/active.tmp");
+    std::fs::write(&safe_file, b"ok").expect("write ok");
+    std::fs::write(&active_file, b"active").expect("write active");
+
+    let mut state = AppState::new(
+        PlatformProfile::detect(),
+        BroomieConfig::default(),
+        paths,
+        None,
+    );
+    state.active_tab = TabId::Cleaner;
+    state.prompt_modal = Some(PromptModal::new(
+        "Emit",
+        "Path",
+        tmp.path().join("out.sh").display().to_string(),
+        false,
+        PromptAction::EmitCleanupScriptPath,
+    ));
+    let eff = state.apply_action(Action::Confirm);
+    assert!(
+        !eff.iter()
+            .any(|e| matches!(e, TuiEffect::EmitCleanupScript { .. })),
+        "empty selection must warn instead of emitting all cleaner items"
+    );
+
+    let make_item =
+        |id: &str, path: PathBuf, active_pids: Vec<u32>| broomie_core::cleaners::CleanItem {
+            id: id.to_string(),
+            cleaner_id: "test.tui09".to_string(),
+            label: id.to_string(),
+            path,
+            allowed_root: None,
+            size_bytes: 2,
+            file_count: 1,
+            category: broomie_core::cleaners::CleanerCategory::System,
+            risk: broomie_core::cleaners::RiskLevel::Safe,
+            method: broomie_core::cleaners::CleanMethod::FileDelete,
+            selected_by_default: false,
+            requires_elevation: None,
+            active_pids,
+            activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
+            notes: None,
+        };
+
+    let prot = super::runtime::filter_cleanup_script_items(
+        &state,
+        vec![make_item("bad", PathBuf::from("/etc/passwd"), Vec::new())],
+    );
+    assert!(
+        prot.is_err(),
+        "ProtectedPath must be rejected by SafetyGuard"
+    );
+
+    let (kept, skipped) = super::runtime::filter_cleanup_script_items(
+        &state,
+        vec![
+            make_item("active", active_file, vec![std::process::id()]),
+            make_item("safe", safe_file, Vec::new()),
+        ],
+    )
+    .expect("filter safe + active");
+    assert_eq!(skipped, 1);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].id, "safe");
+}
+
+#[test]
+fn wave4_tui10_tui11_localized_badges_dashboard_bytes_and_palette_actions() {
+    use super::permissions::{PermissionId, SystemPermissionsSnapshot, grant_single_permission};
+    use super::state::{AgentsSubView, CleanupSortBy, DomainSortBy, OrphanSortBy};
+    use crate::components::mini_hud::{build_footer_right_span, footer_hints_for_state};
+    use crate::components::widgets::{activity_badge, agent_state_badge, risk_badge};
+    use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+    use broomie_core::monitor::AgentState;
+    use broomie_core::{Language, ScanProfile, ScanSummary};
+
+    // TUI-10: localized badges & permissions
+    let palette = crate::theme::ThemePalette::from_kind(broomie_core::ThemeKind::TokyoNight);
+    assert_eq!(
+        risk_badge(RiskLevel::Safe, Language::Vi, &palette).content,
+        "[An toàn]"
+    );
+    assert_eq!(
+        agent_state_badge(AgentState::Runaway, Language::Vi, &palette).content,
+        "[Vượt kiểm soát]"
+    );
+    assert_eq!(
+        activity_badge(None, Language::Vi, &palette).content,
+        "[Toàn cục]"
+    );
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+    let mut state = AppState::new(
+        PlatformProfile::detect(),
+        BroomieConfig::default(),
+        paths.clone(),
+        None,
+    );
+    let snap_vi =
+        SystemPermissionsSnapshot::baseline_for_profile(&state.profile, None, Language::Vi);
+    assert!(!snap_vi.entries.is_empty());
+    let mut mac_profile = state.profile.clone();
+    mac_profile.os = broomie_core::platform::OsKind::MacOs {
+        version: "15.0".to_string(),
+    };
+    let granted_snap = grant_single_permission(
+        &mac_profile,
+        &paths,
+        false,
+        PermissionId::TouchIdSudo,
+        None,
+        Language::En,
+    );
+    let guidance_en = granted_snap.last_action_note.as_deref().unwrap_or("");
+    assert!(guidance_en.contains("System & Settings -> Optimize"));
+    assert!(!guidance_en.contains("Tools -> Optimize"));
+
+    state.active_tab = TabId::Recovery;
+    state.recovery_subview = super::state::RecoverySubView::Vault;
+    let vault_hints = footer_hints_for_state(&state);
+    assert!(
+        vault_hints.iter().any(|(k, _)| *k == "[ / ]"),
+        "subview key hint should use '[ / ]'"
+    );
+    assert!(!vault_hints.iter().any(|(k, _)| *k == "[/]"));
+
+    // TUI-11: Dashboard footer selected bytes dynamically sums selected_item_ids
+    state.active_tab = TabId::Dashboard;
+    state.status_banner = None;
+    state.scan_summary = Some(ScanSummary {
+        profile: ScanProfile::Quick,
+        items: vec![
+            CleanItem {
+                id: "item-1".to_string(),
+                cleaner_id: "test.tui11".to_string(),
+                label: "One".to_string(),
+                category: CleanerCategory::System,
+                path: PathBuf::from("/tmp/1"),
+                allowed_root: None,
+                size_bytes: 1024,
+                file_count: 1,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: true,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
+                notes: None,
+            },
+            CleanItem {
+                id: "item-2".to_string(),
+                cleaner_id: "test.tui11".to_string(),
+                label: "Two".to_string(),
+                category: CleanerCategory::System,
+                path: PathBuf::from("/tmp/2"),
+                allowed_root: None,
+                size_bytes: 4096,
+                file_count: 1,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
+                notes: None,
+            },
+        ],
+        total_bytes: 5120,
+        selected_bytes: 1024, // intentionally stale
+        duration_ms: 1,
+    });
+    state.selected_item_ids.clear();
+    state.selected_item_ids.insert("item-2".to_string());
+    let badge = build_footer_right_span(&state, &palette).expect("selected badge");
+    let badge_text = badge.content.as_ref();
+    assert!(
+        badge_text.contains('1'),
+        "expected count 1, got {badge_text}"
+    );
+    assert!(
+        badge_text.contains("4K"),
+        "expected dynamic 4K instead of stale 1K, got {badge_text}"
+    );
+
+    // TUI-11: All 5 palette actions are reachable
+    let _ = state.apply_action(Action::OpenCommandPalette);
+    let palette_cmds = state.filtered_palette_commands();
+    for expected_act in [
+        Action::SetCleanerItemsSort(CleanupSortBy::Size),
+        Action::SetDomainSort(DomainSortBy::Size),
+        Action::SetOrphanSort(OrphanSortBy::Size),
+        Action::SelectAgentsSubView(AgentsSubView::UsageCost),
+        Action::RecoveryVaultRestore,
+    ] {
+        assert!(
+            palette_cmds.iter().any(|c| c.action == expected_act),
+            "missing palette command for {expected_act:?}"
+        );
+    }
 }

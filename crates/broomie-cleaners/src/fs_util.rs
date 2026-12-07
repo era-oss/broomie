@@ -1,14 +1,15 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, SystemTime};
 
 pub use broomie_platform::is_container_or_vm_storage_path;
 use broomie_platform::{
-    ProcessInfo, StandardPaths, collect_mount_points_under, is_read_only_filesystem,
+    ProcessInfo, StandardPaths, collect_mount_points_under, detect_cloud_provider_for_path,
+    is_cloud_placeholder, is_read_only_filesystem,
 };
-use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use jwalk::WalkDir;
 use tokio::runtime::RuntimeFlavor;
 use tokio_util::sync::CancellationToken;
@@ -33,10 +34,45 @@ pub(crate) fn serial_walk_dir(path: &Path) -> WalkDir {
         .skip_hidden(false)
 }
 
-/// Returns `true` if `path` exists as a non-symlink directory.
+/// Creates an adaptive `jwalk::WalkDir` that uses `RayonDefaultPool` when called outside Rayon
+/// and automatically falls back to `Serial` when already inside a Rayon worker thread to prevent
+/// thread-pool deadlocks.
+pub(crate) fn adaptive_walk_dir(path: &Path) -> WalkDir {
+    let parallelism = if rayon::current_thread_index().is_some() {
+        jwalk::Parallelism::Serial
+    } else {
+        jwalk::Parallelism::RayonDefaultPool {
+            busy_timeout: Duration::from_secs(2),
+        }
+    };
+    WalkDir::new(path)
+        .parallelism(parallelism)
+        .follow_links(false)
+        .skip_hidden(false)
+}
+
+/// Returns `true` if `meta` represents a symlink or (on Windows) a reparse point such as
+/// an NTFS directory junction or volume mount point.
+#[allow(clippy::needless_bool)]
+pub(crate) fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if `path` exists as a non-symlink, non-reparse-point directory.
 pub(crate) fn is_real_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
-        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+        .is_ok_and(|meta| !is_symlink_or_reparse_point(&meta) && meta.is_dir())
 }
 
 /// Returns `true` if `path` is a non-symlink file/directory strictly older than `min_age`
@@ -96,6 +132,21 @@ pub(crate) fn is_temp_entry_aged_at_least(
 
 /// Measures total apparent bytes and file count for `path` without following symlinks.
 pub fn measure_path(path: &Path, cancel: &CancellationToken) -> Result<(u64, u64), CleanerError> {
+    measure_path_with_progress(path, cancel, |_, _| {})
+}
+
+/// Measures total apparent bytes and file count for `path` without following symlinks,
+/// invoking `on_chunk(delta_files, delta_bytes)` incrementally as entries are traversed.
+pub fn measure_path_with_progress<F>(
+    path: &Path,
+    cancel: &CancellationToken,
+    mut on_chunk: F,
+) -> Result<(u64, u64), CleanerError>
+where
+    F: FnMut(u64, u64),
+{
+    const PROGRESS_BATCH_FILES: u64 = 64;
+
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return Ok((0, 0));
     };
@@ -105,13 +156,17 @@ pub fn measure_path(path: &Path, cancel: &CancellationToken) -> Result<(u64, u64
     }
 
     if !meta.is_dir() {
-        return Ok((meta.len(), 1));
+        let len = meta.len();
+        on_chunk(1, len);
+        return Ok((len, 1));
     }
 
     let mut total_bytes: u64 = 0;
     let mut file_count: u64 = 0;
+    let mut batch_files: u64 = 0;
+    let mut batch_bytes: u64 = 0;
 
-    for entry_res in serial_walk_dir(path) {
+    for entry_res in adaptive_walk_dir(path) {
         if cancel.is_cancelled() {
             return Err(CleanerError::Cancelled);
         }
@@ -140,10 +195,22 @@ pub fn measure_path(path: &Path, cancel: &CancellationToken) -> Result<(u64, u64
         let ft = entry.file_type();
         if ft.is_file() || ft.is_symlink() {
             file_count += 1;
+            batch_files += 1;
             if let Ok(m) = entry.metadata() {
-                total_bytes = total_bytes.saturating_add(m.len());
+                let len = m.len();
+                total_bytes = total_bytes.saturating_add(len);
+                batch_bytes = batch_bytes.saturating_add(len);
+            }
+            if batch_files >= PROGRESS_BATCH_FILES {
+                on_chunk(batch_files, batch_bytes);
+                batch_files = 0;
+                batch_bytes = 0;
             }
         }
+    }
+
+    if batch_files > 0 || batch_bytes > 0 {
+        on_chunk(batch_files, batch_bytes);
     }
 
     Ok((total_bytes, file_count))
@@ -184,7 +251,7 @@ pub(crate) fn measure_path_hardlink_stats(
     #[cfg(unix)]
     let mut seen_inodes: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
 
-    for entry_res in serial_walk_dir(path) {
+    for entry_res in adaptive_walk_dir(path) {
         if cancel.is_cancelled() {
             return Err(CleanerError::Cancelled);
         }
@@ -264,7 +331,7 @@ fn is_allowed_step_non_symlink(path: &Path) -> bool {
     if meta.file_type().is_symlink() && matches!(path.to_str(), Some("/tmp" | "/var" | "/etc")) {
         return true;
     }
-    !meta.file_type().is_symlink()
+    !is_symlink_or_reparse_point(&meta)
 }
 
 fn path_has_no_symlinks(path: &Path) -> bool {
@@ -295,7 +362,7 @@ fn path_has_no_symlinks(path: &Path) -> bool {
             }
         }
     }
-    std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink())
+    std::fs::symlink_metadata(path).is_ok_and(|m| !is_symlink_or_reparse_point(&m))
 }
 
 /// Expands an already-template-expanded path that may contain glob wildcards (`*`, `?`, `[...]`).
@@ -309,13 +376,21 @@ pub fn expand_glob_path_with_cancel(
     expanded: &Path,
     cancel: &CancellationToken,
 ) -> Result<Vec<PathBuf>, CleanerError> {
+    expand_glob_path_with_cancel_and_cache(expanded, cancel, None)
+}
+
+pub(crate) fn expand_glob_path_with_cancel_and_cache(
+    expanded: &Path,
+    cancel: &CancellationToken,
+    segment_cache: Option<&HashMap<String, GlobMatcher>>,
+) -> Result<Vec<PathBuf>, CleanerError> {
     if cancel.is_cancelled() {
         return Err(CleanerError::Cancelled);
     }
 
     let text = expanded.to_string_lossy();
     let glob_check_text = strip_windows_verbatim_prefix(&text);
-    if !has_glob_meta(glob_check_text) {
+    if !has_glob_meta(glob_check_text.as_ref()) {
         return if path_has_no_symlinks(expanded) {
             Ok(vec![expanded.to_path_buf()])
         } else {
@@ -370,8 +445,17 @@ pub fn expand_glob_path_with_cancel(
                     roots.push(PathBuf::from("."));
                 }
                 let seg_str = seg.to_string_lossy();
-                if has_glob_meta(&seg_str) {
-                    let matcher = Glob::new(&seg_str)?.compile_matcher();
+                let clean_seg = strip_windows_verbatim_prefix(&seg_str);
+                if has_glob_meta(clean_seg.as_ref()) {
+                    let owned_matcher;
+                    let matcher = if let Some(cached) =
+                        segment_cache.and_then(|c| c.get(clean_seg.as_ref()))
+                    {
+                        cached
+                    } else {
+                        owned_matcher = Glob::new(clean_seg.as_ref())?.compile_matcher();
+                        &owned_matcher
+                    };
                     let mut next_roots = Vec::new();
                     for root in roots {
                         if !is_allowed_step_non_symlink(&root) {
@@ -383,7 +467,7 @@ pub fn expand_glob_path_with_cancel(
                         for entry in entries.flatten() {
                             let entry_path = entry.path();
                             if !std::fs::symlink_metadata(&entry_path)
-                                .is_ok_and(|m| !m.file_type().is_symlink())
+                                .is_ok_and(|m| !is_symlink_or_reparse_point(&m))
                             {
                                 continue;
                             }
@@ -413,7 +497,7 @@ pub fn expand_glob_path_with_cancel(
 
     let unique: BTreeSet<PathBuf> = roots
         .into_iter()
-        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink()))
+        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| !is_symlink_or_reparse_point(&m)))
         .collect();
     Ok(unique.into_iter().collect())
 }
@@ -425,22 +509,33 @@ fn expand_recursive_glob(
     let mut prefix = PathBuf::new();
     for comp in expanded.components() {
         match comp {
-            Component::Normal(seg) if has_glob_meta(&seg.to_string_lossy()) => break,
+            Component::Normal(seg)
+                if has_glob_meta(
+                    strip_windows_verbatim_prefix(&seg.to_string_lossy()).as_ref(),
+                ) =>
+            {
+                break;
+            }
             other => prefix.push(other.as_os_str()),
         }
     }
     if prefix.as_os_str().is_empty() {
         prefix.push(".");
     }
-    if !path_has_no_symlinks(&prefix) || !std::fs::metadata(&prefix).is_ok_and(|m| m.is_dir()) {
+    if !path_has_no_symlinks(&prefix)
+        || !std::fs::symlink_metadata(&prefix)
+            .is_ok_and(|m| !is_symlink_or_reparse_point(&m) && m.is_dir())
+    {
         return Ok(Vec::new());
     }
 
-    let normalized = expanded.to_string_lossy().replace('\\', "/");
+    let raw_text = expanded.to_string_lossy();
+    let stripped_text = strip_windows_verbatim_prefix(&raw_text);
+    let normalized = stripped_text.replace('\\', "/");
     let matcher = Glob::new(&normalized)?.compile_matcher();
     let mut results = BTreeSet::new();
 
-    for entry_res in serial_walk_dir(&prefix) {
+    for entry_res in adaptive_walk_dir(&prefix) {
         if cancel.is_cancelled() {
             return Err(CleanerError::Cancelled);
         }
@@ -470,7 +565,14 @@ fn expand_recursive_glob(
             continue;
         }
         let p = entry.path();
-        let p_norm = p.to_string_lossy().replace('\\', "/");
+        if entry
+            .metadata()
+            .is_ok_and(|m| is_symlink_or_reparse_point(&m))
+        {
+            continue;
+        }
+        let p_lossy = p.to_string_lossy();
+        let p_norm = strip_windows_verbatim_prefix(&p_lossy).replace('\\', "/");
         if matcher.is_match(p_norm.as_str()) {
             results.insert(p);
         }
@@ -479,10 +581,30 @@ fn expand_recursive_glob(
     Ok(results.into_iter().collect())
 }
 
-fn strip_windows_verbatim_prefix(s: &str) -> &str {
-    s.strip_prefix(r"\\?\")
+pub(crate) fn strip_windows_verbatim_prefix(s: &str) -> Cow<'_, str> {
+    if let Some(rest) = s
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| s.strip_prefix(r"\\?\unc\"))
+        .or_else(|| s.strip_prefix(r"\\.\UNC\"))
+        .or_else(|| s.strip_prefix(r"\\.\unc\"))
+    {
+        return Cow::Owned(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s
+        .strip_prefix("//?/UNC/")
+        .or_else(|| s.strip_prefix("//?/unc/"))
+        .or_else(|| s.strip_prefix("//./UNC/"))
+        .or_else(|| s.strip_prefix("//./unc/"))
+    {
+        return Cow::Owned(format!("//{rest}"));
+    }
+    let stripped = s
+        .strip_prefix(r"\\?\")
         .or_else(|| s.strip_prefix(r"\\.\"))
-        .unwrap_or(s)
+        .or_else(|| s.strip_prefix("//?/"))
+        .or_else(|| s.strip_prefix("//./"))
+        .unwrap_or(s);
+    Cow::Borrowed(stripped)
 }
 
 pub fn has_glob_meta(s: &str) -> bool {
@@ -494,10 +616,83 @@ pub fn is_program_in_path(program: &str) -> bool {
     broomie_platform::find_executable_in_enriched_path(program).is_some()
 }
 
+/// Scoped exceptions to [`is_protected_cleaner_target`] governed by a single source of truth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProtectedTargetException {
+    None,
+    ClaudeStaleTranscript,
+    ClaudeUnreferencedPluginCache,
+    AntigravityCliScratch,
+    DevinCliOldVersion,
+}
+
+fn normalized_lower_segments(path: &Path) -> Vec<String> {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase()
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+pub(crate) fn is_claude_stale_transcript_path(path: &Path) -> bool {
+    let segs = normalized_lower_segments(path);
+    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    seg_refs
+        .windows(4)
+        .any(|w| w[0] == ".claude" && w[1] == "projects" && !w[2].is_empty())
+        && seg_refs.last().is_some_and(|s| s.ends_with(".jsonl"))
+}
+
+pub(crate) fn is_claude_unreferenced_plugin_cache_path(path: &Path) -> bool {
+    let segs = normalized_lower_segments(path);
+    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    // Must strictly be a descendant inside `.claude/plugins/cache/<entry>` (not `cache` itself)
+    seg_refs
+        .windows(4)
+        .any(|w| w[0] == ".claude" && w[1] == "plugins" && w[2] == "cache" && !w[3].is_empty())
+}
+
+pub(crate) fn is_antigravity_cli_scratch_path(path: &Path) -> bool {
+    let segs = normalized_lower_segments(path);
+    let len = segs.len();
+    // Must strictly end with `.gemini/antigravity-cli/brain/<conv_id>/scratch`.
+    len >= 5
+        && segs[len - 5] == ".gemini"
+        && segs[len - 4] == "antigravity-cli"
+        && segs[len - 3] == "brain"
+        && !segs[len - 2].is_empty()
+        && segs[len - 1] == "scratch"
+}
+
+pub(crate) fn is_devin_cli_old_version_path(path: &Path) -> bool {
+    let segs = normalized_lower_segments(path);
+    let len = segs.len();
+    // Must strictly end with `devin/cli/_versions/<version_dir>` (never `sessions.db`).
+    len >= 4
+        && segs[len - 4] == "devin"
+        && segs[len - 3] == "cli"
+        && segs[len - 2] == "_versions"
+        && !segs[len - 1].is_empty()
+        && segs[len - 1] != "current"
+        && !segs[len - 1].starts_with('_')
+        && !segs[len - 1].starts_with('.')
+}
+
 /// Returns `true` if `path` falls inside a high-risk protected path that cleaners must never
 /// target (Yarn Berry, Jupyter runtime, Homebrew api/bootsnap, AI session/memory/plugin state,
 /// browser MV3 Extension Settings / Service Worker ScriptCache & Database, or EDR/MDM caches).
 pub fn is_protected_cleaner_target(path: &Path) -> bool {
+    is_protected_cleaner_target_with_exception(path, ProtectedTargetException::None)
+}
+
+/// Unified protected-target predicate shared across `RuleCleaner`, `AgentStorageCleaner`, and
+/// specialized cleaner modules, enforcing the 4 verified-stale exceptions from one source of truth.
+pub(crate) fn is_protected_cleaner_target_with_exception(
+    path: &Path,
+    exception: ProtectedTargetException,
+) -> bool {
     if is_container_or_vm_storage_path(path, None) {
         return true;
     }
@@ -510,6 +705,15 @@ pub fn is_protected_cleaner_target(path: &Path) -> bool {
     if segs.is_empty() {
         return false;
     }
+
+    let allow_claude_projects = exception == ProtectedTargetException::ClaudeStaleTranscript
+        && is_claude_stale_transcript_path(path);
+    let allow_claude_plugins = exception == ProtectedTargetException::ClaudeUnreferencedPluginCache
+        && is_claude_unreferenced_plugin_cache_path(path);
+    let allow_agy_scratch = exception == ProtectedTargetException::AntigravityCliScratch
+        && is_antigravity_cli_scratch_path(path);
+    let allow_devin_old_ver = exception == ProtectedTargetException::DevinCliOldVersion
+        && is_devin_cli_old_version_path(path);
 
     const PROTECTED_CHAINS: &[&[&str]] = &[
         &[".yarn", "berry"],
@@ -552,10 +756,16 @@ pub fn is_protected_cleaner_target(path: &Path) -> bool {
         &["service worker", "database"],
     ];
 
-    if PROTECTED_CHAINS
-        .iter()
-        .any(|chain| has_segment_chain(&segs, chain))
-    {
+    if PROTECTED_CHAINS.iter().any(|chain| {
+        if (*chain == [".claude", "projects"] && allow_claude_projects)
+            || (*chain == [".claude", "plugins"] && allow_claude_plugins)
+            || (*chain == [".gemini", "antigravity-cli"] && allow_agy_scratch)
+            || (*chain == ["devin", "cli"] && allow_devin_old_ver)
+        {
+            return false;
+        }
+        has_segment_chain(&segs, chain)
+    }) {
         return true;
     }
 
@@ -603,11 +813,12 @@ const NON_SECRET_ENV_TEMPLATE_SUFFIXES: &[&str] = &[
 ];
 
 /// Returns `true` if a single path component names a protected credential directory/file
-/// (`.ssh`, `.gnupg`, `.aws`), which is never exempted anywhere including inside build caches.
+/// (`.ssh`, `.gnupg`, `.aws`, `.kube`), which is never exempted anywhere including inside build caches.
 pub fn is_protected_credential_component_name(s: &str) -> bool {
     s.eq_ignore_ascii_case(".ssh")
         || s.eq_ignore_ascii_case(".gnupg")
         || s.eq_ignore_ascii_case(".aws")
+        || s.eq_ignore_ascii_case(".kube")
 }
 
 /// Returns `true` if a single path component names a potentially secret environment file
@@ -1446,8 +1657,38 @@ pub(crate) struct ProtectedScanContext {
     prefix_protected: Vec<PathBuf>,
     win_prefix_protected: Vec<String>,
     ephemeral_cache_roots: Vec<PathBuf>,
+    ephemeral_root_segments: Vec<Vec<String>>,
+    home_prefix_segments: Vec<Vec<String>>,
     home_norm_lower: Option<String>,
     canon_home_norm_lower: Option<String>,
+}
+
+const MAX_PROTECTED_SCAN_CONTEXT_CACHE: usize = 32;
+
+static PROTECTED_SCAN_CONTEXT_CACHE: OnceLock<RwLock<HashMap<PathBuf, Arc<ProtectedScanContext>>>> =
+    OnceLock::new();
+
+/// Returns a shared, per-`paths.home` cached [`ProtectedScanContext`] so cleaner modules (such as
+/// `dev/python.rs` calling `scan_dev_targets` 8 times) do not repeatedly `canonicalize()` roots.
+pub(crate) fn shared_protected_scan_context(paths: &StandardPaths) -> Arc<ProtectedScanContext> {
+    let cache = PROTECTED_SCAN_CONTEXT_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(read_guard) = cache.read()
+        && let Some(hit) = read_guard.get(&paths.home)
+    {
+        return Arc::clone(hit);
+    }
+
+    let built = Arc::new(ProtectedScanContext::for_paths(paths));
+    if let Ok(mut write_guard) = cache.write() {
+        if let Some(hit) = write_guard.get(&paths.home) {
+            return Arc::clone(hit);
+        }
+        if write_guard.len() >= MAX_PROTECTED_SCAN_CONTEXT_CACHE {
+            write_guard.clear();
+        }
+        write_guard.insert(paths.home.clone(), Arc::clone(&built));
+    }
+    built
 }
 
 impl ProtectedScanContext {
@@ -1490,6 +1731,21 @@ impl ProtectedScanContext {
 
         let mut home_norm_lower = None;
         let mut canon_home_norm_lower = None;
+        let strip_win = cfg!(windows);
+        let mut ephemeral_root_segments = Vec::new();
+        for root in &ephemeral_cache_roots {
+            let segs = normal_path_segments(root, strip_win);
+            if !segs.is_empty() && !ephemeral_root_segments.contains(&segs) {
+                ephemeral_root_segments.push(segs);
+            }
+            if let Ok(canon) = std::fs::canonicalize(root) {
+                let canon_segs = normal_path_segments(&canon, strip_win);
+                if !canon_segs.is_empty() && !ephemeral_root_segments.contains(&canon_segs) {
+                    ephemeral_root_segments.push(canon_segs);
+                }
+            }
+        }
+        let mut home_prefix_segments = Vec::new();
         if let Some(home_raw) = home {
             let home_norm = normalize_lexical_path(home_raw);
             let h_lower = normalize_slashes_lower(&home_norm);
@@ -1499,6 +1755,16 @@ impl ProtectedScanContext {
                 .map(|p| normalize_slashes_lower(p))
                 .filter(|s| s != &h_lower);
             home_norm_lower = Some(h_lower);
+            let home_segs = normal_path_segments(&home_norm, strip_win);
+            if !home_segs.is_empty() {
+                home_prefix_segments.push(home_segs);
+            }
+            if let Some(ref ch) = canon_home {
+                let canon_segs = normal_path_segments(ch, strip_win);
+                if !canon_segs.is_empty() && !home_prefix_segments.contains(&canon_segs) {
+                    home_prefix_segments.push(canon_segs);
+                }
+            }
             if !exact_protected.contains(&home_norm) {
                 exact_protected.push(home_norm.clone());
             }
@@ -1507,7 +1773,7 @@ impl ProtectedScanContext {
             {
                 exact_protected.push(ch.clone());
             }
-            for cred in [".ssh", ".gnupg", ".aws"] {
+            for cred in [".ssh", ".gnupg", ".aws", ".kube"] {
                 let p = home_norm.join(cred);
                 if !prefix_protected.contains(&p) {
                     prefix_protected.push(p.clone());
@@ -1551,9 +1817,125 @@ impl ProtectedScanContext {
             prefix_protected,
             win_prefix_protected,
             ephemeral_cache_roots,
+            ephemeral_root_segments,
+            home_prefix_segments,
             home_norm_lower,
             canon_home_norm_lower,
         }
+    }
+
+    fn base_prefix_len(&self, segments: &[String]) -> usize {
+        longest_matching_prefix_len(segments, &self.ephemeral_root_segments)
+            .into_iter()
+            .chain(longest_matching_prefix_len(
+                segments,
+                &self.home_prefix_segments,
+            ))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn is_ephemeral_git_cache_root(&self, root: &Path) -> bool {
+        let strip_win = cfg!(windows);
+        let lex = normalize_lexical_path(root);
+        let canon = std::fs::canonicalize(root).ok();
+        for cand in [Some(&lex), canon.as_ref()].into_iter().flatten() {
+            let segs = normal_path_segments(cand, strip_win);
+            if let Some(eph_len) = longest_matching_prefix_len(&segs, &self.ephemeral_root_segments)
+            {
+                if segs.len() > eph_len {
+                    return true;
+                }
+            } else if let Some(home_len) =
+                longest_matching_prefix_len(&segs, &self.home_prefix_segments)
+            {
+                let suffix = &segs[home_len..];
+                if !suffix.is_empty() && is_ephemeral_git_cache_root_segments(suffix, &[]) {
+                    return true;
+                }
+            } else if is_ephemeral_git_cache_root_segments(&segs, &self.ephemeral_cache_roots) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_ephemeral_env_build_cache_root(&self, root: &Path) -> bool {
+        let strip_win = cfg!(windows);
+        let lex = normalize_lexical_path(root);
+        let canon = std::fs::canonicalize(root).ok();
+        for cand in [Some(&lex), canon.as_ref()].into_iter().flatten() {
+            let segs = normal_path_segments(cand, strip_win);
+            if let Some(eph_len) = longest_matching_prefix_len(&segs, &self.ephemeral_root_segments)
+            {
+                if segs.len() > eph_len {
+                    let suffix = &segs[eph_len..];
+                    if suffix[0].eq_ignore_ascii_case("nx")
+                        || is_ephemeral_env_build_cache_root_segments(suffix, &[])
+                    {
+                        return true;
+                    }
+                }
+            } else if let Some(home_len) =
+                longest_matching_prefix_len(&segs, &self.home_prefix_segments)
+            {
+                let suffix = &segs[home_len..];
+                if !suffix.is_empty() && is_ephemeral_env_build_cache_root_segments(suffix, &[]) {
+                    return true;
+                }
+            } else if is_ephemeral_env_build_cache_root_segments(&segs, &self.ephemeral_cache_roots)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_ephemeral_cache_git_path(&self, path: &Path) -> bool {
+        let segments = normal_path_segments(path, cfg!(windows));
+        let base_idx = self.base_prefix_len(&segments);
+        let mut saw_git = false;
+        for (idx, seg) in segments.iter().enumerate() {
+            if seg.eq_ignore_ascii_case(".git") {
+                saw_git = true;
+                if idx < base_idx
+                    || (!is_ephemeral_cache_git_at(&segments[base_idx..], idx - base_idx)
+                        && !is_ephemeral_cache_git_under_roots(
+                            &segments,
+                            idx,
+                            &self.ephemeral_cache_roots,
+                        ))
+                {
+                    return false;
+                }
+            }
+        }
+        saw_git
+    }
+
+    fn is_ephemeral_build_cache_env_path(&self, path: &Path) -> bool {
+        let segments = normal_path_segments(path, cfg!(windows));
+        let base_idx = self.base_prefix_len(&segments);
+        let mut saw_env = false;
+        for (idx, seg) in segments.iter().enumerate() {
+            if is_protected_credential_component_name(seg) {
+                return false;
+            }
+            if is_protected_env_component_name(seg) {
+                saw_env = true;
+                if idx < base_idx
+                    || (!is_ephemeral_build_cache_env_at(&segments[base_idx..], idx - base_idx)
+                        && !is_ephemeral_build_cache_env_under_roots(
+                            &segments,
+                            idx,
+                            &self.ephemeral_cache_roots,
+                        ))
+                {
+                    return false;
+                }
+            }
+        }
+        saw_env
     }
 
     fn matches_windows_or_case_insensitive_roots(&self, slash_norm: &str) -> bool {
@@ -1585,7 +1967,7 @@ impl ProtectedScanContext {
                 if slash_norm == home_lower {
                     return true;
                 }
-                for cred in [".ssh", ".gnupg", ".aws"] {
+                for cred in [".ssh", ".gnupg", ".aws", ".kube"] {
                     let cred_prefix = format!("{}/{cred}", home_lower.trim_end_matches('/'));
                     if slash_norm == cred_prefix
                         || slash_norm
@@ -1626,10 +2008,32 @@ impl ProtectedScanContext {
             .any(|prefix| path == prefix || path.starts_with(prefix))
     }
 
-    fn is_protected_resolved_path(&self, path: &Path) -> bool {
+    pub(crate) fn is_protected_resolved_path(&self, path: &Path) -> bool {
+        self.is_protected_resolved_path_with_exemptions(path, false, false)
+    }
+
+    fn is_protected_resolved_path_with_exemptions(
+        &self,
+        path: &Path,
+        allow_ephemeral_git: bool,
+        allow_ephemeral_env: bool,
+    ) -> bool {
         if path.as_os_str().is_empty() {
             return true;
         }
+        let has_disallowed_segment = |candidate: &Path| {
+            normal_path_segments(candidate, cfg!(windows))
+                .iter()
+                .any(|seg| {
+                    is_protected_credential_component_name(seg)
+                        || (seg.eq_ignore_ascii_case(".git")
+                            && (!allow_ephemeral_git
+                                || !self.is_ephemeral_cache_git_path(candidate)))
+                        || (is_protected_env_component_name(seg)
+                            && (!allow_ephemeral_env
+                                || !self.is_ephemeral_build_cache_env_path(candidate)))
+                })
+        };
         let slash_norm = normalize_slashes_lower(path);
         if self.matches_windows_or_case_insensitive_roots(&slash_norm) {
             return true;
@@ -1637,10 +2041,7 @@ impl ProtectedScanContext {
         let lex = normalize_lexical_path(path);
         if self.matches_protected_roots(&lex)
             || is_protected_cleaner_target(&lex)
-            || normal_path_segments(&lex, cfg!(windows)).iter().any(|seg| {
-                seg.eq_ignore_ascii_case(".git")
-                    || is_protected_credential_or_env_component_name(seg)
-            })
+            || has_disallowed_segment(&lex)
         {
             return true;
         }
@@ -1649,12 +2050,7 @@ impl ProtectedScanContext {
             if self.matches_windows_or_case_insensitive_roots(&canon_slash)
                 || self.matches_protected_roots(&canon)
                 || is_protected_cleaner_target(&canon)
-                || normal_path_segments(&canon, cfg!(windows))
-                    .iter()
-                    .any(|seg| {
-                        seg.eq_ignore_ascii_case(".git")
-                            || is_protected_credential_or_env_component_name(seg)
-                    })
+                || has_disallowed_segment(&canon)
             {
                 return true;
             }
@@ -1726,6 +2122,22 @@ pub(crate) fn measure_dir_if_safe_for_clean(
     ctx: &ProtectedScanContext,
     cancel: &CancellationToken,
 ) -> Result<Option<(u64, u64)>, CleanerError> {
+    measure_dir_if_safe_for_clean_with_progress(path, ctx, cancel, |_, _| {})
+}
+
+/// Streaming variant of [`measure_dir_if_safe_for_clean`] invoking `on_chunk(delta_files, delta_bytes)`
+/// periodically during directory traversal.
+pub(crate) fn measure_dir_if_safe_for_clean_with_progress<F>(
+    path: &Path,
+    ctx: &ProtectedScanContext,
+    cancel: &CancellationToken,
+    mut on_chunk: F,
+) -> Result<Option<(u64, u64)>, CleanerError>
+where
+    F: FnMut(u64, u64),
+{
+    const PROGRESS_BATCH_FILES: u64 = 64;
+
     if cancel.is_cancelled() {
         return Err(CleanerError::Cancelled);
     }
@@ -1733,8 +2145,9 @@ pub(crate) fn measure_dir_if_safe_for_clean(
         return Ok(None);
     };
     let root_ft = meta.file_type();
-    if root_ft.is_symlink()
+    if is_symlink_or_reparse_point(&meta)
         || is_protected_cleaner_target(path)
+        || ctx.is_protected_resolved_path(path)
         || is_container_or_vm_storage_path(path, ctx.home_dir.as_deref())
         || is_read_only_filesystem(path)
     {
@@ -1757,7 +2170,9 @@ pub(crate) fn measure_dir_if_safe_for_clean(
         return Ok(None);
     }
     if !meta.is_dir() {
-        return Ok(Some((meta.len(), 1)));
+        let len = meta.len();
+        on_chunk(1, len);
+        return Ok(Some((len, 1)));
     }
 
     #[cfg(unix)]
@@ -1766,13 +2181,15 @@ pub(crate) fn measure_dir_if_safe_for_clean(
         meta.dev()
     };
     let child_mounts = collect_mount_points_under(path);
-    let allow_root_git = is_ephemeral_git_cache_root(path, &ctx.ephemeral_cache_roots);
-    let allow_root_env = is_ephemeral_env_build_cache_root(path, &ctx.ephemeral_cache_roots);
+    let allow_root_git = ctx.is_ephemeral_git_cache_root(path);
+    let allow_root_env = ctx.is_ephemeral_env_build_cache_root(path);
 
     let mut total_bytes: u64 = 0;
     let mut file_count: u64 = 0;
+    let mut batch_files: u64 = 0;
+    let mut batch_bytes: u64 = 0;
 
-    for entry_res in serial_walk_dir(path) {
+    for entry_res in adaptive_walk_dir(path) {
         if cancel.is_cancelled() {
             return Err(CleanerError::Cancelled);
         }
@@ -1793,15 +2210,37 @@ pub(crate) fn measure_dir_if_safe_for_clean(
                 tracing::debug!(
                     path = %path.display(),
                     error = %err,
-                    "skipping unreadable entry during safe directory measurement"
+                    "failing closed on unreadable entry during safe directory measurement"
                 );
-                continue;
+                return Ok(None);
             }
         };
+        if let Some(child_err) = entry.read_children.as_ref().and_then(|rc| rc.error()) {
+            if child_err.is_busy() {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %child_err,
+                    "jwalk busy timeout reading subdirectory during safe directory measurement"
+                );
+                return Err(CleanerError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    child_err.to_string(),
+                )));
+            }
+            tracing::debug!(
+                path = %entry.path().display(),
+                error = %child_err,
+                "failing closed on unreadable subdirectory during safe directory measurement"
+            );
+            return Ok(None);
+        }
         if entry.depth() == 0 {
             continue;
         }
         let ft = entry.file_type();
+        let entry_meta = entry.metadata().ok();
+        let entry_is_reparse =
+            entry_meta.as_ref().is_some_and(is_symlink_or_reparse_point) || ft.is_symlink();
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileTypeExt;
@@ -1822,37 +2261,43 @@ pub(crate) fn measure_dir_if_safe_for_clean(
         }
         if is_protected_env_component_name(name)
             && (!allow_root_env
-                || ft.is_symlink()
-                || !is_ephemeral_build_cache_env_path_with_roots(
-                    &entry_path,
-                    &ctx.ephemeral_cache_roots,
-                ))
+                || entry_is_reparse
+                || !ctx.is_ephemeral_build_cache_env_path(&entry_path))
         {
             return Ok(None);
         }
         if ft.is_dir() {
-            if child_mounts.contains(&entry_path) {
+            if entry_is_reparse || child_mounts.contains(&entry_path) {
                 return Ok(None);
             }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                let Ok(dir_meta) = entry.metadata() else {
+                let Some(ref dir_meta) = entry_meta else {
                     return Ok(None);
                 };
-                if dir_meta.file_type().is_symlink() || dir_meta.dev() != root_dev {
+                if dir_meta.dev() != root_dev {
                     return Ok(None);
                 }
+            }
+            #[cfg(not(unix))]
+            if entry_meta.is_none() {
+                return Ok(None);
             }
         }
         if name.eq_ignore_ascii_case(".git")
             && (!allow_root_git
-                || ft.is_symlink()
-                || !is_ephemeral_cache_git_path_with_roots(&entry_path, &ctx.ephemeral_cache_roots))
+                || entry_is_reparse
+                || !ctx.is_ephemeral_cache_git_path(&entry_path))
         {
             return Ok(None);
         }
         if is_protected_cleaner_target(&entry_path)
+            || ctx.is_protected_resolved_path_with_exemptions(
+                &entry_path,
+                allow_root_git && !entry_is_reparse,
+                allow_root_env && !entry_is_reparse,
+            )
             || is_container_or_vm_storage_path(&entry_path, ctx.home_dir.as_deref())
         {
             return Ok(None);
@@ -1861,15 +2306,703 @@ pub(crate) fn measure_dir_if_safe_for_clean(
             return Ok(None);
         }
 
-        if ft.is_file() || ft.is_symlink() {
+        if ft.is_file() || entry_is_reparse {
             file_count += 1;
-            if let Ok(m) = entry.metadata() {
-                total_bytes = total_bytes.saturating_add(m.len());
+            batch_files += 1;
+            if let Some(m) = entry_meta {
+                let len = m.len();
+                total_bytes = total_bytes.saturating_add(len);
+                batch_bytes = batch_bytes.saturating_add(len);
+            }
+            if batch_files >= PROGRESS_BATCH_FILES {
+                on_chunk(batch_files, batch_bytes);
+                batch_files = 0;
+                batch_bytes = 0;
             }
         }
     }
 
+    if batch_files > 0 || batch_bytes > 0 {
+        on_chunk(batch_files, batch_bytes);
+    }
+
     Ok(Some((total_bytes, file_count)))
+}
+
+/// Loads the Mole-compatible plain-text whitelist from `paths.config_dir.join("whitelist")`
+/// (strictly resolved via [`StandardPaths`], never hardcoded `$HOME`).
+///
+/// One path or glob pattern per line; blank lines and `#` comments are ignored. Symlinked or
+/// oversized (> 1 MiB) whitelist files are skipped safely.
+#[must_use]
+pub fn load_plain_whitelist_file(paths: &StandardPaths) -> Vec<String> {
+    let whitelist_path = paths.config_dir.join("whitelist");
+    let Ok(meta) = std::fs::symlink_metadata(&whitelist_path) else {
+        return Vec::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 1024 * 1024 {
+        return Vec::new();
+    }
+    let Ok(raw) = std::fs::read_to_string(&whitelist_path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let resolved = if trimmed.starts_with("~/")
+            || trimmed == "~"
+            || trimmed.starts_with("$HOME")
+            || trimmed.starts_with("${HOME}")
+            || trimmed.starts_with("$XDG_")
+            || trimmed.starts_with("${XDG_")
+            || trimmed.starts_with("%USERPROFILE%")
+            || trimmed.starts_with("%LOCALAPPDATA%")
+            || trimmed.starts_with("%APPDATA%")
+            || trimmed.starts_with("%TEMP%")
+        {
+            paths
+                .expand_template(trimmed)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| trimmed.to_string())
+        } else {
+            trimmed.to_string()
+        };
+        if !resolved.is_empty() && !out.contains(&resolved) {
+            out.push(resolved);
+        }
+    }
+    out
+}
+
+/// Merges `base_excludes` with entries loaded from [`load_plain_whitelist_file`], preserving order
+/// without duplicates.
+#[must_use]
+pub fn merge_whitelist_excludes(paths: &StandardPaths, base_excludes: &[String]) -> Vec<String> {
+    let whitelist = load_plain_whitelist_file(paths);
+    if whitelist.is_empty() {
+        return base_excludes.to_vec();
+    }
+    let mut merged = base_excludes.to_vec();
+    for entry in whitelist {
+        if !merged.contains(&entry) {
+            merged.push(entry);
+        }
+    }
+    merged
+}
+
+/// Parses `WorkingDirectory=` entries from a systemd `.service` unit file.
+#[must_use]
+pub fn parse_systemd_service_working_dirs(unit_content: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for raw_line in unit_content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("WorkingDirectory") {
+            continue;
+        }
+        let mut cleaned = val.trim();
+        if let Some(rest) = cleaned.strip_prefix('-') {
+            cleaned = rest.trim();
+        }
+        if (cleaned.starts_with('"') && cleaned.ends_with('"') && cleaned.len() >= 2)
+            || (cleaned.starts_with('\'') && cleaned.ends_with('\'') && cleaned.len() >= 2)
+        {
+            cleaned = &cleaned[1..cleaned.len() - 1];
+        }
+        if cleaned.is_empty() || cleaned == "~" {
+            continue;
+        }
+        let p = PathBuf::from(cleaned);
+        if p.is_absolute() && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Parses `<key>WorkingDirectory</key>` (and non-system `<key>ProgramArguments</key>` project paths)
+/// from a macOS LaunchAgent `.plist` file.
+#[must_use]
+pub fn parse_launchd_working_dirs(plist_content: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut rest = plist_content;
+    let mut expect_working_dir = false;
+    let mut in_prog_args = false;
+
+    while let Some(lt) = rest.find('<') {
+        rest = &rest[lt + 1..];
+        let Some(gt) = rest.find('>') else {
+            break;
+        };
+        let tag = rest[..gt].trim();
+        rest = &rest[gt + 1..];
+
+        if tag.eq_ignore_ascii_case("key") {
+            if let Some(end) = rest.find("</key>") {
+                let key_name = rest[..end].trim();
+                expect_working_dir = key_name == "WorkingDirectory";
+                in_prog_args = key_name == "ProgramArguments";
+                rest = &rest[end + 6..];
+            }
+        } else if tag.eq_ignore_ascii_case("string") {
+            if let Some(end) = rest.find("</string>") {
+                let val = rest[..end].trim();
+                rest = &rest[end + 9..];
+                if expect_working_dir {
+                    let p = PathBuf::from(val);
+                    if p.is_absolute() && !out.contains(&p) {
+                        out.push(p);
+                    }
+                    expect_working_dir = false;
+                } else if in_prog_args {
+                    let p = PathBuf::from(val);
+                    if p.is_absolute() && !is_launchd_system_bin_path(&p) && !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
+            }
+        } else if tag.eq_ignore_ascii_case("/array") {
+            in_prog_args = false;
+        } else if !tag.starts_with('/')
+            && !tag.starts_with('?')
+            && !tag.starts_with('!')
+            && tag != "array"
+        {
+            expect_working_dir = false;
+        }
+    }
+
+    out
+}
+
+fn is_launchd_system_bin_path(path: &Path) -> bool {
+    let norm = path.to_string_lossy().replace('\\', "/");
+    norm.starts_with("/bin/")
+        || norm.starts_with("/sbin/")
+        || norm.starts_with("/usr/bin/")
+        || norm.starts_with("/usr/sbin/")
+        || norm.starts_with("/usr/libexec/")
+        || norm.starts_with("/System/")
+        || norm.starts_with("/opt/homebrew/bin/")
+        || norm.starts_with("/usr/local/bin/")
+}
+
+/// Reads a regular file (bounded to `max_bytes`) safely without reading devices/FIFOs.
+pub(crate) fn read_bounded_file_bytes(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    file.take(max_bytes as u64 + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
+/// Reads an XML or Apple binary (`bplist00`) property list file into an XML plist string.
+pub(crate) fn read_plist_as_xml_text(path: &Path, max_bytes: usize) -> Option<String> {
+    let bytes = read_bounded_file_bytes(path, max_bytes)?;
+    if bytes.starts_with(b"bplist00") {
+        decode_bplist00_to_xml(&bytes)
+    } else {
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+/// Decodes an Apple `bplist00` binary property list buffer into an XML plist string.
+pub(crate) fn decode_bplist00_to_xml(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 40 || !bytes.starts_with(b"bplist00") {
+        return None;
+    }
+    let trailer_start = bytes.len() - 32;
+    let trailer = &bytes[trailer_start..];
+    let offset_int_size = usize::from(trailer[6]);
+    let object_ref_size = usize::from(trailer[7]);
+    if !matches!(offset_int_size, 1 | 2 | 4 | 8) || !matches!(object_ref_size, 1 | 2 | 4 | 8) {
+        return None;
+    }
+    let num_objects = u64::from_be_bytes(trailer[8..16].try_into().ok()?);
+    let top_object = u64::from_be_bytes(trailer[16..24].try_into().ok()?);
+    let offset_table_offset = u64::from_be_bytes(trailer[24..32].try_into().ok()?);
+    if num_objects == 0 || num_objects > 65_536 || top_object >= num_objects {
+        return None;
+    }
+    let table_bytes = usize::try_from(num_objects)
+        .ok()?
+        .checked_mul(offset_int_size)?;
+    let offset_table_start = usize::try_from(offset_table_offset).ok()?;
+    if offset_table_start < 8 || offset_table_start.checked_add(table_bytes)? != trailer_start {
+        return None;
+    }
+
+    fn read_be_uint(slice: &[u8]) -> Option<u64> {
+        if slice.is_empty() || slice.len() > 8 {
+            return None;
+        }
+        let mut acc = 0u64;
+        for &b in slice {
+            acc = (acc << 8) | u64::from(b);
+        }
+        Some(acc)
+    }
+
+    fn read_obj_offset(
+        bytes: &[u8],
+        offset_table_start: usize,
+        offset_int_size: usize,
+        num_objects: u64,
+        idx: u64,
+    ) -> Option<usize> {
+        if idx >= num_objects {
+            return None;
+        }
+        let pos = offset_table_start
+            .checked_add(usize::try_from(idx).ok()?.checked_mul(offset_int_size)?)?;
+        let end = pos.checked_add(offset_int_size)?;
+        let off = usize::try_from(read_be_uint(bytes.get(pos..end)?)?).ok()?;
+        if off < 8 || off >= offset_table_start {
+            return None;
+        }
+        Some(off)
+    }
+
+    fn read_count(
+        bytes: &[u8],
+        offset_table_start: usize,
+        pos: usize,
+        nibble: u8,
+    ) -> Option<(usize, usize)> {
+        if nibble < 0x0f {
+            return Some((usize::from(nibble), pos));
+        }
+        let int_marker = *bytes.get(pos)?;
+        if (int_marker & 0xf0) != 0x10 {
+            return None;
+        }
+        let exp = int_marker & 0x0f;
+        if exp > 3 {
+            return None;
+        }
+        let byte_len = 1usize << exp;
+        let start = pos.checked_add(1)?;
+        let end = start.checked_add(byte_len)?;
+        if end > offset_table_start {
+            return None;
+        }
+        let count = usize::try_from(read_be_uint(bytes.get(start..end)?)?).ok()?;
+        Some((count, end))
+    }
+
+    fn push_xml_escaped(out: &mut String, s: &str) {
+        for ch in s.chars() {
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\'' => out.push_str("&apos;"),
+                _ => out.push(ch),
+            }
+        }
+    }
+
+    struct BplistCtx<'a> {
+        bytes: &'a [u8],
+        offset_table_start: usize,
+        offset_int_size: usize,
+        object_ref_size: usize,
+        num_objects: u64,
+        nodes_remaining: usize,
+        visiting: HashSet<u64>,
+    }
+
+    fn emit_obj(
+        ctx: &mut BplistCtx<'_>,
+        obj_idx: u64,
+        depth: usize,
+        as_key: bool,
+        out: &mut String,
+    ) -> Option<()> {
+        const MAX_BPLIST_DEPTH: usize = 32;
+        if depth > MAX_BPLIST_DEPTH || ctx.nodes_remaining == 0 {
+            return None;
+        }
+        ctx.nodes_remaining -= 1;
+        if !ctx.visiting.insert(obj_idx) {
+            return None;
+        }
+
+        let res = (|| -> Option<()> {
+            let off = read_obj_offset(
+                ctx.bytes,
+                ctx.offset_table_start,
+                ctx.offset_int_size,
+                ctx.num_objects,
+                obj_idx,
+            )?;
+            let marker = *ctx.bytes.get(off)?;
+            let kind = marker & 0xf0;
+            let info = marker & 0x0f;
+            let body_pos = off.checked_add(1)?;
+
+            match marker {
+                0x00 | 0x0f => {
+                    if as_key {
+                        out.push_str("<key></key>");
+                    } else {
+                        out.push_str("<string></string>");
+                    }
+                }
+                0x08 => out.push_str("<false/>"),
+                0x09 => out.push_str("<true/>"),
+                _ if kind == 0x10 => {
+                    if info > 4 {
+                        return None;
+                    }
+                    let len = 1usize << info;
+                    let end = body_pos.checked_add(len)?;
+                    if end > ctx.offset_table_start {
+                        return None;
+                    }
+                    let raw = ctx.bytes.get(body_pos..end)?;
+                    let val_str = if raw.len() <= 8 {
+                        if raw.len() == 8 {
+                            (read_be_uint(raw)? as i64).to_string()
+                        } else {
+                            read_be_uint(raw)?.to_string()
+                        }
+                    } else {
+                        "0".to_string()
+                    };
+                    out.push_str("<integer>");
+                    out.push_str(&val_str);
+                    out.push_str("</integer>");
+                }
+                _ if kind == 0x20 => {
+                    if info > 3 {
+                        return None;
+                    }
+                    let len = 1usize << info;
+                    let end = body_pos.checked_add(len)?;
+                    if end > ctx.offset_table_start {
+                        return None;
+                    }
+                    out.push_str("<real>0</real>");
+                }
+                0x33 => {
+                    let end = body_pos.checked_add(8)?;
+                    if end > ctx.offset_table_start {
+                        return None;
+                    }
+                    out.push_str("<date></date>");
+                }
+                _ if kind == 0x40 => {
+                    let (len, start) =
+                        read_count(ctx.bytes, ctx.offset_table_start, body_pos, info)?;
+                    let end = start.checked_add(len)?;
+                    if end > ctx.offset_table_start {
+                        return None;
+                    }
+                    out.push_str("<data></data>");
+                }
+                _ if kind == 0x50 => {
+                    let (len, start) =
+                        read_count(ctx.bytes, ctx.offset_table_start, body_pos, info)?;
+                    let end = start.checked_add(len)?;
+                    if end > ctx.offset_table_start {
+                        return None;
+                    }
+                    let s = String::from_utf8_lossy(ctx.bytes.get(start..end)?);
+                    out.push_str(if as_key { "<key>" } else { "<string>" });
+                    push_xml_escaped(out, &s);
+                    out.push_str(if as_key { "</key>" } else { "</string>" });
+                }
+                _ if kind == 0x60 => {
+                    let (units, start) =
+                        read_count(ctx.bytes, ctx.offset_table_start, body_pos, info)?;
+                    let byte_len = units.checked_mul(2)?;
+                    let end = start.checked_add(byte_len)?;
+                    if end > ctx.offset_table_start {
+                        return None;
+                    }
+                    let raw = ctx.bytes.get(start..end)?;
+                    let code_units: Vec<u16> = raw
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_be_bytes(*c))
+                        .collect();
+                    let s = String::from_utf16_lossy(&code_units);
+                    out.push_str(if as_key { "<key>" } else { "<string>" });
+                    push_xml_escaped(out, &s);
+                    out.push_str(if as_key { "</key>" } else { "</string>" });
+                }
+                _ if kind == 0x80 => {
+                    let len = usize::from(info).checked_add(1)?;
+                    let end = body_pos.checked_add(len)?;
+                    if end > ctx.offset_table_start {
+                        return None;
+                    }
+                    let val = read_be_uint(ctx.bytes.get(body_pos..end)?).unwrap_or(0);
+                    out.push_str("<integer>");
+                    out.push_str(&val.to_string());
+                    out.push_str("</integer>");
+                }
+                _ if kind == 0xa0 => {
+                    let (count, start) =
+                        read_count(ctx.bytes, ctx.offset_table_start, body_pos, info)?;
+                    let ref_bytes = count.checked_mul(ctx.object_ref_size)?;
+                    let end = start.checked_add(ref_bytes)?;
+                    if end > ctx.offset_table_start {
+                        return None;
+                    }
+                    out.push_str("<array>");
+                    for i in 0..count {
+                        let rpos = start + i * ctx.object_ref_size;
+                        let child_idx =
+                            read_be_uint(ctx.bytes.get(rpos..rpos + ctx.object_ref_size)?)?;
+                        emit_obj(ctx, child_idx, depth + 1, false, out)?;
+                    }
+                    out.push_str("</array>");
+                }
+                _ if kind == 0xd0 => {
+                    let (count, start) =
+                        read_count(ctx.bytes, ctx.offset_table_start, body_pos, info)?;
+                    let refs_total = count.checked_mul(2)?.checked_mul(ctx.object_ref_size)?;
+                    let end = start.checked_add(refs_total)?;
+                    if end > ctx.offset_table_start {
+                        return None;
+                    }
+                    out.push_str("<dict>");
+                    for i in 0..count {
+                        let kpos = start + i * ctx.object_ref_size;
+                        let vpos = start + (count + i) * ctx.object_ref_size;
+                        let key_idx =
+                            read_be_uint(ctx.bytes.get(kpos..kpos + ctx.object_ref_size)?)?;
+                        let val_idx =
+                            read_be_uint(ctx.bytes.get(vpos..vpos + ctx.object_ref_size)?)?;
+                        emit_obj(ctx, key_idx, depth + 1, true, out)?;
+                        emit_obj(ctx, val_idx, depth + 1, false, out)?;
+                    }
+                    out.push_str("</dict>");
+                }
+                _ => return None,
+            }
+            Some(())
+        })();
+
+        ctx.visiting.remove(&obj_idx);
+        res
+    }
+
+    let mut ctx = BplistCtx {
+        bytes,
+        offset_table_start,
+        offset_int_size,
+        object_ref_size,
+        num_objects,
+        nodes_remaining: 16_384,
+        visiting: HashSet::new(),
+    };
+    let mut out = String::from("<plist version=\"1.0\">");
+    emit_obj(&mut ctx, top_object, 0, false, &mut out)?;
+    out.push_str("</plist>");
+    Some(out)
+}
+
+/// Collects `WorkingDirectory` paths from user systemd `.service` units and macOS `LaunchAgents`
+/// `.plist` definitions strictly rooted inside [`StandardPaths`].
+#[must_use]
+pub fn collect_active_service_working_dirs(paths: &StandardPaths) -> Vec<PathBuf> {
+    const MAX_SERVICE_FILE_BYTES: usize = 256 * 1024;
+    let mut unit_dirs = Vec::new();
+    if let Some(config_parent) = paths.config_dir.parent() {
+        unit_dirs.push(config_parent.join("systemd/user"));
+    }
+    let home_systemd = paths.home.join(".config/systemd/user");
+    if !unit_dirs.contains(&home_systemd) {
+        unit_dirs.push(home_systemd);
+    }
+    unit_dirs.push(paths.home.join(".local/share/systemd/user"));
+    let launch_agents_dir = paths.home.join("Library/LaunchAgents");
+
+    let home_norm = normalize_lexical_path(&paths.home);
+    let canon_home = std::fs::canonicalize(&paths.home).ok();
+    let mut out = Vec::new();
+    let mut seen_unit_files = HashSet::new();
+
+    // Collect systemd `.service` files from top-level unit dirs and `*.wants`/`*.requires` subdirs,
+    // safely following regular-file symlinks (common for `systemctl --user enable` and Nix/Home-Manager).
+    let mut candidate_unit_dirs = Vec::new();
+    for dir in unit_dirs {
+        if !candidate_unit_dirs.contains(&dir) {
+            candidate_unit_dirs.push(dir.clone());
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten().take(64) {
+                let sub = entry.path();
+                if let Some(name) = sub.file_name().and_then(|n| n.to_str())
+                    && (name.ends_with(".wants") || name.ends_with(".requires"))
+                    && std::fs::symlink_metadata(&sub)
+                        .is_ok_and(|m| !is_symlink_or_reparse_point(&m) && m.is_dir())
+                    && !candidate_unit_dirs.contains(&sub)
+                {
+                    candidate_unit_dirs.push(sub);
+                }
+            }
+        }
+    }
+
+    for dir in candidate_unit_dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten().take(256) {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("service") {
+                continue;
+            }
+            let dedup_key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if !seen_unit_files.insert(dedup_key) {
+                continue;
+            }
+            if let Some(bytes) = read_bounded_file_bytes(&p, MAX_SERVICE_FILE_BYTES) {
+                let content = String::from_utf8_lossy(&bytes);
+                for wd in parse_systemd_service_working_dirs(&content) {
+                    push_non_home_service_dir(&wd, &home_norm, canon_home.as_deref(), &mut out);
+                }
+            }
+        }
+    }
+
+    let mut seen_plists = HashSet::new();
+    if let Ok(entries) = std::fs::read_dir(&launch_agents_dir) {
+        for entry in entries.flatten().take(256) {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("plist") {
+                continue;
+            }
+            let dedup_key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if !seen_plists.insert(dedup_key) {
+                continue;
+            }
+            if let Some(content) = read_plist_as_xml_text(&p, MAX_SERVICE_FILE_BYTES) {
+                for wd in parse_launchd_working_dirs(&content) {
+                    push_non_home_service_dir(&wd, &home_norm, canon_home.as_deref(), &mut out);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn push_non_home_service_dir(
+    candidate: &Path,
+    home_norm: &Path,
+    canon_home: Option<&Path>,
+    out: &mut Vec<PathBuf>,
+) {
+    let norm = normalize_lexical_path(candidate);
+    if norm == Path::new("/") || norm == *home_norm || canon_home.is_some_and(|ch| norm == ch) {
+        return;
+    }
+    if !out.contains(&norm) {
+        out.push(norm);
+    }
+}
+
+/// Returns `true` if `path` is a cloud placeholder or resides inside a recognized cloud-sync mount
+/// (`OneDrive`, `Dropbox`, `Google Drive`, `iCloud Drive`).
+#[must_use]
+pub fn is_cloud_sync_mount_path(path: &Path) -> bool {
+    if is_cloud_placeholder(path) || detect_cloud_provider_for_path(path).is_some() {
+        return true;
+    }
+    let segs = normalized_lower_segments(path);
+    for (idx, seg) in segs.iter().enumerate() {
+        if matches!(
+            seg.as_str(),
+            "onedrive"
+                | "dropbox"
+                | "google drive"
+                | "googledrive"
+                | "icloud drive"
+                | "iclouddrive"
+        ) || seg.starts_with("onedrive - ")
+        {
+            return true;
+        }
+        if seg == "library"
+            && segs
+                .get(idx + 1)
+                .is_some_and(|n| matches!(n.as_str(), "mobile documents" | "cloudstorage"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns a human-readable protection reason if `path` is covered by an active service
+/// `WorkingDirectory` or resides inside a cloud-sync mount/placeholder.
+#[must_use]
+pub fn active_service_working_dir_or_cloud_mount_reason(
+    path: &Path,
+    service_working_dirs: &[PathBuf],
+) -> Option<String> {
+    if is_cloud_sync_mount_path(path) {
+        return Some(
+            "Mole guard: cloud-sync mount or placeholder detected; protected from auto-selection"
+                .to_string(),
+        );
+    }
+
+    let norm_path = normalize_lexical_path(path);
+    let canon_path = std::fs::canonicalize(path).ok();
+
+    for svc_dir in service_working_dirs {
+        let norm_svc = normalize_lexical_path(svc_dir);
+        let matches_lex = norm_path == norm_svc
+            || norm_path.starts_with(&norm_svc)
+            || norm_svc.starts_with(&norm_path);
+        let matches_canon = canon_path.as_ref().is_some_and(|cp| {
+            let cs = std::fs::canonicalize(svc_dir).unwrap_or_else(|_| norm_svc.clone());
+            *cp == cs || cp.starts_with(&cs) || cs.starts_with(cp)
+        });
+        if matches_lex || matches_canon {
+            return Some(format!(
+                "Mole guard: active service WorkingDirectory ({}) detected; protected from auto-selection",
+                svc_dir.display()
+            ));
+        }
+    }
+
+    None
+}
+
+/// Returns `true` if `path` is protected by an active service `WorkingDirectory` or resides on
+/// an active cloud-sync mount (`OneDrive`, `Dropbox`, `Google Drive`, `iCloud Drive`).
+#[must_use]
+pub fn is_active_service_working_dir_or_cloud_mount(
+    path: &Path,
+    service_working_dirs: &[PathBuf],
+) -> bool {
+    active_service_working_dir_or_cloud_mount_reason(path, service_working_dirs).is_some()
 }
 
 const MAX_EXCLUDE_CACHE_ENTRIES: usize = 64;
@@ -1877,6 +3010,8 @@ const MAX_EXCLUDE_CACHE_ENTRIES: usize = 64;
 struct PlainExclude {
     raw_path: PathBuf,
     cmp_norm: String,
+    segs: Vec<String>,
+    is_anchored: bool,
 }
 
 struct CompiledExcludes {
@@ -1901,7 +3036,7 @@ impl CompiledExcludes {
             if pat.is_empty() {
                 continue;
             }
-            let pat_norm = pat.replace('\\', "/");
+            let pat_norm = strip_windows_verbatim_prefix(pat).replace('\\', "/");
             if has_glob_meta(&pat_norm) {
                 if let Ok(glob) = GlobBuilder::new(&pat_norm)
                     .case_insensitive(case_insensitive)
@@ -1912,17 +3047,46 @@ impl CompiledExcludes {
                     if !pat_norm.contains('/') {
                         seg_builder.add(glob);
                         has_segment_globs = true;
+                    } else {
+                        let is_anchored = pat_norm.starts_with('/')
+                            || pat_norm.starts_with("**/")
+                            || (pat_norm.len() >= 2
+                                && pat_norm.as_bytes()[0].is_ascii_alphabetic()
+                                && pat_norm.as_bytes()[1] == b':');
+                        if !is_anchored
+                            && let Ok(sub_glob) = GlobBuilder::new(&format!("**/{pat_norm}"))
+                                .case_insensitive(case_insensitive)
+                                .build()
+                        {
+                            all_builder.add(sub_glob);
+                        }
                     }
                 }
             } else {
-                let cmp_norm = if case_insensitive {
-                    pat_norm.to_ascii_lowercase()
+                let is_anchored = pat_norm.starts_with('/')
+                    || (pat_norm.len() >= 2
+                        && pat_norm.as_bytes()[0].is_ascii_alphabetic()
+                        && pat_norm.as_bytes()[1] == b':');
+                let trimmed_norm = if pat_norm.len() > 1 {
+                    pat_norm.trim_end_matches('/')
                 } else {
-                    pat_norm
+                    pat_norm.as_str()
                 };
+                let cmp_norm = if case_insensitive {
+                    trimmed_norm.to_ascii_lowercase()
+                } else {
+                    trimmed_norm.to_string()
+                };
+                let segs: Vec<String> = cmp_norm
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
                 plain.push(PlainExclude {
                     raw_path: PathBuf::from(pat),
                     cmp_norm,
+                    segs,
+                    is_anchored,
                 });
             }
         }
@@ -1948,13 +3112,13 @@ impl CompiledExcludes {
     }
 }
 
-static EXCLUDE_CACHE: OnceLock<Mutex<HashMap<Vec<String>, Arc<CompiledExcludes>>>> =
+static EXCLUDE_CACHE: OnceLock<RwLock<HashMap<Vec<String>, Arc<CompiledExcludes>>>> =
     OnceLock::new();
 
 fn compiled_excludes_for(excludes: &[String]) -> Arc<CompiledExcludes> {
-    let cache = EXCLUDE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = EXCLUDE_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
     if let Some(hit) = cache
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .get(excludes)
         .cloned()
@@ -1963,7 +3127,10 @@ fn compiled_excludes_for(excludes: &[String]) -> Arc<CompiledExcludes> {
     }
 
     let compiled = Arc::new(CompiledExcludes::compile(excludes));
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = guard.get(excludes).cloned() {
+        return hit;
+    }
     if guard.len() >= MAX_EXCLUDE_CACHE_ENTRIES {
         guard.clear();
     }
@@ -1983,10 +3150,11 @@ pub fn is_excluded(path: &Path, excludes: &[String]) -> bool {
 
     let case_insensitive = cfg!(any(target_os = "windows", target_os = "macos"));
     let path_lossy = path.to_string_lossy();
-    let path_norm: Cow<'_, str> = if path_lossy.contains('\\') {
-        Cow::Owned(path_lossy.replace('\\', "/"))
+    let stripped = strip_windows_verbatim_prefix(&path_lossy);
+    let path_norm: Cow<'_, str> = if stripped.contains('\\') {
+        Cow::Owned(stripped.replace('\\', "/"))
     } else {
-        Cow::Borrowed(path_lossy.as_ref())
+        stripped
     };
 
     if compiled.has_all_globs {
@@ -2017,10 +3185,32 @@ pub fn is_excluded(path: &Path, excludes: &[String]) -> bool {
         } else {
             Cow::Borrowed(path_norm.as_ref())
         };
+        let path_trimmed = if path_cmp.len() > 1 {
+            path_cmp.trim_end_matches('/')
+        } else {
+            path_cmp.as_ref()
+        };
+        let path_segs: Vec<&str> = path_trimmed.split('/').filter(|s| !s.is_empty()).collect();
+
         for ex in &compiled.plain {
-            if path == ex.raw_path
-                || path.starts_with(&ex.raw_path)
-                || path_cmp.contains(ex.cmp_norm.as_str())
+            if path == ex.raw_path || path.starts_with(&ex.raw_path) {
+                return true;
+            }
+            if !ex.cmp_norm.is_empty()
+                && (path_trimmed == ex.cmp_norm
+                    || (ex.cmp_norm == "/" && path_trimmed.starts_with('/'))
+                    || path_trimmed
+                        .strip_prefix(ex.cmp_norm.as_str())
+                        .is_some_and(|rest| rest.starts_with('/')))
+            {
+                return true;
+            }
+            if !ex.is_anchored
+                && !ex.segs.is_empty()
+                && path_segs.len() >= ex.segs.len()
+                && path_segs
+                    .windows(ex.segs.len())
+                    .any(|w| w.iter().zip(&ex.segs).all(|(a, b)| *a == b.as_str()))
             {
                 return true;
             }
@@ -2102,16 +3292,19 @@ pub fn emit_progress(ctx: &ScanContext<'_>, module_id: &str, scanned_files: u64,
     }
 }
 
-/// Lists running processes without starving Tokio worker threads on multi-threaded runtimes.
+/// Lists running processes without starving Tokio worker threads on multi-threaded runtimes,
+/// using the lightweight snapshot (no listening-port/fd scans).
 pub(crate) fn list_processes_blocking_safe(
     inspector: &dyn broomie_platform::ProcessInspector,
 ) -> Result<Vec<ProcessInfo>, CleanerError> {
     let is_multi_thread = tokio::runtime::Handle::try_current()
         .is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread);
     if is_multi_thread {
-        Ok(tokio::task::block_in_place(|| inspector.list_processes())?)
+        Ok(tokio::task::block_in_place(|| {
+            inspector.list_processes_light()
+        })?)
     } else {
-        Ok(inspector.list_processes()?)
+        Ok(inspector.list_processes_light()?)
     }
 }
 
@@ -2157,6 +3350,24 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+fn longest_matching_prefix_len(segments: &[String], prefixes: &[Vec<String>]) -> Option<usize> {
+    let case_insensitive = cfg!(any(target_os = "macos", target_os = "windows"));
+    prefixes
+        .iter()
+        .filter(|prefix| !prefix.is_empty() && segments.len() >= prefix.len())
+        .filter(|prefix| {
+            prefix.iter().zip(segments.iter()).all(|(p, s)| {
+                if case_insensitive {
+                    p.eq_ignore_ascii_case(s)
+                } else {
+                    p == s
+                }
+            })
+        })
+        .map(Vec::len)
+        .max()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2187,10 +3398,28 @@ mod tests {
             "*.bak".to_string(),
             "secret-proj".to_string(),
         ];
+        assert!(is_excluded(Path::new("/tmp/skip-me"), &excludes));
         assert!(is_excluded(Path::new("/tmp/skip-me/sub"), &excludes));
+        assert!(!is_excluded(Path::new("/tmp/skip-me-too/sub"), &excludes));
+        assert!(!is_excluded(
+            Path::new("/home/user/tmp/skip-me/sub"),
+            &excludes
+        ));
+        assert!(!is_excluded(
+            Path::new("/home/user/var/cache/foo"),
+            &["/var/cache".to_string()]
+        ));
+        assert!(!is_excluded(
+            Path::new(r"D:\home\var\cache\foo"),
+            &[r"C:\var\cache".to_string()]
+        ));
         assert!(is_excluded(Path::new("/var/data/file.bak"), &excludes));
         assert!(is_excluded(
             Path::new("/home/u/secret-proj/target"),
+            &excludes
+        ));
+        assert!(!is_excluded(
+            Path::new("/home/u/my-secret-proj-2/target"),
             &excludes
         ));
         assert!(!is_excluded(
@@ -2208,6 +3437,36 @@ mod tests {
             Path::new("/var/data/file.bak"),
             &["*.tmp".to_string()]
         ));
+    }
+
+    #[test]
+    fn expand_glob_strips_windows_verbatim_prefix_before_glob_new() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\foo\*").as_ref(),
+            r"C:\foo\*"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\.\C:\foo\**").as_ref(),
+            r"C:\foo\**"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\keep").as_ref(),
+            r"\\server\share\keep"
+        );
+        assert!(is_excluded(
+            Path::new(r"\\?\UNC\server\share\keep"),
+            &[r"\\server\share\keep".to_string()]
+        ));
+        assert!(is_excluded(
+            Path::new(r"\\?\UNC\server\share\dir\file.tmp"),
+            &[r"\\server\share\**".to_string()]
+        ));
+        let tmp = TempDir::new().expect("tempdir");
+        std::fs::create_dir_all(tmp.path().join("a/b")).expect("mkdir");
+        let verbatim_style = PathBuf::from(format!(r"\\?\{}\*\b", tmp.path().display()));
+        // On Unix this won't match a real dir, but on all OSes strip_windows_verbatim_prefix
+        // prevents invalid-glob errors when invoked on Windows verbatim paths.
+        assert!(expand_glob_path(&verbatim_style).is_ok());
     }
 
     #[test]
@@ -2360,5 +3619,97 @@ mod tests {
             Path::new("/u/proj/node_modules/pkg/.env"),
             &[]
         ));
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn cln19_bplist00_decoding_unc_verbatim_and_unreadable_dir_fail_closed() {
+        // 1. Verbatim UNC prefix preserved safely (`\\?\UNC\host\share\keep` -> `\\host\share\keep`)
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\nas\backups\keep.tar").as_ref(),
+            r"\\nas\backups\keep.tar"
+        );
+        assert!(is_excluded(
+            Path::new("//nas/backups/keep.tar"),
+            &[r"\\nas\backups\*".to_string()]
+        ));
+
+        // 2. Binary plist (`bplist00`) decoding extracts WorkingDirectory for LaunchAgent protection
+        let mut bplist = Vec::new();
+        bplist.extend_from_slice(b"bplist00"); // off 0..8
+        bplist.extend_from_slice(&[0xd1, 0x01, 0x02]); // obj 0 (off 8): dict(1) k=1, v=2
+        bplist.extend_from_slice(&[0x5f, 0x10, 0x10]); // obj 1 (off 11): ascii len 16
+        bplist.extend_from_slice(b"WorkingDirectory");
+        bplist.push(0x58); // obj 2 (off 30): ascii len 8
+        bplist.extend_from_slice(b"/srv/app");
+        bplist.extend_from_slice(&[8, 11, 30]); // offset table (off 39)
+        bplist.extend_from_slice(&[0u8; 6]);
+        bplist.push(1); // offset_int_size
+        bplist.push(1); // object_ref_size
+        bplist.extend_from_slice(&3u64.to_be_bytes());
+        bplist.extend_from_slice(&0u64.to_be_bytes());
+        bplist.extend_from_slice(&39u64.to_be_bytes());
+
+        let xml = decode_bplist00_to_xml(&bplist).expect("decode bplist00");
+        let dirs = parse_launchd_working_dirs(&xml);
+        assert_eq!(dirs, vec![PathBuf::from("/srv/app")]);
+
+        // 3. `measure_dir_if_safe_for_clean` fails closed (Ok(None)) when a subdir cannot be read (`chmod 000`)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if !nix::unistd::geteuid().is_root() {
+                let tmp = TempDir::new().expect("tempdir");
+                let target_root = tmp.path().join("cache-root");
+                let unreadable = target_root.join("locked-subdir");
+                std::fs::create_dir_all(&unreadable).expect("mkdir");
+                std::fs::write(unreadable.join("secret.env"), b"KEY=1").expect("write");
+                std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000))
+                    .expect("chmod 000");
+
+                let ctx = ProtectedScanContext::new_with_roots(Some(tmp.path()), Vec::new());
+                let cancel = CancellationToken::new();
+                let res = measure_dir_if_safe_for_clean(&target_root, &ctx, &cancel)
+                    .expect("measure_dir_if_safe_for_clean result");
+                std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o755))
+                    .expect("restore perms");
+                assert!(
+                    res.is_none(),
+                    "unreadable directory must fail closed instead of returning partial/0 size"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn protected_scan_context_ignores_dot_cache_in_ancestors_above_home() {
+        let tmp = TempDir::new().expect("tempdir");
+        let fake_home = tmp.path().join(".cache/sandbox-tmp/user-home");
+        let unowned_git = fake_home.join(".cache/unowned-repo");
+        let helm_git = fake_home.join(".cache/helm/plugins/diff");
+        std::fs::create_dir_all(unowned_git.join(".git")).expect("mkdir unowned .git");
+        std::fs::write(unowned_git.join(".git/HEAD"), b"ref: refs/heads/main\n")
+            .expect("write unowned HEAD");
+        std::fs::create_dir_all(helm_git.join(".git")).expect("mkdir helm .git");
+        std::fs::write(helm_git.join(".git/HEAD"), b"ref: refs/heads/main\n")
+            .expect("write helm HEAD");
+
+        let paths = StandardPaths::for_home(fake_home);
+        let ctx = ProtectedScanContext::for_paths(&paths);
+        let cancel = CancellationToken::new();
+
+        assert!(
+            measure_dir_if_safe_for_clean(&unowned_git, &ctx, &cancel)
+                .expect("measure unowned_git")
+                .is_none(),
+            "ancestor `.cache` above home_dir must never exempt top-level `<home>/.cache/<repo>/.git`"
+        );
+        assert!(
+            measure_dir_if_safe_for_clean(&paths.home.join(".cache/helm"), &ctx, &cancel)
+                .expect("measure helm")
+                .is_some(),
+            "nested `<home>/.cache/helm/plugins/.../.git` must remain cleanable"
+        );
     }
 }

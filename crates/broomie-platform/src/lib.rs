@@ -6,25 +6,32 @@
 
 pub mod cloud;
 pub mod cmd;
+pub mod cow;
 pub mod detect;
 pub mod elevation;
 pub mod error;
 pub mod fs_probe;
+pub mod keychain;
+pub mod locks;
 pub mod paths;
 pub mod process;
 pub mod trust;
+pub mod window_pick;
+pub mod zstd_frame;
 
 pub use cloud::{
     CloudHydrationState, CloudProvider, DehydrateOutcome, dehydrate_cloud_file,
     detect_cloud_provider_for_path, is_cloud_placeholder, is_cloud_placeholder_metadata,
+    resolve_windows_dehydrate_attributes,
 };
 pub use cmd::{
     BoundedCommandError, BoundedCommandOutput, apply_enriched_path,
     candidate_toolchain_bin_dirs_for_home, enriched_path_os, extra_toolchain_bin_dirs,
     find_executable_in_dirs, find_executable_in_enriched_path, is_executable_file, merge_path_dirs,
-    run_command_bounded, run_command_bounded_in_dir, run_command_bounded_os,
-    run_command_bounded_os_in_dir,
+    run_command_bounded, run_command_bounded_in_dir, run_command_bounded_in_dir_with_cancel,
+    run_command_bounded_os, run_command_bounded_os_in_dir, run_command_bounded_os_with_cancel,
 };
+pub use cow::try_cow_clone_file;
 pub use detect::{
     DevToolchain, ElevationTool, LinuxDistro, OsKind, PackageManager, PlatformProfile,
     PrivilegeLevel,
@@ -37,20 +44,41 @@ pub use error::PlatformError;
 #[cfg(unix)]
 pub use fs_probe::is_fd_read_only_filesystem;
 pub use fs_probe::{
-    collect_mount_points_under, dir_device_id, is_container_or_vm_storage_path,
-    is_read_only_filesystem, path_device_id,
+    ApfsFirmlink, MountedVolumeInfo, collect_mount_points_under, dir_device_id,
+    firmlink_twin_exclusions, is_container_or_vm_storage_path, is_read_only_filesystem,
+    list_mounted_volumes, parse_apfs_firmlinks, path_device_id,
+};
+pub use keychain::{
+    KeychainBackend, MAX_KEYCHAIN_IDENTIFIER_LEN, MockKeychainBackend, OsKeychainBackend,
+    validate_keychain_identifier,
+};
+pub use locks::{
+    FileLockHolder, FileLockReport, ProcFdInput, ProcLockEntry, inspect_file_locks_userspace,
+    parse_lsof_lock_output, parse_proc_locks, parse_proc_locks_and_fds,
 };
 pub use paths::{StandardPaths, is_real_home_dir};
 pub use process::mock::{MockProcessBackend, RecordedSignal};
 pub use process::{
-    ProcessInfo, ProcessInspector, ProcessSignaler, ProcessStatus, SignalKind, SysProcessBackend,
-    compute_protected_ancestors, extract_macos_app_bundle_name, is_critical_session_process,
+    AppGroupKind, AppGroupSource, ProcessAppGroupMetadata, ProcessGroupKey, ProcessInfo,
+    ProcessInspector, ProcessSignaler, ProcessStatus, SignalKind, SysProcessBackend,
+    classify_windows_app_group, compute_protected_ancestors, ensure_not_critical_sleep_target,
+    extract_macos_app_bundle_name, is_critical_session_process, is_critical_sleep_target,
+    is_process_realtime_scheduled, lower_process_priority_unprivileged, parse_linux_cgroup_v2,
+    parse_macos_bundle_group, resolve_process_app_group, validate_unprivileged_renice,
 };
 pub use trust::{
-    BinaryTrustInfo, TrustStatus, VolumeSanitizationProfile, parse_macos_codesign_info,
-    parse_windows_authenticode_json, probe_volume_sanitization_profile, sha256_file_hex,
-    sha256_hex, verify_binary_trust_local,
+    BinaryTrustInfo, Sha256, TrustStatus, VolumeSanitizationProfile, normalize_usrmerge_path,
+    parse_apk_who_owns_output, parse_flatpak_owner_from_path, parse_macos_codesign_info,
+    parse_nix_store_owner_from_path, parse_snap_owner_from_path, parse_windows_authenticode_json,
+    parse_xbps_owner_output, parse_zypper_owner_output, probe_volume_sanitization_profile,
+    sha256_bytes, sha256_file_hex, sha256_hex, verify_binary_trust_local,
 };
+pub use window_pick::{
+    PickedWindowTarget, inspect_window_at_pid, parse_hyprland_activewindow_json,
+    parse_macos_frontmost_osascript, parse_sway_tree_focused_json, parse_xprop_net_active_window,
+    parse_xprop_window_pid_and_title, pick_window_target,
+};
+pub use zstd_frame::{compress_zstd_frame, decompress_zstd_frame};
 
 #[cfg(test)]
 mod tests {

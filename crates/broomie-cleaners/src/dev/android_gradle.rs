@@ -7,11 +7,16 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use broomie_platform::StandardPaths;
+use broomie_platform::{ProcessInfo, StandardPaths};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::dev::resolve_env_override_paths;
+use crate::dev::sdk_retention::{
+    SdkFamily, SdkVersionedEntry, apply_keep_latest_n_retention, compare_sdk_versions,
+    evaluate_sdk_process_protection,
+};
+use crate::error::CleanerError;
 use crate::fs_util::{
     expand_glob_path_with_cancel, is_protected_cleaner_target, is_real_dir, make_item_id,
     measure_path,
@@ -377,15 +382,164 @@ fn extract_gradle_dist_version(dir_name: &str) -> String {
 }
 
 fn compare_version_tokens(a: &str, b: &str) -> std::cmp::Ordering {
-    let parse_parts = |s: &str| -> Vec<u64> {
-        s.split(|c: char| !c.is_ascii_digit())
-            .filter(|p| !p.is_empty())
-            .filter_map(|p| p.parse::<u64>().ok())
-            .collect()
-    };
-    let pa = parse_parts(a);
-    let pb = parse_parts(b);
-    pa.cmp(&pb).then_with(|| a.cmp(b))
+    compare_sdk_versions(a, b)
+}
+
+/// Evaluates Keep-Latest-N SDK retention across side-by-side Android NDK installations and
+/// Gradle wrapper distributions, protecting entries used by running Android Studio / Gradle
+/// processes.
+pub fn collect_android_gradle_retention_candidates(
+    paths: &StandardPaths,
+    keep_latest_n: usize,
+    processes: &[ProcessInfo],
+    cancel: &CancellationToken,
+) -> Result<Vec<SdkVersionedEntry>, CleanerError> {
+    if cancel.is_cancelled() {
+        return Err(CleanerError::Cancelled);
+    }
+
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+
+    // 1. Android NDK side-by-side installations
+    let mut ndk_roots = Vec::new();
+    for var in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        ndk_roots.extend(resolve_env_override_paths(var, "ndk", &paths.home));
+    }
+    for tmpl in [
+        "~/Library/Android/sdk/ndk",
+        "~/Android/Sdk/ndk",
+        "%LOCALAPPDATA%/Android/Sdk/ndk",
+    ] {
+        if let Some(p) = paths.expand_template(tmpl) {
+            ndk_roots.push(p);
+        }
+    }
+
+    for ndk_root in ndk_roots {
+        if cancel.is_cancelled() {
+            return Err(CleanerError::Cancelled);
+        }
+        if !is_real_dir(&ndk_root) {
+            continue;
+        }
+        let Ok(children) = std::fs::read_dir(&ndk_root) else {
+            continue;
+        };
+        for child in children.flatten() {
+            let ver_dir = child.path();
+            if !is_real_dir(&ver_dir)
+                || !seen.insert(ver_dir.clone())
+                || is_protected_cleaner_target(&ver_dir)
+            {
+                continue;
+            }
+            let version = ver_dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "unknown".to_string());
+            let (size_bytes, file_count) = measure_path(&ver_dir, cancel)?;
+            if size_bytes == 0 && file_count == 0 {
+                continue;
+            }
+            let (active_pids, is_protected_by_process, protected_reasons) =
+                evaluate_sdk_process_protection(
+                    processes,
+                    SdkFamily::AndroidNdk,
+                    "AndroidNdk",
+                    &version,
+                    &ver_dir,
+                );
+            entries.push(SdkVersionedEntry {
+                id: make_item_id("dev.sdk_retention.android_ndk", &ver_dir.to_string_lossy()),
+                family: SdkFamily::AndroidNdk,
+                group: "AndroidNdk".to_string(),
+                label: format!("Android NDK {version}"),
+                version,
+                allowed_root: ver_dir.parent().map(Path::to_path_buf),
+                path: ver_dir,
+                size_bytes,
+                file_count,
+                rank_newest_first: 0,
+                is_latest_n_kept: false,
+                is_protected_by_process,
+                is_protected_by_system_link: false,
+                protected_reasons,
+                active_pids,
+                prunable: false,
+                risk: RiskLevel::Moderate,
+                method: CleanMethod::FileDelete,
+            });
+        }
+    }
+
+    // 2. Gradle wrapper distributions (~/.gradle/wrapper/dists/*)
+    let mut dist_roots =
+        resolve_env_override_paths("GRADLE_USER_HOME", "wrapper/dists", &paths.home);
+    if let Some(p) = paths.expand_template("~/.gradle/wrapper/dists") {
+        dist_roots.push(p);
+    }
+
+    for dist_root in dist_roots {
+        if cancel.is_cancelled() {
+            return Err(CleanerError::Cancelled);
+        }
+        if !is_real_dir(&dist_root) {
+            continue;
+        }
+        let Ok(children) = std::fs::read_dir(&dist_root) else {
+            continue;
+        };
+        for child in children.flatten() {
+            let dist_dir = child.path();
+            if !is_real_dir(&dist_dir)
+                || !seen.insert(dist_dir.clone())
+                || is_protected_cleaner_target(&dist_dir)
+            {
+                continue;
+            }
+            let dir_name = dist_dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "gradle".to_string());
+            let (size_bytes, file_count) = measure_path(&dist_dir, cancel)?;
+            if size_bytes == 0 && file_count == 0 {
+                continue;
+            }
+            let ver = extract_gradle_dist_version(&dir_name);
+            let (active_pids, is_protected_by_process, protected_reasons) =
+                evaluate_sdk_process_protection(
+                    processes,
+                    SdkFamily::GradleWrapperDist,
+                    "GradleWrapperDist",
+                    &ver,
+                    &dist_dir,
+                );
+            entries.push(SdkVersionedEntry {
+                id: make_item_id("dev.sdk_retention.gradle_dist", &dist_dir.to_string_lossy()),
+                family: SdkFamily::GradleWrapperDist,
+                group: "GradleWrapperDist".to_string(),
+                label: format!("Gradle Wrapper ({dir_name})"),
+                version: ver,
+                allowed_root: dist_dir.parent().map(Path::to_path_buf),
+                path: dist_dir,
+                size_bytes,
+                file_count,
+                rank_newest_first: 0,
+                is_latest_n_kept: false,
+                is_protected_by_process,
+                is_protected_by_system_link: false,
+                protected_reasons,
+                active_pids,
+                prunable: false,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+            });
+        }
+    }
+
+    apply_keep_latest_n_retention(&mut entries, keep_latest_n);
+    Ok(entries)
 }
 
 /// Converts an [`AndroidGradleInventory`] into Trash-safe [`CleanItem`]s.

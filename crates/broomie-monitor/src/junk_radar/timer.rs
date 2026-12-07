@@ -94,8 +94,194 @@ pub fn uninstall_radar_timer(
     }
 }
 
-/// Inspects unit/plist presence to report current [`TimerStatus`] without mutating OS state.
+/// Inspects unit/plist/task presence and live OS scheduler state to report current [`TimerStatus`]
+/// without mutating OS state.
 pub fn radar_timer_status(profile: &PlatformProfile, paths: &StandardPaths) -> TimerStatus {
+    radar_timer_status_with_runner(profile, paths, &OsTimerCommandRunner)
+}
+
+pub(crate) fn current_launchd_gui_domain() -> String {
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` is always safe to call and returns the effective UID.
+        let uid = unsafe { libc::geteuid() };
+        format!("gui/{uid}")
+    }
+    #[cfg(not(unix))]
+    {
+        "gui/0".to_string()
+    }
+}
+
+pub(crate) fn current_launchd_gui_domain_target(label: &str) -> String {
+    format!("{}/{label}", current_launchd_gui_domain())
+}
+
+pub(crate) fn install_launchd_agent(
+    runner: &dyn TimerCommandRunner,
+    plist_str: &str,
+    label: &str,
+) -> Result<(), MonitorError> {
+    let domain = current_launchd_gui_domain();
+    let target = current_launchd_gui_domain_target(label);
+    // Clear any stale loaded instance cleanly before bootstrap; ignore errors when not loaded.
+    drop(runner.run("launchctl", &["bootout", &target]));
+    if let Err(bootstrap_err) = runner.run("launchctl", &["bootstrap", &domain, plist_str]) {
+        tracing::debug!(%bootstrap_err, "launchctl bootstrap failed, trying legacy load -w fallback");
+        if runner.run("launchctl", &["load", "-w", plist_str]).is_err() {
+            return Err(bootstrap_err);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn uninstall_launchd_agent(
+    runner: &dyn TimerCommandRunner,
+    plist_str: &str,
+    label: &str,
+) {
+    let target = current_launchd_gui_domain_target(label);
+    if let Err(err) = runner.run("launchctl", &["bootout", &target]) {
+        tracing::debug!(%err, "launchctl bootout failed, trying legacy unload -w fallback");
+        if let Err(unload_err) = runner.run("launchctl", &["unload", "-w", plist_str]) {
+            tracing::debug!(%unload_err, "launchctl unload fallback returned error during uninstall");
+        }
+    }
+}
+
+pub(crate) fn parse_systemd_is_active_result(res: Result<String, MonitorError>) -> Option<bool> {
+    match res {
+        Ok(out) => {
+            let state = out.trim().to_ascii_lowercase();
+            match state.as_str() {
+                "active" | "reloading" => Some(true),
+                "inactive" | "failed" | "deactivating" | "activating" | "unknown" => Some(false),
+                _ => None,
+            }
+        }
+        Err(MonitorError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(MonitorError::TimerCommand(msg)) => {
+            let tail = msg
+                .rsplit(':')
+                .next()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match tail.as_str() {
+                "inactive" | "failed" | "deactivating" | "activating" | "unknown" => Some(false),
+                "active" | "reloading" => Some(true),
+                _ => None,
+            }
+        }
+        Err(_) => None,
+    }
+}
+
+pub(crate) fn parse_launchctl_print_result(res: Result<String, MonitorError>) -> Option<bool> {
+    match res {
+        Ok(out) => {
+            let mut explicit = None;
+            for line in out.lines() {
+                let lower = line.trim().to_ascii_lowercase();
+                if lower.starts_with("state =") {
+                    if lower.contains("not running") || lower.contains("disabled") {
+                        explicit = Some(false);
+                    } else if lower.contains("running")
+                        || lower.contains("waiting")
+                        || lower.contains("spawn scheduled")
+                    {
+                        explicit = Some(true);
+                    }
+                }
+            }
+            explicit.or_else(|| {
+                if out.trim().is_empty() {
+                    None
+                } else {
+                    Some(true)
+                }
+            })
+        }
+        Err(MonitorError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(MonitorError::TimerCommand(msg)) => {
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("could not find service")
+                || lower.contains("service not found")
+                || lower.contains("exited with") && (lower.contains("113") || lower.contains("3"))
+            {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
+    }
+}
+
+pub(crate) fn parse_schtasks_query_output(
+    raw: &str,
+) -> (Option<bool>, Option<String>, Option<String>) {
+    let mut active = None;
+    let mut last_run = None;
+    let mut next_run = None;
+
+    for line in raw.lines() {
+        let Some((lhs, rhs)) = line.split_once(':') else {
+            continue;
+        };
+        let key = lhs.trim().to_ascii_lowercase();
+        let val = rhs.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "status" => {
+                let v = val.to_ascii_lowercase();
+                if v == "ready" || v == "running" {
+                    active = Some(true);
+                } else if v == "disabled" {
+                    active = Some(false);
+                }
+            }
+            "last run time" if !val.eq_ignore_ascii_case("N/A") => {
+                last_run = Some(val.to_string());
+            }
+            "next run time" if !val.eq_ignore_ascii_case("N/A") => {
+                next_run = Some(val.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    (active, last_run, next_run)
+}
+
+fn parse_systemd_show_timestamps(raw: &str) -> (Option<String>, Option<String>) {
+    let mut last_run = None;
+    let mut next_run = None;
+    for line in raw.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let val = v.trim();
+        if val.is_empty() || val == "n/a" || val == "0" {
+            continue;
+        }
+        if k.trim() == "LastTriggerUSec" {
+            last_run = Some(val.to_string());
+        } else if k.trim() == "NextElapseUSecRealtime" {
+            next_run = Some(val.to_string());
+        }
+    }
+    (last_run, next_run)
+}
+
+/// Inspects unit/plist/task state using a caller-supplied [`TimerCommandRunner`].
+pub fn radar_timer_status_with_runner(
+    profile: &PlatformProfile,
+    paths: &StandardPaths,
+    runner: &dyn TimerCommandRunner,
+) -> TimerStatus {
     match &profile.os {
         OsKind::Linux(_) => {
             let timer_path = systemd_user_dir(paths).join(SYSTEMD_TIMER_NAME);
@@ -103,14 +289,35 @@ pub fn radar_timer_status(profile: &PlatformProfile, paths: &StandardPaths) -> T
                 let interval = std::fs::read_to_string(&timer_path)
                     .ok()
                     .and_then(|c| parse_systemd_interval(&c));
+                let active = parse_systemd_is_active_result(
+                    runner.run("systemctl", &["--user", "is-active", SYSTEMD_TIMER_NAME]),
+                );
+                let (last_run_at, next_run_at) = runner
+                    .run(
+                        "systemctl",
+                        &[
+                            "--user",
+                            "show",
+                            SYSTEMD_TIMER_NAME,
+                            "--property=LastTriggerUSec,NextElapseUSecRealtime",
+                        ],
+                    )
+                    .map(|out| parse_systemd_show_timestamps(&out))
+                    .unwrap_or((None, None));
+                let detail = match active {
+                    Some(true) => "systemd --user timer unit present and active".to_string(),
+                    Some(false) => "systemd --user timer unit present (inactive)".to_string(),
+                    None => "systemd --user timer unit present".to_string(),
+                };
                 TimerStatus {
                     installed: true,
                     backend: "systemd-user".to_string(),
                     unit_path: Some(timer_path),
                     interval_minutes: interval,
-                    detail: "systemd --user timer unit present".to_string(),
-                    active: Some(true),
-                    ..TimerStatus::default()
+                    detail,
+                    active,
+                    last_run_at,
+                    next_run_at,
                 }
             } else {
                 TimerStatus {
@@ -130,13 +337,21 @@ pub fn radar_timer_status(profile: &PlatformProfile, paths: &StandardPaths) -> T
                 let interval = std::fs::read_to_string(&plist_path)
                     .ok()
                     .and_then(|c| parse_launchd_interval(&c));
+                let target = current_launchd_gui_domain_target(LAUNCHD_LABEL);
+                let active =
+                    parse_launchctl_print_result(runner.run("launchctl", &["print", &target]));
+                let detail = match active {
+                    Some(true) => "LaunchAgent plist present and loaded".to_string(),
+                    Some(false) => "LaunchAgent plist present (not loaded)".to_string(),
+                    None => "LaunchAgent plist present".to_string(),
+                };
                 TimerStatus {
                     installed: true,
                     backend: "launchd".to_string(),
                     unit_path: Some(plist_path),
                     interval_minutes: interval,
-                    detail: "LaunchAgent plist present".to_string(),
-                    active: Some(true),
+                    detail,
+                    active,
                     ..TimerStatus::default()
                 }
             } else {
@@ -152,39 +367,40 @@ pub fn radar_timer_status(profile: &PlatformProfile, paths: &StandardPaths) -> T
             }
         }
         OsKind::Windows { .. } => {
-            #[cfg(target_os = "windows")]
-            {
-                if let Ok(out) =
-                    OsTimerCommandRunner.run("schtasks", &["/Query", "/TN", WINDOWS_TASK_NAME])
-                {
-                    return TimerStatus {
+            match runner.run(
+                "schtasks",
+                &["/Query", "/TN", WINDOWS_TASK_NAME, "/FO", "LIST", "/V"],
+            ) {
+                Ok(out) => {
+                    let (active, last_run_at, next_run_at) = parse_schtasks_query_output(&out);
+                    let detail = out
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("Scheduled task {WINDOWS_TASK_NAME} present"));
+                    TimerStatus {
                         installed: true,
                         backend: "windows-task-scheduler".to_string(),
                         unit_path: None,
                         interval_minutes: None,
-                        detail: if out.is_empty() {
-                            format!("Scheduled task {WINDOWS_TASK_NAME} present")
-                        } else {
-                            out.lines()
-                                .next()
-                                .unwrap_or("Scheduled task present")
-                                .to_string()
-                        },
-                        active: Some(true),
-                        ..TimerStatus::default()
-                    };
+                        detail,
+                        active,
+                        last_run_at,
+                        next_run_at,
+                    }
                 }
-            }
-            TimerStatus {
-                installed: false,
-                backend: "windows-task-scheduler".to_string(),
-                unit_path: None,
-                interval_minutes: None,
-                detail:
-                    "Use `schtasks /Query /TN BroomieJunkRadar` to verify scheduled task status"
-                        .to_string(),
-                active: Some(false),
-                ..TimerStatus::default()
+                Err(_) => TimerStatus {
+                    installed: false,
+                    backend: "windows-task-scheduler".to_string(),
+                    unit_path: None,
+                    interval_minutes: None,
+                    detail:
+                        "Use `schtasks /Query /TN BroomieJunkRadar` to verify scheduled task status"
+                            .to_string(),
+                    active: Some(false),
+                    ..TimerStatus::default()
+                },
             }
         }
     }
@@ -338,7 +554,7 @@ fn install_launchd(
 
     std::fs::write(&plist_path, plist_content)?;
     let plist_str = plist_path.to_string_lossy().into_owned();
-    runner.run("launchctl", &["load", "-w", &plist_str])?;
+    install_launchd_agent(runner, &plist_str, LAUNCHD_LABEL)?;
 
     Ok(TimerStatus {
         installed: true,
@@ -357,9 +573,7 @@ fn uninstall_launchd(
 ) -> Result<TimerStatus, MonitorError> {
     let plist_path = launchd_plist_path(paths);
     let plist_str = plist_path.to_string_lossy().into_owned();
-    if let Err(err) = runner.run("launchctl", &["unload", "-w", &plist_str]) {
-        tracing::debug!(%err, "launchctl unload returned error during uninstall");
-    }
+    uninstall_launchd_agent(runner, &plist_str, LAUNCHD_LABEL);
     if plist_path.exists() {
         std::fs::remove_file(&plist_path)?;
     }
@@ -468,6 +682,7 @@ pub(crate) fn escape_systemd_exec_arg(raw: &str) -> Result<String, MonitorError>
     Ok(raw
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
+        .replace('$', "$$")
         .replace('%', "%%"))
 }
 
@@ -477,4 +692,173 @@ pub(crate) fn escape_xml(raw: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use broomie_platform::{LinuxDistro, OsKind};
+    use std::sync::Mutex;
+    use tempfile::TempDir;
+
+    type RunnerHandler = Box<dyn Fn(&str, &[&str]) -> Result<String, MonitorError> + Send + Sync>;
+
+    struct ScriptedRunner {
+        handler: RunnerHandler,
+        calls: Mutex<Vec<(String, Vec<String>)>>,
+    }
+
+    impl ScriptedRunner {
+        fn new<F>(f: F) -> Self
+        where
+            F: Fn(&str, &[&str]) -> Result<String, MonitorError> + Send + Sync + 'static,
+        {
+            Self {
+                handler: Box::new(f),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl TimerCommandRunner for ScriptedRunner {
+        fn run(&self, program: &str, args: &[&str]) -> Result<String, MonitorError> {
+            if let Ok(mut g) = self.calls.lock() {
+                g.push((
+                    program.to_string(),
+                    args.iter().map(|s| (*s).to_string()).collect(),
+                ));
+            }
+            (self.handler)(program, args)
+        }
+    }
+
+    #[test]
+    fn timer_status_queries_real_active_state_via_runner_across_oses() {
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let mut profile = PlatformProfile::detect();
+
+        // Linux: unit file present, `systemctl --user is-active` returns `inactive` -> active == Some(false)
+        profile.os = OsKind::Linux(LinuxDistro::Ubuntu);
+        let unit_dir = systemd_user_dir(&paths);
+        std::fs::create_dir_all(&unit_dir).expect("mkdir systemd");
+        std::fs::write(
+            unit_dir.join(SYSTEMD_TIMER_NAME),
+            "[Timer]\nOnUnitActiveSec=15m\n",
+        )
+        .expect("write timer");
+
+        let inactive_linux = ScriptedRunner::new(|prog, args| {
+            if prog == "systemctl" && args.contains(&"is-active") {
+                Err(MonitorError::TimerCommand(
+                    "`systemctl --user is-active broomie-radar.timer` exited with 3: inactive"
+                        .to_string(),
+                ))
+            } else {
+                Ok(String::new())
+            }
+        });
+        let st_inactive = radar_timer_status_with_runner(&profile, &paths, &inactive_linux);
+        assert!(st_inactive.installed);
+        assert_eq!(st_inactive.active, Some(false));
+        assert_eq!(st_inactive.interval_minutes, Some(15));
+
+        let active_linux = ScriptedRunner::new(|prog, args| {
+            if prog == "systemctl" && args.contains(&"is-active") {
+                Ok("active".to_string())
+            } else if prog == "systemctl" && args.contains(&"show") {
+                Ok("LastTriggerUSec=2026-12-06 10:00:00 UTC\nNextElapseUSecRealtime=2026-12-06 10:15:00 UTC\n".to_string())
+            } else {
+                Ok(String::new())
+            }
+        });
+        let st_active = radar_timer_status_with_runner(&profile, &paths, &active_linux);
+        assert!(st_active.installed);
+        assert_eq!(st_active.active, Some(true));
+        assert_eq!(
+            st_active.last_run_at.as_deref(),
+            Some("2026-12-06 10:00:00 UTC")
+        );
+
+        // macOS: plist present, `launchctl print` reports `state = not running` -> active == Some(false)
+        profile.os = OsKind::MacOs {
+            version: "15.2".to_string(),
+        };
+        let plist_path = launchd_plist_path(&paths);
+        std::fs::create_dir_all(plist_path.parent().expect("parent")).expect("mkdir launchagents");
+        std::fs::write(
+            &plist_path,
+            "<key>StartInterval</key><integer>1800</integer>",
+        )
+        .expect("write plist");
+
+        let mac_inactive = ScriptedRunner::new(|prog, args| {
+            assert_eq!(prog, "launchctl");
+            assert_eq!(args[0], "print");
+            Ok("gui/501/com.broomie.radar = {\n\tstate = not running\n}".to_string())
+        });
+        let mac_st = radar_timer_status_with_runner(&profile, &paths, &mac_inactive);
+        assert!(mac_st.installed);
+        assert_eq!(mac_st.active, Some(false));
+
+        let mac_active = ScriptedRunner::new(|_, _| {
+            Ok("gui/501/com.broomie.radar = {\n\tstate = waiting\n}".to_string())
+        });
+        assert_eq!(
+            radar_timer_status_with_runner(&profile, &paths, &mac_active).active,
+            Some(true)
+        );
+
+        // Windows: `schtasks /Query /TN BroomieJunkRadar /FO LIST /V` parses Disabled vs Ready
+        profile.os = OsKind::Windows {
+            build: "26100".to_string(),
+        };
+        let win_disabled = ScriptedRunner::new(|prog, args| {
+            assert_eq!(prog, "schtasks");
+            assert!(args.contains(&"/Query"));
+            Ok("TaskName: \\BroomieJunkRadar\nStatus: Disabled\nLast Run Time: N/A\nNext Run Time: Disabled\n".to_string())
+        });
+        let win_st = radar_timer_status_with_runner(&profile, &paths, &win_disabled);
+        assert!(win_st.installed);
+        assert_eq!(win_st.active, Some(false));
+        assert_eq!(win_st.last_run_at, None);
+    }
+
+    #[test]
+    fn mon21_launchctl_uses_bootstrap_bootout_and_systemd_escapes_dollar() {
+        let escaped = escape_systemd_exec_arg("/opt/$APP/bin%v")
+            .unwrap_or_else(|e| panic!("escape failed: {e}"));
+        assert_eq!(escaped, "/opt/$$APP/bin%%v");
+
+        let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let mut profile = PlatformProfile::detect();
+        profile.os = OsKind::MacOs {
+            version: "15.2".into(),
+        };
+        let runner = ScriptedRunner::new(|_, _| Ok(String::new()));
+        assert!(
+            install_radar_timer(
+                15,
+                &profile,
+                &paths,
+                Path::new("/usr/local/bin/broomie"),
+                &runner
+            )
+            .is_ok()
+        );
+        assert!(uninstall_radar_timer(&profile, &paths, &runner).is_ok());
+
+        let calls = runner
+            .calls
+            .lock()
+            .unwrap_or_else(|e| panic!("lock failed: {e}"));
+        assert!(
+            calls.iter().any(|(p, args)| p == "launchctl"
+                && args.first().map(String::as_str) == Some("bootstrap"))
+        );
+        assert!(calls.iter().any(
+            |(p, args)| p == "launchctl" && args.first().map(String::as_str) == Some("bootout")
+        ));
+    }
 }

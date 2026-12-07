@@ -10,7 +10,7 @@
 //! - Restores entries atomically with `validate_safe_restore_target` and no-clobber
 //!   guarantees.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{ConflictPolicy, RecoveryError};
 use crate::safety::{
-    lexical_normalize, numbered_filename, portable_name, validate_safe_restore_target,
-    write_atomic_noclobber,
+    lexical_normalize, numbered_filename, open_readonly_nofollow, portable_name,
+    sanitize_restore_target_leaf, validate_safe_restore_target, write_atomic_noclobber,
 };
 
 const IO_BUF_BYTES: usize = 64 * 1024;
@@ -71,7 +71,7 @@ pub struct VaultSnapshotItem {
     pub vault_path: PathBuf,
     /// Payload size in bytes.
     pub size_bytes: u64,
-    /// Pure-Rust SHA-256 hex digest of the protected payload.
+    /// 64-character BLAKE3 hex digest of the protected payload (computed post-clone).
     pub content_hash: String,
     /// UTC timestamp when this snapshot was created.
     pub created_at: DateTime<Utc>,
@@ -92,6 +92,15 @@ pub struct VaultProtectOutcome {
     pub evicted_count: usize,
     /// Total bytes freed by quota eviction.
     pub evicted_bytes: u64,
+}
+
+/// Outcome returned by [`vault_protect_file_with_total`], including evicted entry IDs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultProtectWithEvictions {
+    /// Newly created vault snapshot record and eviction byte/count summary.
+    pub outcome: VaultProtectOutcome,
+    /// Entry IDs of oldest snapshots evicted after clone + `sync_all` succeeded.
+    pub evicted_ids: Vec<String>,
 }
 
 /// Outcome returned by [`vault_restore_entry`].
@@ -116,160 +125,7 @@ pub struct VaultPruneSummary {
     pub freed_bytes: u64,
 }
 
-/// Attempts an OS-native zero-copy copy-on-write clone from `src` to `dst`, falling back
-/// gracefully to a regular byte-for-byte copy on unsupported filesystems or Windows.
-///
-/// Returns `Ok(true)` when a zero-copy CoW clone succeeded, or `Ok(false)` when regular
-/// copy fallback was used. Rejects symlinks and non-regular source files.
-pub fn try_cow_clone_file(src: &Path, dst: &Path) -> std::io::Result<bool> {
-    let meta = fs::symlink_metadata(src)?;
-    if meta.file_type().is_symlink() {
-        return Err(std::io::Error::new(
-            ErrorKind::InvalidInput,
-            format!("refusing to clone symlink {}", src.display()),
-        ));
-    }
-    if !meta.is_file() {
-        return Err(std::io::Error::new(
-            ErrorKind::InvalidInput,
-            format!("source {} is not a regular file", src.display()),
-        ));
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        linux_cow_clone_or_copy(src, dst)
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        macos_cow_clone_or_copy(src, dst)
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        regular_copy_create_new(src, dst)?;
-        Ok(false)
-    }
-}
-
-fn open_dst_create_new(dst: &Path) -> std::io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(dst)
-}
-
-fn regular_copy_into_open_file(src: &Path, dst_file: &mut File) -> std::io::Result<()> {
-    let mut src_file = File::open(src)?;
-    let _copied = std::io::copy(&mut src_file, dst_file)?;
-    dst_file.flush()?;
-    dst_file.sync_all()?;
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn regular_copy_create_new(src: &Path, dst: &Path) -> std::io::Result<()> {
-    let mut dst_file = open_dst_create_new(dst)?;
-    if let Err(err) = regular_copy_into_open_file(src, &mut dst_file) {
-        drop(dst_file);
-        if let Err(rm_err) = fs::remove_file(dst) {
-            tracing::debug!(path = %dst.display(), error = %rm_err, "failed removing partial vault copy");
-        }
-        return Err(err);
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn linux_cow_clone_or_copy(src: &Path, dst: &Path) -> std::io::Result<bool> {
-    use std::ffi::{c_int, c_ulong};
-    use std::os::fd::AsRawFd;
-
-    #[cfg(target_env = "musl")]
-    type IoctlRequest = c_int;
-    #[cfg(not(target_env = "musl"))]
-    type IoctlRequest = c_ulong;
-
-    // `_IOW(0x94, 9, int)` from `<linux/fs.h>`.
-    #[cfg(target_env = "musl")]
-    const FICLONE: IoctlRequest = 0x4004_9409u32 as c_int;
-    #[cfg(not(target_env = "musl"))]
-    const FICLONE: IoctlRequest = 0x4004_9409 as c_ulong;
-
-    unsafe extern "C" {
-        fn ioctl(fd: c_int, request: IoctlRequest, ...) -> c_int;
-    }
-
-    let src_file = File::open(src)?;
-    let mut dst_file = open_dst_create_new(dst)?;
-
-    // SAFETY: `dst_file` and `src_file` are valid open file descriptors; `FICLONE` takes the
-    // source file descriptor (`c_int`) as its third variadic argument and clones extents into
-    // `dst_file` without mutating `src_file`.
-    let rc = unsafe { ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd() as c_int) };
-    if rc == 0 {
-        dst_file.sync_all()?;
-        return Ok(true);
-    }
-
-    let err = std::io::Error::last_os_error();
-    let unsupported = matches!(err.raw_os_error(), Some(95 | 18 | 22 | 38 | 25));
-    if !unsupported {
-        drop(dst_file);
-        if let Err(rm_err) = fs::remove_file(dst) {
-            tracing::debug!(path = %dst.display(), error = %rm_err, "failed removing failed FICLONE target");
-        }
-        return Err(err);
-    }
-
-    drop(src_file);
-    if let Err(copy_err) = regular_copy_into_open_file(src, &mut dst_file) {
-        drop(dst_file);
-        if let Err(rm_err) = fs::remove_file(dst) {
-            tracing::debug!(path = %dst.display(), error = %rm_err, "failed removing partial fallback copy");
-        }
-        return Err(copy_err);
-    }
-    Ok(false)
-}
-
-#[cfg(target_os = "macos")]
-fn macos_cow_clone_or_copy(src: &Path, dst: &Path) -> std::io::Result<bool> {
-    use std::ffi::{CString, c_char, c_int};
-    use std::os::unix::ffi::OsStrExt;
-
-    const CLONE_NOFOLLOW: u32 = 0x0001;
-
-    unsafe extern "C" {
-        fn clonefile(src: *const c_char, dst: *const c_char, flags: u32) -> c_int;
-    }
-
-    let src_c = CString::new(src.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "src contains NUL byte"))?;
-    let dst_c = CString::new(dst.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "dst contains NUL byte"))?;
-
-    // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C strings; `CLONE_NOFOLLOW` prevents
-    // following symlinks at `src_c`.
-    let rc = unsafe { clonefile(src_c.as_ptr(), dst_c.as_ptr(), CLONE_NOFOLLOW) };
-    if rc == 0 {
-        return Ok(true);
-    }
-
-    let err = std::io::Error::last_os_error();
-    let unsupported = matches!(err.raw_os_error(), Some(45 | 102 | 18 | 22 | 78));
-    if !unsupported {
-        return Err(err);
-    }
-
-    regular_copy_create_new(src, dst)?;
-    Ok(false)
-}
+pub use broomie_platform::try_cow_clone_file;
 
 /// Protects `src` into the opt-in recovery vault for `watched_root`.
 ///
@@ -277,16 +133,36 @@ fn macos_cow_clone_or_copy(src: &Path, dst: &Path) -> std::io::Result<bool> {
 /// - `config.enabled == true` and `watched_root` explicitly listed in `config.watched_dirs`
 /// - `src` strictly inside `watched_root`
 /// - Rejects symlinks, non-regular files, and cloud placeholders (`broomie_platform::is_cloud_placeholder`)
-/// - Ensures `config.vault_root` exists with `0o700` permissions on Unix
-/// - Streams pure-Rust SHA-256 content hash
-/// - Evicts oldest entries first to keep total vault usage within `config.max_total_bytes`
-/// - Clones `src` using [`try_cow_clone_file`]
+/// - Ensures `config.vault_root` exists with `0o700` permissions on Unix and resides on the same
+///   filesystem (`st_dev` / Windows volume) as `src`
+/// - Clones `src` using [`try_cow_clone_file`] + `sync_all()` first
+/// - Streams post-clone **BLAKE3** content hash
+/// - Evicts oldest entries only after clone + `sync_all` succeed
 pub fn vault_protect_file(
     src: &Path,
     watched_root: &Path,
     config: &VaultConfig,
     existing_entries: &[VaultSnapshotItem],
 ) -> Result<VaultProtectOutcome, RecoveryError> {
+    let existing_total = existing_entries
+        .iter()
+        .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+    let res =
+        vault_protect_file_with_total(src, watched_root, config, existing_total, existing_entries)?;
+    Ok(res.outcome)
+}
+
+/// Quota-aware variant of [`vault_protect_file`] accepting a pre-computed `existing_total_bytes`
+/// and a bounded slice of oldest eviction candidates (e.g. from SQLite `sum_vault_bytes` +
+/// `list_vault_eviction_candidates`), returning the IDs of evicted entries alongside
+/// [`VaultProtectOutcome`].
+pub fn vault_protect_file_with_total(
+    src: &Path,
+    watched_root: &Path,
+    config: &VaultConfig,
+    existing_total_bytes: u64,
+    oldest_eviction_candidates: &[VaultSnapshotItem],
+) -> Result<VaultProtectWithEvictions, RecoveryError> {
     if !config.enabled {
         return Err(RecoveryError::UnsafeTargetPath {
             path: src.to_path_buf(),
@@ -346,17 +222,48 @@ pub fn vault_protect_file(
     }
 
     ensure_vault_root_dir(&config.vault_root)?;
-    let content_hash = sha256_file_hex(src, size_bytes)?;
+    verify_same_filesystem(src, &meta, &config.vault_root)?;
 
-    // Enforce max_total_bytes by evicting oldest entries first before adding the new snapshot.
-    let mut ordered: Vec<&VaultSnapshotItem> = existing_entries.iter().collect();
+    let now = Utc::now();
+    let seq = VAULT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let leaf = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(portable_name)
+        .unwrap_or_else(|| "snapshot.bin".to_string());
+    let staging_name = portable_name(&format!(".staging-{}-{seq}_{leaf}", now.timestamp_millis()));
+    let staging_path = config.vault_root.join(staging_name);
+
+    // Clone and sync BEFORE hashing or evicting any existing vault snapshots.
+    let used_cow_clone = try_cow_clone_file(src, &staging_path)?;
+
+    let content_hash = match blake3_file_hex(&staging_path, size_bytes) {
+        Ok(h) => h,
+        Err(err) => {
+            drop(fs::remove_file(&staging_path));
+            return Err(err);
+        }
+    };
+
+    let hash_short = &content_hash[..12.min(content_hash.len())];
+    let id = format!("vault-{}-{seq}-{hash_short}", now.timestamp_millis());
+    let vault_filename = portable_name(&format!("{id}_{leaf}"));
+    let vault_path = config.vault_root.join(vault_filename);
+
+    if let Err(err) = fs::rename(&staging_path, &vault_path) {
+        drop(fs::remove_file(&staging_path));
+        return Err(RecoveryError::Io(err));
+    }
+    sync_dir_best_effort(&config.vault_root);
+
+    // Enforce max_total_bytes by evicting oldest entries ONLY after clone + sync_all succeeded.
+    let mut ordered: Vec<&VaultSnapshotItem> = oldest_eviction_candidates.iter().collect();
     ordered.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
 
-    let mut current_total: u64 = ordered
-        .iter()
-        .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+    let mut current_total = existing_total_bytes;
     let mut evicted_count = 0usize;
     let mut evicted_bytes = 0u64;
+    let mut evicted_ids = Vec::new();
 
     for old in ordered {
         if current_total.saturating_add(size_bytes) <= config.max_total_bytes {
@@ -365,6 +272,7 @@ pub fn vault_protect_file(
         current_total = current_total.saturating_sub(old.size_bytes);
         evicted_count += 1;
         evicted_bytes = evicted_bytes.saturating_add(old.size_bytes);
+        evicted_ids.push(old.id.clone());
 
         if old.vault_path.starts_with(&config.vault_root)
             && let Err(err) = fs::remove_file(&old.vault_path)
@@ -378,35 +286,25 @@ pub fn vault_protect_file(
         }
     }
 
-    let now = Utc::now();
-    let seq = VAULT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let hash_short = &content_hash[..12.min(content_hash.len())];
-    let id = format!("vault-{}-{seq}-{hash_short}", now.timestamp_millis());
-    let leaf = src
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(portable_name)
-        .unwrap_or_else(|| "snapshot.bin".to_string());
-    let vault_filename = portable_name(&format!("{id}_{leaf}"));
-    let vault_path = config.vault_root.join(vault_filename);
-
-    let used_cow_clone = try_cow_clone_file(src, &vault_path)?;
     let expires_at = now + Duration::days(i64::from(config.retention_days));
 
-    Ok(VaultProtectOutcome {
-        entry: VaultSnapshotItem {
-            id,
-            original_path: src.to_path_buf(),
-            vault_path,
-            size_bytes,
-            content_hash,
-            created_at: now,
-            expires_at,
-            watched_root: watched_root.to_path_buf(),
-            used_cow_clone,
+    Ok(VaultProtectWithEvictions {
+        outcome: VaultProtectOutcome {
+            entry: VaultSnapshotItem {
+                id,
+                original_path: src.to_path_buf(),
+                vault_path,
+                size_bytes,
+                content_hash,
+                created_at: now,
+                expires_at,
+                watched_root: watched_root.to_path_buf(),
+                used_cow_clone,
+            },
+            evicted_count,
+            evicted_bytes,
         },
-        evicted_count,
-        evicted_bytes,
+        evicted_ids,
     })
 }
 
@@ -420,21 +318,22 @@ pub fn vault_restore_entry(
     forbidden_prefixes: &[PathBuf],
 ) -> Result<VaultRestoreOutcome, RecoveryError> {
     let raw_target = dest_override.unwrap_or(&entry.original_path);
-    let safe_target = validate_safe_restore_target(raw_target, forbidden_prefixes)?;
+    let sanitized_target = sanitize_restore_target_leaf(raw_target);
+    let safe_target = validate_safe_restore_target(&sanitized_target, forbidden_prefixes)?;
     let dest_dir = safe_target
         .parent()
         .ok_or_else(|| RecoveryError::UnsafeTargetPath {
             path: safe_target.clone(),
             reason: "restore target has no parent directory".to_string(),
         })?;
-    let raw_filename = safe_target
+    let safe_filename = safe_target
         .file_name()
         .and_then(|n| n.to_str())
+        .map(str::to_string)
         .ok_or_else(|| RecoveryError::UnsafeTargetPath {
             path: safe_target.clone(),
             reason: "restore target has no filename".to_string(),
         })?;
-    let safe_filename = portable_name(raw_filename);
     let planned_path = dest_dir.join(&safe_filename);
 
     let vault_meta = fs::symlink_metadata(&entry.vault_path)?;
@@ -486,15 +385,24 @@ pub fn vault_restore_entry(
 
     let mut bytes_written = 0u64;
     let written_path = write_atomic_noclobber(dest_dir, &safe_filename, |out| {
-        let mut src_file = File::open(&entry.vault_path)?;
+        let mut src_file = open_readonly_nofollow(&entry.vault_path)?;
+        let mut hasher = blake3::Hasher::new();
         let mut buf = [0u8; IO_BUF_BYTES];
         loop {
             let n = src_file.read(&mut buf)?;
             if n == 0 {
                 break;
             }
+            hasher.update(&buf[..n]);
             out.write_all(&buf[..n])?;
             bytes_written = bytes_written.saturating_add(n as u64);
+        }
+        let actual_hash = hasher.finalize().to_hex();
+        if actual_hash.as_str() != entry.content_hash {
+            return Err(RecoveryError::InvalidFormat(format!(
+                "vault snapshot BLAKE3 checksum mismatch for {} (expected {}, got {})",
+                entry.id, entry.content_hash, actual_hash
+            )));
         }
         Ok(())
     })?;
@@ -577,20 +485,193 @@ fn paths_equivalent(a: &Path, b: &Path) -> bool {
 fn is_path_within_root(path: &Path, root: &Path) -> Result<bool, RecoveryError> {
     let norm_path = lexical_normalize(path)?;
     let norm_root = lexical_normalize(root)?;
-    if norm_path.starts_with(&norm_root) {
-        return Ok(true);
+
+    // Resolve the deepest existing ancestor (checking symlink_metadata to catch dangling symlinks too)
+    // before checking containment so symlinked parent components inside `root` can never escape.
+    if let Ok(canon_root) = fs::canonicalize(root) {
+        let mut cur: Option<&Path> = Some(&norm_path);
+        while let Some(ancestor) = cur {
+            if fs::symlink_metadata(ancestor).is_ok() {
+                let Ok(canon_ancestor) = fs::canonicalize(ancestor) else {
+                    return Ok(false);
+                };
+                let tail = norm_path.strip_prefix(ancestor).unwrap_or(Path::new(""));
+                let resolved = lexical_normalize(&canon_ancestor.join(tail))?;
+                return Ok(resolved.starts_with(&canon_root));
+            }
+            cur = ancestor.parent();
+        }
+        return Ok(false);
     }
-    if let (Some(parent), Ok(canon_root)) = (path.parent(), fs::canonicalize(root))
-        && let Ok(canon_parent) = fs::canonicalize(parent)
-    {
-        return Ok(canon_parent.starts_with(&canon_root));
+
+    // Fallback when `root` itself does not yet exist on disk: still reject any existing symlink prefix.
+    if !norm_path.starts_with(&norm_root) {
+        return Ok(false);
     }
-    Ok(false)
+    let mut probe: Option<&Path> = Some(&norm_path);
+    while let Some(p) = probe {
+        if let Ok(meta) = fs::symlink_metadata(p)
+            && meta.file_type().is_symlink()
+        {
+            return Ok(false);
+        }
+        if p == norm_root {
+            break;
+        }
+        probe = p.parent();
+    }
+    Ok(true)
 }
 
-fn sha256_file_hex(path: &Path, expected_len: u64) -> Result<String, RecoveryError> {
+fn verify_same_filesystem(
+    src: &Path,
+    src_meta: &fs::Metadata,
+    vault_root: &Path,
+) -> Result<(), RecoveryError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = src;
+        let vault_meta = fs::metadata(vault_root)?;
+        if src_meta.dev() != vault_meta.dev() {
+            return Err(RecoveryError::UnsafeTargetPath {
+                path: vault_root.to_path_buf(),
+                reason: format!(
+                    "vault_root resides on a different filesystem (dev {}) than source (dev {})",
+                    vault_meta.dev(),
+                    src_meta.dev()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = src_meta;
+        if let (Some(src_vol), Some(vault_vol)) = (
+            windows_volume_serial(src, false),
+            windows_volume_serial(vault_root, true),
+        ) {
+            if src_vol != vault_vol {
+                return Err(RecoveryError::UnsafeTargetPath {
+                    path: vault_root.to_path_buf(),
+                    reason: format!(
+                        "vault_root resides on a different volume (0x{vault_vol:08X}) than source (0x{src_vol:08X})"
+                    ),
+                });
+            }
+            return Ok(());
+        }
+        if let (Some(src_root), Some(vault_vol_root)) =
+            (windows_volume_root(src), windows_volume_root(vault_root))
+            && !src_root.eq_ignore_ascii_case(&vault_vol_root)
+        {
+            return Err(RecoveryError::UnsafeTargetPath {
+                path: vault_root.to_path_buf(),
+                reason: format!(
+                    "vault_root volume root ({vault_vol_root}) differs from source ({src_root})"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (src, src_meta, vault_root);
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn windows_volume_serial(path: &Path, is_dir: bool) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
+    };
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let flags = if is_dir {
+        FILE_FLAG_BACKUP_SEMANTICS
+    } else {
+        0
+    };
+    // SAFETY: `wide` is null-terminated UTF-16, opened with zero desired access (metadata query).
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            flags,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain-old-data Win32 struct.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `handle` is valid and `info` is properly aligned and sized.
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    // SAFETY: `handle` was created by `CreateFileW` and must be closed once.
+    unsafe {
+        CloseHandle(handle);
+    }
+    if ok != 0 {
+        Some(info.dwVolumeSerialNumber)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn windows_volume_root(path: &Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut vol_buf = vec![0u16; 260];
+    // SAFETY: `wide` is null-terminated and `vol_buf` has 260 `u16` capacity.
+    let ok = unsafe {
+        GetVolumePathNameW(
+            wide.as_ptr(),
+            vol_buf.as_mut_ptr(),
+            u32::try_from(vol_buf.len()).unwrap_or(260),
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let nul = vol_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(vol_buf.len());
+    Some(String::from_utf16_lossy(&vol_buf[..nul]))
+}
+
+fn sync_dir_best_effort(dir: &Path) {
+    #[cfg(unix)]
+    {
+        if let Ok(f) = File::open(dir) {
+            drop(f.sync_all());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+}
+
+fn blake3_file_hex(path: &Path, expected_len: u64) -> Result<String, RecoveryError> {
     let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
+    let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; IO_BUF_BYTES];
     let mut read_total = 0u64;
     loop {
@@ -607,198 +688,54 @@ fn sha256_file_hex(path: &Path, expected_len: u64) -> Result<String, RecoveryErr
             path.display()
         ))));
     }
-    Ok(hasher.finalize_hex())
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
-/// Compact pure-Rust FIPS 180-4 SHA-256 streaming hasher (no external crate required).
-struct Sha256 {
-    state: [u32; 8],
-    bit_len: u64,
-    buf: [u8; 64],
-    buf_len: usize,
-}
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
 
-impl Sha256 {
-    const K: [u32; 64] = [
-        0x428a_2f98,
-        0x7137_4491,
-        0xb5c0_fbcf,
-        0xe9b5_dba5,
-        0x3956_c25b,
-        0x59f1_11f1,
-        0x923f_82a4,
-        0xab1c_5ed5,
-        0xd807_aa98,
-        0x1283_5b01,
-        0x2431_85be,
-        0x550c_7dc3,
-        0x72be_5d74,
-        0x80de_b1fe,
-        0x9bdc_06a7,
-        0xc19b_f174,
-        0xe49b_69c1,
-        0xefbe_4786,
-        0x0fc1_9dc6,
-        0x240c_a1cc,
-        0x2de9_2c6f,
-        0x4a74_84aa,
-        0x5cb0_a9dc,
-        0x76f9_88da,
-        0x983e_5152,
-        0xa831_c66d,
-        0xb003_27c8,
-        0xbf59_7fc7,
-        0xc6e0_0bf3,
-        0xd5a7_9147,
-        0x06ca_6351,
-        0x1429_2967,
-        0x27b7_0a85,
-        0x2e1b_2138,
-        0x4d2c_6dfc,
-        0x5338_0d13,
-        0x650a_7354,
-        0x766a_0abb,
-        0x81c2_c92e,
-        0x9272_2c85,
-        0xa2bf_e8a1,
-        0xa81a_664b,
-        0xc24b_8b70,
-        0xc76c_51a3,
-        0xd192_e819,
-        0xd699_0624,
-        0xf40e_3585,
-        0x106a_a070,
-        0x19a4_c116,
-        0x1e37_6c08,
-        0x2748_774c,
-        0x34b0_bcb5,
-        0x391c_0cb3,
-        0x4ed8_aa4a,
-        0x5b9c_ca4f,
-        0x682e_6ff3,
-        0x748f_82ee,
-        0x78a5_636f,
-        0x84c8_7814,
-        0x8cc7_0208,
-        0x90be_fffa,
-        0xa450_6ceb,
-        0xbef9_a3f7,
-        0xc671_78f2,
-    ];
+    #[test]
+    fn rec08_vault_blocks_symlink_parent_escape_and_verifies_blake3()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("watched");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&outside)?;
+        std::os::unix::fs::symlink(&outside, root.join("link"))?;
 
-    const fn new() -> Self {
-        Self {
-            state: [
-                0x6a09_e667,
-                0xbb67_ae85,
-                0x3c6e_f372,
-                0xa54f_f53a,
-                0x510e_527f,
-                0x9b05_688c,
-                0x1f83_d9ab,
-                0x5be0_cd19,
-            ],
-            bit_len: 0,
-            buf: [0u8; 64],
-            buf_len: 0,
-        }
-    }
+        assert!(!is_path_within_root(&root.join("link/secret.txt"), &root)?);
+        assert!(is_path_within_root(&root.join("real_sub/ok.txt"), &root)?);
 
-    fn update(&mut self, mut input: &[u8]) {
-        self.bit_len = self.bit_len.saturating_add((input.len() as u64) * 8);
-        if self.buf_len > 0 {
-            let take = (64 - self.buf_len).min(input.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&input[..take]);
-            self.buf_len += take;
-            input = &input[take..];
-            if self.buf_len == 64 {
-                let block = self.buf;
-                self.compress(&block);
-                self.buf_len = 0;
-            }
-        }
-        while input.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&input[..64]);
-            self.compress(&block);
-            input = &input[64..];
-        }
-        if !input.is_empty() {
-            self.buf[..input.len()].copy_from_slice(input);
-            self.buf_len = input.len();
-        }
-    }
+        let vault_root = tmp.path().join("vault");
+        fs::create_dir_all(&vault_root)?;
+        let payload = b"authentic-vault-bytes";
+        let vault_file = vault_root.join("snap.bin");
+        fs::write(&vault_file, b"tampered-vault-bytes")?;
 
-    fn finalize_hex(mut self) -> String {
-        let bit_len = self.bit_len;
-        self.buf[self.buf_len] = 0x80;
-        self.buf_len += 1;
-        if self.buf_len > 56 {
-            self.buf[self.buf_len..64].fill(0);
-            let block = self.buf;
-            self.compress(&block);
-            self.buf_len = 0;
-        }
-        self.buf[self.buf_len..56].fill(0);
-        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        let block = self.buf;
-        self.compress(&block);
-
-        let mut out = String::with_capacity(64);
-        for word in self.state {
-            use std::fmt::Write;
-            if write!(&mut out, "{word:08x}").is_err() {
-                break;
-            }
-        }
-        out
-    }
-
-    fn compress(&mut self, block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for (i, slot) in w.iter_mut().enumerate().take(16) {
-            let o = i * 4;
-            *slot = u32::from_be_bytes([block[o], block[o + 1], block[o + 2], block[o + 3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-        for (k_val, &w_val) in Self::K.iter().zip(w.iter()) {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(*k_val)
-                .wrapping_add(w_val);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
-        self.state[4] = self.state[4].wrapping_add(e);
-        self.state[5] = self.state[5].wrapping_add(f);
-        self.state[6] = self.state[6].wrapping_add(g);
-        self.state[7] = self.state[7].wrapping_add(h);
+        let entry = VaultSnapshotItem {
+            id: "v1".into(),
+            original_path: root.join("doc.txt"),
+            vault_path: vault_file,
+            size_bytes: payload.len() as u64,
+            content_hash: blake3::hash(payload).to_hex().to_string(),
+            created_at: Utc::now(),
+            expires_at: Utc::now() + Duration::days(1),
+            watched_root: root.clone(),
+            used_cow_clone: false,
+        };
+        let restore_dest = tmp.path().join("restore/doc.txt");
+        fs::create_dir_all(tmp.path().join("restore"))?;
+        let res = vault_restore_entry(
+            &entry,
+            Some(&restore_dest),
+            ConflictPolicy::Rename,
+            false,
+            &[],
+        );
+        assert!(matches!(res, Err(RecoveryError::InvalidFormat(_))));
+        assert!(!restore_dest.exists());
+        Ok(())
     }
 }

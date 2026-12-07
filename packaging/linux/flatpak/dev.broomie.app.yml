@@ -1,0 +1,58 @@
+# Flatpak manifest for Broomie v1.0.0 (GPL-3.0-only)
+id: dev.broomie.app
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: broomie-gui
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --filesystem=home
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.freedesktop.Flatpak
+
+modules:
+  - name: broomie
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      env:
+        CARGO_HOME: /run/build/broomie/cargo
+    build-commands:
+      - cargo build --offline --locked --release -p broomie-cli -p broomie-gui
+      - install -Dm755 target/release/broomie /app/bin/broomie
+      - install -Dm755 target/release/broomie-gui /app/bin/broomie-gui
+      - install -Dm644 packaging/man/broomie.1 /app/share/man/man1/broomie.1
+      - install -Dm644 assets/linux/broomie.desktop /app/share/applications/dev.broomie.app.desktop
+      - desktop-file-edit --set-key=Icon --set-value=dev.broomie.app /app/share/applications/dev.broomie.app.desktop
+      - install -Dm644 packaging/linux/dev.broomie.app.metainfo.xml /app/share/metainfo/dev.broomie.app.metainfo.xml
+      - sed -i 's|<launchable type="desktop-id">broomie.desktop</launchable>|<launchable type="desktop-id">dev.broomie.app.desktop</launchable>|' /app/share/metainfo/dev.broomie.app.metainfo.xml
+      - install -Dm644 assets/icons/broomie.svg /app/share/icons/hicolor/scalable/apps/dev.broomie.app.svg
+      - install -Dm644 assets/icons/broomie-256.png /app/share/icons/hicolor/256x256/apps/dev.broomie.app.png
+      - install -Dm644 LICENSE /app/share/licenses/dev.broomie.app/LICENSE
+    sources:
+      - type: archive
+        url: https://github.com/era-oss/broomie/archive/refs/tags/v1.0.0.tar.gz
+        sha256: 0000000000000000000000000000000000000000000000000000000000000000
+      - type: archive
+        url: https://github.com/era-oss/broomie/releases/download/v1.0.0/broomie-v1.0.0-vendor.tar.xz
+        sha256: 0000000000000000000000000000000000000000000000000000000000000000
+        dest: vendor
+      - type: inline
+        dest: .cargo
+        dest-filename: config.toml
+        contents: |
+          [source.crates-io]
+          replace-with = "vendored-sources"
+
+          [source."git+https://github.com/anomalyco/rune?rev=3845da27466cc649437e1543cb51b8ec115df99c"]
+          git = "https://github.com/anomalyco/rune"
+          rev = "3845da27466cc649437e1543cb51b8ec115df99c"
+          replace-with = "vendored-sources"
+
+          [source.vendored-sources]
+          directory = "vendor"

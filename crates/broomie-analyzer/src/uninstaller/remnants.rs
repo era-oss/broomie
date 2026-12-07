@@ -383,6 +383,12 @@ pub fn scan_config_references(home: &Path, app_tokens: &[String]) -> Vec<ConfigR
     let mut refs = Vec::new();
     for rel in CONFIG_SCAN_REL_PATHS {
         let file_path = home.join(rel);
+        let Ok(sym_meta) = std::fs::symlink_metadata(&file_path) else {
+            continue;
+        };
+        if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+            continue;
+        }
         let Ok(file) = std::fs::File::open(&file_path) else {
             continue;
         };
@@ -535,6 +541,8 @@ pub fn find_app_remnants(
                 if is_protected_by_installed_sibling(raw_name, dot_boundary_only, ctx) {
                     continue;
                 }
+            } else if super::orphans::is_orphaned_data_allowlisted(raw_name) {
+                continue;
             } else if dot_boundary_only {
                 if installed_index.matches_dot_boundary(raw_name) {
                     continue;
@@ -794,16 +802,38 @@ pub fn is_personal_user_data_remnant(path: &Path, kind: RemnantKind) -> bool {
     true
 }
 
-fn is_protected_parent_or_personal_dir(path: &Path, paths: &StandardPaths) -> bool {
-    if path == paths.home || paths.home.starts_with(path) {
+pub(super) fn is_protected_parent_or_personal_dir(path: &Path, paths: &StandardPaths) -> bool {
+    let norm_slashes = |p: &Path| {
+        p.to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_string()
+    };
+    let path_str = norm_slashes(path);
+    let lower = path_str.to_ascii_lowercase();
+    let home_str = norm_slashes(&paths.home);
+    let home_lower = home_str.to_ascii_lowercase();
+    let case_insensitive = cfg!(any(target_os = "windows", target_os = "macos"))
+        || (lower.len() >= 2
+            && lower.as_bytes()[0].is_ascii_alphabetic()
+            && lower.as_bytes()[1] == b':')
+        || lower.starts_with("/users/")
+        || lower.starts_with("/library/");
+
+    let same_or_parent = |child: &str, child_lower: &str, ancestor: &str, ancestor_lower: &str| {
+        if case_insensitive {
+            child_lower == ancestor_lower || child_lower.starts_with(&format!("{ancestor_lower}/"))
+        } else {
+            child == ancestor || child.starts_with(&format!("{ancestor}/"))
+        }
+    };
+
+    if same_or_parent(&home_str, &home_lower, &path_str, &lower) {
         return true;
     }
     if is_system_scoped_path(path) {
         return true;
     }
-
-    let path_str = path.to_string_lossy().replace('\\', "/");
-    let lower = path_str.trim_end_matches('/').to_ascii_lowercase();
     if lower.is_empty() || lower == "/" || (lower.len() == 2 && lower.ends_with(':')) {
         return true;
     }
@@ -819,13 +849,34 @@ fn is_protected_parent_or_personal_dir(path: &Path, paths: &StandardPaths) -> bo
         "/var",
         "/library",
         "/system",
-        "c:/program files",
-        "c:/program files (x86)",
-        "c:/programdata",
-        "c:/windows",
     ];
     if protected_exact.contains(&lower.as_str()) {
         return true;
+    }
+    // Protect core Windows directories on any drive letter (`C:\Windows`, `D:\Program Files`, etc.).
+    if lower.len() >= 3
+        && lower.as_bytes()[0].is_ascii_alphabetic()
+        && lower.as_bytes()[1] == b':'
+        && lower.as_bytes()[2] == b'/'
+    {
+        let drive_rel = &lower[3..];
+        if matches!(
+            drive_rel,
+            "program files" | "program files (x86)" | "programdata" | "windows"
+        ) || drive_rel.starts_with("windows/")
+        {
+            return true;
+        }
+    }
+    if broomie_platform::is_real_home_dir(&paths.home)
+        && let Some(sysroot) = std::env::var_os("SystemRoot")
+    {
+        let sr_str = norm_slashes(Path::new(&sysroot));
+        let sr_lower = sr_str.to_ascii_lowercase();
+        if !sr_lower.is_empty() && (lower == sr_lower || lower.starts_with(&format!("{sr_lower}/")))
+        {
+            return true;
+        }
     }
 
     let personal_subdirs = [
@@ -840,7 +891,9 @@ fn is_protected_parent_or_personal_dir(path: &Path, paths: &StandardPaths) -> bo
     ];
     for sub in personal_subdirs {
         let dir = paths.home.join(sub);
-        if path == dir || path.starts_with(&dir) {
+        let dir_str = norm_slashes(&dir);
+        let dir_lower = dir_str.to_ascii_lowercase();
+        if same_or_parent(&path_str, &lower, &dir_str, &dir_lower) {
             return true;
         }
     }
@@ -858,7 +911,14 @@ fn is_protected_parent_or_personal_dir(path: &Path, paths: &StandardPaths) -> bo
         paths.home.join(".local/share"),
         paths.home.join(".local/state"),
     ];
-    protected_home_roots.iter().any(|r| path == r)
+    protected_home_roots.iter().any(|r| {
+        let r_str = norm_slashes(r);
+        if case_insensitive {
+            lower == r_str.to_ascii_lowercase()
+        } else {
+            path_str == r_str
+        }
+    })
 }
 
 fn derive_forced_target_name(target_dir_or_name: &Path) -> Option<String> {
@@ -897,7 +957,7 @@ pub fn find_forced_uninstall_remnants(
     let mut seen_paths: HashSet<std::path::PathBuf> =
         remnants.iter().map(|r| r.path.clone()).collect();
 
-    if target_dir_or_name.exists()
+    if std::fs::symlink_metadata(target_dir_or_name).is_ok_and(|m| !m.file_type().is_symlink())
         && !is_protected_parent_or_personal_dir(target_dir_or_name, paths)
         && !seen_paths.contains(target_dir_or_name)
     {

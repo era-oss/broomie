@@ -5,6 +5,7 @@ mod dispatch;
 mod tasks;
 #[cfg(test)]
 mod tests;
+pub mod tray_overlay;
 mod tray_poll;
 
 use std::sync::Arc;
@@ -15,13 +16,13 @@ use broomie_core::{
     CoreBackend, CoreCommand, DEFAULT_UPDATE_REPO, ThemeKind, UpdateMethod, UpdatePackage,
     global_diagnostics,
 };
-use broomie_i18n::tr;
+use broomie_i18n::{tr, tr_fmt};
 use rune::{
     App, AppSpec, CloseResponse, Cx, El, Env, FieldMenuRequest, PopupMenuRequest, Runtime,
     ScrollSpec, Spring, Titlebar, Tx, col, el, icon, row, text,
 };
 use rune_kit::shell::{PaneMotion, SidebarPeek, SidebarToggle, SplitView};
-use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, glyphs};
+use rune_kit::{Button, ButtonVariant, ControlSize, Progress, ScrollBar, glyphs};
 
 use crate::adapter::GuiAdapter;
 use crate::components::detail_inspector::render_inspector;
@@ -30,7 +31,7 @@ use crate::components::inspector::hub_tabs_bar;
 use crate::components::modals::{OverlayMenuState, mount_global_overlays};
 use crate::components::sidebar::render_sidebar;
 use crate::components::toasts::render_toast_stack;
-use crate::state::{GuiAction, GuiHub, GuiSection, GuiState};
+use crate::state::{DiskSubView, GuiAction, GuiHub, GuiSection, GuiState, format_bytes};
 use crate::theme::BroomieTheme;
 use crate::views;
 use crate::widgets::GuiHost;
@@ -38,7 +39,7 @@ pub(crate) use dispatch::dispatch_headless;
 use dispatch::dispatch_live;
 use tasks::build_section_commands;
 pub use tasks::{GuiTaskManager, TaskSlot};
-pub use tray_poll::RuneAppState;
+pub use tray_poll::{DATASET_PACK_EXTENSIONS, RuneAppState};
 use tray_poll::{
     LIVE_POLL_INTERVAL, TRAY_POLL_INTERVAL, handle_global_key_capture, poll_app_state,
     should_hide_to_tray,
@@ -48,7 +49,7 @@ const EMBEDDED_APP_PNG: &[u8] = include_bytes!("../../../../assets/icons/broomie
 
 type ThemeCacheEntry = ((ThemeKind, bool), Arc<BroomieTheme>);
 
-fn resolve_cached_theme(kind: ThemeKind, system_dark: bool) -> Arc<BroomieTheme> {
+pub(super) fn resolve_cached_theme(kind: ThemeKind, system_dark: bool) -> Arc<BroomieTheme> {
     thread_local! {
         static CACHE: std::cell::RefCell<Vec<ThemeCacheEntry>> =
             const { std::cell::RefCell::new(Vec::new()) };
@@ -76,54 +77,51 @@ fn render_hub_subbar<S: GuiHost>(
 ) -> Option<El> {
     let hub = GuiHub::from_section(gui.section)?;
     let tabs: Vec<(&str, bool, GuiAction)> = match hub {
-        GuiHub::Home
-        | GuiHub::Storage
-        | GuiHub::Recovery
-        | GuiHub::AppsStartup
-        | GuiHub::Optimize
-        | GuiHub::Settings => return None,
-        GuiHub::Cleanup => vec![
+        GuiHub::Overview | GuiHub::Storage | GuiHub::Recovery => return None,
+        GuiHub::Clean => vec![
             (
-                match lang {
-                    broomie_core::Language::En => "System & Junk",
-                    broomie_core::Language::Vi => "Hệ thống & Rác",
-                },
+                tr(lang, "nav.section.system_privacy"),
                 gui.section == GuiSection::Cleaner,
                 GuiAction::Navigate(GuiSection::Cleaner),
             ),
             (
-                match lang {
-                    broomie_core::Language::En => "Developer Cleanup",
-                    broomie_core::Language::Vi => "Dọn dẹp Developer",
-                },
+                tr(lang, "nav.section.dev_ai_caches"),
                 gui.section == GuiSection::DevCaches,
                 GuiAction::Navigate(GuiSection::DevCaches),
             ),
         ],
-        GuiHub::MonitorAgents => vec![
+        GuiHub::Live => vec![
             (
-                match lang {
-                    broomie_core::Language::En => "Live Telemetry",
-                    broomie_core::Language::Vi => "Giám sát trực tiếp",
-                },
+                tr(lang, "nav.section.monitor"),
                 gui.section == GuiSection::Monitor,
                 GuiAction::Navigate(GuiSection::Monitor),
             ),
             (
-                match lang {
-                    broomie_core::Language::En => "Coding Agents",
-                    broomie_core::Language::Vi => "Coding Agents",
-                },
+                tr(lang, "nav.section.agents"),
                 gui.section == GuiSection::Agents,
                 GuiAction::Navigate(GuiSection::Agents),
             ),
             (
-                match lang {
-                    broomie_core::Language::En => "Junk Radar & Sentinel",
-                    broomie_core::Language::Vi => "Radar rác & Sentinel",
-                },
+                tr(lang, "nav.section.junk_radar_forensics"),
                 gui.section == GuiSection::JunkRadar,
                 GuiAction::Navigate(GuiSection::JunkRadar),
+            ),
+        ],
+        GuiHub::System => vec![
+            (
+                tr(lang, "nav.section.apps"),
+                gui.section == GuiSection::AppsStartup,
+                GuiAction::Navigate(GuiSection::AppsStartup),
+            ),
+            (
+                tr(lang, "nav.section.optimize_security"),
+                gui.section == GuiSection::Optimize,
+                GuiAction::Navigate(GuiSection::Optimize),
+            ),
+            (
+                tr(lang, "nav.section.settings"),
+                gui.section == GuiSection::Settings,
+                GuiAction::Navigate(GuiSection::Settings),
             ),
         ],
     };
@@ -184,7 +182,6 @@ fn render_shell<S: GuiHost>(
     if let Some(upd) = &gui.update_check
         && upd.update_available
         && !gui.update_banner_dismissed
-        && gui.section != GuiSection::Update
         && !(gui.section == GuiSection::Settings
             && gui.settings_tab == crate::state::SettingsTab::UpdatesAbout)
     {
@@ -240,29 +237,30 @@ fn render_shell<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::Navigate(GuiSection::Update));
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::OpenSettingsTab(crate::state::SettingsTab::UpdatesAbout),
+                        );
                     })
                     .build(k)
                     .key("update-banner-open-btn"),
             )
             .child(
-                Button::new(match active_lang {
-                    broomie_core::Language::En => "Dismiss",
-                    broomie_core::Language::Vi => "Đóng",
-                })
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .icon(&glyphs::CLOSE)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::DismissUpdateBanner);
-                })
-                .build(k)
-                .key("update-banner-dismiss-btn"),
+                Button::new(tr(active_lang, "impact.btn_dismiss"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .icon(&glyphs::CLOSE)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::DismissUpdateBanner);
+                    })
+                    .build(k)
+                    .key("update-banner-dismiss-btn"),
             );
         main_pane = main_pane.child(banner);
     }
 
-    let main_pane = main_pane.child(
+    let mut main_pane = main_pane.child(
         col()
             .key("main-scroll")
             .w_full()
@@ -279,6 +277,30 @@ fn render_shell<S: GuiHost>(
             .scroll_bar(k)
             .clip_fade(0.0, 6.0, 0.0, 12.0),
     );
+
+    // 5-Second Safety Countdown Undo Bar (non-blocking, strictly for Permanent / Shred / EmptyTrash)
+    if let Some(cd) = &gui.pending_irreversible_countdown {
+        main_pane = main_pane.child(render_irreversible_countdown_bar(
+            cd,
+            theme,
+            active_lang,
+            dispatch,
+        ));
+    }
+
+    // Pinned Sticky Collector Basket Dock outside main-scroll, strictly gated to
+    // Disk::{SpaceLens, LargeOld} so "disk-collector-basket-card" never duplicates in Basket.
+    if gui.section == GuiSection::Disk
+        && (gui.disk_subview == DiskSubView::SpaceLens
+            || (gui.disk_subview == DiskSubView::LargeOld && !gui.collector_basket.is_empty()))
+    {
+        main_pane = main_pane.child(render_pinned_disk_dock(
+            gui,
+            theme,
+            cx.is_reduced_motion(),
+            dispatch,
+        ));
+    }
 
     let has_unread = gui.unread_error_count > 0
         || gui
@@ -417,6 +439,93 @@ pub fn view_gui(state: &GuiState, cx: &mut Cx<GuiState>) -> El {
         |_, _, _| {},
         |_, _, _| {},
         dispatch_headless,
+    )
+}
+
+#[inline(never)]
+fn render_irreversible_countdown_bar<S: GuiHost>(
+    cd: &crate::state::PendingIrreversibleCountdown,
+    theme: &BroomieTheme,
+    active_lang: broomie_core::Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let secs_left = cd.remaining_ms.div_ceil(1000).max(1);
+    let pct = 1.0 - (cd.remaining_ms as f32 / cd.duration_ms.max(1) as f32).clamp(0.0, 1.0);
+    let msg = tr_fmt(
+        active_lang,
+        "countdown.banner_fmt",
+        &[
+            ("label", &cd.label),
+            ("count", &cd.item_count.to_string()),
+            ("bytes", &format_bytes(cd.total_bytes)),
+            ("secs", &secs_left.to_string()),
+        ],
+    );
+    col()
+        .key("irreversible-countdown-bar")
+        .role("status")
+        .label(msg.clone())
+        .w_full()
+        .min_w(0.0)
+        .px(20.0)
+        .pb(8.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .padding(10.0)
+                .gap(10.0)
+                .center_y()
+                .flex_wrap()
+                .radius(k.radius.md)
+                .fill(k.c.danger.bg)
+                .border(1.5, k.c.danger.border)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(
+                            text(msg)
+                                .font(k.ty.small_medium)
+                                .color(k.c.danger.fg)
+                                .wrap(),
+                        )
+                        .child(Progress::new(Some(pct)).build(k)),
+                )
+                .child(
+                    Button::new(tr(active_lang, "countdown.undo_cancel"))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::CancelIrreversibleCountdown);
+                        })
+                        .build(k)
+                        .key("irreversible-countdown-cancel-btn"),
+                )
+                .child(
+                    Button::new(tr(active_lang, "countdown.flush_now"))
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::FlushIrreversibleCountdownNow);
+                        })
+                        .build(k)
+                        .key("irreversible-countdown-flush-btn"),
+                ),
+        )
+}
+
+#[inline(never)]
+fn render_pinned_disk_dock<S: GuiHost>(
+    gui: &GuiState,
+    theme: &BroomieTheme,
+    reduced_motion: bool,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    el().w_full().min_w(0.0).px(20.0).pb(12.0).child(
+        views::disk::render_sticky_collector_basket_dock(gui, theme, reduced_motion, dispatch),
     )
 }
 
@@ -639,6 +748,7 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
             s.gui.widgets.clear_password();
             s.tray = None;
             s.last_tray_fingerprint = None;
+            s.tray_overlays.close_all(&mut s.gui);
             tx.quit();
             CloseResponse::Close
         });
@@ -675,12 +785,16 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
             last_auto_fetched_source: None,
             force_update_detaching_gen: None,
             force_update_prep_gen: 0,
+            tray_overlays: tray_overlay::TrayOverlays::default(),
             app_handle: init_handle,
         })
         .on_ready(move |_| {
             let ready_handle = ready_handle.clone();
             ready_handle.update(|state, tx| {
                 state.ensure_tray();
+                state
+                    .tray_overlays
+                    .ensure_prewarmed(&state.app_handle, &state.gui);
                 let (slot, cmds) =
                     build_section_commands(&state.gui, &state.home_dir, GuiSection::Dashboard);
                 state.gui.busy = true;

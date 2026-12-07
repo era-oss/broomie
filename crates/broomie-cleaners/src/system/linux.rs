@@ -9,15 +9,16 @@ use broomie_platform::{
 };
 use tokio_util::sync::CancellationToken;
 
+use crate::dev::toolchains::{NixProfileRoots, scan_nix_generations_with_roots};
 use crate::error::CleanerError;
 #[cfg(unix)]
 use crate::fs_util::current_unix_uid;
 use crate::fs_util::{
-    MIN_TEMP_ENTRY_AGE, ProtectedScanContext, VAR_TMP_MIN_ENTRY_AGE,
-    canonicalize_with_existing_prefix, emit_progress, is_ephemeral_cache_git_path, is_excluded,
-    is_program_in_path, is_protected_cleaner_target, is_protected_credential_or_env_component_name,
-    is_real_dir, make_item_id, measure_dir_if_safe_for_clean, measure_path, normalize_lexical_path,
-    run_blocking_scan,
+    MIN_TEMP_ENTRY_AGE, VAR_TMP_MIN_ENTRY_AGE, canonicalize_with_existing_prefix, emit_progress,
+    is_ephemeral_cache_git_path, is_excluded, is_program_in_path, is_protected_cleaner_target,
+    is_protected_credential_or_env_component_name, is_real_dir, make_item_id,
+    measure_dir_if_safe_for_clean, measure_path, normalize_lexical_path, run_blocking_scan,
+    shared_protected_scan_context,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
@@ -145,7 +146,7 @@ pub fn collect_linux_candidates_with_paccache(
 
     // systemd-journal
     let journal_path = PathBuf::from("/var/log/journal");
-    if journal_path.exists() {
+    if is_real_dir(&journal_path) {
         let elevation = if needs_elev {
             ElevationPlan::for_command(
                 profile,
@@ -205,7 +206,7 @@ pub fn collect_linux_candidates_with_paccache(
     // pacman
     if profile.has_pkg_manager(PackageManager::Pacman) {
         let pkg_cache = PathBuf::from("/var/cache/pacman/pkg");
-        if pkg_cache.exists() {
+        if is_real_dir(&pkg_cache) {
             if has_paccache {
                 let paccache_elev = if needs_elev {
                     ElevationPlan::for_command(
@@ -264,7 +265,7 @@ pub fn collect_linux_candidates_with_paccache(
     // yay AUR cache (user-owned)
     if profile.has_pkg_manager(PackageManager::Yay)
         && let Some(yay_cache) = paths.expand_template("~/.cache/yay")
-        && yay_cache.exists()
+        && is_real_dir(&yay_cache)
     {
         candidates.push(LinuxCandidate {
             id_suffix: "yay".to_string(),
@@ -281,7 +282,7 @@ pub fn collect_linux_candidates_with_paccache(
     // paru AUR cache (user-owned)
     if profile.has_pkg_manager(PackageManager::Paru)
         && let Some(paru_cache) = paths.expand_template("~/.cache/paru/clone")
-        && paru_cache.exists()
+        && is_real_dir(&paru_cache)
     {
         candidates.push(LinuxCandidate {
             id_suffix: "paru".to_string(),
@@ -298,7 +299,7 @@ pub fn collect_linux_candidates_with_paccache(
     // apt
     if profile.has_pkg_manager(PackageManager::Apt) {
         let apt_cache = PathBuf::from("/var/cache/apt/archives");
-        if apt_cache.exists() {
+        if is_real_dir(&apt_cache) {
             let elevation = if needs_elev {
                 ElevationPlan::for_command(
                     profile,
@@ -327,12 +328,12 @@ pub fn collect_linux_candidates_with_paccache(
 
     // dnf
     if profile.has_pkg_manager(PackageManager::Dnf) {
-        let dnf_cache = if Path::new("/var/cache/libdnf5").exists() {
+        let dnf_cache = if is_real_dir(Path::new("/var/cache/libdnf5")) {
             PathBuf::from("/var/cache/libdnf5")
         } else {
             PathBuf::from("/var/cache/dnf")
         };
-        if dnf_cache.exists() {
+        if is_real_dir(&dnf_cache) {
             let elevation = if needs_elev {
                 ElevationPlan::for_command(
                     profile,
@@ -363,7 +364,7 @@ pub fn collect_linux_candidates_with_paccache(
     if profile.has_pkg_manager(PackageManager::Flatpak) {
         if let Some(user_flatpak) = paths
             .expand_template("~/.local/share/flatpak")
-            .filter(|p| p.exists())
+            .filter(|p| is_real_dir(p))
         {
             candidates.push(LinuxCandidate {
                 id_suffix: "flatpak_user".to_string(),
@@ -386,7 +387,7 @@ pub fn collect_linux_candidates_with_paccache(
         }
 
         let sys_flatpak = PathBuf::from("/var/lib/flatpak");
-        if sys_flatpak.exists() {
+        if is_real_dir(&sys_flatpak) {
             let elevation = if needs_elev {
                 ElevationPlan::for_command(
                     profile,
@@ -421,7 +422,7 @@ pub fn collect_linux_candidates_with_paccache(
     // snap
     if profile.has_pkg_manager(PackageManager::Snap) {
         let snap_cache = PathBuf::from("/var/lib/snapd/cache");
-        if snap_cache.exists() {
+        if is_real_dir(&snap_cache) {
             let elevation = if needs_elev {
                 ElevationPlan::for_command(
                     profile,
@@ -456,7 +457,7 @@ pub fn collect_linux_candidates_with_paccache(
     // nix
     if profile.has_pkg_manager(PackageManager::Nix) {
         let nix_store = PathBuf::from("/nix/store");
-        if nix_store.exists() {
+        if is_real_dir(&nix_store) {
             candidates.push(LinuxCandidate {
                 id_suffix: "nix".to_string(),
                 label: "Nix Store Garbage Collection".to_string(),
@@ -500,6 +501,142 @@ pub fn collect_linux_candidates_with_paccache(
     candidates
 }
 
+/// Collects `nh clean`-style Nix profile generation pruning candidates while strictly protecting
+/// `/run/current-system`, `/run/booted-system`, and active user profile symlink targets.
+#[must_use]
+pub fn collect_nix_retention_candidates_for_linux(
+    profile: &PlatformProfile,
+    paths: &StandardPaths,
+    keep_latest_n: usize,
+) -> Vec<LinuxCandidate> {
+    let roots = NixProfileRoots::for_paths(paths);
+    collect_nix_retention_candidates_with_roots(profile, &roots, keep_latest_n)
+}
+
+/// Variant of [`collect_nix_retention_candidates_for_linux`] accepting explicit [`NixProfileRoots`]
+/// for deterministic testing of `/run/current-system`, `/run/booted-system`, and active profile links.
+#[must_use]
+pub fn collect_nix_retention_candidates_with_roots(
+    profile: &PlatformProfile,
+    roots: &NixProfileRoots,
+    keep_latest_n: usize,
+) -> Vec<LinuxCandidate> {
+    if !matches!(profile.os, OsKind::Linux(_)) {
+        return Vec::new();
+    }
+
+    let gens = scan_nix_generations_with_roots(roots, keep_latest_n);
+    let prunable: Vec<_> = gens.into_iter().filter(|g| g.prunable).collect();
+    if prunable.is_empty() {
+        return Vec::new();
+    }
+
+    let needs_root_for_system = profile.privilege != PrivilegeLevel::Root;
+    let has_nh = is_program_in_path("nh");
+    let mut out = Vec::new();
+
+    if has_nh {
+        let keep_str = keep_latest_n.to_string();
+        let any_system = prunable
+            .iter()
+            .any(|g| g.profile_dir.starts_with("/nix/var/nix/profiles"));
+        let args = vec![
+            "clean".to_string(),
+            "all".to_string(),
+            "--keep".to_string(),
+            keep_str.clone(),
+        ];
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let elevation = if any_system && needs_root_for_system {
+            ElevationPlan::for_command(
+                profile,
+                "nh",
+                &arg_refs,
+                "Prune old Nix generations via nh clean",
+            )
+        } else {
+            None
+        };
+        out.push(LinuxCandidate {
+            id_suffix: "nix_nh_clean".to_string(),
+            label: format!("Nix Generations (nh clean --keep {keep_str})"),
+            path: PathBuf::from("/nix/store"),
+            allowed_root: None,
+            risk: RiskLevel::Caution,
+            method: CleanMethod::CliCommand {
+                program: "nh".to_string(),
+                args,
+            },
+            requires_elevation: elevation,
+            notes: Some(format!(
+                "{} superseded Nix generation(s) eligible; preserves /run/current-system, /run/booted-system, active user profiles, and latest {keep_latest_n} generation(s)",
+                prunable.len()
+            )),
+        });
+    }
+
+    // Group prunable generations by `(profile_dir, profile_name)` for targeted `nix-env` pruning.
+    let mut by_profile: std::collections::BTreeMap<(PathBuf, String), Vec<u64>> =
+        std::collections::BTreeMap::new();
+    for g in &prunable {
+        by_profile
+            .entry((g.profile_dir.clone(), g.profile_name.clone()))
+            .or_default()
+            .push(g.generation);
+    }
+
+    for ((profile_dir, profile_name), mut gen_ids) in by_profile {
+        gen_ids.sort_unstable();
+        let profile_base = profile_dir.join(&profile_name);
+        let mut args = vec![
+            "--profile".to_string(),
+            profile_base.to_string_lossy().into_owned(),
+            "--delete-generations".to_string(),
+        ];
+        for id in &gen_ids {
+            args.push(id.to_string());
+        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let is_system_profile = profile_dir.starts_with("/nix/var/nix/profiles");
+        let elevation = if is_system_profile && needs_root_for_system {
+            ElevationPlan::for_command(
+                profile,
+                "nix-env",
+                &arg_refs,
+                "Prune superseded Nix profile generations",
+            )
+        } else {
+            None
+        };
+        let gen_preview: Vec<String> = gen_ids.iter().map(u64::to_string).collect();
+        out.push(LinuxCandidate {
+            id_suffix: format!(
+                "nix_gen_{}_{}",
+                profile_name,
+                crate::fs_util::make_item_id("nix", &profile_base.to_string_lossy())
+            ),
+            label: format!(
+                "Nix Profile '{}' Old Generations (keep {})",
+                profile_name, keep_latest_n
+            ),
+            path: profile_base,
+            allowed_root: None,
+            risk: RiskLevel::Caution,
+            method: CleanMethod::CliCommand {
+                program: "nix-env".to_string(),
+                args,
+            },
+            requires_elevation: elevation,
+            notes: Some(format!(
+                "Deletes superseded generation(s) [{}]; preserves /run/current-system, /run/booted-system, and active profile targets",
+                gen_preview.join(", ")
+            )),
+        });
+    }
+
+    out
+}
+
 #[async_trait]
 impl CleanerModule for LinuxSystemCleaner {
     fn meta(&self) -> CleanerMeta {
@@ -535,11 +672,19 @@ impl CleanerModule for LinuxSystemCleaner {
         let profile = ctx.profile.clone();
         let paths = ctx.paths.clone();
         let excludes = ctx.excludes.to_vec();
+        let keep_latest_n = ctx.keep_latest_sdk_count();
         let cancel_bg = cancel.clone();
 
         let (items, total_files, total_bytes) = run_blocking_scan(move || {
-            let protected_ctx = ProtectedScanContext::for_paths(&paths);
-            let candidates = collect_linux_candidates(&profile, &paths);
+            let protected_ctx = shared_protected_scan_context(&paths);
+            let mut candidates = collect_linux_candidates(&profile, &paths);
+            if profile.has_pkg_manager(PackageManager::Nix) {
+                candidates.extend(collect_nix_retention_candidates_for_linux(
+                    &profile,
+                    &paths,
+                    keep_latest_n,
+                ));
+            }
             let mut items = Vec::new();
             let mut total_files = 0u64;
             let mut total_bytes = 0u64;
@@ -554,14 +699,16 @@ impl CleanerModule for LinuxSystemCleaner {
 
                 let (size_bytes, file_count) =
                     if matches!(cand.method, CleanMethod::CliCommand { .. })
-                        && cand.path == Path::new("/nix/store")
+                        && (cand.path == Path::new("/nix/store")
+                            || cand.id_suffix.starts_with("nix_gen_")
+                            || cand.id_suffix == "nix_nh_clean")
                     {
-                        // Avoid walking the entire /nix/store during scan.
+                        // Avoid walking /nix/store or failing on non-existent base profile symlink during scan.
                         (0, 1)
                     } else if cand.id_suffix == "coredump" {
                         measure_coredump_files(&cand.path, &cancel_bg)?
                     } else if matches!(cand.id_suffix.as_str(), "flatpak" | "flatpak_user")
-                        || cand.path.join("repo").join("objects").is_dir()
+                        || is_real_dir(&cand.path.join("repo").join("objects"))
                     {
                         // Avoid walking 100k+ OSTree objects in `repo/objects`; inspect summary/metadata only.
                         measure_ostree_or_flatpak_summary(&cand.path, &cancel_bg)?
@@ -685,7 +832,7 @@ fn measure_ostree_or_flatpak_summary(
         }
     }
 
-    if entry_count == 0 && repo_dir.join("objects").is_dir() {
+    if entry_count == 0 && is_real_dir(&repo_dir.join("objects")) {
         entry_count = 1;
     }
 
@@ -1269,6 +1416,7 @@ pub(crate) fn collect_linux_tmp_candidates_with_roots_and_cancel(
             }
 
             if !inspect_entry_safe_and_aged(
+                &root.path,
                 &entry_path,
                 &meta,
                 min_age,
@@ -1340,6 +1488,7 @@ fn is_top_level_entry_type_safe(
 
 #[allow(clippy::too_many_arguments)]
 fn inspect_entry_safe_and_aged(
+    root_path: &Path,
     entry_path: &Path,
     meta: &std::fs::Metadata,
     min_age: Duration,
@@ -1410,7 +1559,7 @@ fn inspect_entry_safe_and_aged(
 
             let cname = child.file_name();
             let cname_str = cname.to_string_lossy();
-            if is_protected_descendant_component(&cname_str, &child_path)
+            if is_protected_descendant_component(&cname_str, &child_path, root_path)
                 || is_protected_cleaner_target(&child_path)
                 || active_open.is_open(&child_path)
             {
@@ -1450,7 +1599,7 @@ fn is_metadata_aged_at_least(meta: &std::fs::Metadata, min_age: Duration, now: S
     age >= min_age
 }
 
-fn is_protected_descendant_component(name: &str, full_path: &Path) -> bool {
+fn is_protected_descendant_component(name: &str, full_path: &Path, root_path: &Path) -> bool {
     let trimmed = if cfg!(windows) {
         name.trim_end_matches(['.', ' '])
     } else {
@@ -1459,10 +1608,8 @@ fn is_protected_descendant_component(name: &str, full_path: &Path) -> bool {
     if is_protected_credential_or_env_component_name(trimmed) {
         return true;
     }
-    if trimmed.eq_ignore_ascii_case(".git") && !is_ephemeral_cache_git_path(full_path) {
-        return true;
-    }
-    false
+    let scoped_path = full_path.strip_prefix(root_path).unwrap_or(full_path);
+    trimmed.eq_ignore_ascii_case(".git") && !is_ephemeral_cache_git_path(scoped_path)
 }
 
 fn symlink_points_to_protected_target(

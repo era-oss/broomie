@@ -201,13 +201,26 @@ fn apply_usa_encode(rec: &mut [u8]) {
 fn find_separate_fs_tempdir(source_path: &Path) -> Option<TempDir> {
     use std::os::unix::fs::MetadataExt;
     let src_dev = std::fs::metadata(source_path).ok()?.dev();
-    for candidate_root in ["/var/tmp", "/tmp"] {
-        let root = Path::new(candidate_root);
-        if let Ok(meta) = std::fs::metadata(root)
+    let mut candidates = vec![
+        std::path::PathBuf::from("/var/tmp"),
+        std::path::PathBuf::from("/tmp"),
+    ];
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        candidates.insert(0, std::path::PathBuf::from(runtime_dir));
+    }
+    for root in candidates {
+        if let Ok(meta) = std::fs::metadata(&root)
             && meta.dev() != src_dev
-            && let Ok(td) = TempDir::new_in(root)
+            && !matches!(
+                broomie_core::recovery::check_destination(source_path, &root),
+                broomie_core::recovery::DestinationCheck::SameDrive { .. }
+            )
+            && let Ok(td) = TempDir::new_in(&root)
         {
-            return Some(td);
+            let probe = td.path().join(".fs_write_probe");
+            if std::fs::write(&probe, b"ok").is_ok() && std::fs::remove_file(&probe).is_ok() {
+                return Some(td);
+            }
         }
     }
     None
@@ -238,6 +251,7 @@ fn recovery_core_commands_and_events_serde_roundtrip() -> TestResult {
         CoreCommand::ListRecoveryDrives,
         CoreCommand::InspectRecoverySource {
             source_path: PathBuf::from("/tmp/disk.img"),
+            unlocked_session_id: None,
         },
         CoreCommand::ReadRecoverySourceHex {
             source_path: PathBuf::from("/tmp/disk.img"),
@@ -254,6 +268,8 @@ fn recovery_core_commands_and_events_serde_roundtrip() -> TestResult {
             categories: vec![MediaCategory::Image, MediaCategory::Document],
             resume_session_id: Some("sess-1".to_string()),
             allow_failing_drive: false,
+            unlocked_session_id: None,
+            nsrl_skip_known_good: None,
         },
         CoreCommand::CreateDiskImage {
             source_path: PathBuf::from("/dev/sdb1"),
@@ -264,6 +280,7 @@ fn recovery_core_commands_and_events_serde_roundtrip() -> TestResult {
         CoreCommand::PreviewRecoveryCandidate {
             session_id: "sess-1".to_string(),
             candidate_id: 42,
+            unlocked_session_id: None,
         },
         CoreCommand::ExportRecoveryCandidates {
             session_id: "sess-1".to_string(),
@@ -272,6 +289,7 @@ fn recovery_core_commands_and_events_serde_roundtrip() -> TestResult {
             conflict_policy: ConflictPolicy::Rename,
             allow_unknown_destination: true,
             dry_run: false,
+            unlocked_session_id: None,
         },
         CoreCommand::ListRecoverySessions { limit: 25 },
         CoreCommand::LoadRecoverySession {
@@ -566,6 +584,7 @@ async fn real_backend_end_to_end_scan_persist_load_preview_export_delete() -> Te
         &backend,
         CoreCommand::InspectRecoverySource {
             source_path: img_path.clone(),
+            unlocked_session_id: None,
         },
     )
     .await?;
@@ -599,6 +618,8 @@ async fn real_backend_end_to_end_scan_persist_load_preview_export_delete() -> Te
             categories: Vec::new(),
             resume_session_id: None,
             allow_failing_drive: false,
+            unlocked_session_id: None,
+            nsrl_skip_known_good: None,
         },
     )
     .await?;
@@ -693,6 +714,7 @@ async fn real_backend_end_to_end_scan_persist_load_preview_export_delete() -> Te
         CoreCommand::PreviewRecoveryCandidate {
             session_id: session_id.clone(),
             candidate_id: resident_cand.id,
+            unlocked_session_id: None,
         },
     )
     .await?;
@@ -712,6 +734,7 @@ async fn real_backend_end_to_end_scan_persist_load_preview_export_delete() -> Te
         CoreCommand::PreviewRecoveryCandidate {
             session_id: session_id.clone(),
             candidate_id: png_cand.id,
+            unlocked_session_id: None,
         },
     )
     .await?;
@@ -735,6 +758,7 @@ async fn real_backend_end_to_end_scan_persist_load_preview_export_delete() -> Te
             conflict_policy: ConflictPolicy::Rename,
             allow_unknown_destination: true,
             dry_run: false,
+            unlocked_session_id: None,
         },
     )
     .await;
@@ -758,6 +782,7 @@ async fn real_backend_end_to_end_scan_persist_load_preview_export_delete() -> Te
                 conflict_policy: ConflictPolicy::Rename,
                 allow_unknown_destination: true,
                 dry_run: false,
+                unlocked_session_id: None,
             },
         )
         .await?;
@@ -833,6 +858,8 @@ async fn start_recovery_scan_rejects_locked_encryption_and_emits_error() -> Test
                 categories: Vec::new(),
                 resume_session_id: None,
                 allow_failing_drive: false,
+                unlocked_session_id: None,
+                nsrl_skip_known_good: None,
             },
             tx,
             CancellationToken::new(),
@@ -1019,6 +1046,7 @@ async fn mock_core_backend_handles_all_recovery_commands() -> TestResult {
             &mock,
             CoreCommand::InspectRecoverySource {
                 source_path: PathBuf::from("/tmp/mock.img"),
+                unlocked_session_id: None,
             }
         )
         .await?
@@ -1062,6 +1090,8 @@ async fn mock_core_backend_handles_all_recovery_commands() -> TestResult {
             categories: Vec::new(),
             resume_session_id: None,
             allow_failing_drive: false,
+            unlocked_session_id: None,
+            nsrl_skip_known_good: None,
         },
     )
     .await?;
@@ -1108,6 +1138,7 @@ async fn mock_core_backend_handles_all_recovery_commands() -> TestResult {
             CoreCommand::PreviewRecoveryCandidate {
                 session_id: "mock-recovery-session-1".to_string(),
                 candidate_id: 1,
+                unlocked_session_id: None,
             }
         )
         .await?
@@ -1124,6 +1155,7 @@ async fn mock_core_backend_handles_all_recovery_commands() -> TestResult {
                 conflict_policy: ConflictPolicy::Rename,
                 allow_unknown_destination: false,
                 dry_run: true,
+                unlocked_session_id: None,
             }
         )
         .await?
@@ -1179,6 +1211,7 @@ fn daemon_background_job_allowlist_covers_recovery_commands() {
         CoreCommand::ListRecoveryDrives,
         CoreCommand::InspectRecoverySource {
             source_path: PathBuf::from("/tmp/a.img"),
+            unlocked_session_id: None,
         },
         CoreCommand::ReadRecoverySourceHex {
             source_path: PathBuf::from("/tmp/a.img"),
@@ -1204,16 +1237,13 @@ fn daemon_background_job_allowlist_covers_recovery_commands() {
             categories: Vec::new(),
             resume_session_id: None,
             allow_failing_drive: false,
-        },
-        CoreCommand::CreateDiskImage {
-            source_path: PathBuf::from("/dev/sdb1"),
-            dest_img_path: PathBuf::from("/mnt/usb/a.img"),
-            resume_map_path: None,
-            allow_unknown_destination: false,
+            unlocked_session_id: None,
+            nsrl_skip_known_good: None,
         },
         CoreCommand::PreviewRecoveryCandidate {
             session_id: "s1".to_string(),
             candidate_id: 1,
+            unlocked_session_id: None,
         },
     ];
     for cmd in &allowed {
@@ -1224,6 +1254,12 @@ fn daemon_background_job_allowlist_covers_recovery_commands() {
     }
 
     let disallowed = [
+        CoreCommand::CreateDiskImage {
+            source_path: PathBuf::from("/dev/sdb1"),
+            dest_img_path: PathBuf::from("/mnt/usb/a.img"),
+            resume_map_path: None,
+            allow_unknown_destination: false,
+        },
         CoreCommand::RestoreTrashItems {
             item_ids: Vec::new(),
             dest_dir: None,
@@ -1244,6 +1280,7 @@ fn daemon_background_job_allowlist_covers_recovery_commands() {
             conflict_policy: ConflictPolicy::Rename,
             allow_unknown_destination: false,
             dry_run: true,
+            unlocked_session_id: None,
         },
         CoreCommand::DeleteRecoverySession {
             session_id: "s1".to_string(),
@@ -1287,6 +1324,8 @@ async fn recovery_scan_cancel_preserves_candidate_count_and_resume_adds_new_with
             categories: Vec::new(),
             resume_session_id: None,
             allow_failing_drive: false,
+            unlocked_session_id: None,
+            nsrl_skip_known_good: None,
         },
     )
     .await?;
@@ -1334,6 +1373,8 @@ async fn recovery_scan_cancel_preserves_candidate_count_and_resume_adds_new_with
             categories: Vec::new(),
             resume_session_id: Some(session_id.clone()),
             allow_failing_drive: false,
+            unlocked_session_id: None,
+            nsrl_skip_known_good: None,
         },
     )
     .await?;
@@ -1365,6 +1406,8 @@ async fn recovery_scan_cancel_preserves_candidate_count_and_resume_adds_new_with
                 categories: Vec::new(),
                 resume_session_id: Some(session_id.clone()),
                 allow_failing_drive: false,
+                unlocked_session_id: None,
+                nsrl_skip_known_good: None,
             },
             small_tx,
             cancel,
@@ -1398,6 +1441,7 @@ async fn inspect_then_scan_and_modified_image_handle_cache_freshness_cleanly() -
         &backend,
         CoreCommand::InspectRecoverySource {
             source_path: img_path.clone(),
+            unlocked_session_id: None,
         },
     )
     .await?;
@@ -1414,6 +1458,8 @@ async fn inspect_then_scan_and_modified_image_handle_cache_freshness_cleanly() -
             categories: Vec::new(),
             resume_session_id: None,
             allow_failing_drive: false,
+            unlocked_session_id: None,
+            nsrl_skip_known_good: None,
         },
     )
     .await?;
@@ -1448,6 +1494,8 @@ async fn inspect_then_scan_and_modified_image_handle_cache_freshness_cleanly() -
             categories: Vec::new(),
             resume_session_id: None,
             allow_failing_drive: false,
+            unlocked_session_id: None,
+            nsrl_skip_known_good: None,
         },
     )
     .await;
@@ -1693,6 +1741,168 @@ async fn mock_core_backend_empty_trash_clears_trash_state_and_enforces_read_only
                 && r.size_bytes == 48_120
         })
     ));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn inspect_img_populates_partitions_and_fs_and_scan_lost_partition_persists_preview_export()
+-> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home)?;
+    let paths = StandardPaths::for_home(home);
+    let storage = StorageDb::open(&paths.broomie_telemetry_db())?;
+    let backend = RealCoreBackend::with_context(
+        test_profile(),
+        paths,
+        BroomieConfig::default(),
+        Some(storage),
+    )?;
+
+    // Build an MBR-partitioned .img file with a FAT32 partition starting at LBA 2048 (1 MiB)
+    // containing a deleted 8.3 file whose payload can be previewed and exported.
+    let part_start = 1_048_576usize; // 2048 * 512
+    let part_len = 2 * 1024 * 1024usize;
+    let mut disk = vec![0u8; part_start + part_len];
+
+    // MBR partition entry 1: type 0x0C (FAT32 LBA), start LBA 2048, sector count = part_len / 512
+    let mbr_ent = &mut disk[446..462];
+    mbr_ent[0] = 0x80;
+    mbr_ent[4] = 0x0C;
+    mbr_ent[8..12].copy_from_slice(&2048u32.to_le_bytes());
+    mbr_ent[12..16].copy_from_slice(&((part_len / 512) as u32).to_le_bytes());
+    disk[510] = 0x55;
+    disk[511] = 0xAA;
+
+    // FAT32 volume inside partition slice
+    let p = &mut disk[part_start..part_start + part_len];
+    p[11..13].copy_from_slice(&512u16.to_le_bytes()); // bytes_per_sector = 512
+    p[13] = 1; // sectors_per_cluster = 1
+    p[14..16].copy_from_slice(&32u16.to_le_bytes()); // reserved_sectors = 32
+    p[16] = 2; // num_fats = 2
+    let total_sectors = (part_len / 512) as u32;
+    p[32..36].copy_from_slice(&total_sectors.to_le_bytes());
+    p[36..40].copy_from_slice(&32u32.to_le_bytes()); // fat_size_32 = 32
+    p[44..48].copy_from_slice(&2u32.to_le_bytes()); // root_cluster = 2
+    p[82..90].copy_from_slice(b"FAT32   ");
+    p[510] = 0x55;
+    p[511] = 0xAA;
+
+    let fat_off = 32 * 512usize;
+    p[fat_off..fat_off + 12].copy_from_slice(&[
+        0xF8, 0xFF, 0xFF, 0x0F, 0xFF, 0xFF, 0xFF, 0x0F, 0xFF, 0xFF, 0xFF, 0x0F,
+    ]);
+    let data_off = (32 + 2 * 32) * 512usize;
+    let root_off = data_off;
+    let payload = b"Lost partition persisted text preview payload";
+    let file_off = root_off + 512; // cluster 3
+    p[file_off..file_off + payload.len()].copy_from_slice(payload);
+    let mut ent = [0u8; 32];
+    ent[0..11].copy_from_slice(b"\xE5OST    TXT");
+    ent[11] = 0x20;
+    ent[26..28].copy_from_slice(&3u16.to_le_bytes());
+    ent[28..32].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    p[root_off..root_off + 32].copy_from_slice(&ent);
+
+    let img_path = tmp.path().join("mbr_fat32.img");
+    std::fs::write(&img_path, &disk)?;
+
+    // 1. InspectRecoverySource on regular .img populates partitions & drive.filesystem
+    let inspect_evs = dispatch(
+        &backend,
+        CoreCommand::InspectRecoverySource {
+            source_path: img_path.clone(),
+            unlocked_session_id: None,
+        },
+    )
+    .await?;
+    let insp = match inspect_evs.as_slice() {
+        [CoreEvent::DriveInspectionReady(insp)] => insp,
+        other => return Err(format!("unexpected inspect events: {other:?}").into()),
+    };
+    assert_eq!(insp.drive.scheme, PartitionScheme::Mbr);
+    assert_eq!(insp.partitions.len(), 1);
+    assert_eq!(insp.partitions[0].start_offset, part_start as u64);
+    assert_eq!(insp.partitions[0].filesystem_hint.as_deref(), Some("FAT32"));
+    assert_eq!(insp.drive.filesystem.as_deref(), Some("FAT32"));
+
+    // 2. ScanLostPartition persists session + candidates so Preview & Export work
+    let scan_evs = dispatch(
+        &backend,
+        CoreCommand::ScanLostPartition {
+            source_path: img_path.clone(),
+            partition_offset: part_start as u64,
+            partition_length: part_len as u64,
+            config: Box::new(broomie_core::recovery::RecoveryScanConfig {
+                source_path: img_path.clone(),
+                source_kind: RecoverySourceKind::Image,
+                mode: ScanMode::UnusedOnly,
+                categories: broomie_core::recovery::ScanCategories::all(),
+                max_candidates: None,
+                max_file_size: None,
+                include_resident_data: true,
+            }),
+            unlocked_session_id: None,
+        },
+    )
+    .await?;
+
+    let (session_id, summary) = scan_evs
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::RecoveryScanCompleted {
+                session_id,
+                summary,
+                ..
+            } => Some((session_id, summary)),
+            _ => None,
+        })
+        .ok_or("missing RecoveryScanCompleted")?;
+    assert_eq!(summary.filesystem, "FAT32");
+    let lost_txt = summary
+        .candidates
+        .iter()
+        .find(|c| {
+            c.original_name
+                .as_deref()
+                .is_some_and(|n| n.ends_with("OST.TXT"))
+        })
+        .ok_or("missing lost FAT32 candidate")?;
+
+    // Verify PreviewRecoveryCandidate works against the persisted ScanLostPartition session!
+    let prev_evs = dispatch(
+        &backend,
+        CoreCommand::PreviewRecoveryCandidate {
+            session_id: session_id.clone(),
+            candidate_id: lost_txt.id,
+            unlocked_session_id: None,
+        },
+    )
+    .await?;
+    match prev_evs.as_slice() {
+        [CoreEvent::RecoveryPreviewReady { preview, .. }] => {
+            assert_eq!(preview.kind, PreviewKind::TextSnippet);
+            assert_eq!(
+                preview.text.as_deref(),
+                Some("Lost partition persisted text preview payload")
+            );
+        }
+        other => return Err(format!("unexpected preview events: {other:?}").into()),
+    }
+
+    // Verify ListRecoverySessions includes the ScanLostPartition session
+    let list_evs = dispatch(&backend, CoreCommand::ListRecoverySessions { limit: 10 }).await?;
+    match list_evs.as_slice() {
+        [CoreEvent::RecoverySessionsReady(sessions)] => {
+            assert!(
+                sessions
+                    .iter()
+                    .any(|s| s.id == session_id && s.status == "Completed")
+            );
+        }
+        other => return Err(format!("unexpected list events: {other:?}").into()),
+    }
 
     Ok(())
 }

@@ -156,19 +156,16 @@ impl AgentReaper {
                     return Ok(report);
                 }
 
-                let subtree_pids = if let Some(node) = node_map.get(&pid) {
-                    collect_node_postorder(node)
-                } else {
-                    vec![pid]
-                };
-
+                let subtree_pids = collect_merged_subtree_postorder(pid, &node_map, &live_procs);
                 let mut has_protected_descendant = false;
                 for target in &subtree_pids {
                     let target_critical = live_procs
                         .get(target)
                         .is_some_and(is_critical_session_process);
                     if protected.contains(target) || target_critical {
-                        report.skipped_protected_pids.push(*target);
+                        if !report.skipped_protected_pids.contains(target) {
+                            report.skipped_protected_pids.push(*target);
+                        }
                         has_protected_descendant = true;
                     } else if let Some(node) = node_map.get(target)
                         && node.state == AgentState::TrueZombie
@@ -382,8 +379,31 @@ impl AgentReaper {
                         .get(&pid)
                         .is_some_and(is_critical_session_process);
                     if protected.contains(&pid) || is_critical {
-                        report.skipped_protected_pids.push(pid);
+                        if !report.skipped_protected_pids.contains(&pid) {
+                            report.skipped_protected_pids.push(pid);
+                        }
                         continue;
+                    }
+                    if force {
+                        let subtree_pids =
+                            collect_merged_subtree_postorder(pid, &node_map, &current_procs);
+                        let protected_descendants =
+                            find_protected_descendants(&subtree_pids, &protected, &current_procs);
+                        if !protected_descendants.is_empty() {
+                            for p in protected_descendants {
+                                if !report.skipped_protected_pids.contains(&p) {
+                                    report.skipped_protected_pids.push(p);
+                                }
+                            }
+                            if !dry_run {
+                                report.failed.push((
+                                    pid,
+                                    "subtree contains a protected or critical session process"
+                                        .to_string(),
+                                ));
+                            }
+                            continue;
+                        }
                     }
                     report.attempted_pids.push(pid);
                     if dry_run {
@@ -463,8 +483,8 @@ impl AgentReaper {
                 report.reaped_pids.push(pid);
                 return;
             }
-            if let Ok(procs) = inspector.list_processes() {
-                match procs.into_iter().find(|p| p.pid == pid) {
+            if let Ok(maybe_proc) = inspector.inspect_process_light(pid) {
+                match maybe_proc {
                     None => {
                         report.reaped_pids.push(pid);
                         return;
@@ -495,7 +515,7 @@ impl AgentReaper {
 
         // Re-verify process identity and zombie state right before escalating to SIGKILL
         // so a recycled PID or newly-exited zombie is never killed/stalled. Fail closed on error.
-        let procs = match inspector.list_processes() {
+        let maybe_proc = match inspector.inspect_process_light(pid) {
             Ok(p) => p,
             Err(err) => {
                 report.failed.push((
@@ -505,7 +525,7 @@ impl AgentReaper {
                 return;
             }
         };
-        match procs.into_iter().find(|p| p.pid == pid) {
+        match maybe_proc {
             None => {
                 report.reaped_pids.push(pid);
                 return;
@@ -554,9 +574,6 @@ fn verify_process_identity<'a>(
         if is_pid_reused(Some(n.start_time_secs), live_proc.start_time_secs) {
             return None;
         }
-        if n.ppid.is_some() && live_proc.ppid != n.ppid {
-            return None;
-        }
     }
     Some(live_proc)
 }
@@ -573,7 +590,7 @@ fn matches_expected_identity(expected: Option<(&str, u64)>, live: &ProcessInfo) 
 
 fn is_pid_reused(expected_start: Option<u64>, current_start: u64) -> bool {
     match expected_start {
-        Some(expected) if expected > 0 && current_start > 0 => expected != current_start,
+        Some(expected) if expected > 0 && current_start > 0 => expected.abs_diff(current_start) > 1,
         _ => false,
     }
 }
@@ -599,11 +616,230 @@ fn collect_node_postorder(root: &AgentNode) -> Vec<u32> {
     out
 }
 
+fn collect_live_descendants_postorder(
+    root_pid: u32,
+    live_procs: &HashMap<u32, ProcessInfo>,
+) -> Vec<u32> {
+    let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
+    for proc_info in live_procs.values() {
+        if let Some(ppid) = proc_info.ppid
+            && ppid != proc_info.pid
+        {
+            children_by_ppid
+                .entry(ppid)
+                .or_default()
+                .push(proc_info.pid);
+        }
+    }
+    for children in children_by_ppid.values_mut() {
+        children.sort_unstable();
+    }
+
+    fn dfs(
+        pid: u32,
+        children_by_ppid: &HashMap<u32, Vec<u32>>,
+        visited: &mut HashSet<u32>,
+        out: &mut Vec<u32>,
+    ) {
+        if !visited.insert(pid) {
+            return;
+        }
+        if let Some(children) = children_by_ppid.get(&pid) {
+            for &child in children {
+                dfs(child, children_by_ppid, visited, out);
+            }
+        }
+        out.push(pid);
+    }
+
+    let mut visited = HashSet::new();
+    let mut out = Vec::new();
+    dfs(root_pid, &children_by_ppid, &mut visited, &mut out);
+    out
+}
+
+fn collect_merged_subtree_postorder(
+    root_pid: u32,
+    node_map: &HashMap<u32, &AgentNode>,
+    live_procs: &HashMap<u32, ProcessInfo>,
+) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(node) = node_map.get(&root_pid) {
+        for p in collect_node_postorder(node) {
+            if p != root_pid && seen.insert(p) {
+                out.push(p);
+            }
+        }
+    }
+    for p in collect_live_descendants_postorder(root_pid, live_procs) {
+        if p != root_pid && seen.insert(p) {
+            out.push(p);
+        }
+    }
+    out.push(root_pid);
+    out
+}
+
+fn find_protected_descendants(
+    subtree_pids: &[u32],
+    protected: &HashSet<u32>,
+    live_procs: &HashMap<u32, ProcessInfo>,
+) -> Vec<u32> {
+    subtree_pids
+        .iter()
+        .copied()
+        .filter(|target| {
+            protected.contains(target)
+                || live_procs
+                    .get(target)
+                    .is_some_and(is_critical_session_process)
+        })
+        .collect()
+}
+
 fn collect_orphan_pids(nodes: &[AgentNode], out: &mut Vec<u32>) {
     for node in nodes {
         collect_orphan_pids(&node.children, out);
         if node.state == AgentState::OrphanedHelper {
             out.push(node.pid);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use broomie_platform::{PlatformError, ProcessStatus};
+    use chrono::Utc;
+
+    struct TestBackend {
+        procs: Vec<ProcessInfo>,
+        self_pid: u32,
+        trees_killed: Mutex<Vec<u32>>,
+    }
+
+    impl ProcessInspector for TestBackend {
+        fn list_processes(&self) -> Result<Vec<ProcessInfo>, PlatformError> {
+            Ok(self.procs.clone())
+        }
+        fn is_process_alive(&self, pid: u32) -> bool {
+            self.procs.iter().any(|p| p.pid == pid)
+        }
+        fn current_pid(&self) -> u32 {
+            self.self_pid
+        }
+        fn protected_ancestor_pids(&self) -> Vec<u32> {
+            vec![0, 1, self.self_pid]
+        }
+    }
+
+    impl ProcessSignaler for TestBackend {
+        fn send_signal(&self, _pid: u32, _signal: SignalKind) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn send_signal_pgid(&self, _pgid: u32, _signal: SignalKind) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn terminate_tree(&self, root_pid: u32, _force: bool) -> Result<Vec<u32>, PlatformError> {
+            if let Ok(mut guard) = self.trees_killed.lock() {
+                guard.push(root_pid);
+            }
+            Ok(vec![root_pid])
+        }
+    }
+
+    fn proc_entry(pid: u32, ppid: Option<u32>, name: &str) -> ProcessInfo {
+        ProcessInfo {
+            pid,
+            ppid,
+            pgid: Some(pid),
+            name: name.into(),
+            cmd: vec![name.into()],
+            exe: None,
+            cwd: None,
+            status: ProcessStatus::Sleeping,
+            cpu_percent: 0.0,
+            memory_bytes: 1024,
+            written_bytes: 0,
+            start_time_secs: 100,
+            run_time_secs: 10,
+            listening_ports: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn mon06_force_tree_kill_and_reap_all_orphans_block_protected_live_descendants() {
+        let procs = vec![
+            proc_entry(1, None, "systemd"),
+            proc_entry(300, Some(1), "broomie"),
+            proc_entry(500, Some(1), "orphan-helper"),
+            // Newly spawned protected/critical descendant NOT present in stale snapshot.
+            proc_entry(501, Some(500), "zsh"),
+        ];
+        let backend = TestBackend {
+            procs,
+            self_pid: 300,
+            trees_killed: Mutex::new(Vec::new()),
+        };
+        let snapshot = AgentTreeSnapshot {
+            captured_at: Utc::now(),
+            roots: vec![AgentNode {
+                pid: 500,
+                ppid: Some(1),
+                pgid: Some(500),
+                harness_id: String::new(),
+                name: "orphan-helper".into(),
+                role: crate::agents::AgentRole::Helper,
+                state: AgentState::OrphanedHelper,
+                reason: "orphaned".into(),
+                cwd: None,
+                git_branch: None,
+                is_git_worktree: false,
+                listening_ports: Vec::new(),
+                cpu_percent: 0.0,
+                memory_bytes: 1024,
+                age_secs: 300,
+                start_time_secs: 100,
+                children: Vec::new(),
+            }],
+            total_agents: 1,
+            active_count: 0,
+            zombie_count: 0,
+            orphan_count: 1,
+            runaway_count: 0,
+            duplicate_mcp_alerts: Vec::new(),
+        };
+
+        let reaper = AgentReaper::new(std::time::Duration::from_millis(1));
+        let force_tree = reaper
+            .execute(
+                &ReapAction::ForceTreeKill { pid: 500 },
+                &snapshot,
+                &backend,
+                &backend,
+                false,
+            )
+            .unwrap_or_default();
+        assert!(force_tree.skipped_protected_pids.contains(&501));
+        assert!(!force_tree.failed.is_empty());
+
+        let reap_all = reaper
+            .execute(
+                &ReapAction::ReapAllOrphans { force: true },
+                &snapshot,
+                &backend,
+                &backend,
+                false,
+            )
+            .unwrap_or_default();
+        assert!(reap_all.skipped_protected_pids.contains(&501));
+        assert!(reap_all.reaped_pids.is_empty());
+        assert!(
+            backend.trees_killed.lock().is_ok_and(|v| v.is_empty()),
+            "terminate_tree must NOT run when live subtree has protected descendant"
+        );
     }
 }

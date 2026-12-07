@@ -2,7 +2,7 @@
 //! progress -> SHA-256 verify -> atomic install -> Restart Now), 12-hour cached GitHub
 //! Releases check, install-method detection, and release notes.
 
-use broomie_core::{Language, UpdateCheckResult, UpdateMethod, UpdateStage};
+use broomie_core::{UpdateCheckResult, UpdateMethod, UpdateStage};
 use broomie_i18n::tr;
 use chrono::Utc;
 use rune::{Cx, El, Tx, col, row, text};
@@ -165,7 +165,7 @@ pub fn render<S: GuiHost>(
             )
         }
     } else {
-        neutral_badge(theme, tr(lang, "update.checking"))
+        neutral_badge(theme, tr(lang, "update.not_checked"))
     };
 
     let (latest_val, latest_detail, latest_accent) = if let Some(upd) = &state.update_check {
@@ -621,10 +621,7 @@ pub fn render<S: GuiHost>(
                 lang,
                 "update-release-url",
                 &upd.release_url,
-                match lang {
-                    Language::En => "Release URL copied",
-                    Language::Vi => "Đã sao chép liên kết phát hành",
-                },
+                tr(lang, "gui.update.release_url_copied"),
                 dispatch,
             ));
         }
@@ -645,14 +642,11 @@ pub fn render<S: GuiHost>(
         {
             render_markdown(theme, "update-notes-md", notes)
         } else {
-            text(match lang {
-                broomie_core::Language::En => "No release notes attached for this release.",
-                broomie_core::Language::Vi => "Không có ghi chú phát hành cho phiên bản này.",
-            })
-            .font(k.ty.small)
-            .color(k.c.text_muted)
-            .wrap()
-            .w_full()
+            text(tr(lang, "update.no_release_notes"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
         };
 
         content = content.child(section_card(

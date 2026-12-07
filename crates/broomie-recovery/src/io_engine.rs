@@ -7,18 +7,20 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tokio_util::sync::CancellationToken;
 
-use crate::drives::{check_destination, open_source_readonly};
+use crate::drives::{check_destination, is_raw_block_device_path, open_source_readonly};
+use crate::fs_meta::{FreeExtentMap, scan_filesystem_metadata};
 use crate::model::{
     BadSectorHeatmap, DdrescueMapRange, DdrescueMapfile, DdrescueOptions, DdrescuePhase,
     DdrescueProgress, DdrescueRangeStatus, DdrescueSummary, DestinationCheck, DiskImageMap,
     DiskImageMapRange, DiskImageProgress, DiskImageRangeState, DiskImageSummary, Extent,
-    HeatmapBin, RecoveryError,
+    FileCorruptionReport, FillModeReport, HeatmapBin, RecoveryCandidate, RecoveryError,
 };
-use crate::safety::{validate_safe_restore_target, write_state_file_atomic};
+use crate::safety::{lexical_normalize, validate_safe_restore_target, write_state_file_atomic};
 
 /// Maximum tracked bad-sector ranges in [`ResilientReader`].
 const MAX_BAD_RANGES: usize = 1_000_000;
@@ -65,10 +67,83 @@ pub trait ReadAt: Send + Sync {
     }
 }
 
+/// Page/sector-aligned reusable bounce buffer for direct I/O (`O_DIRECT` /
+/// `FILE_FLAG_NO_BUFFERING`) and double-buffered carving windows.
+#[derive(Debug)]
+pub struct AlignedBounceBuffer {
+    backing: Vec<u8>,
+    start: usize,
+    len: usize,
+    align: usize,
+}
+
+impl AlignedBounceBuffer {
+    /// Allocates a buffer of `len` bytes whose slice pointer is aligned to `align.max(4096)`
+    /// (rounded up to a power of two).
+    #[must_use]
+    pub fn new(len: usize, align: usize) -> Self {
+        let pow2_align = align.max(4096).next_power_of_two();
+        let mut buf = Self {
+            backing: Vec::new(),
+            start: 0,
+            len: 0,
+            align: pow2_align,
+        };
+        buf.resize(len);
+        buf
+    }
+
+    /// Resizes the active aligned view to `new_len` bytes, reusing existing backing capacity
+    /// whenever possible.
+    pub fn resize(&mut self, new_len: usize) {
+        let needed = new_len.saturating_add(self.align);
+        if self.backing.len() < needed {
+            self.backing.resize(needed, 0);
+        }
+        let offset = self.backing.as_ptr().align_offset(self.align);
+        debug_assert!(offset < self.align);
+        self.start = offset;
+        self.len = new_len;
+    }
+
+    /// Returns the active aligned slice.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.backing[self.start..self.start + self.len]
+    }
+
+    /// Returns the active aligned mutable slice.
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        let end = self.start + self.len;
+        &mut self.backing[self.start..end]
+    }
+
+    /// Active slice length in bytes.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` when the active slice is empty.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Alignment in bytes of the active slice pointer.
+    #[must_use]
+    pub const fn align(&self) -> usize {
+        self.align
+    }
+}
+
 /// Read-only opened file or raw block device implementing [`ReadAt`].
 #[derive(Debug)]
 pub struct SourceFile {
     file: File,
+    direct_file: Option<File>,
+    direct_disabled: AtomicBool,
+    bounce_buf: Mutex<AlignedBounceBuffer>,
     size_bytes: u64,
     sector_size: u32,
     is_raw_device: bool,
@@ -78,7 +153,10 @@ impl SourceFile {
     /// Opens `path` strictly read-only and probes total byte size and sector size.
     pub fn open(path: &Path) -> Result<Self, RecoveryError> {
         let file = open_source_readonly(path)?;
+
+        #[cfg(unix)]
         let meta = file.metadata()?;
+        #[cfg(unix)]
         let mut size_bytes = meta.len();
 
         #[cfg(unix)]
@@ -89,13 +167,21 @@ impl SourceFile {
         };
 
         #[cfg(windows)]
-        let is_raw_device = {
+        let (mut size_bytes, is_raw_device) = {
             let p_str = path.to_string_lossy();
-            !meta.is_file()
+            let raw_path_hint = is_raw_block_device_path(path)
                 || p_str.starts_with(r"\\.\")
                 || p_str.starts_with(r"\\?\GLOBALROOT\")
-                || p_str.starts_with(r"\\?\Volume")
+                || p_str.starts_with(r"\\?\Volume");
+            match file.metadata() {
+                Ok(meta) => (meta.len(), raw_path_hint || !meta.is_file()),
+                Err(_) if raw_path_hint => (0u64, true),
+                Err(err) => return Err(err.into()),
+            }
         };
+
+        #[cfg(not(any(unix, windows)))]
+        let mut size_bytes = file.metadata()?.len();
 
         #[cfg(not(any(unix, windows)))]
         let is_raw_device = false;
@@ -132,28 +218,50 @@ impl SourceFile {
             }
         };
 
+        #[cfg(target_os = "macos")]
+        let sector_size = {
+            if is_raw_device || size_bytes == 0 {
+                let (sec_opt, cnt_opt) = detect_macos_sector_size_and_blocks(&file);
+                if size_bytes == 0
+                    && let (Some(sec), Some(cnt)) = (sec_opt, cnt_opt)
+                {
+                    size_bytes = cnt.saturating_mul(u64::from(sec));
+                }
+                sec_opt.unwrap_or(512)
+            } else {
+                512
+            }
+        };
+
         #[cfg(windows)]
         let sector_size = {
-            if size_bytes == 0 {
-                let mut cloned = file.try_clone()?;
-                if let Ok(end) = cloned.seek(SeekFrom::End(0))
-                    && end > 0
-                {
-                    size_bytes = end;
+            if is_raw_device || size_bytes == 0 {
+                if let Some(disk_len) = detect_windows_disk_length(&file) {
+                    size_bytes = disk_len;
                 }
-            }
-            if is_raw_device {
                 detect_windows_sector_size(&file).unwrap_or(512)
             } else {
                 512
             }
         };
 
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let sector_size = 512u32;
+
+        let direct_file = if is_raw_device || size_bytes >= 64 * 1024 {
+            open_direct_readonly(path)
+        } else {
+            None
+        };
 
         Ok(Self {
             file,
+            direct_file,
+            direct_disabled: AtomicBool::new(false),
+            bounce_buf: Mutex::new(AlignedBounceBuffer::new(
+                0,
+                usize::try_from(sector_size).unwrap_or(4096),
+            )),
             size_bytes,
             sector_size,
             is_raw_device,
@@ -164,6 +272,82 @@ impl SourceFile {
     #[must_use]
     pub const fn sector_size(&self) -> u32 {
         self.sector_size
+    }
+}
+
+fn open_direct_readonly(path: &Path) -> Option<File> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = libc::O_NONBLOCK | libc::O_DIRECT;
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(path)
+            .ok()
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let file = open_source_readonly(path).ok()?;
+        // SAFETY: `file` is a valid open file descriptor; `F_NOCACHE` takes an integer value `1`
+        // to disable unified buffer cache for streaming reads without mutating the file.
+        let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) };
+        if rc == -1 { None } else { Some(file) }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_NO_BUFFERING, FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        use windows_sys::Win32::System::Ioctl::FSCTL_ALLOW_EXTENDED_DASD_IO;
+
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        wide.push(0);
+        // SAFETY: `wide` is null-terminated UTF-16; read-only shareable open with unbuffered flag.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut bytes_ret = 0u32;
+        // SAFETY: `handle` is a valid Win32 handle; `FSCTL_ALLOW_EXTENDED_DASD_IO` requires no buffers.
+        unsafe {
+            let _ = DeviceIoControl(
+                handle,
+                FSCTL_ALLOW_EXTENDED_DASD_IO,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes_ret,
+                std::ptr::null_mut(),
+            );
+        }
+        // SAFETY: `handle` was just created by `CreateFileW` and transfers ownership to `File`.
+        Some(unsafe { File::from_raw_handle(handle as std::os::windows::io::RawHandle) })
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = path;
+        None
     }
 }
 
@@ -212,6 +396,43 @@ fn detect_linux_sector_size(sys_base: &Path) -> u32 {
     512
 }
 
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn normalize_probed_sector_size(raw: u32) -> Option<u32> {
+    if raw >= 512 && raw.is_power_of_two() {
+        Some(raw.min(MAX_SECTOR_SIZE))
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_sector_size_and_blocks(file: &File) -> (Option<u32>, Option<u64>) {
+    use std::os::fd::AsRawFd;
+
+    const DKIOCGETBLOCKSIZE: libc::c_ulong = 0x4004_6418;
+    const DKIOCGETBLOCKCOUNT: libc::c_ulong = 0x4008_6419;
+
+    let fd = file.as_raw_fd();
+    let mut blk_size: u32 = 0;
+    // SAFETY: `fd` is a valid open descriptor and `blk_size` is a `u32` out-buffer for `DKIOCGETBLOCKSIZE`.
+    let sector_size = if unsafe { libc::ioctl(fd, DKIOCGETBLOCKSIZE, &mut blk_size) } == 0 {
+        normalize_probed_sector_size(blk_size)
+    } else {
+        None
+    };
+
+    let mut blk_count: u64 = 0;
+    // SAFETY: `fd` is a valid open descriptor and `blk_count` is a `u64` out-buffer for `DKIOCGETBLOCKCOUNT`.
+    let block_count =
+        if unsafe { libc::ioctl(fd, DKIOCGETBLOCKCOUNT, &mut blk_count) } == 0 && blk_count > 0 {
+            Some(blk_count)
+        } else {
+            None
+        };
+
+    (sector_size, block_count)
+}
+
 #[cfg(windows)]
 fn detect_windows_sector_size(file: &File) -> Option<u32> {
     use std::os::windows::io::AsRawHandle;
@@ -241,6 +462,79 @@ fn detect_windows_sector_size(file: &File) -> Option<u32> {
     }
 }
 
+#[cfg(windows)]
+fn detect_windows_disk_length(file: &File) -> Option<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{GET_LENGTH_INFORMATION, IOCTL_DISK_GET_LENGTH_INFO};
+
+    // SAFETY: `GET_LENGTH_INFORMATION` is a plain-old-data Win32 C struct where all-zero bytes are valid.
+    let mut info: GET_LENGTH_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut bytes_ret = 0u32;
+    // SAFETY: `file` is a valid open handle and `info` is a properly sized `GET_LENGTH_INFORMATION` out struct.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle() as _,
+            IOCTL_DISK_GET_LENGTH_INFO,
+            std::ptr::null(),
+            0,
+            std::ptr::addr_of_mut!(info).cast(),
+            u32::try_from(std::mem::size_of::<GET_LENGTH_INFORMATION>()).unwrap_or(0),
+            &mut bytes_ret,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 && info.Length > 0 {
+        u64::try_from(info.Length).ok()
+    } else {
+        None
+    }
+}
+
+/// Performs a sector-aligned read via a reusable [`AlignedBounceBuffer`] when `offset` or
+/// `buf.len()` is not aligned to `sector_size` (required by raw block/char device nodes and
+/// direct I/O on Windows/macOS/Linux).
+pub fn read_at_sector_aligned_with_buf<F>(
+    sector_size: u32,
+    total_bytes: u64,
+    offset: u64,
+    buf: &mut [u8],
+    bounce: &mut AlignedBounceBuffer,
+    mut raw_read: F,
+) -> std::io::Result<usize>
+where
+    F: FnMut(u64, &mut [u8]) -> std::io::Result<usize>,
+{
+    if offset >= total_bytes || buf.is_empty() {
+        return Ok(0);
+    }
+    let max_len =
+        usize::try_from((total_bytes - offset).min(buf.len() as u64)).unwrap_or(buf.len());
+    let sec = u64::from(sector_size.max(512));
+    let ptr_aligned = (buf.as_ptr() as usize).is_multiple_of(bounce.align());
+    if offset.is_multiple_of(sec) && (max_len as u64).is_multiple_of(sec) && ptr_aligned {
+        return raw_read(offset, &mut buf[..max_len]);
+    }
+
+    const MAX_BOUNCE_BYTES: u64 = 1024 * 1024;
+    let aligned_start = (offset / sec) * sec;
+    let head_skip = usize::try_from(offset - aligned_start).unwrap_or(0);
+    let req_end = offset.saturating_add(max_len as u64);
+    let aligned_end = req_end.div_ceil(sec).saturating_mul(sec);
+    let raw_span = aligned_end.saturating_sub(aligned_start);
+    let max_chunk = (MAX_BOUNCE_BYTES / sec).max(1).saturating_mul(sec);
+    let bounce_len = usize::try_from(raw_span.min(max_chunk)).unwrap_or(max_chunk as usize);
+
+    bounce.resize(bounce_len);
+    let got = raw_read(aligned_start, bounce.as_mut_slice())?;
+    if got <= head_skip {
+        return Ok(0);
+    }
+    let copy_n = (got - head_skip).min(max_len);
+    buf[..copy_n].copy_from_slice(&bounce.as_slice()[head_skip..head_skip + copy_n]);
+    Ok(copy_n)
+}
+
 /// Performs a sector-aligned read via a bounce buffer when `offset` or `buf.len()` is not aligned
 /// to `sector_size` (required by raw block/char device nodes on Windows/macOS/Linux).
 pub fn read_at_sector_aligned<F>(
@@ -262,24 +556,8 @@ where
     if offset.is_multiple_of(sec) && (max_len as u64).is_multiple_of(sec) {
         return raw_read(offset, &mut buf[..max_len]);
     }
-
-    const MAX_BOUNCE_BYTES: u64 = 1024 * 1024;
-    let aligned_start = (offset / sec) * sec;
-    let head_skip = usize::try_from(offset - aligned_start).unwrap_or(0);
-    let req_end = offset.saturating_add(max_len as u64);
-    let aligned_end = req_end.div_ceil(sec).saturating_mul(sec);
-    let raw_span = aligned_end.saturating_sub(aligned_start);
-    let max_chunk = (MAX_BOUNCE_BYTES / sec).max(1).saturating_mul(sec);
-    let bounce_len = usize::try_from(raw_span.min(max_chunk)).unwrap_or(max_chunk as usize);
-
-    let mut bounce = vec![0u8; bounce_len];
-    let got = raw_read(aligned_start, &mut bounce)?;
-    if got <= head_skip {
-        return Ok(0);
-    }
-    let copy_n = (got - head_skip).min(max_len);
-    buf[..copy_n].copy_from_slice(&bounce[head_skip..head_skip + copy_n]);
-    Ok(copy_n)
+    let mut bounce = AlignedBounceBuffer::new(0, usize::try_from(sec).unwrap_or(4096));
+    read_at_sector_aligned_with_buf(sector_size, total_bytes, offset, buf, &mut bounce, raw_read)
 }
 
 impl ReadAt for SourceFile {
@@ -287,24 +565,59 @@ impl ReadAt for SourceFile {
         if offset >= self.size_bytes || buf.is_empty() {
             return Ok(0);
         }
-        let raw_read = |off: u64, slice: &mut [u8]| -> std::io::Result<usize> {
+        let max_len =
+            usize::try_from((self.size_bytes - offset).min(buf.len() as u64)).unwrap_or(buf.len());
+
+        let file_read = |f: &File, off: u64, slice: &mut [u8]| -> std::io::Result<usize> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::FileExt;
-                self.file.read_at(slice, off)
+                f.read_at(slice, off)
             }
             #[cfg(windows)]
             {
                 use std::os::windows::fs::FileExt;
-                self.file.seek_read(slice, off)
+                f.seek_read(slice, off)
             }
         };
 
+        // Prefer direct/unbuffered I/O on large sector-aligned reads (such as 8 MiB carving
+        // windows) with automatic fallback to buffered I/O when unsupported (e.g. tmpfs).
+        if let Some(ref df) = self.direct_file
+            && !self.direct_disabled.load(Ordering::Relaxed)
+            && max_len >= 64 * 1024
+        {
+            let sec = u64::from(self.sector_size.max(512));
+            let align = usize::try_from(sec.max(4096)).unwrap_or(4096);
+            if offset.is_multiple_of(sec)
+                && (max_len as u64).is_multiple_of(sec)
+                && (buf.as_ptr() as usize).is_multiple_of(align)
+            {
+                match file_read(df, offset, &mut buf[..max_len]) {
+                    Ok(n) => return Ok(n),
+                    Err(_) => {
+                        self.direct_disabled.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+
+        let raw_read = |off: u64, slice: &mut [u8]| file_read(&self.file, off, slice);
+
         if self.is_raw_device {
-            read_at_sector_aligned(self.sector_size, self.size_bytes, offset, buf, raw_read)
+            if let Ok(mut bounce) = self.bounce_buf.lock() {
+                read_at_sector_aligned_with_buf(
+                    self.sector_size,
+                    self.size_bytes,
+                    offset,
+                    buf,
+                    &mut bounce,
+                    raw_read,
+                )
+            } else {
+                read_at_sector_aligned(self.sector_size, self.size_bytes, offset, buf, raw_read)
+            }
         } else {
-            let max_len = usize::try_from((self.size_bytes - offset).min(buf.len() as u64))
-                .unwrap_or(buf.len());
             raw_read(offset, &mut buf[..max_len])
         }
     }
@@ -1789,6 +2102,8 @@ impl DdrescueRangeTable {
             bytes_bad: self.bad,
             total_bytes: self.total_bytes,
             current_offset,
+            thermal_paused: false,
+            temperature_c: None,
         }
     }
 }
@@ -1887,6 +2202,444 @@ where
     )
 }
 
+/// Generates a GNU `ddrescue -m` domain mapfile from a filesystem [`FreeExtentMap`].
+///
+/// Strict GNU `ddrescue` `-m` polarity:
+/// - `DdrescueRangeStatus::Finished` (`'+'`) marks ranges **inside** the rescue domain (to copy).
+/// - `DdrescueRangeStatus::NonTried` (`'?'`) marks ranges **outside** the rescue domain (to skip).
+///
+/// When `rescue_allocated_only == true`, allocated intervals (complement of `free_map.free_ranges`)
+/// are marked `+` and unallocated intervals are marked `?`. When `false`, free ranges are marked
+/// `+` and allocated intervals are marked `?`.
+#[must_use]
+pub fn generate_domain_mapfile_from_free_map(
+    total_bytes: u64,
+    sector_size: u32,
+    free_map: &FreeExtentMap,
+    rescue_allocated_only: bool,
+) -> DdrescueMapfile {
+    let sec = sector_size.clamp(512, MAX_SECTOR_SIZE);
+    let mut ranges: Vec<DdrescueMapRange> = Vec::new();
+    if total_bytes > 0 {
+        let free_status = if rescue_allocated_only {
+            DdrescueRangeStatus::NonTried
+        } else {
+            DdrescueRangeStatus::Finished
+        };
+        let alloc_status = if rescue_allocated_only {
+            DdrescueRangeStatus::Finished
+        } else {
+            DdrescueRangeStatus::NonTried
+        };
+
+        let mut sorted_free: Vec<(u64, u64)> = free_map
+            .free_ranges
+            .iter()
+            .filter_map(|e| {
+                if e.is_sparse() || e.length == 0 || e.offset >= total_bytes {
+                    return None;
+                }
+                let end = e.offset.saturating_add(e.length).min(total_bytes);
+                (end > e.offset).then_some((e.offset, end))
+            })
+            .collect();
+        sorted_free.sort_unstable_by_key(|&(s, _)| s);
+
+        let push_coalesced =
+            |out: &mut Vec<DdrescueMapRange>, off: u64, len: u64, status: DdrescueRangeStatus| {
+                if len == 0 {
+                    return;
+                }
+                if let Some(last) = out.last_mut()
+                    && last.status == status
+                    && last.offset.saturating_add(last.length) == off
+                {
+                    last.length = last.length.saturating_add(len);
+                } else {
+                    out.push(DdrescueMapRange {
+                        offset: off,
+                        length: len,
+                        status,
+                    });
+                }
+            };
+
+        let mut cursor = 0u64;
+        for (f_start, f_end) in sorted_free {
+            if f_end <= cursor {
+                continue;
+            }
+            let clamped_start = f_start.max(cursor);
+            if clamped_start > cursor {
+                push_coalesced(&mut ranges, cursor, clamped_start - cursor, alloc_status);
+            }
+            push_coalesced(
+                &mut ranges,
+                clamped_start,
+                f_end - clamped_start,
+                free_status,
+            );
+            cursor = f_end;
+        }
+        if cursor < total_bytes {
+            push_coalesced(&mut ranges, cursor, total_bytes - cursor, alloc_status);
+        }
+    }
+
+    DdrescueMapfile {
+        current_pos: 0,
+        current_phase: DdrescuePhase::Copy,
+        current_pass: 1,
+        total_bytes,
+        sector_size: sec,
+        ranges,
+        comments: vec![
+            "# Domain mapfile. Generated by Broomie ddrescue -m (+ = inside domain, ? = outside domain).".to_string(),
+        ],
+    }
+}
+
+/// Intersects `base` progress mapfile with GNU `ddrescue -m` `domain` mapfile.
+///
+/// Only ranges marked `Finished` (`'+'`) in `domain` remain active copy/trim/scrape/retry targets
+/// in `base` (preserving `base`'s existing `NonTried`/`NonTrimmed`/`NonScraped`/`BadSector`/
+/// `Finished` progress inside the domain); ranges outside `domain`'s `'+'` intervals are marked
+/// `Finished` in the returned effective worklist so rescue passes skip them.
+pub fn intersect_domain_mapfile(
+    base: &DdrescueMapfile,
+    domain: &DdrescueMapfile,
+) -> Result<DdrescueMapfile, RecoveryError> {
+    if base.total_bytes != domain.total_bytes {
+        return Err(RecoveryError::InvalidImageMap(format!(
+            "domain mapfile total_bytes ({}) does not match base total_bytes ({})",
+            domain.total_bytes, base.total_bytes
+        )));
+    }
+    if base.total_bytes == 0 {
+        return Ok(base.clone());
+    }
+
+    let mut out_table = DdrescueRangeTable::from_mapfile(base);
+    let dom_table = DdrescueRangeTable::from_mapfile(domain);
+    for (off, len, st) in dom_table
+        .ranges
+        .iter()
+        .map(|(&o, &(l, s))| (o, l, s))
+        .collect::<Vec<_>>()
+    {
+        if st != DdrescueRangeStatus::Finished {
+            out_table.set_status(off, len, DdrescueRangeStatus::Finished);
+        }
+    }
+
+    Ok(DdrescueMapfile {
+        current_pos: base.current_pos.min(base.total_bytes),
+        current_phase: base.current_phase,
+        current_pass: base.current_pass,
+        total_bytes: base.total_bytes,
+        sector_size: base.sector_size,
+        ranges: out_table.to_vec(),
+        comments: base.comments.clone(),
+    })
+}
+
+/// Writes repeating `marker` bytes exclusively to destination `image_path` offsets marked
+/// `DdrescueRangeStatus::BadSector` (`'-'`) in `mapfile` (`ddrescue --fill-mode`).
+///
+/// Refuses empty `marker` or `image_path` pointing to a raw block/char device or symlink.
+pub fn fill_bad_sectors_in_image(
+    image_path: &Path,
+    mapfile: &DdrescueMapfile,
+    marker: &[u8],
+) -> Result<FillModeReport, RecoveryError> {
+    if marker.is_empty() {
+        return Err(RecoveryError::InvalidFormat(
+            "ddrescue --fill-mode marker must not be empty".to_string(),
+        ));
+    }
+    let _ = lexical_normalize(image_path)?;
+    if is_raw_block_device_path(image_path) {
+        return Err(RecoveryError::UnsafeTargetPath {
+            path: image_path.to_path_buf(),
+            reason: "refused --fill-mode write to raw block device".to_string(),
+        });
+    }
+    if image_path.is_absolute() {
+        let _ = validate_safe_restore_target(image_path, &[])?;
+    }
+
+    let meta = std::fs::symlink_metadata(image_path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(RecoveryError::UnsafeTargetPath {
+            path: image_path.to_path_buf(),
+            reason: "fill-mode target must be a regular non-symlink .img file".to_string(),
+        });
+    }
+
+    let file_len = meta.len();
+    let mut file = OpenOptions::new().read(true).write(true).open(image_path)?;
+
+    const FILL_BUF_LEN: usize = 64 * 1024;
+    let mut pattern_buf = vec![0u8; FILL_BUF_LEN];
+    for (idx, byte) in pattern_buf.iter_mut().enumerate() {
+        *byte = marker[idx % marker.len()];
+    }
+
+    let mut bad_ranges_filled = 0usize;
+    let mut bytes_filled = 0u64;
+
+    for range in &mapfile.ranges {
+        if range.status != DdrescueRangeStatus::BadSector || range.length == 0 {
+            continue;
+        }
+        let end = range.offset.saturating_add(range.length);
+        if end > file_len {
+            return Err(RecoveryError::InvalidImageMap(format!(
+                "BadSector range [{}, {}) exceeds destination image length {file_len}",
+                range.offset, end
+            )));
+        }
+        file.seek(SeekFrom::Start(range.offset))?;
+        let mut rem = range.length;
+        let mut phase = 0usize;
+        while rem > 0 {
+            let step = usize::try_from(rem.min(FILL_BUF_LEN as u64)).unwrap_or(FILL_BUF_LEN);
+            if phase == 0 {
+                file.write_all(&pattern_buf[..step])?;
+            } else {
+                // Keep repeating pattern continuous across chunks if `FILL_BUF_LEN % marker.len() != 0`.
+                let mut chunk = vec![0u8; step];
+                for (i, b) in chunk.iter_mut().enumerate() {
+                    *b = marker[(phase + i) % marker.len()];
+                }
+                file.write_all(&chunk)?;
+            }
+            phase = (phase + step) % marker.len();
+            rem -= step as u64;
+        }
+        bad_ranges_filled += 1;
+        bytes_filled = bytes_filled.saturating_add(range.length);
+    }
+
+    file.flush()?;
+    file.sync_all()?;
+
+    Ok(FillModeReport {
+        image_path: image_path.to_path_buf(),
+        bad_ranges_filled,
+        bytes_filled,
+        marker: marker.to_vec(),
+    })
+}
+
+/// Evaluates which [`RecoveryCandidate`] extents intersect `BadSector` (`'-'`) ranges in `mapfile`,
+/// returning a per-file corruption impact entry for every affected candidate.
+#[must_use]
+pub fn analyze_bad_sector_impact(
+    mapfile: &DdrescueMapfile,
+    candidates: &[RecoveryCandidate],
+) -> Vec<FileCorruptionReport> {
+    let mut bad_ranges: Vec<(u64, u64)> = mapfile
+        .ranges
+        .iter()
+        .filter(|r| r.status == DdrescueRangeStatus::BadSector && r.length > 0)
+        .map(|r| (r.offset, r.offset.saturating_add(r.length)))
+        .collect();
+    if bad_ranges.is_empty() {
+        return Vec::new();
+    }
+    bad_ranges.sort_unstable_by_key(|&(s, _)| s);
+
+    let mut reports = Vec::new();
+    for cand in candidates {
+        let mut affected: Vec<Extent> = Vec::new();
+        let mut extent_sum = 0u64;
+
+        for ext in &cand.extents {
+            if ext.length == 0 {
+                continue;
+            }
+            extent_sum = extent_sum.saturating_add(ext.length);
+            if ext.is_sparse() {
+                continue;
+            }
+            let ext_end = ext.offset.saturating_add(ext.length);
+            let idx = bad_ranges.partition_point(|&(_, b_end)| b_end <= ext.offset);
+            for &(b_start, b_end) in &bad_ranges[idx..] {
+                if b_start >= ext_end {
+                    break;
+                }
+                let ov_start = ext.offset.max(b_start);
+                let ov_end = ext_end.min(b_end);
+                if ov_end > ov_start {
+                    let len = ov_end - ov_start;
+                    if let Some(last) = affected.last_mut()
+                        && last.offset.saturating_add(last.length) == ov_start
+                    {
+                        last.length = last.length.saturating_add(len);
+                    } else {
+                        affected.push(Extent {
+                            offset: ov_start,
+                            length: len,
+                        });
+                    }
+                }
+            }
+        }
+
+        let corrupted_bytes: u64 = affected.iter().map(|e| e.length).sum();
+        if corrupted_bytes == 0 {
+            continue;
+        }
+        let total_bytes = if cand.size_bytes > 0 {
+            cand.size_bytes
+        } else {
+            extent_sum
+        };
+        let corrupted_percent = if total_bytes == 0 {
+            0.0
+        } else {
+            ((corrupted_bytes as f64 / total_bytes as f64) * 100.0).min(100.0)
+        };
+        let label = cand
+            .original_name
+            .clone()
+            .or_else(|| cand.virtual_path.clone())
+            .unwrap_or_else(|| format!("candidate_{}", cand.id));
+
+        reports.push(FileCorruptionReport {
+            candidate_id: cand.id,
+            label,
+            virtual_path: cand.virtual_path.clone(),
+            total_bytes,
+            corrupted_bytes,
+            corrupted_percent,
+            affected_ranges: affected,
+        });
+    }
+
+    reports
+}
+
+fn collect_in_domain_intervals(domain: &DdrescueMapfile) -> Vec<(u64, u64)> {
+    let mut intervals: Vec<(u64, u64)> = Vec::new();
+    for r in &domain.ranges {
+        if r.status != DdrescueRangeStatus::Finished || r.length == 0 {
+            continue;
+        }
+        let end = r.offset.saturating_add(r.length).min(domain.total_bytes);
+        if end <= r.offset {
+            continue;
+        }
+        if let Some(last) = intervals.last_mut()
+            && last.1 >= r.offset
+        {
+            last.1 = last.1.max(end);
+        } else {
+            intervals.push((r.offset, end));
+        }
+    }
+    intervals
+}
+
+fn filter_ranges_by_domain(
+    ranges: Vec<(u64, u64)>,
+    domain_intervals: Option<&[(u64, u64)]>,
+) -> Vec<(u64, u64)> {
+    let Some(dom) = domain_intervals else {
+        return ranges;
+    };
+    let mut out = Vec::new();
+    for (r_start, r_end) in ranges {
+        let idx = dom.partition_point(|&(_, d_end)| d_end <= r_start);
+        for &(d_start, d_end) in &dom[idx..] {
+            if d_start >= r_end {
+                break;
+            }
+            let s = r_start.max(d_start);
+            let e = r_end.min(d_end);
+            if e > s {
+                out.push((s, e));
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_thermal_pause<F, T>(
+    options: &DdrescueOptions,
+    cancel: &CancellationToken,
+    out_file: &mut File,
+    mapfile_path: &Path,
+    map_template: &DdrescueMapfile,
+    table: &DdrescueRangeTable,
+    phase: DdrescuePhase,
+    pass: u32,
+    current_pos: u64,
+    temp_probe: &mut T,
+    on_progress: &mut F,
+) -> Result<bool, RecoveryError>
+where
+    F: FnMut(DdrescueProgress),
+    T: FnMut() -> Option<i32>,
+{
+    let Some(pause_threshold) = options.thermal_pause_celsius else {
+        return Ok(false);
+    };
+    let resume_threshold = options
+        .thermal_resume_celsius
+        .unwrap_or_else(|| pause_threshold.saturating_sub(7))
+        .min(pause_threshold);
+
+    let Some(temp_c) = temp_probe() else {
+        return Ok(false);
+    };
+    if temp_c <= pause_threshold {
+        return Ok(false);
+    }
+
+    // Flush image data and atomically checkpoint `.mapfile` before cooling pause.
+    out_file.flush()?;
+    out_file.sync_all()?;
+    write_ddrescue_map_checkpoint(mapfile_path, map_template, table, phase, pass, current_pos)?;
+
+    let mut prog = table.progress(phase, pass, current_pos);
+    prog.thermal_paused = true;
+    prog.temperature_c = Some(temp_c);
+    on_progress(prog);
+
+    loop {
+        if cancel.is_cancelled() {
+            return Ok(true);
+        }
+        // 250ms cancel-aware cooldown tick (5 x 50ms slices).
+        for _ in 0..5 {
+            if cancel.is_cancelled() {
+                return Ok(true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if cancel.is_cancelled() {
+            return Ok(true);
+        }
+        let polled = temp_probe();
+        if let Some(t) = polled
+            && t <= resume_threshold
+        {
+            let mut resumed = table.progress(phase, pass, current_pos);
+            resumed.thermal_paused = false;
+            resumed.temperature_c = Some(t);
+            on_progress(resumed);
+            return Ok(false);
+        }
+        let mut waiting = table.progress(phase, pass, current_pos);
+        waiting.thermal_paused = true;
+        waiting.temperature_c = polled;
+        on_progress(waiting);
+    }
+}
+
 /// Runs or resumes the 4-phase GNU `ddrescue` disk imager (`Copy -> Trim -> Scrape -> Retry`)
 /// against any [`ReadAt`] source (assuming destination safety checks were already performed).
 #[allow(clippy::too_many_arguments)]
@@ -1898,10 +2651,43 @@ pub fn create_ddrescue_image_from_reader<F>(
     mapfile_path: &Path,
     options: &DdrescueOptions,
     cancel: &CancellationToken,
+    on_progress: F,
+) -> Result<DdrescueSummary, RecoveryError>
+where
+    F: FnMut(DdrescueProgress),
+{
+    create_ddrescue_image_with_thermal(
+        source,
+        sector_size,
+        source_path,
+        image_path,
+        mapfile_path,
+        options,
+        cancel,
+        || None,
+        on_progress,
+    )
+}
+
+/// Runs or resumes the 4-phase GNU `ddrescue` disk imager with `-m` domain filtering,
+/// post-rescue `--fill-mode` marking, and thermal pause (`> thermal_pause_celsius`) support.
+///
+/// Strictly read-only on `source`: never writes any byte to `source_path` / `source`.
+#[allow(clippy::too_many_arguments)]
+pub fn create_ddrescue_image_with_thermal<F, T>(
+    source: &dyn ReadAt,
+    sector_size: u32,
+    source_path: &Path,
+    image_path: &Path,
+    mapfile_path: &Path,
+    options: &DdrescueOptions,
+    cancel: &CancellationToken,
+    mut temp_probe: T,
     mut on_progress: F,
 ) -> Result<DdrescueSummary, RecoveryError>
 where
     F: FnMut(DdrescueProgress),
+    T: FnMut() -> Option<i32>,
 {
     let dest_dir = image_path
         .parent()
@@ -1919,6 +2705,30 @@ where
     let sec = u64::from(sector_size.clamp(512, MAX_SECTOR_SIZE));
     let block_size = options.block_size.max(sec).min(MAX_IMAGE_BLOCK_SIZE);
     let skip_size = options.skip_size.max(sec).min(MAX_IMAGE_BLOCK_SIZE);
+
+    let domain_mapfile: Option<DdrescueMapfile> =
+        if let Some(ref dom_path) = options.domain_mapfile_path {
+            let raw = std::fs::read_to_string(dom_path)?;
+            Some(parse_gnu_mapfile(&raw, total_bytes, sector_size)?)
+        } else if options.use_allocated_domain_from_fs {
+            let mut next_id = 1u64;
+            if let Ok(meta_scan) = scan_filesystem_metadata(source, &mut next_id, false, cancel)
+                && let Some(free_map) = meta_scan.free_map
+            {
+                Some(generate_domain_mapfile_from_free_map(
+                    total_bytes,
+                    sector_size,
+                    &free_map,
+                    true,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+    let domain_intervals: Option<Vec<(u64, u64)>> =
+        domain_mapfile.as_ref().map(collect_in_domain_intervals);
 
     let map_template = if mapfile_path.is_file() {
         let raw = std::fs::read_to_string(mapfile_path)?;
@@ -1974,11 +2784,31 @@ where
     if current_phase == DdrescuePhase::Copy {
         if current_pass <= 1 {
             let mut cur_skip = skip_size;
-            let pass1_ranges = table.collect_status(DdrescueRangeStatus::NonTried);
+            let pass1_ranges = filter_ranges_by_domain(
+                table.collect_status(DdrescueRangeStatus::NonTried),
+                domain_intervals.as_deref(),
+            );
             for (r_start, r_end) in pass1_ranges {
                 let mut cursor = r_start.max(current_pos);
                 while cursor < r_end {
                     if cancel.is_cancelled() {
+                        cancelled = true;
+                        current_pos = cursor;
+                        break;
+                    }
+                    if check_thermal_pause(
+                        options,
+                        cancel,
+                        &mut out_file,
+                        mapfile_path,
+                        &map_template,
+                        &table,
+                        DdrescuePhase::Copy,
+                        1,
+                        cursor,
+                        &mut temp_probe,
+                        &mut on_progress,
+                    )? {
                         cancelled = true;
                         current_pos = cursor;
                         break;
@@ -2036,11 +2866,31 @@ where
         }
 
         if !cancelled && !unexpected_eof {
-            let pass2_ranges = table.collect_status(DdrescueRangeStatus::NonTried);
+            let pass2_ranges = filter_ranges_by_domain(
+                table.collect_status(DdrescueRangeStatus::NonTried),
+                domain_intervals.as_deref(),
+            );
             for (r_start, r_end) in pass2_ranges {
                 let mut cursor = r_start.max(current_pos);
                 while cursor < r_end {
                     if cancel.is_cancelled() {
+                        cancelled = true;
+                        current_pos = cursor;
+                        break;
+                    }
+                    if check_thermal_pause(
+                        options,
+                        cancel,
+                        &mut out_file,
+                        mapfile_path,
+                        &map_template,
+                        &table,
+                        DdrescuePhase::Copy,
+                        2,
+                        cursor,
+                        &mut temp_probe,
+                        &mut on_progress,
+                    )? {
                         cancelled = true;
                         current_pos = cursor;
                         break;
@@ -2101,11 +2951,31 @@ where
 
     // Phase 2: Trim (sector-by-sector from front & back of each NonTrimmed region).
     if !cancelled && !unexpected_eof && current_phase == DdrescuePhase::Trim {
-        let trim_ranges = table.collect_status(DdrescueRangeStatus::NonTrimmed);
+        let trim_ranges = filter_ranges_by_domain(
+            table.collect_status(DdrescueRangeStatus::NonTrimmed),
+            domain_intervals.as_deref(),
+        );
         for (r_start, r_end) in trim_ranges {
             let mut front = r_start;
             while front < r_end {
                 if cancel.is_cancelled() {
+                    cancelled = true;
+                    current_pos = front;
+                    break;
+                }
+                if check_thermal_pause(
+                    options,
+                    cancel,
+                    &mut out_file,
+                    mapfile_path,
+                    &map_template,
+                    &table,
+                    DdrescuePhase::Trim,
+                    1,
+                    front,
+                    &mut temp_probe,
+                    &mut on_progress,
+                )? {
                     cancelled = true;
                     current_pos = front;
                     break;
@@ -2138,6 +3008,23 @@ where
             let mut back = r_end;
             while back > front {
                 if cancel.is_cancelled() {
+                    cancelled = true;
+                    current_pos = back;
+                    break;
+                }
+                if check_thermal_pause(
+                    options,
+                    cancel,
+                    &mut out_file,
+                    mapfile_path,
+                    &map_template,
+                    &table,
+                    DdrescuePhase::Trim,
+                    1,
+                    back,
+                    &mut temp_probe,
+                    &mut on_progress,
+                )? {
                     cancelled = true;
                     current_pos = back;
                     break;
@@ -2200,11 +3087,31 @@ where
 
     // Phase 3: Scrape (sector-by-sector read of every NonScraped region).
     if !cancelled && !unexpected_eof && current_phase == DdrescuePhase::Scrape {
-        let scrape_ranges = table.collect_status(DdrescueRangeStatus::NonScraped);
+        let scrape_ranges = filter_ranges_by_domain(
+            table.collect_status(DdrescueRangeStatus::NonScraped),
+            domain_intervals.as_deref(),
+        );
         for (r_start, r_end) in scrape_ranges {
             let mut cur = r_start;
             while cur < r_end {
                 if cancel.is_cancelled() {
+                    cancelled = true;
+                    current_pos = cur;
+                    break;
+                }
+                if check_thermal_pause(
+                    options,
+                    cancel,
+                    &mut out_file,
+                    mapfile_path,
+                    &map_template,
+                    &table,
+                    DdrescuePhase::Scrape,
+                    1,
+                    cur,
+                    &mut temp_probe,
+                    &mut on_progress,
+                )? {
                     cancelled = true;
                     current_pos = cur;
                     break;
@@ -2255,7 +3162,10 @@ where
     if !cancelled && !unexpected_eof && current_phase == DdrescuePhase::Retry {
         let start_pass = current_pass.max(1);
         for pass in start_pass..=options.max_retries {
-            let bad_ranges = table.collect_status(DdrescueRangeStatus::BadSector);
+            let bad_ranges = filter_ranges_by_domain(
+                table.collect_status(DdrescueRangeStatus::BadSector),
+                domain_intervals.as_deref(),
+            );
             if bad_ranges.is_empty() {
                 break;
             }
@@ -2266,6 +3176,23 @@ where
                 let mut cur = r_start.max(current_pos);
                 while cur < r_end {
                     if cancel.is_cancelled() {
+                        cancelled = true;
+                        current_pos = cur;
+                        break;
+                    }
+                    if check_thermal_pause(
+                        options,
+                        cancel,
+                        &mut out_file,
+                        mapfile_path,
+                        &map_template,
+                        &table,
+                        DdrescuePhase::Retry,
+                        pass,
+                        cur,
+                        &mut temp_probe,
+                        &mut on_progress,
+                    )? {
                         cancelled = true;
                         current_pos = cur;
                         break;
@@ -2331,6 +3258,15 @@ where
     let formatted_map = format_gnu_mapfile(&final_map);
     write_state_file_atomic(mapfile_path, formatted_map.as_bytes())?;
 
+    if !cancelled
+        && let Some(ref marker_str) = options.fill_mode_marker
+        && !marker_str.is_empty()
+        && table.bad > 0
+    {
+        drop(out_file);
+        let _ = fill_bad_sectors_in_image(image_path, &final_map, marker_str.as_bytes())?;
+    }
+
     let bad_ranges: Vec<Extent> = final_map
         .ranges
         .iter()
@@ -2340,12 +3276,25 @@ where
             length: r.length,
         })
         .collect();
+    let in_domain_unfinished = filter_ranges_by_domain(
+        table.collect_status(DdrescueRangeStatus::NonTried),
+        domain_intervals.as_deref(),
+    )
+    .is_empty()
+        && filter_ranges_by_domain(
+            table.collect_status(DdrescueRangeStatus::NonTrimmed),
+            domain_intervals.as_deref(),
+        )
+        .is_empty()
+        && filter_ranges_by_domain(
+            table.collect_status(DdrescueRangeStatus::NonScraped),
+            domain_intervals.as_deref(),
+        )
+        .is_empty();
     let completed = !cancelled
         && !unexpected_eof
         && current_phase == DdrescuePhase::Finished
-        && table.non_tried == 0
-        && table.non_trimmed == 0
-        && table.non_scraped == 0;
+        && in_domain_unfinished;
 
     let heatmap = build_bad_sector_heatmap(&final_map, 64);
 
@@ -2366,4 +3315,22 @@ where
         completed,
         cancelled,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_probed_sector_size_validates_power_of_two_and_bounds() {
+        assert_eq!(normalize_probed_sector_size(0), None);
+        assert_eq!(normalize_probed_sector_size(256), None);
+        assert_eq!(normalize_probed_sector_size(1000), None);
+        assert_eq!(normalize_probed_sector_size(512), Some(512));
+        assert_eq!(normalize_probed_sector_size(4096), Some(4096));
+        assert_eq!(
+            normalize_probed_sector_size(128 * 1024),
+            Some(MAX_SECTOR_SIZE)
+        );
+    }
 }

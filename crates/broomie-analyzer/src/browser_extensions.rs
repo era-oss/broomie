@@ -187,7 +187,13 @@ fn resolve_chromium_i18n_message(
     }
 
     for loc in locale_candidates {
-        let msg_path = locales_dir.join(&loc).join("messages.json");
+        let loc_path = Path::new(&loc);
+        let mut comps = loc_path.components();
+        if !matches!(comps.next(), Some(std::path::Component::Normal(_))) || comps.next().is_some()
+        {
+            continue;
+        }
+        let msg_path = locales_dir.join(loc_path).join("messages.json");
         let Some(Value::Object(map)) = read_bounded_json(&msg_path, MAX_MANIFEST_BYTES) else {
             continue;
         };
@@ -472,6 +478,7 @@ fn read_plist_xml_text(plist_path: &Path) -> Option<String> {
                 std::ffi::OsStr::new("xml1"),
                 std::ffi::OsStr::new("-o"),
                 std::ffi::OsStr::new("-"),
+                std::ffi::OsStr::new("--"),
                 plist_path.as_os_str(),
             ];
             let output = broomie_platform::run_command_bounded_os(
@@ -492,18 +499,76 @@ fn read_plist_xml_text(plist_path: &Path) -> Option<String> {
 }
 
 fn extract_plist_string_value(xml: &str, key_name: &str) -> Option<String> {
+    crate::uninstaller::extract_plist_string(xml, key_name)
+}
+
+fn extract_plist_dict_section<'a>(xml: &'a str, key_name: &str) -> Option<&'a str> {
     let key_tag = format!("<key>{key_name}</key>");
-    let pos = xml.find(&key_tag)?;
-    let after_key = &xml[pos + key_tag.len()..];
-    let after_ws = crate::uninstaller::skip_plist_ws_and_comments(after_key);
-    let inner = after_ws.strip_prefix("<string>")?;
-    let end = inner.find("</string>")?;
-    let val = inner[..end].trim();
-    if val.is_empty() {
-        None
-    } else {
-        Some(val.to_string())
+    let first_dict = xml.find("<dict");
+    let first_key = xml.find("<key>");
+    let target_depth: usize = match (first_dict, first_key) {
+        (Some(d), Some(k)) if d < k => 1,
+        (Some(_), None) => 1,
+        _ => 0,
+    };
+    let mut depth = 0usize;
+    let mut pos = 0usize;
+    while pos < xml.len() {
+        let lt_rel = xml[pos..].find('<')?;
+        let tag_start = pos + lt_rel;
+        if xml[tag_start..].starts_with("<!--") {
+            let comment_end = xml[tag_start + 4..].find("-->")?;
+            pos = tag_start + 4 + comment_end + 3;
+            continue;
+        }
+        let gt_rel = xml[tag_start..].find('>')?;
+        let tag_end = tag_start + gt_rel + 1;
+        let tag = &xml[tag_start..tag_end];
+        if (tag == "<dict>" || tag.starts_with("<dict ")) && !tag.ends_with("/>") {
+            depth += 1;
+        } else if tag == "</dict>" {
+            depth = depth.saturating_sub(1);
+        } else if depth == target_depth && tag == "<key>" && xml[tag_start..].starts_with(&key_tag)
+        {
+            let rest =
+                crate::uninstaller::skip_plist_ws_and_comments(&xml[tag_start + key_tag.len()..]);
+            if !rest.starts_with("<dict") {
+                return None;
+            }
+            let dict_offset = xml.len() - rest.len();
+            let first_gt = xml[dict_offset..].find('>')?;
+            let open_tag = &xml[dict_offset..dict_offset + first_gt + 1];
+            if open_tag.ends_with("/>") {
+                return None;
+            }
+            let mut sub_depth = 1usize;
+            let mut sub_pos = dict_offset + first_gt + 1;
+            while sub_pos < xml.len() {
+                let slt = xml[sub_pos..].find('<')?;
+                let sstart = sub_pos + slt;
+                if xml[sstart..].starts_with("<!--") {
+                    let cend = xml[sstart + 4..].find("-->")?;
+                    sub_pos = sstart + 4 + cend + 3;
+                    continue;
+                }
+                let sgt = xml[sstart..].find('>')?;
+                let send = sstart + sgt + 1;
+                let stag = &xml[sstart..send];
+                if (stag == "<dict>" || stag.starts_with("<dict ")) && !stag.ends_with("/>") {
+                    sub_depth += 1;
+                } else if stag == "</dict>" {
+                    sub_depth -= 1;
+                    if sub_depth == 0 {
+                        return Some(&xml[dict_offset..send]);
+                    }
+                }
+                sub_pos = send;
+            }
+            return None;
+        }
+        pos = tag_end;
     }
+    None
 }
 
 fn scan_safari_extensions_dir(apps_dir: &Path, out: &mut Vec<BrowserExtensionInfo>) {
@@ -534,7 +599,9 @@ fn scan_safari_extensions_dir(apps_dir: &Path, out: &mut Vec<BrowserExtensionInf
             let Some(xml) = read_plist_xml_text(&plist_path) else {
                 continue;
             };
-            let Some(ext_point) = extract_plist_string_value(&xml, "NSExtensionPointIdentifier")
+            let Some(ext_point) = extract_plist_dict_section(&xml, "NSExtension")
+                .and_then(|sub| extract_plist_string_value(sub, "NSExtensionPointIdentifier"))
+                .or_else(|| extract_plist_string_value(&xml, "NSExtensionPointIdentifier"))
             else {
                 continue;
             };
@@ -565,7 +632,10 @@ fn scan_safari_extensions_dir(apps_dir: &Path, out: &mut Vec<BrowserExtensionInf
             if let Some(manifest) = read_bounded_json(&web_manifest, MAX_MANIFEST_BYTES) {
                 permissions = json_string_array(manifest.get("permissions"));
                 host_permissions = json_string_array(manifest.get("host_permissions"));
-            } else if let Some(level) = extract_plist_string_value(&xml, "Level")
+            } else if let Some(level) = extract_plist_dict_section(&xml, "Permissions")
+                .and_then(|p| extract_plist_dict_section(p, "Website Access"))
+                .and_then(|wa| extract_plist_string_value(wa, "Level"))
+                .or_else(|| extract_plist_string_value(&xml, "Level"))
                 && level.eq_ignore_ascii_case("All")
             {
                 host_permissions.push("<all_urls>".to_string());
@@ -741,4 +811,37 @@ pub fn list_browser_extensions(paths: &StandardPaths) -> Vec<BrowserExtensionInf
             .then_with(|| a.id.cmp(&b.id))
     });
     extensions
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn browser_extensions_blocks_i18n_traversal_and_nested_plist_dict_leak() {
+        let tmp = tempdir().unwrap();
+        let ext_dir = tmp.path().join("ext");
+        fs::create_dir_all(ext_dir.join("_locales/en")).unwrap();
+        fs::write(
+            ext_dir.join("messages.json"),
+            r#"{"appName":{"message":"ESCAPED"}}"#,
+        )
+        .unwrap();
+        // Path traversal `..` in default_locale must NOT escape `_locales/`.
+        let resolved = resolve_chromium_i18n_message(&ext_dir, "__MSG_appName__", Some(".."));
+        assert_eq!(resolved, "__MSG_appName__");
+
+        // Nested dict <key>CFBundleDisplayName</key> must not steal outer top-level plist keys,
+        // and XML entities unescape properly.
+        let xml = r#"<plist><dict>
+            <key>Nested</key><dict><key>CFBundleDisplayName</key><string>Wrong</string></dict>
+            <key>CFBundleDisplayName</key><string>Right &amp; Safe</string>
+        </dict></plist>"#;
+        assert_eq!(
+            extract_plist_string_value(xml, "CFBundleDisplayName").as_deref(),
+            Some("Right & Safe")
+        );
+    }
 }

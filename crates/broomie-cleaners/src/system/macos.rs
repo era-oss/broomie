@@ -12,7 +12,7 @@ use crate::error::CleanerError;
 use crate::fs_util::{
     ProtectedScanContext, emit_progress, expand_glob_path, is_excluded,
     is_protected_cleaner_target, is_real_dir, make_item_id, measure_dir_if_safe_for_clean,
-    measure_path, run_blocking_scan,
+    measure_path, run_blocking_scan, shared_protected_scan_context,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
@@ -43,6 +43,10 @@ const MACOS_SKIPPED_CACHE_NAMES: &[&str] = &[
     "FamilyCircle",
     "GeoServices",
     "Google",
+    "Microsoft Edge",
+    "Arc",
+    "Vivaldi",
+    "com.operasoftware.Opera",
     "Firefox",
     "BraveSoftware",
     "Chromium",
@@ -52,6 +56,33 @@ const MACOS_SKIPPED_CACHE_NAMES: &[&str] = &[
     "com.hnc.Discord",
     "com.tinyspeck.slackmacgap",
     "com.todesktop.230313mzl4w4u92",
+    "claude-cli-nodejs",
+    "com.anthropic.claudefordesktop",
+    "com.anthropic.claudefordesktop.ShipIt",
+    "codex",
+    "com.openai.codex",
+    "Antigravity",
+    "dev.warp.Warp-Stable",
+    "aider",
+    "amp",
+    "crush",
+    "devin",
+    "factory",
+    "gemini",
+    "openhands",
+    "openclaw",
+    "com.conductor.app",
+    "superset",
+    "claude-squad",
+    "vibe-kanban",
+    "gastown",
+    "pi-coding-agent",
+    "vibe",
+    "qwen-code",
+    "augment",
+    "chrome-devtools-mcp",
+    "fastembed",
+    "chroma",
     "JetBrains",
     "CocoaPods",
     "Mozilla.sccache",
@@ -135,6 +166,17 @@ const MACOS_SKIPPED_LOG_NAMES: &[&str] = &[
     "VMware",
     "VMware Fusion",
     "com.vmware.fusion",
+    "Claude",
+    "Codex",
+    "Antigravity",
+    "Windsurf",
+    "Trae",
+    "Void",
+    "Kiro",
+    "Orca",
+    "Conductor",
+    "Superset",
+    "Dropbox",
     "CrowdStrike",
     "SentinelOne",
     "Jamf",
@@ -149,6 +191,7 @@ const MACOS_SKIPPED_LOG_PREFIXES: &[&str] = &[
     "com.microsoft.onedrive",
     "dev.zed.",
     "com.vmware.",
+    "warp.log",
     "com.crowdstrike.",
     "com.sentinelone.",
     "com.jamf.",
@@ -196,7 +239,7 @@ pub fn collect_macos_candidates(
     profile: &PlatformProfile,
     paths: &StandardPaths,
 ) -> Vec<MacosCandidate> {
-    let protected_ctx = ProtectedScanContext::for_paths(paths);
+    let protected_ctx = shared_protected_scan_context(paths);
     collect_macos_candidates_inner(
         profile,
         paths,
@@ -320,7 +363,9 @@ fn collect_macos_candidates_inner(
     // .DS_Store files in top-level standard user directories
     for rel in ["Desktop", "Downloads", "Documents"] {
         let ds_store = paths.home.join(rel).join(".DS_Store");
-        if ds_store.is_file() {
+        if std::fs::symlink_metadata(&ds_store)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+        {
             candidates.push(MacosCandidate {
                 id_suffix: format!("ds_store:{rel}"),
                 label: format!(".DS_Store ({rel})"),
@@ -335,7 +380,7 @@ fn collect_macos_candidates_inner(
     }
 
     // Time Machine local snapshots (only if tmutil exists or root volume is present on macOS)
-    if Path::new("/usr/bin/tmutil").exists() {
+    if std::fs::symlink_metadata("/usr/bin/tmutil").is_ok_and(|m| !m.file_type().is_symlink()) {
         let elevation = if needs_elev {
             ElevationPlan::for_command(
                 profile,
@@ -407,7 +452,7 @@ impl CleanerModule for MacosSystemCleaner {
         let cancel_bg = cancel.clone();
 
         let (items, total_files, total_bytes) = run_blocking_scan(move || {
-            let protected_ctx = ProtectedScanContext::for_paths(&paths);
+            let protected_ctx = shared_protected_scan_context(&paths);
             let mut premeasured = HashMap::new();
             let candidates = collect_macos_candidates_inner(
                 &profile,

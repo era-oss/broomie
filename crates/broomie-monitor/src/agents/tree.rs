@@ -304,7 +304,7 @@ pub(crate) fn is_valid_parent_link(child: &ProcessInfo, parent: &ProcessInfo) ->
         return false;
     }
     if child.start_time_secs > 0 && parent.start_time_secs > 0 {
-        parent.start_time_secs <= child.start_time_secs
+        parent.start_time_secs <= child.start_time_secs.saturating_add(1)
     } else {
         true
     }

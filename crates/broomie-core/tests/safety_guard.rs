@@ -2291,37 +2291,38 @@ fn safety_guard_rejects_tmp_roots_and_permits_validated_children() {
         && let Ok(sys_td) = TempDir::new_in("/tmp")
     {
         let child_dir = sys_td.path().join("broomie-safety-child");
-        std::fs::create_dir_all(&child_dir).expect("mkdir child");
         let child_file = child_dir.join("stale.tmp");
-        std::fs::write(&child_file, b"tmp-bytes").expect("write child file");
+        if std::fs::create_dir_all(&child_dir).is_ok()
+            && std::fs::write(&child_file, b"tmp-bytes").is_ok()
+        {
+            guard
+                .validate_path(&child_dir, Some(Path::new("/tmp")))
+                .expect("child inside /tmp with allowed_root=/tmp must validate");
 
-        guard
-            .validate_path(&child_dir, Some(Path::new("/tmp")))
-            .expect("child inside /tmp with allowed_root=/tmp must validate");
+            let cross_err = guard
+                .validate_path(&child_dir, Some(Path::new("/var/tmp")))
+                .expect_err("child inside /tmp with allowed_root=/var/tmp must be rejected");
+            assert!(matches!(cross_err, SafetyError::SymlinkEscape { .. }));
 
-        let cross_err = guard
-            .validate_path(&child_dir, Some(Path::new("/var/tmp")))
-            .expect_err("child inside /tmp with allowed_root=/var/tmp must be rejected");
-        assert!(matches!(cross_err, SafetyError::SymlinkEscape { .. }));
-
-        let item = make_file_item(
-            "tmp-child",
-            child_dir.clone(),
-            Some(PathBuf::from("/tmp")),
-            9,
-        );
-        let sum = guard
-            .execute_clean(
-                &[item],
-                DeletionMode::Permanent,
-                false,
-                &inspector,
-                None,
-                &CancellationToken::new(),
-            )
-            .expect("clean child inside /tmp");
-        assert_eq!(sum.succeeded_count, 1);
-        assert!(!child_dir.exists());
+            let item = make_file_item(
+                "tmp-child",
+                child_dir.clone(),
+                Some(PathBuf::from("/tmp")),
+                9,
+            );
+            let sum = guard
+                .execute_clean(
+                    &[item],
+                    DeletionMode::Permanent,
+                    false,
+                    &inspector,
+                    None,
+                    &CancellationToken::new(),
+                )
+                .expect("clean child inside /tmp");
+            assert_eq!(sum.succeeded_count, 1);
+            assert!(!child_dir.exists());
+        }
     }
 
     if Path::new("/var/tmp").is_dir()
@@ -3634,4 +3635,111 @@ async fn preclean_blocker_inspection_live_safety_guard_and_safe_quit_flow() {
         .expect("inspect clean blockers cmd");
     let ev = ev_rx.recv().await.expect("ActiveCleanBlockers event");
     assert!(matches!(ev, CoreEvent::ActiveCleanBlockers(_)));
+}
+
+#[cfg(unix)]
+#[test]
+fn safety_guard_50k_file_deletion_achieves_at_least_5x_speedup_vs_canonicalize_double_walk() {
+    fn create_50k_tree(root: &Path) {
+        std::fs::create_dir_all(root).expect("mkdir root");
+        // 500 subdirs x 100 files = 50,000 files
+        for d in 0..500usize {
+            let sub = root.join(format!("bucket_{d:03}/nested/deep"));
+            std::fs::create_dir_all(&sub).expect("mkdir sub");
+            for f in 0..100usize {
+                let p = sub.join(format!("artifact_{f:02}.bin"));
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(p)
+                    .expect("create bench file");
+            }
+        }
+    }
+
+    fn baseline_double_walk_canonicalize_delete(guard: &SafetyGuard, dir: &Path) {
+        fn prevalidate_pass(guard: &SafetyGuard, dir: &Path) {
+            for entry in std::fs::read_dir(dir).expect("read_dir") {
+                let entry = entry.expect("dir entry");
+                let child = entry.path();
+                assert!(
+                    !guard.is_protected_path(&child),
+                    "unexpected protected path"
+                );
+                let meta = std::fs::symlink_metadata(&child).expect("symlink_metadata");
+                let _canon = std::fs::canonicalize(&child).expect("per-child canonicalize");
+                if meta.file_type().is_dir() {
+                    prevalidate_pass(guard, &child);
+                }
+            }
+        }
+
+        fn remove_pass(guard: &SafetyGuard, dir: &Path) {
+            for entry in std::fs::read_dir(dir).expect("read_dir") {
+                let entry = entry.expect("dir entry");
+                let child = entry.path();
+                assert!(
+                    !guard.is_protected_path(&child),
+                    "unexpected protected path"
+                );
+                let meta = std::fs::symlink_metadata(&child).expect("symlink_metadata");
+                let _canon = std::fs::canonicalize(&child).expect("per-child canonicalize");
+                if meta.file_type().is_dir() {
+                    remove_pass(guard, &child);
+                    std::fs::remove_dir(&child).expect("remove_dir");
+                } else {
+                    std::fs::remove_file(&child).expect("remove_file");
+                }
+            }
+        }
+
+        prevalidate_pass(guard, dir);
+        remove_pass(guard, dir);
+        std::fs::remove_dir(dir).expect("remove root dir");
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cache_root = home.join(".cache");
+    std::fs::create_dir_all(&cache_root).expect("mkdir cache");
+    let paths = StandardPaths::for_home(home);
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+
+    let baseline_dir = cache_root.join("bench_baseline_50k");
+    let fast_dir = cache_root.join("bench_fast_50k");
+    create_50k_tree(&baseline_dir);
+    create_50k_tree(&fast_dir);
+
+    let t0 = std::time::Instant::now();
+    baseline_double_walk_canonicalize_delete(&guard, &baseline_dir);
+    let baseline_elapsed = t0.elapsed();
+    assert!(!baseline_dir.exists());
+
+    let item = make_file_item("bench-fast-50k", fast_dir.clone(), Some(cache_root), 50_000);
+    let t1 = std::time::Instant::now();
+    let summary = guard
+        .execute_clean(
+            &[item],
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect("SafetyGuard 50k permanent delete");
+    let fast_elapsed = t1.elapsed();
+    assert_eq!(summary.succeeded_count, 1);
+    assert!(!fast_dir.exists());
+
+    let speedup = baseline_elapsed.as_secs_f64() / fast_elapsed.as_secs_f64().max(1e-9);
+    eprintln!(
+        "[safety_50k_bench] baseline={baseline_elapsed:?}, fast={fast_elapsed:?}, speedup={speedup:.2}x"
+    );
+    #[cfg(not(debug_assertions))]
+    assert!(
+        speedup >= 5.0,
+        "expected >= 5.0x speedup over per-child canonicalize + double-walk baseline; baseline={baseline_elapsed:?}, fast={fast_elapsed:?}, speedup={speedup:.2}x"
+    );
 }

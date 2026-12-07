@@ -6,13 +6,13 @@ use broomie_core::platform::{
 };
 use broomie_core::{
     BroomieError, CoreBackend, CoreCommand, CoreEvent, OptimizationAction, OptimizationApplyResult,
-    OptimizationOutcome, OptimizationRecommendation, OptimizationReport,
+    OptimizationOutcome, OptimizationRecommendation, OptimizationReport, WslVhdxCompactReport,
 };
 use miette::{IntoDiagnostic, miette};
 
-use crate::cli::{OptimizeApplyArgs, OptimizeArgs, OptimizeSubcommand};
+use crate::cli::{OptimizeApplyArgs, OptimizeArgs, OptimizeSubcommand, OptimizeWslCompactArgs};
 use crate::commands::{ConfirmPolicy, PasswordPolicy, run_command, run_command_core};
-use crate::output::write_json;
+use crate::output::{format_bytes, write_json};
 
 const MAX_AUTH_ATTEMPTS: usize = 3;
 
@@ -88,7 +88,97 @@ pub async fn run(
             apply_args.json |= args.json;
             run_apply(apply_args, backend, confirm, password_policy, out).await
         }
+        Some(OptimizeSubcommand::WslCompact(mut wsl_args)) => {
+            wsl_args.json |= args.json;
+            run_wsl_compact(wsl_args, backend, confirm, out).await
+        }
     }
+}
+
+async fn run_wsl_compact(
+    args: OptimizeWslCompactArgs,
+    backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    if !args.yes {
+        let prune_note = if args.prune_docker {
+            " (after `docker system prune -f`)"
+        } else {
+            ""
+        };
+        let prompt = format!(
+            "Shut down WSL2 (`wsl --shutdown`) and compact WSL/Docker `.vhdx` virtual disks{prune_note}?"
+        );
+        if !confirm.confirm_action(&prompt, "wsl vhdx compact")? {
+            return Err(miette!("WSL VHDX compaction aborted by user"));
+        }
+    }
+
+    let events = run_command(
+        backend,
+        CoreCommand::CompactWslVhdx {
+            prune_docker: args.prune_docker,
+            distros: args.distros,
+        },
+    )
+    .await?;
+
+    let report: WslVhdxCompactReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::WslVhdxCompacted(rep) => Some(rep),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit WslVhdxCompacted event"))?;
+
+    if args.json {
+        return write_json(out, &report);
+    }
+
+    writeln!(out, "WSL2 / Docker VHDX Compaction").into_diagnostic()?;
+    writeln!(out, "-----------------------------").into_diagnostic()?;
+    writeln!(
+        out,
+        "Docker Pruned:      {}",
+        if report.pruned_docker { "yes" } else { "no" }
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "WSL Shutdown:       {}",
+        if report.wsl_shutdown { "yes" } else { "no" }
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "Sparse VHD Config:  {}",
+        if report.sparse_vhd_enabled {
+            "enabled"
+        } else {
+            "unchanged"
+        }
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "Estimated Savings:  {}",
+        format_bytes(report.bytes_reclaimed_estimate)
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "Compacted VHDXs:    {}",
+        report.compacted_vhdx_paths.len()
+    )
+    .into_diagnostic()?;
+    for path in &report.compacted_vhdx_paths {
+        writeln!(out, "  - {}", path.display()).into_diagnostic()?;
+    }
+    for note in &report.notes {
+        writeln!(out, "Note: {note}").into_diagnostic()?;
+    }
+    Ok(())
 }
 
 async fn run_scan(

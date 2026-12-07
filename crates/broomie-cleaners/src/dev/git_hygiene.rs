@@ -6,26 +6,29 @@
 //! - Safely inspects dirty state, untracked files, branch, and stash count using
 //!   `GIT_OPTIONAL_LOCKS=0` without ever mutating repository state.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use broomie_platform::{
     ProcessInfo, collect_mount_points_under, is_container_or_vm_storage_path,
-    is_read_only_filesystem, path_device_id,
+    is_read_only_filesystem, path_device_id, run_command_bounded, run_command_bounded_in_dir,
+    try_cow_clone_file,
 };
 use jwalk::WalkDirGeneric;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+use crate::dev::rust::is_cargo_lock_actively_locked;
+use crate::error::CleanerError;
 use crate::fs_util::{
-    is_protected_cleaner_target, is_real_dir, make_item_id, measure_path, normalize_proc_token,
+    adaptive_walk_dir, is_protected_cleaner_target, is_real_dir, make_item_id, measure_path,
+    normalize_lexical_path, normalize_proc_token,
 };
 use crate::traits::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
 
-const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
+const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const BLOAT_GIT_DIR_THRESHOLD_BYTES: u64 = 100 * 1024 * 1024;
 const BLOAT_LFS_THRESHOLD_BYTES: u64 = 100 * 1024 * 1024;
 const BLOAT_GARBAGE_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024;
@@ -713,6 +716,9 @@ pub fn git_worktree_to_clean_item(wt: &GitWorktreeInfo, force_dirty: bool) -> Op
     if wt.is_dirty && !force_dirty {
         return None;
     }
+    if wt_arg.trim_start().starts_with('-') {
+        return None;
+    }
 
     let mut args = vec![
         "-C".to_string(),
@@ -723,6 +729,7 @@ pub fn git_worktree_to_clean_item(wt: &GitWorktreeInfo, force_dirty: bool) -> Op
     if wt.is_dirty {
         args.push("--force".to_string());
     }
+    args.push("--".to_string());
     args.push(wt_arg);
 
     let (label, mut risk, mut notes) = if wt.is_dirty {
@@ -789,19 +796,12 @@ pub fn git_worktree_to_clean_item(wt: &GitWorktreeInfo, force_dirty: bool) -> Op
     })
 }
 
-/// Checks whether `project_dir` belongs to a Git repository inside `scan_root` and inspects its
-/// uncommitted/untracked dirty state without mutating the repository.
-pub(crate) fn inspect_project_git_dirty(
-    project_dir: &Path,
-    scan_root: &Path,
-) -> Option<GitDirtyContext> {
-    let git_root = find_enclosing_git_root(project_dir, scan_root)?;
+pub(crate) fn inspect_git_dirty_root(git_root: &Path) -> GitDirtyContext {
     let git_dot = git_root.join(".git");
-    let ctx = inspect_git_dirty_state(&git_root, &git_dot);
-    Some(ctx)
+    inspect_git_dirty_state(git_root, &git_dot)
 }
 
-fn find_enclosing_git_root(project_dir: &Path, scan_root: &Path) -> Option<PathBuf> {
+pub(crate) fn find_enclosing_git_root(project_dir: &Path, scan_root: &Path) -> Option<PathBuf> {
     let base_dev = path_device_id(project_dir);
     let mut current = Some(project_dir);
     while let Some(dir) = current {
@@ -1110,14 +1110,14 @@ fn inspect_worktrees(
         {
             let wt_dirty = inspect_git_dirty_state(&worktree_path, &admin_dir);
             let unmerged =
-                match run_git_readonly_stdout(&worktree_path, &["rev-parse", "--verify", "HEAD"]) {
-                    Some(raw_head) => {
+                match run_git_readonly_result(&worktree_path, &["rev-parse", "--verify", "HEAD"]) {
+                    Ok(raw_head) => {
                         let wt_head = raw_head.trim();
-                        !wt_head.is_empty() && !is_head_ancestor_of_main(repo_root, wt_head)
+                        wt_head.is_empty() || !is_head_ancestor_of_main(repo_root, wt_head)
                     }
-                    None => false,
+                    Err(_) => true,
                 };
-            let ahead = inspect_ahead_count(&worktree_path);
+            let ahead = inspect_ahead_count(&worktree_path, repo_root);
             (
                 wt_dirty.is_dirty,
                 wt_dirty.dirty_count,
@@ -1211,10 +1211,22 @@ fn inspect_git_count_objects(repo_root: &Path) -> GitCountObjects {
         .unwrap_or_default()
 }
 
-fn inspect_ahead_count(worktree_path: &Path) -> usize {
-    run_git_readonly_stdout(worktree_path, &["rev-list", "--count", "@{u}..HEAD"])
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .unwrap_or(0)
+fn inspect_ahead_count(worktree_path: &Path, repo_root: &Path) -> usize {
+    match run_git_readonly_result(worktree_path, &["rev-list", "--count", "@{u}..HEAD"]) {
+        Ok(s) => s.trim().parse::<usize>().unwrap_or(1),
+        Err(GitReadOnlyErr::TimedOut) => 1,
+        Err(GitReadOnlyErr::FailedOrMissing) => {
+            if let Ok(raw_head) =
+                run_git_readonly_result(worktree_path, &["rev-parse", "--verify", "HEAD"])
+                && !raw_head.trim().is_empty()
+                && is_head_ancestor_of_main(repo_root, raw_head.trim())
+            {
+                0
+            } else {
+                1
+            }
+        }
+    }
 }
 
 fn inspect_pack_dir(pack_dir: &Path, cancel: &CancellationToken) -> (u64, usize) {
@@ -1347,6 +1359,12 @@ fn read_head_branch(git_or_admin_dir: &Path) -> Option<String> {
     Some(trimmed.chars().take(12).collect())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitReadOnlyErr {
+    TimedOut,
+    FailedOrMissing,
+}
+
 fn inspect_git_dirty_state(repo_root: &Path, git_dir: &Path) -> GitDirtyContext {
     let mut ctx = GitDirtyContext {
         branch: if git_dir.is_dir() {
@@ -1357,29 +1375,50 @@ fn inspect_git_dirty_state(repo_root: &Path, git_dir: &Path) -> GitDirtyContext 
         ..Default::default()
     };
 
-    if let Some(stdout) = run_git_status_readonly(repo_root) {
-        for line in stdout.lines() {
-            if let Some(branch_line) = line.strip_prefix("## ") {
-                let branch_name = branch_line
-                    .split("...")
-                    .next()
-                    .unwrap_or(branch_line)
-                    .trim();
-                if !branch_name.is_empty() && !branch_name.starts_with("No commits yet") {
-                    ctx.branch = Some(branch_name.to_string());
+    match run_git_status_readonly_result(repo_root) {
+        Ok(stdout) => {
+            for line in stdout.lines() {
+                if let Some(branch_line) = line.strip_prefix("## ") {
+                    let branch_name = branch_line
+                        .split("...")
+                        .next()
+                        .unwrap_or(branch_line)
+                        .trim();
+                    if !branch_name.is_empty() && !branch_name.starts_with("No commits yet") {
+                        ctx.branch = Some(branch_name.to_string());
+                    }
+                    continue;
                 }
-                continue;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                ctx.is_dirty = true;
+                ctx.dirty_count += 1;
+                if line.starts_with("?? ") {
+                    ctx.untracked_count += 1;
+                }
             }
-            if line.trim().is_empty() {
-                continue;
-            }
+            return ctx;
+        }
+        Err(GitReadOnlyErr::TimedOut) => {
             ctx.is_dirty = true;
-            ctx.dirty_count += 1;
-            if line.starts_with("?? ") {
-                ctx.untracked_count += 1;
+            ctx.dirty_count = 1;
+            return ctx;
+        }
+        Err(GitReadOnlyErr::FailedOrMissing) => {
+            // If `repo_root/.git` exists and appears to be a real initialized repo (HEAD +
+            // objects dir), fail closed rather than misreporting dirty/corrupted repos as clean.
+            let dot_git = repo_root.join(".git");
+            if std::fs::symlink_metadata(&dot_git).is_ok()
+                && (dot_git.is_file()
+                    || (git_dir.join("HEAD").is_file() && git_dir.join("objects").is_dir()))
+            {
+                // Still fall through to check marker files first; if non-synthetic real repo failed
+                // git status (corrupt index/missing git), treat as dirty.
+                ctx.is_dirty = true;
+                ctx.dirty_count = 1;
             }
         }
-        return ctx;
     }
 
     // Fallback when `git` is unavailable or `.git` is synthetic: inspect non-mutating marker files.
@@ -1407,8 +1446,8 @@ fn inspect_git_dirty_state(repo_root: &Path, git_dir: &Path) -> GitDirtyContext 
     ctx
 }
 
-fn run_git_status_readonly(repo_root: &Path) -> Option<String> {
-    run_git_readonly_stdout(
+fn run_git_status_readonly_result(repo_root: &Path) -> Result<String, GitReadOnlyErr> {
+    run_git_readonly_result(
         repo_root,
         &[
             "status",
@@ -1419,53 +1458,33 @@ fn run_git_status_readonly(repo_root: &Path) -> Option<String> {
     )
 }
 
-fn run_git_readonly_stdout(repo_root: &Path, args: &[&str]) -> Option<String> {
-    let mut cmd = match broomie_platform::find_executable_in_enriched_path("git") {
-        Some(exe) => Command::new(exe),
-        None => Command::new("git"),
-    };
-    broomie_platform::apply_enriched_path(&mut cmd);
-    cmd.env("GIT_OPTIONAL_LOCKS", "0")
-        .arg("-C")
-        .arg(repo_root)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+fn run_git_status_readonly(repo_root: &Path) -> Option<String> {
+    run_git_status_readonly_result(repo_root).ok()
+}
 
-    let mut child = cmd.spawn().ok()?;
-    let deadline = Instant::now() + GIT_STATUS_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let mut stdout_buf = String::new();
-                if let Some(mut out) = child.stdout.take() {
-                    use std::io::Read;
-                    if let Err(err) = out.read_to_string(&mut stdout_buf) {
-                        tracing::debug!(error = %err, "failed reading git stdout");
-                        return None;
-                    }
-                }
-                return Some(stdout_buf);
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    if let Err(err) = child.kill() {
-                        tracing::debug!(error = %err, "failed killing timed-out git command");
-                    }
-                    if let Err(err) = child.wait() {
-                        tracing::debug!(error = %err, "failed waiting on timed-out git command");
-                    }
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => return None,
+fn run_git_readonly_result(repo_root: &Path, args: &[&str]) -> Result<String, GitReadOnlyErr> {
+    let output = match run_command_bounded_in_dir(
+        "git",
+        args,
+        &[("GIT_OPTIONAL_LOCKS", "0")],
+        Some(repo_root),
+        GIT_STATUS_TIMEOUT,
+        1024 * 1024,
+    ) {
+        Ok(out) => out,
+        Err(broomie_platform::BoundedCommandError::TimedOut) => {
+            return Err(GitReadOnlyErr::TimedOut);
         }
+        Err(_) => return Err(GitReadOnlyErr::FailedOrMissing),
+    };
+    if !output.status.success() {
+        return Err(GitReadOnlyErr::FailedOrMissing);
     }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn run_git_readonly_stdout(repo_root: &Path, args: &[&str]) -> Option<String> {
+    run_git_readonly_result(repo_root, args).ok()
 }
 
 fn is_agent_worktree_path(path: &Path) -> bool {
@@ -1485,6 +1504,8 @@ fn is_agent_worktree_path(path: &Path) -> bool {
         &[".local", "share", "vibe-kanban", "worktrees"],
         &[".cline", "worktrees"],
         &[".worktrees"],
+        &["gt", "crew"],
+        &["gt", "polecats"],
     ];
     if CHAINS
         .iter()
@@ -1492,7 +1513,8 @@ fn is_agent_worktree_path(path: &Path) -> bool {
     {
         return true;
     }
-    segs.contains(&"gt")
+    path.parent()
+        .is_some_and(|parent| parent.join(".gastown").exists())
 }
 
 fn is_active_cwd(worktree_path: &Path) -> bool {
@@ -1517,6 +1539,885 @@ fn is_head_ancestor_of_main(repo_root: &Path, wt_head: &str) -> bool {
         }
     }
     false
+}
+
+/// Heavy dependency directory kind eligible for cross-worktree CoW reflink deduplication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum WorktreeDependencyKind {
+    NodeModules,
+    Venv,
+    CargoTarget,
+}
+
+impl WorktreeDependencyKind {
+    /// Canonical directory name inside a worktree checkout.
+    #[must_use]
+    pub fn dir_name(self) -> &'static str {
+        match self {
+            Self::NodeModules => "node_modules",
+            Self::Venv => ".venv",
+            Self::CargoTarget => "target",
+        }
+    }
+}
+
+/// Single worktree dependency directory belonging to a [`WorktreeSharedDependencyCluster`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeDependencyMember {
+    pub worktree_path: PathBuf,
+    pub worktree_name: String,
+    pub is_primary: bool,
+    pub branch: Option<String>,
+    pub dependency_dir: PathBuf,
+    pub size_bytes: u64,
+    pub file_count: u64,
+    pub has_cargo_lock: bool,
+    pub has_git_index_lock: bool,
+    pub active_pids: Vec<u32>,
+    pub is_safe_to_dedupe: bool,
+    pub skip_reason: Option<String>,
+}
+
+/// Cluster of parallel Git worktrees sharing `common_dir` that duplicate `node_modules`,
+/// `.venv`, or `target`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeSharedDependencyCluster {
+    pub repo_root: PathBuf,
+    pub common_dir: PathBuf,
+    pub kind: WorktreeDependencyKind,
+    pub members: Vec<WorktreeDependencyMember>,
+    pub safe_member_count: usize,
+    pub total_apparent_bytes: u64,
+    pub estimated_duplicate_bytes: u64,
+    pub has_blocked_members: bool,
+}
+
+/// Finds active PIDs (Git, Cargo/rustc, Node/pnpm/uv/Python, AI agents) referencing `worktree_path`
+/// or its optional `admin_dir`.
+#[must_use]
+pub fn find_active_worktree_pids(
+    processes: &[ProcessInfo],
+    worktree_path: &Path,
+    admin_dir: Option<&Path>,
+) -> Vec<u32> {
+    if worktree_path.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let canon_wt = std::fs::canonicalize(worktree_path).ok();
+    let canon_admin = admin_dir.and_then(|d| std::fs::canonicalize(d).ok());
+
+    let matches_any = |candidate: &Path| -> bool {
+        let check_root = |root: &Path, canon_opt: Option<&PathBuf>| -> bool {
+            if candidate == root || candidate.starts_with(root) {
+                return true;
+            }
+            if let Some(rc) = canon_opt {
+                if candidate == rc || candidate.starts_with(rc) {
+                    return true;
+                }
+                if let Ok(cc) = std::fs::canonicalize(candidate) {
+                    return cc == *rc || cc.starts_with(rc);
+                }
+            }
+            false
+        };
+        check_root(worktree_path, canon_wt.as_ref())
+            || admin_dir.is_some_and(|ad| check_root(ad, canon_admin.as_ref()))
+    };
+
+    let mut pids = Vec::new();
+    for proc_info in processes {
+        let cwd_match = proc_info.cwd.as_deref().is_some_and(matches_any);
+        let exe_match = proc_info.exe.as_deref().is_some_and(matches_any);
+        let arg_match = proc_info
+            .cmd
+            .iter()
+            .any(|arg| !arg.is_empty() && matches_any(Path::new(arg)));
+        if cwd_match || exe_match || arg_match {
+            pids.push(proc_info.pid);
+        }
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+fn has_active_cargo_lock_under_worktree(wt_path: &Path) -> bool {
+    let target_dir = wt_path.join("target");
+    if !is_real_dir(&target_dir) {
+        return false;
+    }
+    if is_cargo_lock_actively_locked(&target_dir.join(".cargo-lock")) {
+        return true;
+    }
+    for prof in ["debug", "release"] {
+        if is_cargo_lock_actively_locked(&target_dir.join(prof).join(".cargo-lock")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Discovers parallel AI-agent Git worktrees sharing `common_dir` with duplicate `node_modules`,
+/// `.venv`, or `target` directories, flagging active `.cargo-lock`, `index.lock`, and active PIDs.
+#[must_use]
+pub fn discover_worktree_shared_dependency_clusters(
+    roots: &[PathBuf],
+    processes: &[ProcessInfo],
+    cancel: &CancellationToken,
+) -> Vec<WorktreeSharedDependencyCluster> {
+    let resolved_home = broomie_platform::StandardPaths::resolve()
+        .ok()
+        .map(|p| p.home);
+    discover_worktree_shared_dependency_clusters_with_home(
+        roots,
+        resolved_home.as_deref(),
+        processes,
+        cancel,
+    )
+}
+
+/// Variant of [`discover_worktree_shared_dependency_clusters`] accepting an explicit `home`
+/// path for isolated container/VM exclusions.
+#[must_use]
+pub fn discover_worktree_shared_dependency_clusters_with_home(
+    roots: &[PathBuf],
+    home: Option<&Path>,
+    processes: &[ProcessInfo],
+    cancel: &CancellationToken,
+) -> Vec<WorktreeSharedDependencyCluster> {
+    if cancel.is_cancelled() {
+        return Vec::new();
+    }
+
+    let mut repo_roots = Vec::new();
+    let mut seen_repos = HashSet::new();
+    for root in roots {
+        if cancel.is_cancelled() {
+            return Vec::new();
+        }
+        if !is_real_dir(root) {
+            continue;
+        }
+        for repo_root in discover_git_repos(root, home, cancel) {
+            let key = std::fs::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone());
+            if seen_repos.insert(key) {
+                repo_roots.push(repo_root);
+            }
+        }
+    }
+    repo_roots.sort();
+
+    let mut clusters = Vec::new();
+
+    for repo_root in repo_roots {
+        if cancel.is_cancelled() {
+            return Vec::new();
+        }
+        let git_dir = repo_root.join(".git");
+        if !is_real_dir(&git_dir) {
+            continue;
+        }
+        let common_dir = std::fs::canonicalize(&git_dir).unwrap_or_else(|_| git_dir.clone());
+        let linked_worktrees = inspect_worktrees(&repo_root, &git_dir, processes, cancel);
+
+        // Candidate checkouts sharing `common_dir`: primary checkout + all non-orphaned linked worktrees.
+        struct CheckoutSpec {
+            worktree_path: PathBuf,
+            worktree_name: String,
+            is_primary: bool,
+            branch: Option<String>,
+            admin_or_git_dir: PathBuf,
+            has_active_git_lock: bool,
+        }
+
+        let mut checkouts = Vec::new();
+        let mut seen_wt_paths = HashSet::new();
+
+        let primary_canon = std::fs::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone());
+        seen_wt_paths.insert(primary_canon);
+        checkouts.push(CheckoutSpec {
+            worktree_path: repo_root.clone(),
+            worktree_name: repo_root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "main".to_string()),
+            is_primary: true,
+            branch: read_head_branch(&git_dir),
+            admin_or_git_dir: git_dir.clone(),
+            has_active_git_lock: has_git_lock_markers(&git_dir),
+        });
+
+        for wt in linked_worktrees {
+            if wt.is_orphaned || wt.is_primary_worktree() || !is_real_dir(&wt.worktree_path) {
+                continue;
+            }
+            let wt_canon = std::fs::canonicalize(&wt.worktree_path)
+                .unwrap_or_else(|_| wt.worktree_path.clone());
+            if !seen_wt_paths.insert(wt_canon) {
+                continue;
+            }
+            checkouts.push(CheckoutSpec {
+                worktree_path: wt.worktree_path,
+                worktree_name: wt.worktree_name,
+                is_primary: false,
+                branch: wt.branch,
+                admin_or_git_dir: wt.gitdir_admin_path,
+                has_active_git_lock: wt.has_active_lock,
+            });
+        }
+
+        if checkouts.len() < 2 {
+            continue;
+        }
+
+        let mut by_kind: BTreeMap<WorktreeDependencyKind, Vec<WorktreeDependencyMember>> =
+            BTreeMap::new();
+
+        let all_checkout_roots: Vec<PathBuf> = checkouts
+            .iter()
+            .map(|c| {
+                std::fs::canonicalize(&c.worktree_path)
+                    .unwrap_or_else(|_| normalize_lexical_path(&c.worktree_path))
+            })
+            .collect();
+
+        for (co_idx, co) in checkouts.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Vec::new();
+            }
+            let has_cargo_lock = has_active_cargo_lock_under_worktree(&co.worktree_path);
+            let has_git_index_lock =
+                co.has_active_git_lock || has_git_lock_markers(&co.admin_or_git_dir);
+
+            let co_canon = &all_checkout_roots[co_idx];
+            let child_checkout_roots: Vec<&PathBuf> = all_checkout_roots
+                .iter()
+                .enumerate()
+                .filter(|(i, other)| *i != co_idx && other.starts_with(co_canon))
+                .map(|(_, p)| p)
+                .collect();
+
+            let mut scoped_processes: Vec<ProcessInfo> = Vec::new();
+            for p in processes {
+                let in_child_checkout = |candidate: &Path| -> bool {
+                    let cand_norm = std::fs::canonicalize(candidate)
+                        .unwrap_or_else(|_| normalize_lexical_path(candidate));
+                    child_checkout_roots
+                        .iter()
+                        .any(|child_root| cand_norm.starts_with(child_root))
+                };
+                let belongs_to_child = p.cwd.as_deref().is_some_and(in_child_checkout)
+                    || p.exe.as_deref().is_some_and(in_child_checkout)
+                    || p.cmd
+                        .iter()
+                        .any(|a| !a.is_empty() && in_child_checkout(Path::new(a)));
+                if !belongs_to_child {
+                    scoped_processes.push(p.clone());
+                }
+            }
+
+            let mut active_pids =
+                find_active_git_pids_for_path(&scoped_processes, &co.worktree_path);
+            active_pids.extend(find_active_worktree_pids(
+                &scoped_processes,
+                &co.worktree_path,
+                Some(&co.admin_or_git_dir),
+            ));
+            active_pids.sort_unstable();
+            active_pids.dedup();
+
+            for kind in [
+                WorktreeDependencyKind::NodeModules,
+                WorktreeDependencyKind::Venv,
+                WorktreeDependencyKind::CargoTarget,
+            ] {
+                let dep_dir = co.worktree_path.join(kind.dir_name());
+                if !is_real_dir(&dep_dir) || is_protected_cleaner_target(&dep_dir) {
+                    continue;
+                }
+                let Ok((size_bytes, file_count)) = measure_path(&dep_dir, cancel) else {
+                    continue;
+                };
+                if size_bytes == 0 && file_count == 0 {
+                    continue;
+                }
+
+                let mut reasons = Vec::new();
+                if has_cargo_lock {
+                    reasons.push("active .cargo-lock".to_string());
+                }
+                if has_git_index_lock {
+                    reasons.push("active git lock (index.lock)".to_string());
+                }
+                if !active_pids.is_empty() {
+                    reasons.push(format!("active process PID(s): {:?}", active_pids));
+                }
+                let is_safe_to_dedupe = reasons.is_empty();
+                let skip_reason = if reasons.is_empty() {
+                    None
+                } else {
+                    Some(reasons.join("; "))
+                };
+
+                by_kind
+                    .entry(kind)
+                    .or_default()
+                    .push(WorktreeDependencyMember {
+                        worktree_path: co.worktree_path.clone(),
+                        worktree_name: co.worktree_name.clone(),
+                        is_primary: co.is_primary,
+                        branch: co.branch.clone(),
+                        dependency_dir: dep_dir,
+                        size_bytes,
+                        file_count,
+                        has_cargo_lock,
+                        has_git_index_lock,
+                        active_pids: active_pids.clone(),
+                        is_safe_to_dedupe,
+                        skip_reason,
+                    });
+            }
+        }
+
+        for (kind, mut members) in by_kind {
+            if members.len() < 2 {
+                continue;
+            }
+            members.sort_by(|a, b| {
+                b.is_primary
+                    .cmp(&a.is_primary)
+                    .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+                    .then_with(|| a.worktree_path.cmp(&b.worktree_path))
+            });
+            let safe_member_count = members.iter().filter(|m| m.is_safe_to_dedupe).count();
+            let has_blocked_members = members.iter().any(|m| !m.is_safe_to_dedupe);
+            let total_apparent_bytes = members
+                .iter()
+                .fold(0u64, |acc, m| acc.saturating_add(m.size_bytes));
+            let max_member_bytes = members.iter().map(|m| m.size_bytes).max().unwrap_or(0);
+            let estimated_duplicate_bytes = total_apparent_bytes.saturating_sub(max_member_bytes);
+
+            clusters.push(WorktreeSharedDependencyCluster {
+                repo_root: repo_root.clone(),
+                common_dir: common_dir.clone(),
+                kind,
+                members,
+                safe_member_count,
+                total_apparent_bytes,
+                estimated_duplicate_bytes,
+                has_blocked_members,
+            });
+        }
+    }
+
+    clusters.sort_by(|a, b| {
+        b.estimated_duplicate_bytes
+            .cmp(&a.estimated_duplicate_bytes)
+            .then_with(|| a.repo_root.cmp(&b.repo_root))
+            .then_with(|| a.kind.cmp(&b.kind))
+    });
+    clusters
+}
+
+/// Request to create an isolated AI-agent Git worktree (`worktrunk`-style).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentWorktreeCreateRequest {
+    pub repo_root: PathBuf,
+    pub branch: String,
+    pub target_path: Option<PathBuf>,
+    pub base_ref: Option<String>,
+    #[serde(default = "default_true_flag")]
+    pub create_branch: bool,
+    #[serde(default = "default_true_flag")]
+    pub cow_seed_dependencies: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+/// Non-mutating plan for creating a new AI-agent Git worktree and CoW-seeding dependency dirs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentWorktreeCreatePlan {
+    pub repo_root: PathBuf,
+    pub branch: String,
+    pub target_path: PathBuf,
+    pub create_branch: bool,
+    pub git_program: String,
+    pub git_args: Vec<String>,
+    pub cow_seed_dirs: Vec<WorktreeDependencyKind>,
+    pub blocked_reason: Option<String>,
+}
+
+/// Execution outcome of [`execute_create_agent_worktree`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentWorktreeCreateOutcome {
+    pub plan: AgentWorktreeCreatePlan,
+    pub succeeded: bool,
+    pub created_path: Option<PathBuf>,
+    pub cow_seeded_files: u64,
+    pub cow_seeded_bytes: u64,
+    pub error: Option<String>,
+}
+
+fn is_valid_git_branch_name(branch: &str) -> bool {
+    let trimmed = branch.trim();
+    if trimmed.is_empty()
+        || trimmed != branch
+        || trimmed.starts_with('-')
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.ends_with(".lock")
+        || trimmed.contains("..")
+        || trimmed.contains("//")
+    {
+        return false;
+    }
+    !trimmed.chars().any(|c| {
+        c.is_control() || c.is_whitespace() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+    })
+}
+
+fn sanitize_branch_dir_name(branch: &str) -> String {
+    branch
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+/// Builds a validated `worktrunk`-style plan to create a linked Git worktree for an AI agent.
+#[must_use]
+pub fn create_agent_worktree_plan(req: &AgentWorktreeCreateRequest) -> AgentWorktreeCreatePlan {
+    let branch = req.branch.clone();
+    let default_target = req
+        .repo_root
+        .join(".worktrees")
+        .join(sanitize_branch_dir_name(&branch));
+    let target_path = req
+        .target_path
+        .as_ref()
+        .map(|p| normalize_lexical_path(p))
+        .unwrap_or(default_target);
+
+    let mut blocked_reason = None;
+    let git_dir = req.repo_root.join(".git");
+    if is_protected_cleaner_target(&req.repo_root) || !is_real_dir(&git_dir) {
+        blocked_reason = Some(format!(
+            "Repository '{}' is protected or missing a valid .git directory",
+            req.repo_root.display()
+        ));
+    } else if !is_valid_git_branch_name(&branch) {
+        blocked_reason = Some(format!("Invalid Git branch name '{branch}'"));
+    } else if target_path.to_string_lossy().trim_start().starts_with('-') {
+        blocked_reason = Some(format!(
+            "Target worktree path '{}' cannot start with '-'",
+            target_path.display()
+        ));
+    } else if is_protected_cleaner_target(&target_path)
+        || same_worktree_path(&target_path, &req.repo_root)
+    {
+        blocked_reason = Some(format!(
+            "Target worktree path '{}' is protected or matches primary repository",
+            target_path.display()
+        ));
+    } else if std::fs::symlink_metadata(&target_path).is_ok() {
+        blocked_reason = Some(format!(
+            "Target worktree path '{}' already exists",
+            target_path.display()
+        ));
+    } else if has_git_lock_markers(&git_dir) {
+        blocked_reason = Some(format!(
+            "Repository '{}' holds an active Git lock (index.lock / merge / rebase)",
+            req.repo_root.display()
+        ));
+    } else if let Some(ref base) = req.base_ref
+        && (base.trim().is_empty() || base.trim().starts_with('-'))
+    {
+        blocked_reason = Some(format!("Invalid base ref '{base}'"));
+    }
+
+    let mut git_args = vec![
+        "-C".to_string(),
+        req.repo_root.to_string_lossy().into_owned(),
+        "worktree".to_string(),
+        "add".to_string(),
+    ];
+    let target_str = target_path.to_string_lossy().into_owned();
+    if req.create_branch {
+        git_args.push("-b".to_string());
+        git_args.push(branch.clone());
+        git_args.push("--".to_string());
+        git_args.push(target_str);
+        if let Some(ref base) = req.base_ref {
+            git_args.push(base.trim().to_string());
+        }
+    } else {
+        git_args.push("--".to_string());
+        git_args.push(target_str);
+        git_args.push(branch.clone());
+    }
+
+    let mut cow_seed_dirs = Vec::new();
+    if req.cow_seed_dependencies && blocked_reason.is_none() {
+        let cargo_locked = has_active_cargo_lock_under_worktree(&req.repo_root);
+        for kind in [
+            WorktreeDependencyKind::NodeModules,
+            WorktreeDependencyKind::Venv,
+            WorktreeDependencyKind::CargoTarget,
+        ] {
+            if kind == WorktreeDependencyKind::CargoTarget && cargo_locked {
+                continue;
+            }
+            let src_dep = req.repo_root.join(kind.dir_name());
+            if is_real_dir(&src_dep) && !is_protected_cleaner_target(&src_dep) {
+                cow_seed_dirs.push(kind);
+            }
+        }
+    }
+
+    AgentWorktreeCreatePlan {
+        repo_root: req.repo_root.clone(),
+        branch,
+        target_path,
+        create_branch: req.create_branch,
+        git_program: "git".to_string(),
+        git_args,
+        cow_seed_dirs,
+        blocked_reason,
+    }
+}
+
+fn cow_seed_dependency_dir(src_dir: &Path, dst_dir: &Path) -> (u64, u64) {
+    if !is_real_dir(src_dir) {
+        return (0, 0);
+    }
+    let src_canon =
+        std::fs::canonicalize(src_dir).unwrap_or_else(|_| normalize_lexical_path(src_dir));
+    if std::fs::create_dir_all(dst_dir).is_err() {
+        return (0, 0);
+    }
+
+    let mut seeded_files = 0u64;
+    let mut seeded_bytes = 0u64;
+    let mut cow_verified = false;
+    let mut failed = false;
+
+    for entry_res in adaptive_walk_dir(src_dir) {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        if entry.depth() == 0 {
+            continue;
+        }
+        let ft = entry.file_type();
+        let entry_path = entry.path();
+        let Ok(rel) = entry_path.strip_prefix(src_dir) else {
+            continue;
+        };
+        let target_path = dst_dir.join(rel);
+        if ft.is_symlink() {
+            let Ok(link_target) = std::fs::read_link(&entry_path) else {
+                continue;
+            };
+            // Only recreate intra-tree symlinks resolving inside `src_dir` (e.g. `node_modules/.bin/*`,
+            // pnpm stores, `.venv/bin/python*`).
+            let resolved_link = if link_target.is_absolute() {
+                link_target.clone()
+            } else if let Some(parent) = entry_path.parent() {
+                parent.join(&link_target)
+            } else {
+                continue;
+            };
+            let resolved_norm = std::fs::canonicalize(&resolved_link)
+                .unwrap_or_else(|_| normalize_lexical_path(&resolved_link));
+            if !resolved_norm.starts_with(&src_canon) {
+                continue;
+            }
+            if let Some(parent) = target_path.parent()
+                && std::fs::create_dir_all(parent).is_err()
+            {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                if std::os::unix::fs::symlink(&link_target, &target_path).is_ok() {
+                    seeded_files += 1;
+                }
+            }
+            #[cfg(windows)]
+            {
+                let is_dir_target = resolved_norm.is_dir();
+                let res = if is_dir_target {
+                    std::os::windows::fs::symlink_dir(&link_target, &target_path)
+                } else {
+                    std::os::windows::fs::symlink_file(&link_target, &target_path)
+                };
+                if res.is_ok() {
+                    seeded_files += 1;
+                }
+            }
+            continue;
+        }
+        if ft.is_dir() {
+            if let Err(err) = std::fs::create_dir_all(&target_path) {
+                tracing::debug!(path = %target_path.display(), error = %err, "failed creating CoW seed dir");
+            }
+            continue;
+        }
+        if !ft.is_file() {
+            continue;
+        }
+        if let Some(parent) = target_path.parent()
+            && std::fs::create_dir_all(parent).is_err()
+        {
+            continue;
+        }
+        let file_len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        match try_cow_clone_file(&entry.path(), &target_path) {
+            Ok(true) => {
+                cow_verified = true;
+                seeded_files += 1;
+                seeded_bytes = seeded_bytes.saturating_add(file_len);
+            }
+            Ok(false) => {
+                if let Err(err) = std::fs::remove_file(&target_path) {
+                    tracing::debug!(path = %target_path.display(), error = %err, "failed removing non-CoW probe file");
+                }
+                failed = true;
+                break;
+            }
+            Err(_) => {
+                if let Err(err) = std::fs::remove_file(&target_path) {
+                    tracing::debug!(path = %target_path.display(), error = %err, "failed removing partial CoW clone file");
+                }
+            }
+        }
+    }
+
+    if failed && !cow_verified {
+        if let Err(err) = std::fs::remove_dir_all(dst_dir) {
+            tracing::debug!(path = %dst_dir.display(), error = %err, "failed removing non-CoW staging dir");
+        }
+        return (0, 0);
+    }
+
+    (seeded_files, seeded_bytes)
+}
+
+/// Executes a validated [`AgentWorktreeCreatePlan`], creating the Git worktree and (when native
+/// CoW reflinks are supported) CoW-seeding dependency directories.
+pub fn execute_create_agent_worktree(
+    plan: &AgentWorktreeCreatePlan,
+) -> Result<AgentWorktreeCreateOutcome, CleanerError> {
+    if let Some(ref reason) = plan.blocked_reason {
+        return Ok(AgentWorktreeCreateOutcome {
+            plan: plan.clone(),
+            succeeded: false,
+            created_path: None,
+            cow_seeded_files: 0,
+            cow_seeded_bytes: 0,
+            error: Some(reason.clone()),
+        });
+    }
+
+    if let Some(parent) = plan.target_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let arg_refs: Vec<&str> = plan.git_args.iter().map(String::as_str).collect();
+    let out = run_command_bounded(
+        &plan.git_program,
+        &arg_refs,
+        &[],
+        Duration::from_secs(60),
+        1024 * 1024,
+    )
+    .map_err(|e| {
+        CleanerError::Io(std::io::Error::other(format!(
+            "failed to execute git worktree add: {e}"
+        )))
+    })?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Ok(AgentWorktreeCreateOutcome {
+            plan: plan.clone(),
+            succeeded: false,
+            created_path: None,
+            cow_seeded_files: 0,
+            cow_seeded_bytes: 0,
+            error: Some(if stderr.is_empty() {
+                format!("git worktree add exited with {}", out.status)
+            } else {
+                stderr
+            }),
+        });
+    }
+
+    let mut cow_seeded_files = 0u64;
+    let mut cow_seeded_bytes = 0u64;
+    for kind in &plan.cow_seed_dirs {
+        let src = plan.repo_root.join(kind.dir_name());
+        let dst = plan.target_path.join(kind.dir_name());
+        if std::fs::symlink_metadata(&dst).is_ok() {
+            continue;
+        }
+        let (f, b) = cow_seed_dependency_dir(&src, &dst);
+        cow_seeded_files = cow_seeded_files.saturating_add(f);
+        cow_seeded_bytes = cow_seeded_bytes.saturating_add(b);
+    }
+
+    Ok(AgentWorktreeCreateOutcome {
+        plan: plan.clone(),
+        succeeded: true,
+        created_path: Some(plan.target_path.clone()),
+        cow_seeded_files,
+        cow_seeded_bytes,
+        error: None,
+    })
+}
+
+/// Decision for a single worktree evaluated by [`prune_stale_agent_worktrees_plan`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PruneWorktreeDecision {
+    pub worktree: GitWorktreeInfo,
+    pub prune_eligible: bool,
+    pub protection_reasons: Vec<String>,
+    pub clean_item: Option<CleanItem>,
+}
+
+/// Safe `worktrunk`-style pruning plan for stale/orphaned agent worktrees in a repository.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentWorktreePrunePlan {
+    pub repo_root: PathBuf,
+    pub candidates: Vec<PruneWorktreeDecision>,
+    pub prunable_count: usize,
+    pub protected_count: usize,
+    pub reclaimable_bytes: u64,
+}
+
+/// Inspects `repo_root` and builds a `worktrunk`-style prune plan protecting primary, locked,
+/// dirty, unpushed, unmerged, active-lock (`.cargo-lock`/`index.lock`), active-PID, and
+/// active-CWD worktrees.
+#[must_use]
+pub fn prune_stale_agent_worktrees_plan(
+    repo_root: &Path,
+    processes: &[ProcessInfo],
+    cancel: &CancellationToken,
+) -> AgentWorktreePrunePlan {
+    let git_dir = repo_root.join(".git");
+    if !is_real_dir(&git_dir) {
+        return AgentWorktreePrunePlan {
+            repo_root: repo_root.to_path_buf(),
+            ..Default::default()
+        };
+    }
+    let worktrees = inspect_worktrees(repo_root, &git_dir, processes, cancel);
+    prune_stale_agent_worktrees_plan_for_infos(repo_root, &worktrees, processes)
+}
+
+/// Evaluates [`AgentWorktreePrunePlan`] from pre-inspected [`GitWorktreeInfo`] records.
+#[must_use]
+pub fn prune_stale_agent_worktrees_plan_for_infos(
+    repo_root: &Path,
+    worktrees: &[GitWorktreeInfo],
+    processes: &[ProcessInfo],
+) -> AgentWorktreePrunePlan {
+    let mut candidates = Vec::with_capacity(worktrees.len());
+    let mut prunable_count = 0usize;
+    let mut protected_count = 0usize;
+    let mut reclaimable_bytes = 0u64;
+
+    for wt in worktrees {
+        let mut reasons = Vec::new();
+        if wt.is_primary_worktree() {
+            reasons.push("primary repository checkout".to_string());
+        }
+        if wt.is_locked {
+            reasons.push("locked git worktree".to_string());
+        }
+        if wt.has_active_lock {
+            reasons.push("active git lock (index.lock / merge / rebase)".to_string());
+        }
+        if !wt.is_orphaned && has_active_cargo_lock_under_worktree(&wt.worktree_path) {
+            reasons.push("active Cargo .cargo-lock".to_string());
+        }
+        let mut active_pids = wt.active_git_pids.clone();
+        if !wt.is_orphaned {
+            active_pids.extend(find_active_worktree_pids(
+                processes,
+                &wt.worktree_path,
+                Some(&wt.gitdir_admin_path),
+            ));
+        }
+        active_pids.sort_unstable();
+        active_pids.dedup();
+        if !active_pids.is_empty() {
+            reasons.push(format!("active process PID(s): {:?}", active_pids));
+        }
+        if is_active_cwd(&wt.worktree_path) {
+            reasons.push("active current working directory".to_string());
+        }
+        if is_protected_cleaner_target(&wt.worktree_path)
+            || (wt.is_orphaned && is_protected_cleaner_target(&wt.gitdir_admin_path))
+        {
+            reasons.push("protected cleaner path".to_string());
+        }
+        if !wt.is_orphaned && wt.is_dirty {
+            reasons.push(format!(
+                "dirty working tree ({} uncommitted change(s))",
+                wt.dirty_count.max(1)
+            ));
+        }
+        if !wt.is_orphaned && wt.ahead_count > 0 {
+            reasons.push(format!(
+                "{} unpushed commit(s) ahead of upstream",
+                wt.ahead_count
+            ));
+        }
+        if !wt.is_orphaned && wt.is_unmerged {
+            reasons.push("unmerged branch commits".to_string());
+        }
+        if wt.is_orphaned && !wt.is_prunable {
+            reasons.push("orphaned worktree is not prunable".to_string());
+        }
+
+        let clean_item = if reasons.is_empty() {
+            git_worktree_to_clean_item(wt, false)
+        } else {
+            None
+        };
+        let prune_eligible = clean_item.is_some();
+
+        if prune_eligible {
+            prunable_count += 1;
+            reclaimable_bytes = reclaimable_bytes.saturating_add(wt.size_bytes);
+        } else {
+            protected_count += 1;
+        }
+
+        candidates.push(PruneWorktreeDecision {
+            worktree: wt.clone(),
+            prune_eligible,
+            protection_reasons: reasons,
+            clean_item,
+        });
+    }
+
+    AgentWorktreePrunePlan {
+        repo_root: repo_root.to_path_buf(),
+        candidates,
+        prunable_count,
+        protected_count,
+        reclaimable_bytes,
+    }
 }
 
 #[cfg(test)]
@@ -1748,5 +2649,20 @@ mod tests {
                 .iter()
                 .any(|c| c.ends_with(&["lfs".into(), "prune".into()]))
         );
+    }
+
+    #[test]
+    fn cln12_gastown_agent_worktree_marker_avoids_repo_false_positives() {
+        assert!(!is_agent_worktree_path(Path::new("/home/u/gt/myrepo")));
+        assert!(!is_agent_worktree_path(Path::new("/home/u/gt")));
+        assert!(is_agent_worktree_path(Path::new(
+            "/home/u/gt/crew/worker-1"
+        )));
+        assert!(is_agent_worktree_path(Path::new(
+            "/home/u/gt/polecats/rig-2"
+        )));
+        assert!(is_agent_worktree_path(Path::new(
+            "/home/u/.cursor/worktrees/proj/w1"
+        )));
     }
 }

@@ -1,3 +1,6 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
 use broomie_cleaners::CleanerCategory;
 pub use broomie_i18n::Language;
 use broomie_platform::StandardPaths;
@@ -310,12 +313,102 @@ pub struct BroomieConfig {
     /// Normalized release version (e.g. `"0.10.0"`) explicitly skipped by the user in update popups.
     #[serde(default)]
     pub skipped_update_version: Option<String>,
+    /// User-configured shell-free custom disk action hooks (`%p`, `%f`, `%d` placeholders).
+    #[serde(default)]
+    pub custom_disk_hooks: Vec<CustomDiskActionHook>,
+    /// Adaptive learning preferences for Media Dupes 2.0 smart selection.
+    #[serde(default)]
+    pub media_selection_learning: MediaSelectionLearningConfig,
+    /// Opt-in flag enabling privileged `broomie-helper` system service IPC.
+    #[serde(default)]
+    pub helper_opt_in_enabled: bool,
+    /// Enable automatic Agent Flight Recorder CoW checkpoints for high-autonomy agents.
+    #[serde(default)]
+    pub agent_flight_recorder_enabled: bool,
+    /// Enable MCP Runtime Firewall behavioral monitoring.
+    #[serde(default = "default_true")]
+    pub mcp_firewall_enabled: bool,
+    /// Number of latest SDK versions retained per provider by SDK Retention cleaner.
+    #[serde(default = "default_keep_latest_sdk_count")]
+    pub keep_latest_sdk_count: usize,
+    /// Enable the compact system-tray popover overview.
+    #[serde(default = "default_true")]
+    pub tray_popover_enabled: bool,
+    /// Enable the optional floating mini telemetry widget.
+    #[serde(default)]
+    pub tray_floating_widget_enabled: bool,
+    /// Suppress non-critical network anomaly notifications during silent/focus mode.
+    #[serde(default)]
+    pub network_silent_mode: bool,
+    /// Enable Network Time Machine 60-second SQLite flow rollups.
+    #[serde(default = "default_true")]
+    pub network_time_machine_enabled: bool,
+    /// Optional local MaxMind MMDB path for offline ASN/Country lookups.
+    #[serde(default)]
+    pub geoip_mmdb_path: Option<PathBuf>,
+    /// Optional local Winapp2.ini community cleaner pack path.
+    #[serde(default)]
+    pub winapp2_ini_path: Option<PathBuf>,
+    /// ProBalance adaptive CPU/nice restraint policy.
+    #[serde(default)]
+    pub probalance_policy: broomie_monitor::ProBalancePolicy,
+    /// Opt-in flag allowing public IP change trigger rules (disabled/zero-network by default).
+    #[serde(default)]
+    pub public_ip_trigger_opt_in: bool,
+    /// Opt-in flag allowing ExplainEntity AI fallback via local Ollama or BYOK API.
+    #[serde(default)]
+    pub explainer_ai_opt_in: bool,
+    /// Optional local Ollama HTTP endpoint for plain-English AI fallback.
+    #[serde(default)]
+    pub explainer_ollama_endpoint: Option<String>,
+    /// Optional BYOK OpenAI-compatible API key for plain-English AI fallback.
+    #[serde(default)]
+    pub explainer_byok_api_key: Option<String>,
+    /// Optional local NSRL `BNSRLB01` Bloom filter path for skipping known-good files in recovery.
+    #[serde(default)]
+    pub nsrl_bloom_path: Option<PathBuf>,
+    /// Optional drive temperature threshold (`°C`) pausing `ddrescue` imaging (default `55°C`).
+    #[serde(default)]
+    pub ddrescue_thermal_pause_celsius: Option<i32>,
+    /// Optional opt-in Prometheus `/metrics` HTTP bind address (e.g. `":9100"` -> `127.0.0.1:9100`).
+    #[serde(default)]
+    pub prometheus_bind: Option<String>,
+}
+
+fn default_keep_latest_sdk_count() -> usize {
+    2
+}
+
+/// User-configured shell-free custom action hook for Space Lens targets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomDiskActionHook {
+    pub id: String,
+    pub label: String,
+    pub command_template: String,
+    #[serde(default)]
+    pub dry_run_supported: bool,
+}
+
+/// Persisted adaptive learning state for Media Dupes 2.0 smart selection rules.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaSelectionLearningConfig {
+    #[serde(default)]
+    pub override_counts: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub preferred_strategy: Option<String>,
+    #[serde(default)]
+    pub path_priority: Vec<String>,
 }
 
 impl std::fmt::Debug for BroomieConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let redacted_vt = self
             .virustotal_api_key
+            .as_deref()
+            .filter(|k| !k.trim().is_empty())
+            .map(|_| "[REDACTED]");
+        let redacted_byok = self
+            .explainer_byok_api_key
             .as_deref()
             .filter(|k| !k.trim().is_empty())
             .map(|_| "[REDACTED]");
@@ -350,6 +443,38 @@ impl std::fmt::Debug for BroomieConfig {
             .field("elevation_preference", &self.elevation_preference)
             .field("auto_check_updates", &self.auto_check_updates)
             .field("skipped_update_version", &self.skipped_update_version)
+            .field("custom_disk_hooks", &self.custom_disk_hooks)
+            .field("media_selection_learning", &self.media_selection_learning)
+            .field("helper_opt_in_enabled", &self.helper_opt_in_enabled)
+            .field(
+                "agent_flight_recorder_enabled",
+                &self.agent_flight_recorder_enabled,
+            )
+            .field("mcp_firewall_enabled", &self.mcp_firewall_enabled)
+            .field("keep_latest_sdk_count", &self.keep_latest_sdk_count)
+            .field("tray_popover_enabled", &self.tray_popover_enabled)
+            .field(
+                "tray_floating_widget_enabled",
+                &self.tray_floating_widget_enabled,
+            )
+            .field("network_silent_mode", &self.network_silent_mode)
+            .field(
+                "network_time_machine_enabled",
+                &self.network_time_machine_enabled,
+            )
+            .field("geoip_mmdb_path", &self.geoip_mmdb_path)
+            .field("winapp2_ini_path", &self.winapp2_ini_path)
+            .field("probalance_policy", &self.probalance_policy)
+            .field("public_ip_trigger_opt_in", &self.public_ip_trigger_opt_in)
+            .field("explainer_ai_opt_in", &self.explainer_ai_opt_in)
+            .field("explainer_ollama_endpoint", &self.explainer_ollama_endpoint)
+            .field("explainer_byok_api_key", &redacted_byok)
+            .field("nsrl_bloom_path", &self.nsrl_bloom_path)
+            .field(
+                "ddrescue_thermal_pause_celsius",
+                &self.ddrescue_thermal_pause_celsius,
+            )
+            .field("prometheus_bind", &self.prometheus_bind)
             .finish()
     }
 }
@@ -384,6 +509,26 @@ impl Default for BroomieConfig {
             elevation_preference: ElevationPreference::default(),
             auto_check_updates: true,
             skipped_update_version: None,
+            custom_disk_hooks: Vec::new(),
+            media_selection_learning: MediaSelectionLearningConfig::default(),
+            helper_opt_in_enabled: false,
+            agent_flight_recorder_enabled: false,
+            mcp_firewall_enabled: true,
+            keep_latest_sdk_count: default_keep_latest_sdk_count(),
+            tray_popover_enabled: true,
+            tray_floating_widget_enabled: false,
+            network_silent_mode: false,
+            network_time_machine_enabled: true,
+            geoip_mmdb_path: None,
+            winapp2_ini_path: None,
+            probalance_policy: broomie_monitor::ProBalancePolicy::default(),
+            public_ip_trigger_opt_in: false,
+            explainer_ai_opt_in: false,
+            explainer_ollama_endpoint: None,
+            explainer_byok_api_key: None,
+            nsrl_bloom_path: None,
+            ddrescue_thermal_pause_celsius: None,
+            prometheus_bind: None,
         }
     }
 }

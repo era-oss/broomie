@@ -6,12 +6,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use broomie_platform::{OsKind, PlatformProfile, run_command_bounded};
+use broomie_platform::{
+    OsKind, PlatformProfile, StandardPaths, is_real_home_dir, run_command_bounded,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::outdated::{binary_exists_in_path, collect_outdated_packages_filtered};
+use crate::error::AnalyzerError;
+use crate::outdated::{
+    OutdatedPackageMeta, OutdatedReport, binary_exists_in_path, collect_outdated_packages_with_meta,
+};
 use crate::uninstaller::extract_plist_string;
 
 const BUNDLE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -30,6 +35,68 @@ pub struct SparkleAppInfo {
     pub feed_url: String,
     /// Path to the `.app` bundle on disk.
     pub app_path: PathBuf,
+}
+
+/// SemVer bump bucket classifying the magnitude of a version upgrade.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+pub enum UpgradeSemverBucket {
+    /// Bugfix / patch increment (`x.y.Z` or pre-release graduation).
+    Patch,
+    /// Backwards-compatible feature increment (`x.Y.z`).
+    Minor,
+    /// Breaking / major version increment (`X.y.z`).
+    Major,
+    /// Non-SemVer, CalVer, commit hash, or unparsable version pair.
+    #[default]
+    Unknown,
+}
+
+fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64, bool)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let no_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let (core, has_prerelease) = match no_build.split_once('-') {
+        Some((c, pre)) if !pre.trim().is_empty() => (c, true),
+        _ => (no_build, false),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return None;
+    }
+    let major = parts[0].parse::<u64>().ok()?;
+    let minor = parts[1].parse::<u64>().ok()?;
+    let patch = if parts.len() == 3 {
+        parts[2].parse::<u64>().ok()?
+    } else {
+        0
+    };
+    Some((major, minor, patch, has_prerelease))
+}
+
+/// Classifies an upgrade from `current` to `latest` into [`UpgradeSemverBucket`].
+#[must_use]
+pub fn classify_semver_upgrade(current: &str, latest: &str) -> UpgradeSemverBucket {
+    let (Some(cur), Some(lat)) = (parse_semver_triple(current), parse_semver_triple(latest)) else {
+        return UpgradeSemverBucket::Unknown;
+    };
+
+    if lat.0 > cur.0 {
+        UpgradeSemverBucket::Major
+    } else if lat.0 < cur.0 {
+        UpgradeSemverBucket::Unknown
+    } else if lat.1 > cur.1 {
+        UpgradeSemverBucket::Minor
+    } else if lat.1 < cur.1 {
+        UpgradeSemverBucket::Unknown
+    } else if lat.2 > cur.2 || (lat.2 == cur.2 && cur.3 && !lat.3) {
+        UpgradeSemverBucket::Patch
+    } else {
+        UpgradeSemverBucket::Unknown
+    }
 }
 
 /// Candidate upgrade item across any supported package manager or Sparkle appcast.
@@ -53,6 +120,9 @@ pub struct UniversalUpgradeCandidate {
     pub release_notes_url: Option<String>,
     /// Whether executing this upgrade normally requires administrator/root elevation.
     pub requires_elevation: bool,
+    /// Classified SemVer bump magnitude (`Patch`, `Minor`, `Major`, or `Unknown`).
+    #[serde(default)]
+    pub semver_bucket: UpgradeSemverBucket,
 }
 
 /// Policy controlling universal upgrade planning (pinning, supply-chain cooldown, filtering).
@@ -146,15 +216,23 @@ pub fn discover_sparkle_apps_in_dirs(dirs: &[PathBuf]) -> Vec<SparkleAppInfo> {
                 continue;
             }
             let plist_path = app_path.join("Contents").join("Info.plist");
+            let Ok(plist_meta) = std::fs::symlink_metadata(&plist_path) else {
+                continue;
+            };
+            if plist_meta.file_type().is_symlink()
+                || !plist_meta.is_file()
+                || plist_meta.len() > 1024 * 1024
+            {
+                continue;
+            }
             let Ok(content) = std::fs::read_to_string(&plist_path) else {
                 continue;
             };
-            let Some(feed_url) = extract_plist_string(&content, "SUFeedURL") else {
+            let Some(feed_url) = extract_plist_string(&content, "SUFeedURL")
+                .and_then(|u| validate_safe_public_https_url(&u))
+            else {
                 continue;
             };
-            if !feed_url.starts_with("https://") && !feed_url.starts_with("http://") {
-                continue;
-            }
             let Some(current_version) =
                 extract_plist_string(&content, "CFBundleShortVersionString")
                     .or_else(|| extract_plist_string(&content, "CFBundleVersion"))
@@ -191,12 +269,120 @@ pub fn discover_sparkle_apps_in_dirs(dirs: &[PathBuf]) -> Vec<SparkleAppInfo> {
     apps
 }
 
+pub(crate) fn validate_safe_public_https_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() <= "https://".len() || !trimmed[..8].eq_ignore_ascii_case("https://") {
+        return None;
+    }
+    let after_scheme = &trimmed[8..];
+    if trimmed.chars().any(|ch| {
+        ch.is_control()
+            || ch.is_whitespace()
+            || matches!(ch, '"' | '\'' | '`' | '$' | '\\' | '<' | '>' | ';' | '|')
+    }) {
+        return None;
+    }
+
+    let authority = after_scheme.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+
+    let host_raw = if let Some(after_open) = authority.strip_prefix('[') {
+        let end = after_open.find(']')?;
+        let rest = &after_open[end + 1..];
+        if !rest.is_empty()
+            && !rest
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        {
+            return None;
+        }
+        &after_open[..end]
+    } else if let Some((h, port)) = authority.rsplit_once(':')
+        && !port.is_empty()
+        && port.chars().all(|c| c.is_ascii_digit())
+    {
+        h
+    } else {
+        authority
+    };
+
+    let host_clean = host_raw.trim_end_matches('.');
+    if host_clean.is_empty() {
+        return None;
+    }
+    let host_lower = host_clean.to_ascii_lowercase();
+    if host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+    {
+        return None;
+    }
+
+    let is_disallowed_ipv4 = |ip4: std::net::Ipv4Addr| -> bool {
+        let o = ip4.octets();
+        ip4.is_loopback()
+            || ip4.is_private()
+            || ip4.is_link_local()
+            || ip4.is_unspecified()
+            || ip4.is_broadcast()
+            || ip4.is_multicast()
+            || (o[0] == 100 && (64..=127).contains(&o[1]))
+    };
+
+    if let Ok(ip4) = host_clean.parse::<std::net::Ipv4Addr>()
+        && is_disallowed_ipv4(ip4)
+    {
+        return None;
+    }
+    if let Ok(ip6) = host_clean.parse::<std::net::Ipv6Addr>() {
+        let seg0 = ip6.segments()[0];
+        let is_ula = (seg0 & 0xfe00) == 0xfc00;
+        let is_ll = (seg0 & 0xffc0) == 0xfe80;
+        if ip6.is_loopback()
+            || ip6.is_unspecified()
+            || ip6.is_multicast()
+            || is_ula
+            || is_ll
+            || ip6.to_ipv4_mapped().is_some_and(is_disallowed_ipv4)
+        {
+            return None;
+        }
+    }
+
+    Some(format!("https://{after_scheme}"))
+}
+
 fn unescape_xml(raw: &str) -> String {
-    raw.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp_idx) = rest.find('&') {
+        out.push_str(&rest[..amp_idx]);
+        let after = &rest[amp_idx..];
+        if let Some(s) = after.strip_prefix("&lt;") {
+            out.push('<');
+            rest = s;
+        } else if let Some(s) = after.strip_prefix("&gt;") {
+            out.push('>');
+            rest = s;
+        } else if let Some(s) = after.strip_prefix("&quot;") {
+            out.push('"');
+            rest = s;
+        } else if let Some(s) = after.strip_prefix("&apos;") {
+            out.push('\'');
+            rest = s;
+        } else if let Some(s) = after.strip_prefix("&amp;") {
+            out.push('&');
+            rest = s;
+        } else {
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn extract_xml_tag_text(block: &str, tag: &str) -> Option<String> {
@@ -223,24 +409,42 @@ fn extract_xml_tag_text(block: &str, tag: &str) -> Option<String> {
 fn extract_xml_attr(tag_fragment: &str, attr_name: &str) -> Option<String> {
     for quote in ['"', '\''] {
         let needle = format!("{attr_name}={quote}");
-        if let Some(idx) = tag_fragment.find(&needle) {
-            let rest = &tag_fragment[idx + needle.len()..];
-            if let Some(end) = rest.find(quote) {
-                let val = rest[..end].trim();
-                if !val.is_empty() {
-                    return Some(unescape_xml(val));
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = tag_fragment[search_from..].find(&needle) {
+            let idx = search_from + rel_idx;
+            let boundary_ok = idx == 0
+                || tag_fragment[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace);
+            if boundary_ok {
+                let rest = &tag_fragment[idx + needle.len()..];
+                if let Some(end) = rest.find(quote) {
+                    let val = rest[..end].trim();
+                    if !val.is_empty() {
+                        return Some(unescape_xml(val));
+                    }
                 }
             }
+            search_from = idx + 1;
         }
     }
     None
 }
 
 fn extract_enclosure_tag(block: &str) -> Option<&str> {
-    let idx = block.find("<enclosure")?;
-    let rest = &block[idx..];
-    let end = rest.find('>')?;
-    Some(&rest[..=end])
+    let mut search_from = 0usize;
+    while let Some(rel_idx) = block[search_from..].find("<enclosure") {
+        let idx = search_from + rel_idx;
+        let rest = &block[idx..];
+        let next_ch = rest["<enclosure".len()..].chars().next();
+        if next_ch.is_some_and(|c| c.is_whitespace() || c == '>' || c == '/') {
+            let end = rest.find('>')?;
+            return Some(&rest[..=end]);
+        }
+        search_from = idx + "<enclosure".len();
+    }
+    None
 }
 
 fn parse_appcast_pub_date(raw: &str) -> Option<DateTime<Utc>> {
@@ -335,12 +539,22 @@ pub fn parse_sparkle_appcast_xml(
 
     while let Some(item_start) = cursor.find("<item") {
         let after_start = &cursor[item_start..];
+        let Some(next_ch) = after_start["<item".len()..].chars().next() else {
+            break;
+        };
+        if next_ch != '>' && !next_ch.is_whitespace() {
+            cursor = &after_start["<item".len()..];
+            continue;
+        }
         let Some(gt_pos) = after_start.find('>') else {
             break;
         };
         let Some(item_end_rel) = after_start.find("</item>") else {
             break;
         };
+        if gt_pos + 1 > item_end_rel {
+            break;
+        }
         let block = &after_start[gt_pos + 1..item_end_rel];
         cursor = &after_start[item_end_rel + "</item>".len()..];
 
@@ -360,11 +574,15 @@ pub fn parse_sparkle_appcast_xml(
 
         let released_at =
             extract_xml_tag_text(block, "pubDate").and_then(|d| parse_appcast_pub_date(&d));
-        let release_notes_url = extract_xml_tag_text(block, "sparkle:releaseNotesLink");
-        let download_url = enclosure
+        let release_notes_url = extract_xml_tag_text(block, "sparkle:releaseNotesLink")
+            .and_then(|u| validate_safe_public_https_url(&u));
+        let raw_download_url = enclosure
             .and_then(|e| extract_xml_attr(e, "url"))
             .or_else(|| extract_xml_tag_text(block, "link"))
             .unwrap_or_else(|| app.feed_url.clone());
+        let Some(download_url) = validate_safe_public_https_url(&raw_download_url) else {
+            continue;
+        };
 
         let replace = match &best {
             None => true,
@@ -381,16 +599,18 @@ pub fn parse_sparkle_appcast_xml(
     }
 
     let item = best?;
+    let semver_bucket = classify_semver_upgrade(&app.current_version, &item.version);
     Some(UniversalUpgradeCandidate {
         manager: "sparkle".to_string(),
         name: app.app_name.clone(),
         current_version: app.current_version.clone(),
         latest_version: item.version,
-        update_command: format!("open \"{}\"", item.download_url),
+        update_command: format!("open -- {}", item.download_url),
         argv: Vec::new(),
         released_at: item.released_at,
         release_notes_url: item.release_notes_url,
         requires_elevation: false,
+        semver_bucket,
     })
 }
 
@@ -398,8 +618,21 @@ pub fn parse_sparkle_appcast_xml(
 /// metacharacter injection.
 #[must_use]
 pub fn validate_safe_package_name(name: &str) -> bool {
-    if name.is_empty() || name.starts_with('-') || name.starts_with('/') || name.contains("..") {
+    if name.is_empty()
+        || name.starts_with('-')
+        || name.ends_with('-')
+        || name.starts_with('/')
+        || name.contains("..")
+        || name.contains("://")
+    {
         return false;
+    }
+    if name.contains('@') {
+        let valid_scoped =
+            name.starts_with('@') && name[1..].contains('/') && !name[1..].contains('@');
+        if !valid_scoped {
+            return false;
+        }
     }
     name.chars().all(|ch| {
         !ch.is_whitespace()
@@ -416,6 +649,8 @@ pub fn validate_safe_package_name(name: &str) -> bool {
                     | ')'
                     | '{'
                     | '}'
+                    | '['
+                    | ']'
                     | '"'
                     | '\''
                     | '\\'
@@ -424,6 +659,10 @@ pub fn validate_safe_package_name(name: &str) -> bool {
                     | '!'
                     | '~'
                     | '#'
+                    | '='
+                    | '%'
+                    | '^'
+                    | ','
             )
     })
 }
@@ -558,7 +797,7 @@ pub fn build_upgrade_command_argv(
         "composer" => vec![
             "composer".into(),
             "global".into(),
-            "require".into(),
+            "update".into(),
             name.into(),
         ],
         _ => return None,
@@ -597,9 +836,15 @@ fn evaluate_candidate_decision(
         return UpgradeDecision::SkippedPinned;
     }
 
-    if policy.min_release_age_days > 0
-        && let Some(released_at) = candidate.released_at
-    {
+    if policy.min_release_age_days > 0 {
+        let Some(released_at) = candidate.released_at else {
+            return UpgradeDecision::ManualOnly {
+                reason: format!(
+                    "release timestamp unavailable; cannot verify {}-day cooldown",
+                    policy.min_release_age_days
+                ),
+            };
+        };
         let age_days = now
             .signed_duration_since(released_at)
             .num_days()
@@ -649,7 +894,11 @@ pub fn build_upgrade_plan(
     let mut skipped_cooldown_count = 0usize;
     let mut manual_only_count = 0usize;
 
-    for candidate in candidates {
+    for mut candidate in candidates {
+        if candidate.semver_bucket == UpgradeSemverBucket::Unknown {
+            candidate.semver_bucket =
+                classify_semver_upgrade(&candidate.current_version, &candidate.latest_version);
+        }
         let decision = evaluate_candidate_decision(&candidate, policy, now);
         match decision {
             UpgradeDecision::Ready => ready_count += 1,
@@ -677,29 +926,37 @@ pub fn build_upgrade_plan(
     }
 }
 
-/// Probes detected package managers in read-only mode and evaluates `policy` into an [`UpgradePlan`].
+/// Builds a policy-evaluated [`UpgradePlan`] from a pre-collected [`OutdatedReport`] and its
+/// accompanying [`OutdatedPackageMeta`] map, enforcing `min_release_age_days` cooldowns whenever
+/// `released_at` timestamps are known.
 #[must_use]
-pub fn plan_universal_upgrades(
-    profile: &PlatformProfile,
+pub fn plan_universal_upgrade_with_meta(
+    report: OutdatedReport,
+    meta: &BTreeMap<(String, String), OutdatedPackageMeta>,
     policy: &UpgradePolicy,
-    cancel: &CancellationToken,
+    now: DateTime<Utc>,
 ) -> UpgradePlan {
-    let report = collect_outdated_packages_filtered(
-        profile,
-        &policy.included_managers,
-        &policy.excluded_managers,
-        cancel,
-    );
     let candidates = report
         .packages
         .into_iter()
         .map(|pkg| {
+            let pkg_meta = meta
+                .get(&(pkg.manager.clone(), pkg.name.clone()))
+                .or_else(|| {
+                    meta.iter()
+                        .find(|((m, n), _)| {
+                            m.eq_ignore_ascii_case(&pkg.manager)
+                                && n.eq_ignore_ascii_case(&pkg.name)
+                        })
+                        .map(|(_, v)| v)
+                });
             let argv = build_upgrade_command_argv(&pkg.manager, &pkg.name, &pkg.update_command)
                 .unwrap_or_default();
             let requires_elevation = matches!(
-                pkg.manager.as_str(),
+                pkg.manager.to_ascii_lowercase().as_str(),
                 "pacman" | "apt" | "dnf" | "snap" | "choco"
             ) || pkg.update_command.starts_with("sudo ");
+            let semver_bucket = classify_semver_upgrade(&pkg.current_version, &pkg.latest_version);
             UniversalUpgradeCandidate {
                 manager: pkg.manager,
                 name: pkg.name,
@@ -707,14 +964,31 @@ pub fn plan_universal_upgrades(
                 latest_version: pkg.latest_version,
                 update_command: pkg.update_command,
                 argv,
-                released_at: None,
-                release_notes_url: None,
+                released_at: pkg_meta.and_then(|m| m.released_at),
+                release_notes_url: pkg_meta.and_then(|m| m.release_notes_url.clone()),
                 requires_elevation,
+                semver_bucket,
             }
         })
         .collect();
 
-    build_upgrade_plan(candidates, report.checked_managers, policy, Utc::now())
+    build_upgrade_plan(candidates, report.checked_managers, policy, now)
+}
+
+/// Probes detected package managers in read-only mode and evaluates `policy` into an [`UpgradePlan`].
+#[must_use]
+pub fn plan_universal_upgrades(
+    profile: &PlatformProfile,
+    policy: &UpgradePolicy,
+    cancel: &CancellationToken,
+) -> UpgradePlan {
+    let (report, meta) = collect_outdated_packages_with_meta(
+        profile,
+        &policy.included_managers,
+        &policy.excluded_managers,
+        cancel,
+    );
+    plan_universal_upgrade_with_meta(report, &meta, policy, Utc::now())
 }
 
 /// An installed package entry captured inside a [`MachineBundle`].
@@ -1113,5 +1387,159 @@ pub fn diff_machine_bundles(
         removed,
         changed,
         unchanged_count,
+    }
+}
+
+/// Items from an [`UpgradePlan`] partitioned by [`UpgradeSemverBucket`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemverUpgradeGroups {
+    /// Patch-level updates (`x.y.Z`).
+    pub patch: Vec<UpgradePlanItem>,
+    /// Minor-level updates (`x.Y.z`).
+    pub minor: Vec<UpgradePlanItem>,
+    /// Major-level updates (`X.y.z`).
+    pub major: Vec<UpgradePlanItem>,
+    /// Non-SemVer / CalVer / unknown version updates.
+    pub unknown: Vec<UpgradePlanItem>,
+}
+
+/// Groups items in `plan` into Patch, Minor, Major, and Unknown SemVer buckets.
+#[must_use]
+pub fn group_upgrade_plan_by_semver(plan: &UpgradePlan) -> SemverUpgradeGroups {
+    let mut groups = SemverUpgradeGroups::default();
+    for item in &plan.items {
+        let bucket = match item.candidate.semver_bucket {
+            UpgradeSemverBucket::Unknown => classify_semver_upgrade(
+                &item.candidate.current_version,
+                &item.candidate.latest_version,
+            ),
+            explicit => explicit,
+        };
+        let mut cloned = item.clone();
+        cloned.candidate.semver_bucket = bucket;
+        match bucket {
+            UpgradeSemverBucket::Patch => groups.patch.push(cloned),
+            UpgradeSemverBucket::Minor => groups.minor.push(cloned),
+            UpgradeSemverBucket::Major => groups.major.push(cloned),
+            UpgradeSemverBucket::Unknown => groups.unknown.push(cloned),
+        }
+    }
+    groups
+}
+
+/// Verifies a baseline [`MachineBundle`] snapshot against the live host package inventory,
+/// returning a deterministic [`MachineBundleDiff`] (`added`, `removed`, `changed`, `unchanged_count`).
+pub fn verify_machine_bundle_live(
+    bundle: &MachineBundle,
+    profile: &PlatformProfile,
+    paths: &StandardPaths,
+    cancel: &CancellationToken,
+) -> Result<MachineBundleDiff, AnalyzerError> {
+    if cancel.is_cancelled() {
+        return Err(AnalyzerError::Cancelled);
+    }
+
+    let mut app_dirs = Vec::new();
+    let user_apps = paths.home.join("Applications");
+    if user_apps.is_dir() {
+        app_dirs.push(user_apps);
+    }
+    if is_real_home_dir(&paths.home) {
+        let sys_apps = PathBuf::from("/Applications");
+        if sys_apps.is_dir() {
+            app_dirs.push(sys_apps);
+        }
+    }
+
+    let current = export_machine_bundle(profile, &app_dirs, cancel);
+    if cancel.is_cancelled() {
+        return Err(AnalyzerError::Cancelled);
+    }
+
+    Ok(diff_machine_bundles(bundle, &current))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparkle_xml_parser_hardening_cooldown_fail_closed_and_elevation_case_insensitivity() {
+        // SEC-33: XML entity decode must not double-unescape `&amp;lt;` into `<`, and
+        // attribute parser must respect leading whitespace boundaries (`data-url` != `url`).
+        assert_eq!(unescape_xml("&amp;lt;script&amp;gt;"), "&lt;script&gt;");
+        let tag = r#"<enclosure data-url="https://evil.invalid/bad.dmg" url="https://cdn.example.com/ok.dmg"/>"#;
+        assert_eq!(
+            extract_xml_attr(tag, "url").as_deref(),
+            Some("https://cdn.example.com/ok.dmg")
+        );
+
+        let app = SparkleAppInfo {
+            app_name: "Demo".into(),
+            bundle_id: Some("com.example.demo".into()),
+            current_version: "1.0.0".into(),
+            feed_url: "https://example.com/appcast.xml".into(),
+            app_path: PathBuf::from("/Applications/Demo.app"),
+        };
+
+        // SEC-05: malformed `<item ... </item>` never panics; SSRF / javascript / shell metachar URLs are rejected.
+        assert!(parse_sparkle_appcast_xml(&app, "<rss><item</item>></rss>").is_none());
+        let ssrf_xml = r#"<rss><channel><item>
+            <enclosure url="http://127.0.0.1/evil.dmg" sparkle:shortVersionString="2.0.0"/>
+        </item><item>
+            <enclosure url="https://169.254.169.254/latest.dmg" sparkle:shortVersionString="2.0.0"/>
+        </item><item>
+            <enclosure url="https://cdn.example.com/a&quot;$(id).dmg" sparkle:shortVersionString="2.0.0"/>
+        </item></channel></rss>"#;
+        assert!(parse_sparkle_appcast_xml(&app, ssrf_xml).is_none());
+
+        // SEC-13: tighter package name validation + fail-closed missing released_at cooldown.
+        assert!(!validate_safe_package_name("pkg@https://evil.test/pkg.tgz"));
+        assert!(!validate_safe_package_name("foo=bar"));
+        assert!(!validate_safe_package_name("pkg%COMSPEC%"));
+        assert!(!validate_safe_package_name("pkg-"));
+        assert!(validate_safe_package_name("@scope/pkg"));
+
+        let now = Utc::now();
+        let policy = UpgradePolicy {
+            min_release_age_days: 7,
+            ..Default::default()
+        };
+        let mut meta = BTreeMap::new();
+        meta.insert(
+            ("BREW".into(), "wget".into()),
+            OutdatedPackageMeta {
+                released_at: None,
+                release_notes_url: None,
+            },
+        );
+        let report = OutdatedReport {
+            packages: vec![
+                crate::outdated::OutdatedPackage {
+                    manager: "BREW".into(),
+                    name: "wget".into(),
+                    current_version: "1.0".into(),
+                    latest_version: "1.1".into(),
+                    update_command: "brew upgrade wget".into(),
+                },
+                crate::outdated::OutdatedPackage {
+                    manager: "Pacman".into(),
+                    name: "htop".into(),
+                    current_version: "3.0".into(),
+                    latest_version: "3.1".into(),
+                    update_command: "pacman -Syu".into(),
+                },
+            ],
+            checked_managers: vec!["BREW".into(), "Pacman".into()],
+            duration_ms: 1,
+        };
+        let plan = plan_universal_upgrade_with_meta(report, &meta, &policy, now);
+        assert!(matches!(
+            plan.items[0].decision,
+            UpgradeDecision::ManualOnly { .. }
+        ));
+        // SEC-32: case-insensitive requires_elevation check on "Pacman".
+        assert!(plan.items[1].candidate.requires_elevation);
     }
 }

@@ -141,6 +141,10 @@ pub enum BroomieError {
         active_mutating_tasks: usize,
     },
 
+    /// Backend is strictly read-only and refused a mutating operation.
+    #[error("read-only backend: {0}")]
+    ReadOnly(String),
+
     /// Catch-all operational error.
     #[error("{0}")]
     Other(String),

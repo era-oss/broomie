@@ -11,7 +11,7 @@ use broomie_monitor::{
 };
 use broomie_recovery::{
     ConflictPolicy, Mp4RepairReport, VaultConfig, VaultProtectOutcome, VaultPruneSummary,
-    VaultRestoreOutcome, VaultSnapshotItem, repair_mp4_file, vault_protect_file,
+    VaultRestoreOutcome, VaultSnapshotItem, repair_mp4_file, vault_protect_file_with_total,
     vault_prune_entries, vault_restore_entry,
 };
 use broomie_storage::{InstallTraceRecord, SpaceReclaimedAnalytics, VaultEntryRecord};
@@ -103,15 +103,51 @@ fn resolve_watched_root(
 }
 
 fn is_inside_vault_root(vault_path: &Path, vault_root: &Path) -> bool {
-    if vault_path.starts_with(vault_root) {
-        return true;
-    }
-    if let (Ok(canon_root), Some(parent)) = (std::fs::canonicalize(vault_root), vault_path.parent())
-        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    if vault_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        return canon_parent.starts_with(&canon_root);
+        return false;
     }
-    false
+    if !matches!(
+        vault_path.components().next_back(),
+        Some(std::path::Component::Normal(_))
+    ) {
+        return false;
+    }
+    let Ok(root_meta) = std::fs::symlink_metadata(vault_root) else {
+        return false;
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return false;
+    }
+    let Ok(canon_root) = std::fs::canonicalize(vault_root) else {
+        return false;
+    };
+    match std::fs::symlink_metadata(vault_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return false;
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+    let Some(parent) = vault_path.parent() else {
+        return false;
+    };
+    let Ok(canon_parent) = std::fs::canonicalize(parent) else {
+        return false;
+    };
+    if !canon_parent.starts_with(&canon_root) {
+        return false;
+    }
+    if let Ok(canon_path) = std::fs::canonicalize(vault_path)
+        && (!canon_path.starts_with(&canon_root) || canon_path == canon_root)
+    {
+        return false;
+    }
+    true
 }
 
 impl RealCoreBackend {
@@ -255,25 +291,45 @@ impl RealCoreBackend {
 
         let outcome =
             tokio::task::spawn_blocking(move || -> Result<VaultProtectOutcome, BroomieError> {
-                let mut existing_items: Vec<VaultSnapshotItem> = db
-                    .list_vault_entries(usize::MAX)?
-                    .iter()
-                    .map(vault_record_to_item)
-                    .collect();
+                let existing_total_bytes = db.sum_vault_bytes()?;
+                let src_size = std::fs::symlink_metadata(&path)
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                let eviction_candidates: Vec<VaultSnapshotItem> =
+                    if existing_total_bytes.saturating_add(src_size) > vault_cfg.max_total_bytes {
+                        let excess = existing_total_bytes
+                            .saturating_add(src_size)
+                            .saturating_sub(vault_cfg.max_total_bytes);
+                        let mut limit = 256usize;
+                        loop {
+                            let recs = db.list_vault_eviction_candidates(limit)?;
+                            let fetched_len = recs.len();
+                            let cand_sum: u64 = recs
+                                .iter()
+                                .fold(0u64, |acc, r| acc.saturating_add(r.size_bytes));
+                            if cand_sum >= excess || fetched_len < limit {
+                                break recs.iter().map(vault_record_to_item).collect();
+                            }
+                            limit = limit.saturating_mul(4);
+                        }
+                    } else {
+                        Vec::new()
+                    };
 
-                let outcome =
-                    vault_protect_file(&path, &resolved_root, &vault_cfg, &existing_items)?;
+                let res = vault_protect_file_with_total(
+                    &path,
+                    &resolved_root,
+                    &vault_cfg,
+                    existing_total_bytes,
+                    &eviction_candidates,
+                )?;
 
-                if outcome.evicted_count > 0 {
-                    existing_items
-                        .sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
-                    for evicted in existing_items.iter().take(outcome.evicted_count) {
-                        db.delete_vault_entry(&evicted.id)?;
-                    }
+                for evicted_id in &res.evicted_ids {
+                    db.delete_vault_entry(evicted_id)?;
                 }
-                db.insert_vault_entry(&vault_item_to_record(&outcome.entry))?;
+                db.insert_vault_entry(&vault_item_to_record(&res.outcome.entry))?;
 
-                Ok(outcome)
+                Ok(res.outcome)
             })
             .await
             .map_err(|e| BroomieError::Other(format!("protect file in vault join error: {e}")))??;
@@ -563,5 +619,50 @@ impl RealCoreBackend {
         }
         Self::emit(&events, CoreEvent::PackageOwnershipReady(Box::new(report))).await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_inside_vault_root_rejects_parent_traversal_and_symlinks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let vault_root = tmp.path().join("vault");
+        let outside_dir = tmp.path().join("outside");
+        std::fs::create_dir_all(&vault_root).expect("mkdir vault");
+        std::fs::create_dir_all(&outside_dir).expect("mkdir outside");
+
+        let real_blob = vault_root.join("blob.bin");
+        let outside_file = outside_dir.join("secret.txt");
+        std::fs::write(&real_blob, b"vault").expect("write blob");
+        std::fs::write(&outside_file, b"secret").expect("write outside");
+
+        assert!(is_inside_vault_root(&real_blob, &vault_root));
+
+        let traversal = vault_root.join("..").join("outside").join("secret.txt");
+        assert!(
+            !is_inside_vault_root(&traversal, &vault_root),
+            "lexical prefix with '..' must be rejected"
+        );
+
+        #[cfg(unix)]
+        {
+            let link_file = vault_root.join("escape_link.bin");
+            std::os::unix::fs::symlink(&outside_file, &link_file).expect("symlink file");
+            assert!(
+                !is_inside_vault_root(&link_file, &vault_root),
+                "symlink inside vault_root must be rejected"
+            );
+
+            let link_dir = vault_root.join("escape_dir");
+            std::os::unix::fs::symlink(&outside_dir, &link_dir).expect("symlink dir");
+            assert!(
+                !is_inside_vault_root(&link_dir.join("secret.txt"), &vault_root),
+                "file behind symlinked subdirectory must be rejected"
+            );
+        }
     }
 }

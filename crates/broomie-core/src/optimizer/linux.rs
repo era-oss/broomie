@@ -267,11 +267,28 @@ pub fn parse_luks_missing_discard(
                 .or_else(|| t.strip_prefix("luks.options="))
         })
         .collect();
-    let global_rd_discard = rd_luks_opts.iter().any(|opt_val| {
-        opt_val
+    let opt_has_discard = |opt_list: &str| -> bool {
+        opt_list
             .split(',')
-            .any(|seg| seg == "discard" || seg == "allow-discards" || seg.ends_with("=discard"))
-    });
+            .map(str::trim)
+            .any(|seg| seg == "discard" || seg == "allow-discards")
+    };
+    // Global `rd.luks.options=<opt1,opt2>` omits a `<uuid>=` prefix.
+    let global_rd_discard = rd_luks_opts
+        .iter()
+        .any(|opt_val| !opt_val.contains('=') && opt_has_discard(opt_val));
+    let per_uuid_rd_discard = |uuid: &str| -> bool {
+        rd_luks_opts.iter().any(|opt_val| {
+            let Some((opt_uuid, opt_list)) = opt_val.split_once('=') else {
+                return false;
+            };
+            let matches_uuid = opt_uuid.eq_ignore_ascii_case(uuid)
+                || opt_uuid
+                    .strip_prefix("luks-")
+                    .is_some_and(|u| u.eq_ignore_ascii_case(uuid));
+            matches_uuid && opt_has_discard(opt_list)
+        })
+    };
 
     for tok in &tokens {
         if let Some(val) = tok.strip_prefix("cryptdevice=") {
@@ -280,9 +297,7 @@ pub fn parse_luks_missing_discard(
             let _dev = parts.next();
             if let Some(mapper) = parts.next().filter(|s| !s.is_empty()) {
                 let opts = parts.next().unwrap_or("");
-                let has_discard = opts
-                    .split(',')
-                    .any(|o| o == "allow-discards" || o == "discard");
+                let has_discard = opt_has_discard(opts);
                 let is_relevant =
                     mounted_mappers.is_empty() || mounted_mappers.contains(mapper) || has_dm_mount;
                 if !has_discard && is_relevant && seen.insert(mapper.to_string()) {
@@ -300,13 +315,10 @@ pub fn parse_luks_missing_discard(
             if let Some((uuid, mapper)) = val.split_once('=')
                 && !mapper.is_empty()
             {
-                let per_uuid_discard = rd_luks_opts.iter().any(|o| {
-                    o.contains(uuid) && (o.contains("discard") || o.contains("allow-discards"))
-                });
                 let is_relevant =
                     mounted_mappers.is_empty() || mounted_mappers.contains(mapper) || has_dm_mount;
                 if !global_rd_discard
-                    && !per_uuid_discard
+                    && !per_uuid_rd_discard(uuid)
                     && is_relevant
                     && seen.insert(mapper.to_string())
                 {
@@ -322,6 +334,7 @@ pub fn parse_luks_missing_discard(
             && !uuid.is_empty()
             && findings.is_empty()
             && !global_rd_discard
+            && !per_uuid_rd_discard(uuid)
             && (!mounted_mappers.is_empty() || has_dm_mount)
         {
             let name = format!("luks-{uuid}");

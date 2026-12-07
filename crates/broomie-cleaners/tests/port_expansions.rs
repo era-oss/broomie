@@ -212,14 +212,16 @@ async fn per_agent_process_isolation_and_devin_sessions_protection() {
     assert_eq!(claude_item.active_pids, vec![5001]);
     assert!(!claude_item.selected_by_default);
 
-    // Running `claude` MUST NOT block opencode, codex, copilot, orca, or devin
-    for rel in [
-        ".codex/log",
-        ".cache/opencode",
-        ".cache/copilot",
-        ".cache/orca/appimage",
-        ".local/share/devin/cache",
-        ".local/share/devin/logs",
+    // Running `claude` MUST NOT block opencode, codex, copilot, orca, or devin;
+    // furthermore, AgentStorageCleaner precedes RuleCleaner and enforces 7d age gates on
+    // `.codex/log` and `.cache/opencode` (fresh items remain unselected).
+    for (rel, expect_selected) in [
+        (".codex/log", false),
+        (".cache/opencode", false),
+        (".cache/copilot", true),
+        (".cache/orca/appimage", true),
+        (".local/share/devin/cache", true),
+        (".local/share/devin/logs", true),
     ] {
         let item = items
             .iter()
@@ -229,7 +231,10 @@ async fn per_agent_process_isolation_and_devin_sessions_protection() {
             item.active_pids.is_empty(),
             "{rel} should not be blocked by running claude"
         );
-        assert!(item.selected_by_default, "{rel} should be Safe & selected");
+        assert_eq!(
+            item.selected_by_default, expect_selected,
+            "{rel} selected_by_default mismatch"
+        );
     }
 
     // Protected AI files/dirs must NEVER appear in items
@@ -830,7 +835,12 @@ async fn upgraded_dev_and_system_cleaners_emit_expected_methods() {
         uv_item.method,
         CleanMethod::CliCommand {
             program: "uv".to_string(),
-            args: vec!["cache".to_string(), "clean".to_string()],
+            args: vec![
+                "cache".to_string(),
+                "clean".to_string(),
+                "--cache-dir".to_string(),
+                root.join(".cache/uv").to_string_lossy().into_owned(),
+            ],
         }
     );
     assert!(
@@ -888,13 +898,14 @@ async fn upgraded_dev_and_system_cleaners_emit_expected_methods() {
             .any(|i| i.path == root.join(".cache/nix"))
     );
 
-    // JVM/Mobile: iOS DeviceSupport
+    // JVM/Mobile no longer deletes the parent iOS DeviceSupport directory indiscriminately
+    // (managed safely per-version by dev.sdk_retention with keep-latest-N).
     let jvm_items = JvmMobileDevCleaner
         .scan(&ctx, &cancel)
         .await
         .expect("jvm scan");
     assert!(
-        jvm_items
+        !jvm_items
             .iter()
             .any(|i| i.path == root.join("Library/Developer/Xcode/iOS DeviceSupport"))
     );
@@ -993,10 +1004,192 @@ async fn upgraded_dev_and_system_cleaners_emit_expected_methods() {
                 "-mindepth".to_string(),
                 "1".to_string(),
                 "!".to_string(),
-                "-name".to_string(),
-                ".localized".to_string(),
+                "-path".to_string(),
+                format!(
+                    "{}/.localized",
+                    mac_tmp.path().join(".Trash").to_string_lossy()
+                ),
                 "-delete".to_string(),
             ],
         }
     );
+}
+
+#[tokio::test]
+async fn agent_storage_precedes_rule_cleaner_and_preserves_age_gates() {
+    use std::time::{Duration, SystemTime};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let paths = StandardPaths::for_home(root.to_path_buf());
+
+    // Fresh (0-day-old) items for Claude debug, Codex log, OpenCode cache, Aider cache
+    let claude_dbg = root.join(".claude/debug/recent.log");
+    let codex_log = root.join(".codex/log/recent.log");
+    let opencode_cache = root.join(".cache/opencode/recent.bin");
+    let aider_cache = root.join(".cache/aider/recent.db");
+
+    for p in [&claude_dbg, &codex_log, &opencode_cache, &aider_cache] {
+        write_bytes(p, b"fresh-data");
+    }
+
+    let profile = fake_profile(OsKind::Linux(LinuxDistro::Arch));
+    let inspector = MockProcessBackend::default();
+    let ctx = ScanContext {
+        profile: &profile,
+        paths: &paths,
+        inspector: &inspector,
+        idle_days_threshold: 14,
+        excludes: &[],
+        whitelist_domains: &[],
+        scan_home_projects: false,
+        include_recent_projects: false,
+        progress_tx: None,
+    };
+
+    let registry = CleanerRegistry::with_builtins(&paths).expect("registry");
+    let fresh_items = registry
+        .scan_all(
+            &ctx,
+            &ScanFilter {
+                categories: Some(vec![CleanerCategory::AiAgent]),
+                only_ids: None,
+                include_elevation_locked: false,
+            },
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("scan fresh");
+
+    for rel in [
+        ".claude/debug",
+        ".codex/log",
+        ".cache/opencode",
+        ".cache/aider",
+    ] {
+        let item = fresh_items
+            .iter()
+            .find(|i| i.path == root.join(rel))
+            .unwrap_or_else(|| panic!("expected item for {rel}"));
+        assert_eq!(
+            item.cleaner_id, "ai.agent_storage",
+            "{rel} must be owned by ai.agent_storage, not shadowed by RuleCleaner"
+        );
+        assert!(
+            !item.selected_by_default,
+            "fresh {rel} must NOT be selected_by_default (7d/14d age gate)"
+        );
+    }
+
+    // Age all entries (both files and parent dirs) past 15 days and verify they become selected_by_default
+    let old_ts = SystemTime::now() - Duration::from_secs(15 * 86_400);
+    let set_mtime_any = |target: &Path| {
+        #[cfg(unix)]
+        if target.is_dir() {
+            let stamp = chrono::DateTime::<chrono::Utc>::from(old_ts)
+                .format("%Y%m%d%H%M.%S")
+                .to_string();
+            let status = std::process::Command::new("touch")
+                .env("TZ", "UTC")
+                .args(["-t", &stamp])
+                .arg(target)
+                .status()
+                .expect("invoke touch");
+            assert!(status.success());
+            return;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let file = fs::File::options()
+                .access_mode(0x0100)
+                .custom_flags(0x0200_0000)
+                .open(target)
+                .expect("open target");
+            file.set_times(fs::FileTimes::new().set_modified(old_ts))
+                .expect("set_times");
+            return;
+        }
+        #[cfg(not(windows))]
+        {
+            let file = fs::File::options().write(true).open(target).expect("open");
+            file.set_times(fs::FileTimes::new().set_modified(old_ts))
+                .expect("set_times");
+        }
+    };
+    for p in [&claude_dbg, &codex_log, &opencode_cache, &aider_cache] {
+        set_mtime_any(p);
+        if let Some(parent) = p.parent() {
+            set_mtime_any(parent);
+        }
+    }
+
+    let aged_items = registry
+        .scan_all(
+            &ctx,
+            &ScanFilter {
+                categories: Some(vec![CleanerCategory::AiAgent]),
+                only_ids: None,
+                include_elevation_locked: false,
+            },
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("scan aged");
+
+    for rel in [
+        ".claude/debug",
+        ".codex/log",
+        ".cache/opencode",
+        ".cache/aider",
+    ] {
+        let item = aged_items
+            .iter()
+            .find(|i| i.path == root.join(rel))
+            .unwrap_or_else(|| panic!("expected aged item for {rel}"));
+        assert_eq!(item.cleaner_id, "ai.agent_storage");
+        assert!(
+            item.selected_by_default,
+            "aged (>14d) {rel} should be selected_by_default when idle"
+        );
+    }
+}
+
+#[test]
+fn cargo_sweep_skips_target_when_cargo_lock_is_actively_locked() {
+    use std::time::{Duration, SystemTime};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let proj = tmp.path().join("locked-crate");
+    write_bytes(&proj.join("Cargo.toml"), b"[package]\nname=\"locked\"\n");
+    let stale_dep = proj.join("target/debug/deps/libold-111.rlib");
+    write_bytes(&stale_dep, b"stale-rlib");
+    let old_ts = SystemTime::now() - Duration::from_secs(45 * 86_400);
+    fs::File::options()
+        .write(true)
+        .open(&stale_dep)
+        .expect("open")
+        .set_times(fs::FileTimes::new().set_modified(old_ts))
+        .expect("set_times");
+
+    // Unlocked target/.cargo-lock still allows sweeping stale deps
+    let lock_path = proj.join("target/.cargo-lock");
+    write_bytes(&lock_path, b"");
+    assert!(
+        broomie_cleaners::scan_cargo_sweep_candidates(&proj, 30).is_some(),
+        "unlocked .cargo-lock should not block stale sweep"
+    );
+
+    // Actively flock-locked target/.cargo-lock must prevent sweeping mid-build
+    let lock_file = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .expect("open lock");
+    lock_file.lock().expect("acquire exclusive cargo lock");
+    assert!(
+        broomie_cleaners::scan_cargo_sweep_candidates(&proj, 30).is_none(),
+        "actively locked target/.cargo-lock must skip cargo sweep"
+    );
+    drop(lock_file);
 }

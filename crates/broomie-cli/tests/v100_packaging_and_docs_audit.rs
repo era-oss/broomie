@@ -1,0 +1,272 @@
+#![allow(clippy::expect_used)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn repo_root() -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("crates/broomie-cli sits two levels below workspace root")
+        .to_path_buf()
+}
+
+fn read_non_empty(root: &Path, rel: &str) -> String {
+    let path = root.join(rel);
+    assert!(path.is_file(), "missing expected file: {}", path.display());
+    let content = fs::read_to_string(&path).unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+    assert!(
+        !content.trim().is_empty(),
+        "expected non-empty file: {}",
+        path.display()
+    );
+    content
+}
+
+#[test]
+fn v100_manpage_file_matches_cli_stdout_byte_for_byte() {
+    let root = repo_root();
+    let committed_path = root.join("packaging/man/broomie.1");
+    assert!(
+        committed_path.is_file(),
+        "missing packaging/man/broomie.1 at {}",
+        committed_path.display()
+    );
+    let committed_bytes = fs::read(&committed_path).expect("read packaging/man/broomie.1 bytes");
+    assert!(
+        !committed_bytes.is_empty(),
+        "packaging/man/broomie.1 must not be empty"
+    );
+
+    let tmp = tempfile::tempdir().expect("create isolated tempdir");
+    let home = tmp.path().join("home");
+    let out = Command::new(env!("CARGO_BIN_EXE_broomie"))
+        .arg("manpage")
+        .env("BROOMIE_HOME", &home)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", tmp.path().join("xdg-cfg"))
+        .env("XDG_DATA_HOME", tmp.path().join("xdg-data"))
+        .env("XDG_CACHE_HOME", tmp.path().join("xdg-cache"))
+        .env("XDG_STATE_HOME", tmp.path().join("xdg-state"))
+        .output()
+        .expect("execute broomie manpage");
+
+    assert!(
+        out.status.success(),
+        "broomie manpage exited with {:?}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "broomie manpage must emit nothing to stderr, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout, committed_bytes,
+        "packaging/man/broomie.1 drifted from `broomie manpage` stdout"
+    );
+
+    let roff = String::from_utf8(committed_bytes).expect("manpage must be UTF-8");
+    assert!(
+        roff.contains(r#".TH BROOMIE 1 "" "broomie 1.0.0""#),
+        "manpage missing 1.0.0 .TH header"
+    );
+    assert!(
+        roff.contains("GPL\\-3.0\\-only"),
+        "manpage missing GPL-3.0-only license"
+    );
+}
+
+#[test]
+fn v100_packaging_manifests_exist_parse_and_match_metadata() {
+    let root = repo_root();
+
+    // Verify desktop ID source of truth in assets/linux/broomie.desktop
+    let desktop = read_non_empty(&root, "assets/linux/broomie.desktop");
+    assert!(
+        desktop.contains("StartupWMClass=dev.broomie.app"),
+        "assets/linux/broomie.desktop must declare StartupWMClass=dev.broomie.app"
+    );
+    assert!(
+        desktop.contains("Exec=broomie-gui"),
+        "assets/linux/broomie.desktop must declare Exec=broomie-gui"
+    );
+
+    // 1. Linux packaging
+    let metainfo = read_non_empty(&root, "packaging/linux/dev.broomie.app.metainfo.xml");
+    assert!(metainfo.contains("<?xml"));
+    assert!(metainfo.contains("<component"));
+    assert!(metainfo.contains("</component>"));
+    assert!(metainfo.contains("<id>dev.broomie.app</id>"));
+    assert!(metainfo.contains("<project_license>GPL-3.0-only</project_license>"));
+    assert!(metainfo.contains("<launchable type=\"desktop-id\">broomie.desktop</launchable>"));
+    assert!(metainfo.contains("<release version=\"1.0.0\""));
+
+    let service = read_non_empty(&root, "packaging/linux/broomie.service");
+    assert!(service.contains("broomie daemon run --no-idle-exit"));
+    assert!(service.contains("NoNewPrivileges=yes"));
+    assert!(service.contains("1.0.0"));
+
+    let pkgbuild = read_non_empty(&root, "packaging/linux/aur/PKGBUILD");
+    assert!(pkgbuild.contains("pkgname=('broomie' 'broomie-gui')"));
+    assert!(pkgbuild.contains("pkgver=1.0.0"));
+    assert!(pkgbuild.contains("GPL-3.0-only"));
+    assert!(pkgbuild.contains("broomie.1"));
+    assert!(pkgbuild.contains("broomie.desktop"));
+    assert!(pkgbuild.contains("dev.broomie.app.metainfo.xml"));
+    assert!(pkgbuild.contains("completions"));
+
+    let srcinfo = read_non_empty(&root, "packaging/linux/aur/.SRCINFO");
+    assert!(srcinfo.contains("pkgver = 1.0.0"));
+    assert!(srcinfo.contains("license = GPL-3.0-only"));
+    assert!(srcinfo.contains("pkgname = broomie"));
+    assert!(srcinfo.contains("pkgname = broomie-gui"));
+
+    let flatpak = read_non_empty(&root, "packaging/linux/flatpak/dev.broomie.app.yml");
+    assert!(flatpak.contains("id: dev.broomie.app"));
+    assert!(flatpak.contains("1.0.0"));
+    assert!(flatpak.contains("GPL-3.0-only"));
+    assert!(flatpak.contains("command: broomie-gui"));
+
+    let deb_control = read_non_empty(&root, "packaging/linux/deb/control");
+    assert!(
+        !deb_control.contains("\nVersion:") && !deb_control.contains("\nLicense:"),
+        "debian/control must not declare Version or License fields"
+    );
+    assert!(deb_control.contains("Package: broomie"));
+    assert!(deb_control.contains("Package: broomie-gui"));
+    let deb_changelog = read_non_empty(&root, "packaging/linux/deb/changelog");
+    assert!(deb_changelog.contains("broomie (1.0.0-1)"));
+    let deb_copyright = read_non_empty(&root, "packaging/linux/deb/copyright");
+    assert!(deb_copyright.contains("GPL-3.0-only"));
+
+    let rpm_spec = read_non_empty(&root, "packaging/linux/rpm/broomie.spec");
+    assert!(rpm_spec.contains("Version:        1.0.0"));
+    assert!(rpm_spec.contains("License:        GPL-3.0-only"));
+    assert!(rpm_spec.contains("dev.broomie.app.metainfo.xml"));
+
+    // 2. macOS packaging
+    let formula = read_non_empty(&root, "packaging/macos/Formula/broomie.rb");
+    assert!(formula.contains("1.0.0"));
+    assert!(formula.contains("GPL-3.0-only"));
+    assert!(formula.contains("broomie.1"));
+    assert!(formula.contains("completions"));
+
+    let cask = read_non_empty(&root, "packaging/macos/Casks/broomie.rb");
+    assert!(cask.contains("version \"1.0.0\""));
+    assert!(cask.contains("GPL-3.0-only"));
+    assert!(cask.contains("Broomie.app"));
+
+    let helper_plist = read_non_empty(&root, "packaging/macos/dev.broomie.helper.plist");
+    assert!(helper_plist.contains("<?xml"));
+    assert!(helper_plist.contains("<plist"));
+    assert!(helper_plist.contains("</plist>"));
+    assert!(helper_plist.contains("<string>dev.broomie.helper</string>"));
+    assert!(helper_plist.contains("1.0.0"));
+    assert!(helper_plist.contains("GPL-3.0-only"));
+
+    // Cross-check MACOS_HELPER_LABEL in crates/broomie-helper
+    let helper_templates = read_non_empty(&root, "crates/broomie-helper/src/templates.rs");
+    assert!(
+        helper_templates.contains("pub const MACOS_HELPER_LABEL: &str = \"dev.broomie.helper\";"),
+        "plist label must stay aligned with MACOS_HELPER_LABEL"
+    );
+
+    // 3. Windows packaging
+    let winget_ver = read_non_empty(&root, "packaging/windows/winget/EraOss.Broomie.yaml");
+    assert!(winget_ver.contains("PackageIdentifier: EraOss.Broomie"));
+    assert!(winget_ver.contains("PackageVersion: 1.0.0"));
+
+    let winget_inst = read_non_empty(
+        &root,
+        "packaging/windows/winget/EraOss.Broomie.installer.yaml",
+    );
+    assert!(winget_inst.contains("PackageIdentifier: EraOss.Broomie"));
+    assert!(winget_inst.contains("PackageVersion: 1.0.0"));
+    assert!(winget_inst.contains("broomie-gui-x86_64-pc-windows-msvc.msi"));
+
+    let winget_locale = read_non_empty(
+        &root,
+        "packaging/windows/winget/EraOss.Broomie.locale.en-US.yaml",
+    );
+    assert!(winget_locale.contains("PackageIdentifier: EraOss.Broomie"));
+    assert!(winget_locale.contains("PackageVersion: 1.0.0"));
+    assert!(winget_locale.contains("License: GPL-3.0-only"));
+
+    let scoop_raw = read_non_empty(&root, "packaging/windows/scoop/broomie.json");
+    let scoop: serde_json::Value =
+        serde_json::from_str(&scoop_raw).expect("scoop/broomie.json must be valid JSON");
+    assert_eq!(scoop["version"].as_str(), Some("1.0.0"));
+    assert_eq!(scoop["license"].as_str(), Some("GPL-3.0-only"));
+    assert!(
+        scoop["bin"]
+            .as_array()
+            .is_some_and(|bins| bins.iter().any(|b| b.as_str() == Some("broomie.exe"))),
+        "scoop/broomie.json must expose broomie.exe"
+    );
+
+    // 4. CI workflow check
+    let ci_yml = read_non_empty(&root, ".github/workflows/ci.yml");
+    assert!(ci_yml.contains("typos-cli"));
+    assert!(ci_yml.contains("typos"));
+    assert!(ci_yml.contains("v100_"));
+}
+
+#[test]
+fn v100_en_and_vi_documentation_completeness_and_accuracy() {
+    let root = repo_root();
+
+    let en_docs = [
+        "README.md",
+        "CHANGELOG.md",
+        "docs/architecture.md",
+        "docs/safety-model.md",
+        "docs/writing-a-cleaner.md",
+        "docs/cli-reference.md",
+        "docs/mcp-and-helper-guide.md",
+        "docs/recovery-and-homelab-guide.md",
+        "docs/benchmarks.md",
+    ];
+    for rel in en_docs {
+        let _ = read_non_empty(&root, rel);
+    }
+
+    let vi_docs = [
+        "docs/vi/README.md",
+        "docs/vi/architecture.md",
+        "docs/vi/safety-model.md",
+        "docs/vi/cli-reference.md",
+        "docs/vi/mcp-and-helper-guide.md",
+        "docs/vi/recovery-and-homelab-guide.md",
+    ];
+    for rel in vi_docs {
+        let _ = read_non_empty(&root, rel);
+    }
+
+    let readme = read_non_empty(&root, "README.md");
+    assert!(
+        readme.contains("41"),
+        "README.md must accurately document 41 MCP tools"
+    );
+    assert!(
+        readme.contains("13"),
+        "README.md must accurately document the 13-crate workspace"
+    );
+    assert!(
+        !readme.contains("35 MCP") && !readme.contains("35 read-only"),
+        "README.md must not contain stale 35-tool MCP counts"
+    );
+    assert!(
+        !readme.contains("12-crate") && !readme.contains("12 crate"),
+        "README.md must not contain stale 12-crate workspace counts"
+    );
+
+    let changelog = read_non_empty(&root, "CHANGELOG.md");
+    assert!(
+        changelog.contains("1.0.0"),
+        "CHANGELOG.md must include the 1.0.0 release entry"
+    );
+}

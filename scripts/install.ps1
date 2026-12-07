@@ -10,10 +10,10 @@
     irm https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.ps1 | iex
 
 .EXAMPLE
-    $env:BROOMIE_VERSION = "v0.3.2"; irm https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.ps1 | iex
+    $env:BROOMIE_VERSION = "v1.0.0"; irm https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.ps1 | iex
 
 .EXAMPLE
-    .\scripts\install.ps1 -Version v0.3.2 -InstallDir "$env:LOCALAPPDATA\broomie\bin"
+    .\scripts\install.ps1 -Version v1.0.0 -InstallDir "$env:LOCALAPPDATA\broomie\bin"
 #>
 [CmdletBinding()]
 param(
@@ -102,7 +102,11 @@ try {
     }
 
     Write-Host "Installed $Binary ($Tag) -> $DestPath"
-    Write-Host "Run 'broomie' to launch the TUI or 'broomie --help' for CLI commands."
+    if ($Gui) {
+        Write-Host "Run 'broomie-gui' to launch the Broomie Desktop GUI."
+    } else {
+        Write-Host "Run 'broomie' to launch the TUI or 'broomie --help' for CLI commands."
+    }
 } finally {
     if (Test-Path $TempDir) {
         Remove-Item -Path $TempDir -Recurse -Force -ErrorAction SilentlyContinue

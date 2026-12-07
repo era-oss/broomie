@@ -1,0 +1,506 @@
+#[cfg(target_os = "linux")]
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
+
+use broomie_platform::locks::strip_linux_deleted_suffix;
+
+use crate::protocol::{HelperRejectCode, LockAccessMode, MAX_LOCK_TARGET_PATHS, SystemFileLock};
+
+/// Validates and canonicalizes lock-inspection target paths.
+pub fn validate_lock_target_paths(
+    target_paths: &[PathBuf],
+) -> Result<Vec<PathBuf>, (HelperRejectCode, String)> {
+    if target_paths.is_empty() || target_paths.len() > MAX_LOCK_TARGET_PATHS {
+        return Err((
+            HelperRejectCode::BoundsExceeded,
+            format!(
+                "target_paths length {} out of bounds (expected 1..={MAX_LOCK_TARGET_PATHS})",
+                target_paths.len()
+            ),
+        ));
+    }
+
+    let mut canonical = Vec::with_capacity(target_paths.len());
+    for raw in target_paths {
+        let s = raw.to_string_lossy();
+        if s.is_empty() || s.contains('\0') {
+            return Err((
+                HelperRejectCode::InvalidPath,
+                "lock target path must not be empty or contain NUL".to_string(),
+            ));
+        }
+        if !raw.is_absolute() {
+            return Err((
+                HelperRejectCode::InvalidPath,
+                format!("lock target path must be absolute: {}", raw.display()),
+            ));
+        }
+        if raw.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err((
+                HelperRejectCode::InvalidPath,
+                format!("lock target path must not contain '..': {}", raw.display()),
+            ));
+        }
+        let resolved = std::fs::canonicalize(raw).map_err(|err| {
+            (
+                HelperRejectCode::InvalidPath,
+                format!("cannot canonicalize lock target {}: {err}", raw.display()),
+            )
+        })?;
+        if !canonical.contains(&resolved) {
+            canonical.push(resolved);
+        }
+    }
+    Ok(canonical)
+}
+
+/// Returns `true` when `candidate` equals or lies underneath any canonical target via
+/// component-aware prefix matching (stripping Linux `" (deleted)"` suffixes).
+pub fn path_matches_canonical_targets(candidate: &Path, canonical_targets: &[PathBuf]) -> bool {
+    let (clean, _) = strip_linux_deleted_suffix(candidate);
+    canonical_targets
+        .iter()
+        .any(|t| clean == *t || clean.starts_with(t))
+}
+
+/// Read-only inspection of system file descriptors and advisory locks matching `target_paths`.
+pub fn inspect_system_locks(
+    target_paths: &[PathBuf],
+) -> Result<Vec<SystemFileLock>, (HelperRejectCode, String)> {
+    let targets = validate_lock_target_paths(target_paths)?;
+
+    #[cfg(target_os = "linux")]
+    {
+        Ok(inspect_linux_locks(&targets))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Ok(inspect_macos_locks(&targets))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        Ok(inspect_windows_locks(&targets))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = targets;
+        Ok(Vec::new())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_linux_locks(targets: &[PathBuf]) -> Vec<SystemFileLock> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut target_inodes: HashSet<(u64, u64)> = HashSet::new();
+    for target in targets {
+        if let Ok(meta) = std::fs::metadata(target) {
+            target_inodes.insert((meta.dev(), meta.ino()));
+        }
+    }
+
+    let locked_pids_by_inode: HashSet<(u32, u64)> = std::fs::read_to_string("/proc/locks")
+        .map(|txt| {
+            txt.lines()
+                .filter_map(parse_proc_locks_line)
+                .collect::<HashSet<(u32, u64)>>()
+        })
+        .unwrap_or_default();
+
+    let mut results = Vec::new();
+    let mut seen: HashSet<(u32, PathBuf)> = HashSet::new();
+    let Ok(proc_entries) = std::fs::read_dir("/proc") else {
+        return results;
+    };
+
+    for entry in proc_entries.flatten() {
+        let fname = entry.file_name();
+        let pid_str = fname.to_string_lossy();
+        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        let proc_dir = entry.path();
+        let process_name = std::fs::read_to_string(proc_dir.join("comm"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| format!("pid-{pid}"));
+
+        let fd_dir = proc_dir.join("fd");
+        if let Ok(fds) = std::fs::read_dir(&fd_dir) {
+            for fd_entry in fds.flatten() {
+                let Ok(link_target) = std::fs::read_link(fd_entry.path()) else {
+                    continue;
+                };
+                if !link_target.is_absolute() {
+                    continue;
+                }
+                let (clean_link, is_deleted) = strip_linux_deleted_suffix(&link_target);
+                let canon_link = if is_deleted {
+                    None
+                } else {
+                    std::fs::canonicalize(&clean_link).ok()
+                };
+
+                let matches_path = path_matches_canonical_targets(&clean_link, targets)
+                    || canon_link
+                        .as_deref()
+                        .is_some_and(|c| path_matches_canonical_targets(c, targets));
+                // Stat `/proc/<pid>/fd/<n>` directly so unlinked/replaced files report live open inode state.
+                let fd_meta = std::fs::metadata(fd_entry.path()).ok();
+                let matches_inode = fd_meta
+                    .as_ref()
+                    .is_some_and(|m| target_inodes.contains(&(m.dev(), m.ino())));
+
+                if !matches_path && !matches_inode {
+                    continue;
+                }
+
+                let resolved_path = canon_link.unwrap_or(clean_link);
+                let is_advisory_locked = fd_meta
+                    .as_ref()
+                    .is_some_and(|m| locked_pids_by_inode.contains(&(pid, m.ino())));
+                let mode = if is_advisory_locked {
+                    LockAccessMode::AdvisoryLock
+                } else {
+                    read_linux_fd_mode(&proc_dir, &fd_entry.file_name().to_string_lossy())
+                };
+
+                if seen.insert((pid, resolved_path.clone())) {
+                    results.push(SystemFileLock {
+                        pid,
+                        process_name: process_name.clone(),
+                        path: resolved_path,
+                        mode,
+                    });
+                    if results.len() >= 1024 {
+                        return results;
+                    }
+                }
+            }
+        }
+
+        if let Ok(maps_raw) = std::fs::read_to_string(proc_dir.join("maps")) {
+            for line in maps_raw.lines() {
+                let Some((perms, maps_dev, inode, mapped_path)) = parse_proc_maps_line(line) else {
+                    continue;
+                };
+                let (clean_path, is_deleted) = strip_linux_deleted_suffix(&mapped_path);
+                let canon_path = if is_deleted {
+                    None
+                } else {
+                    std::fs::canonicalize(&clean_path).ok()
+                };
+                let matches_path = path_matches_canonical_targets(&clean_path, targets)
+                    || canon_path
+                        .as_deref()
+                        .is_some_and(|c| path_matches_canonical_targets(c, targets));
+                let matches_inode = inode > 0 && target_inodes.contains(&(maps_dev, inode));
+
+                if !matches_path && !matches_inode {
+                    continue;
+                }
+
+                let resolved_path = canon_path.unwrap_or(clean_path);
+                let mode = if inode > 0 && locked_pids_by_inode.contains(&(pid, inode)) {
+                    LockAccessMode::AdvisoryLock
+                } else if perms.contains('w') {
+                    LockAccessMode::ReadWrite
+                } else if perms.contains('r') {
+                    LockAccessMode::Read
+                } else {
+                    LockAccessMode::Unknown
+                };
+
+                if seen.insert((pid, resolved_path.clone())) {
+                    results.push(SystemFileLock {
+                        pid,
+                        process_name: process_name.clone(),
+                        path: resolved_path,
+                        mode,
+                    });
+                    if results.len() >= 1024 {
+                        return results;
+                    }
+                }
+            }
+        }
+    }
+
+    results
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_maps_line(line: &str) -> Option<(&str, u64, u64, PathBuf)> {
+    let mut parts = line.splitn(6, char::is_whitespace);
+    let _addr = parts.next()?;
+    let perms = parts.next()?;
+    let _offset = parts.next()?;
+    let dev_str = parts.next()?;
+    let dev = parse_hex_major_minor_dev(dev_str);
+    let inode_str = parts.next()?;
+    let inode = inode_str.parse::<u64>().ok()?;
+    let rest = parts.next()?.trim();
+    if rest.is_empty() || rest.starts_with('[') {
+        return None;
+    }
+    Some((perms, dev, inode, PathBuf::from(rest)))
+}
+
+#[cfg(target_os = "linux")]
+fn parse_hex_major_minor_dev(raw: &str) -> u64 {
+    let Some((maj_s, min_s)) = raw.split_once(':') else {
+        return 0;
+    };
+    let (Ok(maj), Ok(min)) = (
+        u32::from_str_radix(maj_s, 16),
+        u32::from_str_radix(min_s, 16),
+    ) else {
+        return 0;
+    };
+    #[allow(clippy::useless_conversion)]
+    u64::from(libc::makedev(maj, min))
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_fd_mode(proc_dir: &Path, fd_name: &str) -> LockAccessMode {
+    let fdinfo_path = proc_dir.join("fdinfo").join(fd_name);
+    let Ok(text) = std::fs::read_to_string(fdinfo_path) else {
+        return LockAccessMode::Unknown;
+    };
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("flags:") {
+            let trimmed = rest.trim().trim_start_matches('0');
+            let val =
+                u32::from_str_radix(if trimmed.is_empty() { "0" } else { trimmed }, 8).unwrap_or(0);
+            return match val & 0b11 {
+                0 => LockAccessMode::Read,
+                1 => LockAccessMode::Write,
+                2 => LockAccessMode::ReadWrite,
+                _ => LockAccessMode::Unknown,
+            };
+        }
+    }
+    LockAccessMode::Unknown
+}
+
+/// Parses `(pid, inode)` from a Linux `/proc/locks` line (including `->` blocked waiters).
+pub fn parse_proc_locks_line(line: &str) -> Option<(u32, u64)> {
+    // Format: "1: POSIX  ADVISORY  WRITE 1234 08:01:567890 0 EOF"
+    // or:     "1: -> POSIX  ADVISORY  WRITE 1235 08:01:567890 0 EOF"
+    let cols: Vec<&str> = line.split_whitespace().collect();
+    if cols.len() < 6 {
+        return None;
+    }
+    let offset = usize::from(cols.get(1) == Some(&"->"));
+    if cols.len() < 6 + offset {
+        return None;
+    }
+    let pid = cols[4 + offset].parse::<u32>().ok()?;
+    let inode = cols[5 + offset].rsplit(':').next()?.parse::<u64>().ok()?;
+    Some((pid, inode))
+}
+
+/// Builds argument vector for macOS `lsof`, emitting `+D <dir>` per directory before
+/// `-- <files>` so `--` is never mistakenly passed as the argument to `+D`.
+pub fn build_macos_lsof_args(targets: &[PathBuf]) -> Vec<std::ffi::OsString> {
+    let mut args = vec![
+        std::ffi::OsString::from("-F"),
+        std::ffi::OsString::from("pcfanl"),
+        std::ffi::OsString::from("-n"),
+        std::ffi::OsString::from("-P"),
+    ];
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    for target in targets {
+        if target.is_dir() {
+            dirs.push(target);
+        } else {
+            files.push(target);
+        }
+    }
+    for dir in dirs {
+        args.push(std::ffi::OsString::from("+D"));
+        args.push(dir.as_os_str().to_os_string());
+    }
+    if !files.is_empty() {
+        args.push(std::ffi::OsString::from("--"));
+        for file in files {
+            args.push(file.as_os_str().to_os_string());
+        }
+    }
+    args
+}
+
+#[cfg(target_os = "macos")]
+fn inspect_macos_locks(targets: &[PathBuf]) -> Vec<SystemFileLock> {
+    let args = build_macos_lsof_args(targets);
+    let arg_refs: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsString::as_os_str).collect();
+    let Ok(out) = broomie_platform::run_command_bounded_os(
+        "lsof",
+        &arg_refs,
+        &[],
+        std::time::Duration::from_secs(2),
+        512 * 1024,
+    ) else {
+        return Vec::new();
+    };
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let exit_ok =
+        out.status.success() || (out.status.code() == Some(1) && stderr.trim().is_empty());
+    if !exit_ok {
+        tracing::warn!(
+            status = ?out.status.code(),
+            stderr = %stderr.trim(),
+            "lsof lock inspection exited with warning/error"
+        );
+    }
+    parse_lsof_lock_output(&String::from_utf8_lossy(&out.stdout))
+        .into_iter()
+        .filter(|lock| path_matches_canonical_targets(&lock.path, targets))
+        .take(1024)
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+fn inspect_windows_locks(targets: &[PathBuf]) -> Vec<SystemFileLock> {
+    let backend = broomie_platform::SysProcessBackend::new();
+    let Ok(report) = broomie_platform::inspect_file_locks_userspace(targets, &backend) else {
+        return Vec::new();
+    };
+    report
+        .holders
+        .into_iter()
+        .take(1024)
+        .map(|h| SystemFileLock {
+            pid: h.pid,
+            process_name: h.process_name,
+            path: h.matched_path,
+            mode: match h.access_mode.as_str() {
+                "read" => LockAccessMode::Read,
+                "write" => LockAccessMode::Write,
+                "read-write" => LockAccessMode::ReadWrite,
+                s if s.starts_with("advisory") => LockAccessMode::AdvisoryLock,
+                _ => LockAccessMode::Unknown,
+            },
+        })
+        .collect()
+}
+
+/// Parses `lsof -F pcn` or `lsof -F pcfanl` output into [`SystemFileLock`] entries.
+pub fn parse_lsof_lock_output(output: &str) -> Vec<SystemFileLock> {
+    let mut locks = Vec::new();
+    let mut cur_pid: Option<u32> = None;
+    let mut cur_cmd = String::new();
+    let mut cur_mode = LockAccessMode::Unknown;
+    let mut has_lock = false;
+
+    for line in output.lines() {
+        if let Some(pid_s) = line.strip_prefix('p') {
+            cur_pid = pid_s.trim().parse::<u32>().ok();
+            cur_cmd.clear();
+            cur_mode = LockAccessMode::Unknown;
+            has_lock = false;
+        } else if let Some(cmd_s) = line.strip_prefix('c') {
+            cur_cmd = cmd_s.trim().to_string();
+        } else if line.starts_with('f') {
+            cur_mode = LockAccessMode::Unknown;
+            has_lock = false;
+        } else if let Some(acc_s) = line.strip_prefix('a')
+            && !has_lock
+        {
+            cur_mode = match acc_s.trim() {
+                "r" => LockAccessMode::Read,
+                "w" => LockAccessMode::Write,
+                "u" => LockAccessMode::ReadWrite,
+                _ => LockAccessMode::Unknown,
+            };
+        } else if let Some(lock_s) = line.strip_prefix('l') {
+            let trimmed = lock_s.trim();
+            if !trimmed.is_empty() {
+                cur_mode = LockAccessMode::AdvisoryLock;
+                has_lock = true;
+            }
+        } else if let Some(name_s) = line.strip_prefix('n')
+            && let Some(pid) = cur_pid
+        {
+            let trimmed = name_s.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            locks.push(SystemFileLock {
+                pid,
+                process_name: if cur_cmd.is_empty() {
+                    format!("pid-{pid}")
+                } else {
+                    cur_cmd.clone()
+                },
+                path: PathBuf::from(trimmed),
+                mode: cur_mode,
+            });
+        }
+    }
+    locks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_lsof_args_place_plus_d_before_double_dash() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("locked_dir");
+        let file = tmp.path().join("locked_file.db");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(&file, b"x").expect("write file");
+
+        let args = build_macos_lsof_args(&[dir.clone(), file.clone()]);
+        let strs: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let d_pos = strs.iter().position(|s| s == "+D").expect("+D present");
+        assert_eq!(strs.get(d_pos + 1), Some(&dir.display().to_string()));
+        let sep_pos = strs.iter().position(|s| s == "--").expect("-- present");
+        assert!(sep_pos > d_pos + 1, "-- must follow +D <dir>: {strs:?}");
+        assert_eq!(strs.get(sep_pos + 1), Some(&file.display().to_string()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_deleted_open_fd_stats_proc_fd_for_live_advisory_lock() {
+        use std::os::unix::io::AsRawFd;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let victim = tmp.path().join("victim.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&victim)
+            .expect("open victim");
+        // SAFETY: `file` is a valid open file descriptor locked exclusively by this test.
+        let flock_rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(flock_rc, 0, "flock must succeed");
+
+        // Unlink the file and create a completely different replacement file at the same path.
+        std::fs::remove_file(&victim).expect("unlink held file");
+        std::fs::write(&victim, b"replacement").expect("create replacement");
+
+        let locks = inspect_system_locks(&[tmp.path().to_path_buf()]).expect("inspect locks");
+        let self_pid = std::process::id();
+        assert!(
+            locks.iter().any(|l| l.pid == self_pid
+                && l.path == victim
+                && l.mode == LockAccessMode::AdvisoryLock),
+            "expected live fd advisory lock on unlinked inode even after replacement, got: {locks:?}"
+        );
+        drop(file);
+    }
+}

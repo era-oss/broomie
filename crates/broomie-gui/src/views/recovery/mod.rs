@@ -6,6 +6,7 @@
 
 mod deep_scan;
 mod drive_imaging;
+mod quarantine;
 mod snapshots;
 mod trash_undo;
 
@@ -15,7 +16,7 @@ use broomie_core::recovery::{
     ConflictPolicy, DestinationCheck, DrivePermissionNotice, Recoverability,
     supported_carving_format_count,
 };
-use broomie_i18n::tr;
+use broomie_i18n::{tr, tr_fmt};
 use rune::{Cx, El, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize};
 
@@ -49,6 +50,7 @@ pub fn render<S: GuiHost>(
                 RecoverySubTab::Snapshots => rec.snapshots.len(),
                 RecoverySubTab::DeepScan => rec.candidates.len(),
                 RecoverySubTab::Imaging => rec.sessions.len(),
+                RecoverySubTab::QuarantineVault => state.quarantine_entries.len(),
             };
             let mut item = HubTabItem::new(
                 tr(lang, tab.i18n_key()),
@@ -63,8 +65,8 @@ pub fn render<S: GuiHost>(
         .collect();
 
     let policy_label = match rec.conflict_policy {
-        ConflictPolicy::Rename => "Conflict: Rename",
-        ConflictPolicy::Skip => "Conflict: Skip",
+        ConflictPolicy::Rename => tr(lang, "recovery.conflict_rename"),
+        ConflictPolicy::Skip => tr(lang, "recovery.conflict_skip"),
     };
     let next_policy = match rec.conflict_policy {
         ConflictPolicy::Rename => ConflictPolicy::Skip,
@@ -112,13 +114,23 @@ pub fn render<S: GuiHost>(
         } else {
             k.c.success
         };
-        let tag = if exp.dry_run { " [Dry-Run]" } else { "" };
+        let tag = if exp.dry_run {
+            tr(lang, "recovery.tag_dry_run")
+        } else {
+            ""
+        };
         trailing = trailing.child(
             status_pill(
                 theme,
-                format!(
-                    "Last Export{tag}: {} ok / {} skip / {} err",
-                    exp.succeeded, exp.skipped, exp.failed
+                tr_fmt(
+                    lang,
+                    "recovery.last_export_summary",
+                    &[
+                        ("tag", tag),
+                        ("ok", &exp.succeeded.to_string()),
+                        ("skip", &exp.skipped.to_string()),
+                        ("err", &exp.failed.to_string()),
+                    ],
                 ),
                 role.fg,
                 role.bg,
@@ -151,6 +163,9 @@ pub fn render<S: GuiHost>(
         RecoverySubTab::Snapshots => snapshots::render_snapshots(state, theme, lang, dispatch),
         RecoverySubTab::DeepScan => deep_scan::render_deep_scan(host, state, theme, lang, dispatch),
         RecoverySubTab::Imaging => drive_imaging::render_imaging(state, theme, lang, dispatch),
+        RecoverySubTab::QuarantineVault => {
+            quarantine::render_quarantine_vault(state, theme, lang, dispatch)
+        }
     };
 
     col()
@@ -188,53 +203,29 @@ fn render_safety_ladder<S: GuiHost>(
     let tiers: [(&str, &str, &str, RecoverySubTab, bool); 4] = [
         (
             "1",
-            match lang {
-                Language::En => "Trash & Undo",
-                Language::Vi => "Thùng rác & Hoàn tác",
-            },
-            match lang {
-                Language::En => "Fastest · 1-Click lossless",
-                Language::Vi => "Nhanh nhất · Hoàn tác 1 chạm",
-            },
+            tr(lang, "recovery.tab.trash_undo"),
+            tr(lang, "gui.recovery.fastest_1_click_lossless"),
             RecoverySubTab::TrashUndo,
             active_tab == RecoverySubTab::TrashUndo,
         ),
         (
             "2",
-            match lang {
-                Language::En => "CoW Vault",
-                Language::Vi => "Kho CoW",
-            },
-            match lang {
-                Language::En => "Instant zero-copy restore",
-                Language::Vi => "Khôi phục tức thì zero-copy",
-            },
+            tr(lang, "gui.recovery.cow_vault"),
+            tr(lang, "gui.recovery.instant_zero_copy_restore"),
             RecoverySubTab::Vault,
             active_tab == RecoverySubTab::Vault,
         ),
         (
             "3",
-            match lang {
-                Language::En => "OS Snapshots",
-                Language::Vi => "Ảnh chụp hệ thống",
-            },
-            match lang {
-                Language::En => "Read-only APFS / Btrfs / VSS",
-                Language::Vi => "Chỉ đọc APFS / Btrfs / VSS",
-            },
+            tr(lang, "gui.recovery.os_snapshots"),
+            tr(lang, "gui.recovery.read_only_apfs_btrfs_vss"),
             RecoverySubTab::Snapshots,
             active_tab == RecoverySubTab::Snapshots,
         ),
         (
             "4",
-            match lang {
-                Language::En => "Deep Scan & Imaging",
-                Language::Vi => "Quét sâu & Sao ảnh đĩa",
-            },
-            match lang {
-                Language::En => "Raw carving & ddrescue",
-                Language::Vi => "Khôi phục thô & ddrescue",
-            },
+            tr(lang, "gui.recovery.deep_scan_imaging"),
+            tr(lang, "gui.recovery.raw_carving_ddrescue"),
             RecoverySubTab::DeepScan,
             matches!(
                 active_tab,
@@ -328,10 +319,7 @@ fn render_safety_ladder<S: GuiHost>(
         if active {
             card = card.child(status_pill(
                 theme,
-                match lang {
-                    Language::En => "Active",
-                    Language::Vi => "Đang mở",
-                },
+                broomie_i18n::tr_pick(lang, "Active", "Đang mở"),
                 role.fg,
                 role.bg,
                 role.border,
@@ -354,34 +342,22 @@ pub(super) fn safe_destination_flow_strip(
     let k = &theme.kit;
     let (badge_label, role, arrow_sym) = match check {
         Some(DestinationCheck::Separate) => (
-            match lang {
-                Language::En => "✓ Separate Safe Volume",
-                Language::Vi => "✓ Khác ổ đĩa an toàn",
-            },
+            tr(lang, "gui.recovery.separate_safe_volume"),
             k.c.success,
             "──✓──▶",
         ),
         Some(DestinationCheck::SameDrive { .. }) => (
-            match lang {
-                Language::En => "✕ Same Drive Blocked",
-                Language::Vi => "✕ Chặn cùng ổ đĩa",
-            },
+            tr(lang, "gui.recovery.same_drive_blocked"),
             k.c.danger,
             "──✕──▶",
         ),
         Some(DestinationCheck::Unknown { .. }) => (
-            match lang {
-                Language::En => "? Unknown Volume (Confirm)",
-                Language::Vi => "? Chưa rõ ổ đĩa (Xác nhận)",
-            },
+            tr(lang, "gui.recovery.unknown_volume_confirm"),
             k.c.warning,
             "──?──▶",
         ),
         None => (
-            match lang {
-                Language::En => "Safe Destination Guard",
-                Language::Vi => "Bảo vệ đích khôi phục",
-            },
+            tr(lang, "gui.recovery.safe_destination_guard"),
             k.c.info,
             "─────▶",
         ),
@@ -619,8 +595,11 @@ mod tests {
 
     #[tokio::test]
     async fn recovery_safety_ladder_inspector_and_destination_guard_work_across_viewports() {
-        let base = build_recovery_mock_state().await;
+        let base = Box::pin(build_recovery_mock_state()).await;
+        verify_recovery_safety_ladder_views(base);
+    }
 
+    fn verify_recovery_safety_ladder_views(base: crate::GuiState) {
         // 1. 4-tier Safety Ladder Strip + tier navigation + Trash destination flow
         let mut rt = Runtime::new(base.clone(), view_gui, (1280.0, 820.0), Env::new(true, 1.0));
         rt.frame(0.0);
@@ -744,8 +723,9 @@ mod tests {
         );
         assert!(ds_rt.state.widgets.inspector_pane.is_open());
 
-        // 5. Imaging tab surfaces Safe Destination flow + ddrescue options preset
+        // 5. Imaging tab surfaces Safe Destination flow + ddrescue options preset in Power mode
         let mut img_state = base.clone();
+        img_state.ui_mode = crate::state::GuiUiMode::Power;
         img_state.recovery.sub_tab = RecoverySubTab::Imaging;
         img_state.recovery.selected_source_path = Some(PathBuf::from("/dev/sdb"));
         img_state.recovery.image_dest_path = Some(PathBuf::from("/tmp/disk.img"));

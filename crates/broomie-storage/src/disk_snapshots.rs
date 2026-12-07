@@ -1,20 +1,48 @@
+use std::io::{Read, Write};
+
+use flate2::Compression;
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::StorageError;
-use crate::is_missing_table_error;
+use crate::{is_missing_column_error, is_missing_table_error};
+
+const MAX_SNAPSHOT_DECOMPRESS_BYTES: usize = 256 * 1024 * 1024;
+
+/// Payload compression encoding used when persisting `disk_snapshots` rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskSnapshotEncoding {
+    /// Legacy zlib-compressed JSON blob (`payload_encoding = "zlib"`).
+    Zlib,
+    /// RFC 8878 Zstd-compressed JSON blob (`payload_encoding = "zstd"`).
+    Zstd,
+}
+
+impl DiskSnapshotEncoding {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Zlib => "zlib",
+            Self::Zstd => "zstd",
+        }
+    }
+}
 
 const UPSERT_DISK_SNAPSHOT_SQL: &str = "INSERT INTO disk_snapshots (
-        id, root_path, label, captured_at_ms, total_bytes, file_count, dir_count, payload_json
-    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        id, root_path, label, captured_at_ms, total_bytes, file_count, dir_count,
+        payload_json, payload_encoding, payload_blob
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', ?8, ?9)
     ON CONFLICT(id) DO UPDATE SET
-        root_path      = excluded.root_path,
-        label          = excluded.label,
-        captured_at_ms = excluded.captured_at_ms,
-        total_bytes    = excluded.total_bytes,
-        file_count     = excluded.file_count,
-        dir_count      = excluded.dir_count,
-        payload_json   = excluded.payload_json";
+        root_path        = excluded.root_path,
+        label            = excluded.label,
+        captured_at_ms   = excluded.captured_at_ms,
+        total_bytes      = excluded.total_bytes,
+        file_count       = excluded.file_count,
+        dir_count        = excluded.dir_count,
+        payload_json     = excluded.payload_json,
+        payload_encoding = excluded.payload_encoding,
+        payload_blob     = excluded.payload_blob";
 
 /// Full persisted disk tree snapshot including compact JSON tree payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,13 +84,77 @@ pub struct DiskSnapshotSummary {
     pub dir_count: u64,
 }
 
+fn compress_payload_zlib(payload_json: &str) -> Result<Vec<u8>, StorageError> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(payload_json.as_bytes())?;
+    Ok(encoder.finish()?)
+}
+
+fn compress_payload_zstd(payload_json: &str) -> Vec<u8> {
+    broomie_platform::zstd_frame::compress_zstd_frame(payload_json.as_bytes())
+}
+
+fn decode_payload(
+    encoding: &str,
+    payload_json: String,
+    payload_blob: Option<Vec<u8>>,
+) -> Result<String, StorageError> {
+    match encoding {
+        "json" => Ok(payload_json),
+        "zlib" => {
+            let compressed = payload_blob.ok_or_else(|| {
+                StorageError::DataCorruption(
+                    "missing payload_blob for zlib-encoded disk snapshot".to_string(),
+                )
+            })?;
+            decode_zlib_payload_bounded(&compressed, MAX_SNAPSHOT_DECOMPRESS_BYTES)
+        }
+        "zstd" => {
+            let compressed = payload_blob.ok_or_else(|| {
+                StorageError::DataCorruption(
+                    "missing payload_blob for zstd-encoded disk snapshot".to_string(),
+                )
+            })?;
+            let decompressed = broomie_platform::zstd_frame::decompress_zstd_frame(
+                &compressed,
+                MAX_SNAPSHOT_DECOMPRESS_BYTES,
+            )
+            .map_err(|err| {
+                StorageError::DataCorruption(format!(
+                    "failed to decompress zstd disk snapshot payload: {err}"
+                ))
+            })?;
+            String::from_utf8(decompressed).map_err(|err| {
+                StorageError::DataCorruption(format!(
+                    "zstd disk snapshot payload is not valid UTF-8: {err}"
+                ))
+            })
+        }
+        other => Err(StorageError::DataCorruption(format!(
+            "unsupported disk snapshot payload_encoding '{other}'"
+        ))),
+    }
+}
+
 pub(crate) fn insert_disk_snapshot(
     conn: &Connection,
     rec: &DiskSnapshotRecord,
 ) -> Result<(), StorageError> {
+    insert_disk_snapshot_with_encoding(conn, rec, DiskSnapshotEncoding::Zlib)
+}
+
+pub(crate) fn insert_disk_snapshot_with_encoding(
+    conn: &Connection,
+    rec: &DiskSnapshotRecord,
+    encoding: DiskSnapshotEncoding,
+) -> Result<(), StorageError> {
     let total_bytes_i64 = i64::try_from(rec.total_bytes).unwrap_or(i64::MAX);
     let file_count_i64 = i64::try_from(rec.file_count).unwrap_or(i64::MAX);
     let dir_count_i64 = i64::try_from(rec.dir_count).unwrap_or(i64::MAX);
+    let compressed_blob = match encoding {
+        DiskSnapshotEncoding::Zlib => compress_payload_zlib(&rec.payload_json)?,
+        DiskSnapshotEncoding::Zstd => compress_payload_zstd(&rec.payload_json),
+    };
 
     let mut stmt = conn.prepare_cached(UPSERT_DISK_SNAPSHOT_SQL)?;
     stmt.execute(params![
@@ -73,7 +165,8 @@ pub(crate) fn insert_disk_snapshot(
         total_bytes_i64,
         file_count_i64,
         dir_count_i64,
-        rec.payload_json,
+        encoding.as_str(),
+        compressed_blob,
     ])?;
     Ok(())
 }
@@ -131,35 +224,78 @@ pub(crate) fn load_disk_snapshot(
     conn: &Connection,
     id: &str,
 ) -> Result<Option<DiskSnapshotRecord>, StorageError> {
-    let mut stmt = match conn.prepare_cached(
-        "SELECT id, root_path, label, captured_at_ms, total_bytes, file_count, dir_count, payload_json
+    match conn.prepare_cached(
+        "SELECT id, root_path, label, captured_at_ms, total_bytes, file_count, dir_count,
+                payload_json, payload_encoding, payload_blob
          FROM disk_snapshots
          WHERE id = ?1",
     ) {
-        Ok(stmt) => stmt,
-        Err(err) if is_missing_table_error(&err) => return Ok(None),
-        Err(err) => return Err(StorageError::Sqlite(err)),
-    };
+        Ok(mut stmt) => {
+            let raw = stmt
+                .query_row(params![id], |row| {
+                    let total_bytes_i64: i64 = row.get(4)?;
+                    let file_count_i64: i64 = row.get(5)?;
+                    let dir_count_i64: i64 = row.get(6)?;
+                    let payload_json: String = row.get(7)?;
+                    let payload_encoding: String = row.get(8)?;
+                    let payload_blob: Option<Vec<u8>> = row.get(9)?;
+                    Ok((
+                        DiskSnapshotRecord {
+                            id: row.get(0)?,
+                            root_path: row.get(1)?,
+                            label: row.get(2)?,
+                            captured_at_ms: row.get(3)?,
+                            total_bytes: u64::try_from(total_bytes_i64).unwrap_or(0),
+                            file_count: u64::try_from(file_count_i64).unwrap_or(0),
+                            dir_count: u64::try_from(dir_count_i64).unwrap_or(0),
+                            payload_json: String::new(),
+                        },
+                        payload_json,
+                        payload_encoding,
+                        payload_blob,
+                    ))
+                })
+                .optional()?;
 
-    let record = stmt
-        .query_row(params![id], |row| {
-            let total_bytes_i64: i64 = row.get(4)?;
-            let file_count_i64: i64 = row.get(5)?;
-            let dir_count_i64: i64 = row.get(6)?;
-            Ok(DiskSnapshotRecord {
-                id: row.get(0)?,
-                root_path: row.get(1)?,
-                label: row.get(2)?,
-                captured_at_ms: row.get(3)?,
-                total_bytes: u64::try_from(total_bytes_i64).unwrap_or(0),
-                file_count: u64::try_from(file_count_i64).unwrap_or(0),
-                dir_count: u64::try_from(dir_count_i64).unwrap_or(0),
-                payload_json: row.get(7)?,
-            })
-        })
-        .optional()?;
-
-    Ok(record)
+            let Some((mut rec, payload_json, encoding, blob)) = raw else {
+                return Ok(None);
+            };
+            rec.payload_json = decode_payload(&encoding, payload_json, blob)?;
+            Ok(Some(rec))
+        }
+        Err(err) if is_missing_table_error(&err) => Ok(None),
+        Err(err) if is_missing_column_error(&err) => {
+            // Legacy V5-V8 read-only DBs lack `payload_encoding` / `payload_blob`.
+            let mut stmt = match conn.prepare_cached(
+                "SELECT id, root_path, label, captured_at_ms, total_bytes, file_count, dir_count, payload_json
+                 FROM disk_snapshots
+                 WHERE id = ?1",
+            ) {
+                Ok(stmt) => stmt,
+                Err(e) if is_missing_table_error(&e) => return Ok(None),
+                Err(e) => return Err(StorageError::Sqlite(e)),
+            };
+            let record = stmt
+                .query_row(params![id], |row| {
+                    let total_bytes_i64: i64 = row.get(4)?;
+                    let file_count_i64: i64 = row.get(5)?;
+                    let dir_count_i64: i64 = row.get(6)?;
+                    Ok(DiskSnapshotRecord {
+                        id: row.get(0)?,
+                        root_path: row.get(1)?,
+                        label: row.get(2)?,
+                        captured_at_ms: row.get(3)?,
+                        total_bytes: u64::try_from(total_bytes_i64).unwrap_or(0),
+                        file_count: u64::try_from(file_count_i64).unwrap_or(0),
+                        dir_count: u64::try_from(dir_count_i64).unwrap_or(0),
+                        payload_json: row.get(7)?,
+                    })
+                })
+                .optional()?;
+            Ok(record)
+        }
+        Err(err) => Err(StorageError::Sqlite(err)),
+    }
 }
 
 pub(crate) fn delete_disk_snapshot(conn: &Connection, id: &str) -> Result<bool, StorageError> {
@@ -172,9 +308,38 @@ pub(crate) fn prune_disk_snapshots_older_than(
     conn: &Connection,
     cutoff_ms: i64,
 ) -> Result<usize, StorageError> {
-    let mut stmt = conn.prepare_cached("DELETE FROM disk_snapshots WHERE captured_at_ms < ?1")?;
+    let mut stmt = match conn.prepare_cached("DELETE FROM disk_snapshots WHERE captured_at_ms < ?1")
+    {
+        Ok(stmt) => stmt,
+        Err(err) if is_missing_table_error(&err) => return Ok(0),
+        Err(err) => return Err(StorageError::Sqlite(err)),
+    };
     let deleted = stmt.execute(params![cutoff_ms])?;
     Ok(deleted)
+}
+
+fn decode_zlib_payload_bounded(
+    compressed: &[u8],
+    max_bytes: usize,
+) -> Result<String, StorageError> {
+    let cap = (max_bytes as u64).saturating_add(1);
+    let mut decoder = ZlibDecoder::new(compressed).take(cap);
+    let mut buf = Vec::new();
+    decoder.read_to_end(&mut buf).map_err(|err| {
+        StorageError::DataCorruption(format!(
+            "failed to decompress zlib disk snapshot payload: {err}"
+        ))
+    })?;
+    if buf.len() > max_bytes {
+        return Err(StorageError::DataCorruption(format!(
+            "zlib disk snapshot payload exceeded {max_bytes}-byte limit"
+        )));
+    }
+    String::from_utf8(buf).map_err(|err| {
+        StorageError::DataCorruption(format!(
+            "zlib disk snapshot payload is not valid UTF-8: {err}"
+        ))
+    })
 }
 
 fn map_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DiskSnapshotSummary> {
@@ -190,4 +355,37 @@ fn map_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DiskSnapshotSumm
         file_count: u64::try_from(file_count_i64).unwrap_or(0),
         dir_count: u64::try_from(dir_count_i64).unwrap_or(0),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_zlib_payload_enforces_decompression_cap() {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(&vec![b'a'; 8192]).expect("write raw");
+        let compressed = encoder.finish().expect("finish zlib");
+        assert!(compressed.len() < 128, "payload should compress tightly");
+
+        // Exact boundary succeeds.
+        let ok = decode_zlib_payload_bounded(&compressed, 8192).expect("exact cap allowed");
+        assert_eq!(ok.len(), 8192);
+
+        // One byte over cap fails without allocating beyond cap + 1.
+        let err = decode_zlib_payload_bounded(&compressed, 8191)
+            .expect_err("zlib bomb exceeding cap must fail closed");
+        assert!(matches!(err, StorageError::DataCorruption(_)));
+    }
+
+    #[test]
+    fn decode_zlib_payload_rejects_invalid_utf8() {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&[0xff, 0xfe, 0xfd]).expect("write bytes");
+        let compressed = encoder.finish().expect("finish");
+
+        let err = decode_payload("zlib", String::new(), Some(compressed))
+            .expect_err("invalid UTF-8 must return DataCorruption");
+        assert!(matches!(err, StorageError::DataCorruption(_)));
+    }
 }

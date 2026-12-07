@@ -10,7 +10,7 @@ use broomie_core::cleaners::{
 use broomie_core::monitor::{AgentRole, AgentState, ReapAction};
 use broomie_core::recovery::{DestinationCheck, PreviewKind, Recoverability, ValidationLevel};
 use broomie_core::{Language, OptimizationAction};
-use broomie_i18n::tr;
+use broomie_i18n::{tr, tr_args, tr_fmt, tr_pick};
 use rune::{El, ScrollSpec, SurfaceFit, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Progress, ScrollBar, Switch, glyphs};
 
@@ -22,7 +22,7 @@ use crate::state::{
     AppsSubView, CleanerSubView, DevCachesSubView, FolderPickTarget, GuiAction, GuiSection,
     GuiState, GuiToastLevel, RecoveryInspectorTarget, RecoverySubTab, classify_dev_ecosystem,
     format_activity, format_agent_role, format_agent_state, format_agent_storage_kind,
-    format_app_source, format_bytes, format_cleaner_category, format_deletion_mode,
+    format_app_source, format_bytes, format_cleaner_category, format_deletion_mode_localized,
     format_elevation_plan_command, format_optimization_category, format_optimization_risk,
     format_recoverability, format_remnant_confidence_localized, format_remnant_kind,
     format_remnant_kind_detail, format_remnant_kind_localized, format_snapshot_provider,
@@ -46,17 +46,11 @@ pub fn render_inspector<S: GuiHost>(
             render_orphan_inspector(state, theme, lang, dispatch),
         ),
         GuiSection::AppsStartup => (
-            match lang {
-                Language::En => "App Details",
-                Language::Vi => "Chi tiết ứng dụng",
-            },
+            tr(lang, "gui.detail.app_details"),
             render_app_inspector(state, theme, lang, dispatch),
         ),
         GuiSection::Cleaner => (
-            match lang {
-                Language::En => "Item Details",
-                Language::Vi => "Chi tiết mục dọn",
-            },
+            tr(lang, "gui.detail.item_details"),
             render_cleaner_inspector(state, theme, lang, dispatch),
         ),
         GuiSection::DevCaches => (
@@ -64,17 +58,11 @@ pub fn render_inspector<S: GuiHost>(
             render_dev_caches_inspector(state, theme, lang, dispatch),
         ),
         GuiSection::Agents => (
-            match lang {
-                Language::En => "Agent Process",
-                Language::Vi => "Tiến trình Agent",
-            },
+            tr(lang, "gui.detail.agent_process"),
             render_agent_inspector(state, theme, lang, dispatch),
         ),
         GuiSection::Disk => (
-            match lang {
-                Language::En => "Collector Basket",
-                Language::Vi => "Giỏ dọn dẹp",
-            },
+            tr_pick(lang, "Collector Basket", "Giỏ dọn dẹp"),
             render_disk_basket_inspector(state, theme, lang, dispatch),
         ),
         GuiSection::Recovery => (
@@ -82,32 +70,16 @@ pub fn render_inspector<S: GuiHost>(
             render_recovery_inspector(state, theme, lang, dispatch),
         ),
         GuiSection::Optimize => (
-            match lang {
-                Language::En => "Recommendation",
-                Language::Vi => "Chi tiết tối ưu",
-            },
+            tr(lang, "gui.detail.recommendation"),
             render_optimize_inspector(state, theme, lang, dispatch),
         ),
         _ => (
-            match lang {
-                Language::En => "Inspector",
-                Language::Vi => "Chi tiết",
-            },
+            tr(lang, "gui.detail.inspector"),
             empty_state(
                 theme,
                 "inspector-empty-generic",
-                match lang {
-                    Language::En => "Select an item",
-                    Language::Vi => "Chọn một mục",
-                },
-                match lang {
-                    Language::En => {
-                        "Click any row to inspect metadata, size breakdown, and safe actions."
-                    }
-                    Language::Vi => {
-                        "Bấm vào một dòng bất kỳ để xem thông tin chi tiết và thao tác an toàn."
-                    }
-                },
+                tr(lang, "gui.detail.select_an_item"),
+                tr(lang, "gui.detail.click_any_row_to_inspect"),
             ),
         ),
     };
@@ -135,7 +107,7 @@ pub fn render_inspector<S: GuiHost>(
                             dispatch(s, tx, GuiAction::ToggleInspector);
                         })
                         .build(k)
-                        .label("Close inspector")
+                        .label(tr(lang, "inspector.close_btn"))
                         .key("inspector-close-btn"),
                 ),
         )
@@ -195,37 +167,26 @@ fn render_app_inspector<S: GuiHost>(
                 ))
                 .child(kv_row(
                     theme,
-                    match lang {
-                        Language::En => "Remnants",
-                        Language::Vi => "Tàn dư",
-                    },
-                    match lang {
-                        Language::En => format!(
-                            "{} item(s) · {}",
-                            forced_remnants.len(),
-                            format_bytes(total_forced_bytes)
-                        ),
-                        Language::Vi => format!(
-                            "{} mục · {}",
-                            forced_remnants.len(),
-                            format_bytes(total_forced_bytes)
-                        ),
-                    },
+                    tr(lang, "gui.detail.remnants"),
+                    tr_args(
+                        lang,
+                        "gui.detail.item_s",
+                        &[
+                            &forced_remnants.len().to_string(),
+                            &format_bytes(total_forced_bytes),
+                        ],
+                    ),
                     true,
                 ))
                 .child(
-                    text(match lang {
-                        Language::En => format!(
-                            "{} ({} remnant(s))",
+                    text(tr_args(
+                        lang,
+                        "gui.detail.remnant_s",
+                        &[
                             tr(lang, "apps.forced_uninstall"),
-                            forced_remnants.len()
-                        ),
-                        Language::Vi => format!(
-                            "{} ({} tàn dư)",
-                            tr(lang, "apps.forced_uninstall"),
-                            forced_remnants.len()
-                        ),
-                    })
+                            &forced_remnants.len().to_string(),
+                        ],
+                    ))
                     .font(k.ty.small_medium)
                     .color(k.c.danger.fg),
                 )
@@ -284,18 +245,8 @@ fn render_app_inspector<S: GuiHost>(
         return empty_state(
             theme,
             "inspector-app-empty",
-            match lang {
-                Language::En => "No App Selected",
-                Language::Vi => "Chưa chọn ứng dụng",
-            },
-            match lang {
-                Language::En => {
-                    "Pick an installed application to view its footprint, remnants, and uninstall options."
-                }
-                Language::Vi => {
-                    "Chọn một ứng dụng để xem dung lượng, tàn dư và tùy chọn gỡ cài đặt."
-                }
-            },
+            tr(lang, "gui.detail.no_app_selected"),
+            tr(lang, "gui.detail.pick_an_installed_application_to"),
         );
     };
 
@@ -401,12 +352,9 @@ fn render_app_inspector<S: GuiHost>(
                         .fill(k.c.layer_01)
                         .border(1.0, k.c.border_weak)
                         .child(
-                            text(match lang {
-                                Language::En => "App",
-                                Language::Vi => "Ứng dụng",
-                            })
-                            .font(k.ty.small)
-                            .color(k.c.text_muted),
+                            text(tr_pick(lang, "App", "Ứng dụng"))
+                                .font(k.ty.small)
+                                .color(k.c.text_muted),
                         )
                         .child(
                             text(format_bytes(app_size))
@@ -423,12 +371,9 @@ fn render_app_inspector<S: GuiHost>(
                         .fill(k.c.layer_01)
                         .border(1.0, k.c.border_weak)
                         .child(
-                            text(match lang {
-                                Language::En => "Total",
-                                Language::Vi => "Tổng cộng",
-                            })
-                            .font(k.ty.small)
-                            .color(k.c.text_muted),
+                            text(tr(lang, "gui.agents.total"))
+                                .font(k.ty.small)
+                                .color(k.c.text_muted),
                         )
                         .child(
                             text(format_bytes(total_footprint))
@@ -440,45 +385,30 @@ fn render_app_inspector<S: GuiHost>(
         .child(h_divider(theme))
         .child(kv_row(
             theme,
-            match lang {
-                Language::En => "Source",
-                Language::Vi => "Nguồn",
-            },
+            tr(lang, "gui.apps.filter_source"),
             format_app_source(app.source),
             false,
         ))
         .child(kv_row(
             theme,
-            match lang {
-                Language::En => "Version",
-                Language::Vi => "Phiên bản",
-            },
+            tr(lang, "tools.col_version"),
             app.version.as_deref().unwrap_or("—"),
             true,
         ))
         .child(kv_row(
             theme,
-            match lang {
-                Language::En => "Installed",
-                Language::Vi => "Ngày cài",
-            },
+            tr_pick(lang, "Installed", "Ngày cài"),
             installed_str,
             true,
         ))
         .child(kv_row(
             theme,
-            match lang {
-                Language::En => "Remnants",
-                Language::Vi => "Tàn dư",
-            },
-            match lang {
-                Language::En => format!(
-                    "{} item(s) · {}",
-                    remnants.len(),
-                    format_bytes(remnants_size)
-                ),
-                Language::Vi => format!("{} mục · {}", remnants.len(), format_bytes(remnants_size)),
-            },
+            tr(lang, "gui.detail.remnants"),
+            tr_args(
+                lang,
+                "gui.detail.item_s",
+                &[&remnants.len().to_string(), &format_bytes(remnants_size)],
+            ),
             true,
         ))
         .child(kv_row(
@@ -633,18 +563,14 @@ fn render_app_inspector<S: GuiHost>(
             .w_full()
             .gap(6.0)
             .child(
-                text(match lang {
-                    Language::En => format!(
-                        "{} ({} remnant(s))",
+                text(tr_args(
+                    lang,
+                    "gui.detail.remnant_s",
+                    &[
                         tr(lang, "apps.forced_uninstall"),
-                        forced_remnants.len()
-                    ),
-                    Language::Vi => format!(
-                        "{} ({} tàn dư)",
-                        tr(lang, "apps.forced_uninstall"),
-                        forced_remnants.len()
-                    ),
-                })
+                        &forced_remnants.len().to_string(),
+                    ],
+                ))
                 .font(k.ty.small_medium)
                 .color(k.c.danger.fg),
             )
@@ -673,26 +599,20 @@ fn render_app_inspector<S: GuiHost>(
     }
 
     let mut rem_col = col().key("app-remnants-card").w_full().gap(4.0).child(
-        text(match lang {
-            Language::En => format!("Correlated Remnants ({})", remnants.len()),
-            Language::Vi => format!("Tàn dư liên quan ({})", remnants.len()),
-        })
+        text(tr_args(
+            lang,
+            "gui.detail.correlated_remnants",
+            &[&remnants.len().to_string()],
+        ))
         .font(k.ty.small_medium)
         .color(k.c.text_muted),
     );
     if remnants.is_empty() {
         rem_col = rem_col.child(
-            text(match lang {
-                Language::En => {
-                    "No correlated leftover caches, config, or LaunchAgent remnants detected."
-                }
-                Language::Vi => {
-                    "Không phát hiện cache, cấu hình hoặc LaunchAgent tàn dư liên quan."
-                }
-            })
-            .font(k.ty.small)
-            .color(k.c.text_faint)
-            .wrap(),
+            text(tr(lang, "gui.detail.no_correlated_leftover_caches_config"))
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .wrap(),
         );
     } else {
         for (ri, rem) in remnants.iter().take(8).enumerate() {
@@ -818,6 +738,7 @@ fn render_orphan_inspector<S: GuiHost>(
     };
 
     let (conf_role, guidance_key) = match entry.confidence {
+        RemnantConfidence::Definite => (k.c.success, "gui.apps.orphans_confidence_definite_guide"),
         RemnantConfidence::High => (k.c.success, "gui.apps.orphans_confidence_high_guide"),
         RemnantConfidence::Medium => (k.c.warning, "gui.apps.orphans_confidence_medium_guide"),
         RemnantConfidence::Low => (k.c.info, "gui.apps.orphans_confidence_low_guide"),
@@ -826,15 +747,9 @@ fn render_orphan_inspector<S: GuiHost>(
     let age_signal = {
         let lower = entry.reason.to_ascii_lowercase();
         if lower.contains("> 30 days") || lower.contains(">30 days") {
-            Some(match lang {
-                Language::En => "Stale (> 30 days unmodified)",
-                Language::Vi => "Cũ (> 30 ngày không đổi)",
-            })
+            Some(tr(lang, "gui.detail.stale_30_days_unmodified"))
         } else if lower.contains("within 30 days") {
-            Some(match lang {
-                Language::En => "Modified within 30 days",
-                Language::Vi => "Sửa đổi trong 30 ngày qua",
-            })
+            Some(tr(lang, "gui.detail.modified_within_30_days"))
         } else {
             None
         }
@@ -860,10 +775,7 @@ fn render_orphan_inspector<S: GuiHost>(
     if checked {
         header_badges = header_badges.child(status_pill(
             theme,
-            match lang {
-                Language::En => "Staged",
-                Language::Vi => "Đã chọn",
-            },
+            tr(lang, "gui.detail.staged"),
             k.c.info.fg,
             k.c.info.bg,
             k.c.info.border,
@@ -925,12 +837,9 @@ fn render_orphan_inspector<S: GuiHost>(
         .min_w(0.0)
         .gap(4.0)
         .child(
-            text(match lang {
-                Language::En => "Why Broomie Flagged This",
-                Language::Vi => "Lý do Broomie phát hiện",
-            })
-            .font(k.ty.small_medium)
-            .color(k.c.text_muted),
+            text(tr(lang, "gui.detail.why_broomie_flagged_this"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
         )
         .child(
             text(localized_reason.as_ref())
@@ -943,10 +852,11 @@ fn render_orphan_inspector<S: GuiHost>(
     let guidance_banner = callout_banner(
         theme,
         "orphan-inspector-safety-guide",
-        match lang {
-            Language::En => format!("{conf_label} Confidence Guidance"),
-            Language::Vi => format!("Hướng dẫn mức tin cậy {conf_label}"),
-        },
+        tr_fmt(
+            lang,
+            "gui.detail.confidence_guidance",
+            &[("conf_label", conf_label)],
+        ),
         tr(lang, guidance_key),
         conf_role.fg,
         conf_role.bg,
@@ -1027,21 +937,10 @@ fn render_orphan_inspector<S: GuiHost>(
         .gap(10.0)
         .child(title_block)
         .child(h_divider(theme))
+        .child(kv_row(theme, tr(lang, "gui.sort.size"), size_value, true))
         .child(kv_row(
             theme,
-            match lang {
-                Language::En => "Size",
-                Language::Vi => "Dung lượng",
-            },
-            size_value,
-            true,
-        ))
-        .child(kv_row(
-            theme,
-            match lang {
-                Language::En => "Former App / ID",
-                Language::Vi => "Ứng dụng / Mã gói",
-            },
+            tr(lang, "gui.detail.former_app_id"),
             app_guess_wrapped,
             true,
         ))
@@ -1053,10 +952,7 @@ fn render_orphan_inspector<S: GuiHost>(
         ))
         .child(kv_row(
             theme,
-            match lang {
-                Language::En => "Location",
-                Language::Vi => "Vị trí",
-            },
+            tr_pick(lang, "Location", "Vị trí"),
             location_root_wrapped,
             true,
         ));
@@ -1064,10 +960,7 @@ fn render_orphan_inspector<S: GuiHost>(
     if let Some(age_label) = age_signal {
         content = content.child(kv_row(
             theme,
-            match lang {
-                Language::En => "Activity Age",
-                Language::Vi => "Độ cũ dữ liệu",
-            },
+            tr(lang, "gui.detail.activity_age"),
             age_label,
             false,
         ));
@@ -1076,10 +969,7 @@ fn render_orphan_inspector<S: GuiHost>(
     content
         .child(kv_row(
             theme,
-            match lang {
-                Language::En => "Deletion Mode",
-                Language::Vi => "Chế độ dọn",
-            },
+            tr(lang, "delete_mode.label"),
             tr(lang, "gui.apps.orphans_trash_safe_badge"),
             false,
         ))
@@ -1130,23 +1020,14 @@ fn render_cleaner_inspector<S: GuiHost>(
         return empty_state(
             theme,
             "inspector-cleaner-empty",
-            match lang {
-                Language::En => "No Item Selected",
-                Language::Vi => "Chưa chọn mục dọn",
-            },
-            match lang {
-                Language::En => {
-                    "Select any scan item or domain row to inspect its details and safe actions."
-                }
-                Language::Vi => {
-                    "Chọn một mục quét hoặc tên miền để xem chi tiết và thao tác an toàn."
-                }
-            },
+            tr(lang, "gui.detail.no_item_selected"),
+            tr(lang, "gui.detail.select_any_scan_item_or"),
         );
     };
 
     let method_label = match &item.method {
         CleanMethod::FileDelete => "File / Directory Delete",
+        CleanMethod::NativeRecycleBin => "Native OS Recycle Bin",
         CleanMethod::CliCommand { .. } => "Managed Cleaner Command",
         CleanMethod::SqliteVacuum => "SQLite VACUUM",
         CleanMethod::SqliteDomainPrune { .. } => "Domain-Allowlisted SQLite Prune",
@@ -1175,10 +1056,7 @@ fn render_cleaner_inspector<S: GuiHost>(
         )
         .child(kv_row(
             theme,
-            match lang {
-                Language::En => "Cleaner",
-                Language::Vi => "Trình dọn",
-            },
+            tr_pick(lang, "Cleaner", "Trình dọn"),
             &item.cleaner_id,
             true,
         ))
@@ -1190,28 +1068,19 @@ fn render_cleaner_inspector<S: GuiHost>(
         ))
         .child(kv_row(
             theme,
-            match lang {
-                Language::En => "Size",
-                Language::Vi => "Kích thước",
-            },
+            tr(lang, "cleaner.size"),
             format_bytes(item.size_bytes),
             true,
         ))
         .child(kv_row(
             theme,
-            match lang {
-                Language::En => "Files",
-                Language::Vi => "Số tệp",
-            },
+            tr(lang, "cleaner.files"),
             item.file_count.to_string(),
             true,
         ))
         .child(kv_row(
             theme,
-            match lang {
-                Language::En => "Category",
-                Language::Vi => "Danh mục",
-            },
+            tr(lang, "cleaner.category"),
             format_cleaner_category(item.category),
             false,
         ))
@@ -1223,11 +1092,8 @@ fn render_cleaner_inspector<S: GuiHost>(
         ))
         .child(kv_row(
             theme,
-            match lang {
-                Language::En => "Mode",
-                Language::Vi => "Chế độ",
-            },
-            format_deletion_mode(state.dev_deletion_mode),
+            tr(lang, "gui.modal.confirm_mode"),
+            format_deletion_mode_localized(lang, state.deletion_mode),
             false,
         ));
 
@@ -1240,10 +1106,11 @@ fn render_cleaner_inspector<S: GuiHost>(
             .join(", ");
         content = content.child(status_pill(
             theme,
-            match lang {
-                Language::En => format!("Locked by active PID(s): {pids}"),
-                Language::Vi => format!("Đang bị khóa bởi PID: {pids}"),
-            },
+            tr_fmt(
+                lang,
+                "gui.detail.locked_by_active_pid_s",
+                &[("pids", &pids)],
+            ),
             k.c.warning.fg,
             k.c.warning.bg,
             k.c.warning.border,
@@ -1254,10 +1121,7 @@ fn render_cleaner_inspector<S: GuiHost>(
         content = content
             .child(kv_row(
                 theme,
-                match lang {
-                    Language::En => "Elevation Reason",
-                    Language::Vi => "Lý do nâng quyền",
-                },
+                tr(lang, "gui.detail.elevation_reason"),
                 &plan.description,
                 false,
             ))
@@ -1266,10 +1130,7 @@ fn render_cleaner_inspector<S: GuiHost>(
                 lang,
                 "cleaner-inspector-elevate-cmd",
                 &format_elevation_plan_command(plan),
-                match lang {
-                    Language::En => "Elevated command copied",
-                    Language::Vi => "Đã sao chép lệnh nâng quyền",
-                },
+                tr(lang, "gui.detail.elevated_command_copied"),
                 dispatch,
             ));
     }
@@ -1293,7 +1154,7 @@ fn render_cleaner_inspector<S: GuiHost>(
     }
 
     if let Some(notes) = &item.notes {
-        content = content.child(kv_row(theme, "Notes", notes, false));
+        content = content.child(kv_row(theme, tr(lang, "inspector.notes"), notes, false));
     }
     content.key("cleaner-inspector")
 }
@@ -1364,7 +1225,7 @@ fn render_domain_inspector<S: GuiHost>(
                             dispatch(s, tx, GuiAction::SelectBrowserDomain(None));
                         })
                         .build(k)
-                        .label("Clear domain selection")
+                        .label(tr(lang, "inspector.clear_domain"))
                         .key("domain-inspector-clear-btn"),
                 ),
         )
@@ -1444,18 +1305,8 @@ fn render_agent_inspector<S: GuiHost>(
         return empty_state(
             theme,
             "inspector-agent-empty",
-            match lang {
-                Language::En => "No Agent Selected",
-                Language::Vi => "Chưa chọn Agent",
-            },
-            match lang {
-                Language::En => {
-                    "Select a coding agent process to inspect PID, Git worktree, ports, and safe reap actions."
-                }
-                Language::Vi => {
-                    "Chọn một tiến trình coding agent để xem PID, nhánh Git, cổng và thao tác xử lý."
-                }
-            },
+            tr(lang, "gui.detail.no_agent_selected"),
+            tr(lang, "gui.detail.select_a_coding_agent_process"),
         );
     };
 
@@ -1508,11 +1359,21 @@ fn render_agent_inspector<S: GuiHost>(
         .min_w(0.0)
         .gap(10.0)
         .child(header_row)
-        .child(kv_row(theme, "Harness", &node.harness_id, false))
-        .child(kv_row(theme, "Role", role_str, false))
         .child(kv_row(
             theme,
-            "PID / PPID",
+            tr(lang, "agents.inspector.harness"),
+            &node.harness_id,
+            false,
+        ))
+        .child(kv_row(
+            theme,
+            tr(lang, "agents.inspector.role"),
+            role_str,
+            false,
+        ))
+        .child(kv_row(
+            theme,
+            tr(lang, "agents.inspector.pid_ppid"),
             format!(
                 "{} / {}",
                 node.pid,
@@ -1524,7 +1385,7 @@ fn render_agent_inspector<S: GuiHost>(
         ))
         .child(kv_row(
             theme,
-            "CPU / RAM",
+            tr(lang, "agents.inspector.cpu_ram"),
             format!(
                 "{:.1}% · {}",
                 node.cpu_percent,
@@ -1534,7 +1395,7 @@ fn render_agent_inspector<S: GuiHost>(
         ))
         .child(kv_row(
             theme,
-            "CWD",
+            tr(lang, "agents.inspector.cwd"),
             node.cwd
                 .as_ref()
                 .map(|p| p.display().to_string())
@@ -1543,13 +1404,13 @@ fn render_agent_inspector<S: GuiHost>(
         ))
         .child(kv_row(
             theme,
-            "Git",
+            tr(lang, "agents.inspector.git"),
             node.git_branch.as_deref().unwrap_or("—"),
             true,
         ))
         .child(kv_row(
             theme,
-            "Ports",
+            tr(lang, "agents.inspector.ports"),
             if node.listening_ports.is_empty() {
                 "—".to_string()
             } else {
@@ -1561,7 +1422,12 @@ fn render_agent_inspector<S: GuiHost>(
             },
             true,
         ))
-        .child(kv_row(theme, "Reason", &node.reason, false))
+        .child(kv_row(
+            theme,
+            tr(lang, "agents.inspector.reason"),
+            &node.reason,
+            false,
+        ))
         .child(h_divider(theme))
         .child({
             let mut btns = col()
@@ -1667,10 +1533,7 @@ fn render_disk_basket_inspector<S: GuiHost>(
             .child(empty_state(
                 theme,
                 "inspector-basket-empty",
-                match lang {
-                    Language::En => "Collector Basket Empty",
-                    Language::Vi => "Giỏ dọn dẹp đang trống",
-                },
+                tr(lang, "gui.detail.collector_basket_empty"),
                 tr(lang, "space_lens.basket_empty_hint"),
             ))
             .child(
@@ -1752,10 +1615,11 @@ fn render_disk_basket_inspector<S: GuiHost>(
     }
     if items.len() > 12 {
         list = list.child(
-            text(match lang {
-                Language::En => format!("+{} more in Collector Basket", items.len() - 12),
-                Language::Vi => format!("+{} mục khác trong Giỏ thu gom", items.len() - 12),
-            })
+            text(tr_args(
+                lang,
+                "gui.detail.more_in_collector_basket",
+                &[&(items.len() - 12).to_string()],
+            ))
             .font(k.ty.small)
             .color(k.c.text_muted),
         );
@@ -1805,18 +1669,8 @@ fn render_optimize_inspector<S: GuiHost>(
         return empty_state(
             theme,
             "inspector-opt-empty",
-            match lang {
-                Language::En => "No Rule Selected",
-                Language::Vi => "Chưa chọn quy tắc",
-            },
-            match lang {
-                Language::En => {
-                    "Select an optimization rule to review evidence, expected outcome, and rollback instructions."
-                }
-                Language::Vi => {
-                    "Chọn một đề xuất tối ưu để xem nguyên nhân, kết quả kỳ vọng và cách hoàn tác."
-                }
-            },
+            tr(lang, "gui.detail.no_rule_selected"),
+            tr(lang, "gui.detail.select_an_optimization_rule_to"),
         );
     };
 
@@ -1844,60 +1698,39 @@ fn render_optimize_inspector<S: GuiHost>(
                 .child(neutral_badge(
                     theme,
                     if opt.reversible {
-                        match lang {
-                            Language::En => "Reversible",
-                            Language::Vi => "Có thể hoàn tác",
-                        }
+                        tr_pick(lang, "Reversible", "Có thể hoàn tác")
                     } else {
-                        match lang {
-                            Language::En => "Not automatic",
-                            Language::Vi => "Không tự động",
-                        }
+                        tr(lang, "gui.detail.not_automatic")
                     },
                 )),
         )
         .child(col().key("opt-detail-root-cause").child(kv_row(
             theme,
-            match lang {
-                Language::En => "Root Cause",
-                Language::Vi => "Nguyên nhân gốc",
-            },
+            tr_pick(lang, "Root Cause", "Nguyên nhân gốc"),
             &opt.summary.root_cause,
             false,
         )))
         .child(col().key("opt-detail-evidence").child(kv_row(
             theme,
-            match lang {
-                Language::En => "Evidence",
-                Language::Vi => "Bằng chứng",
-            },
+            tr(lang, "opt.evidence"),
             opt.summary.evidence.join("\n"),
             true,
         )))
         .child(col().key("opt-detail-why").child(kv_row(
             theme,
-            match lang {
-                Language::En => "Why",
-                Language::Vi => "Lý do quan trọng",
-            },
+            tr(lang, "gui.detail.why"),
             &opt.summary.why_it_matters,
             false,
         )))
         .child(col().key("opt-detail-outcome").child(kv_row(
             theme,
-            match lang {
-                Language::En => "Outcome",
-                Language::Vi => "Kết quả dự kiến",
-            },
+            tr(lang, "radar.col_outcome"),
             &opt.summary.expected_outcome,
             false,
         )))
         .child(col().key("opt-detail-rollback").child(kv_row(
             theme,
-            match lang {
-                Language::En => "Rollback",
-                Language::Vi => "Hoàn tác",
-            },
+            tr(lang, "gui.detail.rollback"),
             opt.summary.rollback_note.as_deref().unwrap_or("—"),
             false,
         )))
@@ -1914,15 +1747,8 @@ fn render_optimize_inspector<S: GuiHost>(
                 .min_w(0.0)
                 .gap(6.0);
             if let Some(hint) = docs_hint {
-                adv_col = adv_col.child(kv_row(
-                    theme,
-                    match lang {
-                        Language::En => "Docs Hint",
-                        Language::Vi => "Gợi ý tài liệu",
-                    },
-                    hint,
-                    false,
-                ));
+                adv_col =
+                    adv_col.child(kv_row(theme, tr(lang, "gui.detail.docs_hint"), hint, false));
             }
             let steps = manual_steps.join("\n");
             adv_col = adv_col.child(copyable_command_box_localized(
@@ -1930,10 +1756,7 @@ fn render_optimize_inspector<S: GuiHost>(
                 lang,
                 "opt-advisory-steps",
                 &steps,
-                match lang {
-                    Language::En => "Advisory steps copied",
-                    Language::Vi => "Đã sao chép các bước hướng dẫn",
-                },
+                tr(lang, "gui.detail.advisory_steps_copied"),
                 dispatch,
             ));
             content = content.child(adv_col);
@@ -1955,10 +1778,7 @@ fn render_optimize_inspector<S: GuiHost>(
                 lang,
                 "opt-command-box",
                 &cmd_str,
-                match lang {
-                    Language::En => "Optimization command copied",
-                    Language::Vi => "Đã sao chép lệnh tối ưu",
-                },
+                tr(lang, "gui.detail.optimization_command_copied"),
                 dispatch,
             ));
             let is_btrfs_meta = opt.id == "opt.storage.btrfs_metadata_balance"
@@ -1976,44 +1796,28 @@ fn render_optimize_inspector<S: GuiHost>(
                 let (callout_id, title, explain_key, (fg, bg, border)) = if is_btrfs_meta {
                     (
                         "opt-btrfs-balance-explain",
-                        match lang {
-                            Language::En => "Safe Light Btrfs Metadata Balance (-musage=50)",
-                            Language::Vi => "Cân bằng nhẹ Metadata Btrfs (-musage=50)",
-                        },
+                        tr(lang, "gui.detail.safe_light_btrfs_metadata_balance"),
                         "opt.btrfs_metadata_balance.explain",
                         (k.c.warning.fg, k.c.warning.bg, k.c.warning.border),
                     )
                 } else if is_btrfs_health {
                     (
                         "opt-btrfs-health-explain",
-                        match lang {
-                            Language::En => {
-                                "Heavy I/O: Filtered Btrfs Balance (-dusage=50 -musage=50)"
-                            }
-                            Language::Vi => {
-                                "I/O nặng: Cân bằng Btrfs có lọc (-dusage=50 -musage=50)"
-                            }
-                        },
+                        tr(lang, "gui.detail.heavy_i_o_filtered_btrfs"),
                         "opt.btrfs_health.explain",
                         (k.c.warning.fg, k.c.warning.bg, k.c.warning.border),
                     )
                 } else if is_btrfs_resize {
                     (
                         "opt-btrfs-resize-explain",
-                        match lang {
-                            Language::En => "Online Btrfs Resize Max (+ Optional Post-Resize TRIM)",
-                            Language::Vi => "Mở rộng Btrfs tối đa trực tuyến (+ TRIM sau mở rộng)",
-                        },
+                        tr(lang, "gui.detail.online_btrfs_resize_max_optional"),
                         "opt.btrfs_resize_max.explain",
                         (k.c.info.fg, k.c.info.bg, k.c.info.border),
                     )
                 } else {
                     (
                         "opt-paccache-explain",
-                        match lang {
-                            Language::En => "Safe Pacman Cache Pruning",
-                            Language::Vi => "Dọn bộ đệm Pacman an toàn",
-                        },
+                        tr(lang, "gui.detail.safe_pacman_cache_pruning"),
                         "opt.paccache.explain",
                         (k.c.info.fg, k.c.info.bg, k.c.info.border),
                     )
@@ -2155,10 +1959,8 @@ fn dev_clean_method_desc(item: &CleanItem, lang: Language) -> String {
         CleanMethod::SqliteVacuum => "SQLite VACUUM".to_string(),
         CleanMethod::SqliteDomainPrune { .. } => "SQLite Domain Prune".to_string(),
         CleanMethod::CloudDehydrate => "Cloud Dehydrate".to_string(),
-        CleanMethod::FileDelete => match lang {
-            Language::En => "Move to Trash / Delete".to_string(),
-            Language::Vi => "Chuyển vào Thùng rác / Xóa".to_string(),
-        },
+        CleanMethod::NativeRecycleBin => "Native Recycle Bin".to_string(),
+        CleanMethod::FileDelete => tr(lang, "gui.detail.move_to_trash_delete").to_string(),
     }
 }
 
@@ -2429,10 +2231,7 @@ fn render_dev_caches_inspector<S: GuiHost>(
                                     Button::new(if selected {
                                         tr(lang, "gui.cleaner.clear_sel")
                                     } else {
-                                        match lang {
-                                            Language::En => "Select",
-                                            Language::Vi => "Chọn",
-                                        }
+                                        tr_pick(lang, "Select", "Chọn")
                                     })
                                     .variant(ButtonVariant::Outline)
                                     .control_size(ControlSize::Small)
@@ -2554,18 +2353,21 @@ fn render_dev_caches_inspector<S: GuiHost>(
                         ))
                         .child(kv_row(
                             theme,
-                            "Objects / Packs",
-                            format!(
-                                "{} / {} ({} packs)",
-                                format_bytes(repo.objects_bytes),
-                                format_bytes(repo.pack_bytes),
-                                repo.pack_count
+                            tr(lang, "git_hygiene.repo.objects_packs"),
+                            tr_fmt(
+                                lang,
+                                "git_hygiene.repo.objects_packs_val",
+                                &[
+                                    ("objects", &format_bytes(repo.objects_bytes)),
+                                    ("packs", &format_bytes(repo.pack_bytes)),
+                                    ("count", &repo.pack_count.to_string()),
+                                ],
                             ),
                             true,
                         ))
                         .child(kv_row(
                             theme,
-                            "Loose / Garbage",
+                            tr(lang, "git_hygiene.repo.loose_garbage"),
                             format!(
                                 "{} / {}",
                                 repo.loose_objects_estimate,
@@ -2583,13 +2385,15 @@ fn render_dev_caches_inspector<S: GuiHost>(
                     }
                     insp = insp.child(kv_row(
                         theme,
-                        "Commit-Graph",
-                        if repo.has_commit_graph {
-                            "Present"
-                        } else {
-                            "Missing"
-                        }
-                        .to_string(),
+                        tr(lang, "git_hygiene.repo.commit_graph"),
+                        tr(
+                            lang,
+                            if repo.has_commit_graph {
+                                "git_hygiene.repo.present"
+                            } else {
+                                "git_hygiene.repo.missing"
+                            },
+                        ),
                         false,
                     ));
                     if !repo.recommendations.is_empty() {
@@ -2779,9 +2583,8 @@ fn render_dev_caches_inspector<S: GuiHost>(
                                         )
                                         .child(status_pill(
                                             theme,
-                                            wt.branch.as_deref().unwrap_or(match lang {
-                                                Language::En => "detached HEAD",
-                                                Language::Vi => "HEAD tách rời",
+                                            wt.branch.as_deref().unwrap_or_else(|| {
+                                                tr(lang, "gui.detail.detached_head")
                                             }),
                                             eco_color,
                                             k.c.layer_02,
@@ -2804,10 +2607,15 @@ fn render_dev_caches_inspector<S: GuiHost>(
                     if wt.dirty_count > 0 || wt.untracked_count > 0 || wt.ahead_count > 0 {
                         insp = insp.child(kv_row(
                             theme,
-                            "Git Status",
-                            format!(
-                                "dirty {} · untracked {} · ahead {}",
-                                wt.dirty_count, wt.untracked_count, wt.ahead_count
+                            tr(lang, "git_hygiene.wt.git_status"),
+                            tr_fmt(
+                                lang,
+                                "git_hygiene.wt.git_status_val",
+                                &[
+                                    ("dirty", &wt.dirty_count.to_string()),
+                                    ("untracked", &wt.untracked_count.to_string()),
+                                    ("ahead", &wt.ahead_count.to_string()),
+                                ],
                             ),
                             true,
                         ));
@@ -2815,10 +2623,24 @@ fn render_dev_caches_inspector<S: GuiHost>(
                     if wt.has_active_lock || !wt.active_git_pids.is_empty() {
                         insp = insp.child(kv_row(
                             theme,
-                            "Lock / Active Git",
-                            format!(
-                                "lock: {} · pids: {:?}",
-                                wt.has_active_lock, wt.active_git_pids
+                            tr(lang, "git_hygiene.wt.lock_active"),
+                            tr_fmt(
+                                lang,
+                                "git_hygiene.wt.lock_active_val",
+                                &[
+                                    (
+                                        "locked",
+                                        tr(
+                                            lang,
+                                            if wt.has_active_lock {
+                                                "doctor.yes"
+                                            } else {
+                                                "doctor.no"
+                                            },
+                                        ),
+                                    ),
+                                    ("pids", &format!("{:?}", wt.active_git_pids)),
+                                ],
                             ),
                             true,
                         ));
@@ -2956,7 +2778,7 @@ fn render_dev_caches_inspector<S: GuiHost>(
                     ))
                     .child(kv_row(
                         theme,
-                        "Toolchains",
+                        tr(lang, "dev_infra.toolchains"),
                         format_bytes(infra.toolchains.total_dedup_bytes),
                         true,
                     ))
@@ -3085,10 +2907,7 @@ fn render_dev_caches_inspector<S: GuiHost>(
         ))
         .child(kv_row(
             theme,
-            match lang {
-                Language::En => "Files",
-                Language::Vi => "Số tệp",
-            },
+            tr(lang, "cleaner.files"),
             item.file_count.to_string(),
             true,
         ))
@@ -3106,10 +2925,7 @@ fn render_dev_caches_inspector<S: GuiHost>(
         ))
         .child(kv_row(
             theme,
-            match lang {
-                Language::En => "Category",
-                Language::Vi => "Danh mục",
-            },
+            tr(lang, "cleaner.category"),
             format_cleaner_category(item.category),
             false,
         ))
@@ -3129,10 +2945,11 @@ fn render_dev_caches_inspector<S: GuiHost>(
             .join(", ");
         out = out.child(status_pill(
             theme,
-            match lang {
-                Language::En => format!("Locked by active PID(s): {pids}"),
-                Language::Vi => format!("Đang bị khóa bởi PID: {pids}"),
-            },
+            tr_fmt(
+                lang,
+                "gui.detail.locked_by_active_pid_s",
+                &[("pids", &pids)],
+            ),
             k.c.warning.fg,
             k.c.warning.bg,
             k.c.warning.border,
@@ -3150,10 +2967,7 @@ fn render_dev_caches_inspector<S: GuiHost>(
             lang,
             "dev-inspector-cli-cmd",
             &cmd,
-            match lang {
-                Language::En => "Command copied",
-                Language::Vi => "Đã sao chép lệnh",
-            },
+            tr(lang, "gui.detail.command_copied"),
             dispatch,
         ));
     }
@@ -3162,10 +2976,7 @@ fn render_dev_caches_inspector<S: GuiHost>(
         out = out
             .child(kv_row(
                 theme,
-                match lang {
-                    Language::En => "Elevation",
-                    Language::Vi => "Nâng quyền",
-                },
+                tr(lang, "gui.detail.elevation"),
                 &plan.description,
                 false,
             ))
@@ -3174,10 +2985,7 @@ fn render_dev_caches_inspector<S: GuiHost>(
                 lang,
                 "dev-inspector-elev-cmd",
                 &format_elevation_plan_command(plan),
-                match lang {
-                    Language::En => "Elevated command copied",
-                    Language::Vi => "Đã sao chép lệnh nâng quyền",
-                },
+                tr(lang, "gui.detail.elevated_command_copied"),
                 dispatch,
             ));
     }
@@ -3204,10 +3012,7 @@ fn render_dev_caches_inspector<S: GuiHost>(
                 Button::new(if selected {
                     tr(lang, "gui.cleaner.clear_sel")
                 } else {
-                    match lang {
-                        Language::En => "Select",
-                        Language::Vi => "Chọn",
-                    }
+                    tr_pick(lang, "Select", "Chọn")
                 })
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
@@ -3291,6 +3096,10 @@ fn resolve_recovery_target(state: &GuiState) -> Option<RecoveryInspectorTarget> 
             .focused_candidate_id
             .or_else(|| rec.candidates.first().map(|c| c.id))
             .map(RecoveryInspectorTarget::DeepScanCandidate),
+        RecoverySubTab::QuarantineVault => state
+            .quarantine_entries
+            .first()
+            .map(|q| RecoveryInspectorTarget::QuarantineEntry(q.id.clone())),
     }
 }
 
@@ -3451,44 +3260,32 @@ fn render_recovery_inspector<S: GuiHost>(
                     )
                     .child(kv_row(
                         theme,
-                        match lang {
-                            Language::En => "Kind",
-                            Language::Vi => "Loại",
-                        },
+                        tr(lang, "gui.detail.kind"),
                         &cand.kind,
                         false,
                     ))
                     .child(kv_row(
                         theme,
-                        match lang {
-                            Language::En => "Size",
-                            Language::Vi => "Kích thước",
-                        },
+                        tr(lang, "cleaner.size"),
                         format_bytes(cand.size_bytes),
                         true,
                     ))
                     .child(kv_row(
                         theme,
-                        match lang {
-                            Language::En => "Offset / Extents",
-                            Language::Vi => "Vị trí / Phân đoạn",
-                        },
-                        match lang {
-                            Language::En => {
-                                format!("0x{:x} ({} extent(s))", cand.offset, cand.extents.len())
-                            }
-                            Language::Vi => {
-                                format!("0x{:x} ({} phân đoạn)", cand.offset, cand.extents.len())
-                            }
-                        },
+                        tr(lang, "gui.detail.offset_extents"),
+                        tr_args(
+                            lang,
+                            "gui.detail.0x_extent_s",
+                            &[
+                                &format!("{:x}", cand.offset),
+                                &cand.extents.len().to_string(),
+                            ],
+                        ),
                         true,
                     ))
                     .child(kv_row(
                         theme,
-                        match lang {
-                            Language::En => "Virtual Path",
-                            Language::Vi => "Đường dẫn ảo",
-                        },
+                        tr(lang, "gui.detail.virtual_path"),
                         cand.virtual_path.as_deref().unwrap_or("—"),
                         true,
                     ));
@@ -3559,14 +3356,14 @@ fn render_recovery_inspector<S: GuiHost>(
                             );
                         }
                         PreviewKind::Unsupported => {
-                            prev_box = prev_box.child(
-                                text(prev.note.as_deref().unwrap_or(match lang {
-                                    Language::En => "Preview unavailable.",
-                                    Language::Vi => "Không có bản xem trước.",
-                                }))
-                                .font(k.ty.small)
-                                .color(k.c.text_muted),
-                            );
+                            prev_box =
+                                prev_box.child(
+                                    text(prev.note.as_deref().unwrap_or_else(|| {
+                                        tr(lang, "gui.detail.preview_unavailable")
+                                    }))
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted),
+                                );
                         }
                     }
                     out = out.child(prev_box);
@@ -3682,10 +3479,7 @@ fn render_recovery_inspector<S: GuiHost>(
                     )
                     .child(kv_row(
                         theme,
-                        match lang {
-                            Language::En => "Original Path",
-                            Language::Vi => "Đường dẫn gốc",
-                        },
+                        tr(lang, "recovery.trash.col.original_path"),
                         item.original_path
                             .as_ref()
                             .map(|p| p.display().to_string())
@@ -3694,28 +3488,19 @@ fn render_recovery_inspector<S: GuiHost>(
                     ))
                     .child(kv_row(
                         theme,
-                        match lang {
-                            Language::En => "Trash Path",
-                            Language::Vi => "Đường dẫn thùng rác",
-                        },
+                        tr(lang, "gui.detail.trash_path"),
                         trash_path.display().to_string(),
                         true,
                     ))
                     .child(kv_row(
                         theme,
-                        match lang {
-                            Language::En => "Size",
-                            Language::Vi => "Kích thước",
-                        },
+                        tr(lang, "cleaner.size"),
                         format_bytes(item.size_bytes),
                         true,
                     ))
                     .child(kv_row(
                         theme,
-                        match lang {
-                            Language::En => "Deleted",
-                            Language::Vi => "Đã xóa",
-                        },
+                        tr(lang, "gui.disk.outcome.deleted"),
                         deleted_str,
                         true,
                     ))
@@ -3833,38 +3618,26 @@ fn render_recovery_inspector<S: GuiHost>(
                     )
                     .child(kv_row(
                         theme,
-                        match lang {
-                            Language::En => "Original Path",
-                            Language::Vi => "Đường dẫn gốc",
-                        },
+                        tr(lang, "recovery.trash.col.original_path"),
                         &entry.original_path,
                         true,
                     ))
                     .child(kv_row(
                         theme,
-                        match lang {
-                            Language::En => "Vault Path",
-                            Language::Vi => "Đường dẫn kho an toàn",
-                        },
+                        tr(lang, "gui.detail.vault_path"),
                         &entry.vault_path,
                         true,
                     ))
                     .child(kv_row(
                         theme,
-                        match lang {
-                            Language::En => "Size",
-                            Language::Vi => "Kích thước",
-                        },
+                        tr(lang, "cleaner.size"),
                         format_bytes(entry.size_bytes),
                         true,
                     ))
                     .child(kv_row(theme, "BLAKE3", short_hash, true))
                     .child(kv_row(
                         theme,
-                        match lang {
-                            Language::En => "Protected",
-                            Language::Vi => "Đã bảo vệ",
-                        },
+                        tr(lang, "privacy_domains.protected"),
                         entry.created_at.format("%Y-%m-%d %H:%M UTC").to_string(),
                         true,
                     ))
@@ -3942,44 +3715,30 @@ fn render_recovery_inspector<S: GuiHost>(
                     )
                     .child(status_pill(
                         theme,
-                        match lang {
-                            Language::En => format!(
-                                "{} • Read-Only Snapshot",
-                                format_snapshot_provider(snap.provider)
-                            ),
-                            Language::Vi => format!(
-                                "{} • Snapshot chỉ đọc",
-                                format_snapshot_provider(snap.provider)
-                            ),
-                        },
+                        tr_args(
+                            lang,
+                            "gui.detail.read_only_snapshot",
+                            &[format_snapshot_provider(snap.provider)],
+                        ),
                         k.c.info.fg,
                         k.c.info.bg,
                         k.c.info.border,
                     ))
                     .child(kv_row(
                         theme,
-                        match lang {
-                            Language::En => "Volume",
-                            Language::Vi => "Ổ đĩa",
-                        },
+                        tr(lang, "gui.detail.volume"),
                         &snap.volume,
                         false,
                     ))
                     .child(kv_row(
                         theme,
-                        match lang {
-                            Language::En => "Root",
-                            Language::Vi => "Gốc",
-                        },
+                        tr(lang, "gui.detail.root"),
                         root_path.display().to_string(),
                         true,
                     ))
                     .child(kv_row(
                         theme,
-                        match lang {
-                            Language::En => "Created",
-                            Language::Vi => "Ngày tạo",
-                        },
+                        tr(lang, "gui.detail.created"),
                         created_str,
                         true,
                     ))
@@ -4040,6 +3799,34 @@ fn render_recovery_inspector<S: GuiHost>(
                                     .key("recovery-inspector-copy-btn"),
                             ),
                     );
+            }
+        }
+        RecoveryInspectorTarget::QuarantineEntry(id) => {
+            if let Some(entry) = state.quarantine_entries.iter().find(|q| q.id == id) {
+                return col()
+                    .key("recovery-inspector-quarantine")
+                    .w_full()
+                    .gap(8.0)
+                    .child(kv_row(theme, "ID", &entry.id, true))
+                    .child(kv_row(
+                        theme,
+                        tr(lang, "cleaner.path"),
+                        &entry.original_path,
+                        true,
+                    ))
+                    .child(kv_row(
+                        theme,
+                        tr(lang, "quarantine.rule_label"),
+                        &entry.rule_id,
+                        false,
+                    ))
+                    .child(kv_row(theme, "BLAKE3", &entry.blake3_hex, true))
+                    .child(kv_row(
+                        theme,
+                        tr(lang, "quarantine.aead_badge"),
+                        &entry.cipher_suite,
+                        true,
+                    ));
             }
         }
     }

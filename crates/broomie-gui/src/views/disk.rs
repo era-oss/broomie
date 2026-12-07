@@ -10,40 +10,51 @@
 //!    and Disk Snapshots (with optional Custom Snapshot Label & 2-Snapshot Pair Diff selector).
 
 use std::borrow::Cow;
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use broomie_core::analyzer::{DedupeAction, DiskColorMode, FileVisualCategory, LargeFileEntry};
+use broomie_core::analyzer::{
+    DedupeAction, DiskColorMode, DiskSizeBasis, FileVisualCategory, MediaDiffBadge,
+    NodeProvenanceFlags, SmartSelectStrategy, compute_media_diff_badges,
+};
 use broomie_core::storage::DiskSnapshotSummary;
 use broomie_core::{
     CleanItemOutcome, DeletionMode, HiddenSpaceInsightGuidance, Language,
     classify_hidden_space_insight,
 };
-use broomie_i18n::tr;
-use rune::{Align, Cx, El, ScrollSpec, Tx, col, el, row, spacer, text};
+use broomie_i18n::{tr, tr_args, tr_fmt, tr_pick};
+use chrono::Utc;
+use rune::{Align, Cx, El, ScrollSpec, SurfaceFit, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Cell, Checkbox, ControlSize, Progress, RollingText, ScrollBar,
-    SegmentedControl, Switch, Table, TableColumn, TableStyle, Tree, TreeItem, glyphs,
+    SegmentedControl, Switch, Table, TableColumn, TableStyle, TextInput, Tree, TreeItem, glyphs,
 };
 
-use crate::components::charts::{interactive_bar_chart, interactive_treemap_v2};
+use crate::components::charts::{
+    interactive_bar_chart, interactive_sunburst, interactive_treemap_v3, treemap_tile_color,
+};
 use crate::components::inspector::{
     HubTabItem, InteractiveRow, MetricTile, MetricTileSize, StickyActionDock, apply_card_surface,
-    bento_card, copyable_command_box, deletion_mode_bar, empty_state, hub_tabs_bar_with_badges,
-    kv_row, neutral_badge, risk_badge, section_card, status_pill, unified_empty_state,
+    bento_card, copyable_command_box_localized, deletion_mode_bar, empty_state,
+    hub_tabs_bar_with_badges, kv_row, neutral_badge, risk_badge, section_card, status_pill,
+    unified_empty_state,
 };
 use crate::components::skeleton::{skeleton_table_rows, skeleton_treemap};
+use crate::state::disk::media_smart_strategy_i18n_key;
 use crate::state::{
-    AgeThresholdFilter, BasketPathStatus, DiskSubView, DupesMode, FolderPickTarget,
-    GUI_LARGE_FILE_THRESHOLDS_MB, GuiAction, GuiState, format_bytes, format_signed_i128_bytes,
+    AgeThresholdFilter, BasketPathStatus, DiskSortBy, DiskSubView, DiskUiLocalState, DupesMode,
+    FilePickTarget, FolderPickTarget, GUI_LARGE_FILE_THRESHOLDS_MB, GUI_LIST_PAGE_SIZE, GuiAction,
+    GuiListKind, GuiState, RmaExportFormat, SpaceLensViewMode, format_bytes,
+    format_signed_i128_bytes,
 };
 use crate::theme::BroomieTheme;
+use crate::views::{pagination_bar, pagination_bar_with_page_size};
 use crate::widgets::GuiHost;
 
 const HAMMING_PRESETS: [u32; 5] = [0, 4, 6, 10, 16];
 
+#[cfg(test)]
 const MIB: u64 = 1024 * 1024;
+#[cfg(test)]
 const GIB: u64 = 1024 * MIB;
 
 fn localized_deletion_mode(lang: Language, mode: DeletionMode) -> &'static str {
@@ -56,107 +67,32 @@ fn localized_deletion_mode(lang: Language, mode: DeletionMode) -> &'static str {
 }
 
 fn localized_outcome_label(lang: Language, outcome: &str) -> Cow<'_, str> {
-    if lang == Language::En {
-        return Cow::Borrowed(outcome);
-    }
     if outcome.eq_ignore_ascii_case("failed") {
-        Cow::Borrowed("Thất bại")
+        Cow::Borrowed(tr(lang, "gui.disk.outcome.failed"))
     } else if outcome.eq_ignore_ascii_case("skipped")
         || outcome.eq_ignore_ascii_case("alreadydataless")
     {
-        Cow::Borrowed("Đã bỏ qua")
+        Cow::Borrowed(tr(lang, "gui.disk.outcome.skipped"))
     } else if outcome.eq_ignore_ascii_case("dryrun") {
-        Cow::Borrowed("Chạy thử")
+        Cow::Borrowed(tr(lang, "gui.disk.outcome.dry_run"))
     } else if outcome.eq_ignore_ascii_case("trashed") {
-        Cow::Borrowed("Đã chuyển thùng rác")
+        Cow::Borrowed(tr(lang, "gui.disk.outcome.trashed"))
     } else if outcome.eq_ignore_ascii_case("deleted") {
-        Cow::Borrowed("Đã xóa")
+        Cow::Borrowed(tr(lang, "gui.disk.outcome.deleted"))
     } else {
         Cow::Borrowed(outcome)
     }
 }
 
-#[derive(Default, Clone)]
-struct DiskUiLocalState {
-    large_hist_hover: Option<usize>,
-    snapshot_label_preset: usize,
-    pair_before_id: Option<String>,
-    pair_after_id: Option<String>, // None = Live (current disk)
-    last_disk_root: PathBuf,
-    last_snapshot_ids: Vec<String>,
-    last_large_count: usize,
-}
-
-thread_local! {
-    static DISK_LOCAL: RefCell<HashMap<usize, DiskUiLocalState>> = RefCell::new(HashMap::new());
-}
-
-fn disk_local_key(state: &GuiState) -> usize {
-    std::ptr::from_ref(state) as usize
-}
-
 fn sync_disk_local(state: &GuiState) -> DiskUiLocalState {
-    let key = disk_local_key(state);
     let cur_ids: Vec<String> = state.disk_snapshots.iter().map(|s| s.id.clone()).collect();
-    DISK_LOCAL.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if map.len() > 32 && !map.contains_key(&key) {
-            map.clear();
-        }
-        let entry = map.entry(key).or_default();
-        if entry.last_disk_root != state.disk_root {
-            entry.large_hist_hover = None;
-            entry.pair_before_id = None;
-            entry.pair_after_id = None;
-            entry.snapshot_label_preset = 0;
-            entry.last_disk_root = state.disk_root.clone();
-        }
-        if entry.last_large_count != state.large_files.len() {
-            entry.large_hist_hover = None;
-            entry.last_large_count = state.large_files.len();
-        }
-        if entry.last_snapshot_ids != cur_ids {
-            let had_any_overlap = !entry.last_snapshot_ids.is_empty()
-                && entry
-                    .last_snapshot_ids
-                    .iter()
-                    .any(|old| cur_ids.contains(old));
-            if !had_any_overlap && !entry.last_snapshot_ids.is_empty() {
-                entry.pair_before_id = None;
-                entry.pair_after_id = None;
-                entry.snapshot_label_preset = 0;
-            } else {
-                if entry
-                    .pair_before_id
-                    .as_ref()
-                    .is_some_and(|id| !cur_ids.contains(id))
-                {
-                    entry.pair_before_id = None;
-                }
-                if entry
-                    .pair_after_id
-                    .as_ref()
-                    .is_some_and(|id| !cur_ids.contains(id))
-                {
-                    entry.pair_after_id = None;
-                }
-            }
-            entry.last_snapshot_ids = cur_ids;
-        }
-        entry.clone()
-    })
+    state
+        .ephemeral
+        .sync_disk_local(&state.disk_root, state.large_files.len(), cur_ids)
 }
 
 fn update_disk_local(state: &GuiState, f: impl FnOnce(&mut DiskUiLocalState)) {
-    let key = disk_local_key(state);
-    DISK_LOCAL.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if map.len() > 32 && !map.contains_key(&key) {
-            map.clear();
-        }
-        let entry = map.entry(key).or_default();
-        f(entry);
-    });
+    state.ephemeral.update_disk_local(f);
 }
 
 const SNAPSHOT_LABEL_PRESETS: [(Option<&str>, &str, &str); 5] = [
@@ -167,6 +103,7 @@ const SNAPSHOT_LABEL_PRESETS: [(Option<&str>, &str, &str); 5] = [
     (Some("Before Upgrade"), "Before Upgrade", "Trước nâng cấp"),
 ];
 
+#[cfg(test)]
 fn large_size_bucket_for_bytes(bytes: u64) -> usize {
     if bytes >= 5 * GIB {
         4
@@ -227,41 +164,11 @@ fn large_file_category_badge(theme: &BroomieTheme, lang: Language, path: &Path) 
     let k = &theme.kit;
     let cat = classify_large_file_category(path);
     let (label, fg) = match cat {
-        LargeFileCategory::Video => (
-            match lang {
-                Language::En => "Video",
-                Language::Vi => "Video",
-            },
-            theme.chart_palette[0],
-        ),
-        LargeFileCategory::DiskImage => (
-            match lang {
-                Language::En => "Disk Image",
-                Language::Vi => "Ảnh đĩa/ISO",
-            },
-            k.c.warning.fg,
-        ),
-        LargeFileCategory::Archive => (
-            match lang {
-                Language::En => "Archive",
-                Language::Vi => "File nén",
-            },
-            k.c.info.fg,
-        ),
-        LargeFileCategory::ModelData => (
-            match lang {
-                Language::En => "Model/Data",
-                Language::Vi => "Mô hình/Dữ liệu",
-            },
-            theme.chart_palette[3],
-        ),
-        LargeFileCategory::Other => (
-            match lang {
-                Language::En => "File",
-                Language::Vi => "Tệp",
-            },
-            k.c.text_muted,
-        ),
+        LargeFileCategory::Video => (tr(lang, "gui.disk.video"), theme.chart_palette[0]),
+        LargeFileCategory::DiskImage => (tr(lang, "gui.disk.disk_image"), k.c.warning.fg),
+        LargeFileCategory::Archive => (tr(lang, "gui.disk.archive"), k.c.info.fg),
+        LargeFileCategory::ModelData => (tr(lang, "gui.disk.model_data"), theme.chart_palette[3]),
+        LargeFileCategory::Other => (tr_pick(lang, "File", "Tệp"), k.c.text_muted),
     };
     let bg = if theme.is_high_contrast() {
         k.c.bg_deep
@@ -274,16 +181,6 @@ fn large_file_category_badge(theme: &BroomieTheme, lang: Language, path: &Path) 
         fg.alpha(0.36)
     };
     status_pill(theme, label, fg, bg, border)
-}
-
-fn filtered_large_files_with_bucket(state: &GuiState) -> Vec<&LargeFileEntry> {
-    let base = state.filtered_large_files();
-    let Some(bucket) = state.large_files_size_bucket else {
-        return base;
-    };
-    base.into_iter()
-        .filter(|e| large_size_bucket_for_bytes(e.size_bytes) == bucket)
-        .collect()
 }
 
 pub fn render<S: GuiHost>(
@@ -426,6 +323,763 @@ pub fn render<S: GuiHost>(
         .child(body)
 }
 
+fn render_provenance_badges(
+    theme: &BroomieTheme,
+    lang: Language,
+    flags: NodeProvenanceFlags,
+) -> Vec<El> {
+    let k = &theme.kit;
+    let mut badges = Vec::new();
+    let specs = [
+        (
+            NodeProvenanceFlags::PERMISSION_DENIED,
+            "[Denied]",
+            "space_lens.prov_denied_tip",
+            k.c.danger,
+        ),
+        (
+            NodeProvenanceFlags::FIRMLINK_TWIN,
+            "[Firmlink]",
+            "space_lens.prov_firmlink_tip",
+            k.c.info,
+        ),
+        (
+            NodeProvenanceFlags::SKIPPED_MOUNT,
+            "[Mount]",
+            "space_lens.prov_mount_tip",
+            k.c.info,
+        ),
+        (
+            NodeProvenanceFlags::SPARSE_FILE,
+            "[Sparse]",
+            "space_lens.prov_sparse_tip",
+            k.c.warning,
+        ),
+        (
+            NodeProvenanceFlags::APFS_CLONE,
+            "[Clone]",
+            "space_lens.prov_clone_tip",
+            k.c.info,
+        ),
+        (
+            NodeProvenanceFlags::HARDLINK_DUPLICATE,
+            "[Hardlink]",
+            "space_lens.prov_hardlink_tip",
+            k.c.warning,
+        ),
+        (
+            NodeProvenanceFlags::REFLINK_RECLAIMABLE,
+            "[Reflink]",
+            "worktree.reflink_tip",
+            k.c.success,
+        ),
+    ];
+    for (bit, short_lbl, tip_key, role) in specs {
+        if flags.contains(bit) {
+            let tip = tr(lang, tip_key);
+            badges.push(
+                status_pill(theme, short_lbl, role.fg, role.bg, role.border)
+                    .label(format!("{short_lbl}: {tip}")),
+            );
+        }
+    }
+    badges
+}
+
+fn render_space_lens_top_strip<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    wide_split: bool,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+
+    let view_labels: Vec<&str> = SpaceLensViewMode::ALL
+        .iter()
+        .map(|m| tr(lang, m.i18n_key()))
+        .collect();
+    let view_idx = SpaceLensViewMode::ALL
+        .iter()
+        .position(|&m| m == state.disk_view_mode);
+    let view_switcher = SegmentedControl::new(&view_labels, view_idx)
+        .fit()
+        .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
+            if let Some(&mode) = SpaceLensViewMode::ALL.get(idx) {
+                dispatch(s, tx, GuiAction::SetSpaceLensViewMode(mode));
+            }
+        })
+        .build(k)
+        .key("disk-view-mode-switcher");
+
+    let basis_labels = [
+        tr(lang, "space_lens.basis_allocated"),
+        tr(lang, "space_lens.basis_apparent"),
+    ];
+    let basis_idx = Some(match state.disk_size_basis {
+        DiskSizeBasis::Allocated => 0,
+        DiskSizeBasis::Apparent => 1,
+    });
+    let basis_toggle = SegmentedControl::new(&basis_labels, basis_idx)
+        .fit()
+        .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
+            let next = if idx == 1 {
+                DiskSizeBasis::Apparent
+            } else {
+                DiskSizeBasis::Allocated
+            };
+            dispatch(s, tx, GuiAction::SetDiskSizeBasis(next));
+        })
+        .build(k)
+        .key("disk-size-basis-toggle");
+
+    let wide_tree_btn = Button::new(tr(lang, "space_lens.toggle_tree"))
+        .variant(if state.disk_show_wide_tree {
+            ButtonVariant::Submit
+        } else {
+            ButtonVariant::Outline
+        })
+        .control_size(ControlSize::Mini)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ToggleDiskWideTree);
+        })
+        .build(k)
+        .key("disk-wide-tree-toggle");
+
+    let mut top_bar = row()
+        .key("disk-v3-controls-bar")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(view_switcher)
+        .child(basis_toggle);
+
+    if wide_split {
+        top_bar = top_bar.child(wide_tree_btn);
+    }
+
+    if let Some(bd) = &state.volume_space_breakdown
+        && bd
+            .reconciliation
+            .as_ref()
+            .is_some_and(|r| r.has_significant_discrepancy)
+    {
+        top_bar = top_bar.child(
+            Button::new(tr(lang, "space_lens.discrepancy_badge"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetDiskSubView(DiskSubView::Insights));
+                })
+                .build(k)
+                .key("disk-discrepancy-badge"),
+        );
+    }
+
+    let mut strip = col().w_full().min_w(0.0).gap(6.0).child(top_bar);
+
+    // Mounted Volume Quick-Switcher (with capacity bars & read-only/.dmg toggle)
+    if !state.mounted_volumes.is_empty() {
+        let mut vol_row = row()
+            .key("disk-volume-switcher")
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                text(tr(lang, "space_lens.volumes_label"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted),
+            );
+        for (vidx, vol) in state
+            .mounted_volumes
+            .iter()
+            .filter(|v| state.disk_include_readonly_mounts || (!v.is_read_only && !v.is_disk_image))
+            .take(6)
+            .enumerate()
+        {
+            let mp = vol.mount_point.clone();
+            let active_vol = state.disk_root == vol.mount_point;
+            let pct = if vol.total_bytes > 0 {
+                (vol.used_bytes as f32 / vol.total_bytes as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let ro_tag = if vol.is_disk_image {
+                " .dmg"
+            } else if vol.is_read_only {
+                " RO"
+            } else {
+                ""
+            };
+            let label = format!(
+                "{}{} ({}/{})",
+                vol.name,
+                ro_tag,
+                format_bytes(vol.used_bytes),
+                format_bytes(vol.total_bytes)
+            );
+            vol_row = vol_row.child(
+                col()
+                    .key(format!("disk-volume-chip-{vidx}"))
+                    .role("button")
+                    .label(label.clone())
+                    .min_w(130.0)
+                    .max_w(210.0)
+                    .padding(5.0)
+                    .gap(3.0)
+                    .radius(k.radius.xs)
+                    .fill(if active_vol {
+                        k.c.layer_03
+                    } else {
+                        k.c.layer_01
+                    })
+                    .hover_fill(k.c.layer_02)
+                    .border(
+                        1.0,
+                        if active_vol {
+                            k.c.bg_accent
+                        } else {
+                            k.c.border_muted
+                        },
+                    )
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SelectMountedVolume(mp.clone()));
+                    })
+                    .child(text(label).font(k.ty.small).color(k.c.text_base).truncate())
+                    .child(Progress::new(Some(pct)).build(k)),
+            );
+        }
+        vol_row = vol_row
+            .child(
+                Switch::new(state.disk_include_readonly_mounts)
+                    .label(tr(lang, "space_lens.show_readonly_dmg"))
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleDiskIncludeReadonlyMounts);
+                    })
+                    .build(k)
+                    .key("disk-readonly-mounts-toggle"),
+            )
+            .child(
+                Button::new(tr(lang, "jobs.refresh"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Mini)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::RefreshMountedVolumes);
+                    })
+                    .build(k)
+                    .key("disk-volumes-refresh-btn"),
+            );
+        strip = strip.child(vol_row);
+    }
+
+    // Bounded LRU session cache bar ("Scanned HH:MM", max 4 roots)
+    if state.disk_session_cache.len() > 1 {
+        let mut cache_row = row()
+            .key("disk-session-cache-bar")
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                text(tr(lang, "space_lens.recent_scans"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted),
+            );
+        for (cidx, entry) in state.disk_session_cache.iter().enumerate() {
+            let root = entry.root.clone();
+            let is_cur = state.disk_root == entry.root;
+            let scanned_lbl = tr_fmt(
+                lang,
+                "space_lens.scanned_at_hhmm",
+                &[("name", &entry.tree.name), ("time", &entry.scanned_hh_mm)],
+            );
+            cache_row = cache_row.child(
+                Button::new(scanned_lbl)
+                    .variant(if is_cur {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Mini)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SwitchDiskSessionCache(root.clone()));
+                    })
+                    .build(k)
+                    .key(format!("disk-session-cache-item-{cidx}")),
+            );
+        }
+        strip = strip.child(cache_row);
+    }
+
+    // Non-blocking Rescan Strip (keep old tree interactive underneath!)
+    if state.disk_rescanning && state.disk_tree.is_some() {
+        strip = strip.child(
+            row()
+                .key("disk-rescan-strip")
+                .role("status")
+                .w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .fill(k.c.info.bg)
+                .border(1.0, k.c.info.border)
+                .child(
+                    text(tr(lang, "space_lens.rescanning_non_blocking"))
+                        .font(k.ty.small_medium)
+                        .color(k.c.info.fg)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(Progress::new(None).build(k).w(120.0)),
+        );
+    }
+
+    // In-View Full Disk Access / Unreadable Paths Banner + Drawer
+    if let Some(extras) = &state.disk_tree_extras
+        && extras.permission_denied_count > 0
+    {
+        let denied_cnt = extras.permission_denied_count.to_string();
+        let banner = row()
+            .key("disk-fda-banner")
+            .role("status")
+            .w_full()
+            .min_w(0.0)
+            .padding(8.0)
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .radius(k.radius.sm)
+            .fill(k.c.warning.bg)
+            .border(1.0, k.c.warning.border)
+            .child(
+                text(tr_fmt(
+                    lang,
+                    "space_lens.fda_unreadable_banner",
+                    &[("count", &denied_cnt)],
+                ))
+                .font(k.ty.small_medium)
+                .color(k.c.warning.fg)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+            )
+            .child(
+                Button::new(tr(lang, "space_lens.open_privacy_settings"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Mini)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::OpenPrivacySettings);
+                    })
+                    .build(k)
+                    .key("disk-fda-privacy-btn"),
+            )
+            .child(
+                Button::new(tr(lang, "space_lens.reveal_app"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Mini)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::RevealAppBundle);
+                    })
+                    .build(k)
+                    .key("disk-fda-reveal-btn"),
+            )
+            .child(
+                Button::new(tr(lang, "space_lens.toggle_unreadable_drawer"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Mini)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleDiskUnreadableDrawer);
+                    })
+                    .build(k)
+                    .key("disk-unreadable-drawer-btn"),
+            );
+        strip = strip.child(banner);
+
+        if state.disk_unreadable_drawer_open && !extras.unreadable_paths.is_empty() {
+            let mut drawer = col()
+                .key("disk-unreadable-drawer")
+                .w_full()
+                .min_w(0.0)
+                .max_h(160.0)
+                .padding(8.0)
+                .gap(3.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_muted)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_bar(k);
+            let (u_start, u_end, u_pager) = pagination_bar_with_page_size(
+                theme,
+                "disk-unreadable",
+                GuiListKind::DiskUnreadablePaths,
+                extras.unreadable_paths.len(),
+                200,
+                state,
+                dispatch,
+            );
+            for (uidx, p) in extras.unreadable_paths[u_start..u_end].iter().enumerate() {
+                drawer = drawer.child(
+                    text(p.display().to_string())
+                        .key(format!("disk-unreadable-path-{uidx}"))
+                        .font(theme.ty_mono_path)
+                        .color(k.c.text_muted)
+                        .truncate(),
+                );
+            }
+            if let Some(pg) = u_pager {
+                drawer = drawer.child(pg);
+            }
+            strip = strip.child(drawer);
+        }
+    }
+
+    strip
+}
+
+fn render_age_mime_and_hooks_strip<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let (age_cells, mime_entries) = state.cached_age_matrix_and_mime();
+
+    let mut age_row = row().w_full().min_w(0.0).gap(4.0).flex_wrap();
+    for (idx, cell) in age_cells.iter().rev().take(18).enumerate() {
+        let ym = (cell.year, cell.month);
+        let active = state.disk_selected_age_ym == Some(ym);
+        let lbl = format!(
+            "{:04}-{:02} ({} • {})",
+            cell.year,
+            cell.month,
+            cell.file_count,
+            format_bytes(cell.bytes)
+        );
+        age_row = age_row.child(
+            Button::new(lbl)
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    let next = if s.gui().disk_selected_age_ym == Some(ym) {
+                        None
+                    } else {
+                        Some(ym)
+                    };
+                    dispatch(s, tx, GuiAction::SetDiskAgeYmFilter(next));
+                })
+                .build(k)
+                .key(format!("disk-age-cell-{idx}")),
+        );
+    }
+
+    let mut mime_col = col().w_full().min_w(0.0).gap(4.0);
+    for (idx, entry) in mime_entries.iter().take(10).enumerate() {
+        let group_name = entry.mime_group.clone();
+        let active = state.disk_selected_mime_group.as_deref() == Some(entry.mime_group.as_str());
+        let label = format!(
+            "{} • {} ({:.1}%)",
+            entry.mime_group,
+            format_bytes(entry.bytes),
+            entry.ratio * 100.0
+        );
+        mime_col = mime_col.child(
+            row()
+                .key(format!("disk-mime-row-{idx}"))
+                .role("button")
+                .label(label.clone())
+                .w_full()
+                .min_w(0.0)
+                .padding(5.0)
+                .gap(8.0)
+                .center_y()
+                .radius(k.radius.xs)
+                .fill(if active { k.c.layer_03 } else { k.c.layer_01 })
+                .hover_fill(k.c.layer_02)
+                .border(
+                    1.0,
+                    if active {
+                        k.c.bg_accent
+                    } else {
+                        k.c.border_muted
+                    },
+                )
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    let next = if s.gui().disk_selected_mime_group.as_deref()
+                        == Some(group_name.as_str())
+                    {
+                        None
+                    } else {
+                        Some(group_name.clone())
+                    };
+                    dispatch(s, tx, GuiAction::SetDiskMimeGroupFilter(next));
+                })
+                .child(
+                    text(label)
+                        .font(k.ty.small)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .truncate(),
+                )
+                .child(
+                    Progress::new(Some(entry.ratio.clamp(0.0, 1.0)))
+                        .build(k)
+                        .w(80.0),
+                ),
+        );
+    }
+
+    let clear_filters_btn = Button::new(tr(lang, "space_lens.clear_filters"))
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Mini)
+        .disabled(
+            state.disk_selected_ext_filter.is_none()
+                && state.disk_selected_age_ym.is_none()
+                && state.disk_selected_mime_group.is_none(),
+        )
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ClearSpaceLensFilters);
+        })
+        .build(k)
+        .key("disk-clear-analytics-filters");
+
+    let analytics_card = bento_card(
+        theme,
+        "disk-age-mime-card",
+        tr(lang, "space_lens.age_mime_title"),
+        None,
+        None,
+        None,
+        vec![clear_filters_btn],
+        col()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .child(
+                text(tr(lang, "space_lens.age_matrix_label"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted),
+            )
+            .child(age_row)
+            .child(
+                text(tr(lang, "space_lens.mime_histogram_label"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted),
+            )
+            .child(mime_col),
+    );
+
+    // Custom Cleanup Action Hook runner pane (%p, %f, %d stdout/stderr)
+    let target_path = state
+        .disk_selected_path
+        .clone()
+        .or_else(|| state.active_disk_node().map(|n| n.path.clone()))
+        .unwrap_or_else(|| state.disk_root.clone());
+
+    let mut hooks_body = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            text(tr(lang, "custom_hook.tokens_hint"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    TextInput::new(&state.widgets.disk_hook_label_edit)
+                        .placeholder(tr(lang, "custom_hook.label_placeholder"))
+                        .width(Some(160.0))
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.disk_hook_label_edit)
+                        .on_change(move |s: &mut S, tx: &mut Tx| {
+                            let val = s.gui().widgets.disk_hook_label_edit.text.clone();
+                            dispatch(s, tx, GuiAction::SetCustomDiskHookLabelDraft(val));
+                        })
+                        .build(k)
+                        .key("disk-hook-label-input"),
+                )
+                .child(
+                    TextInput::new(&state.widgets.disk_hook_template_edit)
+                        .placeholder(tr(lang, "custom_hook.template_placeholder"))
+                        .width(None)
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.disk_hook_template_edit)
+                        .on_change(move |s: &mut S, tx: &mut Tx| {
+                            let val = s.gui().widgets.disk_hook_template_edit.text.clone();
+                            dispatch(s, tx, GuiAction::SetCustomDiskHookTemplateDraft(val));
+                        })
+                        .build(k)
+                        .key("disk-hook-template-input")
+                        .grow(1.0)
+                        .min_w(180.0),
+                )
+                .child(
+                    Button::new(tr(lang, "custom_hook.save_btn"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(state.disk_hook_template_draft.trim().is_empty())
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SaveCustomDiskHook);
+                        })
+                        .build(k)
+                        .key("disk-hook-save-btn"),
+                ),
+        );
+
+    for (hidx, hook) in state.config.custom_disk_hooks.iter().enumerate() {
+        let hid_run = hook.id.clone();
+        let tmpl_run = hook.command_template.clone();
+        let tp = target_path.clone();
+        let hid_del = hook.id.clone();
+        hooks_body = hooks_body.child(
+            row()
+                .key(format!("disk-custom-hook-{hidx}"))
+                .w_full()
+                .min_w(0.0)
+                .padding(6.0)
+                .gap(8.0)
+                .center_y()
+                .radius(k.radius.xs)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_muted)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(&hook.label)
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_base),
+                        )
+                        .child(
+                            text(&hook.command_template)
+                                .font(k.ty.mono)
+                                .color(k.c.text_muted)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    Button::new(tr(lang, "custom_hook.run_btn"))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Mini)
+                        .disabled(
+                            state.disk_hook_running
+                                || state.backend_read_only
+                                || tp.as_os_str().is_empty(),
+                        )
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::RunCustomDiskHook {
+                                    hook_id: hid_run.clone(),
+                                    command_template: tmpl_run.clone(),
+                                    target_path: tp.clone(),
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key(format!("disk-custom-hook-run-{hidx}")),
+                )
+                .child(
+                    Button::new("")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .icon(&glyphs::CLOSE)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::DeleteCustomDiskHook(hid_del.clone()));
+                        })
+                        .build(k)
+                        .key(format!("disk-custom-hook-del-{hidx}")),
+                ),
+        );
+    }
+
+    if let Some(res) = &state.disk_last_hook_result {
+        let mut out_box = col()
+            .key("disk-custom-hook-output")
+            .w_full()
+            .min_w(0.0)
+            .padding(8.0)
+            .gap(4.0)
+            .radius(k.radius.xs)
+            .fill(k.c.layer_02)
+            .border(
+                1.0,
+                if res.exit_code == 0 {
+                    k.c.success.border
+                } else {
+                    k.c.warning.border
+                },
+            )
+            .child(
+                text(format!(
+                    "{} ({}) -> exit {}",
+                    res.hook_id,
+                    res.target_path.display(),
+                    res.exit_code
+                ))
+                .font(k.ty.small_medium)
+                .color(k.c.text_base),
+            );
+        if !res.stdout.is_empty() {
+            out_box = out_box.child(
+                text(format!("stdout: {}", res.stdout))
+                    .font(k.ty.mono)
+                    .color(k.c.text_muted)
+                    .wrap(),
+            );
+        }
+        if !res.stderr.is_empty() {
+            out_box = out_box.child(
+                text(format!("stderr: {}", res.stderr))
+                    .font(k.ty.mono)
+                    .color(k.c.warning.fg)
+                    .wrap(),
+            );
+        }
+        hooks_body = hooks_body.child(out_box);
+    }
+
+    let hooks_card = bento_card(
+        theme,
+        "disk-custom-hooks-card",
+        tr(lang, "custom_hook.title"),
+        None,
+        None,
+        None,
+        vec![],
+        hooks_body,
+    );
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .child(analytics_card)
+        .child(hooks_card)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_space_lens<S: GuiHost>(
     host: &S,
@@ -448,10 +1102,13 @@ fn render_space_lens<S: GuiHost>(
     let treemap_h = if wide_split {
         (win_h * 0.50).clamp(320.0, 480.0).floor()
     } else {
-        (win_h * 0.34).clamp(180.0, 340.0).floor()
+        (win_h * 0.22).clamp(136.0, 280.0).floor()
     };
 
-    let mut out = col().w_full().min_w(0.0).min_h(0.0).gap(12.0);
+    let mut out = col().w_full().min_w(0.0).min_h(0.0).gap(10.0);
+    out = out.child(render_space_lens_top_strip(
+        state, theme, lang, wide_split, dispatch,
+    ));
 
     // Breadcrumbs + `.. Up` + Color mode switcher on one crisp top control strip
     let color_mode_bar = row()
@@ -502,28 +1159,28 @@ fn render_space_lens<S: GuiHost>(
                 .key("disk-color-mode-size"),
         );
 
-    let mut crumbs =
-        row()
-            .key("disk-breadcrumbs")
-            .w_full()
-            .min_w(0.0)
-            .gap(6.0)
-            .flex_wrap()
-            .center_y()
-            .child(
-                Button::new(state.disk_tree.as_ref().map(|t| t.name.as_str()).unwrap_or(
-                    match lang {
-                        Language::En => "Root",
-                        Language::Vi => "Thư mục gốc",
-                    },
-                ))
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::NavigateDiskBreadcrumb(0));
-                })
-                .build(k),
-            );
+    let mut crumbs = row()
+        .key("disk-breadcrumbs")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .center_y()
+        .child(
+            Button::new(
+                state
+                    .disk_tree
+                    .as_ref()
+                    .map(|t| t.name.as_str())
+                    .unwrap_or_else(|| tr_pick(lang, "Root", "Thư mục gốc")),
+            )
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Mini)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::NavigateDiskBreadcrumb(0));
+            })
+            .build(k),
+        );
     for (i, seg) in state.disk_breadcrumb.iter().enumerate() {
         let depth = i + 1;
         crumbs = crumbs
@@ -538,10 +1195,7 @@ fn render_space_lens<S: GuiHost>(
                     .build(k),
             );
     }
-    let up_label = match lang {
-        Language::En => ".. Up",
-        Language::Vi => ".. Lên cấp",
-    };
+    let up_label = tr(lang, "gui.disk.up");
     if !state.disk_breadcrumb.is_empty() {
         let parent_depth = state.disk_breadcrumb.len().saturating_sub(1);
         crumbs = crumbs.child(
@@ -555,11 +1209,151 @@ fn render_space_lens<S: GuiHost>(
                 .key("disk-breadcrumb-up"),
         );
     }
+    crumbs = crumbs.child(spacer()).child(
+        Button::new(tr(lang, "worktree.reflink_overlay"))
+            .variant(if state.disk_reflink_overlay_enabled {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Outline
+            })
+            .control_size(ControlSize::Mini)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleDiskReflinkOverlay);
+            })
+            .build(k)
+            .key("disk-reflink-overlay-btn"),
+    );
     out = out.child(crumbs);
+
+    let reflink_reclaimable_bytes = state
+        .disk_tree_extras
+        .as_ref()
+        .map(|e| e.reflink_reclaimable_bytes)
+        .unwrap_or(0);
+    if state.disk_reflink_overlay_enabled || reflink_reclaimable_bytes > 0 {
+        let dedupe_root = state.active_disk_node().map(|n| n.path.clone());
+        let dry_root = dedupe_root.clone();
+        let banner_body = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(status_pill(
+                theme,
+                tr(lang, "worktree.reflink_badge"),
+                k.c.success.fg,
+                k.c.success.bg,
+                k.c.success.border,
+            ))
+            .child(
+                text(format!(
+                    "{}: {} — {}",
+                    tr(lang, "worktree.reflink_overlay"),
+                    format_bytes(reflink_reclaimable_bytes),
+                    tr(lang, "worktree.dedupe_zero_loss")
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_base)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+            )
+            .child(
+                Button::new(tr(lang, "delete_mode.dry_run"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Mini)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::DryRunDeduplicateWorktreeReflinks {
+                                repo_root: dry_root.clone(),
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key("disk-reflink-dryrun-btn"),
+            )
+            .child(
+                Button::new(tr(lang, "worktree.dedupe_btn"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Mini)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::RequestDeduplicateWorktreeReflinks {
+                                repo_root: dedupe_root.clone(),
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key("disk-reflink-dedupe-btn"),
+            );
+        out = out.child(
+            col()
+                .key("disk-reflink-overlay-banner")
+                .w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .radius(k.radius.sm)
+                .fill(k.c.success.bg)
+                .border(1.0, k.c.success.border)
+                .child(banner_body),
+        );
+    }
 
     let active_node = state.active_disk_node();
     let is_initial_scanning = active_node.is_none() && (state.busy || state.active_slot_count > 0);
-    let rects = state.disk_treemap_rects(treemap_w, treemap_h, 18);
+    let now_utc = Utc::now();
+    let (nested_rects, cached_colors, hovered_meta) = if let Some(active) = active_node {
+        state.treemap_cache.cached_v3_render_data(
+            active,
+            treemap_w,
+            treemap_h,
+            state.disk_size_basis,
+            None,
+            state.disk_color_mode,
+            theme.dark,
+            theme.is_high_contrast(),
+            state.disk_reflink_overlay_enabled,
+            state.treemap_hovered_path.as_deref(),
+            |rects, node_meta_map| {
+                let max_bytes = rects.iter().map(|r| r.size_bytes).max().unwrap_or(1).max(1);
+                rects
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, r)| {
+                        let mtime = node_meta_map.get(&r.path).and_then(|(_, m)| *m);
+                        let mut c = treemap_tile_color(
+                            theme,
+                            r,
+                            idx,
+                            max_bytes,
+                            state.disk_color_mode,
+                            mtime,
+                            now_utc,
+                        );
+                        if state.disk_reflink_overlay_enabled
+                            && state
+                                .disk_tree_extras
+                                .as_ref()
+                                .and_then(|e| e.provenance_by_path.get(&r.path))
+                                .is_some_and(|f| {
+                                    f.contains(NodeProvenanceFlags::REFLINK_RECLAIMABLE)
+                                })
+                        {
+                            c = k.c.success.fg;
+                        }
+                        [c.r, c.g, c.b, c.a]
+                    })
+                    .collect()
+            },
+        )
+    } else {
+        (Vec::new(), Vec::new(), None)
+    };
 
     if let Some(active) = active_node {
         let is_scanning_active =
@@ -569,133 +1363,444 @@ fn render_space_lens<S: GuiHost>(
             .w_full()
             .min_w(0.0)
             .gap(6.0);
-        if !rects.is_empty() {
-            treemap_body = treemap_body.child(interactive_treemap_v2(
-                theme,
-                lang,
-                &rects,
-                treemap_w,
-                treemap_h,
-                state.treemap_hovered_path.as_ref(),
-                state.disk_color_mode,
-                active_node,
-                &state.collector_basket,
-                layer,
-                dispatch,
-            ));
-            let footer_hint = if let Some(hovered) = &state.treemap_hovered_path {
-                hovered.display().to_string()
-            } else {
-                match lang {
-                    Language::En => "Click tile to drill in · Right-click for quick actions · Backspace for parent".to_string(),
-                    Language::Vi => "Nhấn ô để mở thư mục · Nhấn chuột phải cho thao tác nhanh · Backspace để lên cấp".to_string(),
+
+        match state.disk_view_mode {
+            SpaceLensViewMode::Treemap => {
+                if !nested_rects.is_empty() {
+                    treemap_body = treemap_body.child(interactive_treemap_v3(
+                        theme,
+                        lang,
+                        &nested_rects,
+                        Some(&cached_colors),
+                        hovered_meta,
+                        treemap_w,
+                        treemap_h,
+                        state.treemap_hovered_path.as_ref(),
+                        state.disk_selected_path.as_ref(),
+                        state.disk_treemap_other_expanded,
+                        state.disk_color_mode,
+                        state.disk_size_basis,
+                        active_node,
+                        state
+                            .disk_tree_extras
+                            .as_deref()
+                            .map(|e| &e.provenance_by_path),
+                        &state.collector_basket,
+                        &state.ephemeral,
+                        layer,
+                        dispatch,
+                    ));
+                    let footer_hint = if let Some(hovered) = &state.treemap_hovered_path {
+                        hovered.display().to_string()
+                    } else {
+                        tr(lang, "gui.disk.click_tile_to_drill_in").to_string()
+                    };
+                    treemap_body = treemap_body.child(
+                        text(footer_hint)
+                            .font(theme.ty_mono_path)
+                            .color(k.c.text_muted)
+                            .truncate(),
+                    );
+                } else {
+                    let msg = if is_scanning_active {
+                        tr(lang, "gui.disk.scanning_subdirectory_contents")
+                    } else if active.children.is_empty()
+                        && (active.file_count > 0 || active.dir_count > 0 || active.size_bytes > 0)
+                    {
+                        tr(lang, "gui.disk.subdirectory_details_not_loaded_yet")
+                    } else if active.children.is_empty() {
+                        tr(lang, "gui.disk.this_directory_is_empty_0")
+                    } else {
+                        tr(lang, "gui.disk.all_items_in_this_directory")
+                    };
+                    let mut placeholder_actions = row().gap(8.0).center_y().flex_wrap();
+                    if !is_scanning_active
+                        && active.is_dir
+                        && active.children.is_empty()
+                        && (active.file_count > 0 || active.dir_count > 0 || active.size_bytes > 0)
+                    {
+                        let scan_p = active.path.clone();
+                        placeholder_actions = placeholder_actions.child(
+                            Button::new(tr(lang, "gui.disk.scan_subfolder"))
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::DrillIntoDiskPath(scan_p.clone()));
+                                })
+                                .build(k)
+                                .key("disk-treemap-rescan-btn"),
+                        );
+                    }
+                    if !state.disk_breadcrumb.is_empty() {
+                        let parent_depth = state.disk_breadcrumb.len().saturating_sub(1);
+                        placeholder_actions = placeholder_actions.child(
+                            Button::new(up_label)
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::NavigateDiskBreadcrumb(parent_depth),
+                                    );
+                                })
+                                .build(k)
+                                .key("disk-treemap-up-btn"),
+                        );
+                    }
+                    let mut placeholder = col()
+                        .key("disk-treemap-empty-placeholder")
+                        .w_full()
+                        .min_w(0.0)
+                        .padding(14.0)
+                        .gap(8.0)
+                        .radius(k.radius.md)
+                        .continuous_corners()
+                        .fill(k.c.layer_02)
+                        .border(1.0, k.c.border_muted);
+                    if is_scanning_active {
+                        placeholder = placeholder.child(skeleton_treemap(
+                            theme,
+                            lang,
+                            "disk-treemap-drill-skeleton",
+                            treemap_h.min(260.0),
+                            reduced_motion,
+                        ));
+                    }
+                    placeholder = placeholder
+                        .child(
+                            text(msg)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_muted)
+                                .wrap()
+                                .w_full(),
+                        )
+                        .child(placeholder_actions);
+                    treemap_body = treemap_body.child(placeholder);
                 }
-            };
-            treemap_body = treemap_body.child(
-                text(footer_hint)
-                    .font(theme.ty_mono_path)
-                    .color(k.c.text_muted)
-                    .truncate(),
-            );
-        } else {
-            let msg = if is_scanning_active {
-                match lang {
-                    Language::En => "Scanning subdirectory contents...",
-                    Language::Vi => "Đang quét nội dung thư mục con...",
-                }
-            } else if active.children.is_empty()
-                && (active.file_count > 0 || active.dir_count > 0 || active.size_bytes > 0)
-            {
-                match lang {
-                    Language::En => "Subdirectory details not loaded yet.",
-                    Language::Vi => "Chưa tải chi tiết thư mục con.",
-                }
-            } else if active.children.is_empty() {
-                match lang {
-                    Language::En => "This directory is empty (0 bytes).",
-                    Language::Vi => "Thư mục này trống (0 byte).",
-                }
-            } else {
-                match lang {
-                    Language::En => "All items in this directory are 0 bytes.",
-                    Language::Vi => "Tất cả mục trong thư mục này đều có dung lượng 0 byte.",
-                }
-            };
-            let mut placeholder_actions = row().gap(8.0).center_y().flex_wrap();
-            if !is_scanning_active
-                && active.is_dir
-                && active.children.is_empty()
-                && (active.file_count > 0 || active.dir_count > 0 || active.size_bytes > 0)
-            {
-                let scan_p = active.path.clone();
-                placeholder_actions = placeholder_actions.child(
-                    Button::new(match lang {
-                        Language::En => "Scan Subfolder",
-                        Language::Vi => "Quét thư mục con",
-                    })
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::DrillIntoDiskPath(scan_p.clone()));
-                    })
-                    .build(k)
-                    .key("disk-treemap-rescan-btn"),
-                );
             }
-            if !state.disk_breadcrumb.is_empty() {
+            SpaceLensViewMode::Sunburst => {
+                let arcs = state.cached_sunburst_arcs();
                 let parent_depth = state.disk_breadcrumb.len().saturating_sub(1);
-                placeholder_actions = placeholder_actions.child(
-                    Button::new(up_label)
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::NavigateDiskBreadcrumb(parent_depth));
-                        })
-                        .build(k)
-                        .key("disk-treemap-up-btn"),
-                );
-            }
-            let mut placeholder = col()
-                .key("disk-treemap-empty-placeholder")
-                .w_full()
-                .min_w(0.0)
-                .padding(14.0)
-                .gap(8.0)
-                .radius(k.radius.md)
-                .continuous_corners()
-                .fill(k.c.layer_02)
-                .border(1.0, k.c.border_muted);
-            if is_scanning_active {
-                placeholder = placeholder.child(skeleton_treemap(
+                treemap_body = treemap_body.child(interactive_sunburst(
                     theme,
-                    "disk-treemap-drill-skeleton",
-                    treemap_h.min(260.0),
-                    reduced_motion,
+                    lang,
+                    &arcs,
+                    active,
+                    state.disk_size_basis,
+                    treemap_w,
+                    treemap_h,
+                    state.treemap_hovered_path.as_ref(),
+                    state.disk_selected_path.as_ref(),
+                    !state.disk_breadcrumb.is_empty(),
+                    parent_depth,
+                    dispatch,
                 ));
             }
-            placeholder = placeholder
-                .child(
-                    text(msg)
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_muted)
-                        .wrap()
-                        .w_full(),
-                )
-                .child(placeholder_actions);
-            treemap_body = treemap_body.child(placeholder);
+            SpaceLensViewMode::MillerColumns => {
+                let cols = state.miller_columns();
+                let nav_bar = row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(
+                        Button::new("←")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Mini)
+                            .disabled(state.disk_breadcrumb.is_empty())
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::MillerMoveColumn(-1));
+                            })
+                            .build(k)
+                            .key("disk-miller-left-btn"),
+                    )
+                    .child(
+                        Button::new("↑")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Mini)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::MillerMoveRow(-1));
+                            })
+                            .build(k)
+                            .key("disk-miller-up-btn"),
+                    )
+                    .child(
+                        Button::new("↓")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Mini)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::MillerMoveRow(1));
+                            })
+                            .build(k)
+                            .key("disk-miller-down-btn"),
+                    )
+                    .child(
+                        Button::new("→")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Mini)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::MillerMoveColumn(1));
+                            })
+                            .build(k)
+                            .key("disk-miller-right-btn"),
+                    );
+                let mut cols_row = row()
+                    .key("disk-miller-columns")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .items_start()
+                    .flex_wrap();
+                for (cidx, (col_node, sel_opt)) in cols
+                    .iter()
+                    .rev()
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .enumerate()
+                {
+                    let mut col_box = col()
+                        .key(format!("disk-miller-col-{cidx}"))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(160.0)
+                        .max_h(treemap_h)
+                        .padding(6.0)
+                        .gap(4.0)
+                        .radius(k.radius.sm)
+                        .fill(k.c.layer_02)
+                        .border(1.0, k.c.border_muted)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .scroll_bar(k)
+                        .child(
+                            text(&col_node.name)
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_muted)
+                                .truncate(),
+                        );
+                    for (ridx, child) in col_node
+                        .children
+                        .iter()
+                        .take(GUI_LIST_PAGE_SIZE)
+                        .enumerate()
+                    {
+                        let is_sel = sel_opt.as_ref() == Some(&child.path);
+                        let p_sel = child.path.clone();
+                        let is_dir = child.is_dir;
+                        let bytes = state.disk_size_basis.node_bytes(child);
+                        col_box = col_box.child(
+                            row()
+                                .key(format!("disk-miller-row-{cidx}-{ridx}"))
+                                .role("button")
+                                .w_full()
+                                .min_w(0.0)
+                                .padding(5.0)
+                                .gap(6.0)
+                                .center_y()
+                                .radius(k.radius.xs)
+                                .fill(if is_sel { k.c.layer_03 } else { k.c.layer_01 })
+                                .hover_fill(k.c.layer_02)
+                                .border(
+                                    1.0,
+                                    if is_sel {
+                                        k.c.bg_accent
+                                    } else {
+                                        k.c.border_muted
+                                    },
+                                )
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::SetDiskSelectedPath(Some(p_sel.clone())),
+                                    );
+                                    if is_dir {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::DrillIntoDiskPath(p_sel.clone()),
+                                        );
+                                    }
+                                })
+                                .child(
+                                    text(&child.name)
+                                        .font(k.ty.small)
+                                        .color(k.c.text_base)
+                                        .truncate()
+                                        .grow(1.0)
+                                        .min_w(0.0),
+                                )
+                                .child(
+                                    text(format_bytes(bytes))
+                                        .font(theme.ty_mono_num)
+                                        .color(k.c.text_muted),
+                                ),
+                        );
+                    }
+                    cols_row = cols_row.child(col_box);
+                }
+                treemap_body = treemap_body.child(nav_bar).child(cols_row);
+            }
+            SpaceLensViewMode::FlatFiles => {
+                let (flat_files, exts) = state.cached_flat_file_index_and_extensions();
+                let mut ext_bar = row()
+                    .key("disk-flat-ext-bar")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(4.0)
+                    .flex_wrap();
+                for (eidx, ext) in exts.iter().take(12).enumerate() {
+                    let ext_name = ext.extension.clone();
+                    let active_ext =
+                        state.disk_selected_ext_filter.as_deref() == Some(ext.extension.as_str());
+                    ext_bar = ext_bar.child(
+                        Button::new(format!(
+                            ".{} ({} • {})",
+                            ext.extension,
+                            ext.file_count,
+                            format_bytes(ext.total_bytes)
+                        ))
+                        .variant(if active_ext {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Mini)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            let next = if s.gui().disk_selected_ext_filter.as_deref()
+                                == Some(ext_name.as_str())
+                            {
+                                None
+                            } else {
+                                Some(ext_name.clone())
+                            };
+                            dispatch(s, tx, GuiAction::SetDiskExtensionFilter(next));
+                        })
+                        .build(k)
+                        .key(format!("disk-ext-chip-{eidx}")),
+                    );
+                }
+                let filtered_flat: Vec<&broomie_core::analyzer::FlatFileEntry> = flat_files
+                    .iter()
+                    .filter(|f| {
+                        state
+                            .disk_selected_ext_filter
+                            .as_ref()
+                            .is_none_or(|ext| &f.extension == ext)
+                    })
+                    .collect();
+                let (f_start, f_end, f_pager) = pagination_bar(
+                    theme,
+                    "disk-flat-files",
+                    GuiListKind::DiskFlatFiles,
+                    filtered_flat.len(),
+                    state,
+                    dispatch,
+                );
+                let mut flat_col = col()
+                    .key("disk-flat-files-list")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(4.0);
+                for (fidx, entry) in filtered_flat[f_start..f_end].iter().enumerate() {
+                    let p_stage = entry.path.clone();
+                    let bytes = state.disk_size_basis_bytes(entry.size_bytes, entry.apparent_bytes);
+                    let mut entry_flags = state
+                        .disk_tree_extras
+                        .as_ref()
+                        .and_then(|ex| ex.provenance_by_path.get(&entry.path).copied())
+                        .unwrap_or(NodeProvenanceFlags::NONE);
+                    if entry.apparent_bytes > entry.size_bytes.saturating_mul(3) / 2 {
+                        entry_flags.insert(NodeProvenanceFlags::SPARSE_FILE);
+                    }
+                    let staged =
+                        state.basket_path_status(&entry.path) == BasketPathStatus::StagedDirect;
+                    flat_col = flat_col.child(
+                        row()
+                            .key(format!("disk-flat-row-{fidx}"))
+                            .w_full()
+                            .min_w(0.0)
+                            .padding(6.0)
+                            .gap(8.0)
+                            .center_y()
+                            .radius(k.radius.xs)
+                            .fill(k.c.layer_01)
+                            .border(1.0, k.c.border_muted)
+                            .child(neutral_badge(theme, format!(".{}", entry.extension)))
+                            .children(render_provenance_badges(theme, lang, entry_flags))
+                            .child(
+                                text(entry.path.display().to_string())
+                                    .font(theme.ty_mono_path)
+                                    .color(k.c.text_base)
+                                    .truncate()
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                            )
+                            .child(
+                                text(format_bytes(bytes))
+                                    .font(theme.ty_mono_num)
+                                    .color(k.c.text_accent),
+                            )
+                            .child(
+                                Button::new(if staged {
+                                    tr(lang, "space_lens.staged_pill")
+                                } else {
+                                    tr(lang, "space_lens.stage_btn")
+                                })
+                                .variant(if staged {
+                                    ButtonVariant::Submit
+                                } else {
+                                    ButtonVariant::Outline
+                                })
+                                .control_size(ControlSize::Mini)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::ToggleCollectorBasketItem {
+                                            path: p_stage.clone(),
+                                            size_bytes: bytes,
+                                            is_dir: false,
+                                        },
+                                    );
+                                })
+                                .build(k)
+                                .key(format!("disk-flat-stage-{fidx}")),
+                            ),
+                    );
+                }
+                if let Some(pager) = f_pager {
+                    flat_col = flat_col.child(pager);
+                }
+                treemap_body = treemap_body.child(ext_bar).child(flat_col);
+            }
         }
 
+        // Header Stage button strictly DECOUPLED from hover (uses explicit selection or active dir)
         let mut treemap_actions = vec![color_mode_bar];
-        if let Some(stage_target) = state
-            .treemap_hovered_path
+        let stage_target = state
+            .disk_selected_path
             .as_ref()
-            .and_then(|hp| {
-                rects
-                    .iter()
-                    .find(|r| &r.path == hp)
-                    .map(|r| (r.path.clone(), r.size_bytes, r.is_dir))
+            .and_then(|sp| {
+                active.children.iter().find(|c| &c.path == sp).map(|c| {
+                    (
+                        c.path.clone(),
+                        state.disk_size_basis.node_bytes(c),
+                        c.is_dir,
+                    )
+                })
             })
-            .or_else(|| Some((active.path.clone(), active.size_bytes, active.is_dir)))
+            .unwrap_or_else(|| {
+                (
+                    active.path.clone(),
+                    state.disk_size_basis.node_bytes(active),
+                    active.is_dir,
+                )
+            });
         {
             let target_status = state.basket_path_status(&stage_target.0);
             let target_staged = target_status == BasketPathStatus::StagedDirect;
@@ -743,25 +1848,78 @@ fn render_space_lens<S: GuiHost>(
             treemap_body,
         );
 
-        let parent_bytes = active.size_bytes.max(1);
+        let parent_bytes = state.disk_size_basis.node_bytes(active).max(1);
+        let display_indices = state.cached_active_treemap_display_indices(treemap_w, treemap_h);
+
+        let sort_bar = row()
+            .key("disk-children-sort-bar")
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .center_y()
+            .flex_wrap()
+            .children(DiskSortBy::ALL.iter().map(|&col_kind| {
+                let is_cur = state.disk_sort_by == col_kind;
+                let arrow = if is_cur {
+                    if state.disk_sort_desc { " ↓" } else { " ↑" }
+                } else {
+                    ""
+                };
+                Button::new(format!("{}{arrow}", tr(lang, col_kind.i18n_key())))
+                    .variant(if is_cur {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Mini)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        if s.gui().disk_sort_by == col_kind {
+                            dispatch(s, tx, GuiAction::ToggleDiskSortDir);
+                        } else {
+                            dispatch(s, tx, GuiAction::SetDiskSortBy(col_kind));
+                        }
+                    })
+                    .build(k)
+            }));
+
+        let (c_start, c_end, c_pager) = pagination_bar(
+            theme,
+            "disk-children",
+            GuiListKind::DiskChildren,
+            display_indices.len(),
+            state,
+            dispatch,
+        );
+
         let mut dirs = col().key("disk-tree-dirs").w_full().min_w(0.0).gap(6.0);
-        for (idx, child) in active.children.iter().take(28).enumerate() {
+        for (idx, &child_idx) in display_indices[c_start..c_end].iter().enumerate() {
+            let child = &active.children[child_idx];
             let p = child.path.clone();
+            let p_hover = child.path.clone();
+            let p_sel = child.path.clone();
             let p_check = child.path.clone();
             let p_basket = child.path.clone();
-            let child_bytes = child.size_bytes;
+            let child_bytes = state.disk_size_basis.node_bytes(child);
             let child_is_dir = child.is_dir;
-            let pct = (child.size_bytes as f32 / parent_bytes as f32).clamp(0.0, 1.0);
+            let pct = (child_bytes as f32 / parent_bytes as f32).clamp(0.0, 1.0);
             let basket_status = state.basket_path_status(&child.path);
             let is_staged_direct = basket_status == BasketPathStatus::StagedDirect;
             let is_covered = basket_status == BasketPathStatus::CoveredByAncestor;
+            let is_selected = state.disk_selected_path.as_ref() == Some(&child.path);
+            let is_hovered = state.treemap_hovered_path.as_ref() == Some(&child.path);
             let nested_count = match basket_status {
                 BasketPathStatus::ContainsStagedDescendants(n) => n,
                 _ => 0,
             };
+            let prov_badges =
+                render_provenance_badges(theme, lang, state.disk_node_provenance(child));
 
             let (card_fill, card_border_w, card_border_c) = if is_staged_direct {
                 (k.c.layer_02, 1.5, k.c.warning.fg)
+            } else if is_selected {
+                (k.c.layer_03, 1.5, k.c.bg_accent)
+            } else if is_hovered {
+                (k.c.layer_02, 1.5, k.c.text_base)
             } else if is_covered || nested_count > 0 {
                 (k.c.layer_02, 1.0, k.c.info.border)
             } else {
@@ -769,10 +1927,7 @@ fn render_space_lens<S: GuiHost>(
             };
 
             let stage_check = Checkbox::new(is_staged_direct || is_covered)
-                .label(match lang {
-                    Language::En => format!("Stage {}", child.name),
-                    Language::Vi => format!("Thêm vào giỏ {}", child.name),
-                })
+                .label(tr_args(lang, "gui.disk.stage", &[&child.name]))
                 .hide_label()
                 .disabled(is_covered)
                 .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
@@ -789,11 +1944,18 @@ fn render_space_lens<S: GuiHost>(
                 .build(k)
                 .key(format!("disk-stage-check-{idx}"));
 
+            let mod_str = child
+                .modified_at
+                .map(|m| m.format("%Y-%m-%d").to_string())
+                .unwrap_or_else(|| "—".to_string());
+            let items_count = child.file_count + child.dir_count;
+
             let mut name_row = row()
                 .w_full()
                 .min_w(0.0)
                 .gap(6.0)
                 .center_y()
+                .flex_wrap()
                 .child(neutral_badge(theme, format_basket_kind(lang, child_is_dir)))
                 .child(
                     text(&child.name)
@@ -803,7 +1965,8 @@ fn render_space_lens<S: GuiHost>(
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0),
-                );
+                )
+                .children(prov_badges);
             if is_staged_direct {
                 name_row = name_row.child(status_pill(
                     theme,
@@ -834,33 +1997,46 @@ fn render_space_lens<S: GuiHost>(
             }
             name_row = name_row.child(
                 text(format!(
-                    "{} ({:.1}%)",
-                    format_bytes(child.size_bytes),
-                    pct * 100.0
+                    "{} ({:.1}%) • {} • {mod_str}",
+                    format_bytes(child_bytes),
+                    pct * 100.0,
+                    items_count
                 ))
                 .font(theme.ty_mono_num)
                 .color(k.c.text_muted),
             );
 
-            // Attach drill-down press handler ONLY to the central body so clicking the
-            // checkbox or stage pill never accidentally navigates into the directory.
             let mut body_col = col()
                 .key(format!("disk-tree-body-{idx}"))
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
                 .gap(3.0)
+                .on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| {
+                    if inside {
+                        if s.gui().treemap_hovered_path.as_ref() != Some(&p_hover) {
+                            dispatch(s, tx, GuiAction::SetDiskTreemapHover(Some(p_hover.clone())));
+                        }
+                    } else if s.gui().treemap_hovered_path.as_ref() == Some(&p_hover) {
+                        dispatch(s, tx, GuiAction::SetDiskTreemapHover(None));
+                    }
+                })
                 .child(name_row)
                 .child(Progress::new(Some(pct)).build(k));
             if child_is_dir {
                 body_col = body_col
                     .role("button")
-                    .label(match lang {
-                        Language::En => format!("Open {}", child.name),
-                        Language::Vi => format!("Mở {}", child.name),
-                    })
+                    .label(tr_args(lang, "gui.disk.open", &[&child.name]))
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SetDiskSelectedPath(Some(p_sel.clone())));
                         dispatch(s, tx, GuiAction::DrillIntoDiskPath(p.clone()));
+                    });
+            } else {
+                body_col = body_col
+                    .role("button")
+                    .label(child.name.clone())
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SetDiskSelectedPath(Some(p_sel.clone())));
                     });
             }
 
@@ -904,7 +2080,7 @@ fn render_space_lens<S: GuiHost>(
                 .label(format!(
                     "{} ({}, {:.0}%)",
                     child.name,
-                    format_bytes(child.size_bytes),
+                    format_bytes(child_bytes),
                     pct * 100.0
                 ))
                 .w_full()
@@ -923,18 +2099,15 @@ fn render_space_lens<S: GuiHost>(
 
             dirs = dirs.child(item_row);
         }
+        if let Some(pager) = c_pager {
+            dirs = dirs.child(pager);
+        }
 
         if active.children.is_empty() {
             let empty_msg = if is_scanning_active {
-                match lang {
-                    Language::En => "Scanning subdirectory contents...",
-                    Language::Vi => "Đang quét nội dung thư mục con...",
-                }
+                tr(lang, "gui.disk.scanning_subdirectory_contents")
             } else {
-                match lang {
-                    Language::En => "No items in this directory.",
-                    Language::Vi => "Không có mục nào trong thư mục này.",
-                }
+                tr(lang, "gui.disk.no_items_in_this_directory")
             };
             dirs = dirs.child(
                 row()
@@ -953,7 +2126,9 @@ fn render_space_lens<S: GuiHost>(
                             .w_full(),
                     ),
             );
-        } else if !state.widgets.disk_tree_model.is_empty() && !wide_split {
+        } else if !state.widgets.disk_tree_model.is_empty()
+            && (!wide_split || state.disk_show_wide_tree)
+        {
             let tree_el = Tree::new(
                 |s: &S| &s.gui().widgets.disk_tree_model,
                 |s: &mut S| &mut s.gui_mut().widgets.disk_tree_model,
@@ -964,6 +2139,7 @@ fn render_space_lens<S: GuiHost>(
             .build(host, k);
             dirs = dirs.child(
                 col()
+                    .key("disk-tree-widget-box")
                     .w_full()
                     .min_w(0.0)
                     .h(200.0)
@@ -995,16 +2171,15 @@ fn render_space_lens<S: GuiHost>(
             &active.name,
             Some(format!(
                 "{} • {}",
-                format_bytes(active.size_bytes),
+                format_bytes(state.disk_size_basis.node_bytes(active)),
                 active.path.display()
             )),
             None,
             None,
-            vec![],
+            vec![sort_bar],
             tree_body,
         );
 
-        // Responsive 60/40 side-by-side split on wide screens; stacked cleanly on narrow screens.
         if wide_split {
             out = out.child(
                 row()
@@ -1019,41 +2194,41 @@ fn render_space_lens<S: GuiHost>(
         } else {
             out = out.child(treemap_card).child(tree_card);
         }
+
+        out = out.child(render_age_mime_and_hooks_strip(
+            state, theme, lang, dispatch,
+        ));
     } else if is_initial_scanning {
         out = out
             .child(skeleton_treemap(
                 theme,
+                lang,
                 "disk-treemap-skeleton",
                 treemap_h,
                 reduced_motion,
             ))
             .child(skeleton_table_rows(
                 theme,
+                lang,
                 "disk-tree-skeleton",
                 5,
                 reduced_motion,
             ));
     } else {
-        let scan_cta = Button::new(match lang {
-            Language::En => "Scan Space Lens",
-            Language::Vi => "Quét Space Lens",
-        })
-        .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::ScanDiskRoot);
-        })
-        .build(k);
+        let scan_cta = Button::new(tr(lang, "gui.disk.scan_space_lens"))
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ScanDiskRoot);
+            })
+            .build(k);
         out = out.child(unified_empty_state(
             theme,
             "disk-empty",
             &glyphs::SPARKLE,
             Some(k.c.info.fg),
             tr(lang, "nav.section.disk"),
-            match lang {
-                Language::En => "Scan a directory to explore Space Lens treemap and stage large folders for cleanup.",
-                Language::Vi => "Quét thư mục để khám phá bản đồ dung lượng Space Lens và gom mục cần dọn.",
-            },
+            tr(lang, "gui.disk.scan_a_directory_to_explore"),
             Some(scan_cta),
         ));
     }
@@ -1061,17 +2236,6 @@ fn render_space_lens<S: GuiHost>(
     if let Some(banner) = render_basket_clean_summary_banner(state, theme, dispatch) {
         out = out.child(banner);
     }
-
-    // Floating Glass Sticky Collector Basket Dock pinned to the bottom of Space Lens,
-    // preceded by bottom scroll clearance so users can scroll the last row above the dock.
-    out =
-        out.child(el().w_full().h(76.0).a11y_hidden())
-            .child(render_sticky_collector_basket_dock(
-                state,
-                theme,
-                reduced_motion,
-                dispatch,
-            ));
 
     out
 }
@@ -1107,20 +2271,463 @@ fn render_insights_and_snapshots<S: GuiHost>(
             &glyphs::SPARKLE,
             Some(k.c.info.fg),
             tr(lang, "disk.hidden_insights_title"),
-            match lang {
-                Language::En => "No hidden space insights detected yet. Refresh Disk to inspect simulators, caches, and old downloads.",
-                Language::Vi => "Chưa phát hiện dung lượng ẩn nào. Làm mới Lưu trữ để kiểm tra simulator, bộ đệm và tệp tải xuống cũ.",
-            },
+            tr(lang, "gui.disk.no_hidden_space_insights_detected"),
             Some(scan_btn),
         ));
     }
 
+    let mut out = out.child(render_volume_breakdown_card(state, theme, dispatch));
+    if state.ui_mode == crate::state::GuiUiMode::Power {
+        out = out.child(render_package_lens_card(state, theme, dispatch));
+    }
     out = out
-        .child(render_volume_breakdown_card(state, theme, dispatch))
-        .child(render_package_lens_card(state, theme, dispatch))
-        .child(render_disk_snapshots_panel(state, theme, dispatch));
+        .child(render_disk_snapshots_panel(state, theme, dispatch))
+        .child(render_smart_story_benchmark_rma_card(
+            state, theme, dispatch,
+        ))
+        .child(render_remote_ssh_card(state, theme, dispatch))
+        .child(render_remote_upgrade_card(state, theme, dispatch));
 
     out
+}
+
+fn render_smart_story_benchmark_rma_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+
+    let probe_btn = Button::new(tr(lang, "smart_story.title"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                GuiAction::ProbeSmartStoryAndBenchmark {
+                    run_benchmark: false,
+                    benchmark_dir: None,
+                },
+            );
+        })
+        .build(k)
+        .key("disk-smart-story-probe-btn");
+
+    let bench_btn = Button::new(tr(lang, "smart_story.trim_check_btn"))
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                GuiAction::ProbeSmartStoryAndBenchmark {
+                    run_benchmark: true,
+                    benchmark_dir: None,
+                },
+            );
+        })
+        .build(k)
+        .key("disk-ssd-benchmark-btn");
+
+    let rma_btn = Button::new(tr(lang, "rma.export_btn"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                GuiAction::PickFile(FilePickTarget::RmaBundleSaveFile),
+            );
+        })
+        .build(k)
+        .key("disk-rma-export-btn");
+
+    let mut fmt_row = row()
+        .key("disk-rma-format-row")
+        .w_full()
+        .gap(6.0)
+        .flex_wrap()
+        .center_y();
+    for fmt_opt in RmaExportFormat::ALL {
+        let active = state.rma_export_format == fmt_opt;
+        fmt_row = fmt_row.child(
+            Button::new(fmt_opt.label())
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetRmaExportFormat(fmt_opt));
+                })
+                .build(k)
+                .key(format!("disk-rma-fmt-{}", fmt_opt.extension())),
+        );
+    }
+
+    let mut body = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            text(tr(lang, "smart_story.bench_blocked_failing"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        )
+        .child(fmt_row);
+
+    for (idx, story) in state.smart_stories.iter().enumerate() {
+        let lifetime_badge = story
+            .estimated_lifetime_left_days
+            .map(|days| {
+                tr_fmt(
+                    lang,
+                    "smart_story.lifetime_days",
+                    &[("days", &days.to_string())],
+                )
+            })
+            .unwrap_or_else(|| story.estimated_lifetime_label.clone());
+        let mut story_col = col()
+            .key(format!("disk-smart-story-{idx}"))
+            .w_full()
+            .padding(8.0)
+            .gap(4.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.border_muted)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .flex_wrap()
+                    .center_y()
+                    .child(
+                        text(format!("{} ({})", story.model, story.device_id))
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base),
+                    )
+                    .child(spacer())
+                    .child(status_pill(
+                        theme,
+                        lifetime_badge,
+                        k.c.info.fg,
+                        k.c.info.bg,
+                        k.c.info.border,
+                    )),
+            )
+            .child(
+                text(&story.summary_story)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap(),
+            );
+        for (aidx, attr) in story.attributes.iter().take(6).enumerate() {
+            story_col = story_col.child(
+                kv_row(theme, &attr.name, &attr.plain_english_meaning, false)
+                    .key(format!("disk-smart-story-attr-{idx}-{aidx}")),
+            );
+        }
+        body = body.child(story_col);
+    }
+
+    if let Some(bench) = &state.ssd_benchmark_report {
+        let trim_s = match bench.trim_supported {
+            Some(true) => "TRIM Enabled",
+            Some(false) => "TRIM Disabled",
+            None => "TRIM Unknown",
+        };
+        let mut bench_col = col()
+            .key("disk-ssd-benchmark-report")
+            .w_full()
+            .padding(8.0)
+            .gap(4.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.info.border)
+            .child(kv_row(
+                theme,
+                tr(lang, "smart_story.trim_supported"),
+                format!("{trim_s} — {}", bench.trim_detail),
+                false,
+            ));
+        if let Some(read_mb) = bench.sequential_read_mb_per_sec {
+            let write_str = bench
+                .sequential_write_mb_per_sec
+                .map(|w| format!(" • Write: {w:.1} MB/s"))
+                .unwrap_or_default();
+            bench_col = bench_col.child(kv_row(
+                theme,
+                tr(lang, "smart_story.trim_check_btn"),
+                format!("Read: {read_mb:.1} MB/s{write_str}"),
+                true,
+            ));
+        }
+        if let Some(reason) = &bench.benchmark_skipped_reason {
+            bench_col = bench_col.child(text(reason).font(k.ty.small).color(k.c.warning.fg).wrap());
+        }
+        body = body.child(bench_col);
+    }
+
+    if let Some((out_path, dev_cnt)) = state.last_rma_bundle.as_deref() {
+        body = body.child(
+            status_pill(
+                theme,
+                format!(
+                    "{} ({dev_cnt} drive(s))",
+                    tr_fmt(
+                        lang,
+                        "rma.export_done",
+                        &[("path", &out_path.display().to_string())],
+                    )
+                ),
+                k.c.success.fg,
+                k.c.success.bg,
+                k.c.success.border,
+            )
+            .key("disk-rma-exported-pill"),
+        );
+    }
+
+    bento_card(
+        theme,
+        "disk-smart-story-card",
+        tr(lang, "smart_story.title"),
+        None,
+        Some(k.c.info.fg),
+        None,
+        vec![probe_btn, bench_btn, rma_btn],
+        body,
+    )
+}
+
+fn render_remote_ssh_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+
+    let mut body = col().w_full().min_w(0.0).gap(8.0).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .flex_wrap()
+            .center_y()
+            .child(
+                el().w(260.0).child(
+                    TextInput::new(&state.v14_edits.remote_ssh_uri)
+                        .placeholder(tr(lang, "homelab.ssh_uri_placeholder"))
+                        .width(None)
+                        .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.remote_ssh_uri)
+                        .on_change(move |s: &mut S, tx: &mut Tx| {
+                            let val = s.gui().v14_edits.remote_ssh_uri.text.clone();
+                            dispatch(s, tx, GuiAction::SetRemoteSshUri(val));
+                        })
+                        .on_submit(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ScanRemoteDiskSsh);
+                        })
+                        .build(k)
+                        .key("disk-remote-ssh-uri-input"),
+                ),
+            )
+            .child(
+                Button::new(tr(lang, "homelab.ssh_scan_btn"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .disabled(state.remote_ssh_uri.trim().is_empty())
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ScanRemoteDiskSsh);
+                    })
+                    .build(k)
+                    .key("disk-remote-ssh-scan-btn"),
+            ),
+    );
+
+    if let Some(rep) = &state.remote_ssh_report {
+        body = body.child(
+            row()
+                .key("disk-remote-ssh-result")
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .child(status_pill(
+                    theme,
+                    format!(
+                        "{}:{} ({})",
+                        rep.target.host,
+                        rep.target.remote_path,
+                        format_bytes(rep.tree.size_bytes)
+                    ),
+                    k.c.success.fg,
+                    k.c.success.bg,
+                    k.c.success.border,
+                ))
+                .child(neutral_badge(theme, format!("{} entries", rep.entry_count))),
+        );
+    }
+
+    bento_card(
+        theme,
+        "disk-remote-ssh-card",
+        tr(lang, "homelab.ssh_analyze_title"),
+        None,
+        Some(k.c.info.fg),
+        None,
+        Vec::new(),
+        body,
+    )
+}
+
+fn render_remote_upgrade_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+    let has_hosts = !state.remote_upgrade_hosts.trim().is_empty();
+
+    let mut body = col().w_full().min_w(0.0).gap(8.0).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .flex_wrap()
+            .center_y()
+            .child(
+                el().w(260.0).child(
+                    TextInput::new(&state.v14_edits.remote_upgrade_hosts)
+                        .placeholder(tr(lang, "homelab.remote_hosts_placeholder"))
+                        .width(None)
+                        .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.remote_upgrade_hosts)
+                        .on_change(move |s: &mut S, tx: &mut Tx| {
+                            let val = s.gui().v14_edits.remote_upgrade_hosts.text.clone();
+                            dispatch(s, tx, GuiAction::SetRemoteUpgradeHostsDraft(val));
+                        })
+                        .on_submit(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::PlanRemoteUpgrade);
+                        })
+                        .build(k)
+                        .key("disk-remote-upgrade-hosts-input"),
+                ),
+            )
+            .child(
+                Button::new(tr(lang, "homelab.remote_upgrade_title"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(!has_hosts)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::PlanRemoteUpgrade);
+                    })
+                    .build(k)
+                    .key("disk-remote-upgrade-plan-btn"),
+            )
+            .child(
+                Button::new(tr(lang, "homelab.remote_upgrade_dry"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(!has_hosts)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ApplyRemoteUpgrade { dry_run: true });
+                    })
+                    .build(k)
+                    .key("disk-remote-upgrade-dry-btn"),
+            )
+            .child(
+                Button::new(tr(lang, "homelab.remote_upgrade_apply"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .disabled(!has_hosts || state.backend_read_only)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ApplyRemoteUpgrade { dry_run: false });
+                    })
+                    .build(k)
+                    .key("disk-remote-upgrade-apply-btn"),
+            ),
+    );
+
+    if let Some(plan) = &state.remote_upgrade_plan {
+        let mut plan_col = col()
+            .key("disk-remote-upgrade-plan")
+            .w_full()
+            .padding(8.0)
+            .gap(4.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.info.border);
+        for (idx, host) in plan.hosts.iter().enumerate() {
+            plan_col = plan_col.child(
+                kv_row(
+                    theme,
+                    &host.host_spec,
+                    format!(
+                        "{} • {} updates • {}",
+                        host.package_manager, host.pending_updates, host.preview_command
+                    ),
+                    true,
+                )
+                .key(format!("disk-remote-upgrade-host-{idx}")),
+            );
+        }
+        for warn in &plan.warnings {
+            plan_col = plan_col.child(text(warn).font(k.ty.small).color(k.c.warning.fg).wrap());
+        }
+        body = body.child(plan_col);
+    } else if state.remote_upgrade_report.is_none() {
+        body = body.child(
+            text(tr(lang, "homelab.remote_empty"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+    }
+
+    if let Some(rep) = &state.remote_upgrade_report {
+        body = body.child(
+            status_pill(
+                theme,
+                format!(
+                    "{}/{} OK ({} failed, {} skipped){}",
+                    rep.succeeded_hosts,
+                    rep.total_hosts,
+                    rep.failed_hosts,
+                    rep.skipped_hosts,
+                    if rep.dry_run { " [Dry-Run]" } else { "" }
+                ),
+                if rep.failed_hosts > 0 {
+                    k.c.warning.fg
+                } else {
+                    k.c.success.fg
+                },
+                if rep.failed_hosts > 0 {
+                    k.c.warning.bg
+                } else {
+                    k.c.success.bg
+                },
+                if rep.failed_hosts > 0 {
+                    k.c.warning.border
+                } else {
+                    k.c.success.border
+                },
+            )
+            .key("disk-remote-upgrade-report"),
+        );
+    }
+
+    bento_card(
+        theme,
+        "disk-remote-upgrade-card",
+        tr(lang, "homelab.remote_upgrade_title"),
+        None,
+        Some(k.c.info.fg),
+        None,
+        Vec::new(),
+        body,
+    )
 }
 
 fn truncate_insight_output(raw: &str, max_chars: usize) -> String {
@@ -1188,21 +2795,17 @@ fn render_hidden_space_insights_card<S: GuiHost>(
         if let Some(code) = res.exit_code {
             status_row = status_row.child(neutral_badge(
                 theme,
-                match lang {
-                    Language::En => format!("Exit {code}"),
-                    Language::Vi => format!("Mã thoát {code}"),
-                },
+                tr_fmt(lang, "gui.disk.exit", &[("code", &code.to_string())]),
             ));
         }
         if res.reclaimed_bytes > 0 {
             status_row = status_row.child(neutral_badge(
                 theme,
-                match lang {
-                    Language::En => format!("{} freed", format_bytes(res.reclaimed_bytes)),
-                    Language::Vi => {
-                        format!("Đã giải phóng {}", format_bytes(res.reclaimed_bytes))
-                    }
-                },
+                tr_args(
+                    lang,
+                    "gui.disk.freed",
+                    &[&format_bytes(res.reclaimed_bytes)],
+                ),
             ));
         }
         status_row = status_row.child(spacer()).child(
@@ -1377,8 +2980,9 @@ fn render_hidden_space_insights_card<S: GuiHost>(
 
         match &guidance {
             HiddenSpaceInsightGuidance::Actionable(plan) => {
-                item_col = item_col.child(copyable_command_box(
+                item_col = item_col.child(copyable_command_box_localized(
                     theme,
+                    lang,
                     &format!("disk-hidden-insight-cmd-{idx}"),
                     &plan.command_display,
                     tr(lang, "disk.hidden_insight_cmd_copied"),
@@ -1386,10 +2990,7 @@ fn render_hidden_space_insights_card<S: GuiHost>(
                 ));
             }
             HiddenSpaceInsightGuidance::ManualOnly { note_en, note_vi } => {
-                let note = match lang {
-                    Language::En => *note_en,
-                    Language::Vi => *note_vi,
-                };
+                let note = tr_pick(lang, note_en, note_vi);
                 item_col = item_col.child(
                     text(note)
                         .font(k.ty.small)
@@ -1423,6 +3024,7 @@ fn render_package_lens_card<S: GuiHost>(
 ) -> El {
     let k = &theme.kit;
     let lang = state.active_lang();
+
     let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
@@ -1444,14 +3046,10 @@ fn render_package_lens_card<S: GuiHost>(
                 theme,
                 format!(
                     "{}: {}",
-                    match lang {
-                        Language::En => "Manager",
-                        Language::Vi => "Trình quản lý",
-                    },
-                    rep.package_manager.as_deref().unwrap_or(match lang {
-                        Language::En => "none",
-                        Language::Vi => "không có",
-                    })
+                    tr(lang, "gui.disk.manager"),
+                    rep.package_manager
+                        .as_deref()
+                        .unwrap_or_else(|| tr(lang, "gui.disk.none"))
                 ),
             ))
             .child(status_pill(
@@ -1479,13 +3077,7 @@ fn render_package_lens_card<S: GuiHost>(
                 k.c.warning.border,
             ));
         if rep.total_files == 0 && rep.notes.is_empty() {
-            header_badges = header_badges.child(neutral_badge(
-                theme,
-                match lang {
-                    Language::En => "0 files",
-                    Language::Vi => "0 tệp",
-                },
-            ));
+            header_badges = header_badges.child(neutral_badge(theme, tr(lang, "gui.disk.0_files")));
         }
         body = body.child(header_badges);
 
@@ -1515,22 +3107,11 @@ fn render_package_lens_card<S: GuiHost>(
                         )
                         .child(spacer())
                         .child(
-                            text(match lang {
-                                Language::En => {
-                                    format!(
-                                        "{} files • {}",
-                                        pkg.file_count,
-                                        format_bytes(pkg.total_bytes)
-                                    )
-                                }
-                                Language::Vi => {
-                                    format!(
-                                        "{} tệp • {}",
-                                        pkg.file_count,
-                                        format_bytes(pkg.total_bytes)
-                                    )
-                                }
-                            })
+                            text(tr_args(
+                                lang,
+                                "gui.disk.files",
+                                &[&pkg.file_count.to_string(), &format_bytes(pkg.total_bytes)],
+                            ))
                             .font(theme.ty_mono_num)
                             .color(k.c.text_accent),
                         ),
@@ -1606,6 +3187,7 @@ fn render_volume_breakdown_card<S: GuiHost>(
 ) -> El {
     let k = &theme.kit;
     let lang = state.active_lang();
+
     let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
@@ -1615,30 +3197,30 @@ fn render_volume_breakdown_card<S: GuiHost>(
         .build(k)
         .key("disk-breakdown-refresh-btn");
 
+    let compsize_btn = Button::new(tr(lang, "btrfs.inspect_compsize"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::InspectBtrfsCompsize(None));
+        })
+        .build(k)
+        .key("disk-btrfs-compsize-btn");
+
     let mut body = col().w_full().min_w(0.0).gap(8.0);
     if let Some(bd) = &state.volume_space_breakdown {
         body = body
             .child(kv_row(
                 theme,
-                match lang {
-                    Language::En => "Mount / Filesystem",
-                    Language::Vi => "Điểm gắn / Hệ tệp",
-                },
+                tr(lang, "gui.disk.mount_filesystem"),
                 format!(
                     "{} ({}) • {} {} / {} ({} {})",
                     bd.mount_point.display(),
                     bd.filesystem,
-                    match lang {
-                        Language::En => "Used",
-                        Language::Vi => "Đã dùng",
-                    },
+                    tr(lang, "gui.disk.used"),
                     format_bytes(bd.used_bytes),
                     format_bytes(bd.total_bytes),
                     format_bytes(bd.available_bytes),
-                    match lang {
-                        Language::En => "avail",
-                        Language::Vi => "trống",
-                    },
+                    tr(lang, "gui.disk.avail"),
                 ),
                 true,
             ))
@@ -1774,6 +3356,91 @@ fn render_volume_breakdown_card<S: GuiHost>(
                         .wrap(),
                 );
             }
+            if !btrfs.qgroups.is_empty() {
+                body = body.child(
+                    text(tr(lang, "btrfs.qgroups_title"))
+                        .font(k.ty.small_medium)
+                        .color(k.c.info.fg),
+                );
+                for (qidx, qg) in btrfs.qgroups.iter().take(12).enumerate() {
+                    body = body.child(
+                        kv_row(
+                            theme,
+                            &qg.qgroupid,
+                            format!(
+                                "rfer {} • excl {} ({})",
+                                format_bytes(qg.rfer_bytes),
+                                format_bytes(qg.excl_bytes),
+                                qg.subvolume_path.as_deref().unwrap_or("—")
+                            ),
+                            true,
+                        )
+                        .key(format!("btrfs-qgroup-{qidx}")),
+                    );
+                }
+            }
+        }
+        if let Some(ref rec) = bd.reconciliation {
+            body = body
+                .child(
+                    text(tr(lang, "space_lens.reconciler_title"))
+                        .font(k.ty.small_medium)
+                        .color(k.c.info.fg),
+                )
+                .child(kv_row(
+                    theme,
+                    tr(lang, "space_lens.reconciled_pct"),
+                    format!("{:.1}%", rec.reconciled_percent),
+                    true,
+                ))
+                .child(kv_row(
+                    theme,
+                    tr(lang, "space_lens.cloud_apparent"),
+                    format_bytes(rec.cloud_placeholder_apparent_bytes),
+                    true,
+                ))
+                .child(kv_row(
+                    theme,
+                    tr(lang, "space_lens.unreadable_est"),
+                    format!(
+                        "{} ({} dirs)",
+                        format_bytes(rec.permission_denied_estimated_bytes),
+                        rec.permission_denied_count
+                    ),
+                    true,
+                ))
+                .child(kv_row(
+                    theme,
+                    tr(lang, "space_lens.sparse_clone_delta"),
+                    format_signed_i128_bytes(rec.sparse_clone_hardlink_delta_bytes),
+                    true,
+                ))
+                .child(kv_row(
+                    theme,
+                    tr(lang, "space_lens.unexplained_residual"),
+                    format_bytes(rec.unexplained_residual_bytes),
+                    true,
+                ));
+        }
+        if let Some(ref comp) = state.disk_btrfs_compsize {
+            body = body
+                .child(
+                    text(tr(lang, "btrfs.compsize_title"))
+                        .font(k.ty.small_medium)
+                        .color(k.c.info.fg),
+                )
+                .child(kv_row(
+                    theme,
+                    tr(lang, "btrfs.compsize_ratio"),
+                    format!(
+                        "{:.1}% • {} disk / {} uncompressed ({})",
+                        comp.compression_ratio * 100.0,
+                        format_bytes(comp.disk_compressed_bytes),
+                        format_bytes(comp.uncompressed_bytes),
+                        comp.source
+                    ),
+                    true,
+                ));
         }
         for note in &bd.notes {
             body = body.child(text(note).font(k.ty.small).color(k.c.text_muted).wrap());
@@ -1783,10 +3450,7 @@ fn render_volume_breakdown_card<S: GuiHost>(
             theme,
             "disk-breakdown-empty",
             tr(lang, "space_lens.breakdown_title"),
-            match lang {
-                Language::En => "Inspect volume space breakdown to reconcile scanned files, purgeable space, and APFS snapshots.",
-                Language::Vi => "Kiểm tra phân rã dung lượng phân vùng để đối chiếu tệp đã quét, dung lượng có thể giải phóng và snapshot APFS.",
-            },
+            tr(lang, "gui.disk.inspect_volume_space_breakdown_to"),
         ));
     }
 
@@ -1797,36 +3461,28 @@ fn render_volume_breakdown_card<S: GuiHost>(
         None,
         Some(k.c.info.fg),
         None,
-        vec![refresh_btn],
+        vec![refresh_btn, compsize_btn],
         body,
     )
 }
 
 fn format_basket_kind(lang: Language, is_dir: bool) -> &'static str {
-    match (lang, is_dir) {
-        (Language::En, true) => "Folder",
-        (Language::En, false) => "File",
-        (Language::Vi, true) => "Thư mục",
-        (Language::Vi, false) => "Tệp",
+    if is_dir {
+        tr_pick(lang, "Folder", "Thư mục")
+    } else {
+        tr_pick(lang, "File", "Tệp")
     }
 }
 
 fn format_basket_category(lang: Language, category: FileVisualCategory) -> &'static str {
-    match (lang, category) {
-        (Language::En, FileVisualCategory::Media) => "Media",
-        (Language::En, FileVisualCategory::Archive) => "Archive",
-        (Language::En, FileVisualCategory::Code) => "Code",
-        (Language::En, FileVisualCategory::Document) => "Docs",
-        (Language::En, FileVisualCategory::AppOrBinary) => "App/Bin",
-        (Language::En, FileVisualCategory::SystemOrCache) => "Cache",
-        (Language::En, FileVisualCategory::Other) => "Other",
-        (Language::Vi, FileVisualCategory::Media) => "Đa phương tiện",
-        (Language::Vi, FileVisualCategory::Archive) => "Lưu trữ",
-        (Language::Vi, FileVisualCategory::Code) => "Mã nguồn",
-        (Language::Vi, FileVisualCategory::Document) => "Tài liệu",
-        (Language::Vi, FileVisualCategory::AppOrBinary) => "Ứng dụng",
-        (Language::Vi, FileVisualCategory::SystemOrCache) => "Bộ nhớ đệm",
-        (Language::Vi, FileVisualCategory::Other) => "Khác",
+    match category {
+        FileVisualCategory::Media => tr(lang, "gui.disk.media"),
+        FileVisualCategory::Archive => tr(lang, "gui.disk.archive"),
+        FileVisualCategory::Code => tr(lang, "gui.disk.code"),
+        FileVisualCategory::Document => tr(lang, "gui.disk.docs"),
+        FileVisualCategory::AppOrBinary => tr(lang, "gui.disk.app_bin"),
+        FileVisualCategory::SystemOrCache => tr_pick(lang, "Cache", "Bộ nhớ đệm"),
+        FileVisualCategory::Other => tr_pick(lang, "Other", "Khác"),
     }
 }
 
@@ -1845,26 +3501,18 @@ fn render_basket_clean_summary_banner<S: GuiHost>(
     } else {
         k.c.success
     };
-    let headline = match lang {
-        Language::En => format!(
-            "{} ({}) • {} freed • {} cleaned, {} skipped, {} failed",
+    let headline = tr_args(
+        lang,
+        "gui.disk.freed_cleaned_skipped_failed",
+        &[
             tr(lang, "space_lens.basket_summary_title"),
             localized_deletion_mode(lang, summary.mode),
-            format_bytes(summary.freed_bytes),
-            summary.succeeded_count,
-            summary.skipped_count,
-            summary.failed_count
-        ),
-        Language::Vi => format!(
-            "{} ({}) • đã giải phóng {} • {} đã dọn, {} bỏ qua, {} lỗi",
-            tr(lang, "space_lens.basket_summary_title"),
-            localized_deletion_mode(lang, summary.mode),
-            format_bytes(summary.freed_bytes),
-            summary.succeeded_count,
-            summary.skipped_count,
-            summary.failed_count
-        ),
-    };
+            &format_bytes(summary.freed_bytes),
+            &summary.succeeded_count.to_string(),
+            &summary.skipped_count.to_string(),
+            &summary.failed_count.to_string(),
+        ],
+    );
     let mut box_el = col()
         .key("disk-basket-clean-summary")
         .role("status")
@@ -2058,7 +3706,7 @@ fn render_basket_items_list<S: GuiHost>(
 /// Preserves `"disk-collector-basket-card"`, `"disk-basket-empty"`, `"disk-basket-item-{idx}"`,
 /// `"disk-basket-open-tab-btn"`, `"disk-basket-clear-btn"`, `"disk-basket-execute-btn"`.
 /// Chains `.role("region")` so `audit_runtime_layout` keeps `toolbar_count == 1`.
-fn render_sticky_collector_basket_dock<S: GuiHost>(
+pub(crate) fn render_sticky_collector_basket_dock<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     reduced_motion: bool,
@@ -2145,10 +3793,7 @@ fn render_sticky_collector_basket_dock<S: GuiHost>(
         .center_y()
         .child(status_pill(
             theme,
-            match lang {
-                Language::En => format!("{count} staged"),
-                Language::Vi => format!("{count} đã chọn"),
-            },
+            tr_fmt(lang, "gui.disk.staged", &[("count", &count.to_string())]),
             k.c.warning.fg,
             k.c.warning.bg,
             k.c.warning.border,
@@ -2211,10 +3856,11 @@ fn render_sticky_collector_basket_dock<S: GuiHost>(
     if items.len() > max_chips {
         chips = chips.child(neutral_badge(
             theme,
-            match lang {
-                Language::En => format!("+{} more", items.len() - max_chips),
-                Language::Vi => format!("+{} mục khác", items.len() - max_chips),
-            },
+            tr_args(
+                lang,
+                "gui.disk.more",
+                &[&(items.len() - max_chips).to_string()],
+            ),
         ));
     }
 
@@ -2282,10 +3928,11 @@ fn render_collector_basket_tab<S: GuiHost>(
                 .child(total_rolling)
                 .child(neutral_badge(
                     theme,
-                    match lang {
-                        Language::En => format!("{count} item(s) staged"),
-                        Language::Vi => format!("{count} mục đã chọn"),
-                    },
+                    tr_fmt(
+                        lang,
+                        "gui.disk.item_s_staged",
+                        &[("count", &count.to_string())],
+                    ),
                 )),
         )
         .child(deletion_mode_bar(
@@ -2361,10 +4008,11 @@ fn render_collector_basket_tab<S: GuiHost>(
         ));
     }
 
-    let subtitle = match lang {
-        Language::En => format!("{count} item(s) staged • {}", format_bytes(total)),
-        Language::Vi => format!("{count} mục đã chọn • {}", format_bytes(total)),
-    };
+    let subtitle = tr_fmt(
+        lang,
+        "gui.disk.item_s_staged_2",
+        &[("count", &count.to_string()), ("0", &format_bytes(total))],
+    );
 
     col()
         .key("disk-collector-basket-tab")
@@ -2451,6 +4099,22 @@ fn render_disk_snapshots_panel<S: GuiHost>(
             .key("disk-snapshot-export-btn")
     };
 
+    let export_ncdu2_btn = Button::new(tr(lang, "snapshot.export_ncdu2"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                GuiAction::ExportDiskSnapshotNcdu2 {
+                    root: None,
+                    out_path: None,
+                },
+            );
+        })
+        .build(k)
+        .key("disk-snapshot-export-ncdu2-btn");
+
     let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
@@ -2476,19 +4140,13 @@ fn render_disk_snapshots_panel<S: GuiHost>(
         .fill(k.c.layer_02)
         .border(1.0, k.c.border_weak)
         .child(
-            text(match lang {
-                Language::En => "Snapshot label:",
-                Language::Vi => "Nhãn snapshot:",
-            })
-            .font(k.ty.small_medium)
-            .color(k.c.text_muted),
+            text(tr(lang, "gui.disk.snapshot_label"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
         );
     for (idx, (_, en_lbl, vi_lbl)) in SNAPSHOT_LABEL_PRESETS.iter().enumerate() {
         let active = preset_idx == idx;
-        let lbl = match lang {
-            Language::En => *en_lbl,
-            Language::Vi => *vi_lbl,
-        };
+        let lbl = tr_pick(lang, en_lbl, vi_lbl);
         label_bar = label_bar.child(
             Button::new(lbl)
                 .variant(if active {
@@ -2522,6 +4180,7 @@ fn render_disk_snapshots_panel<S: GuiHost>(
         // Arbitrary 2-Snapshot Pair Diff selector when >= 2 snapshots exist
         if state.disk_snapshots.len() >= 2 {
             body = body.child(render_snapshot_pair_diff_selector(
+                state,
                 theme,
                 lang,
                 &state.disk_snapshots,
@@ -2531,7 +4190,19 @@ fn render_disk_snapshots_panel<S: GuiHost>(
             ));
         }
 
-        for (idx, snap) in state.disk_snapshots.iter().take(15).enumerate() {
+        let (snap_start, snap_end, snap_pager) = pagination_bar_with_page_size(
+            theme,
+            "disk-snapshots",
+            GuiListKind::DiskSnapshots,
+            state.disk_snapshots.len(),
+            15,
+            state,
+            dispatch,
+        );
+        for (idx, snap) in state.disk_snapshots[snap_start..snap_end]
+            .iter()
+            .enumerate()
+        {
             let sid_sel = snap.id.clone();
             let sid_diff = snap.id.clone();
             let sid_exp = snap.id.clone();
@@ -2552,16 +4223,15 @@ fn render_disk_snapshots_panel<S: GuiHost>(
                         .child(neutral_badge(theme, format_bytes(snap.total_bytes))),
                 )
                 .child(
-                    text(match lang {
-                        Language::En => format!(
-                            "{} • {} files • {} dirs",
-                            snap.root_path, snap.file_count, snap.dir_count
-                        ),
-                        Language::Vi => format!(
-                            "{} • {} tệp • {} thư mục",
-                            snap.root_path, snap.file_count, snap.dir_count
-                        ),
-                    })
+                    text(tr_args(
+                        lang,
+                        "gui.disk.files_dirs",
+                        &[
+                            &snap.root_path,
+                            &snap.file_count.to_string(),
+                            &snap.dir_count.to_string(),
+                        ],
+                    ))
                     .font(theme.ty_mono_path)
                     .color(k.c.text_muted)
                     .truncate(),
@@ -2634,6 +4304,9 @@ fn render_disk_snapshots_panel<S: GuiHost>(
                     dispatch,
                 ),
             );
+        }
+        if let Some(pager_el) = snap_pager {
+            body = body.child(pager_el);
         }
     }
 
@@ -2738,12 +4411,19 @@ fn render_disk_snapshots_panel<S: GuiHost>(
         None,
         Some(k.c.info.fg),
         None,
-        vec![save_btn, diff_selected_btn, export_btn, refresh_btn],
+        vec![
+            save_btn,
+            diff_selected_btn,
+            export_btn,
+            export_ncdu2_btn,
+            refresh_btn,
+        ],
         body,
     )
 }
 
 fn render_snapshot_pair_diff_selector<S: GuiHost>(
+    state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
     snapshots: &[DiskSnapshotSummary],
@@ -2770,14 +4450,20 @@ fn render_snapshot_pair_diff_selector<S: GuiHost>(
         .center_y()
         .flex_wrap()
         .child(
-            text(match lang {
-                Language::En => "Compare Before:",
-                Language::Vi => "So sánh Trước:",
-            })
-            .font(k.ty.small_medium)
-            .color(k.c.text_muted),
+            text(tr(lang, "gui.disk.compare_before"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
         );
-    for (idx, snap) in snapshots.iter().take(15).enumerate() {
+    let (pair_start, pair_end, pair_pager) = pagination_bar_with_page_size(
+        theme,
+        "disk-snap-pair",
+        GuiListKind::DiskSnapshots,
+        snapshots.len(),
+        15,
+        state,
+        dispatch,
+    );
+    for (idx, snap) in snapshots[pair_start..pair_end].iter().enumerate() {
         let active = snap.id == effective_before;
         let sid = snap.id.clone();
         let lbl = snap.label.as_deref().unwrap_or(snap.id.as_str());
@@ -2823,6 +4509,9 @@ fn render_snapshot_pair_diff_selector<S: GuiHost>(
                 .key(format!("disk-snap-pair-before-{idx}")),
         );
     }
+    if let Some(pager_el) = pair_pager {
+        before_row = before_row.child(pager_el);
+    }
 
     let mut after_row = row()
         .w_full()
@@ -2831,44 +4520,38 @@ fn render_snapshot_pair_diff_selector<S: GuiHost>(
         .center_y()
         .flex_wrap()
         .child(
-            text(match lang {
-                Language::En => "After:",
-                Language::Vi => "Sau:",
-            })
-            .font(k.ty.small_medium)
-            .color(k.c.text_muted),
+            text(tr(lang, "gui.disk.after"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
         );
     let live_active = effective_after.is_none();
     let live_before_id = effective_before.to_string();
     after_row = after_row.child(
-        Button::new(match lang {
-            Language::En => "Live Disk",
-            Language::Vi => "Ổ đĩa hiện tại",
-        })
-        .variant(if live_active {
-            ButtonVariant::Submit
-        } else {
-            ButtonVariant::Outline
-        })
-        .control_size(ControlSize::Mini)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            update_disk_local(s.gui(), |entry| {
-                entry.pair_after_id = None;
-            });
-            dispatch(
-                s,
-                tx,
-                GuiAction::DiffDiskSnapshots {
-                    before_id: live_before_id.clone(),
-                    after_id: None,
-                },
-            );
-        })
-        .build(k)
-        .key("disk-snap-pair-after-live"),
+        Button::new(tr(lang, "gui.disk.live_disk"))
+            .variant(if live_active {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Outline
+            })
+            .control_size(ControlSize::Mini)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                update_disk_local(s.gui(), |entry| {
+                    entry.pair_after_id = None;
+                });
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::DiffDiskSnapshots {
+                        before_id: live_before_id.clone(),
+                        after_id: None,
+                    },
+                );
+            })
+            .build(k)
+            .key("disk-snap-pair-after-live"),
     );
 
-    for (idx, snap) in snapshots.iter().take(15).enumerate() {
+    for (idx, snap) in snapshots[pair_start..pair_end].iter().enumerate() {
         let active = effective_after == Some(snap.id.as_str());
         let same_as_before = snap.id == effective_before;
         let sid = snap.id.clone();
@@ -2909,25 +4592,22 @@ fn render_snapshot_pair_diff_selector<S: GuiHost>(
     let diff_pair_disabled = diff_pair_before.is_empty()
         || diff_pair_after.as_deref() == Some(diff_pair_before.as_str());
     after_row = after_row.child(
-        Button::new(match lang {
-            Language::En => "Compare Pair",
-            Language::Vi => "So sánh cặp",
-        })
-        .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Mini)
-        .disabled(diff_pair_disabled)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(
-                s,
-                tx,
-                GuiAction::DiffDiskSnapshots {
-                    before_id: diff_pair_before.clone(),
-                    after_id: diff_pair_after.clone(),
-                },
-            );
-        })
-        .build(k)
-        .key("disk-snapshot-pair-diff-btn"),
+        Button::new(tr(lang, "gui.disk.compare_pair"))
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Mini)
+            .disabled(diff_pair_disabled)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::DiffDiskSnapshots {
+                        before_id: diff_pair_before.clone(),
+                        after_id: diff_pair_after.clone(),
+                    },
+                );
+            })
+            .build(k)
+            .key("disk-snapshot-pair-diff-btn"),
     );
 
     let mut box_col = col()
@@ -2992,10 +4672,7 @@ fn render_snapshot_pair_diff_selector<S: GuiHost>(
                 .child(
                     MetricTile::new(
                         "disk-pair-delta-files",
-                        match lang {
-                            Language::En => "Files Delta",
-                            Language::Vi => "Chênh lệch tệp",
-                        },
+                        tr(lang, "gui.disk.files_delta"),
                         format!("{file_delta:+}"),
                     )
                     .size(MetricTileSize::Compact)
@@ -3008,10 +4685,7 @@ fn render_snapshot_pair_diff_selector<S: GuiHost>(
                 .child(
                     MetricTile::new(
                         "disk-pair-delta-dirs",
-                        match lang {
-                            Language::En => "Dirs Delta",
-                            Language::Vi => "Chênh lệch thư mục",
-                        },
+                        tr(lang, "gui.disk.dirs_delta"),
                         format!("{dir_delta:+}"),
                     )
                     .size(MetricTileSize::Compact)
@@ -3113,28 +4787,30 @@ fn render_large_old<S: GuiHost>(
                 .key("disk-clean-large-btn"),
         );
 
-    let base_files = state.filtered_large_files();
-    let hist_card = render_large_files_histogram_card(state, theme, lang, &base_files, dispatch);
+    let hist_card = render_large_files_histogram_card(state, theme, lang, dispatch);
 
-    let files = filtered_large_files_with_bucket(state);
+    let filtered_large_len = state.filtered_large_files_with_bucket_len();
     let is_loading = state.large_files.is_empty()
         && (state.busy || state.active_slot_count > 0 || state.pending_large_files_root.is_some());
 
     let list_col = if is_loading {
-        skeleton_table_rows(theme, "disk-large-loading-skeleton", 6, reduced_motion)
-    } else if files.is_empty() {
+        skeleton_table_rows(
+            theme,
+            lang,
+            "disk-large-loading-skeleton",
+            6,
+            reduced_motion,
+        )
+    } else if filtered_large_len == 0 {
         let reset_cta = if state.large_files_size_bucket.is_some() {
             Some(
-                Button::new(match lang {
-                    Language::En => "Show All Sizes",
-                    Language::Vi => "Hiện tất cả kích thước",
-                })
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetLargeFilesSizeBucket(None));
-                })
-                .build(k),
+                Button::new(tr(lang, "gui.disk.show_all_sizes"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SetLargeFilesSizeBucket(None));
+                    })
+                    .build(k),
             )
         } else {
             None
@@ -3145,52 +4821,31 @@ fn render_large_old<S: GuiHost>(
             &glyphs::SPARKLE,
             Some(k.c.info.fg),
             tr(lang, "gui.disk.tab_large"),
-            match lang {
-                Language::En => "No files match the current size, bucket, and age filters.",
-                Language::Vi => "Không có tệp nào khớp với bộ lọc kích thước và độ tuổi hiện tại.",
-            },
+            tr(lang, "gui.disk.no_files_match_the_current"),
             reset_cta,
         )
     } else {
         let theme_cell = theme.clone();
         let accent = k.c.text_accent;
-        let col_path = match lang {
-            Language::En => "File Path",
-            Language::Vi => "Đường dẫn tệp",
-        };
-        let col_type = match lang {
-            Language::En => "Type",
-            Language::Vi => "Loại",
-        };
-        let col_age = match lang {
-            Language::En => "Age",
-            Language::Vi => "Tuổi",
-        };
-        let col_size = match lang {
-            Language::En => "Size",
-            Language::Vi => "Dung lượng",
-        };
-        let col_stage = match lang {
-            Language::En => "Basket",
-            Language::Vi => "Giỏ gom",
-        };
+        let col_path = tr(lang, "gui.disk.file_path");
+        let col_type = tr(lang, "gui.disk.type");
+        let col_age = tr_pick(lang, "Age", "Tuổi");
+        let col_size = tr(lang, "gui.sort.size");
+        let col_stage = tr(lang, "gui.disk.basket");
         let table = Table::new(
             |s: &S| &s.gui().widgets.large_files_table,
             |s: &mut S| &mut s.gui_mut().widgets.large_files_table,
-            |s: &S| filtered_large_files_with_bucket(s.gui()).len(),
+            |s: &S| s.gui().filtered_large_files_with_bucket_len(),
             |s: &S, i| {
-                filtered_large_files_with_bucket(s.gui())
-                    .get(i)
+                s.gui()
+                    .filtered_large_file_with_bucket_at(i)
                     .map(|f| Cow::Owned(f.path.display().to_string()))
                     .unwrap_or(Cow::Borrowed(""))
             },
         )
         .column(
             TableColumn::new("sel", "")
-                .label(match lang {
-                    Language::En => "Select",
-                    Language::Vi => "Chọn",
-                })
+                .label(tr_pick(lang, "Select", "Chọn"))
                 .width(34.0)
                 .min(34.0)
                 .max(34.0)
@@ -3217,8 +4872,7 @@ fn render_large_old<S: GuiHost>(
         })
         .scroll_bar(true)
         .cell(move |s: &S, i, col_id| {
-            let entries = filtered_large_files_with_bucket(s.gui());
-            let Some(entry) = entries.get(i) else {
+            let Some(entry) = s.gui().filtered_large_file_with_bucket_at(i) else {
                 return Cell::text("");
             };
             let cell_lang = s.gui().active_lang();
@@ -3249,12 +4903,9 @@ fn render_large_old<S: GuiHost>(
                     cell_lang,
                     &entry.path,
                 )),
-                "age" => Cell::text(match cell_lang {
-                    Language::En => format!("{}d", entry.age_days),
-                    Language::Vi => format!("{}n", entry.age_days),
-                })
-                .muted()
-                .mono(),
+                "age" => Cell::text(tr_args(lang, "gui.disk.d", &[&entry.age_days.to_string()]))
+                    .muted()
+                    .mono(),
                 "size" => Cell::text(format_bytes(entry.size_bytes))
                     .mono()
                     .color(accent),
@@ -3265,17 +4916,11 @@ fn render_large_old<S: GuiHost>(
                     let p = entry.path.clone();
                     let sz = entry.size_bytes;
                     let lbl = if staged {
-                        match cell_lang {
-                            Language::En => "✓ Staged",
-                            Language::Vi => "✓ Đã chọn",
-                        }
+                        tr_pick(cell_lang, "✓ Staged", "✓ Đã chọn")
                     } else if covered {
                         tr(cell_lang, "space_lens.in_parent_pill")
                     } else {
-                        match cell_lang {
-                            Language::En => "+ Stage",
-                            Language::Vi => "+ Giỏ",
-                        }
+                        tr_pick(cell_lang, "+ Stage", "+ Giỏ")
                     };
                     Cell::el(
                         Button::new(lbl)
@@ -3305,7 +4950,7 @@ fn render_large_old<S: GuiHost>(
         })
         .build(host, k);
 
-        let table_h = (files.len() as f32 * 36.0 + 36.0).clamp(180.0, 420.0);
+        let table_h = (filtered_large_len as f32 * 36.0 + 36.0).clamp(180.0, 420.0);
         apply_card_surface(
             el().w_full()
                 .min_w(0.0)
@@ -3322,18 +4967,16 @@ fn render_large_old<S: GuiHost>(
         .large_files_table
         .cursor()
         .and_then(|cur| {
-            files
-                .iter()
-                .copied()
+            (0..filtered_large_len)
+                .filter_map(|i| state.filtered_large_file_with_bucket_at(i))
                 .find(|f| f.path.to_string_lossy() == cur)
         })
         .or_else(|| {
-            files
-                .iter()
-                .copied()
+            (0..filtered_large_len)
+                .filter_map(|i| state.filtered_large_file_with_bucket_at(i))
                 .find(|f| state.is_large_file_selected(&f.path))
         })
-        .or_else(|| files.first().copied())
+        .or_else(|| state.filtered_large_file_with_bucket_at(0))
         .map(|entry| {
             let entry_path = entry.path.clone();
             let entry_bytes = entry.size_bytes;
@@ -3369,10 +5012,7 @@ fn render_large_old<S: GuiHost>(
                     .path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or(match lang {
-                        Language::En => "Large File",
-                        Language::Vi => "Tệp lớn",
-                    }),
+                    .unwrap_or_else(|| tr(lang, "gui.disk.large_file")),
                 None,
                 Some(k.c.warning.fg),
                 None,
@@ -3385,32 +5025,20 @@ fn render_large_old<S: GuiHost>(
                     .gap(6.0)
                     .child(kv_row(
                         theme,
-                        match lang {
-                            Language::En => "Path",
-                            Language::Vi => "Đường dẫn",
-                        },
+                        tr(lang, "cleaner.path"),
                         entry.path.display().to_string(),
                         true,
                     ))
                     .child(kv_row(
                         theme,
-                        match lang {
-                            Language::En => "Size",
-                            Language::Vi => "Dung lượng",
-                        },
+                        tr(lang, "gui.sort.size"),
                         format_bytes(entry.size_bytes),
                         true,
                     ))
                     .child(kv_row(
                         theme,
-                        match lang {
-                            Language::En => "Age",
-                            Language::Vi => "Tuổi tệp",
-                        },
-                        match lang {
-                            Language::En => format!("{} day(s)", entry.age_days),
-                            Language::Vi => format!("{} ngày", entry.age_days),
-                        },
+                        tr_pick(lang, "Age", "Tuổi tệp"),
+                        tr_args(lang, "gui.disk.day_s", &[&entry.age_days.to_string()]),
                         true,
                     ))
                     .child(kv_row(
@@ -3446,13 +5074,6 @@ fn render_large_old<S: GuiHost>(
         out = out.child(insp);
     }
 
-    // Floating Glass Sticky Collector Basket Dock whenever basket is non-empty on Large & Old,
-    // preceded by bottom scroll clearance so users can scroll the last row above the dock.
-    if !state.collector_basket.is_empty() {
-        out = out.child(el().w_full().h(76.0).a11y_hidden()).child(
-            render_sticky_collector_basket_dock(state, theme, reduced_motion, dispatch),
-        );
-    }
     out
 }
 
@@ -3460,17 +5081,10 @@ fn render_large_files_histogram_card<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
-    base_files: &[&LargeFileEntry],
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let mut counts = [0u32; 5];
-    let mut bucket_bytes = [0u64; 5];
-    for entry in base_files {
-        let b = large_size_bucket_for_bytes(entry.size_bytes);
-        counts[b] += 1;
-        bucket_bytes[b] = bucket_bytes[b].saturating_add(entry.size_bytes);
-    }
+    let (counts, bucket_bytes) = state.large_file_bucket_histogram();
 
     let bars: Vec<(String, f32)> = (0..5)
         .map(|idx| (large_size_bucket_label(idx).to_string(), counts[idx] as f32))
@@ -3483,10 +5097,7 @@ fn render_large_files_histogram_card<S: GuiHost>(
     let chart = interactive_bar_chart(
         theme,
         "disk-large-size-histogram",
-        match lang {
-            Language::En => "Size Distribution Histogram",
-            Language::Vi => "Biểu đồ phân bố dung lượng",
-        },
+        tr(lang, "gui.disk.size_distribution_histogram"),
         &bars,
         false,
         96.0,
@@ -3494,10 +5105,7 @@ fn render_large_files_histogram_card<S: GuiHost>(
         chart_hovered,
         move |v| {
             let n = v.round().max(0.0) as u32;
-            match lang {
-                Language::En => format!("{n} file(s)"),
-                Language::Vi => format!("{n} tệp"),
-            }
+            tr_fmt(lang, "gui.disk.file_s", &[("n", &n.to_string())])
         },
         |s: &mut S, idx| {
             update_disk_local(s.gui(), |entry| {
@@ -3514,10 +5122,11 @@ fn render_large_files_histogram_card<S: GuiHost>(
         .center_y()
         .flex_wrap()
         .child(
-            Button::new(match lang {
-                Language::En => format!("All ({})", base_files.len()),
-                Language::Vi => format!("Tất cả ({})", base_files.len()),
-            })
+            Button::new(tr_args(
+                lang,
+                "gui.agents.all",
+                &[&state.filtered_large_files_len().to_string()],
+            ))
             .variant(if active_bucket.is_none() {
                 ButtonVariant::Submit
             } else {
@@ -3570,18 +5179,8 @@ fn render_large_files_histogram_card<S: GuiHost>(
     bento_card(
         theme,
         "disk-large-histogram-card",
-        match lang {
-            Language::En => "Size Distribution",
-            Language::Vi => "Phân bố dung lượng",
-        },
-        Some(match lang {
-            Language::En => {
-                "Select any size bucket below to filter the Large & Old Files table.".to_string()
-            }
-            Language::Vi => {
-                "Chọn một khoảng dung lượng bên dưới để lọc nhanh bảng Tệp lớn & cũ.".to_string()
-            }
-        }),
+        tr(lang, "gui.disk.size_distribution"),
+        Some(tr(lang, "gui.disk.select_any_size_bucket_below").to_string()),
         Some(theme.chart_palette[0]),
         None,
         vec![],
@@ -3628,16 +5227,13 @@ fn render_dupes_hygiene<S: GuiHost>(
 
     let dupes_card = match state.dupes_mode {
         DupesMode::Exact => {
-            let scan_btn = Button::new(match lang {
-                Language::En => "Scan Exact BLAKE3",
-                Language::Vi => "Quét trùng lặp BLAKE3",
-            })
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::ScanExactDuplicates);
-            })
-            .build(k);
+            let scan_btn = Button::new(tr(lang, "gui.disk.scan_exact_blake3"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ScanExactDuplicates);
+                })
+                .build(k);
             let clean_btn = Button::new(tr(lang, "gui.cleaner.run_clean"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
@@ -3660,6 +5256,21 @@ fn render_dupes_hygiene<S: GuiHost>(
                 })
                 .build(k)
                 .key("disk-dupes-reflink-btn");
+            let extent_btn = Button::new(tr(lang, "dedupe.action_extent"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(state.selected_dupe_paths.is_empty())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::RequestDedupeZeroLoss {
+                            action: DedupeAction::ExtentDedupe,
+                        },
+                    );
+                })
+                .build(k)
+                .key("disk-dupes-extent-btn");
             let hardlink_btn = Button::new(tr(lang, "dedupe.action_hardlink"))
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Small)
@@ -3682,7 +5293,15 @@ fn render_dupes_hygiene<S: GuiHost>(
                         .color(k.c.text_muted)
                         .wrap(),
                 );
-                for (gi, grp) in rep.groups.iter().take(20).enumerate() {
+                let (d_start, d_end, d_pager) = pagination_bar(
+                    theme,
+                    "disk-exact-dupes",
+                    GuiListKind::DiskExactDupes,
+                    rep.groups.len(),
+                    state,
+                    dispatch,
+                );
+                for (gi, grp) in rep.groups[d_start..d_end].iter().enumerate() {
                     let mut paths_col = col().w_full().gap(4.0);
                     let keep_prefix = format!("{} ", tr(lang, "disk.dupe_keep_tag"));
                     for (pi, p) in grp.paths.iter().enumerate() {
@@ -3707,15 +5326,12 @@ fn render_dupes_hygiene<S: GuiHost>(
                     }
                     gcol = gcol.child(section_card(
                         theme,
-                        &format!("exact-dupe-grp-{gi}"),
-                        match lang {
-                            Language::En => {
-                                format!("Group ({} wasted)", format_bytes(grp.wasted_bytes))
-                            }
-                            Language::Vi => {
-                                format!("Nhóm (lãng phí {})", format_bytes(grp.wasted_bytes))
-                            }
-                        },
+                        &format!("exact-dupe-grp-{}", d_start + gi),
+                        tr_args(
+                            lang,
+                            "gui.disk.group_wasted",
+                            &[&format_bytes(grp.wasted_bytes)],
+                        ),
                         None,
                         None,
                         None,
@@ -3723,16 +5339,16 @@ fn render_dupes_hygiene<S: GuiHost>(
                         paths_col,
                     ));
                 }
+                if let Some(pager) = d_pager {
+                    gcol = gcol.child(pager);
+                }
                 gcol
             } else {
                 empty_state(
                     theme,
                     "exact-dupes-empty",
                     tr(lang, "gui.disk.dupes_exact"),
-                    match lang {
-                        Language::En => "Scan for byte-identical BLAKE3 duplicate files.",
-                        Language::Vi => "Quét các tệp trùng lặp từng byte bằng BLAKE3.",
-                    },
+                    tr(lang, "gui.disk.scan_for_byte_identical_blake3"),
                 )
             };
             if let Some(dedupe) = &state.last_zero_loss_dedupe {
@@ -3741,24 +5357,17 @@ fn render_dupes_hygiene<S: GuiHost>(
                     .gap(6.0)
                     .child(status_pill(
                         theme,
-                        match lang {
-                            Language::En => format!(
-                                "{}: {} ({} ok, {} skipped, {} failed)",
+                        tr_args(
+                            lang,
+                            "gui.disk.ok_skipped_failed",
+                            &[
                                 tr(lang, "dedupe.reclaimed_zero_loss"),
-                                format_bytes(dedupe.total_reclaimed_bytes),
-                                dedupe.succeeded_count,
-                                dedupe.skipped_unsupported_count,
-                                dedupe.failed_count
-                            ),
-                            Language::Vi => format!(
-                                "{}: {} ({} xong, {} bỏ qua, {} lỗi)",
-                                tr(lang, "dedupe.reclaimed_zero_loss"),
-                                format_bytes(dedupe.total_reclaimed_bytes),
-                                dedupe.succeeded_count,
-                                dedupe.skipped_unsupported_count,
-                                dedupe.failed_count
-                            ),
-                        },
+                                &format_bytes(dedupe.total_reclaimed_bytes),
+                                &dedupe.succeeded_count.to_string(),
+                                &dedupe.skipped_unsupported_count.to_string(),
+                                &dedupe.failed_count.to_string(),
+                            ],
+                        ),
                         k.c.success.fg,
                         k.c.success.bg,
                         k.c.success.border,
@@ -3772,33 +5381,46 @@ fn render_dupes_hygiene<S: GuiHost>(
                 None,
                 None,
                 None,
-                vec![scan_btn, reflink_btn, hardlink_btn, clean_btn],
+                vec![scan_btn, reflink_btn, extent_btn, hardlink_btn, clean_btn],
                 body,
             )
         }
         DupesMode::Media => {
-            let scan_btn = Button::new(match lang {
-                Language::En => "Scan Media Duplicates",
-                Language::Vi => "Quét media trùng lặp",
-            })
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::ScanMediaDuplicates);
-            })
-            .build(k)
-            .key("disk-media-scan-btn");
-            let trash_btn = Button::new(match lang {
-                Language::En => "Move Selected to Trash",
-                Language::Vi => "Chuyển mục đã chọn vào Thùng rác",
-            })
-            .variant(ButtonVariant::Submit)
-            .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::RequestCleanMediaDuplicates);
-            })
-            .build(k)
-            .key("disk-media-trash-btn");
+            let scan_btn = Button::new(tr(lang, "gui.disk.scan_media_duplicates"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ScanMediaDuplicates);
+                })
+                .build(k)
+                .key("disk-media-scan-btn");
+            let (media_clean_label, media_clean_variant) = match state.deletion_mode {
+                DeletionMode::DryRun => (
+                    tr(lang, "gui.disk.media_clean_dry_run_btn"),
+                    ButtonVariant::Outline,
+                ),
+                DeletionMode::Trash => (
+                    tr(lang, "gui.disk.move_selected_to_trash"),
+                    ButtonVariant::Submit,
+                ),
+                DeletionMode::Permanent => (
+                    tr(lang, "gui.disk.media_clean_perm_btn"),
+                    ButtonVariant::Danger,
+                ),
+                DeletionMode::Shred => (
+                    tr(lang, "gui.disk.media_clean_shred_btn"),
+                    ButtonVariant::Danger,
+                ),
+            };
+            let trash_btn = Button::new(media_clean_label)
+                .variant(media_clean_variant)
+                .control_size(ControlSize::Small)
+                .disabled(state.backend_read_only)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RequestCleanMediaDuplicates);
+                })
+                .build(k)
+                .key("disk-media-trash-btn");
 
             let dist_labels: Vec<String> = HAMMING_PRESETS.iter().map(|d| d.to_string()).collect();
             let dist_refs: Vec<&str> = dist_labels.iter().map(String::as_str).collect();
@@ -3838,57 +5460,191 @@ fn render_dupes_hygiene<S: GuiHost>(
             let mut mcol = col().w_full().gap(8.0).child(media_controls);
             if let Some(rep) = &state.media_duplicates {
                 mcol = mcol.child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .flex_wrap()
-                        .center_y()
-                        .child(
-                            text(match lang {
-                                Language::En => format!(
-                                    "{} groups • {} reclaimable • {} images / {} audio / {} video ({} cache hits)",
-                                    rep.groups.len(),
-                                    format_bytes(rep.total_wasted_bytes),
-                                    rep.scanned_images,
-                                    rep.scanned_audio,
-                                    rep.scanned_video,
-                                    rep.cache_hits
-                                ),
-                                Language::Vi => format!(
-                                    "{} nhóm • {} có thể giải phóng • {} ảnh / {} âm thanh / {} video ({} từ cache)",
-                                    rep.groups.len(),
-                                    format_bytes(rep.total_wasted_bytes),
-                                    rep.scanned_images,
-                                    rep.scanned_audio,
-                                    rep.scanned_video,
-                                    rep.cache_hits
-                                ),
-                            })
-                            .key("disk-media-summary")
-                            .font(k.ty.small_medium)
-                            .color(k.c.text_muted),
-                        ),
+                    row().w_full().gap(8.0).flex_wrap().center_y().child(
+                        text(tr_args(
+                            lang,
+                            "gui.disk.groups_reclaimable_images_audio_vide",
+                            &[
+                                &rep.groups.len().to_string(),
+                                &format_bytes(rep.total_wasted_bytes),
+                                &rep.scanned_images.to_string(),
+                                &rep.scanned_audio.to_string(),
+                                &rep.scanned_video.to_string(),
+                                &rep.cache_hits.to_string(),
+                            ],
+                        ))
+                        .key("disk-media-summary")
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted),
+                    ),
                 );
                 if rep.video_skipped_no_ffmpeg {
                     mcol = mcol.child(status_pill(
                         theme,
-                        match lang {
-                            Language::En => "Video similarity skipped (ffmpeg not found in PATH)",
-                            Language::Vi => {
-                                "Bỏ qua so sánh video (không tìm thấy ffmpeg trong PATH)"
-                            }
-                        },
+                        tr(lang, "gui.disk.video_similarity_skipped_ffmpeg_not"),
                         k.c.warning.fg,
                         k.c.warning.bg,
                         k.c.warning.border,
                     ));
                 }
 
-                for (gi, grp) in rep.groups.iter().take(20).enumerate() {
-                    let mut items_col = col()
-                        .key(format!("disk-media-group-{gi}"))
+                // Media Dupes 2.0: Explicit "Select Similars" rules + "Select all non-keep" + Thumbnail loader
+                let strategies = [
+                    (
+                        SmartSelectStrategy::LowestResolution,
+                        "media_dupes.rule_lowest_res",
+                    ),
+                    (
+                        SmartSelectStrategy::SmallestSize,
+                        "media_dupes.rule_smallest",
+                    ),
+                    (
+                        SmartSelectStrategy::OldestModified,
+                        "media_dupes.rule_oldest",
+                    ),
+                    (
+                        SmartSelectStrategy::NewestModified,
+                        "media_dupes.rule_newest",
+                    ),
+                    (
+                        SmartSelectStrategy::PathPriority,
+                        "media_dupes.rule_path_prio",
+                    ),
+                ];
+                let mut select_bar = row()
+                    .key("disk-media-select-similars-bar")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(
+                        text(tr(lang, "media_dupes.select_similars_label"))
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_muted),
+                    );
+                for (sidx, (strategy, key_str)) in strategies.into_iter().enumerate() {
+                    let active = state.media_smart_strategy == strategy;
+                    select_bar = select_bar.child(
+                        Button::new(tr(lang, key_str))
+                            .variant(if active {
+                                ButtonVariant::Submit
+                            } else {
+                                ButtonVariant::Outline
+                            })
+                            .control_size(ControlSize::Mini)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::SelectMediaSimilars(strategy));
+                            })
+                            .build(k)
+                            .key(format!("disk-media-rule-{sidx}")),
+                    );
+                }
+                select_bar = select_bar
+                    .child(
+                        Button::new(tr(lang, "media_dupes.select_all_non_keep"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Mini)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::SelectAllMediaNonKeep);
+                            })
+                            .build(k)
+                            .key("disk-media-select-non-keep-btn"),
+                    )
+                    .child(
+                        Button::new(tr(lang, "media_dupes.load_thumbnails"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Mini)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::LoadVisibleMediaThumbnails);
+                            })
+                            .build(k)
+                            .key("disk-media-load-thumbs-btn"),
+                    );
+                mcol = mcol.child(select_bar);
+
+                if let Some(learned) = state.media_learning_prompt_strategy {
+                    mcol = mcol.child(
+                        row()
+                            .key("disk-media-adaptive-learning-banner")
+                            .role("status")
+                            .w_full()
+                            .min_w(0.0)
+                            .padding(8.0)
+                            .gap(8.0)
+                            .center_y()
+                            .flex_wrap()
+                            .radius(k.radius.sm)
+                            .fill(k.c.info.bg)
+                            .border(1.0, k.c.info.border)
+                            .child(
+                                text(tr_fmt(
+                                    lang,
+                                    "media_dupes.adaptive_learning_prompt",
+                                    &[(
+                                        "strategy",
+                                        tr(lang, media_smart_strategy_i18n_key(learned)),
+                                    )],
+                                ))
+                                .font(k.ty.small_medium)
+                                .color(k.c.info.fg)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap(),
+                            )
+                            .child(
+                                Button::new(tr(lang, "media_dupes.save_rule_btn"))
+                                    .variant(ButtonVariant::Submit)
+                                    .control_size(ControlSize::Mini)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::ApplyMediaLearningPreference(true),
+                                        );
+                                    })
+                                    .build(k)
+                                    .key("disk-media-learning-accept-btn"),
+                            )
+                            .child(
+                                Button::new(tr(lang, "gui.modal.btn_close"))
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Mini)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::ApplyMediaLearningPreference(false),
+                                        );
+                                    })
+                                    .build(k)
+                                    .key("disk-media-learning-dismiss-btn"),
+                            ),
+                    );
+                }
+
+                let (m_start, m_end, m_pager) = pagination_bar(
+                    theme,
+                    "disk-media-dupes",
+                    GuiListKind::DiskMediaDupes,
+                    rep.groups.len(),
+                    state,
+                    dispatch,
+                );
+
+                for (gi, grp) in rep.groups[m_start..m_end].iter().enumerate() {
+                    let abs_gi = m_start + gi;
+                    let keep_item = grp
+                        .items
+                        .iter()
+                        .find(|i| i.is_recommended_keep)
+                        .or_else(|| grp.items.first());
+                    let mut items_row = row()
+                        .key(format!("disk-media-group-{abs_gi}"))
                         .w_full()
-                        .gap(4.0);
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .flex_wrap();
                     let media_keep_prefix = format!("{} ", tr(lang, "disk.dupe_keep_tag"));
                     for (ii, item) in grp.items.iter().enumerate() {
                         let p = item.path.clone();
@@ -3902,42 +5658,95 @@ fn render_dupes_hygiene<S: GuiHost>(
                             (Some(w), Some(h)) => format!(" • {w}x{h}"),
                             _ => String::new(),
                         };
-                        items_col = items_col.child(
-                            row()
-                                .key(format!("disk-media-item-{gi}-{ii}"))
+                        let badges = keep_item
+                            .map(|k_item| compute_media_diff_badges(k_item, item))
+                            .unwrap_or_default();
+
+                        let thumb_box = if let Some(px) =
+                            state.widgets.media_thumbnail_pixels.get(&item.path)
+                        {
+                            el().key(format!("disk-media-thumb-{abs_gi}-{ii}"))
+                                .w(160.0)
+                                .h(160.0)
+                                .radius(k.radius.xs)
+                                .pixels_fit(px, SurfaceFit::Fit)
+                        } else {
+                            el().key(format!("disk-media-thumb-{abs_gi}-{ii}"))
+                                .w(160.0)
+                                .h(160.0)
+                                .radius(k.radius.xs)
+                                .fill(k.c.layer_03)
+                                .border(1.0, k.c.border_muted)
+                                .center()
+                                .child(
+                                    text(format!("{:?}", item.kind))
+                                        .font(k.ty.small_medium)
+                                        .color(k.c.text_muted),
+                                )
+                        };
+
+                        let mut badge_row = row().gap(4.0).flex_wrap();
+                        for badge in badges {
+                            let badge_txt = match badge {
+                                MediaDiffBadge::EarlierExif { .. } => {
+                                    tr(lang, "media_dupes.badge_earlier_exif").to_string()
+                                }
+                                other => other.label().to_string(),
+                            };
+                            badge_row = badge_row.child(status_pill(
+                                theme,
+                                badge_txt,
+                                k.c.info.fg,
+                                k.c.info.bg,
+                                k.c.info.border,
+                            ));
+                        }
+
+                        items_row = items_row.child(
+                            col()
+                                .key(format!("disk-media-item-{abs_gi}-{ii}"))
                                 .role("checkbox")
                                 .label(format!(
                                     "{keep_tag}{} ({}{dims})",
                                     item.path.display(),
                                     format_bytes(item.size_bytes),
                                 ))
-                                .w_full()
-                                .padding(6.0)
-                                .gap(8.0)
+                                .w(184.0)
+                                .min_w(168.0)
+                                .padding(8.0)
+                                .gap(6.0)
                                 .radius(k.radius.xs)
                                 .fill(if sel { k.c.layer_03 } else { k.c.layer_02 })
+                                .border(1.0, if sel { k.c.bg_accent } else { k.c.border_muted })
                                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::ToggleMediaDuplicate(p.clone()));
                                 })
+                                .child(thumb_box)
+                                .child(badge_row)
                                 .child(
                                     text(format!("{keep_tag}{}", item.path.display()))
                                         .font(k.ty.mono)
                                         .color(k.c.text_base)
                                         .truncate(),
+                                )
+                                .child(
+                                    text(format!("{}{dims}", format_bytes(item.size_bytes)))
+                                        .font(theme.ty_mono_num)
+                                        .color(k.c.text_muted),
                                 ),
                         );
                     }
-                    mcol = mcol.child(items_col);
+                    mcol = mcol.child(items_row);
+                }
+                if let Some(pager) = m_pager {
+                    mcol = mcol.child(pager);
                 }
             } else {
                 mcol = mcol.child(empty_state(
                     theme,
                     "media-dupes-empty",
                     tr(lang, "gui.disk.dupes_media"),
-                    match lang {
-                        Language::En => "Scan perceptual image/audio/video similarity.",
-                        Language::Vi => "Quét độ tương đồng hình ảnh/âm thanh/video.",
-                    },
+                    tr(lang, "gui.disk.scan_perceptual_image_audio_video"),
                 ));
             }
             section_card(
@@ -3954,17 +5763,14 @@ fn render_dupes_hygiene<S: GuiHost>(
     };
 
     // Hygiene (Empty Dirs & Broken Symlinks) + Broken Files & Bad Extensions card
-    let hygiene_scan_btn = Button::new(match lang {
-        Language::En => "Scan Hygiene",
-        Language::Vi => "Quét vệ sinh tệp",
-    })
-    .variant(ButtonVariant::Outline)
-    .control_size(ControlSize::Small)
-    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-        dispatch(s, tx, GuiAction::ScanExactDuplicates);
-    })
-    .build(k)
-    .key("disk-hygiene-scan-btn");
+    let hygiene_scan_btn = Button::new(tr(lang, "gui.disk.scan_hygiene"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ScanHygiene);
+        })
+        .build(k)
+        .key("disk-hygiene-scan-btn");
     let hygiene_clean_btn = Button::new(tr(lang, "gui.disk.delete_hygiene"))
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
@@ -3975,17 +5781,14 @@ fn render_dupes_hygiene<S: GuiHost>(
         .build(k)
         .key("disk-hygiene-clean-btn");
 
-    let broken_scan_btn = Button::new(match lang {
-        Language::En => "Scan Broken Files",
-        Language::Vi => "Quét tệp lỗi",
-    })
-    .variant(ButtonVariant::Outline)
-    .control_size(ControlSize::Small)
-    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-        dispatch(s, tx, GuiAction::ScanBrokenFiles);
-    })
-    .build(k)
-    .key("disk-broken-scan-btn");
+    let broken_scan_btn = Button::new(tr(lang, "gui.disk.scan_broken_files"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ScanBrokenFiles);
+        })
+        .build(k)
+        .key("disk-broken-scan-btn");
     let broken_clean_btn = Button::new(tr(lang, "gui.disk.delete_corrupt"))
         .variant(ButtonVariant::Danger)
         .control_size(ControlSize::Small)
@@ -4000,75 +5803,101 @@ fn render_dupes_hygiene<S: GuiHost>(
     if let Some(hyg) = &state.hygiene {
         broken_body = broken_body.child(status_pill(
             theme,
-            match lang {
-                Language::En => format!(
-                    "{} empty dirs • {} broken symlinks",
-                    hyg.empty_dirs.len(),
-                    hyg.broken_symlinks.len()
-                ),
-                Language::Vi => format!(
-                    "{} thư mục trống • {} symlink hỏng",
-                    hyg.empty_dirs.len(),
-                    hyg.broken_symlinks.len()
-                ),
-            },
+            tr_args(
+                lang,
+                "gui.disk.empty_dirs_broken_symlinks",
+                &[
+                    &hyg.empty_dirs.len().to_string(),
+                    &hyg.broken_symlinks.len().to_string(),
+                ],
+            ),
             k.c.info.fg,
             k.c.info.bg,
             k.c.info.border,
         ));
-        for dir in hyg.empty_dirs.iter().take(15) {
+        let (hyg_dir_start, hyg_dir_end, hyg_dir_pager) = pagination_bar_with_page_size(
+            theme,
+            "disk-hygiene-dirs",
+            GuiListKind::DiskHygieneEmptyDirs,
+            hyg.empty_dirs.len(),
+            25,
+            state,
+            dispatch,
+        );
+        for dir in &hyg.empty_dirs[hyg_dir_start..hyg_dir_end] {
             let p = dir.clone();
             let sel = state.selected_hygiene_paths.contains(&p);
             broken_body = broken_body.child(
                 Checkbox::new(sel)
-                    .label(match lang {
-                        Language::En => format!("[Empty Dir] {}", dir.display()),
-                        Language::Vi => format!("[Thư mục rỗng] {}", dir.display()),
-                    })
+                    .label(tr_args(
+                        lang,
+                        "gui.disk.empty_dir",
+                        &[&dir.display().to_string()],
+                    ))
                     .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ToggleHygienePath(p.clone()));
                     })
                     .build(k),
             );
         }
-        for sym in hyg.broken_symlinks.iter().take(15) {
+        if let Some(pager_el) = hyg_dir_pager {
+            broken_body = broken_body.child(pager_el);
+        }
+        let (hyg_sym_start, hyg_sym_end, hyg_sym_pager) = pagination_bar_with_page_size(
+            theme,
+            "disk-hygiene-syms",
+            GuiListKind::DiskHygieneBrokenSymlinks,
+            hyg.broken_symlinks.len(),
+            25,
+            state,
+            dispatch,
+        );
+        for sym in &hyg.broken_symlinks[hyg_sym_start..hyg_sym_end] {
             let p = sym.clone();
             let sel = state.selected_hygiene_paths.contains(&p);
             broken_body = broken_body.child(
                 Checkbox::new(sel)
-                    .label(match lang {
-                        Language::En => format!("[Broken Symlink] {}", sym.display()),
-                        Language::Vi => format!("[Symlink hỏng] {}", sym.display()),
-                    })
+                    .label(tr_args(
+                        lang,
+                        "gui.disk.broken_symlink",
+                        &[&sym.display().to_string()],
+                    ))
                     .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ToggleHygienePath(p.clone()));
                     })
                     .build(k),
             );
+        }
+        if let Some(pager_el) = hyg_sym_pager {
+            broken_body = broken_body.child(pager_el);
         }
     }
 
     if let Some(rep) = &state.broken_files {
         broken_body = broken_body.child(
-            text(match lang {
-                Language::En => format!(
-                    "{} broken • {} mismatched ({} scanned)",
-                    rep.broken_files.len(),
-                    rep.bad_extensions.len(),
-                    rep.scanned_files
-                ),
-                Language::Vi => format!(
-                    "{} tệp lỗi • {} sai đuôi (đã quét {})",
-                    rep.broken_files.len(),
-                    rep.bad_extensions.len(),
-                    rep.scanned_files
-                ),
-            })
+            text(tr_args(
+                lang,
+                "gui.disk.broken_mismatched_scanned",
+                &[
+                    &rep.broken_files.len().to_string(),
+                    &rep.bad_extensions.len().to_string(),
+                    &rep.scanned_files.to_string(),
+                ],
+            ))
             .key("disk-broken-summary")
             .font(k.ty.small_medium)
             .color(k.c.text_muted),
         );
-        for (i, bf) in rep.broken_files.iter().take(15).enumerate() {
+        let (bf_start, bf_end, bf_pager) = pagination_bar_with_page_size(
+            theme,
+            "disk-broken-files",
+            GuiListKind::DiskHygieneBrokenFiles,
+            rep.broken_files.len(),
+            25,
+            state,
+            dispatch,
+        );
+        for (i, bf) in rep.broken_files[bf_start..bf_end].iter().enumerate() {
             let p = bf.path.clone();
             let sel = state.selected_broken_paths.contains(&p);
             broken_body = broken_body.child(
@@ -4086,7 +5915,19 @@ fn render_dupes_hygiene<S: GuiHost>(
                     .key(format!("disk-broken-file-{i}")),
             );
         }
-        for (i, be) in rep.bad_extensions.iter().take(15).enumerate() {
+        if let Some(pager_el) = bf_pager {
+            broken_body = broken_body.child(pager_el);
+        }
+        let (be_start, be_end, be_pager) = pagination_bar_with_page_size(
+            theme,
+            "disk-bad-exts",
+            GuiListKind::DiskHygieneBadExtensions,
+            rep.bad_extensions.len(),
+            25,
+            state,
+            dispatch,
+        );
+        for (i, be) in rep.bad_extensions[be_start..be_end].iter().enumerate() {
             let p = be.path.clone();
             let sel = state.selected_broken_paths.contains(&p);
             broken_body = broken_body.child(
@@ -4104,6 +5945,9 @@ fn render_dupes_hygiene<S: GuiHost>(
                     .key(format!("disk-bad-ext-{i}")),
             );
         }
+        if let Some(pager_el) = be_pager {
+            broken_body = broken_body.child(pager_el);
+        }
 
         let selected_bf = rep
             .broken_files
@@ -4116,34 +5960,20 @@ fn render_dupes_hygiene<S: GuiHost>(
             .find(|be| state.selected_broken_paths.contains(&be.path))
             .or_else(|| rep.bad_extensions.first());
 
-        let (lbl_path, lbl_format, lbl_reason, lbl_size, lbl_declared_ext, lbl_detected_ext) =
-            match lang {
-                Language::En => (
-                    "Path",
-                    "Format",
-                    "Structural Reason",
-                    "Size",
-                    "Declared Extension",
-                    "Detected Magic Type",
-                ),
-                Language::Vi => (
-                    "Đường dẫn",
-                    "Định dạng",
-                    "Lý do cấu trúc",
-                    "Dung lượng",
-                    "Đuôi tệp khai báo",
-                    "Định dạng thực tế",
-                ),
-            };
+        let (lbl_path, lbl_format, lbl_reason, lbl_size, lbl_declared_ext, lbl_detected_ext) = (
+            tr(lang, "cleaner.path"),
+            tr(lang, "gui.disk.format"),
+            tr(lang, "gui.disk.structural_reason"),
+            tr(lang, "gui.sort.size"),
+            tr(lang, "gui.disk.declared_extension"),
+            tr(lang, "gui.disk.detected_magic_type"),
+        );
 
         if let Some(bf) = selected_bf {
             broken_body = broken_body.child(section_card(
                 theme,
                 "disk-broken-inspector",
-                match lang {
-                    Language::En => format!("Broken {} File Inspector", bf.format),
-                    Language::Vi => format!("Chi tiết tệp {} bị lỗi", bf.format),
-                },
+                tr_args(lang, "gui.disk.broken_file_inspector", &[&bf.format]),
                 None,
                 Some(k.c.danger.fg),
                 None,
@@ -4162,10 +5992,7 @@ fn render_dupes_hygiene<S: GuiHost>(
             broken_body = broken_body.child(section_card(
                 theme,
                 "disk-broken-inspector",
-                match lang {
-                    Language::En => "Extension Mismatch Inspector",
-                    Language::Vi => "Chi tiết sai phần mở rộng",
-                },
+                tr(lang, "gui.disk.extension_mismatch_inspector"),
                 None,
                 Some(k.c.warning.fg),
                 None,

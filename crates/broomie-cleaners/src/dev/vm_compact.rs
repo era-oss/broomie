@@ -488,7 +488,7 @@ pub fn scan_vm_disk_inventory(paths: &StandardPaths) -> VmDiskInventory {
             VmDiskKind::LimaDisk => VmDiskRuntime::Lima,
         };
         let compaction_plan = build_compaction_plan(runtime, Some(img.kind), &img.path);
-        let reclaimable_estimate_bytes = img.apparent_bytes.saturating_sub(img.physical_bytes);
+        let reclaimable_estimate_bytes = 0;
         disks.push(VmDiskEntry {
             id: img.id,
             runtime,
@@ -534,7 +534,7 @@ pub fn scan_vm_disk_inventory(paths: &StandardPaths) -> VmDiskInventory {
                 path,
                 apparent_bytes,
                 physical_bytes,
-                reclaimable_estimate_bytes: apparent_bytes.saturating_sub(physical_bytes),
+                reclaimable_estimate_bytes: 0,
                 sparse_vhd_enabled: None,
                 compaction_plan,
             });
@@ -576,20 +576,49 @@ pub fn scan_vm_disk_inventory(paths: &StandardPaths) -> VmDiskInventory {
     }
 }
 
+fn shell_single_quote(raw: &Path) -> String {
+    let text = raw.to_string_lossy();
+    let escaped = text.replace('\'', "'\\''");
+    format!("'{escaped}'")
+}
+
+fn powershell_single_quote(raw: &Path) -> String {
+    let text = raw.to_string_lossy();
+    let escaped = text.replace('\'', "''");
+    format!("'{escaped}'")
+}
+
+fn detect_qemu_image_format(path: &Path) -> &'static str {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return "raw";
+    };
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_ok() && &magic == b"QFI\xfb" {
+        "qcow2"
+    } else {
+        "raw"
+    }
+}
+
 fn build_compaction_plan(
     runtime: VmDiskRuntime,
     legacy_kind: Option<VmDiskKind>,
     path: &Path,
 ) -> VmCompactionPlan {
-    let p = path.display();
+    let sh_p = shell_single_quote(path);
+    let mut compacted_os = path.as_os_str().to_os_string();
+    compacted_os.push(".compacted");
+    let sh_compacted = shell_single_quote(Path::new(&compacted_os));
+    let ps_p = powershell_single_quote(path);
     match (runtime, legacy_kind) {
         (VmDiskRuntime::Wsl2, _)
         | (VmDiskRuntime::DockerDesktop, Some(VmDiskKind::DockerDesktopVhdx)) => VmCompactionPlan {
             tool: "Optimize-VHD / diskpart".to_string(),
             commands: vec![
                 "wsl --shutdown".to_string(),
-                format!("Optimize-VHD -Path \"{p}\" -Mode Full"),
-                format!("diskpart (script: select vdisk file=\"{p}\" / attach vdisk readonly / compact vdisk / detach vdisk)"),
+                format!("Optimize-VHD -Path {ps_p} -Mode Full"),
+                format!("diskpart (script: select vdisk file={ps_p} / attach vdisk readonly / compact vdisk / detach vdisk)"),
             ],
             requires_shutdown: true,
             note: "Shut down WSL2 before compacting VHDX with Hyper-V Optimize-VHD (or diskpart on Windows Home).".to_string(),
@@ -598,7 +627,7 @@ fn build_compaction_plan(
             tool: "Docker Desktop / qemu-img".to_string(),
             commands: vec![
                 "osascript -e 'quit app \"Docker\"'".to_string(),
-                format!("qemu-img convert -O raw \"{p}\" \"{p}.compacted\" && mv \"{p}.compacted\" \"{p}\""),
+                format!("qemu-img convert -O raw {sh_p} {sh_compacted} && mv {sh_compacted} {sh_p}"),
             ],
             requires_shutdown: true,
             note: "Quit Docker Desktop before compacting Docker.raw or pruning unused images/volumes first.".to_string(),
@@ -606,23 +635,24 @@ fn build_compaction_plan(
         (VmDiskRuntime::OrbStack, _) => VmCompactionPlan {
             tool: "orb / fstrim".to_string(),
             commands: vec![
-                "orb stop".to_string(),
                 "docker system prune -af".to_string(),
+                "orb stop".to_string(),
             ],
             requires_shutdown: true,
-            note: "OrbStack dynamically shrinks its APFS sparse disk; prune unused container layers and stop OrbStack to settle extents.".to_string(),
+            note: "OrbStack dynamically shrinks its APFS sparse disk; prune unused container layers while OrbStack runs, then stop OrbStack to settle extents.".to_string(),
         },
         (VmDiskRuntime::Colima, _) => {
             let instance = colima_profile_name_from_disk_path(path);
+            let fmt = detect_qemu_image_format(path);
             VmCompactionPlan {
                 tool: "colima / qemu-img".to_string(),
                 commands: vec![
                     format!("colima ssh --profile {instance} -- sudo fstrim -av"),
                     format!("colima stop --profile {instance}"),
-                    format!("qemu-img convert -O qcow2 \"{p}\" \"{p}.compacted\" && mv \"{p}.compacted\" \"{p}\""),
+                    format!("qemu-img convert -O {fmt} {sh_p} {sh_compacted} && mv {sh_compacted} {sh_p}"),
                 ],
                 requires_shutdown: true,
-                note: "Run fstrim inside the Colima VM, stop the profile, and compact the disk image with qemu-img.".to_string(),
+                note: "Run fstrim inside the Colima VM, stop the profile, and compact the disk image with qemu-img using its detected container format.".to_string(),
             }
         }
         (VmDiskRuntime::Lima, _) => {
@@ -633,15 +663,16 @@ fn build_compaction_plan(
                 .filter(|n| is_valid_vm_instance_name(n))
                 .unwrap_or("default")
                 .to_string();
+            let fmt = detect_qemu_image_format(path);
             VmCompactionPlan {
                 tool: "limactl / qemu-img".to_string(),
                 commands: vec![
                     format!("limactl shell {instance} -- sudo fstrim -av"),
                     format!("limactl stop {instance}"),
-                    format!("qemu-img convert -O qcow2 \"{p}\" \"{p}.compacted\" && mv \"{p}.compacted\" \"{p}\""),
+                    format!("qemu-img convert -O {fmt} {sh_p} {sh_compacted} && mv {sh_compacted} {sh_p}"),
                 ],
                 requires_shutdown: true,
-                note: "Trim free blocks inside the Lima instance, stop it, and compact diffdisk with qemu-img.".to_string(),
+                note: "Trim free blocks inside the Lima instance, stop it, and compact diffdisk with qemu-img using its detected container format.".to_string(),
             }
         }
     }

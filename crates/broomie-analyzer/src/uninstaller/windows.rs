@@ -1,12 +1,12 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use broomie_platform::StandardPaths;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-#[cfg(target_os = "windows")]
-use super::AppSource;
 use super::{
-    InstalledApp, OrphanedAppEntry, RemnantConfidence, RemnantKind, WindowsEntryKind,
+    AppSource, InstalledApp, OrphanedAppEntry, RemnantConfidence, RemnantKind, WindowsEntryKind,
     WindowsUninstallEntry, entry_size_bytes, is_real_home,
     orphans::{is_orphaned_data_allowlisted, make_orphan_id},
 };
@@ -40,6 +40,119 @@ pub(super) fn collect_windows_uninstall_apps(paths: &StandardPaths, out: &mut Ve
     for (root, subkey) in subkeys {
         read_windows_uninstall_hive(root, subkey, out);
     }
+
+    collect_windows_uwp_apps(out);
+}
+
+#[cfg(target_os = "windows")]
+fn collect_windows_uwp_apps(out: &mut Vec<InstalledApp>) {
+    let script = "Get-AppxPackage | Where-Object { -not $_.IsFramework } | Select-Object Name,PackageFullName,Version,InstallLocation,IsFramework | ConvertTo-Json -Compress";
+    let Ok(output) = broomie_platform::run_command_bounded(
+        "powershell.exe",
+        &["-NoProfile", "-NonInteractive", "-Command", script],
+        &[],
+        std::time::Duration::from_secs(6),
+        4 * 1024 * 1024,
+    ) else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+    let existing_ids: HashSet<String> = out
+        .iter()
+        .map(|a| a.identifier.to_ascii_lowercase())
+        .collect();
+    for app in parse_windows_appx_json(&String::from_utf8_lossy(&output.stdout)) {
+        if !existing_ids.contains(&app.identifier.to_ascii_lowercase()) {
+            out.push(app);
+        }
+    }
+}
+
+/// Parses PowerShell `Get-AppxPackage | ConvertTo-Json` output (either a JSON array or a single
+/// JSON object) into [`InstalledApp`] entries for UWP/MSIX packages.
+#[allow(dead_code)] // Re-exported in `uninstaller/mod.rs` and `lib.rs` by Wave 2A.
+#[must_use]
+pub fn parse_windows_appx_json(raw: &str) -> Vec<InstalledApp> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return Vec::new();
+    };
+    let items: Vec<&Value> = match &val {
+        Value::Array(arr) => arr.iter().collect(),
+        Value::Object(_) => vec![&val],
+        _ => return Vec::new(),
+    };
+
+    let mut seen = HashSet::new();
+    let mut apps = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let is_framework = obj
+            .get("IsFramework")
+            .or_else(|| obj.get("isFramework"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if is_framework {
+            continue;
+        }
+        let pkg_full = obj
+            .get("PackageFullName")
+            .or_else(|| obj.get("packageFullName"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let name = obj
+            .get("Name")
+            .or_else(|| obj.get("name"))
+            .or_else(|| obj.get("DisplayName"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (Some(raw_name), Some(full_name)) = (name.or(pkg_full), pkg_full.or(name)) else {
+            continue;
+        };
+        if !seen.insert(full_name.to_ascii_lowercase()) {
+            continue;
+        }
+        let version = obj
+            .get("Version")
+            .or_else(|| obj.get("version"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let install_path = obj
+            .get("InstallLocation")
+            .or_else(|| obj.get("installLocation"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let identifier = if looks_like_msix_package_name(full_name).is_some() {
+            full_name.to_string()
+        } else {
+            format!("msix:{full_name}")
+        };
+        apps.push(InstalledApp {
+            name: raw_name.to_string(),
+            identifier,
+            version,
+            install_path,
+            estimated_size_bytes: None,
+            installed_at: None,
+            source: AppSource::WindowsUninstall,
+            icon_path: None,
+        });
+    }
+    apps
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -106,8 +219,10 @@ pub(super) fn windows_orphan_candidates(
     candidates
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub(super) fn expand_windows_env_vars(input: &str) -> String {
+pub(super) fn expand_windows_env_vars_with_lookup<F>(input: &str, mut lookup: F) -> String
+where
+    F: FnMut(&str) -> Option<String>,
+{
     if !input.contains('%') {
         return input.to_string();
     }
@@ -124,27 +239,83 @@ pub(super) fn expand_windows_env_vars(input: &str) -> String {
         };
 
         let var_name = &after_open[..close_idx];
-        let resolved = if var_name.is_empty() {
-            None
-        } else {
-            std::env::var(var_name).ok().or_else(|| {
-                std::env::vars()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(var_name))
-                    .map(|(_, v)| v)
-            })
-        };
-
-        if let Some(val) = resolved {
+        let valid_var_name = !var_name.is_empty()
+            && var_name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '(' | ')'));
+        if valid_var_name && let Some(val) = lookup(var_name) {
             out.push_str(&val);
+            rest = &after_open[close_idx + 1..];
         } else {
+            // Emit only the literal leading '%' and resume scanning at the next byte so a
+            // stray literal '%' (e.g. `100% %LOCALAPPDATA%`) does not swallow `%VAR%`.
             out.push('%');
-            out.push_str(var_name);
-            out.push('%');
+            rest = after_open;
         }
-        rest = &after_open[close_idx + 1..];
     }
     out.push_str(rest);
     out
+}
+
+pub(super) fn expand_windows_env_vars_portable(input: &str) -> String {
+    expand_windows_env_vars_with_lookup(input, |var_name| {
+        std::env::var(var_name).ok().or_else(|| {
+            std::env::vars()
+                .find(|(k, _)| k.eq_ignore_ascii_case(var_name))
+                .map(|(_, v)| v)
+        })
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn expand_windows_env_vars_native(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_string();
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ExpandEnvironmentStringsW(lpsrc: *const u16, lpdst: *mut u16, nsize: u32) -> u32;
+    }
+
+    let wide: Vec<u16> = input.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is NUL-terminated UTF-16; passing `null_mut()` with `nsize = 0` queries the
+    // required buffer length in `u16` characters without writing through `lpdst`.
+    let needed = unsafe { ExpandEnvironmentStringsW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if needed == 0 || needed > 1024 * 1024 {
+        return expand_windows_env_vars_portable(input);
+    }
+
+    let mut buf = vec![0u16; needed as usize];
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `buf` has `needed` writable `u16` elements.
+    let written = unsafe { ExpandEnvironmentStringsW(wide.as_ptr(), buf.as_mut_ptr(), needed) };
+    if written == 0 || written > needed {
+        return expand_windows_env_vars_portable(input);
+    }
+
+    let bounded = (written as usize).min(buf.len());
+    let len = buf[..bounded]
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(bounded);
+    String::from_utf16_lossy(&buf[..len])
+}
+
+pub(crate) fn expand_windows_env_vars(input: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        expand_windows_env_vars_native(input)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        expand_windows_env_vars_portable(input)
+    }
+}
+
+fn expand_windows_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let expanded = expand_windows_env_vars(&raw);
+    PathBuf::from(expanded)
 }
 
 #[cfg(target_os = "windows")]
@@ -310,7 +481,22 @@ fn read_windows_uninstall_hive(
             continue;
         }
 
-        if let Some(display_name) = query_windows_registry_string(app_key, "DisplayName") {
+        let is_system_component =
+            query_windows_registry_dword(app_key, "SystemComponent") == Some(1);
+        let has_parent_key = query_windows_registry_string(app_key, "ParentKeyName").is_some();
+        let is_hotfix_update =
+            query_windows_registry_string(app_key, "ReleaseType").is_some_and(|rt| {
+                matches!(
+                    rt.trim().to_ascii_lowercase().as_str(),
+                    "hotfix" | "security update" | "update" | "update rollup" | "service pack"
+                )
+            });
+
+        if !is_system_component
+            && !has_parent_key
+            && !is_hotfix_update
+            && let Some(display_name) = query_windows_registry_string(app_key, "DisplayName")
+        {
             let version = query_windows_registry_string(app_key, "DisplayVersion");
             let install_path =
                 query_windows_registry_string(app_key, "InstallLocation").map(PathBuf::from);
@@ -467,10 +653,13 @@ pub(super) fn extract_windows_executable_from_command(raw: &str) -> Option<PathB
             let comma_trimmed = trimmed.split(',').next().map(str::trim).unwrap_or_default();
             if comma_trimmed.is_empty() {
                 ""
-            } else if Path::new(comma_trimmed).exists() {
-                comma_trimmed
             } else {
-                strip_unquoted_cli_flags(comma_trimmed)
+                let expanded_comma = expand_windows_env_vars(comma_trimmed);
+                if std::fs::symlink_metadata(Path::new(&expanded_comma)).is_ok() {
+                    comma_trimmed
+                } else {
+                    strip_unquoted_cli_flags(comma_trimmed)
+                }
             }
         }
     };
@@ -705,18 +894,22 @@ fn is_protected_windows_path(path: &Path) -> bool {
         .or_else(|| norm.strip_prefix(r"\\?\"))
         .unwrap_or(&norm);
 
-    let has_drive_windows_prefix = trimmed.len() >= 11
+    let has_drive_windows_prefix = trimmed.len() >= 10
         && trimmed.as_bytes()[0].is_ascii_alphabetic()
         && trimmed.as_bytes()[1] == b':'
-        && trimmed[2..].starts_with("\\windows\\");
+        && (trimmed[2..] == *"\\windows" || trimmed[2..].starts_with("\\windows\\"));
 
     trimmed.contains("\\windows\\system32")
         || trimmed.contains("\\windows\\syswow64")
         || trimmed.contains("\\windows\\winsxs")
+        || trimmed == "c:\\windows"
         || trimmed.starts_with("c:\\windows\\")
         || has_drive_windows_prefix
+        || trimmed == "%systemroot%"
         || trimmed.starts_with("%systemroot%\\")
+        || trimmed == "%windir%"
         || trimmed.starts_with("%windir%\\")
+        || trimmed == "\\systemroot"
         || trimmed.starts_with("\\systemroot\\")
         || trimmed == "system32"
         || trimmed.starts_with("system32\\")
@@ -724,6 +917,28 @@ fn is_protected_windows_path(path: &Path) -> bool {
         || trimmed.starts_with("syswow64\\")
         || trimmed == "winsxs"
         || trimmed.starts_with("winsxs\\")
+}
+
+fn has_unexpanded_windows_env_var(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let mut rest = raw.as_ref();
+    while let Some(open_idx) = rest.find('%') {
+        let after_open = &rest[open_idx + 1..];
+        let Some(close_idx) = after_open.find('%') else {
+            break;
+        };
+        let var = &after_open[..close_idx];
+        if !var.is_empty()
+            && var.len() <= 64
+            && var
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '(' | ')'))
+        {
+            return true;
+        }
+        rest = after_open;
+    }
+    false
 }
 
 /// Inspects parsed Windows Uninstall keys, Services, and Scheduled Tasks and returns entries
@@ -743,31 +958,39 @@ pub fn find_orphaned_windows_entries(entries: &[WindowsUninstallEntry]) -> Vec<O
             continue;
         }
 
-        let resolved_exe = entry.executable_path.clone().or_else(|| {
-            entry
-                .uninstall_string
-                .as_deref()
-                .and_then(extract_windows_executable_from_command)
-        });
+        let resolved_exe = entry
+            .executable_path
+            .clone()
+            .or_else(|| {
+                entry
+                    .uninstall_string
+                    .as_deref()
+                    .and_then(extract_windows_executable_from_command)
+            })
+            .map(|p| expand_windows_path(&p));
+        let install_location = entry.install_location.as_deref().map(expand_windows_path);
 
         if resolved_exe
             .as_deref()
-            .is_some_and(is_protected_windows_path)
-            || entry
-                .install_location
+            .is_some_and(|p| has_unexpanded_windows_env_var(p) || is_protected_windows_path(p))
+            || install_location
                 .as_deref()
-                .is_some_and(is_protected_windows_path)
+                .is_some_and(|p| has_unexpanded_windows_env_var(p) || is_protected_windows_path(p))
         {
             continue;
         }
 
-        let exe_exists = resolved_exe.as_deref().map(Path::exists);
+        let path_present = |p: &Path| {
+            std::fs::symlink_metadata(p)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() || p.exists())
+        };
+        let exe_exists = resolved_exe.as_deref().map(path_present);
         // If the executable exists on disk, the app/service/task is still present.
         if exe_exists == Some(true) {
             continue;
         }
 
-        let install_loc_exists = entry.install_location.as_deref().map(Path::exists);
+        let install_loc_exists = install_location.as_deref().map(path_present);
         let exe_missing = exe_exists == Some(false);
         let install_exists = install_loc_exists == Some(true);
         let install_missing = install_loc_exists == Some(false);
@@ -811,12 +1034,11 @@ pub fn find_orphaned_windows_entries(entries: &[WindowsUninstallEntry]) -> Vec<O
         };
 
         let target_path = resolved_exe
-            .or_else(|| entry.install_location.clone())
+            .or_else(|| install_location.clone())
             .unwrap_or_else(|| PathBuf::from(&entry.registry_key));
 
         let size_bytes = if install_exists {
-            entry
-                .install_location
+            install_location
                 .as_deref()
                 .map(entry_size_bytes)
                 .unwrap_or(0)
@@ -837,7 +1059,10 @@ pub fn find_orphaned_windows_entries(entries: &[WindowsUninstallEntry]) -> Vec<O
             kind: remnant_kind,
             confidence,
             reason,
-            selected_by_default: confidence == RemnantConfidence::High,
+            selected_by_default: matches!(
+                confidence,
+                RemnantConfidence::Definite | RemnantConfidence::High
+            ),
         });
     }
 
@@ -925,7 +1150,81 @@ pub fn build_windows_reg_backup_command(
     ))
 }
 
-fn extract_msi_guid(input: &str) -> Option<String> {
+/// Inspects parsed Windows Uninstall keys, Services, and Scheduled Tasks with optional
+/// [`InstallDiffReport`] traces and curated [`AppBlueprintCatalog`] matching to emit
+/// [`RemnantConfidence::Definite`] when zero active references exist.
+pub fn find_orphaned_windows_entries_with_traces(
+    entries: &[WindowsUninstallEntry],
+    home: Option<&Path>,
+    install_traces: &[crate::install_trace::InstallDiffReport],
+    catalog: Option<&super::blueprints::AppBlueprintCatalog>,
+) -> Vec<OrphanedAppEntry> {
+    let mut orphaned = find_orphaned_windows_entries(entries);
+    if install_traces.is_empty() && catalog.is_none() {
+        return orphaned;
+    }
+
+    let entry_by_name: std::collections::HashMap<&str, &WindowsUninstallEntry> = entries
+        .iter()
+        .map(|e| (e.display_name.as_str(), e))
+        .collect();
+
+    for orphan in &mut orphaned {
+        let mut tokens = vec![orphan.app_guess.clone()];
+        if let Some(raw_entry) = entry_by_name.get(orphan.app_guess.as_str()) {
+            tokens.push(raw_entry.registry_key.clone());
+            if let Some(guid) = extract_msi_guid(&raw_entry.registry_key) {
+                tokens.push(guid);
+            }
+        }
+        let has_active_refs =
+            home.is_some_and(|h| !super::scan_config_references(h, &tokens).is_empty());
+        if has_active_refs {
+            continue;
+        }
+
+        let trace_backed = install_traces.iter().any(|trace| {
+            trace.added_paths.iter().any(|added| {
+                std::fs::symlink_metadata(&added.path).is_ok_and(|m| !m.file_type().is_symlink())
+                    && (orphan.path == added.path || orphan.path.starts_with(&added.path))
+            })
+        });
+        if trace_backed {
+            orphan.confidence = RemnantConfidence::Definite;
+            orphan.selected_by_default = true;
+            orphan.reason = format!(
+                "{} (verified via Install-Trace diff with zero active references)",
+                orphan.reason
+            );
+            continue;
+        }
+
+        if let Some(cat) = catalog {
+            let matched_bp = entry_by_name
+                .get(orphan.app_guess.as_str())
+                .and_then(|raw| cat.match_exact_bundle_id_or_guid(&raw.registry_key))
+                .or_else(|| cat.match_exact_bundle_id_or_guid(&orphan.app_guess));
+            if let Some(bp) = matched_bp {
+                orphan.confidence = RemnantConfidence::Definite;
+                orphan.selected_by_default = true;
+                orphan.reason = format!(
+                    "{} (verified via curated blueprint '{}' exact ID/GUID match with zero active references)",
+                    orphan.reason, bp.name
+                );
+            }
+        }
+    }
+
+    orphaned.sort_by(|a, b| {
+        b.confidence
+            .cmp(&a.confidence)
+            .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    orphaned
+}
+
+pub(super) fn extract_msi_guid(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     for (idx, &b) in bytes.iter().enumerate() {
         if b == b'{' {
@@ -1052,6 +1351,8 @@ pub fn parse_windows_silent_uninstall_plan(
         .map(str::trim)
         .filter(|k| is_valid_reg_hive_prefix(k))
         .map(str::to_string);
+    let expanded_install_path = install_path.map(expand_windows_path);
+    let install_path = expanded_install_path.as_deref();
 
     // 1. UWP / MSIX package detection
     if let Some(pkg) = looks_like_msix_package_name(identifier) {
@@ -1096,23 +1397,38 @@ pub fn parse_windows_silent_uninstall_plan(
         }
     }
 
-    // 2. Prefer explicit QuietUninstallString when provided
-    if let Some(quiet_cmd) = quiet_uninstall_string
+    // 2. Prefer explicit QuietUninstallString when provided (after expanding %ENV% tokens)
+    let expanded_quiet = quiet_uninstall_string
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(expand_windows_env_vars);
+    if let Some(ref quiet_cmd) = expanded_quiet
         && let Some((program, args)) = extract_program_and_rest(quiet_cmd)
     {
         let lower = quiet_cmd.to_ascii_lowercase();
         if lower.contains("msiexec")
             && let Some(guid) = extract_msi_guid(quiet_cmd).or_else(|| extract_msi_guid(identifier))
         {
+            let mut msi_args = vec![
+                format!("/X{guid}"),
+                "/qn".to_string(),
+                "/norestart".to_string(),
+            ];
+            for arg in args {
+                let al = arg.to_ascii_lowercase();
+                if al.starts_with("/x")
+                    || al.starts_with("/i")
+                    || al.starts_with("/q")
+                    || al == "/passive"
+                    || al == "/norestart"
+                {
+                    continue;
+                }
+                msi_args.push(arg);
+            }
             return Some(SilentUninstallPlan {
                 program: "msiexec.exe".to_string(),
-                args: vec![
-                    format!("/X{guid}"),
-                    "/qn".to_string(),
-                    "/norestart".to_string(),
-                ],
+                args: msi_args,
                 framework: "MSI".to_string(),
                 is_uwp_msix: false,
                 reg_backup_key: reg_backup,
@@ -1138,66 +1454,96 @@ pub fn parse_windows_silent_uninstall_plan(
         });
     }
 
-    let uninst = uninstall_string.map(str::trim).filter(|s| !s.is_empty());
+    let expanded_uninst = uninstall_string
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(expand_windows_env_vars);
+    let uninst = expanded_uninst.as_deref();
     let uninst_lower = uninst.unwrap_or_default().to_ascii_lowercase();
 
-    // 3. MSI (`msiexec` or GUID)
+    // 3. MSI (`msiexec` or GUID) preserving custom properties/transforms (e.g. TRANSFORMS=...)
     if uninst_lower.contains("msiexec")
         || extract_msi_guid(uninst.unwrap_or_default()).is_some()
         || extract_msi_guid(identifier).is_some()
     {
         let guid = extract_msi_guid(uninst.unwrap_or_default())
             .or_else(|| extract_msi_guid(identifier))?;
+        let mut msi_args = vec![
+            format!("/X{guid}"),
+            "/qn".to_string(),
+            "/norestart".to_string(),
+        ];
+        if let Some((_, orig_args)) = uninst.and_then(extract_program_and_rest) {
+            for arg in orig_args {
+                if arg.contains('=') && !arg.starts_with(['/', '-']) {
+                    msi_args.push(arg);
+                }
+            }
+        }
         return Some(SilentUninstallPlan {
             program: "msiexec.exe".to_string(),
-            args: vec![
-                format!("/X{guid}"),
-                "/qn".to_string(),
-                "/norestart".to_string(),
-            ],
+            args: msi_args,
             framework: "MSI".to_string(),
             is_uwp_msix: false,
             reg_backup_key: reg_backup,
         });
     }
 
-    // 4. Inno Setup (`unins000.exe` or `*_is1` key or `/VERYSILENT`)
+    // 4. Inno Setup (`unins000.exe` or `*_is1` key or `/VERYSILENT`), preserving non-conflicting args
     if uninst_lower.contains("unins0")
         || uninst_lower.contains("/verysilent")
         || identifier.to_ascii_lowercase().ends_with("_is1")
     {
-        let program = uninst
-            .and_then(extract_program_and_rest)
-            .map(|(p, _)| p)
-            .or_else(|| install_path.map(|p| join_windows_subpath(p, "unins000.exe")))?;
+        let (program, orig_args) = uninst.and_then(extract_program_and_rest).or_else(|| {
+            install_path.map(|p| (join_windows_subpath(p, "unins000.exe"), Vec::new()))
+        })?;
+        let mut args: Vec<String> = orig_args
+            .into_iter()
+            .filter(|a| {
+                !matches!(
+                    a.to_ascii_lowercase().as_str(),
+                    "/silent" | "/verysilent" | "/suppressmsgboxes" | "/norestart"
+                )
+            })
+            .collect();
+        args.extend([
+            "/VERYSILENT".to_string(),
+            "/SUPPRESSMSGBOXES".to_string(),
+            "/NORESTART".to_string(),
+        ]);
         return Some(SilentUninstallPlan {
             program,
-            args: vec![
-                "/VERYSILENT".to_string(),
-                "/SUPPRESSMSGBOXES".to_string(),
-                "/NORESTART".to_string(),
-            ],
+            args,
             framework: "Inno Setup".to_string(),
             is_uwp_msix: false,
             reg_backup_key: reg_backup,
         });
     }
 
-    // 5. WiX / Burn (`\Package Cache\`, `/uninstall`, or `burn`)
+    // 5. WiX / Burn (`\Package Cache\`, `/uninstall`, or `wix`), avoiding substring `"burn"` false positives
     if uninst_lower.contains("\\package cache\\")
         || uninst_lower.contains("/package cache/")
         || uninst_lower.contains("/uninstall")
-        || uninst_lower.contains("wix")
-        || uninst_lower.contains("burn")
+        || uninst_lower.contains("\\wix")
     {
-        let (program, _) = uninst.and_then(extract_program_and_rest)?;
+        let (program, orig_args) = uninst.and_then(extract_program_and_rest)?;
+        let mut args: Vec<String> = orig_args
+            .into_iter()
+            .filter(|a| {
+                !matches!(
+                    a.to_ascii_lowercase().as_str(),
+                    "/uninstall" | "/quiet" | "/passive" | "/norestart"
+                )
+            })
+            .collect();
+        args.extend([
+            "/uninstall".to_string(),
+            "/quiet".to_string(),
+            "/norestart".to_string(),
+        ]);
         return Some(SilentUninstallPlan {
             program,
-            args: vec![
-                "/uninstall".to_string(),
-                "/quiet".to_string(),
-                "/norestart".to_string(),
-            ],
+            args,
             framework: "WiX/Burn".to_string(),
             is_uwp_msix: false,
             reg_backup_key: reg_backup,
@@ -1228,16 +1574,21 @@ pub fn parse_windows_silent_uninstall_plan(
         });
     }
 
-    // 7. NSIS (`Uninstall.exe`, `uninst.exe`, `/S`, or `nsis`)
+    // 7. NSIS (`Uninstall.exe`, `uninst.exe`, `/S`, or `nsis`), preserving original args like `_?=...`
     if uninst_lower.contains("uninstall.exe")
         || uninst_lower.contains("uninst.exe")
         || uninst_lower.contains("nsis")
         || uninst.is_some_and(|s| s.split_whitespace().any(|t| t == "/S"))
     {
-        let (program, _) = uninst.and_then(extract_program_and_rest)?;
+        let (program, orig_args) = uninst.and_then(extract_program_and_rest)?;
+        let mut args: Vec<String> = orig_args
+            .into_iter()
+            .filter(|a| !a.eq_ignore_ascii_case("/s"))
+            .collect();
+        args.push("/S".to_string());
         return Some(SilentUninstallPlan {
             program,
-            args: vec!["/S".to_string()],
+            args,
             framework: "NSIS".to_string(),
             is_uwp_msix: false,
             reg_backup_key: reg_backup,
@@ -1281,6 +1632,12 @@ fn query_windows_uninstall_strings_for_id(
         HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW,
     };
 
+    let trimmed_id = identifier.trim();
+    if trimmed_id.is_empty() || trimmed_id.contains(['\\', '/', '\0']) || trimmed_id.contains("..")
+    {
+        return None;
+    }
+
     let hives = [
         (
             HKEY_LOCAL_MACHINE,
@@ -1300,7 +1657,7 @@ fn query_windows_uninstall_strings_for_id(
     ];
 
     for (root, hive_prefix, base_subkey) in hives {
-        let full_subkey = format!("{base_subkey}\\{identifier}");
+        let full_subkey = format!("{base_subkey}\\{trimmed_id}");
         let wide: Vec<u16> = full_subkey
             .encode_utf16()
             .chain(std::iter::once(0))
@@ -1363,4 +1720,32 @@ pub fn infer_windows_silent_uninstall_plan(app: &InstalledApp) -> Option<SilentU
         default_reg_key.as_deref(),
         app.install_path.as_deref(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_appx_json_array_and_single_object_and_builds_remove_plan() {
+        let json = r#"[
+            {"Name":"Microsoft.WindowsTerminal","PackageFullName":"Microsoft.WindowsTerminal_1.21.2911.0_x64__8wekyb3d8bbwe","Version":"1.21.2911.0","InstallLocation":"C:\\Program Files\\WindowsApps\\Microsoft.WindowsTerminal_1.21.2911.0_x64__8wekyb3d8bbwe","IsFramework":false},
+            {"Name":"Microsoft.VCLibs.140.00","PackageFullName":"Microsoft.VCLibs.140.00_14.0.33519.0_x64__8wekyb3d8bbwe","Version":"14.0.33519.0","IsFramework":true}
+        ]"#;
+        let apps = parse_windows_appx_json(json);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].name, "Microsoft.WindowsTerminal");
+        let plan = infer_windows_silent_uninstall_plan(&apps[0]).expect("UWP silent plan");
+        assert!(plan.is_uwp_msix);
+        assert_eq!(plan.framework, "UWP/MSIX");
+        assert_eq!(plan.program, "powershell.exe");
+        assert!(plan.args.iter().any(|a| a.contains(
+            "Remove-AppxPackage -Package 'Microsoft.WindowsTerminal_1.21.2911.0_x64__8wekyb3d8bbwe'"
+        )));
+
+        let single = r#"{"Name":"Contoso.App","PackageFullName":"Contoso.App_1.0.0.0_x64__abcdef1234567","Version":"1.0.0.0","InstallLocation":"C:\\Program Files\\WindowsApps\\Contoso.App_1.0.0.0_x64__abcdef1234567"}"#;
+        let single_apps = parse_windows_appx_json(single);
+        assert_eq!(single_apps.len(), 1);
+        assert_eq!(single_apps[0].name, "Contoso.App");
+    }
 }

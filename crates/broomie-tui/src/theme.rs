@@ -43,22 +43,22 @@ impl ThemePalette {
             ThemeKind::Adaptive => Self {
                 kind,
                 bg: Color::Reset,
-                surface: Color::Black,
-                surface_elevated: Color::DarkGray,
-                scrim: Color::Black,
+                surface: Color::Reset,
+                surface_elevated: Color::Reset,
+                scrim: Color::Reset,
                 border: Color::DarkGray,
                 border_subtle: Color::DarkGray,
                 border_focused: Color::Cyan,
                 border_warning: Color::Yellow,
                 border_danger: Color::Red,
                 fg: Color::Reset,
-                fg_muted: Color::Gray,
+                fg_muted: Color::DarkGray,
                 accent: Color::Cyan,
                 accent_secondary: Color::Blue,
                 success: Color::Green,
                 warning: Color::Yellow,
                 danger: Color::Red,
-                info: Color::LightCyan,
+                info: Color::Cyan,
                 highlight_bg: Color::Cyan,
                 highlight_fg: Color::Black,
                 on_accent: Color::Black,
@@ -265,11 +265,7 @@ impl ThemePalette {
 
     /// Foreground color guaranteed to contrast cleanly on [`Self::surface`] and [`Self::surface_elevated`].
     pub fn surface_fg(&self) -> Color {
-        if self.fg == Color::Reset {
-            Color::White
-        } else {
-            self.fg
-        }
+        self.fg
     }
 
     pub fn surface_style(&self) -> Style {

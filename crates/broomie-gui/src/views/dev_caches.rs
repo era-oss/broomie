@@ -14,7 +14,7 @@ use broomie_core::cleaners::{
     AgentStorageKind, CleanItem, CleanMethod, GitRepoOptimizePreset, ProjectActivityStatus,
 };
 use broomie_core::{DeletionMode, Language};
-use broomie_i18n::tr;
+use broomie_i18n::{tr, tr_args, tr_fmt, tr_pick};
 use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, Popover,
@@ -26,7 +26,7 @@ use crate::components::celebration::{
 };
 use crate::components::inspector::{
     HubTabItem, InteractiveRow, MetricTileSize, SortPillItem, StickyActionDock, active_pids_badge,
-    apply_card_surface, bento_card_hero, callout_banner, copyable_command_box,
+    apply_card_surface, bento_card_hero, callout_banner, copyable_command_box_localized,
     dev_deletion_mode_bar, hub_tabs_bar_with_badges, kv_row, metric_tile_v2, neutral_badge,
     risk_badge, section_card, sort_controls_bar, status_pill,
 };
@@ -57,15 +57,14 @@ fn localized_deletion_mode(lang: Language, mode: DeletionMode) -> &'static str {
 }
 
 fn localized_activity(lang: Language, activity: Option<&ProjectActivityStatus>) -> &'static str {
-    match lang {
-        Language::En => format_activity(activity),
-        Language::Vi => match activity {
-            Some(ProjectActivityStatus::Stale { .. }) => "Cũ",
-            Some(ProjectActivityStatus::Recent { .. }) => "Gần đây",
-            Some(ProjectActivityStatus::Active { .. }) => "Đang chạy",
-            None => "Tiêu chuẩn",
-        },
-    }
+    let en = format_activity(activity);
+    let vi = match activity {
+        Some(ProjectActivityStatus::Stale { .. }) => "Cũ",
+        Some(ProjectActivityStatus::Recent { .. }) => "Gần đây",
+        Some(ProjectActivityStatus::Active { .. }) => "Đang chạy",
+        None => "Tiêu chuẩn",
+    };
+    tr_pick(lang, en, vi)
 }
 
 fn ecosystem_palette_key(eco: DevEcosystem) -> &'static str {
@@ -227,37 +226,34 @@ fn staleness_temperature_pill(
     let (label, role) = match activity {
         ProjectActivityStatus::Active { pids } => {
             let txt = if pids.is_empty() {
-                match lang {
-                    Language::En => "Active".to_string(),
-                    Language::Vi => "Đang hoạt động".to_string(),
-                }
+                tr_pick(lang, "Active", "Đang hoạt động").to_string()
             } else {
-                match lang {
-                    Language::En => format!("Active ({} PID)", pids.len()),
-                    Language::Vi => format!("Đang chạy ({} PID)", pids.len()),
-                }
+                tr_args(lang, "gui.dev.active_pid", &[&pids.len().to_string()])
             };
             (txt, k.c.success)
         }
         ProjectActivityStatus::Recent { idle_days } => {
-            let txt = match lang {
-                Language::En => format!("Warm ({idle_days}d)"),
-                Language::Vi => format!("Gần đây ({idle_days}n)"),
-            };
+            let txt = tr_fmt(
+                lang,
+                "gui.dev.warm_d",
+                &[("idle_days", &idle_days.to_string())],
+            );
             (txt, k.c.info)
         }
         ProjectActivityStatus::Stale { idle_days } if *idle_days >= 90 => {
-            let txt = match lang {
-                Language::En => format!("Dormant ({idle_days}d)"),
-                Language::Vi => format!("Ngủ đông ({idle_days}n)"),
-            };
+            let txt = tr_fmt(
+                lang,
+                "gui.dev.dormant_d",
+                &[("idle_days", &idle_days.to_string())],
+            );
             (txt, k.c.danger)
         }
         ProjectActivityStatus::Stale { idle_days } => {
-            let txt = match lang {
-                Language::En => format!("Stale ({idle_days}d)"),
-                Language::Vi => format!("Cũ ({idle_days}n)"),
-            };
+            let txt = tr_fmt(
+                lang,
+                "gui.dev.stale_d",
+                &[("idle_days", &idle_days.to_string())],
+            );
             (txt, k.c.warning)
         }
     };
@@ -398,6 +394,7 @@ fn format_clean_method_preview(item: &CleanItem) -> Option<String> {
         CleanMethod::SqliteVacuum => Some("SQLite VACUUM".to_string()),
         CleanMethod::SqliteDomainPrune { .. } => Some("SQLite Prune".to_string()),
         CleanMethod::CloudDehydrate => Some("Cloud Dehydrate".to_string()),
+        CleanMethod::NativeRecycleBin => Some("Native Recycle Bin".to_string()),
         CleanMethod::FileDelete => None,
     }
 }
@@ -461,10 +458,7 @@ fn render_dev_settings_popover<S: GuiHost>(
 
     let idle_labels: Vec<String> = IDLE_DAY_PRESETS
         .iter()
-        .map(|d| match lang {
-            Language::En => format!("{d}d"),
-            Language::Vi => format!("{d}n"),
-        })
+        .map(|d| tr_fmt(lang, "gui.dev.d", &[("d", &d.to_string())]))
         .collect();
     let idle_label_refs: Vec<&str> = idle_labels.iter().map(String::as_str).collect();
     let idle_idx = IDLE_DAY_PRESETS
@@ -472,10 +466,14 @@ fn render_dev_settings_popover<S: GuiHost>(
         .position(|&d| d == state.dev_idle_days);
 
     let sweep_short = tr(lang, state.dev_sweep_days.i18n_key());
-    let trigger_label = match lang {
-        Language::En => format!("Stale ≥ {}d · Sweep: {sweep_short} ▾", state.dev_idle_days),
-        Language::Vi => format!("Cũ ≥ {}n · Sweep: {sweep_short} ▾", state.dev_idle_days),
-    };
+    let trigger_label = tr_fmt(
+        lang,
+        "gui.dev.stale_d_sweep",
+        &[
+            ("0", &state.dev_idle_days.to_string()),
+            ("sweep_short", sweep_short),
+        ],
+    );
 
     let trigger_btn = Button::new(trigger_label)
         .variant(if state.dev_settings_popover_open {
@@ -547,10 +545,7 @@ fn render_dev_settings_popover<S: GuiHost>(
                 ),
         );
 
-    let popover_title = match lang {
-        Language::En => "Sweep & Staleness Settings",
-        Language::Vi => "Cài đặt Quét & Độ cũ dự án",
-    };
+    let popover_title = tr(lang, "gui.dev.sweep_staleness_settings");
 
     let mut popover = Popover::new("dev-settings-popover")
         .trigger(trigger_btn)
@@ -586,10 +581,11 @@ fn render_dev_hero_strip<S: GuiHost>(
         .fold(0u64, |acc, st| acc.saturating_add(st.total_bytes))
         .max(stats.section_total_bytes);
 
-    let reclaim_detail = match lang {
-        Language::En => format!("{} item(s) scanned", stats.section_count),
-        Language::Vi => format!("{} mục đã quét", stats.section_count),
-    };
+    let reclaim_detail = tr_args(
+        lang,
+        "gui.dev.item_s_scanned",
+        &[&stats.section_count.to_string()],
+    );
     let top_eco_detail = eco_stats
         .first()
         .map(|top| {
@@ -600,16 +596,14 @@ fn render_dev_hero_strip<S: GuiHost>(
             )
         })
         .unwrap_or_else(|| tr(lang, "dev.empty_hint").to_string());
-    let selected_detail = match lang {
-        Language::En => format!(
-            "{} / {} selected",
-            stats.section_selected_count, stats.section_count
-        ),
-        Language::Vi => format!(
-            "{} / {} đã chọn",
-            stats.section_selected_count, stats.section_count
-        ),
-    };
+    let selected_detail = tr_args(
+        lang,
+        "gui.apps.selected",
+        &[
+            &stats.section_selected_count.to_string(),
+            &stats.section_count.to_string(),
+        ],
+    );
 
     let kpis = row()
         .w_full()
@@ -680,12 +674,9 @@ fn render_dev_hero_strip<S: GuiHost>(
                         )
                         .child(spacer())
                         .child(
-                            text(match lang {
-                                Language::En => "Click a segment to filter",
-                                Language::Vi => "Bấm vào phân đoạn để lọc",
-                            })
-                            .font(k.ty.small)
-                            .color(k.c.text_faint),
+                            text(tr(lang, "gui.dev.click_a_segment_to_filter"))
+                                .font(k.ty.small)
+                                .color(k.c.text_faint),
                         ),
                 )
                 .child(render_clickable_ecosystem_breakdown_bar(
@@ -1081,6 +1072,7 @@ fn render_dev_caches_tab<S: GuiHost>(
     if is_scanning && groups.is_empty() {
         list_col = list_col.child(skeleton_table_rows(
             theme,
+            lang,
             "dev-scan-skeleton",
             6,
             reduced_motion,
@@ -1183,10 +1175,11 @@ fn render_dev_caches_tab<S: GuiHost>(
     }
 
     let is_danger_mode = state.dev_deletion_mode == DeletionMode::Shred;
-    let selected_count_label = match lang {
-        Language::En => format!("{} selected", dev_stats.section_selected_count),
-        Language::Vi => format!("{} đã chọn", dev_stats.section_selected_count),
-    };
+    let selected_count_label = tr_args(
+        lang,
+        "gui.cleaner.selected",
+        &[&dev_stats.section_selected_count.to_string()],
+    );
     let mode_role = if is_danger_mode {
         k.c.danger
     } else if matches!(
@@ -1312,48 +1305,36 @@ fn render_ai_models_tab<S: GuiHost>(
         toolbar = toolbar
             .child(neutral_badge(
                 theme,
-                match lang {
-                    Language::En => format!(
-                        "{} models • {}",
-                        inv.models.len(),
-                        format_bytes(inv.total_bytes)
-                    ),
-                    Language::Vi => format!(
-                        "{} mô hình • {}",
-                        inv.models.len(),
-                        format_bytes(inv.total_bytes)
-                    ),
-                },
+                tr_args(
+                    lang,
+                    "gui.dev.models",
+                    &[
+                        &inv.models.len().to_string(),
+                        &format_bytes(inv.total_bytes),
+                    ],
+                ),
             ))
             .child(neutral_badge(
                 theme,
-                match lang {
-                    Language::En => format!(
-                        "{} orphans ({})",
-                        inv.orphan_blobs.len(),
-                        format_bytes(inv.orphan_bytes)
-                    ),
-                    Language::Vi => format!(
-                        "{} blob mồ côi ({})",
-                        inv.orphan_blobs.len(),
-                        format_bytes(inv.orphan_bytes)
-                    ),
-                },
+                tr_args(
+                    lang,
+                    "gui.dev.orphans",
+                    &[
+                        &inv.orphan_blobs.len().to_string(),
+                        &format_bytes(inv.orphan_bytes),
+                    ],
+                ),
             ))
             .child(neutral_badge(
                 theme,
-                match lang {
-                    Language::En => format!(
-                        "{} dup clusters ({})",
-                        inv.duplicate_clusters.len(),
-                        format_bytes(inv.duplicate_reclaimable_bytes)
-                    ),
-                    Language::Vi => format!(
-                        "{} cụm trùng ({})",
-                        inv.duplicate_clusters.len(),
-                        format_bytes(inv.duplicate_reclaimable_bytes)
-                    ),
-                },
+                tr_args(
+                    lang,
+                    "gui.dev.dup_clusters",
+                    &[
+                        &inv.duplicate_clusters.len().to_string(),
+                        &format_bytes(inv.duplicate_reclaimable_bytes),
+                    ],
+                ),
             ));
     }
 
@@ -1411,22 +1392,19 @@ fn render_ai_models_tab<S: GuiHost>(
     // Highlight AI Models duplicate reflink reclaimable savings prominently!
     if inv.duplicate_reclaimable_bytes > 0 && !inv.duplicate_clusters.is_empty() {
         let savings_str = format_bytes(inv.duplicate_reclaimable_bytes);
-        let (title, detail) = match lang {
-            Language::En => (
-                format!("Zero-Loss Reflink Deduplication Ready — Save {savings_str}"),
-                format!(
-                    "{} duplicate model weight cluster(s) across local AI runtimes can be deduplicated via CoW/APFS reflinks with 0 data loss.",
-                    inv.duplicate_clusters.len()
-                ),
-            ),
-            Language::Vi => (
-                format!("Chống trùng lặp Reflink không mất dữ liệu — Tiết kiệm {savings_str}"),
-                format!(
-                    "{} cụm trọng số mô hình trùng giữa các runtime AI có thể gộp bằng CoW/APFS reflink mà không mất dữ liệu.",
-                    inv.duplicate_clusters.len()
-                ),
-            ),
-        };
+        let title_en = format!("Zero-Loss Reflink Deduplication Ready — Save {savings_str}");
+        let title_vi =
+            format!("Chống trùng lặp Reflink không mất dữ liệu — Tiết kiệm {savings_str}");
+        let detail_en = format!(
+            "{} duplicate model weight cluster(s) across local AI runtimes can be deduplicated via CoW/APFS reflinks with 0 data loss.",
+            inv.duplicate_clusters.len()
+        );
+        let detail_vi = format!(
+            "{} cụm trọng số mô hình trùng giữa các runtime AI có thể gộp bằng CoW/APFS reflink mà không mất dữ liệu.",
+            inv.duplicate_clusters.len()
+        );
+        let title = tr_pick(lang, &title_en, &title_vi).to_string();
+        let detail = tr_pick(lang, &detail_en, &detail_vi).to_string();
         out = out.child(callout_banner(
             theme,
             "ai-models-reflink-savings-banner",
@@ -1494,16 +1472,11 @@ fn render_ai_models_tab<S: GuiHost>(
                         ))
                         .child(status_pill(
                             theme,
-                            match lang {
-                                Language::En => format!(
-                                    "{} reclaimable · 0 data loss",
-                                    format_bytes(cluster.reclaimable_bytes)
-                                ),
-                                Language::Vi => format!(
-                                    "Tiết kiệm {} · 0 mất dữ liệu",
-                                    format_bytes(cluster.reclaimable_bytes)
-                                ),
-                            },
+                            tr_args(
+                                lang,
+                                "gui.dev.reclaimable_0_data_loss",
+                                &[&format_bytes(cluster.reclaimable_bytes)],
+                            ),
                             k.c.success.fg,
                             k.c.success.bg,
                             k.c.success.border,
@@ -1552,18 +1525,14 @@ fn render_ai_models_tab<S: GuiHost>(
             theme,
             "ai-duplicates-card",
             tr(lang, "ai_models.duplicates"),
-            Some(match lang {
-                Language::En => format!(
-                    "{} cluster(s) • {} reclaimable via reflink",
-                    inv.duplicate_clusters.len(),
-                    format_bytes(inv.duplicate_reclaimable_bytes)
-                ),
-                Language::Vi => format!(
-                    "{} cụm • Tiết kiệm {} qua reflink",
-                    inv.duplicate_clusters.len(),
-                    format_bytes(inv.duplicate_reclaimable_bytes)
-                ),
-            }),
+            Some(tr_args(
+                lang,
+                "gui.dev.cluster_s_reclaimable_via_reflink",
+                &[
+                    &inv.duplicate_clusters.len().to_string(),
+                    &format_bytes(inv.duplicate_reclaimable_bytes),
+                ],
+            )),
             Some(k.c.success.fg),
             Some(&glyphs::SPARKLE),
             vec![],
@@ -1658,10 +1627,7 @@ fn render_ai_models_tab<S: GuiHost>(
                     IconButton::new(&glyphs::COPY)
                         .variant(IconButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
-                        .label(match lang {
-                            Language::En => "Copy model path",
-                            Language::Vi => "Sao chép đường dẫn mô hình",
-                        })
+                        .label(tr(lang, "gui.dev.copy_model_path"))
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::CopyPathToClipboard(path_copy.clone()));
                         })
@@ -1687,10 +1653,11 @@ fn render_ai_models_tab<S: GuiHost>(
         theme,
         "ai-models-card",
         tr(lang, "ai_models.title"),
-        Some(match lang {
-            Language::En => format!("{} model(s)", inv.models.len()),
-            Language::Vi => format!("{} mô hình", inv.models.len()),
-        }),
+        Some(tr_args(
+            lang,
+            "gui.dev.model_s",
+            &[&inv.models.len().to_string()],
+        )),
         Some(theme.ecosystem_color_by_key("ai")),
         Some(&glyphs::SPARKLE),
         vec![],
@@ -1781,45 +1748,31 @@ fn render_ai_models_tab<S: GuiHost>(
 }
 
 fn format_agent_storage_kind(lang: Language, kind: AgentStorageKind) -> &'static str {
-    match (lang, kind) {
-        (_, AgentStorageKind::CursorStateDb) => "state.vscdb",
-        (Language::En, AgentStorageKind::ClaudeTranscripts) => "Claude Transcripts",
-        (Language::En, AgentStorageKind::ClaudeFileHistory) => "Claude File History",
-        (Language::En, AgentStorageKind::ClineCheckpoints) => "Cline Checkpoints",
-        (Language::En, AgentStorageKind::RooCheckpoints) => "Roo Checkpoints",
-        (Language::En, AgentStorageKind::CodexLogs) => "Codex Logs",
-        (Language::En, AgentStorageKind::AiderCache) => "Aider Cache",
-        (Language::En, AgentStorageKind::Other) => "Other",
-        (Language::Vi, AgentStorageKind::ClaudeTranscripts) => "Lịch sử hội thoại Claude",
-        (Language::Vi, AgentStorageKind::ClaudeFileHistory) => "Lịch sử tệp Claude",
-        (Language::Vi, AgentStorageKind::ClineCheckpoints) => "Điểm lưu Cline",
-        (Language::Vi, AgentStorageKind::RooCheckpoints) => "Điểm lưu Roo",
-        (Language::Vi, AgentStorageKind::CodexLogs) => "Nhật ký Codex",
-        (Language::Vi, AgentStorageKind::AiderCache) => "Bộ nhớ đệm Aider",
-        (Language::Vi, AgentStorageKind::Other) => "Khác",
+    match kind {
+        AgentStorageKind::CursorStateDb => "state.vscdb",
+        AgentStorageKind::ClaudeTranscripts => tr(lang, "gui.dev.claude_transcripts"),
+        AgentStorageKind::ClaudeFileHistory => tr(lang, "gui.dev.claude_file_history"),
+        AgentStorageKind::ClineCheckpoints => tr(lang, "gui.state.cline_checkpoints"),
+        AgentStorageKind::RooCheckpoints => tr_pick(lang, "Roo Checkpoints", "Điểm lưu Roo"),
+        AgentStorageKind::CodexLogs => tr_pick(lang, "Codex Logs", "Nhật ký Codex"),
+        AgentStorageKind::AiderCache => tr_pick(lang, "Aider Cache", "Bộ nhớ đệm Aider"),
+        AgentStorageKind::Other => tr_pick(lang, "Other", "Khác"),
     }
 }
 
 fn agent_storage_kind_badge_label(lang: Language, kind: AgentStorageKind) -> &'static str {
-    match (lang, kind) {
-        (Language::En, AgentStorageKind::CursorStateDb) => "SQLite DB",
-        (Language::En, AgentStorageKind::ClaudeTranscripts) => "Session Transcripts",
-        (Language::En, AgentStorageKind::ClaudeFileHistory) => "File History",
-        (Language::En, AgentStorageKind::ClineCheckpoints | AgentStorageKind::RooCheckpoints) => {
-            "Checkpoints"
+    match kind {
+        AgentStorageKind::CursorStateDb => tr(lang, "gui.dev.sqlite_db"),
+        AgentStorageKind::ClaudeTranscripts => {
+            tr_pick(lang, "Session Transcripts", "Lịch sử hội thoại")
         }
-        (Language::En, AgentStorageKind::CodexLogs) => "Logs",
-        (Language::En, AgentStorageKind::AiderCache) => "Cache",
-        (Language::En, AgentStorageKind::Other) => "Agent Data",
-        (Language::Vi, AgentStorageKind::CursorStateDb) => "Cơ sở dữ liệu SQLite",
-        (Language::Vi, AgentStorageKind::ClaudeTranscripts) => "Lịch sử hội thoại",
-        (Language::Vi, AgentStorageKind::ClaudeFileHistory) => "Lịch sử tệp",
-        (Language::Vi, AgentStorageKind::ClineCheckpoints | AgentStorageKind::RooCheckpoints) => {
-            "Điểm lưu"
+        AgentStorageKind::ClaudeFileHistory => tr(lang, "gui.dev.file_history"),
+        AgentStorageKind::ClineCheckpoints | AgentStorageKind::RooCheckpoints => {
+            tr(lang, "gui.dev.checkpoints")
         }
-        (Language::Vi, AgentStorageKind::CodexLogs) => "Nhật ký",
-        (Language::Vi, AgentStorageKind::AiderCache) => "Bộ nhớ đệm",
-        (Language::Vi, AgentStorageKind::Other) => "Dữ liệu Agent",
+        AgentStorageKind::CodexLogs => tr_pick(lang, "Logs", "Nhật ký"),
+        AgentStorageKind::AiderCache => tr_pick(lang, "Cache", "Bộ nhớ đệm"),
+        AgentStorageKind::Other => tr(lang, "gui.dev.agent_data"),
     }
 }
 
@@ -1893,18 +1846,16 @@ fn render_agent_storage_tab<S: GuiHost>(
         toolbar = toolbar.child(
             neutral_badge(
                 theme,
-                match lang {
-                    Language::En => format!(
-                        "{ag_sel_count} / {ag_total_count} selected • {} / {}",
-                        format_bytes(ag_sel_bytes),
-                        format_bytes(ag_total_bytes)
-                    ),
-                    Language::Vi => format!(
-                        "{ag_sel_count} / {ag_total_count} đã chọn • {} / {}",
-                        format_bytes(ag_sel_bytes),
-                        format_bytes(ag_total_bytes)
-                    ),
-                },
+                tr_fmt(
+                    lang,
+                    "gui.dev.selected",
+                    &[
+                        ("ag_sel_count", &ag_sel_count.to_string()),
+                        ("ag_total_count", &ag_total_count.to_string()),
+                        ("0", &format_bytes(ag_sel_bytes)),
+                        ("1", &format_bytes(ag_total_bytes)),
+                    ],
+                ),
             )
             .key("agent-storage-selection-summary"),
         );
@@ -2050,10 +2001,11 @@ fn render_agent_storage_tab<S: GuiHost>(
         top = top
             .child(neutral_badge(
                 theme,
-                match lang {
-                    Language::En => format!("{} items • {}d", entry.item_count, entry.age_days),
-                    Language::Vi => format!("{} mục • {}n", entry.item_count, entry.age_days),
-                },
+                tr_args(
+                    lang,
+                    "gui.dev.items_d",
+                    &[&entry.item_count.to_string(), &entry.age_days.to_string()],
+                ),
             ))
             .child(
                 text(&entry.safe_action_hint)
@@ -2158,18 +2110,14 @@ fn render_agent_storage_tab<S: GuiHost>(
         theme,
         "agent-storage-card",
         tr(lang, "agent_storage.title"),
-        Some(match lang {
-            Language::En => format!(
-                "{} store(s) • {}",
-                report.entries.len(),
-                format_bytes(report.total_bytes)
-            ),
-            Language::Vi => format!(
-                "{} kho lưu trữ • {}",
-                report.entries.len(),
-                format_bytes(report.total_bytes)
-            ),
-        }),
+        Some(tr_args(
+            lang,
+            "gui.dev.store_s",
+            &[
+                &report.entries.len().to_string(),
+                &format_bytes(report.total_bytes),
+            ],
+        )),
         Some(theme.ecosystem_color_by_key("ai")),
         Some(&glyphs::SPARKLE),
         vec![],
@@ -2287,36 +2235,29 @@ fn render_git_hygiene_tab<S: GuiHost>(
         toolbar = toolbar
             .child(neutral_badge(
                 theme,
-                match lang {
-                    Language::En => format!(
-                        "{} repos ({})",
-                        report.repos.len(),
-                        format_bytes(report.total_bloated_git_bytes)
-                    ),
-                    Language::Vi => format!(
-                        "{} kho ({})",
-                        report.repos.len(),
-                        format_bytes(report.total_bloated_git_bytes)
-                    ),
-                },
+                tr_args(
+                    lang,
+                    "gui.dev.repos",
+                    &[
+                        &report.repos.len().to_string(),
+                        &format_bytes(report.total_bloated_git_bytes),
+                    ],
+                ),
             ))
             .child(
                 neutral_badge(
                     theme,
-                    match lang {
-                        Language::En => format!(
-                            "{wt_sel_count}/{wt_rem_count} sel ({}) • {} total ({})",
-                            format_bytes(wt_sel_bytes),
-                            report.worktrees.len(),
-                            format_bytes(wt_total_bytes)
-                        ),
-                        Language::Vi => format!(
-                            "{wt_sel_count}/{wt_rem_count} chọn ({}) • {} tổng ({})",
-                            format_bytes(wt_sel_bytes),
-                            report.worktrees.len(),
-                            format_bytes(wt_total_bytes)
-                        ),
-                    },
+                    tr_fmt(
+                        lang,
+                        "gui.dev.sel_total",
+                        &[
+                            ("wt_sel_count", &wt_sel_count.to_string()),
+                            ("wt_rem_count", &wt_rem_count.to_string()),
+                            ("0", &format_bytes(wt_sel_bytes)),
+                            ("1", &report.worktrees.len().to_string()),
+                            ("2", &format_bytes(wt_total_bytes)),
+                        ],
+                    ),
                 )
                 .key("git-hygiene-selection-summary"),
             );
@@ -2420,6 +2361,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
                 )
                 .child(skeleton_table_rows(
                     theme,
+                    lang,
                     "git-hygiene-skeleton",
                     5,
                     reduced_motion,
@@ -2493,14 +2435,8 @@ fn render_git_hygiene_tab<S: GuiHost>(
         k.radius.md,
     ));
 
-    let reveal_lbl = match lang {
-        Language::En => "Reveal in File Manager",
-        Language::Vi => "Mở trong trình quản lý tệp",
-    };
-    let copy_lbl = match lang {
-        Language::En => "Copy path",
-        Language::Vi => "Sao chép đường dẫn",
-    };
+    let reveal_lbl = tr(lang, "gui.charts.reveal_in_file_manager");
+    let copy_lbl = tr(lang, "gui.cleaner.copy_path");
 
     let sorted_worktrees = state.sorted_git_worktrees();
     let wt_card_body = if sorted_worktrees.is_empty() {
@@ -2811,20 +2747,15 @@ fn render_git_hygiene_tab<S: GuiHost>(
         theme,
         "git-worktrees-card",
         tr(lang, "git_hygiene.worktrees_card"),
-        Some(match lang {
-            Language::En => format!(
-                "{} worktree(s) • {} • {} orphaned",
-                report.worktrees.len(),
-                format_bytes(wt_total_bytes),
-                format_bytes(report.total_orphaned_worktree_bytes)
-            ),
-            Language::Vi => format!(
-                "{} worktree • {} • {} mồ côi",
-                report.worktrees.len(),
-                format_bytes(wt_total_bytes),
-                format_bytes(report.total_orphaned_worktree_bytes)
-            ),
-        }),
+        Some(tr_args(
+            lang,
+            "gui.dev.worktree_s_orphaned",
+            &[
+                &report.worktrees.len().to_string(),
+                &format_bytes(wt_total_bytes),
+                &format_bytes(report.total_orphaned_worktree_bytes),
+            ],
+        )),
         Some(k.c.warning.fg),
         Some(&glyphs::FILE_CODE),
         vec![],
@@ -2923,34 +2854,23 @@ fn render_git_hygiene_tab<S: GuiHost>(
                 ));
             }
 
-            let metrics_line = match lang {
-                Language::En => format!(
-                    ".git {} • pack {} ({} packs) • loose {} • garbage {}{}",
-                    format_bytes(repo.git_dir_bytes),
-                    format_bytes(repo.pack_bytes),
-                    repo.pack_count,
-                    repo.loose_objects_estimate,
-                    format_bytes(repo.garbage_bytes),
-                    if repo.lfs_bytes > 0 {
-                        format!(" • lfs {}", format_bytes(repo.lfs_bytes))
-                    } else {
-                        String::new()
-                    },
-                ),
-                Language::Vi => format!(
-                    ".git {} • pack {} ({} pack) • rời {} • rác {}{}",
-                    format_bytes(repo.git_dir_bytes),
-                    format_bytes(repo.pack_bytes),
-                    repo.pack_count,
-                    repo.loose_objects_estimate,
-                    format_bytes(repo.garbage_bytes),
-                    if repo.lfs_bytes > 0 {
-                        format!(" • lfs {}", format_bytes(repo.lfs_bytes))
-                    } else {
-                        String::new()
-                    },
-                ),
+            let lfs_suffix = if repo.lfs_bytes > 0 {
+                format!(" • lfs {}", format_bytes(repo.lfs_bytes))
+            } else {
+                String::new()
             };
+            let metrics_line = tr_args(
+                lang,
+                "gui.dev.git_pack_packs_loose_garbage",
+                &[
+                    &format_bytes(repo.git_dir_bytes),
+                    &format_bytes(repo.pack_bytes),
+                    &repo.pack_count.to_string(),
+                    &repo.loose_objects_estimate.to_string(),
+                    &format_bytes(repo.garbage_bytes),
+                    &lfs_suffix,
+                ],
+            );
 
             let mut body = col()
                 .key(format!("git-repo-item-{idx}"))
@@ -3132,20 +3052,15 @@ fn render_git_hygiene_tab<S: GuiHost>(
             theme,
             "git-repos-card",
             tr(lang, "git_hygiene.repo_bloat"),
-            Some(match lang {
-                Language::En => format!(
-                    "{} repo(s) • {} • {} bloated",
-                    report.repos.len(),
-                    format_bytes(report.total_bloated_git_bytes),
-                    bloated_count,
-                ),
-                Language::Vi => format!(
-                    "{} kho • {} • {} cần tối ưu",
-                    report.repos.len(),
-                    format_bytes(report.total_bloated_git_bytes),
-                    bloated_count,
-                ),
-            }),
+            Some(tr_args(
+                lang,
+                "gui.dev.repo_s_bloated",
+                &[
+                    &report.repos.len().to_string(),
+                    &format_bytes(report.total_bloated_git_bytes),
+                    &bloated_count.to_string(),
+                ],
+            )),
             None,
             None,
             vec![select_bloated_btn, optimize_selected_btn],
@@ -3157,10 +3072,14 @@ fn render_git_hygiene_tab<S: GuiHost>(
     let dock_summary = if wt_sel_count == 0 && repo_sel_count == 0 {
         tr(lang, "git_hygiene.dock_summary_idle").to_string()
     } else {
-        match lang {
-            Language::En => format!("{wt_sel_count} worktree(s) · {repo_sel_count} repo(s)"),
-            Language::Vi => format!("{wt_sel_count} worktree · {repo_sel_count} kho Git"),
-        }
+        tr_fmt(
+            lang,
+            "gui.dev.worktree_s_repo_s",
+            &[
+                ("wt_sel_count", &wt_sel_count.to_string()),
+                ("repo_sel_count", &repo_sel_count.to_string()),
+            ],
+        )
     };
     let mode_role = if is_dry_run { k.c.info } else { k.c.success };
     let dock = StickyActionDock::new("git-hygiene-action-dock")
@@ -3242,10 +3161,11 @@ fn render_vm_dual_comparison_bar(
     let retained_weight = (retained_bytes as f32).max(0.0);
     let reclaim_weight = (reclaim_clamped as f32).max(0.0);
 
-    let (phys_lbl, app_lbl, reclaim_lbl) = match lang {
-        Language::En => ("Physical on SSD", "Apparent Virtual", "Est. Reclaimable"),
-        Language::Vi => ("Thực tế trên SSD", "Dung lượng ảo", "Ước tính thu hồi"),
-    };
+    let (phys_lbl, app_lbl, reclaim_lbl) = (
+        tr(lang, "gui.dev.physical_on_ssd"),
+        tr(lang, "gui.dev.apparent_virtual"),
+        tr(lang, "gui.dev.est_reclaimable"),
+    );
 
     let track_bg = if theme.is_high_contrast() {
         k.c.bg_deep
@@ -3418,45 +3338,31 @@ fn render_dev_infra_tab<S: GuiHost>(
         .gap(6.0)
         .child(kv_row(
             theme,
-            match lang {
-                Language::En => "Xcode Total",
-                Language::Vi => "Tổng Xcode",
-            },
-            match lang {
-                Language::En => format!(
-                    "{} ({} unavailable sims, {} runtime DMGs)",
-                    format_bytes(infra.xcode.total_bytes),
-                    infra.xcode.unavailable_simulator_count,
-                    infra.xcode.runtime_dmg_count
-                ),
-                Language::Vi => format!(
-                    "{} ({} trình giả lập không khả dụng, {} runtime DMG)",
-                    format_bytes(infra.xcode.total_bytes),
-                    infra.xcode.unavailable_simulator_count,
-                    infra.xcode.runtime_dmg_count
-                ),
-            },
+            tr(lang, "gui.dev.xcode_total"),
+            tr_args(
+                lang,
+                "gui.dev.unavailable_sims_runtime_dmgs",
+                &[
+                    &format_bytes(infra.xcode.total_bytes),
+                    &infra.xcode.unavailable_simulator_count.to_string(),
+                    &infra.xcode.runtime_dmg_count.to_string(),
+                ],
+            ),
             true,
         ))
         .child(kv_row(
             theme,
             "Android / Gradle",
-            match lang {
-                Language::En => format!(
-                    "{} (Android NDK: {}, AVD: {}, Gradle dists: {})",
-                    format_bytes(infra.android_gradle.total_bytes),
-                    infra.android_gradle.ndk_versions.len(),
-                    infra.android_gradle.avd_names.len(),
-                    infra.android_gradle.gradle_dist_count
-                ),
-                Language::Vi => format!(
-                    "{} (Android NDK: {}, AVD: {}, bản phân phối Gradle: {})",
-                    format_bytes(infra.android_gradle.total_bytes),
-                    infra.android_gradle.ndk_versions.len(),
-                    infra.android_gradle.avd_names.len(),
-                    infra.android_gradle.gradle_dist_count
-                ),
-            },
+            tr_args(
+                lang,
+                "gui.dev.android_ndk_avd_gradle_dists",
+                &[
+                    &format_bytes(infra.android_gradle.total_bytes),
+                    &infra.android_gradle.ndk_versions.len().to_string(),
+                    &infra.android_gradle.avd_names.len().to_string(),
+                    &infra.android_gradle.gradle_dist_count.to_string(),
+                ],
+            ),
             true,
         ));
     for (idx, entry) in infra.xcode.entries.iter().enumerate() {
@@ -3525,24 +3431,16 @@ fn render_dev_infra_tab<S: GuiHost>(
     // 2. Hardlink-Aware Toolchains
     let mut tc_col = col().w_full().min_w(0.0).gap(6.0).child(kv_row(
         theme,
-        match lang {
-            Language::En => "Toolchains CAS",
-            Language::Vi => "Bộ nhớ đệm Toolchains CAS",
-        },
-        match lang {
-            Language::En => format!(
-                "Dedup {} / Apparent {} (Saved {})",
-                format_bytes(infra.toolchains.total_dedup_bytes),
-                format_bytes(infra.toolchains.total_apparent_bytes),
-                format_bytes(infra.toolchains.total_hardlink_saved_bytes)
-            ),
-            Language::Vi => format!(
-                "Chống trùng {} / Ảo {} (Tiết kiệm {})",
-                format_bytes(infra.toolchains.total_dedup_bytes),
-                format_bytes(infra.toolchains.total_apparent_bytes),
-                format_bytes(infra.toolchains.total_hardlink_saved_bytes)
-            ),
-        },
+        tr(lang, "gui.dev.toolchains_cas"),
+        tr_args(
+            lang,
+            "gui.dev.dedup_apparent_saved",
+            &[
+                &format_bytes(infra.toolchains.total_dedup_bytes),
+                &format_bytes(infra.toolchains.total_apparent_bytes),
+                &format_bytes(infra.toolchains.total_hardlink_saved_bytes),
+            ],
+        ),
         true,
     ));
     for (idx, tc) in infra.toolchains.entries.iter().enumerate() {
@@ -3558,18 +3456,14 @@ fn render_dev_infra_tab<S: GuiHost>(
                 .child(text(&tc.name).font(k.ty.ui_medium).color(k.c.text_base))
                 .child(spacer())
                 .child(
-                    text(match lang {
-                        Language::En => format!(
-                            "{} dedup ({} saved)",
-                            format_bytes(tc.dedup_bytes),
-                            format_bytes(tc.hardlink_saved_bytes)
-                        ),
-                        Language::Vi => format!(
-                            "{} chống trùng (tiết kiệm {})",
-                            format_bytes(tc.dedup_bytes),
-                            format_bytes(tc.hardlink_saved_bytes)
-                        ),
-                    })
+                    text(tr_args(
+                        lang,
+                        "gui.dev.dedup_saved",
+                        &[
+                            &format_bytes(tc.dedup_bytes),
+                            &format_bytes(tc.hardlink_saved_bytes),
+                        ],
+                    ))
                     .font(theme.ty_mono_num)
                     .color(k.c.text_accent),
                 ),
@@ -3578,10 +3472,7 @@ fn render_dev_infra_tab<S: GuiHost>(
     out = out.child(section_card(
         theme,
         "dev-infra-toolchains-card",
-        match lang {
-            Language::En => "Toolchains & Hardlink CAS",
-            Language::Vi => "Công cụ & Hardlink CAS",
-        },
+        tr(lang, "gui.dev.toolchains_hardlink_cas"),
         None,
         Some(theme.ecosystem_color_by_key("brew")),
         None,
@@ -3592,37 +3483,24 @@ fn render_dev_infra_tab<S: GuiHost>(
     // 3. Containers
     let mut c_col = col().w_full().min_w(0.0).gap(6.0).child(kv_row(
         theme,
-        match lang {
-            Language::En => "Reclaimable",
-            Language::Vi => "Có thể giải phóng",
-        },
-        match lang {
-            Language::En => format!(
-                "{} (Images {}, Containers {}, Volumes {}, BuildKit {})",
-                format_bytes(infra.containers.total_reclaimable_bytes),
-                format_bytes(infra.containers.images_reclaimable_bytes),
-                format_bytes(infra.containers.containers_reclaimable_bytes),
-                format_bytes(infra.containers.volumes_reclaimable_bytes),
-                format_bytes(infra.containers.buildx_reclaimable_bytes),
-            ),
-            Language::Vi => format!(
-                "{} (Image {}, Container {}, Volume {}, BuildKit {})",
-                format_bytes(infra.containers.total_reclaimable_bytes),
-                format_bytes(infra.containers.images_reclaimable_bytes),
-                format_bytes(infra.containers.containers_reclaimable_bytes),
-                format_bytes(infra.containers.volumes_reclaimable_bytes),
-                format_bytes(infra.containers.buildx_reclaimable_bytes),
-            ),
-        },
+        tr_pick(lang, "Reclaimable", "Có thể giải phóng"),
+        tr_args(
+            lang,
+            "gui.dev.images_containers_volumes_buildkit",
+            &[
+                &format_bytes(infra.containers.total_reclaimable_bytes),
+                &format_bytes(infra.containers.images_reclaimable_bytes),
+                &format_bytes(infra.containers.containers_reclaimable_bytes),
+                &format_bytes(infra.containers.volumes_reclaimable_bytes),
+                &format_bytes(infra.containers.buildx_reclaimable_bytes),
+            ],
+        ),
         true,
     ));
     if !infra.containers.inactive_buildx_builders.is_empty() {
         c_col = c_col.child(kv_row(
             theme,
-            match lang {
-                Language::En => "Inactive Buildx",
-                Language::Vi => "Buildx không hoạt động",
-            },
+            tr(lang, "gui.dev.inactive_buildx"),
             infra.containers.inactive_buildx_builders.join(", "),
             true,
         ));
@@ -3650,22 +3528,15 @@ fn render_dev_infra_tab<S: GuiHost>(
     // 4. VM Disk Images & Guided Compaction (Physical vs Apparent Dual Comparison Bar)
     let mut vm_col = col().w_full().min_w(0.0).gap(8.0).child(kv_row(
         theme,
-        match lang {
-            Language::En => "VM Disks Total",
-            Language::Vi => "Tổng đĩa máy ảo",
-        },
-        match lang {
-            Language::En => format!(
-                "Physical {} / Apparent {}",
-                format_bytes(infra.vm_disks.total_physical_bytes),
-                format_bytes(infra.vm_disks.total_apparent_bytes)
-            ),
-            Language::Vi => format!(
-                "Thực tế {} / Ảo {}",
-                format_bytes(infra.vm_disks.total_physical_bytes),
-                format_bytes(infra.vm_disks.total_apparent_bytes)
-            ),
-        },
+        tr(lang, "gui.dev.vm_disks_total"),
+        tr_args(
+            lang,
+            "gui.dev.physical_apparent",
+            &[
+                &format_bytes(infra.vm_disks.total_physical_bytes),
+                &format_bytes(infra.vm_disks.total_apparent_bytes),
+            ],
+        ),
         true,
     ));
     for (idx, disk) in infra.vm_disks.disks.iter().enumerate() {
@@ -3696,18 +3567,14 @@ fn render_dev_infra_tab<S: GuiHost>(
                     ))
                     .child(spacer())
                     .child(
-                        text(match lang {
-                            Language::En => format!(
-                                "Phys {} / App {}",
-                                format_bytes(disk.physical_bytes),
-                                format_bytes(disk.apparent_bytes),
-                            ),
-                            Language::Vi => format!(
-                                "Thực {} / Ảo {}",
-                                format_bytes(disk.physical_bytes),
-                                format_bytes(disk.apparent_bytes),
-                            ),
-                        })
+                        text(tr_args(
+                            lang,
+                            "gui.dev.phys_app",
+                            &[
+                                &format_bytes(disk.physical_bytes),
+                                &format_bytes(disk.apparent_bytes),
+                            ],
+                        ))
                         .font(theme.ty_mono_num)
                         .color(k.c.text_accent),
                     ),
@@ -3731,14 +3598,12 @@ fn render_dev_infra_tab<S: GuiHost>(
                 .wrap(),
             );
         for (c_idx, cmd) in disk.compaction_plan.commands.iter().enumerate() {
-            dbox = dbox.child(copyable_command_box(
+            dbox = dbox.child(copyable_command_box_localized(
                 theme,
+                lang,
                 &format!("vm-compact-cmd-{idx}-{c_idx}"),
                 cmd,
-                match lang {
-                    Language::En => "Compaction command copied",
-                    Language::Vi => "Đã sao chép lệnh nén đĩa ảo",
-                },
+                tr(lang, "gui.dev.compaction_command_copied"),
                 dispatch,
             ));
         }
@@ -3775,14 +3640,11 @@ fn render_dev_group<S: GuiHost>(
         theme,
         &format!("dev-group-{}", title.to_ascii_lowercase().replace(' ', "-")),
         title,
-        Some(match lang {
-            Language::En => format!(
-                "{} item(s) • {}",
-                group_items.len(),
-                format_bytes(total_bytes)
-            ),
-            Language::Vi => format!("{} mục • {}", group_items.len(), format_bytes(total_bytes)),
-        }),
+        Some(tr_args(
+            lang,
+            "gui.dev.item_s",
+            &[&group_items.len().to_string(), &format_bytes(total_bytes)],
+        )),
         None,
         None,
         vec![],
@@ -3811,10 +3673,7 @@ fn render_dev_collapsible_group<S: GuiHost>(
     let group_ratio = (group.total_bytes as f32 / max_group_bytes.max(1) as f32).clamp(0.0, 1.0);
     let all_in_group_selected = state.are_all_dev_group_items_selected(group);
 
-    let count_text = match lang {
-        Language::En => format!("{} item(s)", group.items.len()),
-        Language::Vi => format!("{} mục", group.items.len()),
-    };
+    let count_text = tr_args(lang, "gui.dev.item_s_2", &[&group.items.len().to_string()]);
 
     let key_toggle = group.group_key.clone();
     let mut toggle_header = row()
@@ -3858,18 +3717,14 @@ fn render_dev_collapsible_group<S: GuiHost>(
         .child(neutral_badge(theme, count_text).key(format!("dev-group-count-{slug}")));
 
     if group.selected_count > 0 {
-        let sel_label = match lang {
-            Language::En => format!(
-                "{} selected · {}",
-                group.selected_count,
-                format_bytes(group.selected_bytes)
-            ),
-            Language::Vi => format!(
-                "{} đã chọn · {}",
-                group.selected_count,
-                format_bytes(group.selected_bytes)
-            ),
-        };
+        let sel_label = tr_args(
+            lang,
+            "gui.dev.selected_2",
+            &[
+                &group.selected_count.to_string(),
+                &format_bytes(group.selected_bytes),
+            ],
+        );
         toggle_header = toggle_header.child(status_pill(
             theme,
             sel_label,
@@ -3945,14 +3800,8 @@ fn render_dev_item_rows<S: GuiHost>(
     let lang = state.active_lang();
     let mut rows_col = col().w_full().min_w(0.0).gap(5.0);
 
-    let reveal_lbl = match lang {
-        Language::En => "Reveal in File Manager",
-        Language::Vi => "Mở trong trình quản lý tệp",
-    };
-    let copy_lbl = match lang {
-        Language::En => "Copy path",
-        Language::Vi => "Sao chép đường dẫn",
-    };
+    let reveal_lbl = tr(lang, "gui.charts.reveal_in_file_manager");
+    let copy_lbl = tr(lang, "gui.cleaner.copy_path");
 
     for &(idx, item) in group_items {
         let id_inspect = item.id.clone();

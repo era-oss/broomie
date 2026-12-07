@@ -80,9 +80,14 @@ pub struct InstallDiffReport {
 }
 
 fn push_unique_root(roots: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, path: PathBuf) {
-    if seen.insert(path.clone()) {
-        roots.push(path);
+    if !seen.insert(path.clone()) {
+        return;
     }
+    if roots.iter().any(|existing| path.starts_with(existing)) {
+        return;
+    }
+    roots.retain(|existing| !existing.starts_with(&path));
+    roots.push(path);
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -167,11 +172,23 @@ pub fn default_install_trace_roots(paths: &StandardPaths) -> Vec<PathBuf> {
 
     #[cfg(target_os = "windows")]
     {
-        for user_root in [
-            paths.home.join("AppData").join("Roaming"),
-            paths.home.join("AppData").join("Local"),
-            paths.home.join("AppData").join("LocalLow"),
-        ] {
+        let roaming = if real_home {
+            std::env::var_os("APPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        } else {
+            None
+        }
+        .unwrap_or_else(|| paths.home.join("AppData").join("Roaming"));
+        let local = if real_home {
+            std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        } else {
+            None
+        }
+        .unwrap_or_else(|| paths.home.join("AppData").join("Local"));
+        for user_root in [roaming, local, paths.home.join("AppData").join("LocalLow")] {
             push_unique_root(&mut roots, &mut seen, user_root);
         }
         if real_home {
@@ -347,6 +364,27 @@ pub fn diff_install_snapshots(
     before: &InstallSnapshot,
     after: &InstallSnapshot,
 ) -> InstallDiffReport {
+    let roots = if after.roots.is_empty() {
+        before.roots.clone()
+    } else {
+        after.roots.clone()
+    };
+
+    // Fail closed if either snapshot was truncated at `max_entries`, because omitted entries in
+    // `before` would otherwise make pre-existing directories appear newly added in `after`.
+    if before.truncated || after.truncated {
+        return InstallDiffReport {
+            trace_id: before.id.clone(),
+            app_name: app_name.to_string(),
+            baseline_at: before.captured_at,
+            completed_at: after.captured_at,
+            roots,
+            added_paths: Vec::new(),
+            modified_paths: Vec::new(),
+            total_added_bytes: 0,
+        };
+    }
+
     let mut added_dirs: HashSet<&Path> = HashSet::new();
     for (path, meta) in &after.entries {
         if meta.is_dir && !before.entries.contains_key(path) {
@@ -419,12 +457,6 @@ pub fn diff_install_snapshots(
             .then_with(|| a.path.cmp(&b.path))
     });
 
-    let roots = if after.roots.is_empty() {
-        before.roots.clone()
-    } else {
-        after.roots.clone()
-    };
-
     InstallDiffReport {
         trace_id: before.id.clone(),
         app_name: app_name.to_string(),
@@ -434,5 +466,44 @@ pub fn diff_install_snapshots(
         added_paths,
         modified_paths,
         total_added_bytes,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_install_snapshots_fails_closed_when_either_snapshot_is_truncated() {
+        let mut entries_after = BTreeMap::new();
+        entries_after.insert(
+            PathBuf::from("/tmp/new_app"),
+            TracedFileMeta {
+                size_bytes: 4096,
+                is_dir: true,
+                modified_epoch_secs: 100,
+            },
+        );
+        let before = InstallSnapshot {
+            id: "snap".into(),
+            label: "before".into(),
+            captured_at: Utc::now(),
+            roots: vec![PathBuf::from("/tmp")],
+            entries: BTreeMap::new(),
+            truncated: true,
+        };
+        let after = InstallSnapshot {
+            id: "snap".into(),
+            label: "after".into(),
+            captured_at: Utc::now(),
+            roots: vec![PathBuf::from("/tmp")],
+            entries: entries_after,
+            truncated: false,
+        };
+        let diff = diff_install_snapshots("DemoApp", &before, &after);
+        assert!(diff.added_paths.is_empty());
+        assert!(diff.modified_paths.is_empty());
+        assert_eq!(diff.total_added_bytes, 0);
     }
 }

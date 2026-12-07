@@ -53,6 +53,9 @@ pub enum CleanMethod {
     /// Evict local SSD blocks for a hydrated cloud-synced file via
     /// `broomie_platform::dehydrate_cloud_file`, NEVER deleting the authoritative cloud copy.
     CloudDehydrate,
+    /// Empty the OS-native Recycle Bin (e.g. Windows `SHEmptyRecycleBinW`) rather than
+    /// deleting `$Recycle.Bin` entries directly.
+    NativeRecycleBin,
 }
 
 /// Activity state of a detected developer project directory.
@@ -100,6 +103,9 @@ pub struct CleanerMeta {
     pub risk: RiskLevel,
 }
 
+/// Default number of latest SDK versions / generations retained per SDK family.
+pub const DEFAULT_KEEP_LATEST_SDK_COUNT: usize = 2;
+
 /// Shared read-only context passed to every [`CleanerModule::scan`].
 pub struct ScanContext<'a> {
     pub profile: &'a PlatformProfile,
@@ -111,6 +117,34 @@ pub struct ScanContext<'a> {
     pub scan_home_projects: bool,
     pub include_recent_projects: bool,
     pub progress_tx: Option<UnboundedSender<CleanerProgress>>,
+}
+
+impl ScanContext<'_> {
+    /// Resolves the configured "Keep Latest N Active SDKs" retention count from
+    /// `paths.broomie_config_path()` (`keep_latest_sdk_count`), defaulting to
+    /// [`DEFAULT_KEEP_LATEST_SDK_COUNT`] (`2`).
+    #[must_use]
+    pub fn keep_latest_sdk_count(&self) -> usize {
+        read_keep_latest_sdk_count_from_config(&self.paths.broomie_config_path())
+            .unwrap_or(DEFAULT_KEEP_LATEST_SDK_COUNT)
+    }
+}
+
+fn read_keep_latest_sdk_count_from_config(config_path: &std::path::Path) -> Option<usize> {
+    let meta = std::fs::symlink_metadata(config_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 1024 * 1024 {
+        return None;
+    }
+    let raw = std::fs::read_to_string(config_path).ok()?;
+    let val: toml::Value = toml::from_str(&raw).ok()?;
+    let n = val
+        .get("keep_latest_sdk_count")
+        .or_else(|| {
+            val.get("sdk_retention")
+                .and_then(|t| t.get("keep_latest_n"))
+        })
+        .and_then(toml::Value::as_integer)?;
+    usize::try_from(n).ok()
 }
 
 /// Optional filtering applied when running [`crate::CleanerRegistry::scan_all`].
@@ -144,4 +178,16 @@ pub trait CleanerModule: Send + Sync {
         ctx: &ScanContext<'_>,
         cancel: &CancellationToken,
     ) -> Result<Vec<CleanItem>, CleanerError>;
+
+    /// Returns `true` if this module is a declarative TOML rule cleaner (executed in Phase 2
+    /// after specialized built-ins so specialized modules win path deduplication).
+    fn is_rule_cleaner(&self) -> bool {
+        false
+    }
+
+    /// Optional policy-governed root directories retained/managed by a Phase 1 module so later
+    /// phases do not bypass Keep-Latest-N or age-gated retention by targeting parent/child paths.
+    fn governed_roots(&self, _ctx: &ScanContext<'_>) -> Vec<PathBuf> {
+        Vec::new()
+    }
 }

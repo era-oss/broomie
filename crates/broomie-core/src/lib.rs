@@ -8,15 +8,20 @@ pub mod diagnostics;
 pub mod engine;
 pub mod error;
 pub mod events;
+pub mod explainer;
 pub mod hidden_insights;
 pub mod hygiene;
 pub mod media_cache;
 pub mod optimizer;
 pub mod plan;
 pub mod process_quit;
+pub mod proposal;
 mod recovery_bridge;
+pub mod remote_upgrade;
 pub mod safety;
+pub mod script_emit;
 pub mod sentinel;
+pub mod sleep_mode;
 pub mod slim;
 pub mod smart_care;
 pub mod touchid;
@@ -45,9 +50,10 @@ pub use broomie_recovery as recovery;
 pub use broomie_storage as storage;
 
 pub use config::{
-    BroomieConfig, DEFAULT_DEV_CACHE_SWEEP_INTERVAL_HOURS, DEFAULT_DEV_CACHE_SWEEP_STALE_DAYS,
-    DEV_CACHE_SWEEP_PROFILE_NAME, DeletionMode, ElevationPreference, HYGIENE_CADENCE_HOURS,
-    HygieneProfile, IconSet, Language, ScanProfile, ThemeKind, default_dev_cache_sweep_profile,
+    BroomieConfig, CustomDiskActionHook, DEFAULT_DEV_CACHE_SWEEP_INTERVAL_HOURS,
+    DEFAULT_DEV_CACHE_SWEEP_STALE_DAYS, DEV_CACHE_SWEEP_PROFILE_NAME, DeletionMode,
+    ElevationPreference, HYGIENE_CADENCE_HOURS, HygieneProfile, IconSet, Language,
+    MediaSelectionLearningConfig, ScanProfile, ThemeKind, default_dev_cache_sweep_profile,
     default_hygiene_profiles,
 };
 pub use daemon::{
@@ -72,10 +78,12 @@ pub use engine::MockCoreBackend;
 pub use engine::{RealCoreBackend, parse_virustotal_file_json};
 pub use error::{BroomieError, SafetyError, is_daemon_busy_error_message};
 pub use events::{
-    BackendMode, BackendRuntimeInfo, CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand,
-    CoreEvent, DaemonControl, DevInfraInventory, RecoverySessionSummary, ScanSummary,
-    VirusTotalHashVerdict,
+    AgentFlightSessionSummary, BackendMode, BackendRuntimeInfo, CleanItemOutcome, CleanSummary,
+    CoreBackend, CoreCommand, CoreEvent, DaemonControl, DatasetPackKind, DatasetStatusEntry,
+    DevInfraInventory, FlightRewindReport, HelperServiceStatus, RecoverySessionSummary,
+    ScanSummary, VirusTotalHashVerdict, WslVhdxCompactReport,
 };
+pub use explainer::{ExplainerKind, PlainEnglishExplanation, explain_entity};
 pub use hidden_insights::{
     HiddenSpaceInsightAction, HiddenSpaceInsightCleanResult, HiddenSpaceInsightGuidance,
     HiddenSpaceInsightPlan, classify_hidden_space_insight,
@@ -110,12 +118,32 @@ pub use process_quit::{
     DEFAULT_QUIT_GRACE_TIMEOUT, QuitBlockingReport, QuitProcessTarget,
     inspect_active_clean_blockers, quit_blocking_processes,
 };
+pub use proposal::{
+    CanonicalProposalPayload, PROPOSAL_DEFAULT_TTL_SECS, PROPOSAL_KEY_FILENAME,
+    PROPOSAL_URI_PREFIX, ProposalVerifyStatus, SIGNATURE_KIND_BLAKE3_KEYED_DEVICE,
+    SIGNATURE_KIND_UNSIGNED_NO_KEY, SIGNED_PROPOSAL_VERSION, SignedCleanupProposal,
+    VerifiedProposalInspection, build_signed_cleanup_proposal, constant_time_eq_bytes,
+    ensure_proposal_device_key, load_proposal_device_key, normalize_proposal_hash,
+    proposal_device_key_path, proposal_from_storage_record, proposal_to_storage_record,
+    verify_signed_cleanup_proposal, verify_signed_cleanup_proposal_at,
+};
+pub use remote_upgrade::{
+    RemoteHostProbe, RemoteHostUpgradeOutcome, RemotePackageManager, RemoteSshOutput,
+    RemoteUpgradeHostSpec, RemoteUpgradePlan, RemoteUpgradeReport, RemoteUpgradeRunner,
+    SystemRemoteUpgradeRunner, apply_remote_upgrade, apply_remote_upgrade_with_runner,
+    plan_remote_upgrade, plan_remote_upgrade_with_runner, validate_remote_hook,
+};
 pub use safety::{
     BasketItemRiskReport, SafetyGuard, clean_item_from_basket_item, clean_item_from_duplicate_path,
     clean_item_from_hygiene_path, clean_item_from_large_file, clean_item_from_remnant,
     write_clean_report_ledger,
 };
+pub use script_emit::{
+    ScriptAction, ScriptFormat, clean_items_to_script_actions, emit_script, escape_posix_arg,
+    escape_powershell_arg,
+};
 pub use sentinel::{handle_sentinel_candidate, handle_sentinel_candidate_with_profile};
+pub use sleep_mode::{list_app_sleep_states, sleep_app, wake_app};
 pub use slim::{
     CPU_TYPE_ARM, CPU_TYPE_ARM64, CPU_TYPE_ARM64_32, CPU_TYPE_POWERPC, CPU_TYPE_POWERPC64,
     CPU_TYPE_X86, CPU_TYPE_X86_64, FAT_MAGIC, FAT_MAGIC_64, MachoSliceInfo, SlimCandidate,

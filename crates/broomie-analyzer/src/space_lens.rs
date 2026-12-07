@@ -1,15 +1,20 @@
 //! Space-lens visualization classification, OS/APFS volume space breakdown, and collector basket.
 
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Utc};
 use serde::{Deserialize, Serialize};
 
-#[cfg(unix)]
+use crate::disk_tree::{DiskTreeNode, DiskTreeScanExtras, NodeProvenanceFlags};
+use crate::reflink::{WORKTREE_DEPENDENCY_DIR_NAMES, resolve_git_common_dir};
+
+#[cfg(target_os = "macos")]
 const VOLUME_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 const VOLUME_PROBE_MAX_BYTES: usize = 1024 * 1024;
 
 /// Coloring mode used by disk space treemap/sunburst views.
@@ -21,6 +26,28 @@ pub enum DiskColorMode {
     ByAge,
     /// Color entries by relative size gradient.
     BySize,
+}
+
+/// Byte accounting basis used by Space Lens 3.0 views (`Treemap`, `Sunburst`, `FlatFiles`,
+/// `AgeMatrix`, `MimeHistogram`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum DiskSizeBasis {
+    /// Physical blocks allocated on disk (`size_bytes`).
+    #[default]
+    Allocated,
+    /// Logical/apparent byte length (`apparent_bytes`).
+    Apparent,
+}
+
+impl DiskSizeBasis {
+    /// Returns the byte count for `node` under this sizing basis.
+    #[must_use]
+    pub const fn node_bytes(self, node: &DiskTreeNode) -> u64 {
+        match self {
+            Self::Allocated => node.size_bytes,
+            Self::Apparent => node.apparent_bytes,
+        }
+    }
 }
 
 /// Visual file type category for space-lens treemap and collector basket items.
@@ -159,8 +186,91 @@ pub struct ApfsContainerAccounting {
     pub local_snapshots_bytes: u64,
 }
 
+/// Full accounting reconciliation explaining the gap between OS volume used bytes and
+/// scanned filesystem tree totals.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HiddenSpaceReconciliation {
+    /// OS-reported used bytes on the volume.
+    pub volume_used_bytes: u64,
+    /// Total physical allocated bytes in the scanned tree.
+    pub scanned_allocated_bytes: u64,
+    /// Total logical/apparent bytes in the scanned tree.
+    pub scanned_apparent_bytes: u64,
+    /// Bytes pinned by OS/filesystem snapshots (APFS local snapshots, Btrfs/Snapper, VSS).
+    pub os_snapshots_bytes: u64,
+    /// OS purgeable space in bytes (e.g., macOS APFS purgeable).
+    pub purgeable_bytes: u64,
+    /// Bytes consumed by sibling volumes in the same container/pool.
+    pub other_volumes_bytes: u64,
+    /// Number of directories that failed with `EACCES`/`EPERM`.
+    pub permission_denied_count: u64,
+    /// Estimated or attributed bytes inside permission-denied directories.
+    pub permission_denied_estimated_bytes: u64,
+    /// Signed delta between apparent and allocated bytes (`apparent - allocated`) driven by
+    /// sparse files, APFS clones, hardlinks, and cloud placeholders.
+    pub sparse_clone_hardlink_delta_bytes: i128,
+    /// Apparent size of cloud-only placeholders occupying 0 local physical bytes.
+    pub cloud_placeholder_apparent_bytes: u64,
+    /// Remaining `volume_used_bytes` not explained by scanned tree or accounted buckets.
+    pub unexplained_residual_bytes: u64,
+    /// Percentage of `volume_used_bytes` accounted for (`0.0..=100.0`).
+    pub reconciled_percent: f32,
+    /// `true` when `|scanned_allocated - volume_used| > volume_used / 10 && > 1 GiB`.
+    pub has_significant_discrepancy: bool,
+}
+
+/// Computes a [`HiddenSpaceReconciliation`] from OS volume usage and scanned tree metrics.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn reconcile_volume_space(
+    volume_used_bytes: u64,
+    scanned_allocated_bytes: u64,
+    scanned_apparent_bytes: u64,
+    os_snapshots_bytes: u64,
+    purgeable_bytes: u64,
+    other_volumes_bytes: u64,
+    permission_denied_count: u64,
+    permission_denied_estimated_bytes: u64,
+    cloud_placeholder_apparent_bytes: u64,
+) -> HiddenSpaceReconciliation {
+    const ONE_GIB: u64 = 1024 * 1024 * 1024;
+
+    let accounted_bytes = scanned_allocated_bytes
+        .saturating_add(os_snapshots_bytes)
+        .saturating_add(purgeable_bytes)
+        .saturating_add(other_volumes_bytes)
+        .saturating_add(permission_denied_estimated_bytes);
+    let unexplained_residual_bytes = volume_used_bytes.saturating_sub(accounted_bytes);
+    let reconciled_percent = if volume_used_bytes == 0 {
+        100.0
+    } else {
+        let explained = accounted_bytes.min(volume_used_bytes);
+        ((explained as f64 / volume_used_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32
+    };
+    let diff = scanned_allocated_bytes.abs_diff(volume_used_bytes);
+    let has_significant_discrepancy = diff > (volume_used_bytes / 10) && diff > ONE_GIB;
+    let sparse_clone_hardlink_delta_bytes =
+        i128::from(scanned_apparent_bytes) - i128::from(scanned_allocated_bytes);
+
+    HiddenSpaceReconciliation {
+        volume_used_bytes,
+        scanned_allocated_bytes,
+        scanned_apparent_bytes,
+        os_snapshots_bytes,
+        purgeable_bytes,
+        other_volumes_bytes,
+        permission_denied_count,
+        permission_denied_estimated_bytes,
+        sparse_clone_hardlink_delta_bytes,
+        cloud_placeholder_apparent_bytes,
+        unexplained_residual_bytes,
+        reconciled_percent,
+        has_significant_discrepancy,
+    }
+}
+
 /// Reconciled disk usage breakdown explaining gaps between scanned files and OS volume usage.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VolumeSpaceBreakdown {
     /// Volume mount point or root drive path.
     pub mount_point: PathBuf,
@@ -191,6 +301,9 @@ pub struct VolumeSpaceBreakdown {
     /// Read-only Linux Btrfs metadata chunk & Snapper audit when the inspected mount is Btrfs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub btrfs_audit: Option<crate::btrfs::BtrfsVolumeAudit>,
+    /// Detailed hidden-space reconciliation breakdown.
+    #[serde(default)]
+    pub reconciliation: Option<HiddenSpaceReconciliation>,
 }
 
 fn extract_tm_timestamp(name: &str) -> Option<String> {
@@ -331,7 +444,10 @@ pub fn parse_diskutil_apfs_list(
         };
 
         if let Some(v) = cur_volume.as_mut() {
-            if let Some(rhs) = line.strip_prefix("Mount Point:") {
+            if let Some(rhs) = line
+                .strip_prefix("Mount Point:")
+                .or_else(|| line.strip_prefix("Snapshot Mount Point:"))
+            {
                 let mp = rhs.trim();
                 if !mp.is_empty() && mp != "Not Mounted" {
                     v.mount_point = Some(mp.to_string());
@@ -496,23 +612,159 @@ pub fn parse_df_pk_line(raw: &str) -> Option<(String, u64, u64, u64, PathBuf)> {
     None
 }
 
-#[cfg(unix)]
-fn probe_unix_df_pk(root: &Path) -> Option<(String, u64, u64, u64, PathBuf)> {
-    use std::ffi::OsStr;
-    let args = [OsStr::new("-Pk"), root.as_os_str()];
-    let out = broomie_platform::run_command_bounded_os(
-        "df",
-        &args,
-        &[],
-        VOLUME_PROBE_TIMEOUT,
-        VOLUME_PROBE_MAX_BYTES,
-    )
-    .ok()?;
-    if !out.status.success() {
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn unescape_mountinfo_field(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && (b'0'..=b'3').contains(&bytes[i + 1])
+            && (b'0'..=b'7').contains(&bytes[i + 2])
+            && (b'0'..=b'7').contains(&bytes[i + 3])
+        {
+            let val =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_linux_mount_info(root: &Path) -> Option<(String, PathBuf)> {
+    use std::os::unix::fs::MetadataExt;
+    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let target_dev = std::fs::metadata(&canonical).ok().map(|m| {
+        let dev = m.dev();
+        format!("{}:{}", libc::major(dev), libc::minor(dev))
+    });
+    let raw = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+
+    let mut best: Option<(usize, bool, String, PathBuf)> = None;
+    for line in raw.lines() {
+        let Some((pre, post)) = line.split_once(" - ") else {
+            continue;
+        };
+        let pre_cols: Vec<&str> = pre.split(' ').collect();
+        if pre_cols.len() < 5 {
+            continue;
+        }
+        let dev_maj_min = pre_cols[2];
+        let mp_str = unescape_mountinfo_field(pre_cols[4]);
+        let mp = PathBuf::from(&mp_str);
+        if !canonical.starts_with(&mp) {
+            continue;
+        }
+        let mut post_cols = post.split(' ');
+        let fstype = post_cols.next().unwrap_or_default();
+        let source = post_cols.next().unwrap_or_default();
+        let fs_label = if !source.is_empty() && source != "none" {
+            unescape_mountinfo_field(source)
+        } else if !fstype.is_empty() {
+            fstype.to_string()
+        } else {
+            "linux".to_string()
+        };
+        let dev_matches = target_dev.as_deref() == Some(dev_maj_min);
+        let len = mp_str.len();
+        let replace = match &best {
+            None => true,
+            Some((best_len, best_dev, _, _)) => {
+                (dev_matches && !*best_dev) || (dev_matches == *best_dev && len > *best_len)
+            }
+        };
+        if replace {
+            best = Some((len, dev_matches, fs_label, mp));
+        }
+    }
+
+    best.map(|(_, _, fs, mp)| (fs, mp))
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_mount_info(root: &Path) -> Option<(String, PathBuf)> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let bytes = root.as_os_str().as_bytes();
+    if bytes.is_empty() || bytes.contains(&0) {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    parse_df_pk_line(&text)
+    let mut c_path = Vec::with_capacity(bytes.len() + 1);
+    c_path.extend_from_slice(bytes);
+    c_path.push(0);
+
+    let mut sfs = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `c_path` is a NUL-terminated path and `sfs` points to valid `libc::statfs` storage.
+    let rc = unsafe { libc::statfs(c_path.as_ptr().cast(), sfs.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: `statfs` returned 0, so `sfs` is initialized.
+    let sfs = unsafe { sfs.assume_init() };
+    // SAFETY: `f_mntonname` and `f_mntfromname`/`f_fstypename` are NUL-terminated C strings in `statfs`.
+    let (mp, fs) = unsafe {
+        let on = CStr::from_ptr(sfs.f_mntonname.as_ptr())
+            .to_string_lossy()
+            .into_owned();
+        let from = CStr::from_ptr(sfs.f_mntfromname.as_ptr())
+            .to_string_lossy()
+            .into_owned();
+        let fstype = CStr::from_ptr(sfs.f_fstypename.as_ptr())
+            .to_string_lossy()
+            .into_owned();
+        let label = if !from.is_empty() { from } else { fstype };
+        (PathBuf::from(on), label)
+    };
+    Some((fs, mp))
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+const fn statvfs_block_unit(fragment_size: u64, block_size: u64) -> u64 {
+    if fragment_size > 0 {
+        fragment_size
+    } else if block_size > 0 {
+        block_size
+    } else {
+        1
+    }
+}
+
+#[cfg(unix)]
+fn probe_unix_statvfs(root: &Path) -> Option<(String, u64, u64, u64, PathBuf)> {
+    let st = nix::sys::statvfs::statvfs(root).ok()?;
+    #[allow(clippy::unnecessary_cast)]
+    let unit = statvfs_block_unit(st.fragment_size() as u64, st.block_size() as u64);
+    #[allow(clippy::unnecessary_cast)]
+    let total_bytes = (st.blocks() as u64).saturating_mul(unit);
+    #[allow(clippy::unnecessary_cast)]
+    let free_bytes = (st.blocks_free() as u64).saturating_mul(unit);
+    let used_bytes = total_bytes.saturating_sub(free_bytes);
+    #[allow(clippy::unnecessary_cast)]
+    let available_bytes = (st.blocks_available() as u64).saturating_mul(unit);
+
+    #[cfg(target_os = "linux")]
+    let (filesystem, mount_point) =
+        resolve_linux_mount_info(root).unwrap_or_else(|| ("unix".to_string(), root.to_path_buf()));
+    #[cfg(target_os = "macos")]
+    let (filesystem, mount_point) =
+        resolve_macos_mount_info(root).unwrap_or_else(|| ("apfs".to_string(), root.to_path_buf()));
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let (filesystem, mount_point) = ("unix".to_string(), root.to_path_buf());
+
+    Some((
+        filesystem,
+        total_bytes,
+        used_bytes,
+        available_bytes,
+        mount_point,
+    ))
 }
 
 #[cfg(target_os = "windows")]
@@ -552,6 +804,79 @@ fn probe_windows_volume_space(root: &Path) -> Option<(String, u64, u64, u64, Pat
     ))
 }
 
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn estimate_btrfs_snapshots_bytes(audit: &crate::btrfs::BtrfsVolumeAudit) -> u64 {
+    let is_snapshot_path = |p: &str| {
+        let lower = p.to_ascii_lowercase();
+        lower.contains(".snapshots") || lower.contains("snapshot")
+    };
+    let snap_ids_from_subvols: HashSet<String> = audit
+        .btrfs_subvolumes
+        .iter()
+        .filter(|s| is_snapshot_path(&s.path))
+        .map(|s| format!("0/{}", s.id))
+        .collect();
+
+    audit
+        .qgroups
+        .iter()
+        .filter(|qg| qg.qgroupid.starts_with("0/"))
+        .filter(|qg| {
+            qg.subvolume_path.as_deref().is_some_and(is_snapshot_path)
+                || snap_ids_from_subvols.contains(&qg.qgroupid)
+        })
+        .map(|qg| qg.excl_bytes)
+        .fold(0u64, u64::saturating_add)
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn collect_apfs_snapshot_probe_mounts(
+    root_mount: &Path,
+    diskutil_stdout: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut mounts = Vec::new();
+    let mut seen = HashSet::new();
+    let push_unique = |mounts: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, p: PathBuf| {
+        if seen.insert(p.clone()) {
+            mounts.push(p);
+        }
+    };
+
+    push_unique(&mut mounts, &mut seen, root_mount.to_path_buf());
+    if root_mount == Path::new("/") {
+        let data_vol = PathBuf::from("/System/Volumes/Data");
+        if data_vol.exists() {
+            push_unique(&mut mounts, &mut seen, data_vol);
+        }
+    }
+
+    if let Some(raw) = diskutil_stdout {
+        for raw_line in raw.lines() {
+            let line = raw_line
+                .trim()
+                .trim_start_matches(['|', '+', '-', '>', '<'])
+                .trim();
+            if let Some(rhs) = line
+                .strip_prefix("Mount Point:")
+                .or_else(|| line.strip_prefix("Snapshot Mount Point:"))
+            {
+                let mp = rhs.trim();
+                if !mp.is_empty() && mp != "Not Mounted" {
+                    let p = PathBuf::from(mp);
+                    if root_mount == Path::new("/") || p == root_mount || p.starts_with(root_mount)
+                    {
+                        push_unique(&mut mounts, &mut seen, p);
+                    }
+                }
+            }
+            if mounts.len() >= 8 {
+                break;
+            }
+        }
+    }
+    mounts
+}
+
 /// Inspects volume-level storage accounting for `root` using bounded OS probes and reconciles it
 /// against `scanned_bytes` and `cloud_apparent_bytes`.
 #[must_use]
@@ -559,6 +884,43 @@ pub fn inspect_volume_space_breakdown(
     root: &Path,
     scanned_bytes: u64,
     cloud_apparent_bytes: u64,
+) -> VolumeSpaceBreakdown {
+    inspect_volume_space_breakdown_with_metrics(
+        root,
+        scanned_bytes,
+        scanned_bytes.saturating_add(cloud_apparent_bytes),
+        cloud_apparent_bytes,
+        0,
+        0,
+    )
+}
+
+/// Inspects volume-level storage accounting for `root` using the scanned [`DiskTreeNode`] and
+/// [`DiskTreeScanExtras`] so apparent sizes, cloud placeholders, and `EACCES`/`EPERM` counts are
+/// faithfully wired into [`VolumeSpaceBreakdown::reconciliation`].
+#[must_use]
+pub fn inspect_volume_space_breakdown_from_scan(
+    root: &Path,
+    tree: &DiskTreeNode,
+    extras: &DiskTreeScanExtras,
+) -> VolumeSpaceBreakdown {
+    inspect_volume_space_breakdown_with_metrics(
+        root,
+        tree.size_bytes,
+        tree.apparent_bytes,
+        extras.cloud_stats.placeholder_apparent_bytes,
+        extras.permission_denied_count,
+        0,
+    )
+}
+
+fn inspect_volume_space_breakdown_with_metrics(
+    root: &Path,
+    scanned_bytes: u64,
+    scanned_apparent_bytes: u64,
+    cloud_apparent_bytes: u64,
+    permission_denied_count: u64,
+    permission_denied_estimated_bytes: u64,
 ) -> VolumeSpaceBreakdown {
     let mut mount_point = root.to_path_buf();
     let mut filesystem = String::new();
@@ -576,7 +938,7 @@ pub fn inspect_volume_space_breakdown(
     let mut notes = Vec::new();
 
     #[cfg(unix)]
-    if let Some((fs, total, used, avail, mp)) = probe_unix_df_pk(root) {
+    if let Some((fs, total, used, avail, mp)) = probe_unix_statvfs(root) {
         filesystem = fs;
         total_bytes = total;
         used_bytes = used;
@@ -596,38 +958,40 @@ pub fn inspect_volume_space_breakdown(
     #[cfg(target_os = "macos")]
     {
         use std::ffi::OsStr;
-        let (tm_out, apfs_out) = std::thread::scope(|scope| {
-            let tm_handle = scope.spawn(|| {
-                broomie_platform::run_command_bounded_os(
-                    "tmutil",
-                    &[OsStr::new("listlocalsnapshots"), mount_point.as_os_str()],
-                    &[],
-                    VOLUME_PROBE_TIMEOUT,
-                    VOLUME_PROBE_MAX_BYTES,
-                )
-            });
-            let apfs_out = broomie_platform::run_command_bounded(
-                "diskutil",
-                &["apfs", "list"],
+        let apfs_out = broomie_platform::run_command_bounded(
+            "diskutil",
+            &["apfs", "list"],
+            &[],
+            VOLUME_PROBE_TIMEOUT,
+            VOLUME_PROBE_MAX_BYTES,
+        )
+        .ok();
+        let apfs_stdout = apfs_out
+            .as_ref()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+
+        let probe_mounts = collect_apfs_snapshot_probe_mounts(&mount_point, apfs_stdout.as_deref());
+        let mut seen_snap_names = HashSet::new();
+        for probe_mp in &probe_mounts {
+            if let Ok(out) = broomie_platform::run_command_bounded_os(
+                "tmutil",
+                &[OsStr::new("listlocalsnapshots"), probe_mp.as_os_str()],
                 &[],
                 VOLUME_PROBE_TIMEOUT,
                 VOLUME_PROBE_MAX_BYTES,
-            );
-            (tm_handle.join().ok().and_then(Result::ok), apfs_out.ok())
-        });
-
-        if let Some(out) = tm_out
-            && out.status.success()
-        {
-            apfs_snapshots = parse_tmutil_local_snapshots(&String::from_utf8_lossy(&out.stdout));
+            ) && out.status.success()
+            {
+                for snap in parse_tmutil_local_snapshots(&String::from_utf8_lossy(&out.stdout)) {
+                    if seen_snap_names.insert(snap.name.clone()) {
+                        apfs_snapshots.push(snap);
+                    }
+                }
+            }
         }
 
-        if let Some(out) = apfs_out
-            && out.status.success()
-            && let Some(acct) = parse_diskutil_apfs_list(
-                &String::from_utf8_lossy(&out.stdout),
-                mount_point.to_str(),
-            )
+        if let Some(ref raw_apfs) = apfs_stdout
+            && let Some(acct) = parse_diskutil_apfs_list(raw_apfs, mount_point.to_str())
         {
             purgeable_bytes = acct.purgeable_bytes;
             apfs_local_snapshots_bytes = acct.local_snapshots_bytes;
@@ -696,7 +1060,12 @@ pub fn inspect_volume_space_breakdown(
         audit
     };
     #[cfg(not(target_os = "linux"))]
-    let btrfs_audit = None;
+    let btrfs_audit: Option<crate::btrfs::BtrfsVolumeAudit> = None;
+
+    let btrfs_snapshots_bytes = btrfs_audit
+        .as_ref()
+        .map_or(0, estimate_btrfs_snapshots_bytes);
+    let os_snapshots_bytes = apfs_local_snapshots_bytes.saturating_add(btrfs_snapshots_bytes);
 
     if cloud_apparent_bytes > 0 {
         notes.push(format!(
@@ -706,8 +1075,9 @@ pub fn inspect_volume_space_breakdown(
 
     let accounted = scanned_bytes
         .saturating_add(purgeable_bytes)
-        .saturating_add(apfs_local_snapshots_bytes)
-        .saturating_add(container_other_volumes_bytes);
+        .saturating_add(os_snapshots_bytes)
+        .saturating_add(container_other_volumes_bytes)
+        .saturating_add(permission_denied_estimated_bytes);
     let unreadable_or_hidden_bytes = used_bytes.saturating_sub(accounted);
 
     if unreadable_or_hidden_bytes > 0 {
@@ -716,6 +1086,18 @@ pub fn inspect_volume_space_breakdown(
                 .to_string(),
         );
     }
+
+    let reconciliation = reconcile_volume_space(
+        used_bytes,
+        scanned_bytes,
+        scanned_apparent_bytes,
+        os_snapshots_bytes,
+        purgeable_bytes,
+        container_other_volumes_bytes,
+        permission_denied_count,
+        permission_denied_estimated_bytes,
+        cloud_apparent_bytes,
+    );
 
     VolumeSpaceBreakdown {
         mount_point,
@@ -732,6 +1114,7 @@ pub fn inspect_volume_space_breakdown(
         cloud_placeholder_apparent_bytes: cloud_apparent_bytes,
         notes,
         btrfs_audit,
+        reconciliation: Some(reconciliation),
     }
 }
 
@@ -860,5 +1243,812 @@ impl CollectorBasket {
             .iter()
             .map(|item| item.size_bytes)
             .fold(0u64, u64::saturating_add)
+    }
+}
+
+/// A single radial wedge in a Space Lens 3.0 Sunburst visualization.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SunburstArc {
+    /// Entry display name (or `"Other (<N> items)"` for folded micro-slices).
+    pub name: String,
+    /// Full path to the underlying entry (or parent directory for folded bucket).
+    pub path: PathBuf,
+    /// Byte size under the selected [`DiskSizeBasis`].
+    pub size_bytes: u64,
+    /// Whether this entry is a directory.
+    pub is_dir: bool,
+    /// Whether this slice aggregates micro-slices below `min_angle_deg`.
+    pub is_other: bool,
+    /// Ring depth (`1..=max_rings`).
+    pub depth: usize,
+    /// Starting angle in radians (`0.0..2π`).
+    pub start_angle_rad: f32,
+    /// Angular width in radians (`> 0.0`).
+    pub sweep_angle_rad: f32,
+    /// Fraction of the root total (`0.0..=1.0`).
+    pub ratio: f32,
+    /// Path of the parent node owning this slice.
+    pub parent_path: PathBuf,
+}
+
+/// Computes multi-ring sunburst geometry (`3–5` rings recommended, capped at 5) from `node`,
+/// folding slices narrower than `min_angle_deg` per parent into `"Other (<N> items)"`.
+#[must_use]
+pub fn compute_sunburst_arcs(
+    node: &DiskTreeNode,
+    basis: DiskSizeBasis,
+    max_rings: usize,
+    min_angle_deg: f32,
+) -> Vec<SunburstArc> {
+    let rings = max_rings.min(5);
+    if rings == 0 || node.children.is_empty() {
+        return Vec::new();
+    }
+
+    let min_angle_rad = if min_angle_deg.is_finite() && min_angle_deg > 0.0 {
+        f64::from(min_angle_deg).to_radians()
+    } else {
+        0.0
+    };
+
+    let root_bytes = basis.node_bytes(node).max(
+        node.children
+            .iter()
+            .map(|c| basis.node_bytes(c))
+            .fold(0u64, u64::saturating_add),
+    );
+    if root_bytes == 0 {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    collect_sunburst_ring(
+        node,
+        basis,
+        1,
+        rings,
+        0.0,
+        std::f64::consts::TAU,
+        root_bytes,
+        min_angle_rad,
+        &mut out,
+    );
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_sunburst_ring(
+    parent: &DiskTreeNode,
+    basis: DiskSizeBasis,
+    depth: usize,
+    max_rings: usize,
+    parent_start: f64,
+    parent_sweep: f64,
+    root_bytes: u64,
+    min_angle_rad: f64,
+    out: &mut Vec<SunburstArc>,
+) {
+    if depth > max_rings || parent_sweep <= 0.0 || parent.children.is_empty() {
+        return;
+    }
+
+    let mut children: Vec<(&DiskTreeNode, u64)> = parent
+        .children
+        .iter()
+        .filter_map(|c| {
+            let sz = basis.node_bytes(c);
+            (sz > 0).then_some((c, sz))
+        })
+        .collect();
+    if children.is_empty() {
+        return;
+    }
+
+    children.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.name.cmp(&b.0.name)));
+
+    let children_sum: u128 = children.iter().map(|(_, sz)| u128::from(*sz)).sum();
+    if children_sum == 0 {
+        return;
+    }
+    let children_sum_f64 = children_sum as f64;
+    let parent_end = parent_start + parent_sweep;
+
+    let mut kept: Vec<(&DiskTreeNode, u64, f64)> = Vec::new();
+    let mut other_count: usize = 0;
+    let mut other_bytes: u64 = 0;
+
+    for (child, sz) in children {
+        let sweep = parent_sweep * (sz as f64 / children_sum_f64);
+        if sweep < min_angle_rad {
+            other_count += 1;
+            other_bytes = other_bytes.saturating_add(sz);
+        } else {
+            kept.push((child, sz, sweep));
+        }
+    }
+
+    let has_other = other_count > 0 && other_bytes > 0;
+    let other_sweep = if has_other {
+        parent_sweep * (other_bytes as f64 / children_sum_f64)
+    } else {
+        0.0
+    };
+
+    let mut cursor = parent_start;
+    let kept_len = kept.len();
+    for (idx, (child, sz, raw_sweep)) in kept.into_iter().enumerate() {
+        let is_very_last = !has_other && idx + 1 == kept_len;
+        let sweep = if is_very_last {
+            (parent_end - cursor).max(0.0)
+        } else {
+            raw_sweep.min((parent_end - cursor).max(0.0))
+        };
+        if sweep <= 0.0 {
+            continue;
+        }
+        let start_f32 = cursor as f32;
+        let sweep_f32 = sweep as f32;
+        if sweep_f32 <= 0.0 {
+            cursor += sweep;
+            continue;
+        }
+
+        out.push(SunburstArc {
+            name: child.name.clone(),
+            path: child.path.clone(),
+            size_bytes: sz,
+            is_dir: child.is_dir,
+            is_other: false,
+            depth,
+            start_angle_rad: start_f32,
+            sweep_angle_rad: sweep_f32,
+            ratio: (sz as f64 / root_bytes as f64) as f32,
+            parent_path: parent.path.clone(),
+        });
+
+        if depth < max_rings && child.is_dir && !child.children.is_empty() {
+            collect_sunburst_ring(
+                child,
+                basis,
+                depth + 1,
+                max_rings,
+                cursor,
+                sweep,
+                root_bytes,
+                min_angle_rad,
+                out,
+            );
+        }
+
+        cursor += sweep;
+    }
+
+    if has_other {
+        let sweep = (parent_end - cursor)
+            .max(0.0)
+            .max(other_sweep.min(parent_end - cursor));
+        let sweep_f32 = sweep as f32;
+        if sweep_f32 > 0.0 {
+            out.push(SunburstArc {
+                name: format!("Other ({other_count} items)"),
+                path: parent.path.clone(),
+                size_bytes: other_bytes,
+                is_dir: false,
+                is_other: true,
+                depth,
+                start_angle_rad: cursor as f32,
+                sweep_angle_rad: sweep_f32,
+                ratio: (other_bytes as f64 / root_bytes as f64) as f32,
+                parent_path: parent.path.clone(),
+            });
+        }
+    }
+}
+
+/// Entry in the global Space Lens 3.0 Flat File View.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlatFileEntry {
+    /// File basename.
+    pub name: String,
+    /// Full path to the file.
+    pub path: PathBuf,
+    /// Physical allocated bytes on disk.
+    pub size_bytes: u64,
+    /// Apparent file size in bytes.
+    pub apparent_bytes: u64,
+    /// Lowercase extension (or `"(none)"` when missing).
+    pub extension: String,
+    /// Visual file category.
+    pub category: FileVisualCategory,
+    /// Last modification timestamp if available.
+    pub modified_at: Option<DateTime<Utc>>,
+}
+
+/// Aggregated file extension summary across an entire scanned tree.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtensionBreakdownEntry {
+    /// Lowercase extension without leading dot (or `"(none)"`).
+    pub extension: String,
+    /// Visual category of this extension.
+    pub category: FileVisualCategory,
+    /// Number of files with this extension.
+    pub file_count: u64,
+    /// Total bytes across files with this extension under the active [`DiskSizeBasis`].
+    pub total_bytes: u64,
+    /// Fraction of total tree file bytes (`0.0..=1.0`).
+    pub ratio: f32,
+}
+
+#[derive(Debug, Clone)]
+struct BoundedFlatEntry {
+    basis_bytes: u64,
+    entry: FlatFileEntry,
+}
+
+impl PartialEq for BoundedFlatEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for BoundedFlatEntry {}
+
+impl PartialOrd for BoundedFlatEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for BoundedFlatEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Max-heap ordered as "worst-at-top" so `peek()` is the smallest retained candidate:
+        // smaller `basis_bytes` is "greater" in Rust's max-heap so it gets evicted first.
+        other
+            .basis_bytes
+            .cmp(&self.basis_bytes)
+            .then_with(|| other.entry.apparent_bytes.cmp(&self.entry.apparent_bytes))
+            .then_with(|| self.entry.path.cmp(&other.entry.path))
+    }
+}
+
+fn normalized_extension_label(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "(none)".to_string())
+}
+
+/// Iteratively walks `root` to build the top `top_n` global [`FlatFileEntry`] list and full-tree
+/// [`ExtensionBreakdownEntry`] histogram under `basis`.
+#[must_use]
+pub fn build_flat_file_index(
+    root: &DiskTreeNode,
+    basis: DiskSizeBasis,
+    top_n: usize,
+) -> (Vec<FlatFileEntry>, Vec<ExtensionBreakdownEntry>) {
+    let mut heap: BinaryHeap<BoundedFlatEntry> = BinaryHeap::with_capacity(top_n.min(4096));
+    let mut ext_map: HashMap<String, (FileVisualCategory, u64, u64)> = HashMap::new();
+    let mut total_bytes_all: u128 = 0;
+
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.is_dir {
+            for child in &node.children {
+                stack.push(child);
+            }
+            continue;
+        }
+
+        let basis_bytes = basis.node_bytes(node);
+        let ext = normalized_extension_label(&node.path);
+        let category = classify_file_visual_category(&node.path);
+
+        total_bytes_all = total_bytes_all.saturating_add(u128::from(basis_bytes));
+        let agg = ext_map.entry(ext.clone()).or_insert((category, 0, 0));
+        agg.1 = agg.1.saturating_add(1);
+        agg.2 = agg.2.saturating_add(basis_bytes);
+
+        if top_n > 0 {
+            let cand = BoundedFlatEntry {
+                basis_bytes,
+                entry: FlatFileEntry {
+                    name: node.name.clone(),
+                    path: node.path.clone(),
+                    size_bytes: node.size_bytes,
+                    apparent_bytes: node.apparent_bytes,
+                    extension: ext,
+                    category,
+                    modified_at: node.modified_at,
+                },
+            };
+            if heap.len() < top_n {
+                heap.push(cand);
+            } else if let Some(mut worst) = heap.peek_mut()
+                && cand < *worst
+            {
+                *worst = cand;
+            }
+        }
+    }
+
+    let mut flat_files: Vec<FlatFileEntry> = heap.into_iter().map(|b| b.entry).collect();
+    flat_files.sort_by(|a, b| {
+        let a_sz = match basis {
+            DiskSizeBasis::Allocated => a.size_bytes,
+            DiskSizeBasis::Apparent => a.apparent_bytes,
+        };
+        let b_sz = match basis {
+            DiskSizeBasis::Allocated => b.size_bytes,
+            DiskSizeBasis::Apparent => b.apparent_bytes,
+        };
+        b_sz.cmp(&a_sz)
+            .then_with(|| b.apparent_bytes.cmp(&a.apparent_bytes))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    let total_f64 = total_bytes_all as f64;
+    let mut extensions: Vec<ExtensionBreakdownEntry> = ext_map
+        .into_iter()
+        .map(|(extension, (category, file_count, total_bytes))| {
+            let ratio = if total_f64 > 0.0 {
+                (total_bytes as f64 / total_f64) as f32
+            } else {
+                0.0
+            };
+            ExtensionBreakdownEntry {
+                extension,
+                category,
+                file_count,
+                total_bytes,
+                ratio,
+            }
+        })
+        .collect();
+    extensions.sort_by(|a, b| {
+        b.total_bytes
+            .cmp(&a.total_bytes)
+            .then_with(|| b.file_count.cmp(&a.file_count))
+            .then_with(|| a.extension.cmp(&b.extension))
+    });
+
+    (flat_files, extensions)
+}
+
+/// Single `(year, month)` cell in the full-tree file modification age matrix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgeMatrixCell {
+    /// Calendar year (UTC).
+    pub year: i32,
+    /// Calendar month (`1..=12`).
+    pub month: u8,
+    /// Number of files modified in this `(year, month)`.
+    pub file_count: u64,
+    /// Total bytes across those files under the selected [`DiskSizeBasis`].
+    pub bytes: u64,
+}
+
+/// MIME/category histogram bucket across the entire scanned tree.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MimeHistogramEntry {
+    /// High-level visual category.
+    pub category: FileVisualCategory,
+    /// Refined MIME group label (e.g. `"video"`, `"audio"`, `"image"`, `"archive"`, `"code"`).
+    pub mime_group: String,
+    /// Number of files in this group.
+    pub file_count: u64,
+    /// Total bytes across those files under the selected [`DiskSizeBasis`].
+    pub bytes: u64,
+    /// Fraction of total tree file bytes (`0.0..=1.0`).
+    pub ratio: f32,
+}
+
+fn classify_mime_group(path: &Path, category: FileVisualCategory) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if let Some(ext) = ext.as_deref() {
+        match ext {
+            "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" | "flv" | "wmv" => return "video",
+            "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "opus" | "aiff" => return "audio",
+            "jpg" | "jpeg" | "png" | "gif" | "webp" | "heic" | "heif" | "tiff" | "tif" | "bmp"
+            | "raw" | "cr2" | "nef" | "arw" | "svg" | "psd" => return "image",
+            _ => {}
+        }
+    }
+    match category {
+        FileVisualCategory::Media => "media",
+        FileVisualCategory::Archive => "archive",
+        FileVisualCategory::Code => "code",
+        FileVisualCategory::Document => "document",
+        FileVisualCategory::AppOrBinary => "binary",
+        FileVisualCategory::SystemOrCache => "cache_log",
+        FileVisualCategory::Other => "other",
+    }
+}
+
+/// Iteratively walks `root` to build the `(year, month)` age matrix and MIME/category histogram
+/// under `basis`.
+#[must_use]
+pub fn build_age_matrix_and_mime_histogram(
+    root: &DiskTreeNode,
+    basis: DiskSizeBasis,
+) -> (Vec<AgeMatrixCell>, Vec<MimeHistogramEntry>) {
+    let mut age_map: HashMap<(i32, u8), (u64, u64)> = HashMap::new();
+    let mut mime_map: HashMap<(FileVisualCategory, &'static str), (u64, u64)> = HashMap::new();
+    let mut total_bytes_all: u128 = 0;
+
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.is_dir {
+            for child in &node.children {
+                stack.push(child);
+            }
+            continue;
+        }
+
+        let bytes = basis.node_bytes(node);
+        total_bytes_all = total_bytes_all.saturating_add(u128::from(bytes));
+
+        if let Some(ts) = node.modified_at {
+            let key = (ts.year(), ts.month() as u8);
+            let cell = age_map.entry(key).or_insert((0, 0));
+            cell.0 = cell.0.saturating_add(1);
+            cell.1 = cell.1.saturating_add(bytes);
+        }
+
+        let category = classify_file_visual_category(&node.path);
+        let mime_group = classify_mime_group(&node.path, category);
+        let bucket = mime_map.entry((category, mime_group)).or_insert((0, 0));
+        bucket.0 = bucket.0.saturating_add(1);
+        bucket.1 = bucket.1.saturating_add(bytes);
+    }
+
+    let mut age_matrix: Vec<AgeMatrixCell> = age_map
+        .into_iter()
+        .map(|((year, month), (file_count, bytes))| AgeMatrixCell {
+            year,
+            month,
+            file_count,
+            bytes,
+        })
+        .collect();
+    age_matrix.sort_by(|a, b| a.year.cmp(&b.year).then_with(|| a.month.cmp(&b.month)));
+
+    let total_f64 = total_bytes_all as f64;
+    let mut mime_histogram: Vec<MimeHistogramEntry> = mime_map
+        .into_iter()
+        .map(|((category, mime_group), (file_count, bytes))| {
+            let ratio = if total_f64 > 0.0 {
+                (bytes as f64 / total_f64) as f32
+            } else {
+                0.0
+            };
+            MimeHistogramEntry {
+                category,
+                mime_group: mime_group.to_string(),
+                file_count,
+                bytes,
+                ratio,
+            }
+        })
+        .collect();
+    mime_histogram.sort_by(|a, b| {
+        b.bytes
+            .cmp(&a.bytes)
+            .then_with(|| b.file_count.cmp(&a.file_count))
+            .then_with(|| a.mime_group.cmp(&b.mime_group))
+    });
+
+    (age_matrix, mime_histogram)
+}
+
+/// Summary of a worktree dependency cache directory flagged with
+/// [`NodeProvenanceFlags::REFLINK_RECLAIMABLE`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeReflinkDirSummary {
+    pub path: PathBuf,
+    pub dep_kind: String,
+    pub repo_common_dir: PathBuf,
+    pub size_bytes: u64,
+}
+
+/// Space Lens 3.0 overlay reporting worktree dependency caches eligible for Copy-on-Write
+/// reflink deduplication without spawning `git` subprocesses.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeReflinkOverlay {
+    pub total_reclaimable_bytes: u64,
+    pub worktree_clusters: usize,
+    pub reclaimable_dirs: Vec<WorktreeReflinkDirSummary>,
+}
+
+/// Computes the lightweight worktree reflink overlay over an already-scanned [`DiskTreeNode`]
+/// tree and annotates `extras.provenance_by_path` with [`NodeProvenanceFlags::REFLINK_RECLAIMABLE`]
+/// plus `extras.reflink_reclaimable_bytes`.
+///
+/// Never spawns `git` subprocesses and avoids per-file syscalls in `ScanDisk`'s 100k hot path:
+/// it inspects only directory nodes containing `.git` (or depth-pruned directories) using
+/// [`resolve_git_common_dir`].
+pub fn estimate_worktree_reflink_overlay(
+    tree: &DiskTreeNode,
+    extras: &mut DiskTreeScanExtras,
+) -> WorktreeReflinkOverlay {
+    let mut by_repo_and_dep: BTreeMap<(PathBuf, &'static str), Vec<(PathBuf, u64)>> =
+        BTreeMap::new();
+    let mut worktree_repos: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+
+    let mut stack = vec![tree];
+    while let Some(node) = stack.pop() {
+        if !node.is_dir {
+            continue;
+        }
+        if matches!(
+            node.name.as_str(),
+            ".git" | "node_modules" | ".venv" | "target"
+        ) {
+            continue;
+        }
+
+        let has_dot_git_child = node.children.iter().any(|c| c.name == ".git");
+
+        if has_dot_git_child
+            && let Some((common_git_dir, _wt_gitdir)) = resolve_git_common_dir(&node.path)
+        {
+            worktree_repos
+                .entry(common_git_dir.clone())
+                .or_default()
+                .push(node.path.clone());
+
+            for &dep_name in WORKTREE_DEPENDENCY_DIR_NAMES {
+                if let Some(dep_child) = node
+                    .children
+                    .iter()
+                    .find(|c| c.is_dir && c.name == dep_name)
+                {
+                    let bytes = dep_child.size_bytes.max(dep_child.apparent_bytes);
+                    if bytes > 0 {
+                        by_repo_and_dep
+                            .entry((common_git_dir.clone(), dep_name))
+                            .or_default()
+                            .push((dep_child.path.clone(), bytes));
+                    }
+                }
+            }
+            continue;
+        }
+
+        for child in &node.children {
+            if child.is_dir {
+                stack.push(child);
+            }
+        }
+    }
+
+    let mut overlay = WorktreeReflinkOverlay::default();
+    let mut active_clusters = std::collections::BTreeSet::new();
+
+    for ((common_git_dir, dep_name), dirs) in by_repo_and_dep {
+        if dirs.len() < 2 {
+            continue;
+        }
+        active_clusters.insert(common_git_dir.clone());
+        let mut total = 0u64;
+        let mut max_bytes = 0u64;
+        for &(ref dir_path, bytes) in &dirs {
+            total = total.saturating_add(bytes);
+            max_bytes = max_bytes.max(bytes);
+            extras.record_provenance(dir_path.clone(), NodeProvenanceFlags::REFLINK_RECLAIMABLE);
+            overlay.reclaimable_dirs.push(WorktreeReflinkDirSummary {
+                path: dir_path.clone(),
+                dep_kind: dep_name.to_string(),
+                repo_common_dir: common_git_dir.clone(),
+                size_bytes: bytes,
+            });
+        }
+        let reclaimable = total.saturating_sub(max_bytes);
+        overlay.total_reclaimable_bytes =
+            overlay.total_reclaimable_bytes.saturating_add(reclaimable);
+    }
+
+    overlay.worktree_clusters = active_clusters.len();
+    extras.reflink_reclaimable_bytes = overlay.total_reclaimable_bytes;
+    overlay
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::*;
+
+    fn file_node(
+        name: &str,
+        path: &str,
+        size_bytes: u64,
+        apparent_bytes: u64,
+        modified_at: Option<DateTime<Utc>>,
+    ) -> DiskTreeNode {
+        DiskTreeNode {
+            name: name.to_string(),
+            path: PathBuf::from(path),
+            size_bytes,
+            apparent_bytes,
+            file_count: 1,
+            dir_count: 0,
+            is_dir: false,
+            modified_at,
+            children: Vec::new(),
+        }
+    }
+
+    fn dir_node(name: &str, path: &str, children: Vec<DiskTreeNode>) -> DiskTreeNode {
+        let size_bytes = children.iter().map(|c| c.size_bytes).sum();
+        let apparent_bytes = children.iter().map(|c| c.apparent_bytes).sum();
+        let file_count = children.iter().map(|c| c.file_count).sum();
+        let dir_count = children
+            .iter()
+            .map(|c| c.dir_count + u64::from(c.is_dir))
+            .sum();
+        DiskTreeNode {
+            name: name.to_string(),
+            path: PathBuf::from(path),
+            size_bytes,
+            apparent_bytes,
+            file_count,
+            dir_count,
+            is_dir: true,
+            modified_at: None,
+            children,
+        }
+    }
+
+    #[test]
+    fn reconcile_volume_space_reaches_100_percent_on_synthetic_apfs_ntfs_btrfs() {
+        let gib = 1024 * 1024 * 1024u64;
+        // APFS: 500 GiB used = 300 GiB scanned + 80 GiB snapshots + 50 GiB purgeable + 70 GiB other vols
+        let apfs = reconcile_volume_space(
+            500 * gib,
+            300 * gib,
+            320 * gib,
+            80 * gib,
+            50 * gib,
+            70 * gib,
+            0,
+            0,
+            20 * gib,
+        );
+        assert_eq!(apfs.unexplained_residual_bytes, 0);
+        assert!((apfs.reconciled_percent - 100.0).abs() < 1e-4);
+        assert!(apfs.has_significant_discrepancy);
+        assert_eq!(apfs.sparse_clone_hardlink_delta_bytes, i128::from(20 * gib));
+
+        // NTFS: 200 GiB used = 160 GiB scanned + 40 GiB VSS snapshots
+        let ntfs = reconcile_volume_space(
+            200 * gib,
+            160 * gib,
+            210 * gib,
+            40 * gib,
+            0,
+            0,
+            0,
+            0,
+            50 * gib,
+        );
+        assert_eq!(ntfs.unexplained_residual_bytes, 0);
+        assert!((ntfs.reconciled_percent - 100.0).abs() < 1e-4);
+        assert!(ntfs.has_significant_discrepancy);
+
+        // Btrfs: 100 GiB used = 65 GiB scanned + 35 GiB Snapper snapshots
+        let btrfs = reconcile_volume_space(100 * gib, 65 * gib, 65 * gib, 35 * gib, 0, 0, 0, 0, 0);
+        assert_eq!(btrfs.unexplained_residual_bytes, 0);
+        assert!((btrfs.reconciled_percent - 100.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn sunburst_arcs_respect_ring_limits_and_fold_micro_slices() {
+        let mut children = vec![
+            dir_node(
+                "big",
+                "/root/big",
+                vec![file_node(
+                    "movie.mkv",
+                    "/root/big/movie.mkv",
+                    90_000,
+                    90_000,
+                    None,
+                )],
+            ),
+            file_node("medium.bin", "/root/medium.bin", 9_800, 9_800, None),
+        ];
+        // Three tiny 50-byte slices: each is ~0.18° (< 1.5°), folded into "Other (3 items)".
+        for i in 0..3 {
+            children.push(file_node(
+                &format!("tiny_{i}.txt"),
+                &format!("/root/tiny_{i}.txt"),
+                66,
+                66,
+                None,
+            ));
+        }
+        let root = dir_node("root", "/root", children);
+        let arcs = compute_sunburst_arcs(&root, DiskSizeBasis::Allocated, 4, 1.5);
+        assert!(arcs.iter().any(|a| a.depth == 1));
+        assert!(arcs.iter().any(|a| a.depth == 2 && a.name == "movie.mkv"));
+        let other = arcs.iter().find(|a| a.is_other).expect("Other slice");
+        assert_eq!(other.name, "Other (3 items)");
+        assert_eq!(other.size_bytes, 198);
+
+        let depth1_sweep: f32 = arcs
+            .iter()
+            .filter(|a| a.depth == 1)
+            .map(|a| a.sweep_angle_rad)
+            .sum();
+        assert!((depth1_sweep - std::f32::consts::TAU).abs() < 1e-3);
+    }
+
+    #[test]
+    fn flat_file_index_age_matrix_and_mime_histogram_aggregate_correctly() {
+        let d1 = Utc.with_ymd_and_hms(2024, 3, 15, 10, 0, 0).unwrap();
+        let d2 = Utc.with_ymd_and_hms(2025, 11, 2, 12, 0, 0).unwrap();
+        let root = dir_node(
+            "root",
+            "/root",
+            vec![
+                file_node("clip.mp4", "/root/clip.mp4", 100, 1000, Some(d1)),
+                file_node("lib.rs", "/root/lib.rs", 300, 300, Some(d2)),
+                file_node("main.rs", "/root/main.rs", 200, 200, Some(d2)),
+            ],
+        );
+
+        let (flat_alloc, ext_alloc) = build_flat_file_index(&root, DiskSizeBasis::Allocated, 2);
+        assert_eq!(flat_alloc.len(), 2);
+        assert_eq!(flat_alloc[0].name, "lib.rs");
+        assert_eq!(flat_alloc[1].name, "main.rs");
+        assert_eq!(ext_alloc[0].extension, "rs");
+        assert_eq!(ext_alloc[0].file_count, 2);
+        assert_eq!(ext_alloc[0].total_bytes, 500);
+
+        let (flat_app, _) = build_flat_file_index(&root, DiskSizeBasis::Apparent, 1);
+        assert_eq!(flat_app[0].name, "clip.mp4");
+        assert_eq!(flat_app[0].apparent_bytes, 1000);
+
+        let (age, mime) = build_age_matrix_and_mime_histogram(&root, DiskSizeBasis::Allocated);
+        assert_eq!(age.len(), 2);
+        assert_eq!(
+            age[0],
+            AgeMatrixCell {
+                year: 2024,
+                month: 3,
+                file_count: 1,
+                bytes: 100
+            }
+        );
+        assert_eq!(
+            age[1],
+            AgeMatrixCell {
+                year: 2025,
+                month: 11,
+                file_count: 2,
+                bytes: 500
+            }
+        );
+        assert_eq!(mime[0].mime_group, "code");
+        assert_eq!(mime[0].bytes, 500);
+        assert_eq!(mime[1].mime_group, "video");
+        assert_eq!(mime[1].bytes, 100);
+
+        // ANA-10: verify APFS snapshot probe mounts include Data volume and Snapshot Mount Point.
+        let diskutil_sample = "\
++-- Volume disk3s1s1 ...
+|   Mount Point:        /
++-- Volume disk3s5 ...
+|   Mount Point:        /System/Volumes/Data
++-- Volume disk3s6 ...
+|   Snapshot Mount Point: /\n";
+        let probe_mounts =
+            collect_apfs_snapshot_probe_mounts(Path::new("/"), Some(diskutil_sample));
+        assert!(probe_mounts.contains(&PathBuf::from("/")));
+        assert!(probe_mounts.contains(&PathBuf::from("/System/Volumes/Data")));
     }
 }

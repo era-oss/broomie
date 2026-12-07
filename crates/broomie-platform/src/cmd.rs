@@ -383,13 +383,16 @@ pub struct BoundedCommandOutput {
     pub stderr: Vec<u8>,
 }
 
-/// Failure modes for [`run_command_bounded_os`] and [`run_command_bounded`].
+/// Failure modes for [`run_command_bounded_os`], [`run_command_bounded_os_with_cancel`], and
+/// [`run_command_bounded`].
 #[derive(Debug)]
 pub enum BoundedCommandError {
     /// Child process failed to spawn (e.g., binary not found).
     Spawn(std::io::Error),
     /// Child process exceeded the configured wall-clock timeout and was terminated.
     TimedOut,
+    /// Child process was cancelled via the caller cancellation callback and terminated.
+    Cancelled,
     /// I/O error while waiting for the child process.
     Wait(std::io::Error),
 }
@@ -399,6 +402,7 @@ impl std::fmt::Display for BoundedCommandError {
         match self {
             Self::Spawn(err) => write!(f, "failed to spawn command: {err}"),
             Self::TimedOut => write!(f, "command timed out"),
+            Self::Cancelled => write!(f, "command cancelled"),
             Self::Wait(err) => write!(f, "failed while waiting for command: {err}"),
         }
     }
@@ -457,6 +461,23 @@ pub fn run_command_bounded_os_in_dir(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<BoundedCommandOutput, BoundedCommandError> {
+    run_command_bounded_os_with_cancel(program, args, envs, cwd, timeout, max_bytes, None)
+}
+
+/// Variant of [`run_command_bounded_os_in_dir`] that checks `should_cancel` before spawning and
+/// during the wait loop, killing and reaping the child immediately on cancellation.
+pub fn run_command_bounded_os_with_cancel(
+    program: &str,
+    args: &[&OsStr],
+    envs: &[(&str, &str)],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    max_bytes: usize,
+    should_cancel: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<BoundedCommandOutput, BoundedCommandError> {
+    if should_cancel.is_some_and(|cancel| cancel()) {
+        return Err(BoundedCommandError::Cancelled);
+    }
     if timeout.is_zero() {
         return Err(BoundedCommandError::TimedOut);
     }
@@ -502,6 +523,11 @@ pub fn run_command_bounded_os_in_dir(
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
+                if should_cancel.is_some_and(|cancel| cancel()) {
+                    drop(child.kill());
+                    drop(child.wait());
+                    return Err(BoundedCommandError::Cancelled);
+                }
                 let now = Instant::now();
                 if now >= deadline {
                     drop(child.kill());
@@ -521,8 +547,11 @@ pub fn run_command_bounded_os_in_dir(
         }
     };
 
+    const POST_EXIT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(150);
+
     let drain_stdout = deadline
         .saturating_duration_since(Instant::now())
+        .min(POST_EXIT_PIPE_DRAIN_GRACE)
         .max(Duration::from_millis(25));
     let stdout = stdout_rx
         .and_then(|rx| rx.recv_timeout(drain_stdout).ok())
@@ -530,6 +559,7 @@ pub fn run_command_bounded_os_in_dir(
 
     let drain_stderr = deadline
         .saturating_duration_since(Instant::now())
+        .min(POST_EXIT_PIPE_DRAIN_GRACE)
         .max(Duration::from_millis(25));
     let stderr = stderr_rx
         .and_then(|rx| rx.recv_timeout(drain_stderr).ok())
@@ -565,6 +595,28 @@ pub fn run_command_bounded_in_dir(
 ) -> Result<BoundedCommandOutput, BoundedCommandError> {
     let os_args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
     run_command_bounded_os_in_dir(program, &os_args, envs, cwd, timeout, max_bytes)
+}
+
+/// Convenience wrapper around [`run_command_bounded_os_with_cancel`] for UTF-8 string arguments.
+pub fn run_command_bounded_in_dir_with_cancel(
+    program: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    max_bytes: usize,
+    should_cancel: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<BoundedCommandOutput, BoundedCommandError> {
+    let os_args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+    run_command_bounded_os_with_cancel(
+        program,
+        &os_args,
+        envs,
+        cwd,
+        timeout,
+        max_bytes,
+        should_cancel,
+    )
 }
 
 #[cfg(test)]
@@ -603,6 +655,84 @@ mod tests {
         );
         assert!(matches!(timed_out, Err(BoundedCommandError::TimedOut)));
         assert!(start.elapsed() < Duration::from_secs(2));
+
+        // Backgrounded grandchild inheriting pipes must not stall post-exit drain for the full timeout (PLAT-18).
+        let grandchild_start = Instant::now();
+        let grandchild_out = run_command_bounded(
+            "sh",
+            &["-c", "printf 'parent-done'; sleep 1 &"],
+            &[],
+            Duration::from_secs(5),
+            4096,
+        )
+        .expect("parent exited cleanly");
+        assert!(grandchild_out.status.success());
+        assert!(
+            grandchild_start.elapsed() < Duration::from_secs(2),
+            "post-exit drain must be bounded even when a grandchild inherits stdio pipes"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_bounded_os_with_cancel_aborts_precancelled_and_running_and_handles_large_output()
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Pre-cancelled immediately returns Cancelled without spawning.
+        let pre = AtomicBool::new(true);
+        let err = run_command_bounded_os_with_cancel(
+            "sh",
+            &[OsStr::new("-c"), OsStr::new("echo should-not-run")],
+            &[],
+            None,
+            Duration::from_secs(5),
+            1024,
+            Some(&|| pre.load(Ordering::Relaxed)),
+        )
+        .expect_err("pre-cancelled command must fail");
+        assert!(matches!(err, BoundedCommandError::Cancelled));
+
+        // Mid-run cancellation kills a long-running subprocess promptly.
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let flag_bg = std::sync::Arc::clone(&flag);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            flag_bg.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let cancelled = run_command_bounded_in_dir_with_cancel(
+            "sh",
+            &["-c", "sleep 10"],
+            &[],
+            None,
+            Duration::from_secs(10),
+            4096,
+            Some(&|| flag.load(Ordering::Relaxed)),
+        )
+        .expect_err("mid-run cancelled command must fail");
+        assert!(matches!(cancelled, BoundedCommandError::Cancelled));
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // Large (>128 KiB) stdout + stderr drains concurrently without pipe-buffer deadlock.
+        let out = run_command_bounded_in_dir_with_cancel(
+            "sh",
+            &[
+                "-c",
+                "head -c 131072 /dev/zero | tr '\\0' 'A'; head -c 131072 /dev/zero | tr '\\0' 'B' >&2",
+            ],
+            &[],
+            None,
+            Duration::from_secs(5),
+            2048,
+            None,
+        )
+        .expect("large pipe output must not deadlock");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 2048);
+        assert_eq!(out.stderr.len(), 2048);
+        assert!(out.stdout.iter().all(|&b| b == b'A'));
+        assert!(out.stderr.iter().all(|&b| b == b'B'));
     }
 
     #[test]

@@ -64,48 +64,52 @@ fn assert_agents_layout_clean(
         report.debug_leak_texts
     );
     assert!(
-        rt.find("agents-supported-catalog-card").is_some(),
-        "[{label}] missing catalog card"
-    );
-    assert!(
-        rt.find("agents-supported-summary-pill").is_some(),
-        "[{label}] missing summary pill"
-    );
-    assert!(
-        rt.find("agents-supported-collapsible").is_some(),
-        "[{label}] missing supported catalog collapsible"
+        rt.find("agents-supported-catalog-btn").is_some(),
+        "[{label}] missing supported catalog modal trigger button"
     );
     rt
 }
 
-fn expand_agents_catalog(rt: &mut Runtime<GuiState>, label: &str, viewport: (f32, f32)) {
-    if !rt.state.agents_catalog_expanded {
+fn open_agents_catalog_modal(rt: &mut Runtime<GuiState>, label: &str, viewport: (f32, f32)) {
+    if !rt.state.supported_agents_catalog_open {
         let (cx, cy) = rt
-            .find("agents-supported-collapsible")
-            .unwrap_or_else(|| panic!("[{label}] missing agents-supported-collapsible"));
+            .find("agents-supported-catalog-btn")
+            .unwrap_or_else(|| panic!("[{label}] missing agents-supported-catalog-btn"));
         rt.pointer_down(cx, cy);
         rt.pointer_up(cx, cy);
         rt.frame(0.0);
         rt.frame(0.05);
         assert!(
-            rt.state.agents_catalog_expanded,
-            "[{label}] clicking agents-supported-collapsible should expand catalog"
+            rt.state.supported_agents_catalog_open,
+            "[{label}] clicking agents-supported-catalog-btn should open modal"
         );
     }
+    assert!(
+        rt.find("agents-supported-catalog-modal").is_some(),
+        "[{label}] missing agents-supported-catalog-modal"
+    );
+    assert!(
+        rt.find("agents-supported-catalog-card").is_some(),
+        "[{label}] missing catalog card inside modal"
+    );
+    assert!(
+        rt.find("agents-supported-summary-pill").is_some(),
+        "[{label}] missing summary pill inside modal"
+    );
     let report = audit_runtime_layout(rt, viewport);
     assert_eq!(
         report.toolbar_count, 1,
-        "[{label}-expanded] expected 1 toolbar, got {}",
+        "[{label}-modal] expected 1 toolbar, got {}",
         report.toolbar_count
     );
     assert!(
         report.overflow_elements.is_empty(),
-        "[{label}-expanded] horizontal overflow detected: {:#?}",
+        "[{label}-modal] horizontal overflow detected: {:#?}",
         report.overflow_elements
     );
     assert!(
         report.debug_leak_texts.is_empty(),
-        "[{label}-expanded] debug text leak detected: {:#?}",
+        "[{label}-modal] debug text leak detected: {:#?}",
         report.debug_leak_texts
     );
 }
@@ -132,22 +136,22 @@ fn supported_coding_agents_renders_in_empty_state_across_viewports_and_languages
         state.config.lang = lang;
         state.agents = Some(AgentTreeSnapshot::default());
 
-        // 1. Default collapsed state: grid is collapsed behind `agents-supported-collapsible`
+        // 1. Default LiveTree state: catalog modal is closed, trigger button visible
         let mut rt = assert_agents_layout_clean(label, state, viewport, dark);
         assert!(
             rt.find("agents-empty").is_some(),
             "[{label}] empty process state missing"
         );
         assert!(
-            rt.find("agents-supported-grid").is_none(),
-            "[{label}] catalog grid should start collapsed by default"
+            rt.find("agents-supported-catalog-modal").is_none(),
+            "[{label}] catalog modal should start closed by default"
         );
 
-        // 2. Click `agents-supported-collapsible` to expand full 41-agent grid with zero overflow
-        expand_agents_catalog(&mut rt, label, viewport);
+        // 2. Click `agents-supported-catalog-btn` to open modal with full 41-agent grid & zero overflow
+        open_agents_catalog_modal(&mut rt, label, viewport);
         assert!(
             rt.find("agents-supported-grid").is_some(),
-            "[{label}] grid missing after expand"
+            "[{label}] grid missing inside modal"
         );
         assert!(
             rt.find("supported-agent-card-claude").is_some(),
@@ -177,6 +181,16 @@ fn supported_coding_agents_renders_in_empty_state_across_viewports_and_languages
                 );
             }
         }
+
+        // 3. Close button dismisses modal cleanly
+        let (close_x, close_y) = rt
+            .find("agents-supported-catalog-close-btn")
+            .unwrap_or_else(|| panic!("[{label}] missing agents-supported-catalog-close-btn"));
+        rt.pointer_down(close_x, close_y);
+        rt.pointer_up(close_x, close_y);
+        rt.frame(0.0);
+        assert!(!rt.state.supported_agents_catalog_open);
+        assert!(rt.find("agents-supported-catalog-modal").is_none());
     }
 }
 
@@ -242,25 +256,27 @@ fn supported_coding_agents_renders_running_and_detected_statuses_and_search_filt
         ("active-wide", (1728.0, 1117.0)),
     ] {
         let mut rt = assert_agents_layout_clean(label, state.clone(), viewport, true);
+        assert!(rt.find("supported-agent-status-claude").is_none());
+        open_agents_catalog_modal(&mut rt, label, viewport);
         assert!(rt.find("agents-supported-running-pill").is_some());
         assert!(rt.find("agents-supported-detected-pill").is_some());
-        assert!(rt.find("supported-agent-status-claude").is_none());
-        expand_agents_catalog(&mut rt, label, viewport);
         assert!(rt.find("supported-agent-status-claude").is_some());
         assert!(rt.find("supported-agent-status-cursor").is_some());
     }
 
-    // Search query narrows visible cards cleanly.
+    // Search query narrows visible cards cleanly inside the modal.
     let mut filtered_state = state.clone();
     filtered_state.search_query = "codex".to_string();
+    filtered_state.supported_agents_catalog_open = true;
     let rt_filtered =
         assert_agents_layout_clean("search-codex", filtered_state, (1280.0, 820.0), true);
     assert!(rt_filtered.find("supported-agent-card-codex").is_some());
     assert!(rt_filtered.find("supported-agent-card-claude").is_none());
 
-    // Unmatched search shows clean empty state without overflow.
+    // Unmatched search shows clean empty state without overflow inside the modal.
     let mut no_match_state = state;
     no_match_state.search_query = "zzzz-nonexistent-agent".to_string();
+    no_match_state.supported_agents_catalog_open = true;
     let rt_none = assert_agents_layout_clean("search-none", no_match_state, (1280.0, 820.0), true);
     assert!(rt_none.find("agents-supported-empty").is_some());
 }

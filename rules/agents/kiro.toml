@@ -1,6 +1,6 @@
 id = "agent.kiro"
 name = "Kiro & Amazon Q Developer Caches"
-description = "Kiro IDE Electron caches and Kiro / Amazon Q CLI logs (preserves db.sqlite and AWS credentials)"
+description = "Kiro IDE Electron caches and Kiro / Amazon Q CLI cache & logs (preserves db.sqlite and ~/.aws)"
 category = "AiAgent"
 risk = "Safe"
 os = ["linux", "macos", "windows"]
@@ -34,7 +34,6 @@ paths = [
   "~/.kiro/logs",
   "$XDG_CACHE_HOME/amazon-q",
   "~/.cache/amazon-q",
-  "~/.aws/amazonq/logs",
 ]
 risk = "Safe"
-notes = "Preserves ~/.kiro/db.sqlite, ~/.aws/amazonq/db.sqlite, and ~/.aws credentials"
+notes = "Preserves ~/.kiro/db.sqlite and ~/.aws credentials/state"

@@ -1,0 +1,32 @@
+pkgbase = broomie
+	pkgdesc = Cross-platform system/dev cleaner, resource monitor, agent reaper, and read-only recovery suite
+	pkgver = 1.0.0
+	pkgrel = 1
+	url = https://github.com/era-oss/broomie
+	arch = x86_64
+	arch = aarch64
+	license = GPL-3.0-only
+	makedepends = cargo
+	makedepends = rust
+	makedepends = pkgconf
+	makedepends = libxkbcommon
+	makedepends = wayland
+	makedepends = libx11
+	makedepends = libxcb
+	makedepends = fontconfig
+	source = broomie-1.0.0.tar.gz::https://github.com/era-oss/broomie/archive/refs/tags/v1.0.0.tar.gz
+	sha256sums = 0000000000000000000000000000000000000000000000000000000000000000
+
+pkgname = broomie
+	pkgdesc = Broomie CLI, TUI, daemon, and read-only MCP server
+	depends = gcc-libs
+	depends = glibc
+
+pkgname = broomie-gui
+	pkgdesc = Native GPU desktop UI for Broomie
+	depends = broomie
+	depends = libxkbcommon
+	depends = wayland
+	depends = libx11
+	depends = libxcb
+	depends = fontconfig

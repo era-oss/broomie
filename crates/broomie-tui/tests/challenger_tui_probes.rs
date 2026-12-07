@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use broomie_core::{CoreBackend, CoreCommand, Language, MockCoreBackend, ScanProfile};
 use broomie_tui::{
-    Action, AppState, CleanerSubView, ConfirmAction, ConfirmModal, DiskSubView, ElevationModal,
-    RadarSubView, RecoverySubView, StatusLevel, TabId, TerminalGuard, TerminalOps, ToolsSubView,
-    TuiError, map_key_event, map_mouse_event, render_app, suspend_for_elevation_with_runner,
+    APPS_UPGRADES_SUBVIEWS, Action, AgentsSubView, AppState, CleanerSubView, ConfirmAction,
+    ConfirmModal, DiskSubView, ElevationModal, MonitorSubView, RadarSubView, RecoverySubView,
+    SYSTEM_SETTINGS_SUBVIEWS, StatusLevel, TabId, TerminalGuard, TerminalOps, TuiError,
+    map_key_event, map_mouse_event, render_app, suspend_for_elevation_with_runner,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Terminal;
@@ -114,30 +115,45 @@ fn render_every_tab_subview_and_modal(state: &mut AppState, sizes: &[(u16, u16)]
                         draw_at_size(state, w, h);
                     }
                 }
-                TabId::JunkRadar => {
+                TabId::Agents => {
+                    for sub_agent in [AgentsSubView::Agents, AgentsSubView::JunkRadar] {
+                        state.agents_subview = sub_agent;
+                        if sub_agent == AgentsSubView::JunkRadar {
+                            for sub in [
+                                RadarSubView::Writers,
+                                RadarSubView::Growth,
+                                RadarSubView::Audit,
+                            ] {
+                                state.radar_subview = sub;
+                                draw_at_size(state, w, h);
+                            }
+                        } else {
+                            draw_at_size(state, w, h);
+                        }
+                    }
+                    state.agents_subview = AgentsSubView::Agents;
+                }
+                TabId::Monitor => {
                     for sub in [
-                        RadarSubView::Writers,
-                        RadarSubView::Growth,
-                        RadarSubView::Audit,
+                        MonitorSubView::Overview,
+                        MonitorSubView::Bandwidth,
+                        MonitorSubView::Sensors,
+                        MonitorSubView::Boot,
+                        MonitorSubView::JunkRadar,
                     ] {
-                        state.radar_subview = sub;
+                        state.monitor_subview = sub;
+                        draw_at_size(state, w, h);
+                    }
+                    state.monitor_subview = MonitorSubView::Overview;
+                }
+                TabId::AppsUpgrades => {
+                    for sub in APPS_UPGRADES_SUBVIEWS {
+                        state.tools_subview = sub;
                         draw_at_size(state, w, h);
                     }
                 }
-                TabId::Tools => {
-                    for sub in [
-                        ToolsSubView::Apps,
-                        ToolsSubView::Startup,
-                        ToolsSubView::Optimize,
-                        ToolsSubView::Persistence,
-                        ToolsSubView::Secrets,
-                        ToolsSubView::Privacy,
-                        ToolsSubView::Settings,
-                        ToolsSubView::Upgrades,
-                        ToolsSubView::Orphans,
-                        ToolsSubView::Extensions,
-                        ToolsSubView::Permissions,
-                    ] {
+                TabId::SystemSettings => {
+                    for sub in SYSTEM_SETTINGS_SUBVIEWS {
                         state.tools_subview = sub;
                         draw_at_size(state, w, h);
                     }

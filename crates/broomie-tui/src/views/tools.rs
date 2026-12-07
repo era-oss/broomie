@@ -13,30 +13,66 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, BorderType, Borders, Cell, List, ListItem, Paragraph, Row, Table, Wrap,
-};
+use ratatui::widgets::{Block, BorderType, Borders, Cell, ListItem, Paragraph, Row, Table, Wrap};
 
 use crate::action::Action;
 use crate::app::permissions::{PermissionRequirement, PermissionStatus};
 use crate::app::{
-    AppSortBy, AppState, FocusPane, OrphanConfidenceFilter, SETTINGS_COUNT, ToolsSubView,
-    UpgradeManagerFilter, clamp_index,
+    APPS_UPGRADES_SUBVIEWS, AppSortBy, AppState, FocusPane, OrphanConfidenceFilter,
+    SYSTEM_SETTINGS_SUBVIEWS, SettingsRow, TabId, ToolsSubView, UpgradeManagerFilter, clamp_index,
 };
 use crate::components::widgets::{
-    FilterPillSpec, SortBarSpec, display_width, format_app_source_label,
+    FilterPillSpec, SortBarSpec, compute_viewport_window, display_width, format_app_source_label,
     format_autostart_backend_label, format_autostart_mode_label, format_bytes,
     format_default_autostart_backend_label, format_optimization_category_label,
     format_optimization_risk_label, format_optimization_severity_tag, format_profile_label,
     format_remnant_kind_label, format_startup_backend_label, glyphs, icon_set_name,
     render_filter_and_sort_strip, render_inline_search_bar, render_scrollable_paragraph,
-    render_subview_strip, truncate_display,
+    render_subview_strip, render_windowed_list, render_windowed_table, truncate_display,
 };
-use crate::i18n::{language_name, tr};
+use crate::i18n::{language_name, tr, tr_pick};
 use crate::theme::theme_name;
 
-/// Renders `[8] Tools`: 1-row borderless subview strip, correlated Installed Apps & App Remnants
-/// with scrollable Inspector, Startup Services with glyphs, and full Settings with Unsaved badge.
+fn tools_subview_label(
+    sub: ToolsSubView,
+    state: &AppState,
+    opt_label: &str,
+    upgrades_lbl: &str,
+    wide: bool,
+) -> String {
+    match sub {
+        ToolsSubView::Apps => tr(state.language, "tools.sub_apps").to_string(),
+        ToolsSubView::Startup => tr(state.language, "tools.sub_startup").to_string(),
+        ToolsSubView::Optimize => opt_label.to_string(),
+        ToolsSubView::Persistence => {
+            tr_pick(state.language, "Persistence", "Tiến trình nền").to_string()
+        }
+        ToolsSubView::Secrets => tr_pick(state.language, "Secrets", "Bí mật").to_string(),
+        ToolsSubView::Privacy => tr_pick(state.language, "Privacy", "Riêng tư").to_string(),
+        ToolsSubView::Settings => tr(state.language, "tools.sub_settings").to_string(),
+        ToolsSubView::Upgrades => upgrades_lbl.to_string(),
+        ToolsSubView::Orphans => tr_pick(state.language, "Orphans", "Mồ côi").to_string(),
+        ToolsSubView::Extensions => {
+            if wide {
+                tr_pick(state.language, "Extensions", "Tiện ích").to_string()
+            } else {
+                tr_pick(state.language, "Ext", "Tiện ích").to_string()
+            }
+        }
+        ToolsSubView::Permissions => {
+            if wide {
+                tr_pick(state.language, "Permissions", "Quyền hạn").to_string()
+            } else {
+                tr_pick(state.language, "Perms", "Quyền").to_string()
+            }
+        }
+        ToolsSubView::Update => tr(state.language, "tab.update").to_string(),
+    }
+}
+
+/// Renders `[9] Apps & Upgrades` and `[0] System & Settings`: 1-row borderless subview strip,
+/// correlated Installed Apps & App Remnants, Startup Services, 4-group collapsible Settings,
+/// Optimization, Privacy, Permissions, and Updates.
 pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     if area.width < 4 || area.height < 4 {
         state.list_body_area = Rect::default();
@@ -55,55 +91,26 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     } else {
         tr(state.language, "tools.sub_optimize").to_string()
     };
-    let (lbl_persist, lbl_secrets, lbl_privacy) = match state.language {
-        Language::En => ("Persistence", "Secrets", "Privacy"),
-        Language::Vi => ("Tiến trình nền", "Bí mật", "Riêng tư"),
-    };
     let upgrades_lbl = if area.width >= 135 {
         tr(state.language, "upgrade.title")
     } else {
-        match state.language {
-            Language::En => "Upgrades",
-            Language::Vi => "Nâng cấp",
-        }
+        tr_pick(state.language, "Upgrades", "Nâng cấp")
     };
-    let (lbl_orphans, lbl_ext, lbl_perms) = if area.width >= 135 {
-        match state.language {
-            Language::En => ("Orphans", "Extensions", "Permissions"),
-            Language::Vi => ("Mồ côi", "Tiện ích", "Quyền hạn"),
-        }
+    let wide = area.width >= 135;
+    let active_order: &[ToolsSubView] = if state.active_tab == TabId::AppsUpgrades {
+        &APPS_UPGRADES_SUBVIEWS
     } else {
-        match state.language {
-            Language::En => ("Orphans", "Ext", "Perms"),
-            Language::Vi => ("Mồ côi", "Tiện ích", "Quyền"),
-        }
+        &SYSTEM_SETTINGS_SUBVIEWS
     };
-    let sub_labels = [
-        tr(state.language, "tools.sub_apps"),
-        tr(state.language, "tools.sub_startup"),
-        opt_label.as_str(),
-        lbl_persist,
-        lbl_secrets,
-        lbl_privacy,
-        tr(state.language, "tools.sub_settings"),
-        upgrades_lbl,
-        lbl_orphans,
-        lbl_ext,
-        lbl_perms,
-    ];
-    let active_idx = match state.tools_subview {
-        ToolsSubView::Apps => 0,
-        ToolsSubView::Startup => 1,
-        ToolsSubView::Optimize => 2,
-        ToolsSubView::Persistence => 3,
-        ToolsSubView::Secrets => 4,
-        ToolsSubView::Privacy => 5,
-        ToolsSubView::Settings => 6,
-        ToolsSubView::Upgrades => 7,
-        ToolsSubView::Orphans => 8,
-        ToolsSubView::Extensions => 9,
-        ToolsSubView::Permissions => 10,
-    };
+    let label_strings: Vec<String> = active_order
+        .iter()
+        .map(|&sub| tools_subview_label(sub, state, &opt_label, upgrades_lbl, wide))
+        .collect();
+    let sub_labels: Vec<&str> = label_strings.iter().map(String::as_str).collect();
+    let active_idx = active_order
+        .iter()
+        .position(|&s| s == state.tools_subview)
+        .unwrap_or(0);
 
     let right_badge = if state.tools_subview == ToolsSubView::Persistence {
         let on_off = if state.persistence_hide_verified_os {
@@ -138,10 +145,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     } else if state.tools_subview == ToolsSubView::Upgrades {
         if state.upgrade_dry_run {
             Some(Span::styled(
-                match state.language {
-                    Language::En => " [D] DRY-RUN ",
-                    Language::Vi => " [D] CHẠY THỬ ",
-                },
+                tr_pick(state.language, " [D] DRY-RUN ", " [D] CHẠY THỬ "),
                 palette.pill_warning_style(),
             ))
         } else {
@@ -162,18 +166,17 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             .count();
         if missing > 0 {
             Some(Span::styled(
-                match state.language {
-                    Language::En => format!(" {missing} needs action "),
-                    Language::Vi => format!(" {missing} cần cấp "),
-                },
+                tr_pick(
+                    state.language,
+                    &format!(" {missing} needs action "),
+                    &format!(" {missing} cần cấp "),
+                )
+                .to_string(),
                 palette.pill_warning_style(),
             ))
         } else {
             Some(Span::styled(
-                match state.language {
-                    Language::En => " Permissions OK ",
-                    Language::Vi => " Quyền ổn định ",
-                },
+                tr_pick(state.language, " Permissions OK ", " Quyền ổn định "),
                 palette.pill_success_style(),
             ))
         }
@@ -210,6 +213,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         ToolsSubView::Orphans => render_orphans(frame, rows[1], state),
         ToolsSubView::Extensions => render_extensions(frame, rows[1], state),
         ToolsSubView::Permissions => render_permissions(frame, rows[1], state),
+        ToolsSubView::Update => crate::views::update::render(frame, rows[1], state),
     }
 }
 
@@ -235,15 +239,11 @@ fn render_apps_and_remnants(frame: &mut Frame<'_>, area: Rect, state: &mut AppSt
 }
 
 fn format_app_sort_label(sort_by: AppSortBy, lang: Language) -> &'static str {
-    match (sort_by, lang) {
-        (AppSortBy::Name, Language::En) => "Name",
-        (AppSortBy::Name, Language::Vi) => "Tên",
-        (AppSortBy::Size, Language::En) => "Size",
-        (AppSortBy::Size, Language::Vi) => "Kích thước",
-        (AppSortBy::InstallDate, Language::En) => "Install Date",
-        (AppSortBy::InstallDate, Language::Vi) => "Ngày cài",
-        (AppSortBy::Source, Language::En) => "Source",
-        (AppSortBy::Source, Language::Vi) => "Nguồn",
+    match sort_by {
+        AppSortBy::Name => tr_pick(lang, "Name", "Tên"),
+        AppSortBy::Size => tr_pick(lang, "Size", "Kích thước"),
+        AppSortBy::InstallDate => tr_pick(lang, "Install Date", "Ngày cài"),
+        AppSortBy::Source => tr_pick(lang, "Source", "Nguồn"),
     }
 }
 
@@ -258,10 +258,7 @@ fn render_apps_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
 
     let sort_lbl = format_app_sort_label(state.apps_sort_by, state.language);
     let sort_dir = if state.apps_sort_desc { "↓" } else { "↑" };
-    let search_hint = match state.language {
-        Language::En => "[/] Search",
-        Language::Vi => "[/] Tìm",
-    };
+    let search_hint = tr_pick(state.language, "[/] Search", "[/] Tìm");
 
     let border_style = if state.focus_pane == FocusPane::Master {
         palette.focused_border_style()
@@ -351,16 +348,17 @@ fn render_apps_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         table_area.height.saturating_sub(1),
     );
     let selected_idx = state.tools_selected.min(row_count - 1);
-    let mut table_state = std::mem::take(&mut state.tools_apps_table_state);
-    table_state.select(Some(selected_idx));
-    let installed_hdr = match state.language {
-        Language::En => "Installed",
-        Language::Vi => "Ngày cài",
-    };
+    let installed_hdr = tr_pick(state.language, "Installed", "Ngày cài");
     let show_version_col = table_area.width >= 66;
+    let (start, end) = compute_viewport_window(
+        Some(selected_idx),
+        state.tools_apps_table_state.offset(),
+        state.list_body_area.height as usize,
+        row_count,
+    );
     let filtered_apps = state.filtered_installed_apps();
-    let rows: Vec<Row<'_>> = filtered_apps
-        .iter()
+    let rows: Vec<Row<'_>> = (start..end)
+        .filter_map(|i| filtered_apps.get(i))
         .map(|app| {
             let installed_str = app
                 .installed_at
@@ -388,6 +386,7 @@ fn render_apps_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             }
         })
         .collect();
+    let materialized_count = rows.len();
     drop(filtered_apps);
 
     let table = if show_version_col {
@@ -433,26 +432,35 @@ fn render_apps_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     }
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");
-    frame.render_stateful_widget(table, table_area, &mut table_state);
+    render_windowed_table(
+        frame,
+        table_area,
+        table,
+        materialized_count,
+        start,
+        Some(selected_idx),
+        &mut state.tools_apps_table_state,
+    );
 
     if let Some(window_area) = window_area_opt {
         let body_h = (table_area.height.saturating_sub(1) as usize).max(1);
-        let offset = table_state.offset().min(row_count.saturating_sub(1));
+        let offset = state
+            .tools_apps_table_state
+            .offset()
+            .min(row_count.saturating_sub(1));
         let first_row = offset + 1;
         let last_row = (offset + body_h).min(row_count);
-        let window_text = match state.language {
-            Language::En => {
-                format!(" Rows {first_row}–{last_row} of {row_count}  ·  {search_hint}")
-            }
-            Language::Vi => format!(" Hàng {first_row}–{last_row} / {row_count}  ·  {search_hint}"),
-        };
+        let window_text = tr_pick(
+            state.language,
+            &format!(" Rows {first_row}–{last_row} of {row_count}  ·  {search_hint}"),
+            &format!(" Hàng {first_row}–{last_row} / {row_count}  ·  {search_hint}"),
+        )
+        .to_string();
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(window_text, palette.muted_style()))),
             window_area,
         );
     }
-
-    state.tools_apps_table_state = table_state;
 }
 
 fn render_remnants_pane(
@@ -549,20 +557,12 @@ fn render_remnants_pane(
             .installed_at
             .map(|dt| dt.format("%Y-%m-%d").to_string())
             .unwrap_or_else(|| "—".to_string());
-        let (lbl_app_sz, lbl_rem_sz, lbl_total_fp, lbl_inst_dt) = match state.language {
-            Language::En => (
-                "App Size",
-                "Remnants Size",
-                "Total Footprint",
-                "Installed Date",
-            ),
-            Language::Vi => (
-                "Kích thước ứng dụng",
-                "Dữ liệu thừa",
-                "Tổng dung lượng",
-                "Ngày cài đặt",
-            ),
-        };
+        let (lbl_app_sz, lbl_rem_sz, lbl_total_fp, lbl_inst_dt) = (
+            tr_pick(state.language, "App Size", "Kích thước ứng dụng"),
+            tr_pick(state.language, "Remnants Size", "Dữ liệu thừa"),
+            tr_pick(state.language, "Total Footprint", "Tổng dung lượng"),
+            tr_pick(state.language, "Installed Date", "Ngày cài đặt"),
+        );
         lines.push(Line::from(vec![
             Span::styled(format!("{lbl_app_sz}: "), palette.muted_style()),
             Span::styled(
@@ -803,6 +803,12 @@ fn render_remnants_pane(
         )));
         for entry in state.orphaned_app_data.iter().take(4) {
             let (conf_lbl, conf_style) = match entry.confidence {
+                RemnantConfidence::Definite => (
+                    tr(state.language, "uninstaller.bcu_definite"),
+                    Style::default()
+                        .fg(palette.success)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 RemnantConfidence::High => (
                     tr(state.language, "tools.confidence_high"),
                     Style::default()
@@ -848,6 +854,80 @@ fn render_remnants_pane(
         }
         lines.push(Line::from(""));
     }
+
+    // v0.13.0 Uninstaller 2.0: 4-tier counts, Batch Queue, Hunter Mode, App Sleep & Explainer
+    let (mut c_def, mut c_high, mut c_med, mut c_low) = (0usize, 0usize, 0usize, 0usize);
+    for r in &state.orphaned_app_data {
+        match r.confidence {
+            RemnantConfidence::Definite => c_def += 1,
+            RemnantConfidence::High => c_high += 1,
+            RemnantConfidence::Medium => c_med += 1,
+            RemnantConfidence::Low => c_low += 1,
+        }
+    }
+    if !state.orphaned_app_data.is_empty() {
+        lines.push(Line::from(Span::styled(
+            crate::i18n::tr_fmt(
+                state.language,
+                "uninstaller.bcu_counts",
+                &[
+                    ("definite", &c_def.to_string()),
+                    ("high", &c_high.to_string()),
+                    ("medium", &c_med.to_string()),
+                    ("low", &c_low.to_string()),
+                ],
+            ),
+            Style::default().fg(palette.accent),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        format!(
+            "{} ({})  ·  [a] {}  ·  [Q] {}  ·  [C] {}",
+            tr(state.language, "uninstaller.batch_title"),
+            state.batch_uninstall_queue.len(),
+            tr(state.language, "uninstaller.batch_add_btn"),
+            tr(state.language, "uninstaller.batch_run_btn"),
+            tr(state.language, "uninstaller.batch_clear_btn"),
+        ),
+        Style::default().fg(palette.info),
+    )));
+    if let Some(batch) = &state.last_batch_uninstall {
+        for item in batch.results.iter().take(4) {
+            lines.push(Line::from(format!(
+                "  {} [{:?}] — {}",
+                item.app_name, item.status, item.message
+            )));
+        }
+    }
+    lines.push(Line::from(format!(
+        "[H] {}  ·  [z] {}  ·  [Z] {}  ·  [N] {}",
+        tr(state.language, "uninstaller.hunter_btn"),
+        tr(state.language, "sleep.sleep_btn"),
+        tr(state.language, "sleep.wake_btn"),
+        tr(state.language, "explainer.explain_btn"),
+    )));
+    if let Some(picked) = &state.last_picked_window {
+        lines.push(Line::from(Span::styled(
+            crate::i18n::tr_fmt(
+                state.language,
+                "uninstaller.hunter_result",
+                &[
+                    ("name", &picked.process_name),
+                    ("pid", &picked.pid.to_string()),
+                ],
+            ),
+            Style::default().fg(palette.success),
+        )));
+    }
+    if let Some(exp) = &state.last_explanation {
+        lines.push(Line::from(format!(
+            "{}: {} — {}",
+            tr(state.language, "explainer.title"),
+            exp.title,
+            exp.summary
+        )));
+    }
+    lines.push(Line::from(""));
 
     if let Some(report) = &state.outdated_report {
         let count = report.packages.len();
@@ -1167,29 +1247,9 @@ fn render_startup(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let searching = state.search_active || !state.search_input.value().is_empty();
     let total_count = state.startup_entries.len();
 
-    let rows: Vec<Row<'_>> = state
-        .filtered_startup_entries()
-        .iter()
-        .map(|entry| {
-            let status = if entry.enabled {
-                Span::styled(
-                    format!("{} ON", g.ok),
-                    Style::default()
-                        .fg(palette.success)
-                        .add_modifier(Modifier::BOLD),
-                )
-            } else {
-                Span::styled(format!("{} OFF", g.unchecked), palette.muted_style())
-            };
-            Row::new(vec![
-                Cell::from(Line::from(status)),
-                Cell::from(format_startup_backend_label(entry.backend, state.language)),
-                Cell::from(entry.name.clone()),
-                Cell::from(entry.command.clone()),
-            ])
-        })
-        .collect();
-    let row_count = rows.len();
+    let filtered = state.filtered_startup_entries();
+    let row_count = filtered.len();
+    drop(filtered);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -1247,9 +1307,37 @@ fn render_startup(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         table_area.height.saturating_sub(1),
     );
     let selected_idx = state.tools_selected.min(row_count - 1);
+    let (start, end) = compute_viewport_window(
+        Some(selected_idx),
+        state.tools_startup_table_state.offset(),
+        state.list_body_area.height as usize,
+        row_count,
+    );
+    let filtered = state.filtered_startup_entries();
+    let rows: Vec<Row<'_>> = (start..end)
+        .filter_map(|i| filtered.get(i))
+        .map(|entry| {
+            let status = if entry.enabled {
+                Span::styled(
+                    format!("{} ON", g.ok),
+                    Style::default()
+                        .fg(palette.success)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::styled(format!("{} OFF", g.unchecked), palette.muted_style())
+            };
+            Row::new(vec![
+                Cell::from(Line::from(status)),
+                Cell::from(format_startup_backend_label(entry.backend, state.language)),
+                Cell::from(entry.name.clone()),
+                Cell::from(entry.command.clone()),
+            ])
+        })
+        .collect();
+    let materialized_count = rows.len();
+    drop(filtered);
 
-    let mut table_state = std::mem::take(&mut state.tools_startup_table_state);
-    table_state.select(Some(selected_idx));
     let table = Table::new(
         rows,
         [
@@ -1270,8 +1358,15 @@ fn render_startup(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     )
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");
-    frame.render_stateful_widget(table, table_area, &mut table_state);
-    state.tools_startup_table_state = table_state;
+    render_windowed_table(
+        frame,
+        table_area,
+        table,
+        materialized_count,
+        start,
+        Some(selected_idx),
+        &mut state.tools_startup_table_state,
+    );
 }
 
 fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -1316,11 +1411,13 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         inner
     };
 
-    let (list_rect, detail_rect) = if list_area.height >= SETTINGS_COUNT as u16 + 6 {
+    let visible_rows = state.visible_settings_rows();
+    let visible_count = visible_rows.len();
+    let (list_rect, detail_rect) = if list_area.height >= visible_count as u16 + 6 {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(SETTINGS_COUNT as u16),
+                Constraint::Length((visible_count as u16).max(4)),
                 Constraint::Min(6),
             ])
             .split(list_area);
@@ -1343,17 +1440,6 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         30
     } else {
         34
-    };
-    let simple_row = |k: &str, v: String| -> ListItem<'_> {
-        ListItem::new(Line::from(vec![
-            Span::styled(format!("{k:<key_w$}: "), palette.muted_style()),
-            Span::styled(
-                v,
-                Style::default()
-                    .fg(palette.accent)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]))
     };
 
     let (as_enabled, as_backend, as_mode, as_location) = match &state.auto_start_status {
@@ -1381,387 +1467,54 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             palette.pill_secondary_style(),
         )
     };
-    let mut autostart_spans = vec![
-        Span::styled(
-            format!(
-                "{:<key_w$}: ",
-                tr(state.language, "tools.start_with_system")
-            ),
-            palette.muted_style(),
-        ),
-        Span::styled(format!(" {as_badge_lbl} "), as_badge_style),
-        Span::styled(
-            format!("  {as_mode} · {as_backend}"),
-            Style::default()
-                .fg(palette.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ];
-    if let Some(loc) = as_location {
-        autostart_spans.push(Span::styled(format!(" — {loc}"), palette.muted_style()));
-    }
 
-    let items: Vec<ListItem<'_>> = vec![
-        simple_row(
-            tr(state.language, "tools.theme"),
-            theme_name(state.theme_kind).to_string(),
-        ),
-        simple_row(
-            tr(state.language, "tools.lang"),
-            language_name(state.language).to_string(),
-        ),
-        simple_row(
-            tr(state.language, "tools.idle_days"),
-            format!(
-                "{} {}",
-                state.config.idle_days,
-                tr(state.language, "tools.days_unit")
+    let selected_idx = state.settings_selected.min(visible_count.saturating_sub(1));
+    let (start, end) = compute_viewport_window(
+        Some(selected_idx),
+        state.tools_settings_list_state.offset(),
+        list_rect.height as usize,
+        visible_count,
+    );
+    let items: Vec<ListItem<'_>> = (start..end)
+        .filter_map(|i| visible_rows.get(i))
+        .map(|row| match row {
+            SettingsRow::GroupHeader(group) => {
+                let expanded = state.settings_expanded_groups[group.index()];
+                let arrow = if expanded { "▾" } else { "▸" };
+                let count = group.setting_ids().len();
+                let header_style = Style::default()
+                    .fg(palette.accent_secondary)
+                    .add_modifier(Modifier::BOLD);
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!("{arrow} "), header_style),
+                    Span::styled(tr(state.language, group.i18n_key()), header_style),
+                    Span::styled(format!("  ({count})"), palette.muted_style()),
+                ]))
+            }
+            SettingsRow::Item(id) => render_setting_item_by_id(
+                state,
+                *id,
+                key_w,
+                &palette,
+                as_badge_lbl,
+                as_badge_style,
+                as_mode,
+                as_backend,
+                as_location,
             ),
-        ),
-        simple_row(
-            tr(state.language, "tools.icon_set"),
-            icon_set_name(state.icon_set).to_string(),
-        ),
-        simple_row(
-            tr(state.language, "tools.default_profile"),
-            format_profile_label(state.config.default_profile, state.language).to_string(),
-        ),
-        simple_row(
-            tr(state.language, "tools.runaway_cpu"),
-            format!("{:.0}%", state.config.runaway_cpu_percent),
-        ),
-        simple_row(
-            tr(state.language, "tools.runaway_ram"),
-            format!("{} MiB", state.config.runaway_rss_mb),
-        ),
-        simple_row(
-            tr(state.language, "tools.radar_interval"),
-            format!(
-                "{} {}",
-                state.config.radar_interval_minutes,
-                tr(state.language, "tools.min_unit")
-            ),
-        ),
-        ListItem::new(Line::from(autostart_spans)),
-        simple_row(
-            tr(state.language, "tools.daemon_auto_start"),
-            if state.config.daemon_auto_start {
-                tr(state.language, "tools.on").to_string()
-            } else {
-                tr(state.language, "tools.off").to_string()
-            },
-        ),
-        simple_row(
-            tr(state.language, "tools.daemon_idle_timeout"),
-            if state.config.daemon_idle_timeout_secs == 0 {
-                tr(state.language, "tools.daemon_timeout_persistent").to_string()
-            } else {
-                format!("{}s", state.config.daemon_idle_timeout_secs)
-            },
-        ),
-        simple_row(
-            tr(state.language, "tools.excludes"),
-            if state.config.excludes.is_empty() {
-                tr(state.language, "tools.none_config").to_string()
-            } else {
-                format!("{} (config.toml)", state.config.excludes.join(", "))
-            },
-        ),
-        simple_row(
-            tr(state.language, "tools.whitelist"),
-            if state.config.whitelist_domains.is_empty() {
-                tr(state.language, "tools.none_config").to_string()
-            } else {
-                format!(
-                    "{} (config.toml)",
-                    state.config.whitelist_domains.join(", ")
-                )
-            },
-        ),
-        simple_row(
-            match state.language {
-                Language::En => "Auto-Start Mode",
-                Language::Vi => "Chế độ tự khởi động",
-            },
-            as_mode.to_string(),
-        ),
-        simple_row(
-            match state.language {
-                Language::En => "Recovery Vault",
-                Language::Vi => "Kho khôi phục (Vault)",
-            },
-            if state.config.vault_config.enabled {
-                tr(state.language, "tools.on").to_string()
-            } else {
-                tr(state.language, "tools.off").to_string()
-            },
-        ),
-        simple_row(
-            match state.language {
-                Language::En => "Vault Max Capacity",
-                Language::Vi => "Giới hạn dung lượng Kho",
-            },
-            format!(
-                "{} MiB",
-                state.config.vault_config.max_total_bytes / (1024 * 1024)
-            ),
-        ),
-        simple_row(
-            match state.language {
-                Language::En => "Vault Retention",
-                Language::Vi => "Thời gian giữ Kho",
-            },
-            format!("{}d", state.config.vault_config.retention_days),
-        ),
-        simple_row(
-            match state.language {
-                Language::En => "Smart Care Schedule",
-                Language::Vi => "Lịch Smart Care",
-            },
-            if state.config.smart_care_schedule.enabled {
-                tr(state.language, "tools.on").to_string()
-            } else {
-                tr(state.language, "tools.off").to_string()
-            },
-        ),
-        simple_row(
-            match state.language {
-                Language::En => "Smart Care Quiet Hours",
-                Language::Vi => "Giờ yên tĩnh Smart Care",
-            },
-            match (
-                state.config.smart_care_schedule.quiet_hours_start,
-                state.config.smart_care_schedule.quiet_hours_end,
-            ) {
-                (Some(s), Some(e)) => format!("{s:02}:00–{e:02}:00"),
-                _ => match state.language {
-                    Language::En => "Off".to_string(),
-                    Language::Vi => "Tắt".to_string(),
-                },
-            },
-        ),
-        simple_row(
-            match state.language {
-                Language::En => "Low Disk Alert Free %",
-                Language::Vi => "Cảnh báo ổ đĩa đầy (% trống)",
-            },
-            if state.config.smart_care_schedule.low_disk_alert_free_percent == 0 {
-                tr(state.language, "tools.off").to_string()
-            } else {
-                format!(
-                    "{}%",
-                    state.config.smart_care_schedule.low_disk_alert_free_percent
-                )
-            },
-        ),
-        simple_row(
-            match state.language {
-                Language::En => "Defer Schedule On Battery",
-                Language::Vi => "Hoãn lịch khi dùng pin",
-            },
-            if state.config.smart_care_schedule.defer_on_battery {
-                tr(state.language, "tools.on").to_string()
-            } else {
-                tr(state.language, "tools.off").to_string()
-            },
-        ),
-        simple_row(
-            match state.language {
-                Language::En => "Defer When Agents Active",
-                Language::Vi => "Hoãn khi Agent đang chạy",
-            },
-            if state.config.smart_care_schedule.defer_when_agents_active {
-                tr(state.language, "tools.on").to_string()
-            } else {
-                tr(state.language, "tools.off").to_string()
-            },
-        ),
-        simple_row(
-            match state.language {
-                Language::En => "Upgrade Release Cooldown",
-                Language::Vi => "Chờ phát hành nâng cấp",
-            },
-            format!("{}d", state.config.min_release_age_days),
-        ),
-        simple_row(
-            match state.language {
-                Language::En => "Pre-Upgrade Snapshot Hook",
-                Language::Vi => "Snapshot trước nâng cấp",
-            },
-            if state.config.pre_upgrade_snapshot {
-                tr(state.language, "tools.on").to_string()
-            } else {
-                tr(state.language, "tools.off").to_string()
-            },
-        ),
-        simple_row(
-            match state.language {
-                Language::En => "Packet Bandwidth Probe",
-                Language::Vi => "Đo băng thông theo gói tin",
-            },
-            if state.config.enable_packet_bandwidth_probe {
-                tr(state.language, "tools.on").to_string()
-            } else {
-                tr(state.language, "tools.off").to_string()
-            },
-        ),
-        simple_row(
-            match state.language {
-                Language::En => "VirusTotal v3 API Key",
-                Language::Vi => "Khóa API VirusTotal v3",
-            },
-            if state
-                .config
-                .virustotal_api_key
-                .as_deref()
-                .is_some_and(|k| !k.trim().is_empty())
-            {
-                match state.language {
-                    Language::En => "Configured (masked)".to_string(),
-                    Language::Vi => "Đã cấu hình (được ẩn)".to_string(),
-                }
-            } else {
-                match state.language {
-                    Language::En => "Not set ([Enter] edit)".to_string(),
-                    Language::Vi => "Chưa đặt ([Enter] nhập)".to_string(),
-                }
-            },
-        ),
-        simple_row(
-            match state.language {
-                Language::En => "Edit Scan Excludes",
-                Language::Vi => "Sửa danh sách loại trừ quét",
-            },
-            match state.language {
-                Language::En => format!(
-                    "{} rule(s) ([Enter] + / CLEAR)",
-                    state.config.excludes.len()
-                ),
-                Language::Vi => format!(
-                    "{} quy tắc ([Enter] + / CLEAR)",
-                    state.config.excludes.len()
-                ),
-            },
-        ),
-        simple_row(
-            match state.language {
-                Language::En => "Edit Domain Allowlist",
-                Language::Vi => "Sửa tên miền được phép",
-            },
-            match state.language {
-                Language::En => format!(
-                    "{} domain(s) ([Enter] + / CLEAR)",
-                    state.config.whitelist_domains.len()
-                ),
-                Language::Vi => format!(
-                    "{} miền ([Enter] + / CLEAR)",
-                    state.config.whitelist_domains.len()
-                ),
-            },
-        ),
-        simple_row(
-            match state.language {
-                Language::En => "Embed Sentinel In Daemon",
-                Language::Vi => "Nhúng Sentinel vào Daemon",
-            },
-            if state.config.daemon_embed_sentinel {
-                tr(state.language, "tools.on").to_string()
-            } else {
-                tr(state.language, "tools.off").to_string()
-            },
-        ),
-        simple_row(
-            match state.language {
-                Language::En => "Minimize To Tray",
-                Language::Vi => "Thu nhỏ xuống khay",
-            },
-            if state.config.minimize_to_tray {
-                tr(state.language, "tools.on").to_string()
-            } else {
-                tr(state.language, "tools.off").to_string()
-            },
-        ),
-        simple_row(
-            tr(state.language, "rules.import_cleanerml"),
-            match state.language {
-                Language::En => "[Enter] Import .xml".to_string(),
-                Language::Vi => "[Enter] Nhập tệp .xml".to_string(),
-            },
-        ),
-        simple_row(
-            tr(state.language, "rules.community_packs"),
-            match state.language {
-                Language::En => "[Enter] Install .toml".to_string(),
-                Language::Vi => "[Enter] Cài gói .toml".to_string(),
-            },
-        ),
-        simple_row(
-            match state.language {
-                Language::En => "Daemon Control & Jobs",
-                Language::Vi => "Điều khiển Daemon & Tác vụ",
-            },
-            match state.language {
-                Language::En => format!(
-                    "{} job(s) · [Enter] Refresh · [x] Cancel · [X] Stop",
-                    state.daemon_background_jobs.len()
-                ),
-                Language::Vi => format!(
-                    "{} tác vụ · [Enter] Làm mới · [x] Hủy · [X] Tắt",
-                    state.daemon_background_jobs.len()
-                ),
-            },
-        ),
-        simple_row(
-            tr(state.language, "elevation.pref.label"),
-            state
-                .elevation_preference_label(state.config.elevation_preference)
-                .to_string(),
-        ),
-        simple_row(
-            tr(state.language, "elevation.session.label"),
-            if state.has_cached_session_elevation_password() {
-                format!(
-                    "{} ([Enter/K] {})",
-                    tr(state.language, "elevation.session.active"),
-                    tr(state.language, "elevation.session.lock_btn")
-                )
-            } else {
-                tr(state.language, "elevation.session.inactive").to_string()
-            },
-        ),
-        simple_row(
-            tr(state.language, "settings.auto_check_updates"),
-            if state.config.auto_check_updates {
-                tr(state.language, "tools.on").to_string()
-            } else {
-                tr(state.language, "tools.off").to_string()
-            },
-        ),
-        simple_row(
-            tr(state.language, "settings.skipped_update_version"),
-            state
-                .config
-                .skipped_update_version
-                .as_deref()
-                .map(|v| {
-                    format!(
-                        "v{v} ([Enter] {})",
-                        tr(state.language, "settings.clear_skipped_version_btn")
-                    )
-                })
-                .unwrap_or_else(|| tr(state.language, "tools.none_config").to_string()),
-        ),
-    ];
-    debug_assert_eq!(items.len(), SETTINGS_COUNT);
+        })
+        .collect();
 
-    let selected_idx = state.settings_selected.min(items.len() - 1);
-    let mut list_state = std::mem::take(&mut state.tools_settings_list_state);
-    list_state.select(Some(selected_idx));
-    let list = List::new(items)
-        .highlight_style(palette.highlight_style())
-        .highlight_symbol("▶ ");
-    frame.render_stateful_widget(list, list_rect, &mut list_state);
-    state.tools_settings_list_state = list_state;
+    render_windowed_list(
+        frame,
+        list_rect,
+        items,
+        start,
+        Some(selected_idx),
+        &mut state.tools_settings_list_state,
+        palette.highlight_style(),
+        "▶ ",
+    );
 
     if let Some(detail_area) = detail_rect {
         let sep = "─".repeat(detail_area.width as usize);
@@ -1884,7 +1637,7 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
 
         let pref_label = state.elevation_preference_label(state.config.elevation_preference);
         let pref_desc = state.elevation_preference_description(state.config.elevation_preference);
-        let elev_insert_idx = if selected_idx + 2 >= SETTINGS_COUNT {
+        let elev_insert_idx = if selected_idx + 2 >= visible_count {
             0
         } else {
             detail_lines.len()
@@ -1956,12 +1709,66 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 Style::default().fg(palette.info),
             )));
         }
+        let selected_row = visible_rows.get(selected_idx).copied();
+        let helper_insert_idx = if matches!(selected_row, Some(SettingsRow::Item(37))) {
+            0
+        } else {
+            detail_lines.len()
+        };
+        let mut helper_lines = Vec::new();
+        let helper_status_badge = match &state.helper_status {
+            Some(st) if st.running => tr(state.language, "helper.status_running"),
+            Some(st) if st.installed => tr(state.language, "helper.status_installed"),
+            Some(_) => tr(state.language, "helper.status_not_installed"),
+            None => tr(state.language, "helper.status_not_installed"),
+        };
+        let ebpf_mode = state
+            .helper_status
+            .as_ref()
+            .map_or("UserSpaceFallback", |st| st.ebpf_mode.as_str());
+        helper_lines.push(Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(state.language, "helper.title")),
+                palette.title_style(),
+            ),
+            Span::styled(
+                format!(" {helper_status_badge} ({ebpf_mode}) "),
+                if state.helper_status.as_ref().is_some_and(|s| s.running) {
+                    palette.pill_success_style()
+                } else {
+                    palette.elevated_surface_style()
+                },
+            ),
+        ]));
+        if matches!(selected_row, Some(SettingsRow::Item(37))) {
+            helper_lines.push(Line::from(Span::styled(
+                tr(state.language, "helper.opt_in_desc"),
+                palette.muted_style(),
+            )));
+            helper_lines.push(Line::from(Span::styled(
+                format!(
+                    "[Enter] {} · [H] {} · [D] {} · [i] {} · [u] {}",
+                    tr(state.language, "helper.opt_in_label"),
+                    tr(state.language, "helper.refresh_btn"),
+                    tr(state.language, "helper.dry_run_btn"),
+                    tr(state.language, "helper.install_btn"),
+                    tr(state.language, "helper.uninstall_btn"),
+                ),
+                Style::default().fg(palette.info),
+            )));
+            helper_lines.push(Line::from(Span::styled(
+                tr(state.language, "helper.zero_destructive_guarantee"),
+                palette.muted_style(),
+            )));
+        }
+        detail_lines.splice(helper_insert_idx..helper_insert_idx, helper_lines);
         if !state.daemon_background_jobs.is_empty() {
             detail_lines.push(Line::from(Span::styled(
-                match state.language {
-                    Language::En => "Background Jobs ([x] Cancel selected · [X] Shutdown daemon):",
-                    Language::Vi => "Tác vụ nền ([x] Hủy tác vụ chọn · [X] Tắt daemon):",
-                },
+                tr_pick(
+                    state.language,
+                    "Background Jobs ([x] Cancel selected · [X] Shutdown daemon):",
+                    "Tác vụ nền ([x] Hủy tác vụ chọn · [X] Tắt daemon):",
+                ),
                 palette.title_style(),
             )));
             let sel = clamp_index(
@@ -2151,13 +1958,27 @@ fn render_optimize_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
 
     state.list_body_area = list_area;
     let selected_idx = state.tools_selected.min(row_count - 1);
-    let mut list_state = std::mem::take(&mut state.tools_optimize_list_state);
-    list_state.select(Some(selected_idx));
-    let list = List::new(list_items)
-        .highlight_style(palette.highlight_style())
-        .highlight_symbol("▶ ");
-    frame.render_stateful_widget(list, list_area, &mut list_state);
-    state.tools_optimize_list_state = list_state;
+    let (start, end) = compute_viewport_window(
+        Some(selected_idx),
+        state.tools_optimize_list_state.offset(),
+        list_area.height as usize,
+        row_count,
+    );
+    let windowed_items: Vec<ListItem<'_>> = list_items
+        .into_iter()
+        .skip(start)
+        .take(end.saturating_sub(start))
+        .collect();
+    render_windowed_list(
+        frame,
+        list_area,
+        windowed_items,
+        start,
+        Some(selected_idx),
+        &mut state.tools_optimize_list_state,
+        palette.highlight_style(),
+        "▶ ",
+    );
 }
 
 fn render_optimize_inspector(
@@ -2487,30 +2308,6 @@ fn render_persistence_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
     let palette = state.palette();
     let entries = state.filtered_persistence_entries();
     let row_count = entries.len();
-    let rows: Vec<Row<'_>> = entries
-        .iter()
-        .map(|entry| {
-            let trust_lbl = format_trust_status(entry.trust.status, state.language);
-            let trust_style = match entry.trust.status {
-                TrustStatus::VerifiedOs | TrustStatus::VerifiedThirdParty => {
-                    Style::default().fg(palette.success)
-                }
-                TrustStatus::Unsigned => Style::default()
-                    .fg(palette.warning)
-                    .add_modifier(Modifier::BOLD),
-                TrustStatus::InvalidSignature | TrustStatus::MissingBinary => Style::default()
-                    .fg(palette.danger)
-                    .add_modifier(Modifier::BOLD),
-                TrustStatus::Unknown => palette.muted_style(),
-            };
-            Row::new(vec![
-                Cell::from(Span::styled(trust_lbl, trust_style)),
-                Cell::from(format_persistence_scope(entry.scope)),
-                Cell::from(entry.name.clone()),
-                Cell::from(format_persistence_category(entry.category)),
-            ])
-        })
-        .collect();
     drop(entries);
 
     let border_style = if state.focus_pane == FocusPane::Master {
@@ -2589,8 +2386,40 @@ fn render_persistence_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
         chunks[1].height.saturating_sub(1),
     );
     let sel = state.persistence_selected.min(row_count - 1);
-    let mut table_state = std::mem::take(&mut state.tools_persistence_table_state);
-    table_state.select(Some(sel));
+    let (start, end) = compute_viewport_window(
+        Some(sel),
+        state.tools_persistence_table_state.offset(),
+        state.list_body_area.height as usize,
+        row_count,
+    );
+    let entries = state.filtered_persistence_entries();
+    let rows: Vec<Row<'_>> = (start..end)
+        .filter_map(|i| entries.get(i))
+        .map(|entry| {
+            let trust_lbl = format_trust_status(entry.trust.status, state.language);
+            let trust_style = match entry.trust.status {
+                TrustStatus::VerifiedOs | TrustStatus::VerifiedThirdParty => {
+                    Style::default().fg(palette.success)
+                }
+                TrustStatus::Unsigned => Style::default()
+                    .fg(palette.warning)
+                    .add_modifier(Modifier::BOLD),
+                TrustStatus::InvalidSignature | TrustStatus::MissingBinary => Style::default()
+                    .fg(palette.danger)
+                    .add_modifier(Modifier::BOLD),
+                TrustStatus::Unknown => palette.muted_style(),
+            };
+            Row::new(vec![
+                Cell::from(Span::styled(trust_lbl, trust_style)),
+                Cell::from(format_persistence_scope(entry.scope)),
+                Cell::from(entry.name.clone()),
+                Cell::from(format_persistence_category(entry.category)),
+            ])
+        })
+        .collect();
+    let materialized_count = rows.len();
+    drop(entries);
+
     let table = Table::new(
         rows,
         [
@@ -2611,8 +2440,15 @@ fn render_persistence_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
     )
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");
-    frame.render_stateful_widget(table, chunks[1], &mut table_state);
-    state.tools_persistence_table_state = table_state;
+    render_windowed_table(
+        frame,
+        chunks[1],
+        table,
+        materialized_count,
+        start,
+        Some(sel),
+        &mut state.tools_persistence_table_state,
+    );
 }
 
 fn render_persistence_inspector(
@@ -2773,26 +2609,6 @@ fn render_secrets_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
     let palette = state.palette();
     let findings = state.filtered_secret_findings();
     let row_count = findings.len();
-    let rows: Vec<Row<'_>> = findings
-        .iter()
-        .map(|f| {
-            let sev_style = match f.severity {
-                SecretSeverity::High => Style::default()
-                    .fg(palette.danger)
-                    .add_modifier(Modifier::BOLD),
-                SecretSeverity::Medium => Style::default()
-                    .fg(palette.warning)
-                    .add_modifier(Modifier::BOLD),
-                SecretSeverity::Low => Style::default().fg(palette.info),
-            };
-            Row::new(vec![
-                Cell::from(Span::styled(format_secret_severity(f.severity), sev_style)),
-                Cell::from(format_secret_kind(f.kind, state.language).to_string()),
-                Cell::from(f.redacted_preview.clone()),
-                Cell::from(f.path.display().to_string()),
-            ])
-        })
-        .collect();
     drop(findings);
 
     let border_style = if state.focus_pane == FocusPane::Master {
@@ -2862,8 +2678,36 @@ fn render_secrets_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
         chunks[1].height.saturating_sub(1),
     );
     let sel = state.secret_selected.min(row_count - 1);
-    let mut table_state = std::mem::take(&mut state.tools_secrets_table_state);
-    table_state.select(Some(sel));
+    let (start, end) = compute_viewport_window(
+        Some(sel),
+        state.tools_secrets_table_state.offset(),
+        state.list_body_area.height as usize,
+        row_count,
+    );
+    let findings = state.filtered_secret_findings();
+    let rows: Vec<Row<'_>> = (start..end)
+        .filter_map(|i| findings.get(i))
+        .map(|f| {
+            let sev_style = match f.severity {
+                SecretSeverity::High => Style::default()
+                    .fg(palette.danger)
+                    .add_modifier(Modifier::BOLD),
+                SecretSeverity::Medium => Style::default()
+                    .fg(palette.warning)
+                    .add_modifier(Modifier::BOLD),
+                SecretSeverity::Low => Style::default().fg(palette.info),
+            };
+            Row::new(vec![
+                Cell::from(Span::styled(format_secret_severity(f.severity), sev_style)),
+                Cell::from(format_secret_kind(f.kind, state.language).to_string()),
+                Cell::from(f.redacted_preview.clone()),
+                Cell::from(f.path.display().to_string()),
+            ])
+        })
+        .collect();
+    let materialized_count = rows.len();
+    drop(findings);
+
     let table = Table::new(
         rows,
         [
@@ -2878,8 +2722,15 @@ fn render_secrets_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
     )
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");
-    frame.render_stateful_widget(table, chunks[1], &mut table_state);
-    state.tools_secrets_table_state = table_state;
+    render_windowed_table(
+        frame,
+        chunks[1],
+        table,
+        materialized_count,
+        start,
+        Some(sel),
+        &mut state.tools_secrets_table_state,
+    );
 }
 
 fn render_secrets_inspector(
@@ -3102,10 +2953,39 @@ fn render_privacy_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
         inner.height.saturating_sub(1),
     );
     let sel = state.privacy_selected.min(row_count - 1);
-    let mut table_state = std::mem::take(&mut state.tools_privacy_table_state);
-    table_state.select(Some(sel));
+    let (start, end) = compute_viewport_window(
+        Some(sel),
+        state.tools_privacy_table_state.offset(),
+        state.list_body_area.height as usize,
+        row_count,
+    );
+    let entries = state.filtered_privacy_permissions();
+    let windowed_rows: Vec<Row<'_>> = (start..end)
+        .filter_map(|i| entries.get(i))
+        .map(|e| {
+            let status_span = if e.granted {
+                Span::styled(
+                    "Granted",
+                    Style::default()
+                        .fg(palette.warning)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::styled("Denied", Style::default().fg(palette.success))
+            };
+            Row::new(vec![
+                Cell::from(e.app_name.clone()),
+                Cell::from(format_permission_category(e.category)),
+                Cell::from(status_span),
+                Cell::from(e.detail.clone()),
+            ])
+        })
+        .collect();
+    let materialized_count = windowed_rows.len();
+    drop(entries);
+    drop(rows);
     let table = Table::new(
-        rows,
+        windowed_rows,
         [
             Constraint::Length(18),
             Constraint::Length(18),
@@ -3124,8 +3004,15 @@ fn render_privacy_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
     )
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");
-    frame.render_stateful_widget(table, inner, &mut table_state);
-    state.tools_privacy_table_state = table_state;
+    render_windowed_table(
+        frame,
+        inner,
+        table,
+        materialized_count,
+        start,
+        Some(sel),
+        &mut state.tools_privacy_table_state,
+    );
 }
 
 fn render_privacy_inspector(
@@ -3318,10 +3205,10 @@ fn render_upgrades_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
     }
 
     let mut content_area = inner;
-    if content_area.height >= 4 {
+    if content_area.height >= 5 {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Length(2), Constraint::Min(1)])
+            .constraints([Constraint::Length(3), Constraint::Min(1)])
             .split(content_area);
         let checked_str = state
             .universal_upgrade_plan
@@ -3329,6 +3216,15 @@ fn render_upgrades_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
             .map(|p| p.checked_managers.join(", "))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "—".to_string());
+        let (mut patch_cnt, mut minor_cnt, mut major_cnt) = (0usize, 0usize, 0usize);
+        for it in &items {
+            match it.candidate.semver_bucket {
+                broomie_core::analyzer::UpgradeSemverBucket::Patch => patch_cnt += 1,
+                broomie_core::analyzer::UpgradeSemverBucket::Minor => minor_cnt += 1,
+                broomie_core::analyzer::UpgradeSemverBucket::Major => major_cnt += 1,
+                broomie_core::analyzer::UpgradeSemverBucket::Unknown => {}
+            }
+        }
         let snap_badge = if state
             .universal_upgrade_plan
             .as_ref()
@@ -3346,18 +3242,12 @@ fn render_upgrades_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
         };
         let dry_badge = if state.upgrade_dry_run {
             Span::styled(
-                match lang {
-                    Language::En => " [D] DRY-RUN ",
-                    Language::Vi => " [D] CHẠY THỬ ",
-                },
+                tr_pick(lang, " [D] DRY-RUN ", " [D] CHẠY THỬ "),
                 palette.pill_warning_style(),
             )
         } else {
             Span::styled(
-                match lang {
-                    Language::En => " [D] LIVE ",
-                    Language::Vi => " [D] CHẠY THẬT ",
-                },
+                tr_pick(lang, " [D] LIVE ", " [D] CHẠY THẬT "),
                 palette.pill_secondary_style(),
             )
         };
@@ -3377,10 +3267,11 @@ fn render_upgrades_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
                 filter_badge,
                 Span::raw(" "),
                 Span::styled(
-                    match lang {
-                        Language::En => "[Enter] Apply · [p] Pin · [e] Bundle · [b] Diff",
-                        Language::Vi => "[Enter] Nâng · [p] Ghim · [e] Gói · [b] So sánh",
-                    },
+                    tr_pick(
+                        lang,
+                        "[Enter] Apply · [p] Pin · [e] Bundle · [b] Diff",
+                        "[Enter] Nâng · [p] Ghim · [e] Gói · [b] So sánh",
+                    ),
                     Style::default().fg(palette.info),
                 ),
             ]),
@@ -3391,6 +3282,15 @@ fn render_upgrades_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
                 ),
                 Span::styled(tr(lang, "upgrade.cooldown_note"), palette.muted_style()),
             ]),
+            Line::from(Span::styled(
+                format!(
+                    "{}: {patch_cnt} · {}: {minor_cnt} · {}: {major_cnt}",
+                    tr(lang, "upgrade.bucket_patch"),
+                    tr(lang, "upgrade.bucket_minor"),
+                    tr(lang, "upgrade.bucket_major"),
+                ),
+                Style::default().fg(palette.accent),
+            )),
         ];
         frame.render_widget(Paragraph::new(hdr_lines), chunks[0]);
         content_area = chunks[1];
@@ -3452,10 +3352,7 @@ fn render_upgrades_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
                     Style::default().fg(palette.warning),
                 ),
                 UpgradeDecision::SkippedFiltered => (
-                    match lang {
-                        Language::En => "Filtered".to_string(),
-                        Language::Vi => "Đã lọc".to_string(),
-                    },
+                    tr_pick(lang, "Filtered", "Đã lọc").to_string(),
                     palette.muted_style(),
                 ),
                 UpgradeDecision::ManualOnly { .. } => (
@@ -3482,6 +3379,26 @@ fn render_upgrades_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
                     format!("[{semver_lbl}]"),
                     Style::default().fg(semver_col).add_modifier(Modifier::BOLD),
                 ));
+            } else {
+                let bucket_lbl = match item.candidate.semver_bucket {
+                    broomie_core::analyzer::UpgradeSemverBucket::Patch => {
+                        Some(("Patch", palette.success))
+                    }
+                    broomie_core::analyzer::UpgradeSemverBucket::Minor => {
+                        Some(("Minor", palette.info))
+                    }
+                    broomie_core::analyzer::UpgradeSemverBucket::Major => {
+                        Some(("Major", palette.warning))
+                    }
+                    broomie_core::analyzer::UpgradeSemverBucket::Unknown => None,
+                };
+                if let Some((b_lbl, b_col)) = bucket_lbl {
+                    ver_spans.push(Span::raw(" "));
+                    ver_spans.push(Span::styled(
+                        format!("[{b_lbl}]"),
+                        Style::default().fg(b_col).add_modifier(Modifier::BOLD),
+                    ));
+                }
             }
             let scoped_key = format!("{}:{}", item.candidate.manager, item.candidate.name);
             let is_pinned = state.config.pinned_packages.iter().any(|p| {
@@ -3517,14 +3434,24 @@ fn render_upgrades_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
         content_area.height.saturating_sub(1),
     );
     let selected_idx = state.tools_selected.min(row_count - 1);
-    let mut table_state = std::mem::take(&mut state.tools_upgrades_table_state);
-    table_state.select(Some(selected_idx));
-    let (hdr_mgr, hdr_status) = match lang {
-        Language::En => ("Manager", "Status"),
-        Language::Vi => ("Trình quản lý", "Trạng thái"),
-    };
+    let (start, end) = compute_viewport_window(
+        Some(selected_idx),
+        state.tools_upgrades_table_state.offset(),
+        state.list_body_area.height as usize,
+        row_count,
+    );
+    let windowed_rows: Vec<Row<'_>> = table_rows
+        .into_iter()
+        .skip(start)
+        .take(end.saturating_sub(start))
+        .collect();
+    let materialized_count = windowed_rows.len();
+    let (hdr_mgr, hdr_status) = (
+        tr_pick(lang, "Manager", "Trình quản lý"),
+        tr_pick(lang, "Status", "Trạng thái"),
+    );
     let table = Table::new(
-        table_rows,
+        windowed_rows,
         [
             Constraint::Length(10),
             Constraint::Min(12),
@@ -3543,8 +3470,15 @@ fn render_upgrades_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
     )
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");
-    frame.render_stateful_widget(table, content_area, &mut table_state);
-    state.tools_upgrades_table_state = table_state;
+    render_windowed_table(
+        frame,
+        content_area,
+        table,
+        materialized_count,
+        start,
+        Some(selected_idx),
+        &mut state.tools_upgrades_table_state,
+    );
 }
 
 fn render_upgrades_inspector(
@@ -3613,11 +3547,20 @@ fn render_upgrades_inspector(
                 Style::default().fg(semver_col).add_modifier(Modifier::BOLD),
             ));
         }
-        lines.push(Line::from(ver_line));
-        let (lbl_cmd, lbl_released, lbl_notes, lbl_filtered) = match lang {
-            Language::En => ("Command", "Released", "Notes", "Filtered"),
-            Language::Vi => ("Lệnh", "Phát hành", "Ghi chú", "Đã lọc"),
+        let bucket_key = match item.candidate.semver_bucket {
+            broomie_core::analyzer::UpgradeSemverBucket::Patch => "upgrade.bucket_patch",
+            broomie_core::analyzer::UpgradeSemverBucket::Minor => "upgrade.bucket_minor",
+            broomie_core::analyzer::UpgradeSemverBucket::Major => "upgrade.bucket_major",
+            broomie_core::analyzer::UpgradeSemverBucket::Unknown => "upgrade.bucket_unknown",
         };
+        ver_line.push(Span::raw(format!(" · {}", tr(lang, bucket_key))));
+        lines.push(Line::from(ver_line));
+        let (lbl_cmd, lbl_released, lbl_notes, lbl_filtered) = (
+            tr_pick(lang, "Command", "Lệnh"),
+            tr_pick(lang, "Released", "Phát hành"),
+            tr_pick(lang, "Notes", "Ghi chú"),
+            tr_pick(lang, "Filtered", "Đã lọc"),
+        );
         lines.push(Line::from(format!(
             "{lbl_cmd}: {}",
             item.candidate.update_command
@@ -3674,10 +3617,11 @@ fn render_upgrades_inspector(
                 )));
             }
         }
-        lines.push(Line::from(match lang {
-            Language::En => "[p] Pin/Unpin · [D] Dry-Run · [f] Filter Mgr · [b] Diff Bundle",
-            Language::Vi => "[p] Ghim/Bỏ ghim · [D] Chạy thử · [f] Lọc · [b] So sánh gói",
-        }));
+        lines.push(Line::from(tr_pick(
+            lang,
+            "[p] Pin/Unpin · [D] Dry-Run · [f] Filter Mgr · [b] Diff Bundle",
+            "[p] Ghim/Bỏ ghim · [D] Chạy thử · [f] Lọc · [b] So sánh gói",
+        )));
         lines.push(Line::from(""));
     } else {
         lines.push(Line::from(Span::styled(
@@ -3692,16 +3636,20 @@ fn render_upgrades_inspector(
             tr(lang, "upgrade.apply_ready"),
             palette.title_style(),
         )));
-        lines.push(Line::from(match lang {
-            Language::En => format!(
-                "Attempted: {} · Succeeded: {} · Failed: {} · Skipped: {}",
-                res.attempted, res.succeeded, res.failed, res.skipped
-            ),
-            Language::Vi => format!(
-                "Đã thử: {} · Thành công: {} · Lỗi: {} · Bỏ qua: {}",
-                res.attempted, res.succeeded, res.failed, res.skipped
-            ),
-        }));
+        lines.push(Line::from(
+            tr_pick(
+                lang,
+                &format!(
+                    "Attempted: {} · Succeeded: {} · Failed: {} · Skipped: {}",
+                    res.attempted, res.succeeded, res.failed, res.skipped
+                ),
+                &format!(
+                    "Đã thử: {} · Thành công: {} · Lỗi: {} · Bỏ qua: {}",
+                    res.attempted, res.succeeded, res.failed, res.skipped
+                ),
+            )
+            .to_string(),
+        ));
         if let Some(snap) = &res.snapshot {
             lines.push(Line::from(format!(
                 "{} ({}): {}",
@@ -3735,14 +3683,8 @@ fn render_upgrades_inspector(
             tr(lang, "upgrade.bundle_export"),
             palette.title_style(),
         )));
-        let pkgs_lbl = match lang {
-            Language::En => "pkgs",
-            Language::Vi => "gói",
-        };
-        let mgrs_lbl = match lang {
-            Language::En => "managers",
-            Language::Vi => "trình quản lý",
-        };
+        let pkgs_lbl = tr_pick(lang, "pkgs", "gói");
+        let mgrs_lbl = tr_pick(lang, "managers", "trình quản lý");
         lines.push(Line::from(format!(
             "{} · {} ({} {pkgs_lbl}, {} {mgrs_lbl})",
             bundle.hostname,
@@ -3751,18 +3693,12 @@ fn render_upgrades_inspector(
             bundle.managers.len()
         )));
         if let Some(path) = &state.machine_bundle_saved_path {
-            let path_lbl = match lang {
-                Language::En => "Path",
-                Language::Vi => "Đường dẫn",
-            };
+            let path_lbl = tr_pick(lang, "Path", "Đường dẫn");
             lines.push(Line::from(format!("{path_lbl}: {}", path.display())));
         }
     }
     if let Some(diff) = &state.machine_bundle_diff {
-        let unchanged_lbl = match lang {
-            Language::En => "unchanged",
-            Language::Vi => "không đổi",
-        };
+        let unchanged_lbl = tr_pick(lang, "unchanged", "không đổi");
         lines.push(Line::from(Span::styled(
             format!(
                 "{}: +{} -{} ~{} (={} {unchanged_lbl})",
@@ -3806,10 +3742,7 @@ fn render_upgrades_inspector(
 
 fn format_upgrade_filter_label(filter: &UpgradeManagerFilter, lang: Language) -> String {
     match filter {
-        UpgradeManagerFilter::All => match lang {
-            Language::En => "All".to_string(),
-            Language::Vi => "Tất cả".to_string(),
-        },
+        UpgradeManagerFilter::All => tr_pick(lang, "All", "Tất cả").to_string(),
         UpgradeManagerFilter::Os => "OS".to_string(),
         UpgradeManagerFilter::Dev => "Dev".to_string(),
         UpgradeManagerFilter::Named(name) => name.clone(),
@@ -3872,10 +3805,11 @@ fn append_optimize_extra_sections(
 
     lines.push(Line::from(vec![
         Span::styled(
-            match lang {
-                Language::En => "Auto-Hygiene Profiles & Scheduled Timers",
-                Language::Vi => "Hồ sơ Tự động dọn & Hẹn giờ nền",
-            },
+            tr_pick(
+                lang,
+                "Auto-Hygiene Profiles & Scheduled Timers",
+                "Hồ sơ Tự động dọn & Hẹn giờ nền",
+            ),
             palette.title_style(),
         ),
         Span::styled(
@@ -3896,7 +3830,7 @@ fn append_optimize_extra_sections(
             )
         } else {
             Span::styled(
-                format!("[{}]", tr(lang, "recovery.mode_trash")),
+                format!("[{}]", tr(lang, "delete_mode.trash")),
                 Style::default().fg(palette.info),
             )
         };
@@ -3916,17 +3850,16 @@ fn append_optimize_extra_sections(
                 Style::default().fg(palette.success),
             ),
             Some(t) if t.installed => (
-                match lang {
-                    Language::En => format!("Timer ON ({})", t.backend),
-                    Language::Vi => format!("Hẹn giờ BẬT ({})", t.backend),
-                },
+                tr_pick(
+                    lang,
+                    &format!("Timer ON ({})", t.backend),
+                    &format!("Hẹn giờ BẬT ({})", t.backend),
+                )
+                .to_string(),
                 Style::default().fg(palette.success),
             ),
             _ => (
-                match lang {
-                    Language::En => "Timer OFF".to_string(),
-                    Language::Vi => "Hẹn giờ TẮT".to_string(),
-                },
+                tr_pick(lang, "Timer OFF", "Hẹn giờ TẮT").to_string(),
                 palette.muted_style(),
             ),
         };
@@ -4019,30 +3952,29 @@ fn append_optimize_extra_sections(
         }
     }
     lines.push(Line::from(Span::styled(
-        match lang {
-            Language::En => {
-                "[g] Cycle Profile · [G] Cadence · [p] Run Live · [P] Dry-Run · [n] Toggle Timer"
-            }
-            Language::Vi => {
-                "[g] Đổi hồ sơ · [G] Chu kỳ · [p] Chạy thật · [P] Chạy thử · [n] Bật/tắt hẹn giờ"
-            }
-        },
+        tr_pick(
+            lang,
+            "[g] Cycle Profile · [G] Cadence · [p] Run Live · [P] Dry-Run · [n] Toggle Timer",
+            "[g] Đổi hồ sơ · [G] Chu kỳ · [p] Chạy thật · [P] Chạy thử · [n] Bật/tắt hẹn giờ",
+        ),
         Style::default().fg(palette.info),
     )));
     if let Some((prof_name, summary)) = &state.last_hygiene_summary {
         lines.push(Line::from(Span::styled(
-            match lang {
-                Language::En => format!(
+            tr_pick(
+                lang,
+                &format!(
                     "  Last ({prof_name}): {} item(s) · {}",
                     summary.succeeded_count,
                     format_bytes(summary.freed_bytes)
                 ),
-                Language::Vi => format!(
+                &format!(
                     "  Gần nhất ({prof_name}): {} mục · {}",
                     summary.succeeded_count,
                     format_bytes(summary.freed_bytes)
                 ),
-            },
+            )
+            .to_string(),
             Style::default().fg(palette.success),
         )));
     }
@@ -4050,25 +3982,29 @@ fn append_optimize_extra_sections(
     if matches!(state.profile.os, OsKind::MacOs { .. }) {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            match lang {
-                Language::En => "macOS Touch ID sudo (pam_tid.so)",
-                Language::Vi => "macOS Touch ID cho sudo (pam_tid.so)",
-            },
+            tr_pick(
+                lang,
+                "macOS Touch ID sudo (pam_tid.so)",
+                "macOS Touch ID cho sudo (pam_tid.so)",
+            ),
             palette.title_style(),
         )));
         let tid_line = match &state.touchid_status {
-            Some(st) if st.enabled => match lang {
-                Language::En => "  Enabled in /etc/pam.d/sudo_local",
-                Language::Vi => "  Đã bật trong /etc/pam.d/sudo_local",
-            },
-            Some(_) => match lang {
-                Language::En => "  Disabled (press [u] to enable / [U] dry-run)",
-                Language::Vi => "  Đang tắt (nhấn [u] để bật / [U] chạy thử)",
-            },
-            None => match lang {
-                Language::En => "  Press [u] Toggle Touch ID · [U] Dry-Run",
-                Language::Vi => "  Nhấn [u] Bật/tắt Touch ID · [U] Chạy thử",
-            },
+            Some(st) if st.enabled => tr_pick(
+                lang,
+                "  Enabled in /etc/pam.d/sudo_local",
+                "  Đã bật trong /etc/pam.d/sudo_local",
+            ),
+            Some(_) => tr_pick(
+                lang,
+                "  Disabled (press [u] to enable / [U] dry-run)",
+                "  Đang tắt (nhấn [u] để bật / [U] chạy thử)",
+            ),
+            None => tr_pick(
+                lang,
+                "  Press [u] Toggle Touch ID · [U] Dry-Run",
+                "  Nhấn [u] Bật/tắt Touch ID · [U] Chạy thử",
+            ),
         };
         lines.push(Line::from(Span::styled(
             tid_line,
@@ -4083,17 +4019,19 @@ fn append_optimize_extra_sections(
 
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            match lang {
-                Language::En => "macOS Universal App Slimmer (arm64-only lipo strip)",
-                Language::Vi => "macOS Thu gọn Universal App (lọc kiến trúc x86_64)",
-            },
+            tr_pick(
+                lang,
+                "macOS Universal App Slimmer (arm64-only lipo strip)",
+                "macOS Thu gọn Universal App (lọc kiến trúc x86_64)",
+            ),
             palette.title_style(),
         )));
         lines.push(Line::from(Span::styled(
-            match lang {
-                Language::En => "[z] Scan .app Bundles · [o] Set Root · [Z] Slim Selected",
-                Language::Vi => "[z] Quét gói .app · [o] Đổi thư mục · [Z] Thu gọn",
-            },
+            tr_pick(
+                lang,
+                "[z] Scan .app Bundles · [o] Set Root · [Z] Slim Selected",
+                "[z] Quét gói .app · [o] Đổi thư mục · [Z] Thu gọn",
+            ),
             Style::default().fg(palette.info),
         )));
         if !state.slim_candidates.is_empty() {
@@ -4103,18 +4041,20 @@ fn append_optimize_extra_sections(
                 .filter(|c| c.skipped_reason.is_none())
                 .fold(0u64, |acc, c| acc.saturating_add(c.reclaimable_bytes));
             lines.push(Line::from(Span::styled(
-                match lang {
-                    Language::En => format!(
+                tr_pick(
+                    lang,
+                    &format!(
                         "  {} candidate(s) · ~{} reclaimable",
                         state.slim_candidates.len(),
                         format_bytes(total_reclaim)
                     ),
-                    Language::Vi => format!(
+                    &format!(
                         "  {} ứng dụng · có thể thu hồi ~{}",
                         state.slim_candidates.len(),
                         format_bytes(total_reclaim)
                     ),
-                },
+                )
+                .to_string(),
                 Style::default().fg(palette.warning),
             )));
             for cand in state.slim_candidates.iter().take(4) {
@@ -4137,10 +4077,12 @@ fn append_optimize_extra_sections(
                 .map(|o| o.binaries_slimmed)
                 .sum();
             lines.push(Line::from(Span::styled(
-                match lang {
-                    Language::En => format!("  Slimmed {ok} app(s) ({bins} binaries)"),
-                    Language::Vi => format!("  Đã thu gọn {ok} app ({bins} tệp nhị phân)"),
-                },
+                tr_pick(
+                    lang,
+                    &format!("  Slimmed {ok} app(s) ({bins} binaries)"),
+                    &format!("  Đã thu gọn {ok} app ({bins} tệp nhị phân)"),
+                )
+                .to_string(),
                 Style::default().fg(palette.success),
             )));
         }
@@ -4197,10 +4139,12 @@ fn render_orphans_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
                 palette.pill_secondary_style(),
             ),
             Span::styled(
-                match lang {
-                    Language::En => format!("· {selected_count} sel · [a] High · [x] Clean "),
-                    Language::Vi => format!("· {selected_count} chọn · [a] Cao · [x] Dọn "),
-                },
+                tr_pick(
+                    lang,
+                    &format!("· {selected_count} sel · [a] High · [c] Clean "),
+                    &format!("· {selected_count} chọn · [a] Cao · [c] Dọn "),
+                )
+                .to_string(),
                 palette.muted_style(),
             ),
         ]));
@@ -4219,6 +4163,7 @@ fn render_orphans_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
             .split(inner);
         let filter_specs: Vec<FilterPillSpec> = [
             OrphanConfidenceFilter::All,
+            OrphanConfidenceFilter::Definite,
             OrphanConfidenceFilter::High,
             OrphanConfidenceFilter::Medium,
             OrphanConfidenceFilter::Low,
@@ -4278,10 +4223,11 @@ fn render_orphans_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
         state.list_body_area = Rect::default();
         state.tools_orphans_table_state.select(None);
         frame.render_widget(
-            Paragraph::new(match lang {
-                Language::En => "No orphaned app data found. Press [r] to re-scan.",
-                Language::Vi => "Không thấy dữ liệu ứng dụng mồ côi. Nhấn [r] để quét lại.",
-            })
+            Paragraph::new(tr_pick(
+                lang,
+                "No orphaned app data found. Press [r] to re-scan.",
+                "Không thấy dữ liệu ứng dụng mồ côi. Nhấn [r] để quét lại.",
+            ))
             .style(palette.muted_style())
             .wrap(Wrap { trim: false }),
             content_area,
@@ -4300,6 +4246,12 @@ fn render_orphans_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
                 g.unchecked
             };
             let (conf_lbl, conf_style) = match entry.confidence {
+                RemnantConfidence::Definite => (
+                    tr(lang, "uninstaller.bcu_definite"),
+                    Style::default()
+                        .fg(palette.success)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 RemnantConfidence::High => (
                     tr(lang, "tools.confidence_high"),
                     Style::default()
@@ -4331,14 +4283,25 @@ fn render_orphans_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
         content_area.height.saturating_sub(1),
     );
     let selected_idx = clamp_index(state.orphan_selected, row_count);
-    let mut table_state = std::mem::take(&mut state.tools_orphans_table_state);
-    table_state.select(Some(selected_idx));
-    let (hdr_conf, hdr_kind, hdr_size) = match lang {
-        Language::En => ("Conf", "Kind", "Size"),
-        Language::Vi => ("Độ tin cậy", "Loại", "Dung lượng"),
-    };
+    let (start, end) = compute_viewport_window(
+        Some(selected_idx),
+        state.tools_orphans_table_state.offset(),
+        state.list_body_area.height as usize,
+        row_count,
+    );
+    let windowed_rows: Vec<Row<'_>> = table_rows
+        .into_iter()
+        .skip(start)
+        .take(end.saturating_sub(start))
+        .collect();
+    let materialized_count = windowed_rows.len();
+    let (hdr_conf, hdr_kind, hdr_size) = (
+        tr_pick(lang, "Conf", "Độ tin cậy"),
+        tr_pick(lang, "Kind", "Loại"),
+        tr_pick(lang, "Size", "Dung lượng"),
+    );
     let table = Table::new(
-        table_rows,
+        windowed_rows,
         [
             Constraint::Length(3),
             Constraint::Length(8),
@@ -4359,8 +4322,15 @@ fn render_orphans_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
     )
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");
-    frame.render_stateful_widget(table, content_area, &mut table_state);
-    state.tools_orphans_table_state = table_state;
+    render_windowed_table(
+        frame,
+        content_area,
+        table,
+        materialized_count,
+        start,
+        Some(selected_idx),
+        &mut state.tools_orphans_table_state,
+    );
 }
 
 fn render_orphans_inspector(
@@ -4413,47 +4383,37 @@ fn render_orphans_inspector(
         )));
         lines.push(Line::from(format!(
             "{}: {}",
-            match lang {
-                Language::En => "Path",
-                Language::Vi => "Đường dẫn",
-            },
+            tr_pick(lang, "Path", "Đường dẫn"),
             entry.path.display()
         )));
         lines.push(Line::from(format!(
             "{}: {} · {}: {}",
-            match lang {
-                Language::En => "Kind",
-                Language::Vi => "Loại",
-            },
+            tr_pick(lang, "Kind", "Loại"),
             format_remnant_kind_label(entry.kind, lang),
-            match lang {
-                Language::En => "Size",
-                Language::Vi => "Dung lượng",
-            },
+            tr_pick(lang, "Size", "Dung lượng"),
             format_bytes(entry.size_bytes)
         )));
         lines.push(Line::from(format!(
             "{}: {}",
-            match lang {
-                Language::En => "Reason",
-                Language::Vi => "Lý do",
-            },
+            tr_pick(lang, "Reason", "Lý do"),
             entry.reason
         )));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            match lang {
-                Language::En => "[Space] Toggle · [a] Select High · [Enter]/[x] Clean Selected",
-                Language::Vi => "[Space] Chọn · [a] Chọn độ tin cậy cao · [Enter]/[x] Dọn",
-            },
+            tr_pick(
+                lang,
+                "[Space] Toggle · [a] Select High · [Enter]/[c] Clean Selected",
+                "[Space] Chọn · [a] Chọn độ tin cậy cao · [Enter]/[c] Dọn",
+            ),
             Style::default().fg(palette.info),
         )));
     } else {
         lines.push(Line::from(Span::styled(
-            match lang {
-                Language::En => "Select an orphaned folder or preference file to inspect.",
-                Language::Vi => "Chọn thư mục hoặc tệp mồ côi để xem chi tiết.",
-            },
+            tr_pick(
+                lang,
+                "Select an orphaned folder or preference file to inspect.",
+                "Chọn thư mục hoặc tệp mồ côi để xem chi tiết.",
+            ),
             palette.muted_style(),
         )));
     }
@@ -4545,10 +4505,11 @@ fn render_extensions_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSt
         state.list_body_area = Rect::default();
         state.tools_extensions_table_state.select(None);
         frame.render_widget(
-            Paragraph::new(match lang {
-                Language::En => "No browser extensions found. Press [r] to scan browsers.",
-                Language::Vi => "Không tìm thấy tiện ích trình duyệt. Nhấn [r] để quét lại.",
-            })
+            Paragraph::new(tr_pick(
+                lang,
+                "No browser extensions found. Press [r] to scan browsers.",
+                "Không tìm thấy tiện ích trình duyệt. Nhấn [r] để quét lại.",
+            ))
             .style(palette.muted_style())
             .wrap(Wrap { trim: false }),
             content_area,
@@ -4593,14 +4554,26 @@ fn render_extensions_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSt
         content_area.height.saturating_sub(1),
     );
     let selected_idx = clamp_index(state.extension_selected, row_count);
-    let mut table_state = std::mem::take(&mut state.tools_extensions_table_state);
-    table_state.select(Some(selected_idx));
-    let (hdr_browser, hdr_name, hdr_size, hdr_risk) = match lang {
-        Language::En => ("Browser", "Extension", "Size", "Risk"),
-        Language::Vi => ("Trình duyệt", "Tiện ích", "Dung lượng", "Rủi ro"),
-    };
+    let (start, end) = compute_viewport_window(
+        Some(selected_idx),
+        state.tools_extensions_table_state.offset(),
+        state.list_body_area.height as usize,
+        row_count,
+    );
+    let windowed_rows: Vec<Row<'_>> = table_rows
+        .into_iter()
+        .skip(start)
+        .take(end.saturating_sub(start))
+        .collect();
+    let materialized_count = windowed_rows.len();
+    let (hdr_browser, hdr_name, hdr_size, hdr_risk) = (
+        tr_pick(lang, "Browser", "Trình duyệt"),
+        tr_pick(lang, "Extension", "Tiện ích"),
+        tr_pick(lang, "Size", "Dung lượng"),
+        tr_pick(lang, "Risk", "Rủi ro"),
+    );
     let table = Table::new(
-        table_rows,
+        windowed_rows,
         [
             Constraint::Length(10),
             Constraint::Min(14),
@@ -4623,8 +4596,15 @@ fn render_extensions_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSt
     )
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");
-    frame.render_stateful_widget(table, content_area, &mut table_state);
-    state.tools_extensions_table_state = table_state;
+    render_windowed_table(
+        frame,
+        content_area,
+        table,
+        materialized_count,
+        start,
+        Some(selected_idx),
+        &mut state.tools_extensions_table_state,
+    );
 }
 
 fn render_extensions_inspector(
@@ -4700,10 +4680,12 @@ fn render_extensions_inspector(
             lines.push(Line::from(""));
         }
         lines.push(Line::from(Span::styled(
-            match lang {
-                Language::En => format!("Permissions ({}):", ext.permissions.len()),
-                Language::Vi => format!("Quyền API ({}):", ext.permissions.len()),
-            },
+            tr_pick(
+                lang,
+                &format!("Permissions ({}):", ext.permissions.len()),
+                &format!("Quyền API ({}):", ext.permissions.len()),
+            )
+            .to_string(),
             palette.title_style(),
         )));
         for perm in ext.permissions.iter().take(12) {
@@ -4711,10 +4693,12 @@ fn render_extensions_inspector(
         }
         if !ext.host_permissions.is_empty() {
             lines.push(Line::from(Span::styled(
-                match lang {
-                    Language::En => format!("Host Origins ({}):", ext.host_permissions.len()),
-                    Language::Vi => format!("Tên miền truy cập ({}):", ext.host_permissions.len()),
-                },
+                tr_pick(
+                    lang,
+                    &format!("Host Origins ({}):", ext.host_permissions.len()),
+                    &format!("Tên miền truy cập ({}):", ext.host_permissions.len()),
+                )
+                .to_string(),
                 palette.title_style(),
             )));
             for host in ext.host_permissions.iter().take(10) {
@@ -4723,10 +4707,11 @@ fn render_extensions_inspector(
         }
     } else {
         lines.push(Line::from(Span::styled(
-            match lang {
-                Language::En => "Select an extension to inspect its permissions and host origins.",
-                Language::Vi => "Chọn tiện ích để kiểm tra quyền và tên miền truy cập.",
-            },
+            tr_pick(
+                lang,
+                "Select an extension to inspect its permissions and host origins.",
+                "Chọn tiện ích để kiểm tra quyền và tên miền truy cập.",
+            ),
             palette.muted_style(),
         )));
     }
@@ -4771,16 +4756,18 @@ fn render_permissions_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
         .border_style(border_style)
         .style(palette.base_style())
         .title(Line::from(Span::styled(
-            match lang {
-                Language::En => format!(
+            tr_pick(
+                lang,
+                &format!(
                     " System Permissions ({}) · [r] Probe · [g] Grant ",
                     entries.len()
                 ),
-                Language::Vi => format!(
+                &format!(
                     " Quyền hệ thống ({}) · [r] Kiểm tra · [g] Cấp quyền ",
                     entries.len()
                 ),
-            },
+            )
+            .to_string(),
             palette.title_style(),
         )));
     let inner = block.inner(area);
@@ -4796,8 +4783,16 @@ fn render_permissions_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
     }
 
     state.list_body_area = inner;
-    let items: Vec<ListItem<'_>> = entries
-        .iter()
+    let total_entries = entries.len();
+    let sel = clamp_index(state.permissions_selected, total_entries);
+    let (start, end) = compute_viewport_window(
+        Some(sel),
+        state.tools_permissions_list_state.offset(),
+        inner.height as usize,
+        total_entries,
+    );
+    let items: Vec<ListItem<'_>> = (start..end)
+        .filter_map(|i| entries.get(i))
         .map(|entry| {
             let status_style = match entry.status {
                 PermissionStatus::Granted => Style::default()
@@ -4821,14 +4816,16 @@ fn render_permissions_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
             ]))
         })
         .collect();
-    let sel = clamp_index(state.permissions_selected, items.len());
-    let mut list_state = std::mem::take(&mut state.tools_permissions_list_state);
-    list_state.select(Some(sel));
-    let list = List::new(items)
-        .highlight_style(palette.highlight_style())
-        .highlight_symbol("▶ ");
-    frame.render_stateful_widget(list, inner, &mut list_state);
-    state.tools_permissions_list_state = list_state;
+    render_windowed_list(
+        frame,
+        inner,
+        items,
+        start,
+        Some(sel),
+        &mut state.tools_permissions_list_state,
+        palette.highlight_style(),
+        "▶ ",
+    );
 }
 
 fn render_permissions_inspector(
@@ -4850,10 +4847,7 @@ fn render_permissions_inspector(
         .border_style(border_style)
         .style(palette.base_style())
         .title(Line::from(Span::styled(
-            match lang {
-                Language::En => " Permission Inspector ",
-                Language::Vi => " Chi tiết quyền ",
-            },
+            tr_pick(lang, " Permission Inspector ", " Chi tiết quyền "),
             palette.title_style(),
         )));
     let inner = block.inner(area);
@@ -4929,10 +4923,11 @@ fn render_permissions_inspector(
         }
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            match lang {
-                Language::En => "[g] Grant / Open Settings · [r] Re-probe Status",
-                Language::Vi => "[g] Cấp quyền / Mở Cài đặt · [r] Kiểm tra lại",
-            },
+            tr_pick(
+                lang,
+                "[g] Grant / Open Settings · [r] Re-probe Status",
+                "[g] Cấp quyền / Mở Cài đặt · [r] Kiểm tra lại",
+            ),
             Style::default().fg(palette.success),
         )));
     }
@@ -4964,5 +4959,320 @@ fn semver_diff_badge(
         Some(("Patch", palette.success))
     } else {
         None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_setting_item_by_id(
+    state: &AppState,
+    id: usize,
+    key_w: usize,
+    palette: &crate::theme::ThemePalette,
+    as_badge_lbl: &'static str,
+    as_badge_style: Style,
+    as_mode: &str,
+    as_backend: &'static str,
+    as_location: Option<&str>,
+) -> ListItem<'static> {
+    let lang = state.language;
+    let on_off = |b: bool| -> String {
+        if b {
+            tr(lang, "tools.on").to_string()
+        } else {
+            tr(lang, "tools.off").to_string()
+        }
+    };
+    let simple_row = |k: &str, v: String| -> ListItem<'static> {
+        ListItem::new(Line::from(vec![
+            Span::styled(format!("  {k:<key_w$}: "), palette.muted_style()),
+            Span::styled(
+                v,
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]))
+    };
+    match id {
+        0 => simple_row(
+            tr(lang, "tools.theme"),
+            theme_name(state.theme_kind).to_string(),
+        ),
+        1 => simple_row(tr(lang, "tools.lang"), language_name(lang).to_string()),
+        2 => simple_row(
+            tr(lang, "tools.idle_days"),
+            format!("{} {}", state.config.idle_days, tr(lang, "tools.days_unit")),
+        ),
+        3 => simple_row(
+            tr(lang, "tools.icon_set"),
+            icon_set_name(state.icon_set).to_string(),
+        ),
+        4 => simple_row(
+            tr(lang, "tools.default_profile"),
+            format_profile_label(state.config.default_profile, lang).to_string(),
+        ),
+        5 => simple_row(
+            tr(lang, "tools.runaway_cpu"),
+            format!("{:.0}%", state.config.runaway_cpu_percent),
+        ),
+        6 => simple_row(
+            tr(lang, "tools.runaway_ram"),
+            format!("{} MiB", state.config.runaway_rss_mb),
+        ),
+        7 => simple_row(
+            tr(lang, "tools.radar_interval"),
+            format!(
+                "{} {}",
+                state.config.radar_interval_minutes,
+                tr(lang, "tools.min_unit")
+            ),
+        ),
+        8 => {
+            let mut autostart_spans = vec![
+                Span::styled(
+                    format!("  {:<key_w$}: ", tr(lang, "tools.start_with_system")),
+                    palette.muted_style(),
+                ),
+                Span::styled(format!(" {as_badge_lbl} "), as_badge_style),
+                Span::styled(
+                    format!("  {as_mode} · {as_backend}"),
+                    Style::default()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ];
+            if let Some(loc) = as_location {
+                autostart_spans.push(Span::styled(format!(" — {loc}"), palette.muted_style()));
+            }
+            ListItem::new(Line::from(autostart_spans))
+        }
+        9 => simple_row(
+            tr(lang, "tools.daemon_auto_start"),
+            on_off(state.config.daemon_auto_start),
+        ),
+        10 => simple_row(
+            tr(lang, "tools.daemon_idle_timeout"),
+            if state.config.daemon_idle_timeout_secs == 0 {
+                tr(lang, "tools.daemon_timeout_persistent").to_string()
+            } else {
+                format!("{}s", state.config.daemon_idle_timeout_secs)
+            },
+        ),
+        11 => simple_row(
+            tr(lang, "tools.excludes"),
+            if state.config.excludes.is_empty() {
+                tr(lang, "tools.none_config").to_string()
+            } else {
+                format!("{} (config.toml)", state.config.excludes.join(", "))
+            },
+        ),
+        12 => simple_row(
+            tr(lang, "tools.whitelist"),
+            if state.config.whitelist_domains.is_empty() {
+                tr(lang, "tools.none_config").to_string()
+            } else {
+                format!(
+                    "{} (config.toml)",
+                    state.config.whitelist_domains.join(", ")
+                )
+            },
+        ),
+        13 => simple_row(
+            tr_pick(lang, "Auto-Start Mode", "Chế độ tự khởi động"),
+            as_mode.to_string(),
+        ),
+        14 => simple_row(
+            tr_pick(lang, "Recovery Vault", "Kho khôi phục (Vault)"),
+            on_off(state.config.vault_config.enabled),
+        ),
+        15 => simple_row(
+            tr_pick(lang, "Vault Max Capacity", "Giới hạn dung lượng Kho"),
+            format!(
+                "{} MiB",
+                state.config.vault_config.max_total_bytes / (1024 * 1024)
+            ),
+        ),
+        16 => simple_row(
+            tr_pick(lang, "Vault Retention", "Thời gian giữ Kho"),
+            format!("{}d", state.config.vault_config.retention_days),
+        ),
+        17 => simple_row(
+            tr_pick(lang, "Smart Care Schedule", "Lịch Smart Care"),
+            on_off(state.config.smart_care_schedule.enabled),
+        ),
+        18 => simple_row(
+            tr_pick(lang, "Smart Care Quiet Hours", "Giờ yên tĩnh Smart Care"),
+            match (
+                state.config.smart_care_schedule.quiet_hours_start,
+                state.config.smart_care_schedule.quiet_hours_end,
+            ) {
+                (Some(s), Some(e)) => format!("{s:02}:00–{e:02}:00"),
+                _ => tr_pick(lang, "Off", "Tắt").to_string(),
+            },
+        ),
+        19 => simple_row(
+            tr_pick(
+                lang,
+                "Low Disk Alert Free %",
+                "Cảnh báo ổ đĩa đầy (% trống)",
+            ),
+            if state.config.smart_care_schedule.low_disk_alert_free_percent == 0 {
+                tr(lang, "tools.off").to_string()
+            } else {
+                format!(
+                    "{}%",
+                    state.config.smart_care_schedule.low_disk_alert_free_percent
+                )
+            },
+        ),
+        20 => simple_row(
+            tr_pick(lang, "Defer Schedule On Battery", "Hoãn lịch khi dùng pin"),
+            on_off(state.config.smart_care_schedule.defer_on_battery),
+        ),
+        21 => simple_row(
+            tr_pick(lang, "Defer When Agents Active", "Hoãn khi Agent đang chạy"),
+            on_off(state.config.smart_care_schedule.defer_when_agents_active),
+        ),
+        22 => simple_row(
+            tr_pick(lang, "Upgrade Release Cooldown", "Chờ phát hành nâng cấp"),
+            format!("{}d", state.config.min_release_age_days),
+        ),
+        23 => simple_row(
+            tr_pick(lang, "Pre-Upgrade Snapshot Hook", "Snapshot trước nâng cấp"),
+            on_off(state.config.pre_upgrade_snapshot),
+        ),
+        24 => simple_row(
+            tr_pick(lang, "Packet Bandwidth Probe", "Đo băng thông theo gói tin"),
+            on_off(state.config.enable_packet_bandwidth_probe),
+        ),
+        25 => simple_row(
+            tr_pick(lang, "VirusTotal v3 API Key", "Khóa API VirusTotal v3"),
+            if state
+                .config
+                .virustotal_api_key
+                .as_deref()
+                .is_some_and(|k| !k.trim().is_empty())
+            {
+                tr_pick(lang, "Configured (masked)", "Đã cấu hình (được ẩn)").to_string()
+            } else {
+                tr_pick(lang, "Not set ([Enter] edit)", "Chưa đặt ([Enter] nhập)").to_string()
+            },
+        ),
+        26 => simple_row(
+            tr_pick(lang, "Edit Scan Excludes", "Sửa danh sách loại trừ quét"),
+            tr_pick(
+                lang,
+                &format!(
+                    "{} rule(s) ([Enter] + / CLEAR)",
+                    state.config.excludes.len()
+                ),
+                &format!(
+                    "{} quy tắc ([Enter] + / CLEAR)",
+                    state.config.excludes.len()
+                ),
+            )
+            .to_string(),
+        ),
+        27 => simple_row(
+            tr_pick(lang, "Edit Domain Allowlist", "Sửa tên miền được phép"),
+            tr_pick(
+                lang,
+                &format!(
+                    "{} domain(s) ([Enter] + / CLEAR)",
+                    state.config.whitelist_domains.len()
+                ),
+                &format!(
+                    "{} miền ([Enter] + / CLEAR)",
+                    state.config.whitelist_domains.len()
+                ),
+            )
+            .to_string(),
+        ),
+        28 => simple_row(
+            tr_pick(
+                lang,
+                "Embed Sentinel In Daemon",
+                "Nhúng Sentinel vào Daemon",
+            ),
+            on_off(state.config.daemon_embed_sentinel),
+        ),
+        29 => simple_row(
+            tr_pick(lang, "Minimize To Tray", "Thu nhỏ xuống khay"),
+            on_off(state.config.minimize_to_tray),
+        ),
+        30 => simple_row(
+            tr(lang, "rules.import_cleanerml"),
+            tr_pick(lang, "[Enter] Import .xml", "[Enter] Nhập tệp .xml").to_string(),
+        ),
+        31 => simple_row(
+            tr(lang, "rules.community_packs"),
+            tr_pick(lang, "[Enter] Install .toml", "[Enter] Cài gói .toml").to_string(),
+        ),
+        32 => simple_row(
+            tr_pick(lang, "Daemon Control & Jobs", "Điều khiển Daemon & Tác vụ"),
+            tr_pick(
+                lang,
+                &format!(
+                    "{} job(s) · [Enter] Refresh · [x] Cancel · [X] Stop",
+                    state.daemon_background_jobs.len()
+                ),
+                &format!(
+                    "{} tác vụ · [Enter] Làm mới · [x] Hủy · [X] Tắt",
+                    state.daemon_background_jobs.len()
+                ),
+            )
+            .to_string(),
+        ),
+        33 => simple_row(
+            tr(lang, "elevation.pref.label"),
+            state
+                .elevation_preference_label(state.config.elevation_preference)
+                .to_string(),
+        ),
+        34 => simple_row(
+            tr(lang, "elevation.session.label"),
+            if state.has_cached_session_elevation_password() {
+                format!(
+                    "{} ([Enter/K] {})",
+                    tr(lang, "elevation.session.active"),
+                    tr(lang, "elevation.session.lock_btn")
+                )
+            } else {
+                tr(lang, "elevation.session.inactive").to_string()
+            },
+        ),
+        35 => simple_row(
+            tr(lang, "settings.auto_check_updates"),
+            on_off(state.config.auto_check_updates),
+        ),
+        36 => simple_row(
+            tr(lang, "settings.skipped_update_version"),
+            state
+                .config
+                .skipped_update_version
+                .as_deref()
+                .map(|v| {
+                    format!(
+                        "v{v} ([Enter] {})",
+                        tr(lang, "settings.clear_skipped_version_btn")
+                    )
+                })
+                .unwrap_or_else(|| tr(lang, "tools.none_config").to_string()),
+        ),
+        37 => {
+            let status_txt = match &state.helper_status {
+                Some(st) if st.running => tr(lang, "helper.status_running"),
+                Some(st) if st.installed => tr(lang, "helper.status_installed"),
+                _ => tr(lang, "helper.status_not_installed"),
+            };
+            simple_row(
+                tr(lang, "helper.tab_label"),
+                format!(
+                    "{} · {status_txt}",
+                    on_off(state.config.helper_opt_in_enabled)
+                ),
+            )
+        }
+        _ => simple_row("?", String::new()),
     }
 }

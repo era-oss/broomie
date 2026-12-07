@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -ne 8 ]]; then
-  echo "Usage: $0 <tag> <target> <gui_bin> <cli_bin> <desktop_file> <svg_icon> <png_icon> <out_dir>" >&2
+if [[ $# -lt 8 || $# -gt 9 ]]; then
+  echo "Usage: $0 <tag> <target> <gui_bin> <cli_bin> <desktop_file> <svg_icon> <png_icon> <out_dir> [helper_bin]" >&2
   exit 2
 fi
 
@@ -14,6 +14,7 @@ DESKTOP_FILE="$5"
 SVG_ICON="$6"
 PNG_ICON="$7"
 OUT_DIR="$8"
+HELPER_BIN="${9:-${HELPER_BIN:-}}"
 
 for required_file in "$GUI_BIN" "$CLI_BIN" "$DESKTOP_FILE" "$SVG_ICON" "$PNG_ICON"; do
   if [[ ! -f "$required_file" ]]; then
@@ -21,6 +22,10 @@ for required_file in "$GUI_BIN" "$CLI_BIN" "$DESKTOP_FILE" "$SVG_ICON" "$PNG_ICO
     exit 1
   fi
 done
+if [[ -n "$HELPER_BIN" && ! -f "$HELPER_BIN" ]]; then
+  echo "error: helper binary not found: $HELPER_BIN" >&2
+  exit 1
+fi
 
 case "$TARGET" in
   x86_64-*)
@@ -60,6 +65,10 @@ mkdir -p \
 cp "$GUI_BIN" "$APPDIR/usr/bin/broomie-gui"
 cp "$CLI_BIN" "$APPDIR/usr/bin/broomie"
 chmod +x "$APPDIR/usr/bin/broomie-gui" "$APPDIR/usr/bin/broomie"
+if [[ -n "$HELPER_BIN" ]]; then
+  cp "$HELPER_BIN" "$APPDIR/usr/bin/broomie-helper"
+  chmod +x "$APPDIR/usr/bin/broomie-helper"
+fi
 
 cp "$DESKTOP_FILE" "$APPDIR/broomie.desktop"
 cp "$DESKTOP_FILE" "$APPDIR/usr/share/applications/broomie.desktop"

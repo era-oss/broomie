@@ -67,6 +67,9 @@ pub struct GuiWidgets {
     pub large_files_table: TableState,
     pub recovery_trash_table: TableState,
     pub audit_table: TableState,
+    pub disk_children_table: TableState,
+    pub disk_hook_label_edit: TextEdit,
+    pub disk_hook_template_edit: TextEdit,
     pub search_edit: TextEdit,
     pub apps_search_edit: TextEdit,
     pub orphan_search_edit: TextEdit,
@@ -105,6 +108,7 @@ pub struct GuiWidgets {
     pub disk_tree_model: TreeModel<DiskTreeNodeData>,
     pub recovery_tree_model: TreeModel<RecoveryTreeNodeData>,
     pub recovery_preview_pixels: Option<(u64, Pixels)>,
+    pub media_thumbnail_pixels: HashMap<PathBuf, Pixels>,
     pub app_icons: AppIconCache,
 
     // Sonner-style collapsible toast stack machine & measured toast heights
@@ -123,6 +127,9 @@ impl Default for GuiWidgets {
             large_files_table: TableState::new(),
             recovery_trash_table: TableState::new(),
             audit_table: TableState::new(),
+            disk_children_table: TableState::new(),
+            disk_hook_label_edit: TextEdit::default(),
+            disk_hook_template_edit: TextEdit::default(),
             search_edit: TextEdit::default(),
             apps_search_edit: TextEdit::default(),
             orphan_search_edit: TextEdit::default(),
@@ -157,6 +164,7 @@ impl Default for GuiWidgets {
             disk_tree_model: TreeModel::new().key("disk-tree-model"),
             recovery_tree_model: TreeModel::new().key("recovery-tree-model"),
             recovery_preview_pixels: None,
+            media_thumbnail_pixels: HashMap::new(),
             app_icons: AppIconCache::default(),
             toast_stack: ToastStack::default(),
             toast_heights: HashMap::new(),
@@ -175,6 +183,9 @@ impl Clone for GuiWidgets {
             large_files_table: TableState::new(),
             recovery_trash_table: TableState::new(),
             audit_table: TableState::new(),
+            disk_children_table: TableState::new(),
+            disk_hook_label_edit: TextEdit::default(),
+            disk_hook_template_edit: TextEdit::default(),
             search_edit: self.search_edit.clone(),
             apps_search_edit: self.apps_search_edit.clone(),
             orphan_search_edit: self.orphan_search_edit.clone(),
@@ -209,6 +220,7 @@ impl Clone for GuiWidgets {
             disk_tree_model: TreeModel::new().key("disk-tree-model"),
             recovery_tree_model: TreeModel::new().key("recovery-tree-model"),
             recovery_preview_pixels: self.recovery_preview_pixels.clone(),
+            media_thumbnail_pixels: self.media_thumbnail_pixels.clone(),
             app_icons: self.app_icons.clone(),
             toast_stack: self.toast_stack.clone(),
             toast_heights: self.toast_heights.clone(),
@@ -244,12 +256,46 @@ impl GuiWidgets {
         self.vt_api_key_edit.clear();
     }
 
-    /// Rebuilds [`Self::disk_tree_model`] from a [`DiskTreeNode`].
+    /// Rebuilds [`Self::disk_tree_model`] from a [`DiskTreeNode`] (capped for 60fps on 100k+ trees).
     pub fn sync_disk_tree(&mut self, root: &DiskTreeNode) {
         self.disk_tree_model.clear();
-        insert_disk_tree_node(&mut self.disk_tree_model, None, root, 0);
+        let mut remaining = 1_500usize;
+        insert_disk_tree_node(&mut self.disk_tree_model, None, root, 0, &mut remaining);
         let root_id = root.path.to_string_lossy().into_owned();
         self.disk_tree_model.set_expanded(&root_id, true);
+    }
+
+    /// Stores pre-decoded RGBA8 thumbnail pixels into [`Self::media_thumbnail_pixels`].
+    pub fn insert_media_thumbnail_rgba(
+        &mut self,
+        path: &std::path::Path,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    ) {
+        if width == 0 || height == 0 || rgba.is_empty() {
+            return;
+        }
+        if !self.media_thumbnail_pixels.contains_key(path)
+            && self.media_thumbnail_pixels.len() >= 256
+            && let Some(evict_key) = self.media_thumbnail_pixels.keys().next().cloned()
+        {
+            self.media_thumbnail_pixels.remove(&evict_key);
+        }
+        self.media_thumbnail_pixels
+            .insert(path.to_path_buf(), Pixels::from_rgba(width, height, rgba));
+    }
+
+    /// Decodes a PNG media thumbnail payload into cached [`rune::Pixels`] (bounded cap 256).
+    pub fn sync_media_thumbnail_pixels(&mut self, path: &std::path::Path, png_bytes: &[u8]) {
+        if png_bytes.is_empty() {
+            return;
+        }
+        if let Ok(img) = image::load_from_memory(png_bytes) {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            self.insert_media_thumbnail_rgba(path, w, h, rgba.into_raw());
+        }
     }
 
     /// Rebuilds [`Self::recovery_tree_model`] from a list of [`VirtualTreeNode`] roots.
@@ -282,7 +328,12 @@ fn insert_disk_tree_node(
     parent: Option<&str>,
     node: &DiskTreeNode,
     depth: usize,
+    remaining: &mut usize,
 ) {
+    if *remaining == 0 {
+        return;
+    }
+    *remaining -= 1;
     let id = node.path.to_string_lossy().into_owned();
     let data = DiskTreeNodeData {
         label: node.name.clone(),
@@ -291,12 +342,15 @@ fn insert_disk_tree_node(
         size_bytes: node.size_bytes,
         is_dir: !node.children.is_empty(),
     };
-    if node.children.is_empty() || depth >= 16 {
+    if node.children.is_empty() || depth >= 6 || *remaining == 0 {
         model.insert(parent, &id, data);
     } else {
         model.insert_branch(parent, &id, data);
-        for child in &node.children {
-            insert_disk_tree_node(model, Some(&id), child, depth + 1);
+        for child in node.children.iter().take(64) {
+            if *remaining == 0 {
+                break;
+            }
+            insert_disk_tree_node(model, Some(&id), child, depth + 1, remaining);
         }
     }
 }

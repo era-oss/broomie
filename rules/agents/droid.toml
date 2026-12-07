@@ -14,6 +14,14 @@ paths = [
   "~/.factory/tmp",
   "$XDG_CACHE_HOME/factory",
   "~/.cache/factory",
+  "~/Library/Caches/factory",
+  "~/Library/Logs/factory",
+  "~/Library/Application Support/factory/cache",
+  "~/Library/Application Support/factory/logs",
+  "%LOCALAPPDATA%/factory/cache",
+  "%LOCALAPPDATA%/factory/logs",
+  "%APPDATA%/factory/cache",
+  "%APPDATA%/factory/logs",
 ]
 risk = "Safe"
 notes = "Preserves ~/.factory/auth.json"

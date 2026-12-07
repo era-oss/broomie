@@ -78,6 +78,12 @@ jobs:
           fi
 
           version="${next_tag#v}"
+          cargo_version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')"
+          if python3 -c 'import sys; p=lambda v: tuple(int(x) for x in v.split("-")[0].split(".")[:3]); sys.exit(0 if p(sys.argv[1]) > p(sys.argv[2]) else 1)' "$cargo_version" "$version"; then
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "Cargo.toml version ${cargo_version} is ahead of computed ${version}; skipping auto-bump." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           echo "tag=${next_tag}" >> "$GITHUB_OUTPUT"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "should_release=true" >> "$GITHUB_OUTPUT"
@@ -130,10 +136,14 @@ jobs:
           cargo update --workspace
           git-cliff --tag "$NEXT_TAG" --output CHANGELOG.md
 
+          cargo run --locked -p broomie-cli -- manpage > packaging/man/broomie.1
+          python3 scripts/release/update_packaging_manifests.py --bump "$VERSION"
+          python3 scripts/release/update_packaging_manifests.py --check
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add Cargo.toml Cargo.lock CHANGELOG.md
+          git add Cargo.toml Cargo.lock CHANGELOG.md packaging/
           if git diff --cached --quiet; then
             echo "should_release=false" >> "$GITHUB_OUTPUT"
             echo "No release diff to commit for ${NEXT_TAG}." >> "$GITHUB_STEP_SUMMARY"

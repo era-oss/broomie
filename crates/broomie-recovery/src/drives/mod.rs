@@ -144,6 +144,61 @@ pub fn detect_encryption_from_header(header: &[u8]) -> EncryptionStatus {
         return EncryptionStatus::BitLocker;
     }
 
+    // Apple APFS Container Superblock (`NXSB` at offset 32):
+    // Detect FileVault / APFS encryption via `nx_flags` (`NX_CRYPTO_SW = 0x4` at 0x4F0),
+    // non-zero `nx_keylocker` (`pr_block_count` at 0x518), or non-zero `nx_mkb_locker`
+    // (`pr_block_count` at 0x578).
+    if header.len() >= 0x520 && &header[32..36] == b"NXSB" {
+        const NX_CRYPTO_SW: u64 = 0x0000_0004;
+        let nx_flags = u64::from_le_bytes([
+            header[0x4F0],
+            header[0x4F1],
+            header[0x4F2],
+            header[0x4F3],
+            header[0x4F4],
+            header[0x4F5],
+            header[0x4F6],
+            header[0x4F7],
+        ]);
+        let keylocker_blocks = u64::from_le_bytes([
+            header[0x518],
+            header[0x519],
+            header[0x51A],
+            header[0x51B],
+            header[0x51C],
+            header[0x51D],
+            header[0x51E],
+            header[0x51F],
+        ]);
+        let mkb_locker_blocks = if header.len() >= 0x580 {
+            u64::from_le_bytes([
+                header[0x578],
+                header[0x579],
+                header[0x57A],
+                header[0x57B],
+                header[0x57C],
+                header[0x57D],
+                header[0x57E],
+                header[0x57F],
+            ])
+        } else {
+            0
+        };
+        if (nx_flags & NX_CRYPTO_SW) != 0 || keylocker_blocks > 0 || mkb_locker_blocks > 0 {
+            return EncryptionStatus::FileVault;
+        }
+    }
+
+    // Legacy Apple CoreStorage (FileVault 2) volume header:
+    // `version == 1` at 0x08..0x0A, `"CS"` magic at 0x58..0x5A (offset 88), without MBR 0x55AA.
+    if header.len() >= 512
+        && &header[88..90] == b"CS"
+        && u16::from_le_bytes([header[8], header[9]]) == 1
+        && (header[510] != 0x55 || header[511] != 0xAA)
+    {
+        return EncryptionStatus::FileVault;
+    }
+
     EncryptionStatus::Unencrypted
 }
 
@@ -214,7 +269,7 @@ pub fn detect_partition_scheme(buf: &[u8], sector_size: u32) -> PartitionScheme 
     PartitionScheme::Unknown
 }
 
-fn run_smart_command_bounded(
+pub(super) fn run_smart_command_bounded(
     program: &str,
     args: &[&str],
     timeout: Duration,

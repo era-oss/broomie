@@ -302,16 +302,94 @@ pub fn parse_systemd_analyze_critical_chain(raw: &str) -> Vec<String> {
     chain
 }
 
-fn extract_kern_boottime_sec(boottime_sysctl: &str) -> Option<u64> {
-    let idx = boottime_sysctl.find("sec")?;
-    let after = &boottime_sysctl[idx + 3..];
-    let after_eq = after.trim_start().strip_prefix('=')?;
-    let digits: String = after_eq
-        .trim_start()
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    digits.parse::<u64>().ok()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MacOsBootTime {
+    sec: u64,
+    usec: u64,
+}
+
+impl MacOsBootTime {
+    fn epoch_ms(self) -> u64 {
+        self.sec
+            .saturating_mul(1_000)
+            .saturating_add(self.usec / 1_000)
+    }
+}
+
+fn extract_kern_boottime(boottime_sysctl: &str) -> Option<MacOsBootTime> {
+    let trimmed = boottime_sysctl.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some(idx) = trimmed.find("sec") {
+        let after = &trimmed[idx + 3..];
+        let after_eq = after.trim_start().strip_prefix('=')?;
+        let sec_digits: String = after_eq
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let sec = sec_digits.parse::<u64>().ok()?;
+        let usec = trimmed
+            .find("usec")
+            .and_then(|u_idx| trimmed[u_idx + 4..].trim_start().strip_prefix('='))
+            .map(|rest| {
+                rest.trim_start()
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+            })
+            .and_then(|digits| digits.parse::<u64>().ok())
+            .unwrap_or(0)
+            .min(999_999);
+        return Some(MacOsBootTime { sec, usec });
+    }
+
+    // Handle plain numeric `<sec>` or `<sec>.<usec>` forms.
+    if let Some((sec_part, usec_part)) = trimmed.split_once('.')
+        && let Ok(sec) = sec_part.parse::<u64>()
+    {
+        let padded = format!("{usec_part:0<6}");
+        let usec = padded[..6].parse::<u64>().unwrap_or(0).min(999_999);
+        return Some(MacOsBootTime { sec, usec });
+    }
+
+    trimmed
+        .split_whitespace()
+        .next()
+        .and_then(|tok| tok.parse::<u64>().ok())
+        .map(|sec| MacOsBootTime { sec, usec: 0 })
+}
+
+fn parse_macos_syslog_timestamp_ms(line: &str) -> Option<u64> {
+    let token = line
+        .split_whitespace()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if token.len() < 19 {
+        return None;
+    }
+    // Common `log show --style syslog` prefix: `2026-12-03 10:00:05.123456+0000`
+    let first_tok = line.split_whitespace().next()?;
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(first_tok) {
+        return u64::try_from(dt.timestamp_millis()).ok();
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f%z",
+        "%Y-%m-%d %H:%M:%S%z",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+    ] {
+        if let Ok(dt) = chrono::DateTime::parse_from_str(&token, fmt) {
+            return u64::try_from(dt.timestamp_millis()).ok();
+        }
+        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(&token, fmt) {
+            return u64::try_from(ndt.and_utc().timestamp_millis()).ok();
+        }
+    }
+    None
 }
 
 fn find_duration_token_ms(text: &str) -> Option<u64> {
@@ -339,11 +417,18 @@ fn find_duration_token_ms(text: &str) -> Option<u64> {
 /// Parses macOS `sysctl -n kern.boottime` and launchd/kernel boot log lines into a [`BootProfileReport`].
 pub fn parse_macos_boot_profile(boottime_sysctl: &str, launchd_log: &str) -> BootProfileReport {
     let mut notes = Vec::new();
-    if let Some(sec) = extract_kern_boottime_sec(boottime_sysctl) {
-        notes.push(format!("kern.boottime sec={sec}"));
+    let boot_time = extract_kern_boottime(boottime_sysctl);
+    if let Some(bt) = boot_time {
+        if bt.usec > 0 {
+            notes.push(format!("kern.boottime sec={} usec={}", bt.sec, bt.usec));
+        } else {
+            notes.push(format!("kern.boottime sec={}", bt.sec));
+        }
     } else if !boottime_sysctl.trim().is_empty() {
         notes.push(format!("kern.boottime={}", boottime_sysctl.trim()));
     }
+
+    let boot_epoch_ms = boot_time.map(MacOsBootTime::epoch_ms);
 
     let mut firmware_ms: Option<u64> = None;
     let mut loader_ms: Option<u64> = None;
@@ -359,8 +444,31 @@ pub fn parse_macos_boot_profile(boottime_sysctl: &str, launchd_log: &str) -> Boo
         if trimmed.is_empty() {
             continue;
         }
+        let line_ts_ms = parse_macos_syslog_timestamp_ms(trimmed);
+        // Filter out stale log entries from prior boots before `kern.boottime`.
+        if let (Some(b_ms), Some(ts_ms)) = (boot_epoch_ms, line_ts_ms)
+            && ts_ms.saturating_add(2_000) < b_ms
+        {
+            continue;
+        }
+
         let lower = trimmed.to_ascii_lowercase();
-        let Some(dur_ms) = find_duration_token_ms(trimmed) else {
+        let dur_ms_opt = find_duration_token_ms(trimmed).or_else(|| {
+            let (b_ms, ts_ms) = (boot_epoch_ms?, line_ts_ms?);
+            let rel_ms = ts_ms.saturating_sub(b_ms);
+            if rel_ms > 0
+                && rel_ms <= 300_000
+                && (lower.contains("loginwindow")
+                    || lower.contains("graphical")
+                    || lower.contains("userspace")
+                    || lower.contains("launchd_init"))
+            {
+                Some(rel_ms)
+            } else {
+                None
+            }
+        });
+        let Some(dur_ms) = dur_ms_opt else {
             continue;
         };
 
@@ -383,7 +491,14 @@ pub fn parse_macos_boot_profile(boottime_sysctl: &str, launchd_log: &str) -> Boo
             // Treat remaining duration-bearing launchd entries as service milestones.
             let svc_name = trimmed
                 .split_whitespace()
-                .find(|t| t.contains('.') && !t.ends_with("s") && !t.ends_with("ms"))
+                .find(|t| {
+                    t.contains('.')
+                        && !t.contains(':')
+                        && !t.contains('+')
+                        && !t.ends_with("s")
+                        && !t.ends_with("ms")
+                        && t.chars().any(|c| c.is_ascii_alphabetic())
+                })
                 .map(|t| t.trim_matches(':').to_string())
                 .unwrap_or_else(|| trimmed.to_string());
             critical_chain.push(format!("{svc_name} +{dur_ms}ms"));
@@ -538,20 +653,47 @@ fn find_data_str<'a>(fields: &'a [(String, String)], keys: &[&str]) -> Option<&'
     None
 }
 
-/// Parses Windows Diagnostics-Performance Event Log XML (`EventID` 100 and 101..=109) into [`BootProfileReport`].
-pub fn parse_windows_boot_events_xml(raw: &str) -> BootProfileReport {
-    let mut phases = Vec::new();
-    let mut slowest_services = Vec::new();
-    let mut critical_chain = Vec::new();
-    let mut notes = Vec::new();
+struct ParsedWindowsBootEvent {
+    event_id: u32,
+    boot_session_id: Option<String>,
+    system_time_ms: Option<i64>,
+    fields: Vec<(String, String)>,
+}
 
-    let mut total_boot_ms = 0u64;
-    let mut kernel_ms: Option<u64> = None;
-    let mut userspace_ms: Option<u64> = None;
-    let mut parsed_event_100 = false;
+fn extract_xml_attr(block: &str, tag_prefix: &str, attr_name: &str) -> Option<String> {
+    let start = block.find(tag_prefix)?;
+    let after_tag = &block[start + tag_prefix.len()..];
+    let gt_pos = after_tag.find('>')?;
+    let tag_attrs = &after_tag[..gt_pos];
+    let needle = format!("{attr_name}=");
+    let attr_pos = tag_attrs.find(&needle)?;
+    let after_eq = &tag_attrs[attr_pos + needle.len()..];
+    let mut chars = after_eq.chars();
+    let quote = chars.next()?;
+    if quote != '\'' && quote != '"' {
+        return None;
+    }
+    let inner = chars.as_str();
+    let end_q = inner.find(quote)?;
+    let val = decode_xml_entities(inner[..end_q].trim());
+    (!val.is_empty()).then_some(val)
+}
+
+fn parse_xml_system_time_ms(block: &str) -> Option<i64> {
+    let raw = extract_xml_attr(block, "<TimeCreated", "SystemTime")?;
+    chrono::DateTime::parse_from_rfc3339(&raw)
+        .ok()
+        .map(|dt| dt.timestamp_millis())
+}
+
+/// Parses Windows Diagnostics-Performance Event Log XML (`EventID` 100 and 101..=109) into [`BootProfileReport`],
+/// filtering events to the latest boot's `BootSessionId` (or latest `EventID` 100 time window) so
+/// telemetry from prior boots is never mixed.
+pub fn parse_windows_boot_events_xml(raw: &str) -> BootProfileReport {
+    let mut events = Vec::new();
 
     let mut rest = raw;
-    while let Some(ev_start) = rest.find("<Event") {
+    while let Some(ev_start) = find_xml_event_start(rest) {
         let after_tag = &rest[ev_start..];
         let Some(ev_end_rel) = after_tag.find("</Event>") else {
             break;
@@ -565,17 +707,106 @@ pub fn parse_windows_boot_events_xml(raw: &str) -> BootProfileReport {
             continue;
         };
         let fields = extract_xml_data_fields(event_xml);
+        let boot_session_id =
+            find_data_str(&fields, &["SystemBootInstance", "BootSessionId", "BootId"])
+                .map(ToString::to_string)
+                .or_else(|| extract_xml_attr(event_xml, "<Correlation", "ActivityID"));
+        let system_time_ms = parse_xml_system_time_ms(event_xml);
+
+        events.push(ParsedWindowsBootEvent {
+            event_id,
+            boot_session_id,
+            system_time_ms,
+            fields,
+        });
+    }
+
+    // Select the latest EventID 100 (by SystemTime when present, else first-seen since `wevtutil /rd:true`
+    // emits newest first), or fall back to the newest 101..=109 event anchor.
+    let anchor_idx = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.event_id == 100)
+        .max_by(|(idx_a, a), (idx_b, b)| {
+            a.system_time_ms
+                .cmp(&b.system_time_ms)
+                .then_with(|| idx_b.cmp(idx_a))
+        })
+        .map(|(idx, _)| idx)
+        .or_else(|| {
+            events
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| (101..=109).contains(&e.event_id))
+                .max_by(|(idx_a, a), (idx_b, b)| {
+                    a.system_time_ms
+                        .cmp(&b.system_time_ms)
+                        .then_with(|| idx_b.cmp(idx_a))
+                })
+                .map(|(idx, _)| idx)
+        });
+
+    let target_session = anchor_idx.and_then(|i| events[i].boot_session_id.clone());
+    let target_time_ms = anchor_idx.and_then(|i| events[i].system_time_ms);
+
+    let mut phases = Vec::new();
+    let mut slowest_services = Vec::new();
+    let mut critical_chain = Vec::new();
+    let mut notes = Vec::new();
+
+    let mut total_boot_ms = 0u64;
+    let mut kernel_ms: Option<u64> = None;
+    let mut userspace_ms: Option<u64> = None;
+    let mut parsed_event_100 = false;
+    let mut filtered_other_boots = 0usize;
+
+    const BOOT_WINDOW_MS: i64 = 10 * 60 * 1_000;
+
+    for (idx, ev) in events.into_iter().enumerate() {
+        let same_boot = if let Some(ref target_sid) = target_session {
+            match ev.boot_session_id {
+                Some(ref sid) => sid == target_sid,
+                None => match (target_time_ms, ev.system_time_ms) {
+                    (Some(t0), Some(t1)) => (t0 - t1).abs() <= BOOT_WINDOW_MS,
+                    _ => false,
+                },
+            }
+        } else if let (Some(t0), Some(t1)) = (target_time_ms, ev.system_time_ms) {
+            (t0 - t1).abs() <= BOOT_WINDOW_MS
+        } else {
+            // Neither BootSessionId nor SystemTime present: accept up to the first EventID 100's cluster.
+            anchor_idx.is_none_or(|a_idx| ev.event_id != 100 || idx == a_idx)
+        };
+
+        if !same_boot {
+            filtered_other_boots += 1;
+            continue;
+        }
+
+        let event_id = ev.event_id;
+        let fields = ev.fields;
 
         if event_id == 100 && !parsed_event_100 {
             parsed_event_100 = true;
             let boot_time = find_data_u64(&fields, &["BootTime"]);
             let main_path = find_data_u64(&fields, &["MainPathBootTime"]);
             let post_boot = find_data_u64(&fields, &["BootPostBootTime"]);
-            let k_init = find_data_u64(&fields, &["BootKernelInitDuration"]);
-            let drv_init = find_data_u64(&fields, &["BootDriverInitDuration"]);
-            let smss_init = find_data_u64(&fields, &["BootSmssInitDuration"]);
-            let winlogon_init = find_data_u64(&fields, &["BootWinlogonInitDuration"]);
-            let explorer_init = find_data_u64(&fields, &["BootExplorerInitDuration"]);
+            let k_init = find_data_u64(&fields, &["BootKernelInitTime", "BootKernelInitDuration"]);
+            let drv_init =
+                find_data_u64(&fields, &["BootDriverInitTime", "BootDriverInitDuration"]);
+            let smss_init = find_data_u64(&fields, &["BootSmssInitTime", "BootSmssInitDuration"]);
+            let winlogon_init = find_data_u64(
+                &fields,
+                &[
+                    "BootCriticalServicesInitTime",
+                    "BootWinlogonInitTime",
+                    "BootWinlogonInitDuration",
+                ],
+            );
+            let explorer_init = find_data_u64(
+                &fields,
+                &["BootExplorerInitTime", "BootExplorerInitDuration"],
+            );
 
             kernel_ms = k_init;
             let mut cursor_ms = 0u64;
@@ -737,6 +968,12 @@ pub fn parse_windows_boot_events_xml(raw: &str) -> BootProfileReport {
             .cmp(&a.duration_ms)
             .then_with(|| a.name.cmp(&b.name))
     });
+
+    if filtered_other_boots > 0 {
+        notes.push(format!(
+            "Filtered {filtered_other_boots} event(s) from prior Windows boot sessions."
+        ));
+    }
 
     if !parsed_event_100 && slowest_services.is_empty() {
         notes.push(
@@ -923,4 +1160,165 @@ fn profile_windows_boot_time() -> BootProfileReport {
     };
 
     parse_windows_boot_events_xml(&raw)
+}
+
+fn find_xml_event_start(haystack: &str) -> Option<usize> {
+    let mut offset = 0usize;
+    while let Some(rel) = haystack[offset..].find("<Event") {
+        let pos = offset + rel;
+        let next = haystack[pos + 6..].chars().next();
+        if next.is_some_and(|c| c == '>' || c.is_ascii_whitespace()) {
+            return Some(pos);
+        }
+        offset = pos + 6;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_kern_boottime_parses_usec_and_filters_stale_prior_boot_logs() {
+        let bt = " { sec = 1764756000, usec = 420000 } ";
+        let logs = "\
+2025-12-02 10:00:01.000000+0000 launchd[1]: com.apple.old.service 9500ms
+2025-12-03 10:00:05.000000+0000 launchd[1]: kernel 1200ms
+2025-12-03 10:00:07.500000+0000 launchd[1]: com.apple.curr.service 310ms
+2025-12-03 10:00:10.420000+0000 launchd[1]: loginwindow ready
+";
+        let report = parse_macos_boot_profile(bt, logs);
+        assert_eq!(report.kernel_ms, Some(1200));
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("sec=1764756000 usec=420000"))
+        );
+        assert_eq!(report.slowest_services.len(), 1);
+        assert_eq!(report.slowest_services[0].name, "com.apple.curr.service");
+        assert!(
+            report
+                .phases
+                .iter()
+                .any(|p| p.kind == BootPhaseKind::Graphical && p.duration_ms == 10_000),
+            "expected graphical phase derived from stabilized kern.boottime + syslog ts, got {:?}",
+            report.phases
+        );
+    }
+
+    #[test]
+    fn windows_boot_events_filter_by_latest_boot_session_id() {
+        let xml = r#"
+<Events>
+  <Event>
+    <System>
+      <EventID>100</EventID>
+      <TimeCreated SystemTime="2026-12-06T09:00:10.000Z"/>
+    </System>
+    <EventData>
+      <Data Name="BootSessionId">42</Data>
+      <Data Name="BootTime">14500</Data>
+      <Data Name="MainPathBootTime">9500</Data>
+      <Data Name="BootPostBootTime">5000</Data>
+      <Data Name="BootKernelInitDuration">1800</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System>
+      <EventID>101</EventID>
+      <TimeCreated SystemTime="2026-12-06T09:00:12.000Z"/>
+    </System>
+    <EventData>
+      <Data Name="BootSessionId">42</Data>
+      <Data Name="FriendlyName">CurrentBootDriver</Data>
+      <Data Name="TotalTime">650</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System>
+      <EventID>100</EventID>
+      <TimeCreated SystemTime="2026-12-05T08:00:10.000Z"/>
+    </System>
+    <EventData>
+      <Data Name="BootSessionId">41</Data>
+      <Data Name="BootTime">99000</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System>
+      <EventID>102</EventID>
+      <TimeCreated SystemTime="2026-12-05T08:00:15.000Z"/>
+    </System>
+    <EventData>
+      <Data Name="BootSessionId">41</Data>
+      <Data Name="FriendlyName">StalePrevBootService</Data>
+      <Data Name="TotalTime">12000</Data>
+    </EventData>
+  </Event>
+</Events>
+"#;
+        let report = parse_windows_boot_events_xml(xml);
+        assert_eq!(report.total_boot_ms, 14_500);
+        assert_eq!(report.kernel_ms, Some(1_800));
+        assert_eq!(report.slowest_services.len(), 1);
+        assert_eq!(report.slowest_services[0].name, "CurrentBootDriver");
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("Filtered 2 event(s)"))
+        );
+    }
+
+    #[test]
+    fn mon12_parses_real_windows_eventid_100_time_fields_and_exact_event_tags() {
+        let xml = r#"<EventRecordList>
+  <Events>
+    <EventData><Data Name="Noise">1</Data></EventData>
+    <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+      <System><EventID>100</EventID><TimeCreated SystemTime="2026-12-06T09:00:10.000Z"/></System>
+      <EventData>
+        <Data Name="SystemBootInstance">99</Data>
+        <Data Name="BootTime">11200</Data>
+        <Data Name="MainPathBootTime">7200</Data>
+        <Data Name="BootPostBootTime">4000</Data>
+        <Data Name="BootKernelInitTime">1400</Data>
+        <Data Name="BootDriverInitTime">1900</Data>
+        <Data Name="BootSmssInitTime">850</Data>
+        <Data Name="BootCriticalServicesInitTime">1300</Data>
+        <Data Name="BootExplorerInitTime">1750</Data>
+      </EventData>
+    </Event>
+  </Events>
+</EventRecordList>"#;
+        let report = parse_windows_boot_events_xml(xml);
+        assert_eq!(report.total_boot_ms, 11_200);
+        assert_eq!(report.kernel_ms, Some(1_400));
+        assert!(
+            report
+                .phases
+                .iter()
+                .any(|p| p.name == "kernel-init" && p.duration_ms == 1400)
+        );
+        assert!(
+            report
+                .phases
+                .iter()
+                .any(|p| p.name == "driver-init" && p.duration_ms == 1900)
+        );
+        assert!(
+            report
+                .phases
+                .iter()
+                .any(|p| p.name == "smss-init" && p.duration_ms == 850)
+        );
+        assert!(
+            report
+                .phases
+                .iter()
+                .any(|p| p.name == "explorer-init" && p.duration_ms == 1750)
+        );
+    }
 }

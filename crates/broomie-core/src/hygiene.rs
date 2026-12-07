@@ -1022,21 +1022,52 @@ fn item_idle_days(item: &CleanItem) -> Option<u64> {
 }
 
 fn artifact_age_days(path: &Path, now: std::time::SystemTime) -> Option<u64> {
+    const MAX_DEPTH: usize = 4;
+    const MAX_ENTRIES: usize = 256;
+
     let root_meta = std::fs::symlink_metadata(path).ok()?;
     let mut latest = root_meta.modified().ok()?;
-    if root_meta.is_dir()
-        && let Ok(entries) = std::fs::read_dir(path)
-    {
-        for entry in entries.flatten().take(64) {
-            if let Ok(meta) = std::fs::symlink_metadata(entry.path())
-                && meta.is_file()
-                && let Ok(mtime) = meta.modified()
+    if !root_meta.is_dir() {
+        return now
+            .duration_since(latest)
+            .ok()
+            .map(|d| d.as_secs() / 86_400);
+    }
+
+    // Bounded BFS without following symlinks so nested build outputs (e.g. `.zig-cache/o/*`,
+    // `.turbo/cache/*`, `.nx/cache/*`, `.moon/cache/*`) update activity age accurately.
+    let mut queue = std::collections::VecDeque::from([(path.to_path_buf(), 0usize)]);
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = queue.pop_front() {
+        if depth >= MAX_DEPTH || visited >= MAX_ENTRIES {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if visited >= MAX_ENTRIES {
+                break;
+            }
+            visited += 1;
+            let entry_path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if let Ok(mtime) = meta.modified()
                 && mtime > latest
             {
                 latest = mtime;
             }
+            if meta.is_dir() && depth + 1 < MAX_DEPTH {
+                queue.push_back((entry_path, depth + 1));
+            }
         }
     }
+
     now.duration_since(latest)
         .ok()
         .map(|d| d.as_secs() / 86_400)

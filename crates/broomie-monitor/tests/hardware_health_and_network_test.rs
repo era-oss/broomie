@@ -2,12 +2,14 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use broomie_monitor::{
-    BatteryHealth, DiskSmartHealth, DiskStats, HardwareHealthSnapshot, HealthGrade,
-    ProcSocketEntry, ProcessSocketSummary, ResourceSnapshot, SocketProtocol, SocketState,
-    TopProcessEntry, compute_health_score, compute_health_score_with_hardware,
-    parse_linux_battery_values, parse_lsof_network_output, parse_macos_ioreg_battery,
-    parse_nvme_smart_json, parse_proc_net_table, parse_smartctl_json, parse_windows_netstat_ano,
-    sample_hardware_health, sample_process_network_connections,
+    BatteryHealth, BluetoothBatteryDevice, DiskSmartHealth, DiskStats, EnergyImpactTier,
+    HardwareHealthSnapshot, HealthGrade, ProcSocketEntry, ProcessEnergyInput, ProcessSocketSummary,
+    ResourceSnapshot, SocketProtocol, SocketState, TopProcessEntry, compute_health_score,
+    compute_health_score_with_hardware, compute_process_energy_impacts, parse_linux_battery_values,
+    parse_linux_upower_bluetooth_batteries, parse_lsof_network_output,
+    parse_macos_bluetooth_batteries_json, parse_macos_ioreg_battery, parse_nvme_smart_json,
+    parse_proc_net_table, parse_smartctl_json, parse_windows_bluetooth_batteries_json,
+    parse_windows_netstat_ano, sample_hardware_health, sample_process_network_connections,
 };
 use broomie_platform::{
     MockProcessBackend, PlatformError, ProcessInfo, ProcessInspector, SysProcessBackend,
@@ -46,7 +48,9 @@ fn base_healthy_snapshot() -> ResourceSnapshot {
             cpu_percent: 5.0,
             mem_bytes: 128 * 1024 * 1024,
             disk_write_bytes_per_sec: 512.0,
+            energy_impact_score: None,
         }],
+        process_energy: Vec::new(),
         cpu_temp_celsius: Some(48.0),
         gpu_temp_celsius: Some(42.0),
         gpu_usage_percent: Some(3.0),
@@ -255,6 +259,7 @@ fn compute_health_score_with_hardware_enforces_smart_caps_and_warnings() {
             healthy: Some(false),
             detail: "SMART FAILED".to_string(),
         }],
+        bluetooth_batteries: Vec::new(),
     };
     let res_fail = compute_health_score_with_hardware(&snap, 0, Some(&failing_hw));
     assert!(
@@ -285,6 +290,7 @@ fn compute_health_score_with_hardware_enforces_smart_caps_and_warnings() {
             healthy: Some(true),
             detail: "95% wear".to_string(),
         }],
+        bluetooth_batteries: Vec::new(),
     };
     let res_95 = compute_health_score_with_hardware(&snap, 0, Some(&worn_out_hw));
     assert!(
@@ -315,6 +321,7 @@ fn compute_health_score_with_hardware_enforces_smart_caps_and_warnings() {
             healthy: Some(true),
             detail: "82% wear".to_string(),
         }],
+        bluetooth_batteries: Vec::new(),
     };
     let res_82 = compute_health_score_with_hardware(&snap, 0, Some(&elevated_wear_hw));
     assert_eq!(res_82.score, baseline.score);
@@ -338,6 +345,7 @@ fn compute_health_score_with_hardware_enforces_smart_caps_and_warnings() {
             detail: "60%, health 72.5%".to_string(),
         }),
         smart_disks: Vec::new(),
+        bluetooth_batteries: Vec::new(),
     };
     let res_bat = compute_health_score_with_hardware(&snap, 0, Some(&degraded_bat_hw));
     assert!(
@@ -360,6 +368,7 @@ fn compute_health_score_with_hardware_enforces_smart_caps_and_warnings() {
             detail: "80%, health 75.0%".to_string(),
         }),
         smart_disks: Vec::new(),
+        bluetooth_batteries: Vec::new(),
     };
     let res_bat_ok = compute_health_score_with_hardware(&snap, 0, Some(&ok_bat_hw));
     assert!(res_bat_ok.warnings.is_empty());
@@ -579,4 +588,49 @@ fn sample_process_network_connections_handles_live_and_failing_inspectors() {
         panic!("expected ProcessSocketSummary deserialization to succeed");
     };
     assert_eq!(decoded, sample);
+}
+
+#[test]
+fn bluetooth_batteries_and_process_energy_impact_integration() {
+    let bt_win = parse_windows_bluetooth_batteries_json(
+        r#"{"Name":"MX Keys","Address":"11:22:33:44:55:66","Class":"Bluetooth","BatteryPercent":78,"Charging":false}"#,
+    );
+    assert_eq!(bt_win.len(), 1);
+    let dev: &BluetoothBatteryDevice = &bt_win[0];
+    assert_eq!(dev.kind, "keyboard");
+    assert_eq!(dev.battery_percent, Some(78));
+
+    let bt_mac = parse_macos_bluetooth_batteries_json(
+        r#"{"SPBluetoothDataType":[{"device_connected":[{"AirPods":{"device_batteryLevelMain":"92%"}}]}]}"#,
+    );
+    assert_eq!(bt_mac.len(), 1);
+    assert_eq!(bt_mac[0].battery_percent, Some(92));
+
+    assert!(parse_linux_upower_bluetooth_batteries("").is_empty());
+
+    let energy = compute_process_energy_impacts(
+        &[
+            ProcessEnergyInput {
+                pid: 1,
+                name: "low".to_string(),
+                cpu_percent: 1.0,
+                wakeups_per_sec: 5.0,
+                disk_io_bytes_per_sec: 0.0,
+                gpu_busy_percent: None,
+            },
+            ProcessEnergyInput {
+                pid: 2,
+                name: "heavy".to_string(),
+                cpu_percent: 70.0,
+                wakeups_per_sec: 200.0,
+                disk_io_bytes_per_sec: 4.0 * 1024.0 * 1024.0,
+                gpu_busy_percent: Some(30.0),
+            },
+        ],
+        5,
+    );
+    assert_eq!(energy.len(), 2);
+    assert_eq!(energy[0].pid, 2);
+    assert_eq!(energy[0].impact_tier, EnergyImpactTier::VeryHigh);
+    assert_eq!(energy[1].impact_tier, EnergyImpactTier::Low);
 }

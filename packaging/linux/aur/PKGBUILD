@@ -1,0 +1,72 @@
+# Maintainer: Broomie Contributors <maintainers@era-oss.dev>
+pkgbase=broomie
+pkgname=('broomie' 'broomie-gui')
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Cross-platform system/dev cleaner, resource monitor, agent reaper, and read-only recovery suite"
+arch=('x86_64' 'aarch64')
+url="https://github.com/era-oss/broomie"
+license=('GPL-3.0-only')
+makedepends=(
+  'cargo'
+  'rust'
+  'pkgconf'
+  'libxkbcommon'
+  'wayland'
+  'libx11'
+  'libxcb'
+  'fontconfig'
+)
+source=("${pkgbase}-${pkgver}.tar.gz::https://github.com/era-oss/broomie/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('0000000000000000000000000000000000000000000000000000000000000000')
+
+prepare() {
+  cd "${srcdir}/${pkgbase}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "${srcdir}/${pkgbase}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release -p broomie-cli -p broomie-gui -p broomie-helper
+}
+
+check() {
+  cd "${srcdir}/${pkgbase}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen -p broomie-cli --bin broomie
+}
+
+package_broomie() {
+  pkgdesc="Broomie CLI, TUI, daemon, and read-only MCP server"
+  depends=('gcc-libs' 'glibc')
+
+  cd "${srcdir}/${pkgbase}-${pkgver}"
+  install -Dm755 "target/release/broomie" "${pkgdir}/usr/bin/broomie"
+  install -Dm755 "target/release/broomie-helper" "${pkgdir}/usr/bin/broomie-helper"
+  install -Dm644 "packaging/man/broomie.1" "${pkgdir}/usr/share/man/man1/broomie.1"
+  install -Dm644 "packaging/linux/broomie.service" "${pkgdir}/usr/lib/systemd/user/broomie.service"
+  install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+
+  "${pkgdir}/usr/bin/broomie" completions bash | install -Dm644 /dev/stdin "${pkgdir}/usr/share/bash-completion/completions/broomie"
+  "${pkgdir}/usr/bin/broomie" completions zsh | install -Dm644 /dev/stdin "${pkgdir}/usr/share/zsh/site-functions/_broomie"
+  "${pkgdir}/usr/bin/broomie" completions fish | install -Dm644 /dev/stdin "${pkgdir}/usr/share/fish/vendor_completions.d/broomie.fish"
+}
+
+package_broomie-gui() {
+  pkgdesc="Native GPU desktop UI for Broomie"
+  depends=('broomie' 'libxkbcommon' 'wayland' 'libx11' 'libxcb' 'fontconfig')
+
+  cd "${srcdir}/${pkgbase}-${pkgver}"
+  install -Dm755 "target/release/broomie-gui" "${pkgdir}/usr/bin/broomie-gui"
+  install -Dm644 "assets/linux/broomie.desktop" "${pkgdir}/usr/share/applications/broomie.desktop"
+  install -Dm644 "packaging/linux/dev.broomie.app.metainfo.xml" "${pkgdir}/usr/share/metainfo/dev.broomie.app.metainfo.xml"
+  install -Dm644 "assets/icons/broomie.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/broomie.svg"
+  install -Dm644 "assets/icons/broomie-128.png" "${pkgdir}/usr/share/icons/hicolor/128x128/apps/broomie.png"
+  install -Dm644 "assets/icons/broomie-256.png" "${pkgdir}/usr/share/icons/hicolor/256x256/apps/broomie.png"
+  install -Dm644 "assets/icons/broomie-512.png" "${pkgdir}/usr/share/icons/hicolor/512x512/apps/broomie.png"
+  install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

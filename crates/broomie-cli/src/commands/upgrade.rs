@@ -5,7 +5,10 @@ use std::sync::Arc;
 use broomie_core::analyzer::{
     MachineBundle, MachineBundleDiff, UpgradeDecision, UpgradePlan, UpgradePolicy,
 };
-use broomie_core::{CoreBackend, CoreCommand, CoreEvent, UniversalUpgradeApplyResult};
+use broomie_core::{
+    CoreBackend, CoreCommand, CoreEvent, RemoteUpgradeHostSpec, RemoteUpgradePlan,
+    RemoteUpgradeReport, UniversalUpgradeApplyResult, validate_remote_hook,
+};
 use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +24,13 @@ pub struct UpgradeOutput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteUpgradeOutput {
+    pub plan: RemoteUpgradePlan,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<RemoteUpgradeReport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BundleExportOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_path: Option<PathBuf>,
@@ -28,13 +38,17 @@ pub struct BundleExportOutput {
     pub bundle: MachineBundle,
 }
 
-/// Runs `broomie upgrade [--apply] [--dry-run] [-y] [--manager ...] [--exclude-manager ...] [--pin ...] [--min-age-days N] [--snapshot] [--json]`.
+/// Runs `broomie upgrade [--apply] [--dry-run] [-y] [--manager ...] [--exclude-manager ...] [--pin ...] [--min-age-days N] [--snapshot] [--remote ... --pre-hook ... --post-hook ...] [--json]`.
 pub async fn run_upgrade(
     args: UpgradeArgs,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
+    if !args.remote.is_empty() {
+        return run_remote_upgrade(args, backend, confirm, out).await;
+    }
+
     let has_policy_override = !args.manager.is_empty()
         || !args.exclude_manager.is_empty()
         || !args.pin.is_empty()
@@ -111,17 +125,232 @@ pub async fn run_upgrade(
         .ok_or_else(|| miette!("backend did not emit UniversalUpgradeApplied event"))?;
 
     if args.json {
-        return write_json(
+        write_json(
             out,
             &UpgradeOutput {
                 plan,
-                apply_result: Some(result),
+                apply_result: Some(result.clone()),
             },
+        )?;
+    } else {
+        writeln!(out).into_diagnostic()?;
+        write_upgrade_apply_human(out, &result)?;
+    }
+
+    if !result.dry_run && result.failed > 0 && result.succeeded == 0 {
+        return Err(miette!(
+            "universal upgrade failed for all {} attempted item(s) (failed={}, skipped={})",
+            result.attempted,
+            result.failed,
+            result.skipped
+        ));
+    }
+
+    Ok(())
+}
+
+async fn run_remote_upgrade(
+    args: UpgradeArgs,
+    backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    for host in &args.remote {
+        RemoteUpgradeHostSpec::parse(host).map_err(miette::Report::new)?;
+    }
+    if let Some(ref pre) = args.pre_hook {
+        validate_remote_hook(pre).map_err(miette::Report::new)?;
+    }
+    if let Some(ref post) = args.post_hook {
+        validate_remote_hook(post).map_err(miette::Report::new)?;
+    }
+
+    let plan_events = run_command(
+        backend,
+        CoreCommand::PlanRemoteUpgrade {
+            hosts: args.remote.clone(),
+            pre_hook: args.pre_hook.clone(),
+            post_hook: args.post_hook.clone(),
+        },
+    )
+    .await?;
+    let plan = plan_events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::RemoteUpgradePlanReady(p) => Some(*p),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit RemoteUpgradePlanReady event"))?;
+
+    if !args.apply {
+        if args.json {
+            return write_json(out, &RemoteUpgradeOutput { plan, report: None });
+        }
+        return write_remote_upgrade_plan_human(out, &plan, false);
+    }
+
+    if !args.json {
+        write_remote_upgrade_plan_human(out, &plan, true)?;
+    }
+
+    if !args.dry_run && !args.yes {
+        let prompt = format!(
+            "Apply cascading remote upgrade across {} host(s)?",
+            plan.hosts.len()
         );
+        if !confirm.confirm_action(&prompt, "remote upgrade")? {
+            return Err(miette!("remote upgrade aborted by user"));
+        }
+    }
+
+    let apply_events = run_command(
+        backend,
+        CoreCommand::ApplyRemoteUpgrade {
+            hosts: args.remote,
+            pre_hook: args.pre_hook,
+            post_hook: args.post_hook,
+            confirmed: !args.dry_run,
+            dry_run: args.dry_run,
+        },
+    )
+    .await?;
+    let report = apply_events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::RemoteUpgradeApplied(r) => Some(*r),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit RemoteUpgradeApplied event"))?;
+
+    if args.json {
+        write_json(
+            out,
+            &RemoteUpgradeOutput {
+                plan,
+                report: Some(report.clone()),
+            },
+        )?;
+    } else {
+        writeln!(out).into_diagnostic()?;
+        write_remote_upgrade_apply_human(out, &report)?;
+    }
+
+    if !report.dry_run && report.failed_hosts > 0 {
+        return Err(miette!(
+            "remote upgrade failed on {}/{} host(s) (succeeded={}, skipped={})",
+            report.failed_hosts,
+            report.total_hosts,
+            report.succeeded_hosts,
+            report.skipped_hosts
+        ));
+    }
+
+    Ok(())
+}
+
+fn write_remote_upgrade_plan_human(
+    out: &mut dyn Write,
+    plan: &RemoteUpgradePlan,
+    will_apply: bool,
+) -> miette::Result<()> {
+    let mode_label = if will_apply {
+        "Plan"
+    } else {
+        "Preview (read-only)"
+    };
+    writeln!(
+        out,
+        "Remote Cascading Upgrade {mode_label}: {} host(s)",
+        plan.hosts.len()
+    )
+    .into_diagnostic()?;
+    if let Some(ref pre) = plan.pre_hook {
+        writeln!(out, "Pre-hook:  {pre}").into_diagnostic()?;
+    }
+    if let Some(ref post) = plan.post_hook {
+        writeln!(out, "Post-hook: {post}").into_diagnostic()?;
+    }
+    for w in &plan.warnings {
+        writeln!(out, "WARNING: {w}").into_diagnostic()?;
     }
 
     writeln!(out).into_diagnostic()?;
-    write_upgrade_apply_human(out, &result)
+    writeln!(
+        out,
+        "{:<24} {:<10} {:<10} {:>8}  COMMAND",
+        "HOST", "REACHABLE", "MANAGER", "PENDING"
+    )
+    .into_diagnostic()?;
+    for h in &plan.hosts {
+        writeln!(
+            out,
+            "{} {:<10} {:<10} {:>8}  {}",
+            pad_display(&h.host_spec, 24),
+            if h.reachable { "yes" } else { "no" },
+            h.package_manager,
+            h.pending_updates,
+            h.preview_command
+        )
+        .into_diagnostic()?;
+    }
+
+    if !will_apply {
+        writeln!(
+            out,
+            "\nRun with `--apply -y` (or `--apply --dry-run`) to execute cascading remote upgrades."
+        )
+        .into_diagnostic()?;
+    }
+    Ok(())
+}
+
+fn write_remote_upgrade_apply_human(
+    out: &mut dyn Write,
+    report: &RemoteUpgradeReport,
+) -> miette::Result<()> {
+    let mode_tag = if report.dry_run { " [DRY-RUN]" } else { "" };
+    writeln!(
+        out,
+        "== Remote Upgrade Execution{mode_tag}: total={}, succeeded={}, failed={}, skipped={} ==",
+        report.total_hosts, report.succeeded_hosts, report.failed_hosts, report.skipped_hosts
+    )
+    .into_diagnostic()?;
+    for o in &report.outcomes {
+        let status = if let Some(ref reason) = o.skipped_reason {
+            format!("SKIPPED: {reason}")
+        } else if o.dry_run {
+            "DRY-RUN".to_string()
+        } else if o.succeeded {
+            "OK".to_string()
+        } else {
+            "FAILED".to_string()
+        };
+        writeln!(
+            out,
+            "  [{}] ({}) {} -> {}",
+            o.host_spec, o.package_manager, status, o.command_preview
+        )
+        .into_diagnostic()?;
+        if let Some(ref pre) = o.pre_hook_output
+            && !pre.is_empty()
+        {
+            writeln!(out, "    pre-hook: {pre}").into_diagnostic()?;
+        }
+        if let Some(ref up) = o.upgrade_output
+            && !up.is_empty()
+        {
+            writeln!(out, "    upgrade:  {up}").into_diagnostic()?;
+        }
+        if let Some(ref post) = o.post_hook_output
+            && !post.is_empty()
+        {
+            writeln!(out, "    post-hook: {post}").into_diagnostic()?;
+        }
+    }
+    for note in &report.notes {
+        writeln!(out, "Note: {note}").into_diagnostic()?;
+    }
+    Ok(())
 }
 
 fn format_upgrade_decision(decision: &UpgradeDecision) -> String {
@@ -313,7 +542,34 @@ pub async fn run_bundle(
             }
             write_bundle_diff_human(out, &diff)
         }
+        BundleSubcommand::Verify { baseline, json } => {
+            let baseline_path = resolve_cwd_path(baseline)?;
+            let events =
+                run_command(backend, CoreCommand::VerifyMachineBundle { baseline_path }).await?;
+            let diff = events
+                .into_iter()
+                .find_map(|ev| match ev {
+                    CoreEvent::MachineBundleVerified(d) => Some(*d),
+                    _ => None,
+                })
+                .ok_or_else(|| miette!("backend did not emit MachineBundleVerified event"))?;
+
+            if json {
+                return write_json(out, &diff);
+            }
+            write_bundle_verify_human(out, &diff)
+        }
     }
+}
+
+fn write_bundle_verify_human(out: &mut dyn Write, diff: &MachineBundleDiff) -> miette::Result<()> {
+    let status = if diff.added.is_empty() && diff.removed.is_empty() && diff.changed.is_empty() {
+        "CLEAN (matches baseline)"
+    } else {
+        "DRIFT DETECTED"
+    };
+    writeln!(out, "Machine Bundle Verify: {status}").into_diagnostic()?;
+    write_bundle_diff_human(out, diff)
 }
 
 fn write_bundle_export_human(

@@ -381,8 +381,18 @@ async fn agent_storage_sqlite_magic_lmdb_gc_checkpoints_playwright_and_registry(
     let paths = StandardPaths::for_home(root.to_path_buf());
 
     // 1. SQLite magic header check: valid SQLite accepted, Zed LMDB rejected
+    let create_freelist_db = |path: &Path| {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir sqlite parent");
+        }
+        let conn = rusqlite::Connection::open(path).expect("open sqlite");
+        conn.execute_batch(
+            "PRAGMA auto_vacuum = NONE; CREATE TABLE t (b TEXT); INSERT INTO t SELECT hex(randomblob(2048)) FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 30) SELECT x FROM c); DELETE FROM t;",
+        )
+        .expect("seed freelist");
+    };
     let valid_sqlite = root.join(".local/share/opencode/opencode.db");
-    write_bytes(&valid_sqlite, b"SQLite format 3\0padding-bytes");
+    create_freelist_db(&valid_sqlite);
     assert!(is_valid_sqlite_file(&valid_sqlite));
 
     let zed_lmdb = root.join(".local/share/zed/threads/threads-db.0.mdb");
@@ -391,7 +401,7 @@ async fn agent_storage_sqlite_magic_lmdb_gc_checkpoints_playwright_and_registry(
 
     // Kiro & Amazon Q db.sqlite (VACUUM ONLY), Codex logs_*.sqlite >250 MiB TRACE advisory
     let kiro_db = root.join(".kiro/db.sqlite");
-    write_bytes(&kiro_db, b"SQLite format 3\0kiro-db");
+    create_freelist_db(&kiro_db);
     let codex_logs_db = root.join(".codex/logs_1.sqlite");
     write_bytes(&codex_logs_db, b"SQLite format 3\0");
     OpenOptions::new()
@@ -710,13 +720,15 @@ async fn dev_cleaners_uv_prune_worktree_roots_git_stale_models_and_docker_sandbo
     };
     let cancel = CancellationToken::new();
     let py_items = PythonDevCleaner.scan(&ctx, &cancel).await.expect("py scan");
+    let uv_cache_dir = root.join(".cache/uv").to_string_lossy().into_owned();
     let uv_clean = py_items
         .iter()
         .find(|i| {
             matches!(
                 &i.method,
                 CleanMethod::CliCommand { program, args }
-                if program == "uv" && args == &["cache", "clean"]
+                if program == "uv"
+                    && args == &["cache", "clean", "--cache-dir", uv_cache_dir.as_str()]
             )
         })
         .expect("uv cache clean");
@@ -727,7 +739,8 @@ async fn dev_cleaners_uv_prune_worktree_roots_git_stale_models_and_docker_sandbo
             matches!(
                 &i.method,
                 CleanMethod::CliCommand { program, args }
-                if program == "uv" && args == &["cache", "prune"]
+                if program == "uv"
+                    && args == &["cache", "prune", "--cache-dir", uv_cache_dir.as_str()]
             )
         })
         .expect("uv cache prune");

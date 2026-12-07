@@ -1,6 +1,10 @@
 use std::collections::HashSet;
+use std::path::Path;
 
-use broomie_i18n::{ALL_KEYS, Language, language_name, next_language, tr};
+use broomie_i18n::{
+    ALL_KEYS, Language, has_key, language_name, next_language, resolve_translation, tr, tr_args,
+    tr_fmt, tr_pick,
+};
 
 #[test]
 fn all_keys_are_unique_and_have_non_empty_en_and_vi_translations() {
@@ -48,8 +52,49 @@ fn language_helpers_and_unknown_fallback_work() {
     assert_eq!(language_name(Language::En), "English (EN)");
     assert_eq!(language_name(Language::Vi), "Tiếng Việt (VI)");
 
+    // Completely unregistered keys return their language-specific unknown sentinel.
     assert_eq!(tr(Language::En, "__nonexistent_key__"), "Unknown");
     assert_eq!(tr(Language::Vi, "__nonexistent_key__"), "Không rõ");
+
+    // Registered EN keys with missing or blank VI fall back cleanly to EN (never "Không rõ" / "Unknown").
+    assert_eq!(
+        resolve_translation(Language::Vi, Some("English Fallback"), None),
+        "English Fallback"
+    );
+    assert_eq!(
+        resolve_translation(Language::Vi, Some("English Fallback"), Some("")),
+        "English Fallback"
+    );
+    assert_eq!(
+        resolve_translation(Language::Vi, Some("English Fallback"), Some("   ")),
+        "English Fallback"
+    );
+    assert_eq!(
+        resolve_translation(Language::En, None, Some("Chỉ có VI")),
+        "Unknown"
+    );
+    assert_eq!(resolve_translation(Language::Vi, None, None), "Không rõ");
+
+    // Parametric formatting and runtime selection helpers.
+    assert_eq!(
+        tr_fmt(
+            Language::Vi,
+            "cleaner.trash_pending_notice",
+            &[("size", "4.2 GB")]
+        ),
+        "Các mục đã chuyển vào Thùng rác vẫn chiếm 4.2 GB dung lượng cho đến khi dọn Thùng rác."
+    );
+    assert_eq!(
+        tr_args(Language::En, "gui.detail.item_s", &["3", "12.0 MB"]),
+        "3 item(s) · 12.0 MB"
+    );
+    assert_eq!(tr_pick(Language::Vi, "Fallback EN", ""), "Fallback EN");
+    assert_eq!(
+        tr_pick(Language::Vi, "Fallback EN", "Tiếng Việt"),
+        "Tiếng Việt"
+    );
+    assert!(has_key("nav.hub.overview"));
+    assert!(!has_key("__nonexistent_key__"));
 }
 
 #[test]
@@ -383,4 +428,1117 @@ fn update_popup_and_external_pkg_keys_present_in_both_languages() {
             "expected distinct Vietnamese translation for key: {key}"
         );
     }
+}
+
+#[test]
+fn v0_10_0_six_hub_and_tui_consolidation_keys_present_in_both_languages() {
+    let required_keys = [
+        "nav.hub.overview",
+        "nav.hub.clean",
+        "nav.hub.storage",
+        "nav.hub.recovery",
+        "nav.hub.live",
+        "nav.hub.system",
+        "nav.section.overview",
+        "nav.section.system_privacy",
+        "nav.section.dev_ai_caches",
+        "nav.section.junk_radar_forensics",
+        "nav.section.optimize_security",
+        "nav.section.updates_about",
+        "ui_mode.label",
+        "ui_mode.standard",
+        "ui_mode.power",
+        "ui_mode.standard_desc",
+        "ui_mode.power_desc",
+        "ui_mode.toggle_hint",
+        "tab.dupes",
+        "tab.short.dupes",
+        "tab.short.recovery",
+        "tab.apps_upgrades",
+        "tab.short.apps_upgrades",
+        "tab.system_settings",
+        "tab.short.system_settings",
+        "tab.logs_jobs",
+        "tab.short.logs_jobs",
+        "overlay.logs_jobs.title",
+        "overlay.logs_jobs.hint",
+        "hud.open_logs_jobs",
+        "settings.group.general_appearance",
+        "settings.group.cleaning_vault",
+        "settings.group.smart_care_automation",
+        "settings.group.daemon_elevation_updates",
+        "settings.group.toggle_hint",
+        "gui.palette.open_updates",
+        "gui.palette.toggle_ui_mode",
+        "gui.palette.sub_orphans",
+        "gui.palette.sub_ai_models",
+        "gui.palette.sub_agent_storage",
+        "gui.palette.sub_git_hygiene",
+        "gui.palette.sub_cow_vault",
+        "gui.palette.sub_boot_profile",
+        "gui.palette.sub_permissions",
+        "gui.palette.sub_updates_about",
+        "gui.palette.sub_persistence",
+        "gui.palette.sub_secrets",
+        "gui.palette.sub_duplicates",
+        "gui.palette.sub_large_old",
+        "tui.palette.open_logs_jobs",
+        "gui.onboarding.basket_title",
+        "gui.onboarding.basket_desc",
+        "gui.onboarding.vault_undo_title",
+        "gui.onboarding.vault_undo_desc",
+        "gui.onboarding.dev_permanent_title",
+        "gui.onboarding.dev_permanent_desc",
+        "gui.disk.hygiene_scan_btn",
+    ];
+
+    let all: HashSet<&str> = ALL_KEYS.iter().copied().collect();
+    for key in required_keys {
+        assert!(all.contains(key), "missing v0.10.0 key in ALL_KEYS: {key}");
+        let en = tr(Language::En, key);
+        let vi = tr(Language::Vi, key);
+        assert_ne!(en, "Unknown", "missing EN string for {key}");
+        assert_ne!(vi, "Không rõ", "missing VI string for {key}");
+        assert_ne!(vi, "Unknown", "fallback EN string in VI for {key}");
+    }
+}
+
+#[test]
+fn v0_11_0_space_lens_and_parity_keys_present_in_both_languages() {
+    let required_keys = [
+        "cleaner.method.native_recycle_bin",
+        "btrfs.compsize_ratio",
+        "btrfs.compsize_title",
+        "btrfs.inspect_compsize",
+        "btrfs.qgroups_title",
+        "countdown.banner_fmt",
+        "countdown.cancelled",
+        "countdown.flush_now",
+        "countdown.undo_cancel",
+        "custom_hook.completed_status",
+        "custom_hook.label_placeholder",
+        "custom_hook.run_btn",
+        "custom_hook.save_btn",
+        "custom_hook.template_placeholder",
+        "custom_hook.title",
+        "custom_hook.tokens_hint",
+        "dedupe.action_extent",
+        "dedupe.extent_desc",
+        "disk.btrfs_compsize_ready",
+        "disk.media_page_label",
+        "disk.media_select_similars",
+        "disk.media_similars_selected_notice",
+        "disk.media_strategy_lowest_res",
+        "disk.media_strategy_newest",
+        "disk.media_strategy_oldest",
+        "disk.media_strategy_path_prio",
+        "disk.media_strategy_smallest",
+        "disk.wsl_compact_done",
+        "media_dupes.adaptive_learning_prompt",
+        "media_dupes.badge_earlier_exif",
+        "media_dupes.load_thumbnails",
+        "media_dupes.rule_lowest_res",
+        "media_dupes.rule_newest",
+        "media_dupes.rule_oldest",
+        "media_dupes.rule_path_prio",
+        "media_dupes.rule_smallest",
+        "media_dupes.save_rule_btn",
+        "media_dupes.select_all_non_keep",
+        "media_dupes.select_similars_label",
+        "media_dupes.selected_all_non_keep",
+        "media_dupes.selected_similars",
+        "recovery.empty_trash",
+        "snapshot.export_ncdu2",
+        "space_lens.age_matrix_label",
+        "space_lens.age_mime_title",
+        "space_lens.basis_allocated",
+        "space_lens.basis_apparent",
+        "space_lens.clear_filters",
+        "space_lens.cloud_apparent",
+        "space_lens.discrepancy_badge",
+        "space_lens.discrepancy_warn",
+        "space_lens.ext_breakdown_title",
+        "space_lens.fda_unreadable_banner",
+        "space_lens.flat_col_allocated",
+        "space_lens.flat_col_apparent",
+        "space_lens.flat_col_ext",
+        "space_lens.flat_empty",
+        "space_lens.legend_label",
+        "space_lens.miller_current",
+        "space_lens.miller_parent",
+        "space_lens.miller_preview",
+        "space_lens.mime_histogram_label",
+        "space_lens.mime_histogram_title",
+        "space_lens.open_privacy_settings",
+        "space_lens.perm_denied_dirs",
+        "space_lens.prov_clone_tip",
+        "space_lens.prov_denied_tip",
+        "space_lens.prov_firmlink_tip",
+        "space_lens.prov_hardlink_tip",
+        "space_lens.prov_mount_tip",
+        "space_lens.prov_sparse_tip",
+        "space_lens.recent_scans",
+        "space_lens.reconciled_pct",
+        "space_lens.reconciler_title",
+        "space_lens.reconciliation_title",
+        "space_lens.rescanning_non_blocking",
+        "space_lens.reveal_app",
+        "space_lens.scanned_at_hhmm",
+        "space_lens.show_readonly_dmg",
+        "space_lens.sort_items",
+        "space_lens.sort_modified",
+        "space_lens.sort_name",
+        "space_lens.sort_size",
+        "space_lens.sparse_clone_delta",
+        "space_lens.toggle_tree",
+        "space_lens.toggle_unreadable_drawer",
+        "space_lens.unexplained_residual",
+        "space_lens.unreadable_est",
+        "space_lens.view_flat",
+        "space_lens.view_miller",
+        "space_lens.view_sunburst",
+        "space_lens.view_tree",
+        "space_lens.view_treemap",
+        "space_lens.volumes_label",
+        "wsl_compact.compact_btn",
+        "wsl_compact.compact_docker_btn",
+        "wsl_compact.compacted_vhdx",
+        "wsl_compact.completed_status",
+        "wsl_compact.desc",
+        "wsl_compact.title",
+    ];
+
+    let all: HashSet<&str> = ALL_KEYS.iter().copied().collect();
+    for key in required_keys {
+        assert!(all.contains(key), "missing v0.11.0 key in ALL_KEYS: {key}");
+        let en = tr(Language::En, key);
+        let vi = tr(Language::Vi, key);
+        assert_ne!(en, "Unknown", "missing EN string for {key}");
+        assert_ne!(vi, "Không rõ", "missing VI string for {key}");
+        assert_ne!(vi, "Unknown", "fallback EN string in VI for {key}");
+        assert_ne!(
+            en, vi,
+            "expected distinct Vietnamese translation for key: {key}"
+        );
+    }
+}
+
+#[test]
+fn v0_12_0_command_center_and_helper_keys_present_in_both_languages() {
+    let required_keys = [
+        // Dashboard Agent Cost & Cache Mini-Widget & Usage/Cost Telemetry
+        "agent_usage.widget_title",
+        "agent_usage.widget_subtitle",
+        "agent_usage.widget_rolling_5h",
+        "agent_usage.widget_cache_hit",
+        "agent_usage.widget_burn_rate",
+        "agent_usage.widget_bloat_alert",
+        "agent_usage.widget_bloat_none",
+        "agent_usage.widget_open_details",
+        "agent_usage.widget_empty",
+        "agent_usage.title",
+        "agent_usage.scan_btn",
+        "agent_usage.total_tokens",
+        "agent_usage.input_tokens",
+        "agent_usage.output_tokens",
+        "agent_usage.cache_create_tokens",
+        "agent_usage.cache_read_tokens",
+        "agent_usage.estimated_usd",
+        "agent_usage.cache_hit_pct",
+        "agent_usage.rolling_window_title",
+        "agent_usage.burn_rate_usd_hr",
+        "agent_usage.burn_rate_tok_min",
+        "agent_usage.eta_limit",
+        "agent_usage.window_reset",
+        "agent_usage.by_harness",
+        "agent_usage.by_project",
+        "agent_usage.by_day",
+        "agent_usage.mcp_bloat_title",
+        "agent_usage.mcp_bloat_desc",
+        "agent_usage.unpriced_models",
+        "agent_usage.empty",
+        // Coding Agents Sub-tabs & Supported Agents Catalog
+        "agents.tab_live_tree",
+        "agents.tab_usage_cost",
+        "agents.tab_mcp_security",
+        "agents.tab_flight_recorder",
+        "agents.tab_proposals",
+        "agents.supported_catalog_btn",
+        "agents.supported_catalog_title",
+        "agents.supported_catalog_close",
+        // MCP Security 2.0 & secret-run
+        "mcp_sec.title",
+        "mcp_sec.audit_btn",
+        "mcp_sec.probe_live_toggle",
+        "mcp_sec.rug_pull_title",
+        "mcp_sec.rug_pull_badge",
+        "mcp_sec.unpinned_launcher_badge",
+        "mcp_sec.baseline_pinned",
+        "mcp_sec.baseline_unpinned",
+        "mcp_sec.pin_approve_btn",
+        "mcp_sec.schema_blake3",
+        "mcp_sec.entrypoint_blake3",
+        "mcp_sec.lockfile_blake3",
+        "mcp_sec.poisoning_title",
+        "mcp_sec.unicode_bidi_badge",
+        "mcp_sec.skill_scanner_title",
+        "mcp_sec.prompt_injection_badge",
+        "mcp_sec.toxic_matrix_title",
+        "mcp_sec.toxic_untrusted_input",
+        "mcp_sec.toxic_sensitive_read",
+        "mcp_sec.toxic_dangerous_sink",
+        "mcp_sec.toxic_alert_badge",
+        "mcp_sec.keychain_migrate_btn",
+        "mcp_sec.keychain_migrated_status",
+        "mcp_sec.keychain_dry_run_note",
+        "mcp_sec.secret_run_note",
+        "mcp_sec.cel_filter_placeholder",
+        "mcp_sec.verify_live_opt_in",
+        "mcp_sec.empty",
+        // Agent Flight Recorder & Behavioral Firewall
+        "flight.title",
+        "flight.recorder_enabled",
+        "flight.recorder_desc",
+        "flight.high_autonomy_flag",
+        "flight.autonomy_flags_label",
+        "flight.cow_checkpoint_btn",
+        "flight.cow_checkpoint_badge",
+        "flight.rewind_btn",
+        "flight.rewind_confirm",
+        "flight.rewind_done",
+        "flight.terminate_on_rewind",
+        "flight.blast_radius_title",
+        "flight.blast_tokens",
+        "flight.blast_usd",
+        "flight.blast_disk",
+        "flight.blast_sockets",
+        "flight.blast_files",
+        "flight.status_recording",
+        "flight.status_rewound",
+        "flight.status_closed",
+        "flight.empty",
+        "firewall.title",
+        "firewall.alert_badge",
+        "firewall.cred_read_alert",
+        "firewall.outbound_socket_alert",
+        "firewall.shell_spawn_alert",
+        "firewall.isolate_reap_btn",
+        "firewall.isolate_reap_confirm",
+        "firewall.sample_btn",
+        "firewall.empty",
+        // Signed Proposal Handoff
+        "proposal.title",
+        "proposal.uri_label",
+        "proposal.create_btn",
+        "proposal.verify_btn",
+        "proposal.approve_apply_btn",
+        "proposal.dry_run_btn",
+        "proposal.mac_verified",
+        "proposal.mac_unverified_readonly",
+        "proposal.expired_warning",
+        "proposal.tampered_warning",
+        "proposal.signature_kind",
+        "proposal.source_tool",
+        "proposal.expires_at",
+        "proposal.status_pending",
+        "proposal.status_applied",
+        "proposal.status_rejected",
+        "proposal.apply_confirm",
+        "proposal.readonly_mcp_hint",
+        "proposal.empty",
+        // Causal Disk & Bandwidth Forensics
+        "forensics.title",
+        "forensics.tab_label",
+        "forensics.build_btn",
+        "forensics.causal_graph_title",
+        "forensics.spike_timeline_title",
+        "forensics.window_hours",
+        "forensics.root_cause_label",
+        "forensics.remediate_cache_btn",
+        "forensics.remediate_orphan_btn",
+        "forensics.remediate_worktree_btn",
+        "forensics.remediate_confirm",
+        "forensics.empty",
+        // Multi-Agent Git Worktree CoW Reflink & SDK Retention
+        "worktree.title",
+        "worktree.reflink_badge",
+        "worktree.reflink_overlay",
+        "worktree.reflink_tip",
+        "worktree.dedupe_btn",
+        "worktree.dedupe_zero_loss",
+        "worktree.dedupe_confirm",
+        "worktree.dedupe_done",
+        "worktree.active_lock_skipped",
+        "worktree.no_hardlink_note",
+        "worktree.create_btn",
+        "worktree.prune_btn",
+        "worktree.cargo_sweep_toolchains",
+        "worktree.keep_latest_sdks_title",
+        "worktree.keep_latest_sdks_desc",
+        "worktree.keep_latest_n_label",
+        "worktree.nix_current_protected",
+        "worktree.empty",
+        // Settings -> System Helper
+        "helper.title",
+        "helper.tab_label",
+        "helper.opt_in_label",
+        "helper.opt_in_desc",
+        "helper.status_label",
+        "helper.status_installed",
+        "helper.status_not_installed",
+        "helper.status_running",
+        "helper.status_stopped",
+        "helper.status_unavailable",
+        "helper.install_btn",
+        "helper.uninstall_btn",
+        "helper.refresh_btn",
+        "helper.dry_run_btn",
+        "helper.capabilities_title",
+        "helper.cap_ebpf",
+        "helper.cap_locks",
+        "helper.cap_priority",
+        "helper.cap_sensors",
+        "helper.peer_auth_label",
+        "helper.peer_auth_desc",
+        "helper.zero_destructive_guarantee",
+        "helper.ebpf_fallback_note",
+        "helper.install_confirm",
+        "helper.uninstall_confirm",
+        "helper.daemon_ipc_rejected",
+    ];
+
+    let all: HashSet<&str> = ALL_KEYS.iter().copied().collect();
+    for key in required_keys {
+        assert!(all.contains(key), "missing v0.12.0 key in ALL_KEYS: {key}");
+        let en = tr(Language::En, key);
+        let vi = tr(Language::Vi, key);
+        assert_ne!(en, "Unknown", "missing EN string for {key}");
+        assert_ne!(vi, "Không rõ", "missing VI string for {key}");
+        assert_ne!(vi, "Unknown", "fallback EN string in VI for {key}");
+        assert_ne!(
+            en, vi,
+            "expected distinct Vietnamese translation for key: {key}"
+        );
+    }
+}
+
+fn extract_placeholders(template: &str) -> Vec<&str> {
+    let mut placeholders = Vec::new();
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        let after_open = &rest[start + 1..];
+        if let Some(end) = after_open.find('}') {
+            placeholders.push(&after_open[..end]);
+            rest = &after_open[end + 1..];
+        } else {
+            break;
+        }
+    }
+    placeholders.sort_unstable();
+    placeholders
+}
+
+#[test]
+fn v0_13_0_keys_present_in_both_languages() {
+    let required_keys = [
+        // Helper extensions
+        "helper.ipc_endpoint",
+        "helper.telemetry_mode",
+        // Ambient Tray Live Popover & Floating Mini-Widget
+        "tray.popover.title",
+        "tray.popover.cpu",
+        "tray.popover.ram",
+        "tray.popover.net",
+        "tray.popover.temp",
+        "tray.popover.fan",
+        "tray.popover.health_score",
+        "tray.popover.agent_5h_cost",
+        "tray.popover.top_hogs",
+        "tray.popover.top_hogs_empty",
+        "tray.popover.kill_btn",
+        "tray.popover.safe_renice_btn",
+        "tray.popover.smart_care_btn",
+        "tray.popover.floating_toggle",
+        "tray.popover.screen_clean_btn",
+        "tray.popover.open_main_btn",
+        "tray.floating.title",
+        "tray.floating.click_hint",
+        "tray.floating.strip_fmt",
+        // 15s Screen Cleaning Mode
+        "screen_clean.title",
+        "screen_clean.countdown",
+        "screen_clean.locked_notice",
+        "screen_clean.cancel_hint",
+        "screen_clean.unlock_progress",
+        "screen_clean.completed",
+        "screen_clean.cancelled",
+        // Trigger Rules Engine
+        "triggers.title",
+        "triggers.tab_label",
+        "triggers.subtitle",
+        "triggers.rule_name",
+        "triggers.metric_label",
+        "triggers.metric_cpu_percent",
+        "triggers.metric_ram_percent",
+        "triggers.metric_swap_percent",
+        "triggers.metric_disk_free_gib",
+        "triggers.metric_nvme_temp_c",
+        "triggers.metric_cpu_temp_c",
+        "triggers.metric_battery_percent",
+        "triggers.metric_smart_degraded",
+        "triggers.metric_public_ip_changed",
+        "triggers.comparator_label",
+        "triggers.comparator_gt",
+        "triggers.comparator_gte",
+        "triggers.comparator_lt",
+        "triggers.comparator_lte",
+        "triggers.comparator_changed",
+        "triggers.threshold_label",
+        "triggers.sustained_secs",
+        "triggers.cooldown_secs",
+        "triggers.action_label",
+        "triggers.action_os_notification",
+        "triggers.action_dry_run_clean",
+        "triggers.action_suggest_sleep",
+        "triggers.action_probalance_restrain",
+        "triggers.action_hook",
+        "triggers.action_webhook",
+        "triggers.action_target",
+        "triggers.hook_allowlist_note",
+        "triggers.public_ip_opt_in_note",
+        "triggers.add_btn",
+        "triggers.save_btn",
+        "triggers.delete_btn",
+        "triggers.enable_toggle",
+        "triggers.evaluate_btn",
+        "triggers.alert_banner",
+        "triggers.empty",
+        // File Locksmith
+        "locks.title",
+        "locks.subtitle",
+        "locks.path_placeholder",
+        "locks.inspect_btn",
+        "locks.col_pid",
+        "locks.col_process",
+        "locks.col_fd",
+        "locks.col_mode",
+        "locks.col_path",
+        "locks.badge_helper",
+        "locks.badge_userspace",
+        "locks.partial_permission_warn",
+        "locks.modal_title",
+        "locks.modal_title_multi",
+        "locks.modal_body",
+        "locks.modal_confirm_btn",
+        "locks.modal_skip_btn",
+        "locks.no_locks_found",
+        "locks.retrying_status",
+        // App Aggregation & NPU Telemetry
+        "app_group.view_processes",
+        "app_group.view_apps",
+        "app_group.toggle_bg_services",
+        "app_group.badge_app",
+        "app_group.badge_bg_service",
+        "app_group.badge_procs_count",
+        "app_group.badge_cpu",
+        "app_group.badge_ram",
+        "app_group.badge_vram",
+        "app_group.badge_net",
+        "app_group.action_explain",
+        "app_group.action_locks",
+        "app_group.action_renice",
+        "app_group.empty",
+        "npu.title",
+        "npu.vendor",
+        "npu.model",
+        "npu.driver",
+        "npu.utilization",
+        "npu.power",
+        "npu.memory",
+        "npu.unavailable",
+        // Network Time Machine, Anomaly Alerts & Bounded PCAP
+        "net_tm.title",
+        "net_tm.subtitle",
+        "net_tm.window_24h",
+        "net_tm.window_7d",
+        "net_tm.window_30d",
+        "net_tm.scrub_label",
+        "net_tm.by_country",
+        "net_tm.by_asn",
+        "net_tm.by_service",
+        "net_tm.top_apps",
+        "net_tm.filter_process",
+        "net_tm.filter_country",
+        "net_tm.total_traffic",
+        "net_tm.empty",
+        "anomalies.title",
+        "anomalies.first_seen_binary",
+        "anomalies.evil_twin",
+        "anomalies.new_lan_device",
+        "anomalies.silent_mode_toggle",
+        "anomalies.silent_mode_desc",
+        "anomalies.suppressed_badge",
+        "anomalies.scan_btn",
+        "anomalies.empty",
+        "pcap.title",
+        "pcap.export_btn",
+        "pcap.inspect_btn",
+        "pcap.max_bounds_note",
+        "pcap.exported_status",
+        "pcap.inspected_status",
+        "pcap.empty",
+        // Winapp2.ini Transpiler
+        "winapp2.title",
+        "winapp2.import_btn",
+        "winapp2.sha256_label",
+        "winapp2.sha256_verified",
+        "winapp2.regkey_skipped_notice",
+        "winapp2.linter_rejected_notice",
+        "winapp2.preview_title",
+        "winapp2.warnings_label",
+        "winapp2.dry_run_notice",
+        "winapp2.installed_status",
+        // Uninstaller 2.0 (BCU 4-Tier, Batch Queue, Hunter Mode)
+        "uninstaller.bcu_definite",
+        "uninstaller.bcu_high",
+        "uninstaller.bcu_medium",
+        "uninstaller.bcu_low",
+        "uninstaller.bcu_definite_desc",
+        "uninstaller.bcu_counts",
+        "uninstaller.batch_title",
+        "uninstaller.batch_add_btn",
+        "uninstaller.batch_run_btn",
+        "uninstaller.batch_clear_btn",
+        "uninstaller.batch_dry_run_btn",
+        "uninstaller.batch_sequential_note",
+        "uninstaller.batch_status_pending",
+        "uninstaller.batch_status_running",
+        "uninstaller.batch_status_succeeded",
+        "uninstaller.batch_status_failed",
+        "uninstaller.batch_status_manual",
+        "uninstaller.hunter_btn",
+        "uninstaller.hunter_instructions",
+        "uninstaller.hunter_result",
+        "uninstaller.hunter_unavailable",
+        // Plain-English Explainer
+        "explainer.title",
+        "explainer.risk_label",
+        "explainer.purpose_label",
+        "explainer.impact_label",
+        "explainer.safety_tip_label",
+        "explainer.offline_badge",
+        "explainer.ai_opt_in_badge",
+        "explainer.ai_opt_in_notice",
+        "explainer.ask_ai_btn",
+        "explainer.explain_btn",
+        "explainer.loading",
+        "explainer.unavailable",
+        // Cleaner Extensions
+        "cleaner.undo_bar_title",
+        "cleaner.undo_restore_btn",
+        "cleaner.undo_empty",
+        "cleaner.dry_run_diff_title",
+        "cleaner.dry_run_diff_summary",
+        "cleaner.dry_run_diff_empty",
+        "cleaner.emit_script_btn",
+        "cleaner.emit_script_done",
+        "cleaner.wipe_free_title",
+        "cleaner.wipe_free_desc",
+        "cleaner.wipe_free_ssd_warning",
+        "cleaner.wipe_free_confirm",
+        "cleaner.wipe_free_done",
+        "cleaner.wipe_free_cancelled",
+        "cleaner.whitelist_note",
+        "cleaner.operations_log_note",
+        // Hygiene Pack & Local PUP Scanner
+        "hygiene.sanitizer_title",
+        "hygiene.sanitizer_preview_btn",
+        "hygiene.sanitizer_apply_btn",
+        "hygiene.sanitizer_collision_note",
+        "hygiene.sanitizer_empty",
+        "hygiene.video_scan_title",
+        "hygiene.video_scan_btn",
+        "hygiene.video_ffprobe_unavailable",
+        "hygiene.video_empty",
+        "hygiene.elf_title",
+        "hygiene.elf_savings_fmt",
+        "hygiene.elf_empty",
+        "pup.title",
+        "pup.scan_btn",
+        "pup.ondemand_note",
+        "pup.col_name",
+        "pup.col_severity",
+        "pup.col_sha256",
+        "pup.quarantine_btn",
+        "pup.results_summary",
+        "pup.empty",
+        // Encrypted Quarantine Vault
+        "quarantine.title",
+        "quarantine.tab_label",
+        "quarantine.subtitle",
+        "quarantine.quarantine_btn",
+        "quarantine.quarantine_confirm",
+        "quarantine.restore_btn",
+        "quarantine.restore_confirm",
+        "quarantine.purge_btn",
+        "quarantine.purge_confirm",
+        "quarantine.blake3_verified",
+        "quarantine.aead_badge",
+        "quarantine.tamper_error",
+        "quarantine.status_quarantined",
+        "quarantine.status_restored",
+        "quarantine.status_purged",
+        "quarantine.empty",
+        // Settings -> Datasets
+        "datasets.tab_label",
+        "datasets.title",
+        "datasets.subtitle",
+        "datasets.zero_startup_network_note",
+        "datasets.local_path_label",
+        "datasets.download_url_label",
+        "datasets.sha256_pin_label",
+        "datasets.install_btn",
+        "datasets.refresh_btn",
+        "datasets.status_embedded",
+        "datasets.status_override",
+        "datasets.status_installed",
+        "datasets.status_not_installed",
+        "datasets.verified_badge",
+        "datasets.pack_winapp2",
+        "datasets.pack_geoip_mmdb",
+        "datasets.pack_services_ports",
+        "datasets.pack_app_blueprints",
+        "datasets.pack_explainer_db",
+        "datasets.pack_pup_signatures",
+        "datasets.entries_fmt",
+        // Reversible App Sleep & ProBalance-Lite
+        "sleep.title",
+        "sleep.sleep_btn",
+        "sleep.wake_btn",
+        "sleep.confirm_sleep",
+        "sleep.protected_refusal",
+        "sleep.ram_reclaimed",
+        "sleep.status_sleeping",
+        "sleep.status_awake",
+        "sleep.empty",
+        "probalance.title",
+        "probalance.toggle_label",
+        "probalance.desc",
+        "probalance.threshold_label",
+        "probalance.sustained_label",
+        "probalance.target_nice_label",
+        "probalance.fg_pressure_label",
+        "probalance.run_pass_btn",
+        "probalance.status_active",
+        "probalance.status_off",
+        "probalance.restraints_title",
+        "probalance.safety_note",
+        // Upgrade Semver Buckets
+        "upgrade.bucket_patch",
+        "upgrade.bucket_minor",
+        "upgrade.bucket_major",
+        "upgrade.bucket_unknown",
+        // Pagination
+        "pagination.showing_range",
+        "pagination.page_size",
+        "pagination.prev_page",
+        "pagination.next_page",
+        "pagination.page_of",
+        "pagination.items_per_page",
+        // TUI Monitor Presets & :port Filter
+        "monitor.preset_mode_banner",
+        "monitor.preset_hint",
+        "monitor.preset_applied",
+        "monitor.port_filter_hint",
+    ];
+
+    let all: HashSet<&str> = ALL_KEYS.iter().copied().collect();
+    for key in required_keys {
+        assert!(all.contains(key), "missing v0.13.0 key in ALL_KEYS: {key}");
+        let en = tr(Language::En, key);
+        let vi = tr(Language::Vi, key);
+        assert!(!en.trim().is_empty(), "empty EN string for {key}");
+        assert!(!vi.trim().is_empty(), "empty VI string for {key}");
+        assert_ne!(en, "Unknown", "missing EN string for {key}");
+        assert_ne!(vi, "Không rõ", "missing VI string for {key}");
+        assert_ne!(vi, "Unknown", "fallback EN string in VI for {key}");
+        assert_ne!(
+            en, vi,
+            "expected distinct Vietnamese translation for key: {key}"
+        );
+        assert_eq!(
+            extract_placeholders(en),
+            extract_placeholders(vi),
+            "mismatched placeholders between EN and VI for key: {key}"
+        );
+    }
+}
+
+#[test]
+fn v0_14_0_keys_present_in_both_languages() {
+    let required_keys = [
+        // Stage A: ddrescue -m, --fill-mode, thermal pause & corruption impact
+        "ddrescue.domain_map_toggle",
+        "ddrescue.allocated_only",
+        "ddrescue.domain_map_path",
+        "ddrescue.fill_mode_label",
+        "ddrescue.fill_mode_btn",
+        "ddrescue.fill_mode_done",
+        "ddrescue.thermal_pause_label",
+        "ddrescue.thermal_paused_banner",
+        "ddrescue.corruption_impact_btn",
+        "ddrescue.corruption_pct",
+        // Stage A: Streaming interleaved A/V untrunc
+        "untrunc.strategy_label",
+        "untrunc.strategy_strict",
+        "untrunc.strategy_interleaved",
+        "untrunc.strategy_headerless",
+        "untrunc.repair_btn",
+        "untrunc.drift_compensated",
+        "untrunc.streams_summary",
+        // Stage A: MACB timeline & unallocated keyword/regex search
+        "forensics.macb_title",
+        "forensics.macb_export_csv",
+        "forensics.macb_exported",
+        "forensics.macb_cluster",
+        "forensics.macb_empty",
+        "forensics.keyword_title",
+        "forensics.keyword_input",
+        "forensics.keyword_regex",
+        "forensics.keyword_case_insensitive",
+        "forensics.keyword_search_btn",
+        "forensics.keyword_hits",
+        "forensics.keyword_truncated",
+        "forensics.keyword_empty",
+        // Stage A: NSRL Bloom Filter & Datasets
+        "nsrl.skip_toggle",
+        "nsrl.skipped_count",
+        "datasets.nsrl_pack_name",
+        "datasets.nsrl_pack_desc",
+        // Stage A: Snapper diff & rollback
+        "snapper.title",
+        "snapper.config_label",
+        "snapper.pre_id_label",
+        "snapper.post_id_label",
+        "snapper.diff_btn",
+        "snapper.rollback_btn",
+        "snapper.rollback_confirm",
+        "snapper.created",
+        "snapper.deleted",
+        "snapper.modified",
+        "snapper.dry_run_preview",
+        "snapper.empty",
+        // Stage A: External TOML carving rules
+        "carver_rules.external_rules_loaded",
+        "carver_rules.reload_btn",
+        "carver_rules.custom_rule_count",
+        // Stage A: DriveDx SMART storytelling, TRIM/bench, RMA bundle & Emergency Evacuation
+        "smart_story.title",
+        "smart_story.lifetime_left",
+        "smart_story.lifetime_days",
+        "smart_story.power_on_hours",
+        "smart_story.tbw_written",
+        "smart_story.trim_check_btn",
+        "smart_story.trim_supported",
+        "smart_story.trim_unsupported",
+        "smart_story.bench_blocked_failing",
+        "rma.export_btn",
+        "rma.export_done",
+        "evac.wizard_title",
+        "evac.alert_banner",
+        "evac.scan_btn",
+        "evac.dry_run_btn",
+        "evac.run_btn",
+        "evac.dest_label",
+        "evac.confirm",
+        "evac.done",
+        "evac.readonly_note",
+        "evac.tier_keys",
+        "evac.tier_docs",
+        "evac.tier_img",
+        "evac.empty",
+        // Stage B: Filesystem metadata & In-RAM volume unlock
+        "fs_meta.hfs_btree",
+        "fs_meta.ext4_tree",
+        "fs_meta.apfs_undelete",
+        "fs_meta.btrfs_undelete",
+        "fs_meta.xfs_undelete",
+        "fs_meta.tree_paths_reconstructed",
+        "unlock.title",
+        "unlock.passphrase_label",
+        "unlock.key_file_label",
+        "unlock.unlock_btn",
+        "unlock.close_btn",
+        "unlock.in_ram_badge",
+        "unlock.zero_disk_note",
+        "unlock.unlocked_status",
+        "unlock.luks2",
+        "unlock.bitlocker",
+        "unlock.filevault",
+        "unlock.elephant_unsupported",
+        // Stage C: Reference-free ACR video stitcher & Virtual Software RAID/NAS
+        "acr.title",
+        "acr.stitch_btn",
+        "acr.include_lrv",
+        "acr.gops_stitched",
+        "acr.empty",
+        "raid.title",
+        "raid.level",
+        "raid.chunk_size_label",
+        "raid.members",
+        "raid.missing_slot",
+        "raid.assemble_btn",
+        "raid.scan_btn",
+        "raid.close_btn",
+        "raid.degraded_badge",
+        "raid.mdadm_detect",
+        "raid.shr",
+        "raid.empty",
+        // Homelab Extensions: Remote SSH, Cascading Upgrade, Prometheus, ECMP, Bluetooth & Energy
+        "homelab.ssh_analyze_title",
+        "homelab.ssh_uri_placeholder",
+        "homelab.ssh_scan_btn",
+        "homelab.ssh_readonly_note",
+        "homelab.remote_upgrade_title",
+        "homelab.remote_hosts_placeholder",
+        "homelab.remote_upgrade_dry",
+        "homelab.remote_upgrade_apply",
+        "homelab.remote_empty",
+        "prometheus.title",
+        "prometheus.bind_label",
+        "prometheus.opt_in_note",
+        "prometheus.preview_btn",
+        "ecmp.title",
+        "ecmp.target",
+        "ecmp.run_btn",
+        "ecmp.divergent_paths",
+        "ecmp.empty",
+        "bluetooth.batteries_title",
+        "bluetooth.empty",
+        "energy.title",
+        "energy.score",
+        "energy.wakeups",
+    ];
+
+    let all: HashSet<&str> = ALL_KEYS.iter().copied().collect();
+    for key in required_keys {
+        assert!(all.contains(key), "missing v0.14.0 key in ALL_KEYS: {key}");
+        let en = tr(Language::En, key);
+        let vi = tr(Language::Vi, key);
+        assert!(!en.trim().is_empty(), "empty EN string for {key}");
+        assert!(!vi.trim().is_empty(), "empty VI string for {key}");
+        assert_ne!(en, "Unknown", "missing EN string for {key}");
+        assert_ne!(vi, "Không rõ", "missing VI string for {key}");
+        assert_ne!(vi, "Unknown", "fallback EN string in VI for {key}");
+        assert_ne!(
+            en, vi,
+            "expected distinct Vietnamese translation for key: {key}"
+        );
+        assert_eq!(
+            extract_placeholders(en),
+            extract_placeholders(vi),
+            "mismatched placeholders between EN and VI for key: {key}"
+        );
+    }
+}
+
+/// Scans `crates/broomie-gui/src` and `crates/broomie-tui/src` (outside `#[cfg(test)]` and
+/// `tests.rs`) for remaining inline `Language::En =>` / `Language::Vi =>` translation arms.
+fn find_inline_language_branches(workspace_root: &Path) -> Vec<String> {
+    let mut hits = Vec::new();
+    let targets = [
+        workspace_root.join("crates/broomie-gui/src"),
+        workspace_root.join("crates/broomie-tui/src"),
+    ];
+    for dir in targets {
+        collect_rs_inline_branches(&dir, workspace_root, &mut hits);
+    }
+    hits
+}
+
+fn collect_rs_inline_branches(dir: &Path, workspace_root: &Path, hits: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_inline_branches(&path, workspace_root, hits);
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("rs")
+            || path.file_name().and_then(|n| n.to_str()) == Some("tests.rs")
+        {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let rel = path
+            .strip_prefix(workspace_root)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        for (idx, line) in content.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.contains("#[cfg(test)]") {
+                break;
+            }
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if (trimmed.contains("Language::En") || trimmed.contains("Language::Vi"))
+                && trimmed.contains("=>")
+            {
+                hits.push(format!("{rel}:{}: {trimmed}", idx + 1));
+            }
+        }
+    }
+}
+
+#[test]
+fn zero_inline_language_branches_in_gui_and_tui() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let hits = find_inline_language_branches(workspace_root);
+    assert!(
+        hits.is_empty(),
+        "found {} inline Language::(En|Vi) => translation branch(es):\n{}",
+        hits.len(),
+        hits.join("\n")
+    );
+}
+
+fn collect_rs_tr_literal_keys(
+    dir: &Path,
+    workspace_root: &Path,
+    all_keys: &HashSet<&str>,
+    missing: &mut Vec<String>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_tr_literal_keys(&path, workspace_root, all_keys, missing);
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let rel = path
+            .strip_prefix(workspace_root)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        let bytes = content.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let fn_len = if bytes[i..].starts_with(b"tr_fmt(") {
+                Some(6)
+            } else if bytes[i..].starts_with(b"tr_args(") {
+                Some(7)
+            } else if bytes[i..].starts_with(b"tr(") {
+                Some(2)
+            } else {
+                None
+            };
+            if let Some(name_len) = fn_len {
+                let prev_ok = i == 0
+                    || !(bytes[i - 1].is_ascii_alphanumeric()
+                        || bytes[i - 1] == b'_'
+                        || bytes[i - 1] == b'.');
+                if prev_ok {
+                    // Advance past `(` and first argument (up to top-level `,`)
+                    let mut j = i + name_len + 1;
+                    let mut depth = 0usize;
+                    let mut in_str = false;
+                    while j < bytes.len() {
+                        if in_str {
+                            if bytes[j] == b'\\' {
+                                j += 2;
+                                continue;
+                            }
+                            if bytes[j] == b'"' {
+                                in_str = false;
+                            }
+                        } else {
+                            match bytes[j] {
+                                b'"' => in_str = true,
+                                b'(' | b'[' | b'{' => depth += 1,
+                                b')' | b']' | b'}' => {
+                                    if depth == 0 {
+                                        break;
+                                    }
+                                    depth -= 1;
+                                }
+                                b',' if depth == 0 => {
+                                    j += 1;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        j += 1;
+                    }
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'"' {
+                        let start = j + 1;
+                        j += 1;
+                        let mut valid = true;
+                        while j < bytes.len() {
+                            if bytes[j] == b'\\' {
+                                valid = false;
+                                break;
+                            }
+                            if bytes[j] == b'"' {
+                                break;
+                            }
+                            j += 1;
+                        }
+                        if valid && j < bytes.len() {
+                            let key = &content[start..j];
+                            if !all_keys.contains(key) {
+                                let line = content[..i].bytes().filter(|&b| b == b'\n').count() + 1;
+                                missing.push(format!("{rel}:{line}: \"{key}\""));
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
+#[test]
+fn all_ui_tr_literal_keys_exist_in_all_keys() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let all_keys: HashSet<&str> = ALL_KEYS.iter().copied().collect();
+    let mut missing = Vec::new();
+    for dir in [
+        workspace_root.join("crates/broomie-gui/src"),
+        workspace_root.join("crates/broomie-tui/src"),
+    ] {
+        collect_rs_tr_literal_keys(&dir, workspace_root, &all_keys, &mut missing);
+    }
+    assert!(
+        missing.is_empty(),
+        "found {} tr/tr_fmt/tr_args call(s) referencing unregistered key(s):\n{}",
+        missing.len(),
+        missing.join("\n")
+    );
 }

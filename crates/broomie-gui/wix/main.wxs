@@ -136,6 +136,14 @@
                                 Source='$(var.CargoTargetDir)\$(var.TargetTriple)\$(var.CargoProfile)\broomie.exe'
                                 KeyPath='yes'/>
                         </Component>
+                        <Component Id='binary2' Guid='*'>
+                            <File
+                                Id='exe2'
+                                Name='broomie-helper.exe'
+                                DiskId='1'
+                                Source='$(var.CargoTargetDir)\$(var.TargetTriple)\$(var.CargoProfile)\broomie-helper.exe'
+                                KeyPath='yes'/>
+                        </Component>
                     </Directory>
                 </Directory>
             </Directory>
@@ -183,6 +191,7 @@
 
             <ComponentRef Id='binary0'/>
             <ComponentRef Id='binary1'/>
+            <ComponentRef Id='binary2'/>
             <ComponentRef Id='ApplicationShortcut'/>
 
             <Feature

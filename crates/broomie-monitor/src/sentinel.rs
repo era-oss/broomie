@@ -17,10 +17,12 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::MonitorError;
-use crate::junk_radar::TimerCommandRunner;
 use crate::junk_radar::timer::{
-    escape_systemd_exec_arg, escape_xml, systemd_user_dir, validate_no_control_chars,
+    current_launchd_gui_domain_target, escape_systemd_exec_arg, escape_xml, install_launchd_agent,
+    parse_launchctl_print_result, parse_schtasks_query_output, parse_systemd_is_active_result,
+    systemd_user_dir, uninstall_launchd_agent, validate_no_control_chars,
 };
+use crate::junk_radar::{OsTimerCommandRunner, TimerCommandRunner};
 
 const DEDUPE_COOLDOWN: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -53,7 +55,7 @@ pub struct SentinelCandidate {
 }
 
 /// Current configuration and background-service status for Sentinel.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SentinelStatus {
     /// Existing watch directories active on this host.
     pub watch_paths: Vec<PathBuf>,
@@ -65,6 +67,9 @@ pub struct SentinelStatus {
     pub unit_path: Option<PathBuf>,
     /// Human-readable status summary.
     pub detail: String,
+    /// Whether the Sentinel background service is currently active/enabled in the OS scheduler.
+    #[serde(default)]
+    pub active: Option<bool>,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -276,7 +281,12 @@ fn classify_trash_path(path: &Path) -> Option<SentinelCandidate> {
     let file_name = parts.last()?;
     let ancestors = &parts[..parts.len() - 1];
 
-    if !is_in_trash(ancestors) || is_noise_file_name(file_name) {
+    if !is_in_trash(ancestors)
+        || is_noise_file_name(file_name)
+        || ancestors
+            .iter()
+            .any(|c| c.to_ascii_lowercase().ends_with(".app"))
+    {
         return None;
     }
 
@@ -580,15 +590,7 @@ where
 
 /// Inspects unit/plist/task state to report current [`SentinelStatus`] without mutating OS state.
 pub fn sentinel_service_status(paths: &StandardPaths) -> SentinelStatus {
-    #[cfg(target_os = "windows")]
-    {
-        use crate::junk_radar::OsTimerCommandRunner;
-        sentinel_service_status_for_os_with_runner(current_os(), paths, Some(&OsTimerCommandRunner))
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        sentinel_service_status_for_os_with_runner(current_os(), paths, None)
-    }
+    sentinel_service_status_for_os_with_runner(current_os(), paths, Some(&OsTimerCommandRunner))
 }
 
 /// Inspects unit/plist/task state using a caller-supplied [`TimerCommandRunner`].
@@ -639,8 +641,24 @@ fn sentinel_service_status_for_os_with_runner(
         SentinelOs::Linux => {
             let service_path = systemd_user_dir(paths).join(SYSTEMD_SENTINEL_SERVICE);
             let installed = service_path.is_file();
+            let active = if installed {
+                runner.and_then(|r| {
+                    parse_systemd_is_active_result(r.run(
+                        "systemctl",
+                        &["--user", "is-active", SYSTEMD_SENTINEL_SERVICE],
+                    ))
+                })
+            } else {
+                Some(false)
+            };
             let detail = if installed {
-                "systemd --user sentinel service unit present".to_string()
+                match active {
+                    Some(true) => "systemd --user sentinel service active".to_string(),
+                    Some(false) => {
+                        "systemd --user sentinel service installed (inactive)".to_string()
+                    }
+                    None => "systemd --user sentinel service unit present".to_string(),
+                }
             } else {
                 "systemd --user sentinel service not installed".to_string()
             };
@@ -650,13 +668,26 @@ fn sentinel_service_status_for_os_with_runner(
                 backend: "systemd-user".to_string(),
                 unit_path: Some(service_path),
                 detail,
+                active,
             }
         }
         SentinelOs::MacOs => {
             let plist_path = launchd_sentinel_plist_path(paths);
             let installed = plist_path.is_file();
+            let active = if installed {
+                let target = current_launchd_gui_domain_target(LAUNCHD_SENTINEL_LABEL);
+                runner.and_then(|r| {
+                    parse_launchctl_print_result(r.run("launchctl", &["print", &target]))
+                })
+            } else {
+                Some(false)
+            };
             let detail = if installed {
-                "LaunchAgent sentinel plist present".to_string()
+                match active {
+                    Some(true) => "LaunchAgent sentinel plist loaded and active".to_string(),
+                    Some(false) => "LaunchAgent sentinel plist present (not loaded)".to_string(),
+                    None => "LaunchAgent sentinel plist present".to_string(),
+                }
             } else {
                 "LaunchAgent sentinel plist not installed".to_string()
             };
@@ -666,13 +697,17 @@ fn sentinel_service_status_for_os_with_runner(
                 backend: "launchd".to_string(),
                 unit_path: Some(plist_path),
                 detail,
+                active,
             }
         }
         SentinelOs::Windows => {
             if let Some(cmd_runner) = runner
-                && let Ok(out) =
-                    cmd_runner.run("schtasks", &["/Query", "/TN", WINDOWS_SENTINEL_TASK])
+                && let Ok(out) = cmd_runner.run(
+                    "schtasks",
+                    &["/Query", "/TN", WINDOWS_SENTINEL_TASK, "/FO", "LIST", "/V"],
+                )
             {
+                let (active, _, _) = parse_schtasks_query_output(&out);
                 let detail = out
                     .lines()
                     .map(str::trim)
@@ -685,6 +720,7 @@ fn sentinel_service_status_for_os_with_runner(
                     backend: "windows-task-scheduler".to_string(),
                     unit_path: None,
                     detail,
+                    active,
                 };
             }
             SentinelStatus {
@@ -695,6 +731,7 @@ fn sentinel_service_status_for_os_with_runner(
                 detail: format!(
                     "Use `schtasks /Query /TN {WINDOWS_SENTINEL_TASK}` to verify scheduled task status"
                 ),
+                active: Some(false),
             }
         }
     }
@@ -740,6 +777,7 @@ fn install_sentinel_service_for_os(
                 backend: "systemd-user".to_string(),
                 unit_path: Some(service_path),
                 detail: format!("Installed and enabled {SYSTEMD_SENTINEL_SERVICE}"),
+                active: Some(true),
             })
         }
         SentinelOs::MacOs => {
@@ -773,7 +811,7 @@ fn install_sentinel_service_for_os(
             );
             std::fs::write(&plist_path, plist_content)?;
             let plist_str = plist_path.to_string_lossy().into_owned();
-            runner.run("launchctl", &["load", "-w", &plist_str])?;
+            install_launchd_agent(runner, &plist_str, LAUNCHD_SENTINEL_LABEL)?;
 
             Ok(SentinelStatus {
                 watch_paths,
@@ -781,6 +819,7 @@ fn install_sentinel_service_for_os(
                 backend: "launchd".to_string(),
                 unit_path: Some(plist_path),
                 detail: format!("Installed LaunchAgent {LAUNCHD_SENTINEL_LABEL}"),
+                active: Some(true),
             })
         }
         SentinelOs::Windows => {
@@ -817,6 +856,7 @@ fn install_sentinel_service_for_os(
                 backend: "windows-task-scheduler".to_string(),
                 unit_path: None,
                 detail: format!("Scheduled logon task {WINDOWS_SENTINEL_TASK}"),
+                active: Some(true),
             })
         }
     }
@@ -850,14 +890,13 @@ fn uninstall_sentinel_service_for_os(
                 backend: "systemd-user".to_string(),
                 unit_path: Some(service_path),
                 detail: format!("Removed {SYSTEMD_SENTINEL_SERVICE}"),
+                active: Some(false),
             })
         }
         SentinelOs::MacOs => {
             let plist_path = launchd_sentinel_plist_path(paths);
             let plist_str = plist_path.to_string_lossy().into_owned();
-            if let Err(err) = runner.run("launchctl", &["unload", "-w", &plist_str]) {
-                tracing::debug!(%err, "launchctl unload returned error during sentinel uninstall");
-            }
+            uninstall_launchd_agent(runner, &plist_str, LAUNCHD_SENTINEL_LABEL);
             if plist_path.exists() {
                 std::fs::remove_file(&plist_path)?;
             }
@@ -868,6 +907,7 @@ fn uninstall_sentinel_service_for_os(
                 backend: "launchd".to_string(),
                 unit_path: Some(plist_path),
                 detail: format!("Unloaded and removed LaunchAgent {LAUNCHD_SENTINEL_LABEL}"),
+                active: Some(false),
             })
         }
         SentinelOs::Windows => {
@@ -882,6 +922,7 @@ fn uninstall_sentinel_service_for_os(
                 backend: "windows-task-scheduler".to_string(),
                 unit_path: None,
                 detail: format!("Deleted scheduled task {WINDOWS_SENTINEL_TASK}"),
+                active: Some(false),
             })
         }
     }
@@ -1526,5 +1567,125 @@ mod tests {
             )),
             RecursiveMode::Recursive
         );
+    }
+
+    #[test]
+    fn sentinel_status_queries_real_scheduler_active_state_via_runner() {
+        struct QueryRunner {
+            resp: Result<String, String>,
+        }
+        impl TimerCommandRunner for QueryRunner {
+            fn run(&self, _program: &str, _args: &[&str]) -> Result<String, MonitorError> {
+                self.resp.clone().map_err(MonitorError::TimerCommand)
+            }
+        }
+
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let exe = Path::new("/usr/local/bin/broomie");
+
+        // Install Linux service unit so `installed == true`.
+        let install_runner = MockRunner::default();
+        install_sentinel_service_for_os(SentinelOs::Linux, &paths, exe, &install_runner)
+            .expect("install");
+
+        let linux_inactive = QueryRunner {
+            resp: Err(
+                "`systemctl --user is-active broomie-sentinel.service` exited with 3: inactive"
+                    .to_string(),
+            ),
+        };
+        let st_inact = sentinel_service_status_for_os_with_runner(
+            SentinelOs::Linux,
+            &paths,
+            Some(&linux_inactive),
+        );
+        assert!(st_inact.service_installed);
+        assert_eq!(st_inact.active, Some(false));
+
+        let linux_active = QueryRunner {
+            resp: Ok("active\n".to_string()),
+        };
+        let st_act = sentinel_service_status_for_os_with_runner(
+            SentinelOs::Linux,
+            &paths,
+            Some(&linux_active),
+        );
+        assert!(st_act.service_installed);
+        assert_eq!(st_act.active, Some(true));
+
+        // macOS launchctl print
+        install_sentinel_service_for_os(SentinelOs::MacOs, &paths, exe, &install_runner)
+            .expect("install mac");
+        let mac_running = QueryRunner {
+            resp: Ok("gui/501/com.broomie.sentinel = {\n\tstate = running\n}".to_string()),
+        };
+        assert_eq!(
+            sentinel_service_status_for_os_with_runner(
+                SentinelOs::MacOs,
+                &paths,
+                Some(&mac_running)
+            )
+            .active,
+            Some(true)
+        );
+        let mac_not_running = QueryRunner {
+            resp: Ok("gui/501/com.broomie.sentinel = {\n\tstate = not running\n}".to_string()),
+        };
+        assert_eq!(
+            sentinel_service_status_for_os_with_runner(
+                SentinelOs::MacOs,
+                &paths,
+                Some(&mac_not_running)
+            )
+            .active,
+            Some(false)
+        );
+
+        // Windows schtasks Status: Ready vs Disabled
+        let win_ready = QueryRunner {
+            resp: Ok("TaskName: \\BroomieSentinel\nStatus: Ready\n".to_string()),
+        };
+        let win_st = sentinel_service_status_for_os_with_runner(
+            SentinelOs::Windows,
+            &paths,
+            Some(&win_ready),
+        );
+        assert!(win_st.service_installed);
+        assert_eq!(win_st.active, Some(true));
+
+        let win_disabled = QueryRunner {
+            resp: Ok("TaskName: \\BroomieSentinel\nStatus: Disabled\n".to_string()),
+        };
+        assert_eq!(
+            sentinel_service_status_for_os_with_runner(
+                SentinelOs::Windows,
+                &paths,
+                Some(&win_disabled)
+            )
+            .active,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn mon21_nested_helper_app_in_trash_does_not_fire_app_trashed() {
+        let nested_in_trash =
+            PathBuf::from("/Users/alice/.Trash/Slack.app/Contents/Library/LoginItems/Helper.app");
+        assert!(
+            classify_sentinel_fs_event(
+                &EventKind::Create(notify::event::CreateKind::Folder),
+                &[nested_in_trash]
+            )
+            .is_none()
+        );
+        let top_level_in_trash = PathBuf::from("/Users/alice/.Trash/Slack.app");
+        let cand = classify_sentinel_fs_event(
+            &EventKind::Create(notify::event::CreateKind::Folder),
+            &[top_level_in_trash],
+        )
+        .unwrap_or_else(|| panic!("top-level trashed .app should still trigger"));
+        assert_eq!(cand.app_name, "Slack");
+        assert_eq!(cand.trigger_kind, SentinelTriggerKind::AppTrashed);
     }
 }

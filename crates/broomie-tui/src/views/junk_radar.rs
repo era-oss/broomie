@@ -1,4 +1,3 @@
-use broomie_core::Language;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -7,10 +6,11 @@ use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, 
 
 use crate::app::{AppState, FocusPane, RadarSubView};
 use crate::components::widgets::{
-    format_bytes, format_rate, format_signed_bytes, fractional_bar, render_inline_search_bar,
-    render_scrollable_paragraph, render_subview_strip,
+    compute_viewport_window, format_bytes, format_rate, format_signed_bytes, fractional_bar,
+    render_inline_search_bar, render_scrollable_paragraph, render_subview_strip,
+    render_windowed_table,
 };
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_pick};
 use crate::theme::ThemePalette;
 
 /// Renders `[7] Junk Radar`: 1-row borderless subview strip + Timer badge,
@@ -63,7 +63,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         None => Span::styled(format!(" {timer_lbl}: OFF "), palette.muted_style()),
     });
 
-    let mut subview_areas = std::mem::take(&mut state.subview_bar_areas);
+    let mut subview_areas = std::mem::take(&mut state.radar_subview_bar_areas);
     render_subview_strip(
         frame,
         rows[0],
@@ -73,13 +73,201 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         &palette,
         &mut subview_areas,
     );
-    state.subview_bar_areas = subview_areas;
+    state.radar_subview_bar_areas = subview_areas;
+
+    let content_area = if rows[1].height >= 8 {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(3)])
+            .split(rows[1]);
+        render_causal_forensics_banner(frame, split[0], state, &palette);
+        split[1]
+    } else {
+        rows[1]
+    };
 
     match state.radar_subview {
-        RadarSubView::Writers => render_writers(frame, rows[1], state),
-        RadarSubView::Growth => render_growth(frame, rows[1], state),
-        RadarSubView::Audit => render_audit(frame, rows[1], state),
-        RadarSubView::Sentinel => render_sentinel(frame, rows[1], state),
+        RadarSubView::Writers => render_writers(frame, content_area, state),
+        RadarSubView::Growth => render_growth(frame, content_area, state),
+        RadarSubView::Audit => render_audit(frame, content_area, state),
+        RadarSubView::Sentinel => render_sentinel(frame, content_area, state),
+    }
+}
+
+fn render_causal_forensics_banner(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let lang = state.language;
+    let line = if let Some(graph) = &state.causal_forensics {
+        let mut spans = vec![
+            Span::styled(
+                format!(" {} ", tr(lang, "forensics.tab_label")),
+                palette.pill_accent_style(),
+            ),
+            Span::raw(format!(
+                " {} {} · {} ({}) ",
+                graph.nodes.len(),
+                tr_pick(lang, "nodes", "nút"),
+                format_bytes(graph.total_attributed_growth_bytes),
+                tr_pick(
+                    lang,
+                    &format!("{} spike(s)", graph.spikes.len()),
+                    &format!("{} đột biến", graph.spikes.len()),
+                ),
+            )),
+        ];
+        if let Some(top_spike) = graph.spikes.first() {
+            spans.push(Span::styled(
+                format!("│ {} ", top_spike.explanation),
+                Style::default().fg(palette.warning),
+            ));
+        }
+        spans.push(Span::styled(
+            format!(
+                " [F] {} · [K] {}",
+                tr(lang, "forensics.build_btn"),
+                tr_pick(lang, "Remediate", "Khắc phục")
+            ),
+            palette.muted_style(),
+        ));
+        Line::from(spans)
+    } else {
+        Line::from(vec![
+            Span::styled(
+                format!(" {} ", tr(lang, "forensics.tab_label")),
+                palette.muted_style(),
+            ),
+            Span::raw(format!(
+                " {} · [F] {}",
+                tr(lang, "forensics.empty"),
+                tr(lang, "forensics.build_btn")
+            )),
+        ])
+    };
+    frame.render_widget(Paragraph::new(line).style(palette.surface_style()), area);
+}
+
+fn append_causal_forensics_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    let lang = state.language;
+    if !lines.is_empty() {
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(Span::styled(
+        format!(
+            "{} ([F] {} · [K] {})",
+            tr(lang, "forensics.title"),
+            tr(lang, "forensics.build_btn"),
+            tr_pick(lang, "Remediate", "Khắc phục")
+        ),
+        Style::default()
+            .fg(palette.accent_secondary)
+            .add_modifier(Modifier::BOLD),
+    )));
+    let Some(graph) = &state.causal_forensics else {
+        lines.push(Line::from(Span::styled(
+            format!("  {}", tr(lang, "forensics.empty")),
+            palette.muted_style(),
+        )));
+        return;
+    };
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("  {}: ", tr(lang, "forensics.causal_graph_title")),
+            palette.muted_style(),
+        ),
+        Span::raw(format!(
+            "{} nodes · {} edges · {} ({}h)",
+            graph.nodes.len(),
+            graph.edges.len(),
+            format_bytes(graph.total_attributed_growth_bytes),
+            graph.window_hours
+        )),
+    ]));
+    lines.push(Line::from(Span::styled(
+        format!("  {}:", tr(lang, "forensics.spike_timeline_title")),
+        palette.muted_style(),
+    )));
+    if graph.spikes.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!("    {}", tr(lang, "forensics.empty")),
+            palette.muted_style(),
+        )));
+        return;
+    }
+    let selected = state
+        .causal_spike_selected
+        .min(graph.spikes.len().saturating_sub(1));
+    for (idx, spike) in graph.spikes.iter().take(6).enumerate() {
+        let marker = if idx == selected { "▶ " } else { "  • " };
+        lines.push(Line::from(vec![
+            Span::styled(marker.to_string(), Style::default().fg(palette.accent)),
+            Span::styled(
+                format!(
+                    "[{} · {:.0}%] ",
+                    format_bytes(spike.spike_bytes),
+                    spike.confidence * 100.0
+                ),
+                Style::default().fg(palette.warning),
+            ),
+            Span::raw(spike.explanation.clone()),
+        ]));
+        for rem in &spike.remediations {
+            let (btn_lbl, rem_detail) = match rem {
+                broomie_core::monitor::ForensicsRemediationAction::CleanCachePath {
+                    label,
+                    estimated_bytes,
+                    path,
+                } => (
+                    tr(lang, "forensics.remediate_cache_btn"),
+                    format!(
+                        "{label} ({} · {})",
+                        format_bytes(*estimated_bytes),
+                        path.display()
+                    ),
+                ),
+                broomie_core::monitor::ForensicsRemediationAction::ReapOrphanMcp {
+                    pid,
+                    harness_id,
+                    label,
+                } => (
+                    tr(lang, "forensics.remediate_orphan_btn"),
+                    format!("{label} ({harness_id} PID {pid})"),
+                ),
+                broomie_core::monitor::ForensicsRemediationAction::PruneWorktree {
+                    worktree_path,
+                    branch,
+                    label,
+                } => (
+                    tr(lang, "forensics.remediate_worktree_btn"),
+                    format!(
+                        "{label} ({}{})",
+                        worktree_path.display(),
+                        branch
+                            .as_deref()
+                            .map(|b| format!(" [{b}]"))
+                            .unwrap_or_default()
+                    ),
+                ),
+            };
+            lines.push(Line::from(vec![
+                Span::raw("      -> "),
+                Span::styled(
+                    format!("[{btn_lbl}] "),
+                    Style::default().fg(palette.success),
+                ),
+                Span::styled(rem_detail, palette.muted_style()),
+            ]));
+        }
     }
 }
 
@@ -168,7 +356,55 @@ fn render_writers_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
         .fold(1.0_f64, f64::max);
 
     let bar_w = if inner.width < 68 { 6 } else { 10 };
-    let rows: Vec<Row<'_>> = writers
+
+    let table_area = if searching && inner.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        render_inline_search_bar(
+            frame,
+            chunks[0],
+            state.search_input.value(),
+            state.search_active,
+            matched_count,
+            total_count,
+            state.icon_set,
+            state.language,
+            &palette,
+        );
+        chunks[1]
+    } else {
+        inner
+    };
+
+    if matched_count == 0 {
+        drop(writers);
+        state.list_body_area = Rect::default();
+        state.radar_writers_table_state.select(None);
+        frame.render_widget(
+            Paragraph::new(tr(state.language, "radar.empty_report"))
+                .wrap(Wrap { trim: false })
+                .style(palette.muted_style()),
+            table_area,
+        );
+        return;
+    }
+
+    let list_body_rect = Rect::new(
+        table_area.x,
+        table_area.y.saturating_add(1),
+        table_area.width,
+        table_area.height.saturating_sub(1),
+    );
+    let selected_idx = state.radar_selected.min(matched_count - 1);
+    let (start, end) = compute_viewport_window(
+        Some(selected_idx),
+        state.radar_writers_table_state.offset(),
+        list_body_rect.height as usize,
+        matched_count,
+    );
+    let rows: Vec<Row<'_>> = writers[start..end]
         .iter()
         .map(|w| {
             let ratio = (w.peak_rate_bytes_per_sec / max_peak).clamp(0.0, 1.0);
@@ -194,49 +430,10 @@ fn render_writers_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
             ])
         })
         .collect();
-
-    let table_area = if searching && inner.height >= 2 {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Min(1)])
-            .split(inner);
-        render_inline_search_bar(
-            frame,
-            chunks[0],
-            state.search_input.value(),
-            state.search_active,
-            matched_count,
-            total_count,
-            state.icon_set,
-            state.language,
-            &palette,
-        );
-        chunks[1]
-    } else {
-        inner
-    };
-
+    let materialized_count = rows.len();
+    drop(writers);
+    state.list_body_area = list_body_rect;
     let mut table_state = std::mem::take(&mut state.radar_writers_table_state);
-    if rows.is_empty() {
-        state.list_body_area = Rect::default();
-        table_state.select(None);
-        frame.render_widget(
-            Paragraph::new(tr(state.language, "radar.empty_report"))
-                .wrap(Wrap { trim: false })
-                .style(palette.muted_style()),
-            table_area,
-        );
-        state.radar_writers_table_state = table_state;
-        return;
-    }
-
-    state.list_body_area = Rect::new(
-        table_area.x,
-        table_area.y.saturating_add(1),
-        table_area.width,
-        table_area.height.saturating_sub(1),
-    );
-    table_state.select(Some(state.radar_selected.min(rows.len() - 1)));
 
     let table = Table::new(
         rows,
@@ -260,7 +457,15 @@ fn render_writers_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
     )
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");
-    frame.render_stateful_widget(table, table_area, &mut table_state);
+    render_windowed_table(
+        frame,
+        table_area,
+        table,
+        materialized_count,
+        start,
+        Some(selected_idx),
+        &mut table_state,
+    );
     state.radar_writers_table_state = table_state;
 }
 
@@ -384,6 +589,7 @@ fn render_writers_inspector(
             palette.muted_style(),
         )));
     }
+    append_causal_forensics_lines(&mut lines, state, &palette);
 
     let max_scroll =
         render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
@@ -494,7 +700,20 @@ fn render_growth_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
         return;
     }
 
-    let rows: Vec<Row<'_>> = growth
+    let list_body_rect = Rect::new(
+        table_area.x,
+        table_area.y.saturating_add(1),
+        table_area.width,
+        table_area.height.saturating_sub(1),
+    );
+    let selected_idx = state.radar_selected.min(matched_count - 1);
+    let (start, end) = compute_viewport_window(
+        Some(selected_idx),
+        state.radar_growth_table_state.offset(),
+        list_body_rect.height as usize,
+        matched_count,
+    );
+    let rows: Vec<Row<'_>> = growth[start..end]
         .iter()
         .map(|g| {
             let delta_style = growth_delta_style(g.delta_bytes, &palette);
@@ -510,15 +729,10 @@ fn render_growth_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
             ])
         })
         .collect();
-
+    let materialized_count = rows.len();
+    drop(growth);
+    state.list_body_area = list_body_rect;
     let mut table_state = std::mem::take(&mut state.radar_growth_table_state);
-    state.list_body_area = Rect::new(
-        table_area.x,
-        table_area.y.saturating_add(1),
-        table_area.width,
-        table_area.height.saturating_sub(1),
-    );
-    table_state.select(Some(state.radar_selected.min(rows.len() - 1)));
 
     let table = Table::new(
         rows,
@@ -542,7 +756,15 @@ fn render_growth_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
     )
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");
-    frame.render_stateful_widget(table, table_area, &mut table_state);
+    render_windowed_table(
+        frame,
+        table_area,
+        table,
+        materialized_count,
+        start,
+        Some(selected_idx),
+        &mut table_state,
+    );
     state.radar_growth_table_state = table_state;
 }
 
@@ -647,6 +869,7 @@ fn render_growth_inspector(
             palette.muted_style(),
         )));
     }
+    append_causal_forensics_lines(&mut lines, state, &palette);
 
     let max_scroll =
         render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
@@ -679,22 +902,6 @@ fn render_audit_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
     let total_count = state.audit_logs.len();
     let filtered = state.filtered_audit_logs();
     let row_count = filtered.len();
-
-    let rows: Vec<Row<'_>> = filtered
-        .iter()
-        .map(|log| {
-            let outcome_style = audit_outcome_style(&log.outcome, &palette);
-            Row::new(vec![
-                Cell::from(log.timestamp.format("%Y-%m-%d %H:%M").to_string()),
-                Cell::from(log.cleaner_id.clone()),
-                Cell::from(log.deletion_mode.clone()),
-                Cell::from(Span::styled(log.outcome.clone(), outcome_style)),
-                Cell::from(format_bytes(log.size_bytes)),
-                Cell::from(log.path.clone()),
-            ])
-        })
-        .collect();
-    drop(filtered);
 
     let border_style = if state.focus_pane == FocusPane::Master {
         palette.focused_border_style()
@@ -756,7 +963,7 @@ fn render_audit_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
         return;
     }
 
-    state.list_body_area = Rect::new(
+    let list_body_rect = Rect::new(
         table_area.x,
         table_area.y.saturating_add(1),
         table_area.width,
@@ -764,8 +971,31 @@ fn render_audit_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
     );
     let selected_idx = state.radar_selected.min(row_count - 1);
 
+    let (start, end) = compute_viewport_window(
+        Some(selected_idx),
+        state.radar_audit_table_state.offset(),
+        list_body_rect.height as usize,
+        row_count,
+    );
+    let rows: Vec<Row<'_>> = filtered[start..end]
+        .iter()
+        .map(|log| {
+            let outcome_style = audit_outcome_style(&log.outcome, &palette);
+            Row::new(vec![
+                Cell::from(log.timestamp.format("%Y-%m-%d %H:%M").to_string()),
+                Cell::from(log.cleaner_id.clone()),
+                Cell::from(log.deletion_mode.clone()),
+                Cell::from(Span::styled(log.outcome.clone(), outcome_style)),
+                Cell::from(format_bytes(log.size_bytes)),
+                Cell::from(log.path.clone()),
+            ])
+        })
+        .collect();
+    let materialized_count = rows.len();
+    drop(filtered);
+    state.list_body_area = list_body_rect;
     let mut table_state = std::mem::take(&mut state.radar_audit_table_state);
-    table_state.select(Some(selected_idx));
+
     let table = Table::new(
         rows,
         [
@@ -790,7 +1020,15 @@ fn render_audit_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
     )
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");
-    frame.render_stateful_widget(table, table_area, &mut table_state);
+    render_windowed_table(
+        frame,
+        table_area,
+        table,
+        materialized_count,
+        start,
+        Some(selected_idx),
+        &mut table_state,
+    );
     state.radar_audit_table_state = table_state;
 }
 
@@ -947,34 +1185,6 @@ fn render_sentinel_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
     let events = state.filtered_sentinel_events();
     let row_count = events.len();
 
-    let rows: Vec<Row<'_>> = events
-        .iter()
-        .map(|ev| {
-            let (ack_lbl, new_lbl) = match state.language {
-                Language::En => ("Ack", "New"),
-                Language::Vi => ("Đã xem", "Mới"),
-            };
-            let status_cell = if ev.acknowledged {
-                Cell::from(Span::styled(ack_lbl, palette.muted_style()))
-            } else {
-                Cell::from(Span::styled(
-                    new_lbl,
-                    Style::default()
-                        .fg(palette.warning)
-                        .add_modifier(Modifier::BOLD),
-                ))
-            };
-            Row::new(vec![
-                Cell::from(ev.app_name.clone()),
-                Cell::from(ev.remnant_count.to_string()),
-                Cell::from(format_bytes(ev.remnant_bytes)),
-                status_cell,
-                Cell::from(ev.trigger_path.clone()),
-            ])
-        })
-        .collect();
-    drop(events);
-
     let border_style = if state.focus_pane == FocusPane::Master {
         palette.focused_border_style()
     } else {
@@ -1033,15 +1243,48 @@ fn render_sentinel_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
         return;
     }
 
-    state.list_body_area = Rect::new(
+    let list_body_rect = Rect::new(
         table_area.x,
         table_area.y.saturating_add(1),
         table_area.width,
         table_area.height.saturating_sub(1),
     );
     let selected_idx = state.radar_selected.min(row_count - 1);
+    let (start, end) = compute_viewport_window(
+        Some(selected_idx),
+        state.radar_sentinel_table_state.offset(),
+        list_body_rect.height as usize,
+        row_count,
+    );
+    let ack_lbl = tr_pick(state.language, "Ack", "Đã xem");
+    let new_lbl = tr_pick(state.language, "New", "Mới");
+    let rows: Vec<Row<'_>> = events[start..end]
+        .iter()
+        .map(|ev| {
+            let status_cell = if ev.acknowledged {
+                Cell::from(Span::styled(ack_lbl, palette.muted_style()))
+            } else {
+                Cell::from(Span::styled(
+                    new_lbl,
+                    Style::default()
+                        .fg(palette.warning)
+                        .add_modifier(Modifier::BOLD),
+                ))
+            };
+            Row::new(vec![
+                Cell::from(ev.app_name.clone()),
+                Cell::from(ev.remnant_count.to_string()),
+                Cell::from(format_bytes(ev.remnant_bytes)),
+                status_cell,
+                Cell::from(ev.trigger_path.clone()),
+            ])
+        })
+        .collect();
+    let materialized_count = rows.len();
+    drop(events);
+    state.list_body_area = list_body_rect;
     let mut table_state = std::mem::take(&mut state.radar_sentinel_table_state);
-    table_state.select(Some(selected_idx));
+
     let table = Table::new(
         rows,
         [
@@ -1064,7 +1307,15 @@ fn render_sentinel_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
     )
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");
-    frame.render_stateful_widget(table, table_area, &mut table_state);
+    render_windowed_table(
+        frame,
+        table_area,
+        table,
+        materialized_count,
+        start,
+        Some(selected_idx),
+        &mut table_state,
+    );
     state.radar_sentinel_table_state = table_state;
 }
 

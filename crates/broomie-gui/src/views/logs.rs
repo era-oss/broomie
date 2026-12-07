@@ -134,16 +134,9 @@ pub fn render<S: GuiHost>(
                 .a11y_hidden()
                 .child(el().size(6.0, 6.0).radius(3.0).fill(k.c.info.fg))
                 .child(
-                    text(format!(
-                        "{} {}",
-                        match lang {
-                            Language::En => "Info",
-                            Language::Vi => "Thông tin",
-                        },
-                        counts.infos
-                    ))
-                    .font(k.ty.small)
-                    .color(k.c.text_muted),
+                    text(format!("{} {}", tr(lang, "gui.logs.info"), counts.infos))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
                 ),
         );
 
@@ -159,13 +152,10 @@ pub fn render<S: GuiHost>(
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_weak)
         .child(
-            text(match lang {
-                Language::En => "Session:",
-                Language::Vi => "Phiên:",
-            })
-            .font(k.ty.small_medium)
-            .color(k.c.text_muted)
-            .px(6.0),
+            text(tr(lang, "gui.logs.session"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted)
+                .px(6.0),
         )
         .child(semantic_pill_button(
             theme,
@@ -327,13 +317,7 @@ pub fn render<S: GuiHost>(
                         ),
                 );
             if has_detail {
-                row_el = row_el.child(neutral_badge(
-                    theme,
-                    match lang {
-                        Language::En => "Detail",
-                        Language::Vi => "Chi tiết",
-                    },
-                ));
+                row_el = row_el.child(neutral_badge(theme, tr(lang, "logs.field_detail")));
             }
             list_inner = list_inner.child(
                 row_el.child(
@@ -482,31 +466,25 @@ fn mount_log_detail_modal<S: GuiHost>(
         && !detail.trim().is_empty()
     {
         let detail_copy = detail.clone();
-        let detail_toast = match lang {
-            Language::En => "Copied raw diagnostic detail to clipboard.",
-            Language::Vi => "Đã chép chi tiết nhật ký vào clipboard.",
-        };
+        let detail_toast = tr(lang, "gui.logs.copied_raw_diagnostic_detail_to");
         let entry_id = entry.id;
         let detail_open = state.log_raw_detail_expanded.contains(&entry_id);
-        let copy_raw_btn = Button::new(match lang {
-            Language::En => "Copy",
-            Language::Vi => "Chép",
-        })
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Mini)
-        .icon(&glyphs::COPY)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(
-                s,
-                tx,
-                GuiAction::CopyText {
-                    text: detail_copy.clone(),
-                    toast_message: detail_toast.to_string(),
-                },
-            );
-        })
-        .build(k)
-        .key("log-detail-copy-raw-btn");
+        let copy_raw_btn = Button::new(tr(lang, "key.copy"))
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Mini)
+            .icon(&glyphs::COPY)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::CopyText {
+                        text: detail_copy.clone(),
+                        toast_message: detail_toast.to_string(),
+                    },
+                );
+            })
+            .build(k)
+            .key("log-detail-copy-raw-btn");
 
         scroll_inner = scroll_inner.child(
             col()
@@ -574,10 +552,7 @@ fn mount_log_detail_modal<S: GuiHost>(
         .scroll_bar(k);
 
     let issue_url = build_prefilled_github_issue_url(entry, &report_md);
-    let issue_toast = match lang {
-        Language::En => "Opening prefilled GitHub issue in browser...",
-        Language::Vi => "Đang mở trang tạo GitHub Issue điền sẵn...",
-    };
+    let issue_toast = tr(lang, "gui.logs.opening_prefilled_github_issue_in");
 
     let footer = row()
         .w_full()
@@ -586,19 +561,16 @@ fn mount_log_detail_modal<S: GuiHost>(
         .flex_wrap()
         .justify_end()
         .child(
-            Button::new(match lang {
-                Language::En => "Open GitHub Issue (Prefilled)",
-                Language::Vi => "Mở GitHub Issue (Điền sẵn)",
-            })
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                open_github_issue_url(&issue_url);
-                s.gui_mut().status_message = issue_toast.to_string();
-                let _ = tx;
-            })
-            .build(k)
-            .key("log-open-github-issue-btn"),
+            Button::new(tr(lang, "gui.logs.open_github_issue_prefilled"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    open_github_issue_url(&issue_url);
+                    s.gui_mut().status_message = issue_toast.to_string();
+                    let _ = tx;
+                })
+                .build(k)
+                .key("log-open-github-issue-btn"),
         )
         .child(
             Button::new(tr(lang, "gui.logs.copy_bug_report"))

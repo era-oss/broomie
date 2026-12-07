@@ -1,0 +1,355 @@
+# Bundled AI Coding Agent Model Pricing Catalog for `broomie-monitor` (`ccusage` Engine)
+# Embedded at compile time (< 2 MB, zero startup network calls).
+# User overrides from `~/.config/broomie/data/pricing.toml` are merged by matching pattern key.
+#
+# Prices are USD per 1,000,000 tokens.
+
+[models."claude-opus-4-6"]
+input_per_1m_usd = 5.00
+output_per_1m_usd = 25.00
+cache_create_per_1m_usd = 6.25
+cache_read_per_1m_usd = 0.50
+context_window_tokens = 200000
+
+[models."claude-opus-4-5"]
+input_per_1m_usd = 5.00
+output_per_1m_usd = 25.00
+cache_create_per_1m_usd = 6.25
+cache_read_per_1m_usd = 0.50
+context_window_tokens = 200000
+
+[models."claude-opus-4-1"]
+input_per_1m_usd = 15.00
+output_per_1m_usd = 75.00
+cache_create_per_1m_usd = 18.75
+cache_read_per_1m_usd = 1.50
+context_window_tokens = 200000
+
+[models."claude-opus-4"]
+input_per_1m_usd = 15.00
+output_per_1m_usd = 75.00
+cache_create_per_1m_usd = 18.75
+cache_read_per_1m_usd = 1.50
+context_window_tokens = 200000
+
+[models."claude-sonnet-4-6"]
+input_per_1m_usd = 3.00
+output_per_1m_usd = 15.00
+cache_create_per_1m_usd = 3.75
+cache_read_per_1m_usd = 0.30
+context_window_tokens = 200000
+
+[models."claude-sonnet-4-5"]
+input_per_1m_usd = 3.00
+output_per_1m_usd = 15.00
+cache_create_per_1m_usd = 3.75
+cache_read_per_1m_usd = 0.30
+context_window_tokens = 200000
+
+[models."claude-sonnet-4"]
+input_per_1m_usd = 3.00
+output_per_1m_usd = 15.00
+cache_create_per_1m_usd = 3.75
+cache_read_per_1m_usd = 0.30
+context_window_tokens = 200000
+
+[models."claude-haiku-4-5"]
+input_per_1m_usd = 1.00
+output_per_1m_usd = 5.00
+cache_create_per_1m_usd = 1.25
+cache_read_per_1m_usd = 0.10
+context_window_tokens = 200000
+
+[models."claude-3-7-sonnet"]
+input_per_1m_usd = 3.00
+output_per_1m_usd = 15.00
+cache_create_per_1m_usd = 3.75
+cache_read_per_1m_usd = 0.30
+context_window_tokens = 200000
+
+[models."claude-3-5-sonnet"]
+input_per_1m_usd = 3.00
+output_per_1m_usd = 15.00
+cache_create_per_1m_usd = 3.75
+cache_read_per_1m_usd = 0.30
+context_window_tokens = 200000
+
+[models."claude-3-5-haiku"]
+input_per_1m_usd = 0.80
+output_per_1m_usd = 4.00
+cache_create_per_1m_usd = 1.00
+cache_read_per_1m_usd = 0.08
+context_window_tokens = 200000
+
+[models."claude-3-opus"]
+input_per_1m_usd = 15.00
+output_per_1m_usd = 75.00
+cache_create_per_1m_usd = 18.75
+cache_read_per_1m_usd = 1.50
+context_window_tokens = 200000
+
+[models."claude-3-haiku"]
+input_per_1m_usd = 0.25
+output_per_1m_usd = 1.25
+cache_create_per_1m_usd = 0.30
+cache_read_per_1m_usd = 0.03
+context_window_tokens = 200000
+
+[models."claude-opus"]
+input_per_1m_usd = 15.00
+output_per_1m_usd = 75.00
+cache_create_per_1m_usd = 18.75
+cache_read_per_1m_usd = 1.50
+context_window_tokens = 200000
+
+[models."claude-sonnet"]
+input_per_1m_usd = 3.00
+output_per_1m_usd = 15.00
+cache_create_per_1m_usd = 3.75
+cache_read_per_1m_usd = 0.30
+context_window_tokens = 200000
+
+[models."claude-haiku"]
+input_per_1m_usd = 1.00
+output_per_1m_usd = 5.00
+cache_create_per_1m_usd = 1.25
+cache_read_per_1m_usd = 0.10
+context_window_tokens = 200000
+
+[models."gpt-5.4"]
+input_per_1m_usd = 2.50
+output_per_1m_usd = 15.00
+cache_create_per_1m_usd = 2.50
+cache_read_per_1m_usd = 0.25
+context_window_tokens = 1000000
+
+[models."gpt-5.3-codex"]
+input_per_1m_usd = 1.75
+output_per_1m_usd = 14.00
+cache_create_per_1m_usd = 1.75
+cache_read_per_1m_usd = 0.175
+context_window_tokens = 400000
+
+[models."gpt-5.2-codex"]
+input_per_1m_usd = 1.75
+output_per_1m_usd = 14.00
+cache_create_per_1m_usd = 1.75
+cache_read_per_1m_usd = 0.175
+context_window_tokens = 400000
+
+[models."gpt-5.1-codex"]
+input_per_1m_usd = 1.25
+output_per_1m_usd = 10.00
+cache_create_per_1m_usd = 1.25
+cache_read_per_1m_usd = 0.125
+context_window_tokens = 400000
+
+[models."gpt-5-codex"]
+input_per_1m_usd = 1.25
+output_per_1m_usd = 10.00
+cache_create_per_1m_usd = 1.25
+cache_read_per_1m_usd = 0.125
+context_window_tokens = 400000
+
+[models."gpt-5-mini"]
+input_per_1m_usd = 0.25
+output_per_1m_usd = 2.00
+cache_create_per_1m_usd = 0.25
+cache_read_per_1m_usd = 0.025
+context_window_tokens = 400000
+
+[models."gpt-5-nano"]
+input_per_1m_usd = 0.05
+output_per_1m_usd = 0.40
+cache_create_per_1m_usd = 0.05
+cache_read_per_1m_usd = 0.005
+context_window_tokens = 400000
+
+[models."gpt-5"]
+input_per_1m_usd = 1.25
+output_per_1m_usd = 10.00
+cache_create_per_1m_usd = 1.25
+cache_read_per_1m_usd = 0.125
+context_window_tokens = 400000
+
+[models."codex-mini"]
+input_per_1m_usd = 1.50
+output_per_1m_usd = 6.00
+cache_create_per_1m_usd = 1.50
+cache_read_per_1m_usd = 0.375
+context_window_tokens = 200000
+
+[models."o4-mini"]
+input_per_1m_usd = 1.10
+output_per_1m_usd = 4.40
+cache_create_per_1m_usd = 1.10
+cache_read_per_1m_usd = 0.275
+context_window_tokens = 200000
+
+[models."o3-mini"]
+input_per_1m_usd = 1.10
+output_per_1m_usd = 4.40
+cache_create_per_1m_usd = 1.10
+cache_read_per_1m_usd = 0.275
+context_window_tokens = 200000
+
+[models."o3"]
+input_per_1m_usd = 2.00
+output_per_1m_usd = 8.00
+cache_create_per_1m_usd = 2.00
+cache_read_per_1m_usd = 0.50
+context_window_tokens = 200000
+
+[models."o1"]
+input_per_1m_usd = 15.00
+output_per_1m_usd = 60.00
+cache_create_per_1m_usd = 15.00
+cache_read_per_1m_usd = 7.50
+context_window_tokens = 200000
+
+[models."gpt-4.1-nano"]
+input_per_1m_usd = 0.10
+output_per_1m_usd = 0.40
+cache_create_per_1m_usd = 0.10
+cache_read_per_1m_usd = 0.025
+context_window_tokens = 1000000
+
+[models."gpt-4.1-mini"]
+input_per_1m_usd = 0.40
+output_per_1m_usd = 1.60
+cache_create_per_1m_usd = 0.40
+cache_read_per_1m_usd = 0.10
+context_window_tokens = 1000000
+
+[models."gpt-4.1"]
+input_per_1m_usd = 2.00
+output_per_1m_usd = 8.00
+cache_create_per_1m_usd = 2.00
+cache_read_per_1m_usd = 0.50
+context_window_tokens = 1000000
+
+[models."gpt-4o-mini"]
+input_per_1m_usd = 0.15
+output_per_1m_usd = 0.60
+cache_create_per_1m_usd = 0.15
+cache_read_per_1m_usd = 0.075
+context_window_tokens = 128000
+
+[models."gpt-4o"]
+input_per_1m_usd = 2.50
+output_per_1m_usd = 10.00
+cache_create_per_1m_usd = 2.50
+cache_read_per_1m_usd = 1.25
+context_window_tokens = 128000
+
+[models."gemini-3-pro"]
+input_per_1m_usd = 2.00
+output_per_1m_usd = 12.00
+cache_create_per_1m_usd = 2.00
+cache_read_per_1m_usd = 0.20
+context_window_tokens = 1000000
+
+[models."gemini-3-flash"]
+input_per_1m_usd = 0.50
+output_per_1m_usd = 3.00
+cache_create_per_1m_usd = 0.50
+cache_read_per_1m_usd = 0.05
+context_window_tokens = 1000000
+
+[models."gemini-2.5-pro"]
+input_per_1m_usd = 1.25
+output_per_1m_usd = 10.00
+cache_create_per_1m_usd = 1.25
+cache_read_per_1m_usd = 0.31
+context_window_tokens = 1000000
+
+[models."gemini-2.5-flash-lite"]
+input_per_1m_usd = 0.10
+output_per_1m_usd = 0.40
+cache_create_per_1m_usd = 0.10
+cache_read_per_1m_usd = 0.025
+context_window_tokens = 1000000
+
+[models."gemini-2.5-flash"]
+input_per_1m_usd = 0.30
+output_per_1m_usd = 2.50
+cache_create_per_1m_usd = 0.30
+cache_read_per_1m_usd = 0.075
+context_window_tokens = 1000000
+
+[models."gemini-2.0-flash"]
+input_per_1m_usd = 0.10
+output_per_1m_usd = 0.40
+cache_create_per_1m_usd = 0.10
+cache_read_per_1m_usd = 0.025
+context_window_tokens = 1000000
+
+[models."deepseek-reasoner"]
+input_per_1m_usd = 0.55
+output_per_1m_usd = 2.19
+cache_create_per_1m_usd = 0.55
+cache_read_per_1m_usd = 0.14
+context_window_tokens = 128000
+
+[models."deepseek-r1"]
+input_per_1m_usd = 0.55
+output_per_1m_usd = 2.19
+cache_create_per_1m_usd = 0.55
+cache_read_per_1m_usd = 0.14
+context_window_tokens = 128000
+
+[models."deepseek-chat"]
+input_per_1m_usd = 0.27
+output_per_1m_usd = 1.10
+cache_create_per_1m_usd = 0.27
+cache_read_per_1m_usd = 0.07
+context_window_tokens = 128000
+
+[models."deepseek-v3"]
+input_per_1m_usd = 0.27
+output_per_1m_usd = 1.10
+cache_create_per_1m_usd = 0.27
+cache_read_per_1m_usd = 0.07
+context_window_tokens = 128000
+
+[models."qwen3-coder"]
+input_per_1m_usd = 0.30
+output_per_1m_usd = 1.20
+cache_create_per_1m_usd = 0.30
+cache_read_per_1m_usd = 0.06
+context_window_tokens = 262144
+
+[models."qwen-2.5-coder"]
+input_per_1m_usd = 0.20
+output_per_1m_usd = 0.60
+cache_create_per_1m_usd = 0.20
+cache_read_per_1m_usd = 0.05
+context_window_tokens = 128000
+
+[models."grok-code"]
+input_per_1m_usd = 0.20
+output_per_1m_usd = 1.50
+cache_create_per_1m_usd = 0.20
+cache_read_per_1m_usd = 0.02
+context_window_tokens = 256000
+
+[models."grok-3"]
+input_per_1m_usd = 3.00
+output_per_1m_usd = 15.00
+cache_create_per_1m_usd = 3.00
+cache_read_per_1m_usd = 0.75
+context_window_tokens = 131072
+
+[models."codestral"]
+input_per_1m_usd = 0.30
+output_per_1m_usd = 0.90
+cache_create_per_1m_usd = 0.30
+cache_read_per_1m_usd = 0.10
+context_window_tokens = 256000
+
+[models."devstral"]
+input_per_1m_usd = 0.10
+output_per_1m_usd = 0.30
+cache_create_per_1m_usd = 0.10
+cache_read_per_1m_usd = 0.05
+context_window_tokens = 128000

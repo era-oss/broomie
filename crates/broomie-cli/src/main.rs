@@ -80,7 +80,33 @@ fn main() -> miette::Result<()> {
         return Ok(());
     }
 
-    let is_tui = matches!(cli.command, None | Some(Commands::Monitor));
+    if let Some(Commands::Manpage) = cli.command {
+        let mut stdout = std::io::stdout();
+        commands::manpage::write_manpage(&mut stdout)?;
+        return Ok(());
+    }
+
+    if let Some(Commands::SecretRun(args)) = cli.command {
+        let status = commands::secret_run::run_secret_run(args)?;
+        if status.success() {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            let code = status
+                .code()
+                .unwrap_or_else(|| status.signal().map_or(1, |sig| 128 + sig));
+            std::process::exit(code);
+        }
+        #[cfg(not(unix))]
+        {
+            std::process::exit(status.code().unwrap_or(1));
+        }
+    }
+
+    let is_tui = cli.command.is_none()
+        || matches!(&cli.command, Some(Commands::Monitor(m)) if m.locks.is_empty());
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -130,6 +156,7 @@ async fn async_main(cli: Cli) -> miette::Result<()> {
             Some(Commands::Recover(r))
                 if matches!(&r.command, RecoverSubcommand::Scan(s) if s.detach)
                     || matches!(&r.command, RecoverSubcommand::Image(i) if i.detach)
+                    || matches!(&r.command, RecoverSubcommand::Ddrescue(i) if i.detach)
         );
     if is_detached_scan {
         execute_detached_scan(cli, &mut stdout).await?;
@@ -140,12 +167,20 @@ async fn async_main(cli: Cli) -> miette::Result<()> {
         return Ok(());
     }
 
-    let client_kind = if matches!(cli.command, None | Some(Commands::Monitor)) {
+    let client_kind = if cli.command.is_none()
+        || matches!(&cli.command, Some(Commands::Monitor(m)) if m.locks.is_empty())
+    {
         ClientKind::Tui
     } else {
         ClientKind::Cli
     };
-    let backend = connect_or_fallback(cli.standalone, client_kind)
+    let force_standalone = cli.standalone
+        || matches!(&cli.command, Some(Commands::Helper(_)))
+        || matches!(
+            &cli.command,
+            Some(Commands::Recover(r)) if matches!(&r.command, RecoverSubcommand::Unlock(_))
+        );
+    let backend = connect_or_fallback(force_standalone, client_kind)
         .await
         .into_diagnostic()?;
     execute_cli(cli, backend.clone(), &mut stdout).await?;

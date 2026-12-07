@@ -2,14 +2,17 @@ use std::io::Write;
 use std::sync::Arc;
 
 use broomie_core::monitor::{
-    AgentNode, AgentRole, AgentState, AgentTreeSnapshot, DuplicateMcpAlert, ReapAction, ReapReport,
+    AgentNode, AgentRole, AgentState, AgentTreeSnapshot, AgentUsageReport, DuplicateMcpAlert,
+    ReapAction, ReapReport, UsageTokenTotals,
 };
-use broomie_core::{CoreBackend, CoreCommand, CoreEvent};
+use broomie_core::{
+    AgentFlightSessionSummary, CoreBackend, CoreCommand, CoreEvent, FlightRewindReport,
+};
 use miette::{IntoDiagnostic, miette};
 
-use crate::cli::{AgentsArgs, AgentsSubcommand};
+use crate::cli::{AgentsArgs, AgentsFlightArgs, AgentsFlightSubcommand, AgentsSubcommand};
 use crate::commands::{ConfirmPolicy, run_command};
-use crate::output::{format_age_secs, format_bytes, write_json};
+use crate::output::{format_age_secs, format_bytes, pad_display, write_json};
 
 pub async fn run(
     args: AgentsArgs,
@@ -45,6 +48,14 @@ pub async fn run(
                 out,
             )
             .await
+        }
+        AgentsSubcommand::Usage {
+            statusline,
+            harness,
+            json,
+        } => run_usage(statusline, harness, json, backend, out).await,
+        AgentsSubcommand::Flight(flight_args) => {
+            run_flight(flight_args, confirm, backend, out).await
         }
     }
 }
@@ -362,6 +373,472 @@ fn write_reap_human(out: &mut dyn Write, report: &ReapReport) -> miette::Result<
         for (pid, err) in &report.failed {
             writeln!(out, "  - pid {pid}: {err}").into_diagnostic()?;
         }
+    }
+    Ok(())
+}
+
+const AGENT_USAGE_CROSS_HARNESS_FIELDS: [&str; 4] = [
+    "rolling_window",
+    "by_day",
+    "unpriced_model_count",
+    "files_cache_hit",
+];
+
+fn agent_usage_filtered_json(
+    report: &AgentUsageReport,
+    harness_filter: &str,
+    statusline_only: bool,
+) -> serde_json::Value {
+    let mut value = if statusline_only {
+        serde_json::json!({
+            "statusline_compact": report.statusline_compact,
+            "totals": report.totals,
+            "rolling_window": serde_json::Value::Null,
+        })
+    } else {
+        serde_json::to_value(report).unwrap_or_else(|_| serde_json::json!({}))
+    };
+
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "harness_filter".to_string(),
+            serde_json::Value::String(harness_filter.trim().to_string()),
+        );
+        if statusline_only {
+            obj.insert(
+                "unavailable_with_harness_filter".to_string(),
+                serde_json::json!(["rolling_window"]),
+            );
+            obj.insert(
+                "harness_filter_note".to_string(),
+                serde_json::Value::String(
+                    "rolling_window is only computed across all harnesses and is omitted (null) when --harness is set; run without --harness to see the 5h window."
+                        .to_string(),
+                ),
+            );
+        } else {
+            for field in AGENT_USAGE_CROSS_HARNESS_FIELDS {
+                obj.insert(field.to_string(), serde_json::Value::Null);
+            }
+            obj.insert(
+                "unavailable_with_harness_filter".to_string(),
+                serde_json::json!(AGENT_USAGE_CROSS_HARNESS_FIELDS),
+            );
+            obj.insert(
+                "harness_filter_note".to_string(),
+                serde_json::Value::String(
+                    "rolling_window, by_day, unpriced_model_count, and files_cache_hit are only computed across all harnesses and are omitted (null) when --harness is set; run without --harness to see them."
+                        .to_string(),
+                ),
+            );
+        }
+    }
+    value
+}
+
+async fn run_usage(
+    statusline: bool,
+    harness: Option<String>,
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let persist_offsets = !backend.is_read_only();
+    let events = run_command(backend, CoreCommand::ScanAgentUsage { persist_offsets }).await?;
+    let mut report = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::AgentUsageReady(r) => Some(*r),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit AgentUsageReady event"))?;
+
+    if let Some(ref target_harness) = harness {
+        filter_usage_report_by_harness(&mut report, target_harness);
+    }
+
+    if statusline {
+        if json {
+            if let Some(ref target_harness) = harness {
+                let val = agent_usage_filtered_json(&report, target_harness, true);
+                return write_json(out, &val);
+            }
+            return write_json(
+                out,
+                &serde_json::json!({
+                    "statusline_compact": report.statusline_compact,
+                    "totals": report.totals,
+                    "rolling_window": report.rolling_window,
+                }),
+            );
+        }
+        writeln!(out, "{}", report.statusline_compact).into_diagnostic()?;
+        return Ok(());
+    }
+
+    if json {
+        if let Some(ref target_harness) = harness {
+            let val = agent_usage_filtered_json(&report, target_harness, false);
+            return write_json(out, &val);
+        }
+        return write_json(out, &report);
+    }
+
+    write_usage_human(out, &report, harness.as_deref())
+}
+
+fn filter_usage_report_by_harness(report: &mut AgentUsageReport, target_harness: &str) {
+    let needle = target_harness.trim().to_ascii_lowercase();
+    report
+        .by_harness
+        .retain(|h| h.harness_id.to_ascii_lowercase() == needle);
+    report
+        .by_project
+        .retain(|p| p.harness_id.to_ascii_lowercase() == needle);
+    report
+        .mcp_bloat_alerts
+        .retain(|a| a.harness_id.to_ascii_lowercase() == needle);
+    // `by_day`, `rolling_window`, `unpriced_model_count`, and `files_cache_hit` only carry
+    // cross-harness aggregates in `AgentUsageReport`; clear/zero them so filtered reports never
+    // present cross-harness figures as single-harness usage.
+    report.by_day.clear();
+    report.unpriced_model_count = 0;
+    report.files_scanned = report.by_harness.iter().map(|h| h.file_count).sum();
+    report.files_cache_hit = 0;
+    report.rolling_window = broomie_core::monitor::RollingQuotaWindow {
+        window_hours: report.rolling_window.window_hours,
+        ..Default::default()
+    };
+
+    let mut input_tokens = 0u64;
+    let mut output_tokens = 0u64;
+    let mut cache_create_tokens = 0u64;
+    let mut cache_read_tokens = 0u64;
+    let mut total_tokens = 0u64;
+    let mut estimated_usd = 0.0f64;
+
+    for h in &report.by_harness {
+        input_tokens = input_tokens.saturating_add(h.totals.input_tokens);
+        output_tokens = output_tokens.saturating_add(h.totals.output_tokens);
+        cache_create_tokens = cache_create_tokens.saturating_add(h.totals.cache_create_tokens);
+        cache_read_tokens = cache_read_tokens.saturating_add(h.totals.cache_read_tokens);
+        total_tokens = total_tokens.saturating_add(h.totals.total_tokens);
+        estimated_usd += h.totals.estimated_usd;
+    }
+
+    let prompt_denom = input_tokens
+        .saturating_add(cache_create_tokens)
+        .saturating_add(cache_read_tokens);
+    let prompt_cache_hit_ratio_pct = if prompt_denom == 0 {
+        0.0
+    } else {
+        (cache_read_tokens as f64 / prompt_denom as f64) * 100.0
+    };
+
+    report.totals = UsageTokenTotals {
+        input_tokens,
+        output_tokens,
+        cache_create_tokens,
+        cache_read_tokens,
+        total_tokens,
+        prompt_cache_hit_ratio_pct,
+        estimated_usd,
+    };
+    report.statusline_compact = format!(
+        "{}: {} | ${:.2} | {:.0}% cache",
+        target_harness.trim(),
+        format_tokens_compact(total_tokens),
+        estimated_usd,
+        prompt_cache_hit_ratio_pct
+    );
+}
+
+fn format_tokens_compact(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.2}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}K", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn write_usage_human(
+    out: &mut dyn Write,
+    report: &AgentUsageReport,
+    harness_filter: Option<&str>,
+) -> miette::Result<()> {
+    let filter_note = harness_filter
+        .map(|h| format!(" [harness: {h}]"))
+        .unwrap_or_default();
+    if harness_filter.is_some() {
+        writeln!(
+            out,
+            "AI Coding Agent Usage & Cost Telemetry{filter_note} (files: {})",
+            report.files_scanned
+        )
+        .into_diagnostic()?;
+    } else {
+        writeln!(
+            out,
+            "AI Coding Agent Usage & Cost Telemetry (files: {}, cache_hits: {}, unpriced_models: {})",
+            report.files_scanned, report.files_cache_hit, report.unpriced_model_count
+        )
+        .into_diagnostic()?;
+    }
+    writeln!(
+        out,
+        "  Totals:         {} tokens (in={}, out={}, cache_create={}, cache_read={}) | cache_hit={:.1}% | est=${:.2}",
+        format_tokens_compact(report.totals.total_tokens),
+        format_tokens_compact(report.totals.input_tokens),
+        format_tokens_compact(report.totals.output_tokens),
+        format_tokens_compact(report.totals.cache_create_tokens),
+        format_tokens_compact(report.totals.cache_read_tokens),
+        report.totals.prompt_cache_hit_ratio_pct,
+        report.totals.estimated_usd
+    )
+    .into_diagnostic()?;
+    if harness_filter.is_some() {
+        writeln!(
+            out,
+            "  {}h Window:      unavailable when --harness filter is active (run without --harness for cross-harness 5h window)",
+            report.rolling_window.window_hours,
+        )
+        .into_diagnostic()?;
+    } else {
+        writeln!(
+            out,
+            "  {}h Window:      {} tokens | ${:.2} | burn=${:.2}/h ({:.0} tok/min)",
+            report.rolling_window.window_hours,
+            format_tokens_compact(report.rolling_window.window_tokens),
+            report.rolling_window.window_usd,
+            report.rolling_window.burn_rate_usd_per_hour,
+            report.rolling_window.burn_rate_tokens_per_min
+        )
+        .into_diagnostic()?;
+    }
+    writeln!(out, "  Statusline:     {}", report.statusline_compact).into_diagnostic()?;
+
+    if !report.by_harness.is_empty() {
+        writeln!(out).into_diagnostic()?;
+        writeln!(out, "== By Harness ==").into_diagnostic()?;
+        writeln!(
+            out,
+            "  {:<14} {:>10} {:>10} {:>9} {:>10}  FILES",
+            "HARNESS", "TOKENS", "CACHE_HIT", "USD", "CACHE_RD"
+        )
+        .into_diagnostic()?;
+        for h in &report.by_harness {
+            writeln!(
+                out,
+                "  {} {:>10} {:>9.1}% {:>8.2} {:>10}  {}",
+                pad_display(&h.harness_id, 14),
+                format_tokens_compact(h.totals.total_tokens),
+                h.totals.prompt_cache_hit_ratio_pct,
+                h.totals.estimated_usd,
+                format_tokens_compact(h.totals.cache_read_tokens),
+                h.file_count
+            )
+            .into_diagnostic()?;
+        }
+    }
+
+    if !report.by_project.is_empty() {
+        writeln!(out).into_diagnostic()?;
+        writeln!(out, "== Top Projects ==").into_diagnostic()?;
+        for p in report.by_project.iter().take(15) {
+            writeln!(
+                out,
+                "  [{:<10}] {:>10} tok  ${:<7.2}  {}",
+                p.harness_id,
+                format_tokens_compact(p.totals.total_tokens),
+                p.totals.estimated_usd,
+                p.project_path
+            )
+            .into_diagnostic()?;
+        }
+    }
+
+    if !report.mcp_bloat_alerts.is_empty() {
+        writeln!(out).into_diagnostic()?;
+        writeln!(
+            out,
+            "== MCP Context Bloat Alerts ({}) ==",
+            report.mcp_bloat_alerts.len()
+        )
+        .into_diagnostic()?;
+        for alert in &report.mcp_bloat_alerts {
+            writeln!(
+                out,
+                "  [BLOAT] {} session={} context={} cache_create={} — {}",
+                alert.harness_id,
+                alert.session_id,
+                alert.context_tokens,
+                alert.cache_create_tokens,
+                alert.reason
+            )
+            .into_diagnostic()?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn run_flight(
+    args: AgentsFlightArgs,
+    confirm: &ConfirmPolicy,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let json = args.json;
+    match args.command {
+        None => run_flight_list(25, json, backend, out).await,
+        Some(AgentsFlightSubcommand::List { limit }) => {
+            run_flight_list(limit, json, backend, out).await
+        }
+        Some(AgentsFlightSubcommand::Rewind {
+            session_id,
+            terminate,
+            dry_run,
+            yes,
+        }) => {
+            run_flight_rewind(
+                session_id, terminate, dry_run, yes, json, confirm, backend, out,
+            )
+            .await
+        }
+    }
+}
+
+async fn run_flight_list(
+    limit: usize,
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let events = run_command(backend, CoreCommand::ListAgentFlightSessions { limit }).await?;
+    let sessions = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::AgentFlightSessionsReady(s) => Some(s),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit AgentFlightSessionsReady event"))?;
+
+    if json {
+        return write_json(out, &sessions);
+    }
+    write_flight_sessions_human(out, &sessions)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_flight_rewind(
+    session_id: String,
+    terminate: bool,
+    dry_run: bool,
+    yes: bool,
+    json: bool,
+    confirm: &ConfirmPolicy,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    if !dry_run && !yes {
+        let term_note = if terminate {
+            " and terminate agent subtree"
+        } else {
+            ""
+        };
+        let prompt = format!(
+            "Rewind Agent Flight session '{session_id}' (restore checkpointed files{term_note})?"
+        );
+        if !confirm.confirm_action(&prompt, "agents flight rewind")? {
+            return Err(miette!("agent flight rewind aborted by user"));
+        }
+    }
+
+    let events = run_command(
+        backend,
+        CoreCommand::RewindAgentFlightSession {
+            session_id,
+            terminate_agent: terminate,
+            dry_run,
+        },
+    )
+    .await?;
+    let report = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::AgentFlightRewound(r) => Some(*r),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit AgentFlightRewound event"))?;
+
+    if json {
+        return write_json(out, &report);
+    }
+    write_flight_rewind_human(out, &report)
+}
+
+fn write_flight_sessions_human(
+    out: &mut dyn Write,
+    sessions: &[AgentFlightSessionSummary],
+) -> miette::Result<()> {
+    writeln!(out, "Agent Flight Recorder Sessions ({})", sessions.len()).into_diagnostic()?;
+    if sessions.is_empty() {
+        writeln!(out, "(no recorded high-autonomy flight sessions)").into_diagnostic()?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "  {:<32} {:>7} {:<10} {:<12} {:>6} {:>10}  CWD",
+        "SESSION_ID", "PID", "HARNESS", "STATUS", "FILES", "DISK_WR"
+    )
+    .into_diagnostic()?;
+    for s in sessions {
+        let cwd = s
+            .cwd
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "-".to_string());
+        writeln!(
+            out,
+            "  {} {:>7} {} {} {:>6} {:>10}  {}",
+            pad_display(&s.session_id, 32),
+            s.pid,
+            pad_display(&s.harness_id, 10),
+            pad_display(&s.status, 12),
+            s.checkpoint_file_count,
+            format_bytes(s.disk_written_bytes),
+            cwd
+        )
+        .into_diagnostic()?;
+        if !s.autonomy_flags.is_empty() {
+            writeln!(out, "    flags: {}", s.autonomy_flags.join(" ")).into_diagnostic()?;
+        }
+    }
+    Ok(())
+}
+
+fn write_flight_rewind_human(
+    out: &mut dyn Write,
+    report: &FlightRewindReport,
+) -> miette::Result<()> {
+    writeln!(
+        out,
+        "Agent Flight Rewind (session: {}, dry_run: {}, terminated_agent: {})",
+        report.session_id, report.dry_run, report.terminated_agent
+    )
+    .into_diagnostic()?;
+    writeln!(out, "  Restored files: {}", report.restored_count).into_diagnostic()?;
+    writeln!(out, "  Skipped/blocked: {}", report.skipped_count).into_diagnostic()?;
+    for path in &report.restored_paths {
+        writeln!(out, "  + {}", path.display()).into_diagnostic()?;
+    }
+    for blocked in &report.blocked_paths {
+        writeln!(out, "  ! blocked: {blocked}").into_diagnostic()?;
+    }
+    for note in &report.notes {
+        writeln!(out, "  note: {note}").into_diagnostic()?;
     }
     Ok(())
 }

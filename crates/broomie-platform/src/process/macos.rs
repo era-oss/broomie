@@ -166,6 +166,72 @@ mod native {
         list_processes_inner(sys_slot, false)
     }
 
+    pub fn inspect_process_light(pid: u32) -> Result<Option<ProcessInfo>, PlatformError> {
+        let mut sys = Some(System::new().map_err(|e| PlatformError::System(e.to_string()))?);
+        inspect_process_light_with_system(&mut sys, pid)
+    }
+
+    pub fn inspect_process_light_with_system(
+        sys_slot: &mut Option<System>,
+        pid: u32,
+    ) -> Result<Option<ProcessInfo>, PlatformError> {
+        if pid == 0 || !is_process_alive(pid) {
+            return Ok(None);
+        }
+        let sys = match sys_slot {
+            Some(s) => s,
+            None => {
+                let created = System::new().map_err(|e| PlatformError::System(e.to_string()))?;
+                *sys_slot = Some(created);
+                sys_slot
+                    .as_mut()
+                    .ok_or_else(|| PlatformError::System("missing System instance".to_string()))?
+            }
+        };
+        let sys_pid = sysinfo::Pid::from_u32(pid);
+        let refresh = ProcessRefreshKind::nothing()
+            .with_cpu()
+            .with_memory()
+            .with_disk_usage()
+            .with_cmd(UpdateKind::Always)
+            .with_exe(UpdateKind::Always)
+            .with_cwd(UpdateKind::Always);
+        let updated =
+            sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[sys_pid]), false, refresh);
+        if updated == 0 {
+            return Ok(None);
+        }
+        let Some(proc_entry) = sys.process(sys_pid) else {
+            return Ok(None);
+        };
+        let ppid = proc_entry.parent().map(|p| p.as_u32());
+        let pgid = i32::try_from(pid)
+            .ok()
+            .and_then(|raw| nix::unistd::getpgid(Some(Pid::from_raw(raw))).ok())
+            .map(|g| g.as_raw().cast_unsigned());
+
+        Ok(Some(ProcessInfo {
+            pid,
+            ppid,
+            pgid,
+            name: proc_entry.name().to_string_lossy().into_owned(),
+            cmd: proc_entry
+                .cmd()
+                .iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect(),
+            exe: proc_entry.exe().map(PathBuf::from),
+            cwd: proc_entry.cwd().map(PathBuf::from),
+            status: map_sysinfo_status(proc_entry.status()),
+            cpu_percent: proc_entry.cpu_usage(),
+            memory_bytes: proc_entry.memory(),
+            written_bytes: proc_entry.disk_usage().total_written_bytes,
+            start_time_secs: proc_entry.start_time(),
+            run_time_secs: proc_entry.run_time(),
+            listening_ports: Vec::new(),
+        }))
+    }
+
     fn list_processes_inner(
         sys_slot: &mut Option<System>,
         include_ports: bool,
@@ -232,12 +298,115 @@ mod native {
         let Ok(raw_pid) = i32::try_from(pid) else {
             return false;
         };
-        // Sending signal 0 checks existence without delivering a signal; EPERM means the process
-        // exists and belongs to another user (e.g. root).
+        if raw_pid <= 0 {
+            return false;
+        }
+        let mut short_info: libc::proc_bsdshortinfo =
+            // SAFETY: `proc_bsdshortinfo` is a C POD struct valid when zero-initialized.
+            unsafe { std::mem::zeroed() };
+        let expected_size =
+            i32::try_from(std::mem::size_of::<libc::proc_bsdshortinfo>()).unwrap_or(i32::MAX);
+        // SAFETY: `short_info` is writable for `expected_size` bytes.
+        let ret = unsafe {
+            libc::proc_pidinfo(
+                raw_pid,
+                libc::PROC_PIDT_SHORTBSDINFO,
+                0,
+                (&mut short_info as *mut libc::proc_bsdshortinfo).cast(),
+                expected_size,
+            )
+        };
+        if ret == expected_size {
+            return short_info.pbsi_status != libc::SZOMB;
+        }
+        // Fallback when `proc_pidinfo` fails due to privilege restrictions (`EPERM`), while still
+        // rejecting `ESRCH` / invalid PIDs.
         matches!(
             kill(Pid::from_raw(raw_pid), None),
             Ok(()) | Err(nix::errno::Errno::EPERM)
         )
+    }
+
+    pub fn is_realtime_scheduled(pid: u32) -> bool {
+        const POLICY_RR: i32 = 2;
+        const POLICY_FIFO: i32 = 4;
+        const BASEPRI_REALTIME: i32 = 97;
+        const PROC_PIDLISTTHREADS: libc::c_int = 6;
+
+        let Ok(raw_pid) = i32::try_from(pid) else {
+            return false;
+        };
+        if raw_pid <= 0 {
+            return false;
+        }
+
+        let mut task_info: libc::proc_taskinfo =
+            // SAFETY: `proc_taskinfo` is a C POD struct valid when zero-initialized.
+            unsafe { std::mem::zeroed() };
+        let task_size =
+            i32::try_from(std::mem::size_of::<libc::proc_taskinfo>()).unwrap_or(i32::MAX);
+        // SAFETY: `task_info` is writable for `task_size` bytes.
+        let ret = unsafe {
+            libc::proc_pidinfo(
+                raw_pid,
+                libc::PROC_PIDTASKINFO,
+                0,
+                (&mut task_info as *mut libc::proc_taskinfo).cast(),
+                task_size,
+            )
+        };
+        if ret <= 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
+                return true;
+            }
+            return false;
+        }
+        if matches!(task_info.pti_policy, POLICY_RR | POLICY_FIFO) {
+            return true;
+        }
+
+        // Also check per-thread Mach scheduling policy/priority (catches CoreAudio/realtime threads).
+        let mut thread_ids = [0u64; 256];
+        let buf_bytes = i32::try_from(std::mem::size_of_val(&thread_ids)).unwrap_or(i32::MAX);
+        // SAFETY: `thread_ids` is a writable `u64` array of `buf_bytes` bytes.
+        let list_bytes = unsafe {
+            libc::proc_pidinfo(
+                raw_pid,
+                PROC_PIDLISTTHREADS,
+                0,
+                thread_ids.as_mut_ptr().cast(),
+                buf_bytes,
+            )
+        };
+        if list_bytes <= 0 {
+            return false;
+        }
+        let count = (list_bytes as usize / std::mem::size_of::<u64>()).min(thread_ids.len());
+        let th_size =
+            i32::try_from(std::mem::size_of::<libc::proc_threadinfo>()).unwrap_or(i32::MAX);
+        for &tid in &thread_ids[..count] {
+            let mut th_info: libc::proc_threadinfo =
+                // SAFETY: `proc_threadinfo` is a C POD struct valid when zero-initialized.
+                unsafe { std::mem::zeroed() };
+            // SAFETY: `th_info` is writable for `th_size` bytes.
+            let th_ret = unsafe {
+                libc::proc_pidinfo(
+                    raw_pid,
+                    libc::PROC_PIDTHREADINFO,
+                    tid,
+                    (&mut th_info as *mut libc::proc_threadinfo).cast(),
+                    th_size,
+                )
+            };
+            if th_ret == th_size
+                && (matches!(th_info.pth_policy, POLICY_RR | POLICY_FIFO)
+                    || th_info.pth_priority >= BASEPRI_REALTIME
+                    || th_info.pth_curpri >= BASEPRI_REALTIME)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn send_signal(pid: u32, signal: SignalKind) -> Result<(), PlatformError> {
@@ -287,6 +456,8 @@ mod native {
             SignalKind::SigTerm => Signal::SIGTERM,
             SignalKind::SigKill => Signal::SIGKILL,
             SignalKind::SigChld => Signal::SIGCHLD,
+            SignalKind::SigStop => Signal::SIGSTOP,
+            SignalKind::SigCont => Signal::SIGCONT,
         }
     }
 
@@ -302,7 +473,8 @@ mod native {
 
 #[cfg(target_os = "macos")]
 pub use native::{
-    is_process_alive, list_processes, list_processes_light, list_processes_light_with_system,
+    inspect_process_light, inspect_process_light_with_system, is_process_alive,
+    is_realtime_scheduled, list_processes, list_processes_light, list_processes_light_with_system,
     list_processes_with_system, request_graceful_app_quit, send_signal, send_signal_pgid,
 };
 

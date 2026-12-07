@@ -171,7 +171,7 @@ try {
 
     $binariesModified = $false
     if (-not [string]::IsNullOrWhiteSpace($BinaryDir) -and (Test-Path -LiteralPath $BinaryDir)) {
-        foreach ($exeName in @("broomie.exe", "broomie-gui.exe")) {
+        foreach ($exeName in @("broomie.exe", "broomie-gui.exe", "broomie-helper.exe")) {
             $exePath = Join-Path $BinaryDir $exeName
             if (Test-Path -LiteralPath $exePath) {
                 if ($SignBinariesOnly -or -not (Test-AuthenticodeSigned -SignTool $signTool -FilePath $exePath)) {
@@ -190,7 +190,7 @@ try {
         exit 0
     }
 
-    foreach ($exeName in @("broomie.exe", "broomie-gui.exe")) {
+    foreach ($exeName in @("broomie.exe", "broomie-gui.exe", "broomie-helper.exe")) {
         $looseMatches = Get-ChildItem -Path $DistribDir -Filter $exeName -Recurse -File -ErrorAction SilentlyContinue
         foreach ($item in $looseMatches) {
             if (-not (Test-AuthenticodeSigned -SignTool $signTool -FilePath $item.FullName)) {
@@ -209,7 +209,7 @@ try {
         [System.IO.Compression.ZipFile]::ExtractToDirectory($zip.FullName, $unpackDir)
 
         $zipUpdated = $false
-        foreach ($exeName in @("broomie.exe", "broomie-gui.exe")) {
+        foreach ($exeName in @("broomie.exe", "broomie-gui.exe", "broomie-helper.exe")) {
             $innerExes = Get-ChildItem -Path $unpackDir -Filter $exeName -Recurse -File -ErrorAction SilentlyContinue
             foreach ($innerExe in $innerExes) {
                 if (-not (Test-AuthenticodeSigned -SignTool $signTool -FilePath $innerExe.FullName)) {

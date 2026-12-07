@@ -6,9 +6,9 @@ use std::time::Duration;
 use broomie_core::analyzer::OutdatedReport;
 use broomie_core::monitor::{
     AgentTreeSnapshot, BootProfileReport, DeepSensorsSnapshot, HardwareHealthSnapshot,
-    ProcessBandwidthSnapshot, ProcessSocketSummary, ResourceSnapshot, SmartHealthGrade,
-    SmartPredictiveReport, SmartProtocol, SmartTrendDelta, SystemHealthScore,
-    compute_health_score_with_hardware,
+    ProcessBandwidthSnapshot, ProcessSocketSummary, PrometheusMetricsSnapshot, ResourceSnapshot,
+    SystemHealthScore, compute_health_score_with_hardware, compute_health_score_with_smart_reports,
+    normalize_prometheus_bind, serve_prometheus_metrics_on_listener,
 };
 use broomie_core::platform::{PlatformProfile, StandardPaths, SysProcessBackend};
 use broomie_core::{
@@ -23,7 +23,7 @@ use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::cli::{OutdatedArgs, SmartArgs, StatusArgs, UpdateArgs};
+use crate::cli::{OutdatedArgs, StatusArgs, UpdateArgs};
 use crate::commands::telemetry::{
     write_bandwidth_human, write_boot_profile_human, write_deep_sensors_human,
 };
@@ -33,146 +33,6 @@ use crate::output::{format_bytes, pad_display, write_json};
 const MIN_WATCH_INTERVAL_SECS: u64 = 1;
 const MAX_WATCH_INTERVAL_SECS: u64 = 3600;
 const STATUS_NETWORK_TOP_N: usize = 10;
-
-/// Predictive S.M.A.R.T. health and trend payload emitted by `broomie smart`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SmartOutput {
-    pub reports: Vec<SmartPredictiveReport>,
-    pub trends: Vec<SmartTrendDelta>,
-}
-
-/// Runs `broomie smart [--json]`.
-pub async fn run_smart(
-    args: SmartArgs,
-    backend: &Arc<dyn CoreBackend>,
-    out: &mut dyn Write,
-) -> miette::Result<()> {
-    let events = run_command(backend, CoreCommand::SamplePredictiveSmart).await?;
-    let (reports, trends) = events
-        .into_iter()
-        .find_map(|ev| match ev {
-            CoreEvent::PredictiveSmartReady { reports, trends } => Some((reports, trends)),
-            _ => None,
-        })
-        .ok_or_else(|| miette!("backend did not emit PredictiveSmartReady event"))?;
-
-    let payload = SmartOutput { reports, trends };
-    if args.json {
-        return write_json(out, &payload);
-    }
-
-    write_smart_human(out, &payload)
-}
-
-fn format_smart_protocol(proto: SmartProtocol) -> &'static str {
-    match proto {
-        SmartProtocol::Nvme => "NVMe",
-        SmartProtocol::Sata => "SATA",
-        SmartProtocol::Sas => "SAS",
-        SmartProtocol::Unknown => "Unknown",
-    }
-}
-
-fn format_smart_grade(grade: SmartHealthGrade) -> &'static str {
-    match grade {
-        SmartHealthGrade::Healthy => "Healthy",
-        SmartHealthGrade::Warning => "Warning",
-        SmartHealthGrade::Failing => "FAILING",
-        SmartHealthGrade::Unknown => "Unknown",
-    }
-}
-
-fn fmt_opt_u64(val: Option<u64>) -> String {
-    val.map_or_else(|| "-".to_string(), |v| v.to_string())
-}
-
-fn write_smart_human(out: &mut dyn Write, payload: &SmartOutput) -> miette::Result<()> {
-    writeln!(
-        out,
-        "Predictive S.M.A.R.T. Health ({} drive(s))",
-        payload.reports.len()
-    )
-    .into_diagnostic()?;
-
-    if payload.reports.is_empty() {
-        writeln!(out, "(no S.M.A.R.T.-capable drives detected)").into_diagnostic()?;
-        return Ok(());
-    }
-
-    writeln!(
-        out,
-        "{:<16} {:<24} {:<6} {:<8} {:>5} {:>5} {:>7} {:>7} {:>7} {:>7} {:>7} {:>9}  TREND",
-        "DEVICE",
-        "MODEL",
-        "PROTO",
-        "GRADE",
-        "TEMP",
-        "WEAR",
-        "REALLOC",
-        "UNCORR",
-        "TMOUT",
-        "PEND",
-        "OFFLINE",
-        "NVME_ERR"
-    )
-    .into_diagnostic()?;
-
-    for (idx, r) in payload.reports.iter().enumerate() {
-        let temp = r
-            .temperature_c
-            .map_or_else(|| "-".to_string(), |t| format!("{t}C"));
-        let wear = r
-            .wear_percent
-            .map_or_else(|| "-".to_string(), |w| format!("{w}%"));
-        let trend = payload
-            .trends
-            .get(idx)
-            .map(|t| t.summary.as_str())
-            .unwrap_or("-");
-
-        writeln!(
-            out,
-            "{} {} {:<6} {:<8} {:>5} {:>5} {:>7} {:>7} {:>7} {:>7} {:>7} {:>9}  {}",
-            pad_display(&r.device_id, 16),
-            pad_display(&r.model, 24),
-            format_smart_protocol(r.protocol),
-            format_smart_grade(r.grade),
-            temp,
-            wear,
-            fmt_opt_u64(r.reallocated_sectors),
-            fmt_opt_u64(r.reported_uncorrect),
-            fmt_opt_u64(r.command_timeouts),
-            fmt_opt_u64(r.pending_sectors),
-            fmt_opt_u64(r.uncorrectable_sectors),
-            fmt_opt_u64(r.nvme_media_errors),
-            trend
-        )
-        .into_diagnostic()?;
-
-        if let (Some(warn), Some(spare)) = (r.nvme_critical_warning, r.nvme_available_spare) {
-            writeln!(
-                out,
-                "  NVMe: critical_warning=0x{warn:02x}, available_spare={spare}%"
-            )
-            .into_diagnostic()?;
-        }
-
-        for reason in &r.reasons {
-            writeln!(out, "  Reason: {reason}").into_diagnostic()?;
-        }
-
-        if r.recommend_image_first {
-            writeln!(
-                out,
-                "  WARNING [IMAGE FIRST]: `{}` shows failing S.M.A.R.T. indicators. Create a byte-to-byte image (`broomie recover image {} --out <separate-drive.img>`) before scanning or attempting recovery.",
-                r.device_id, r.device_id
-            )
-            .into_diagnostic()?;
-        }
-    }
-
-    Ok(())
-}
 
 /// Combined telemetry payload emitted by `broomie status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,7 +59,7 @@ struct StatusProbeFlags {
     boot: bool,
 }
 
-/// Runs `broomie status [--json] [--watch] [--interval N] [--count N] [--bandwidth] [--packet-probe] [--sensors] [--boot]`.
+/// Runs `broomie status [--json] [--watch] [--interval N] [--count N] [--bandwidth] [--packet-probe] [--sensors] [--boot] [--prometheus [ADDR]]`.
 pub async fn run_status(
     args: StatusArgs,
     backend: &Arc<dyn CoreBackend>,
@@ -208,6 +68,15 @@ pub async fn run_status(
     let interval_secs = args
         .interval
         .clamp(MIN_WATCH_INTERVAL_SECS, MAX_WATCH_INTERVAL_SECS);
+
+    if let Some(cli_bind) = args.prometheus {
+        let bind_spec = resolve_prometheus_bind_spec(cli_bind, backend.config().prometheus_bind);
+        let cancel = CancellationToken::new();
+        let _ctrl_c = CtrlCGuard::spawn(&cancel);
+        return run_status_prometheus_with_cancel(&bind_spec, interval_secs, backend, cancel, out)
+            .await;
+    }
+
     let probes = StatusProbeFlags {
         bandwidth: args.bandwidth || args.packet_probe,
         packet_probe: args.packet_probe,
@@ -368,6 +237,7 @@ async fn sample_status_once_with_cancel(
                 HardwareHealthSnapshot {
                     battery: None,
                     smart_disks: Vec::new(),
+                    bluetooth_batteries: Vec::new(),
                 }
             }),
         Err(err) => {
@@ -375,6 +245,7 @@ async fn sample_status_once_with_cancel(
             HardwareHealthSnapshot {
                 battery: None,
                 smart_disks: Vec::new(),
+                bluetooth_batteries: Vec::new(),
             }
         }
     };
@@ -635,6 +506,178 @@ fn write_status_human(
     }
 
     Ok(())
+}
+
+pub(crate) async fn sample_prometheus_snapshot_from_backend(
+    backend: &Arc<dyn CoreBackend>,
+    cancel: &CancellationToken,
+) -> PrometheusMetricsSnapshot {
+    let (res_ev, hw_ev, smart_ev, sensors_ev, usage_ev, agent_ev) = tokio::join!(
+        run_command_core_with_cancel(backend, CoreCommand::SampleResources, cancel.clone(), false),
+        run_command_core_with_cancel(
+            backend,
+            CoreCommand::SampleHardwareHealth,
+            cancel.clone(),
+            false
+        ),
+        run_command_core_with_cancel(
+            backend,
+            CoreCommand::SamplePredictiveSmart,
+            cancel.clone(),
+            false
+        ),
+        run_command_core_with_cancel(
+            backend,
+            CoreCommand::SampleDeepSensors,
+            cancel.clone(),
+            false
+        ),
+        run_command_core_with_cancel(
+            backend,
+            CoreCommand::ScanAgentUsage {
+                persist_offsets: false,
+            },
+            cancel.clone(),
+            false
+        ),
+        run_command_core_with_cancel(backend, CoreCommand::ScanAgents, cancel.clone(), false),
+    );
+
+    let resources = res_ev.ok().and_then(|evs| {
+        evs.into_iter().find_map(|ev| match ev {
+            CoreEvent::ResourceTick(s) => Some(*s),
+            _ => None,
+        })
+    });
+    let hardware = hw_ev.ok().and_then(|evs| {
+        evs.into_iter().find_map(|ev| match ev {
+            CoreEvent::HardwareHealthReady(s) => Some(s),
+            _ => None,
+        })
+    });
+    let smart_reports = smart_ev
+        .ok()
+        .and_then(|evs| {
+            evs.into_iter().find_map(|ev| match ev {
+                CoreEvent::PredictiveSmartReady { reports, .. } => Some(reports),
+                _ => None,
+            })
+        })
+        .unwrap_or_default();
+    let sensors = sensors_ev.ok().and_then(|evs| {
+        evs.into_iter().find_map(|ev| match ev {
+            CoreEvent::DeepSensorsReady(s) => Some(*s),
+            _ => None,
+        })
+    });
+    let agent_usage = usage_ev.ok().and_then(|evs| {
+        evs.into_iter().find_map(|ev| match ev {
+            CoreEvent::AgentUsageReady(u) => Some(*u),
+            _ => None,
+        })
+    });
+    let agent_anomalies = agent_ev
+        .ok()
+        .and_then(|evs| {
+            evs.into_iter().find_map(|ev| match ev {
+                CoreEvent::AgentTick(a) => Some(a.zombie_count + a.orphan_count + a.runaway_count),
+                _ => None,
+            })
+        })
+        .unwrap_or(0);
+
+    let health_score = resources.as_ref().map(|res| {
+        compute_health_score_with_smart_reports(
+            res,
+            agent_anomalies,
+            hardware.as_ref(),
+            &smart_reports,
+        )
+    });
+
+    PrometheusMetricsSnapshot {
+        resources,
+        hardware,
+        smart_reports,
+        sensors,
+        agent_usage,
+        health_score,
+    }
+}
+
+pub(crate) async fn run_status_prometheus_on_listener(
+    listener: tokio::net::TcpListener,
+    interval_secs: u64,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> miette::Result<()> {
+    let initial = sample_prometheus_snapshot_from_backend(backend, &cancel).await;
+    let state = Arc::new(std::sync::RwLock::new(initial));
+    let state_reader = Arc::clone(&state);
+
+    let refresh_backend = Arc::clone(backend);
+    let refresh_cancel = cancel.clone();
+    let refresh_state = Arc::clone(&state);
+    let refresh_interval = Duration::from_secs(interval_secs.max(1));
+    let refresh_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = refresh_cancel.cancelled() => break,
+                _ = tokio::time::sleep(refresh_interval) => {}
+            }
+            if refresh_cancel.is_cancelled() {
+                break;
+            }
+            let snap =
+                sample_prometheus_snapshot_from_backend(&refresh_backend, &refresh_cancel).await;
+            if let Ok(mut guard) = refresh_state.write() {
+                *guard = snap;
+            }
+        }
+    });
+
+    let serve_res = serve_prometheus_metrics_on_listener(
+        listener,
+        move || state_reader.read().map(|g| g.clone()).unwrap_or_default(),
+        cancel.clone(),
+    )
+    .await
+    .into_diagnostic();
+
+    cancel.cancel();
+    refresh_task.abort();
+    drop(refresh_task.await);
+    serve_res
+}
+
+pub(crate) fn resolve_prometheus_bind_spec(
+    cli_bind: Option<String>,
+    config_bind: Option<String>,
+) -> String {
+    cli_bind
+        .or(config_bind)
+        .unwrap_or_else(|| "127.0.0.1:9100".to_string())
+}
+
+pub(crate) async fn run_status_prometheus_with_cancel(
+    bind_spec: &str,
+    interval_secs: u64,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let bind_addr = normalize_prometheus_bind(bind_spec).into_diagnostic()?;
+    let listener = tokio::net::TcpListener::bind(bind_addr)
+        .await
+        .into_diagnostic()?;
+    let local_addr = listener.local_addr().into_diagnostic()?;
+    writeln!(
+        out,
+        "Serving Prometheus /metrics on http://{local_addr}/metrics (Ctrl+C to stop)"
+    )
+    .into_diagnostic()?;
+    out.flush().into_diagnostic()?;
+    run_status_prometheus_on_listener(listener, interval_secs, backend, cancel).await
 }
 
 /// Runs `broomie update [--check] [--force] [--apply] [-y] [--repo OWNER/REPO] [--json]`.
@@ -1016,7 +1059,7 @@ pub fn format_cli_update_notice(result: &UpdateCheckResult) -> String {
     let latest = result.latest_version.trim_start_matches(['v', 'V']);
     let current = result.current_version.trim_start_matches(['v', 'V']);
     format!(
-        "Update available: broomie v{latest} (current v{current}) — run `broomie update --apply` or open the Update tab."
+        "Update available: broomie v{latest} (current v{current}) — run `broomie update --apply` or open Settings -> Updates."
     )
 }
 

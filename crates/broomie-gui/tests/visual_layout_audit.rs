@@ -146,6 +146,7 @@ async fn settings_fills_available_width_across_viewports_and_hidpi_scale() {
         for tab in SettingsTab::ALL {
             let mut st = base.clone();
             apply_scene_preset(&mut st, "settings");
+            st.ui_mode = broomie_gui::GuiUiMode::Power;
             st.settings_tab = tab;
 
             let mut rt = Runtime::new(
@@ -205,9 +206,14 @@ async fn settings_fills_available_width_across_viewports_and_hidpi_scale() {
                     "settings-permissions-required",
                     "settings-permissions-optional",
                 ],
+                SettingsTab::Datasets => &["settings-datasets-card"],
                 SettingsTab::UpdatesAbout => {
                     &["update-hero-card", "settings-env-card", "settings-about"]
                 }
+                SettingsTab::SystemHelper => &[
+                    "settings-system-helper-card",
+                    "settings-helper-capabilities-card",
+                ],
             };
             for key in section_keys {
                 let card_w = element_width(&rt, key);
@@ -833,7 +839,7 @@ async fn self_update_progress_applied_and_confirm_states_have_zero_overflows_en_
             let mut st = base.clone();
             apply_scene_preset(&mut st, "settings");
             st.config.lang = lang;
-            st.section = GuiSection::Update;
+            st.section = GuiSection::Settings;
             st.settings_tab = SettingsTab::UpdatesAbout;
             st.update_method = UpdateMethod::MacAppBundle;
             st.update_check = Some(release.clone());
@@ -950,10 +956,17 @@ async fn sidebar_storage_recovery_split_has_zero_overflows_and_fits_960x620() {
                         "[{tag}] debug leak texts: {:#?}",
                         report.debug_leak_texts
                     );
-                    assert!(
-                        rt.find("hub-section-tabs").is_none(),
-                        "[{tag}] redundant hub-section-tabs must not render on {scene_id}"
-                    );
+                    if matches!(section, GuiSection::Disk | GuiSection::Recovery) {
+                        assert!(
+                            rt.find("hub-section-tabs").is_none(),
+                            "[{tag}] redundant hub-section-tabs must not render on {scene_id}"
+                        );
+                    } else {
+                        assert!(
+                            rt.find("hub-section-tabs").is_some(),
+                            "[{tag}] hub-section-tabs must render on System hub section {scene_id}"
+                        );
+                    }
 
                     if sidebar_open {
                         let els = rt.elements();
@@ -1491,7 +1504,7 @@ xattr -dr com.apple.quarantine /Applications/Broomie.app
         st.config.theme = theme;
         st.settings_draft.theme = theme;
         st.config.lang = Language::En;
-        st.section = GuiSection::Update;
+        st.section = GuiSection::Settings;
         st.settings_tab = SettingsTab::UpdatesAbout;
         st.update_method = UpdateMethod::MacAppBundle;
         st.update_check = Some(release.clone());
@@ -1615,7 +1628,7 @@ xattr -dr com.apple.quarantine /Applications/Broomie.app
     {
         let mut st = base.clone();
         apply_scene_preset(&mut st, "settings");
-        st.section = GuiSection::Update;
+        st.section = GuiSection::Settings;
         st.settings_tab = SettingsTab::UpdatesAbout;
         st.update_method = UpdateMethod::MacAppBundle;
         st.update_check = Some(release.clone());
@@ -1914,7 +1927,7 @@ async fn self_update_force_update_modals_and_bg_banner_have_zero_overflows_en_vi
             let mut st = base.clone();
             apply_scene_preset(&mut st, "settings");
             st.config.lang = lang;
-            st.section = GuiSection::Update;
+            st.section = GuiSection::Settings;
             st.settings_tab = SettingsTab::UpdatesAbout;
             st.update_method = UpdateMethod::MacAppBundle;
             st.update_check = Some(release.clone());
@@ -2097,7 +2110,7 @@ async fn self_update_force_update_modals_and_bg_banner_have_zero_overflows_en_vi
             st.settings_draft.theme = theme;
             st.config.lang = lang;
             st.settings_draft.lang = lang;
-            st.section = GuiSection::Update;
+            st.section = GuiSection::Settings;
             st.settings_tab = SettingsTab::UpdatesAbout;
             st.update_method = UpdateMethod::MacAppBundle;
             st.update_check = Some(snap_release.clone());
@@ -2554,5 +2567,41 @@ async fn uninstaller_real_app_icons_audit_dark_and_studio_light() {
             let (w, h) = render_runtime_png_cpu(&mut rt, &out).expect("capture PNG");
             assert!(w >= 1280 && h >= 820, "[{tag}] unexpected PNG dims {w}x{h}");
         }
+    }
+}
+
+#[tokio::test]
+async fn settings_system_helper_tab_and_v12_views_audit_cleanly() {
+    let base = build_rich_mock_state().await;
+
+    for ui_mode in [
+        broomie_gui::GuiUiMode::Standard,
+        broomie_gui::GuiUiMode::Power,
+    ] {
+        let mut st = base.clone();
+        apply_scene_preset(&mut st, "settings");
+        st.ui_mode = ui_mode;
+        st.settings_tab = SettingsTab::SystemHelper;
+        let viewport = (1280.0, 820.0);
+        let mut rt = Runtime::new(
+            st.clone(),
+            view_gui,
+            viewport,
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        rt.frame(0.05);
+        assert!(rt.find("settings-system-helper-card").is_some());
+        assert!(rt.find("settings-helper-capabilities-card").is_some());
+        assert!(rt.find("settings-helper-guarantee-banner").is_some());
+        assert_clean_layout(
+            &format!("settings-system-helper-{ui_mode:?}"),
+            st,
+            viewport,
+            true,
+        );
     }
 }

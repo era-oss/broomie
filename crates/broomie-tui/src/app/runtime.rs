@@ -4,12 +4,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
-use broomie_core::cleaners::CleanItem;
+use broomie_core::cleaners::{CleanItem, CleanMethod, ProjectActivityStatus};
 use broomie_core::events::BackendMode;
-use broomie_core::platform::{ElevationPlan, SysProcessBackend};
+use broomie_core::platform::{
+    ElevationPlan, PrivilegeLevel, SysProcessBackend, is_cloud_placeholder,
+};
 use broomie_core::{
     BroomieError, CleanupPlan, CoreBackend, CoreCommand, CoreEvent, DEFAULT_UPDATE_REPO,
-    DaemonUpdatePrepOutcome, Language, RealCoreBackend, UpdatePackage, ensure_daemon_pid_stopped,
+    DaemonUpdatePrepOutcome, RealCoreBackend, SafetyError, SafetyGuard, ScriptFormat,
+    UpdatePackage, clean_items_to_script_actions, emit_script, ensure_daemon_pid_stopped,
     force_stop_running_daemon, global_diagnostics, is_daemon_busy_error_message,
     resolve_daemon_endpoint, verify_cleanup_plan,
 };
@@ -31,6 +34,7 @@ use crate::action::{Action, map_key_event, map_mouse_event};
 use crate::components::widgets::LayoutTier;
 use crate::components::{mini_hud, modals, toasts};
 use crate::error::TuiError;
+use crate::i18n::{tr, tr_fmt, tr_pick};
 use crate::views;
 
 use super::clipboard::{ClipboardResult, PersistentClipboard};
@@ -68,6 +72,8 @@ pub fn render_app(frame: &mut Frame<'_>, state: &mut AppState) {
     state.hygiene_body_area = Rect::default();
     state.hygiene_row_map.clear();
     state.subview_bar_areas.clear();
+    state.radar_subview_bar_areas.clear();
+    state.logs_jobs_tab_areas.clear();
     state.logs_action_areas.clear();
     state.view_action_areas.clear();
     state.dashboard_action_areas.clear();
@@ -122,14 +128,11 @@ fn render_active_tab(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         TabId::Dashboard => views::dashboard::render(frame, area, state),
         TabId::Cleaner => views::cleaner::render(frame, area, state),
         TabId::DevCaches => views::dev_caches::render(frame, area, state),
-        TabId::Disk => views::disk::render(frame, area, state),
+        TabId::Disk | TabId::Dupes => views::disk::render(frame, area, state),
+        TabId::Recovery => views::recovery::render(frame, area, state),
         TabId::Monitor => views::monitor::render(frame, area, state),
         TabId::Agents => views::agents::render(frame, area, state),
-        TabId::JunkRadar => views::junk_radar::render(frame, area, state),
-        TabId::Tools => views::tools::render(frame, area, state),
-        TabId::Logs => views::logs::render(frame, area, state),
-        TabId::Update => views::update::render(frame, area, state),
-        TabId::Recovery => views::recovery::render(frame, area, state),
+        TabId::AppsUpgrades | TabId::SystemSettings => views::tools::render(frame, area, state),
     }
 }
 
@@ -446,6 +449,7 @@ pub(super) enum TaskKind {
     DiskDuplicates,
     MediaDuplicates,
     BrokenFiles,
+    HygieneScan,
     AgentsScan,
     Snapshot,
     JunkReport,
@@ -549,6 +553,81 @@ pub(super) enum TaskKind {
     InspectPackageDiskOwnership,
     InspectActiveCleanBlockers,
     QuitBlockingProcesses,
+    RunCustomDiskHook,
+    LoadMediaThumbnail,
+    CompactWslVhdx,
+    ExportDiskSnapshotNcdu2,
+    InspectBtrfsCompsize,
+    ScanAgentUsage,
+    AuditMcpSecurity,
+    PinMcpBaseline,
+    MigrateMcpSecret,
+    SampleMcpFirewall,
+    ListAgentFlightSessions,
+    CaptureAgentFlightCheckpoint,
+    RewindAgentFlightSession,
+    DeduplicateWorktreeReflinks,
+    ProposeSignedCleanupPlan,
+    VerifySignedCleanupProposal,
+    ApplySignedCleanupProposal,
+    BuildCausalForensicsGraph,
+    GetHelperStatus,
+    InstallHelperService,
+    UninstallHelperService,
+    // v0.13.0 task kinds
+    InspectFileLocks,
+    SampleAggregatedApps,
+    ListTriggerRules,
+    UpsertTriggerRule,
+    DeleteTriggerRule,
+    EvaluateTriggersNow,
+    SleepApp,
+    WakeApp,
+    ListAppSleepStates,
+    RunProBalancePass,
+    SampleNetworkTimeline,
+    SampleNetworkAnomalies,
+    ExportNetworkPcap,
+    InspectNetworkPcap,
+    ImportWinapp2Ini,
+    ExplainEntity,
+    PickWindowTarget,
+    RunBatchSilentUninstall,
+    ScanFilenameSanitize,
+    ApplyFilenameSanitize,
+    ScanCorruptedVideosAndElf,
+    WipeFreeSpace,
+    ScanPupThreats,
+    QuarantineFile,
+    ListQuarantineEntries,
+    RestoreQuarantinedFile,
+    PurgeQuarantinedFile,
+    VerifyMachineBundle,
+    InstallDatasetPack,
+    ListDatasetStatuses,
+    // v0.14.0 tasks
+    UnlockEncryptedVolume,
+    CloseUnlockedVolume,
+    GenerateDdrescueDomainMapfile,
+    ApplyDdrescueFillMode,
+    AnalyzeDdrescueBadSectorImpact,
+    RepairMp4Streaming,
+    BuildRecoveryMacbTimeline,
+    SearchUnallocatedKeywords,
+    DiffSnapperSnapshots,
+    RollbackSnapperSnapshot,
+    ReloadExternalCarvingRules,
+    ProbeSmartStoryAndBenchmark,
+    ExportRmaDiagnosticBundle,
+    PlanEmergencyEvacuation,
+    ExecuteEmergencyEvacuation,
+    StitchCameraVideoAcr,
+    ScanVirtualRaid,
+    ScanRemoteDiskSsh,
+    PlanRemoteUpgrade,
+    ApplyRemoteUpgrade,
+    RunEcmpTraceroute,
+    RenderPrometheusMetrics,
 }
 
 impl TaskKind {
@@ -579,6 +658,7 @@ impl TaskKind {
             CoreCommand::FindDuplicates { .. } => Self::DiskDuplicates,
             CoreCommand::FindMediaDuplicates { .. } => Self::MediaDuplicates,
             CoreCommand::ScanBrokenFiles { .. } => Self::BrokenFiles,
+            CoreCommand::ScanHygiene { .. } => Self::HygieneScan,
             CoreCommand::ListSentinelEvents { .. } => Self::SentinelEvents,
             CoreCommand::AcknowledgeSentinelEvent { .. } => Self::SentinelAcknowledge,
             CoreCommand::SentinelStatus => Self::SentinelStatus,
@@ -688,6 +768,84 @@ impl TaskKind {
             CoreCommand::InspectPackageDiskOwnership { .. } => Self::InspectPackageDiskOwnership,
             CoreCommand::InspectActiveCleanBlockers { .. } => Self::InspectActiveCleanBlockers,
             CoreCommand::QuitBlockingProcesses { .. } => Self::QuitBlockingProcesses,
+            CoreCommand::RunCustomDiskHook { .. } => Self::RunCustomDiskHook,
+            CoreCommand::LoadMediaThumbnail { .. } => Self::LoadMediaThumbnail,
+            CoreCommand::CompactWslVhdx { .. } => Self::CompactWslVhdx,
+            CoreCommand::ExportDiskSnapshotNcdu2 { .. } => Self::ExportDiskSnapshotNcdu2,
+            CoreCommand::InspectBtrfsCompsize { .. } => Self::InspectBtrfsCompsize,
+            CoreCommand::ScanAgentUsage { .. } => Self::ScanAgentUsage,
+            CoreCommand::AuditMcpSecurity { .. } => Self::AuditMcpSecurity,
+            CoreCommand::AuditSecretHygieneAdvanced { .. } => Self::AuditSecretHygiene,
+            CoreCommand::PinMcpBaseline { .. } => Self::PinMcpBaseline,
+            CoreCommand::MigrateMcpSecretToKeychain { .. } => Self::MigrateMcpSecret,
+            CoreCommand::SampleMcpFirewall => Self::SampleMcpFirewall,
+            CoreCommand::ListAgentFlightSessions { .. } => Self::ListAgentFlightSessions,
+            CoreCommand::CaptureAgentFlightCheckpoint { .. } => Self::CaptureAgentFlightCheckpoint,
+            CoreCommand::RewindAgentFlightSession { .. } => Self::RewindAgentFlightSession,
+            CoreCommand::DeduplicateWorktreeReflinks { .. } => Self::DeduplicateWorktreeReflinks,
+            CoreCommand::ProposeSignedCleanupPlan { .. } => Self::ProposeSignedCleanupPlan,
+            CoreCommand::VerifySignedCleanupProposal { .. } => Self::VerifySignedCleanupProposal,
+            CoreCommand::ApplySignedCleanupProposal { .. } => Self::ApplySignedCleanupProposal,
+            CoreCommand::BuildCausalForensicsGraph { .. } => Self::BuildCausalForensicsGraph,
+            CoreCommand::GetHelperStatus => Self::GetHelperStatus,
+            CoreCommand::InstallHelperService { .. } => Self::InstallHelperService,
+            CoreCommand::UninstallHelperService { .. } => Self::UninstallHelperService,
+            CoreCommand::InspectFileLocks { .. } => Self::InspectFileLocks,
+            CoreCommand::SampleAggregatedApps { .. } => Self::SampleAggregatedApps,
+            CoreCommand::ListTriggerRules => Self::ListTriggerRules,
+            CoreCommand::UpsertTriggerRule { .. } => Self::UpsertTriggerRule,
+            CoreCommand::DeleteTriggerRule { .. } => Self::DeleteTriggerRule,
+            CoreCommand::EvaluateTriggersNow => Self::EvaluateTriggersNow,
+            CoreCommand::SleepApp { .. } => Self::SleepApp,
+            CoreCommand::WakeApp { .. } => Self::WakeApp,
+            CoreCommand::ListAppSleepStates => Self::ListAppSleepStates,
+            CoreCommand::RunProBalancePass { .. } => Self::RunProBalancePass,
+            CoreCommand::SampleNetworkTimeline { .. } => Self::SampleNetworkTimeline,
+            CoreCommand::SampleNetworkAnomalies => Self::SampleNetworkAnomalies,
+            CoreCommand::ExportNetworkPcap { .. } => Self::ExportNetworkPcap,
+            CoreCommand::InspectNetworkPcap { .. } => Self::InspectNetworkPcap,
+            CoreCommand::ImportWinapp2Ini { .. } => Self::ImportWinapp2Ini,
+            CoreCommand::ExplainEntity { .. } => Self::ExplainEntity,
+            CoreCommand::PickWindowTarget => Self::PickWindowTarget,
+            CoreCommand::RunBatchSilentUninstall { .. } => Self::RunBatchSilentUninstall,
+            CoreCommand::ScanFilenameSanitize { .. } => Self::ScanFilenameSanitize,
+            CoreCommand::ApplyFilenameSanitize { .. } => Self::ApplyFilenameSanitize,
+            CoreCommand::ScanCorruptedVideosAndElf { .. } => Self::ScanCorruptedVideosAndElf,
+            CoreCommand::WipeFreeSpace { .. } => Self::WipeFreeSpace,
+            CoreCommand::ScanPupThreats { .. } => Self::ScanPupThreats,
+            CoreCommand::QuarantineFile { .. } => Self::QuarantineFile,
+            CoreCommand::ListQuarantineEntries { .. } => Self::ListQuarantineEntries,
+            CoreCommand::RestoreQuarantinedFile { .. } => Self::RestoreQuarantinedFile,
+            CoreCommand::PurgeQuarantinedFile { .. } => Self::PurgeQuarantinedFile,
+            CoreCommand::VerifyMachineBundle { .. } => Self::VerifyMachineBundle,
+            CoreCommand::InstallDatasetPack { .. } => Self::InstallDatasetPack,
+            CoreCommand::ListDatasetStatuses => Self::ListDatasetStatuses,
+            CoreCommand::UnlockEncryptedVolume { .. } => Self::UnlockEncryptedVolume,
+            CoreCommand::CloseUnlockedVolume { .. } => Self::CloseUnlockedVolume,
+            CoreCommand::GenerateDdrescueDomainMapfile { .. } => {
+                Self::GenerateDdrescueDomainMapfile
+            }
+            CoreCommand::ApplyDdrescueFillMode { .. } => Self::ApplyDdrescueFillMode,
+            CoreCommand::AnalyzeDdrescueBadSectorImpact { .. } => {
+                Self::AnalyzeDdrescueBadSectorImpact
+            }
+            CoreCommand::RepairMp4Streaming { .. } => Self::RepairMp4Streaming,
+            CoreCommand::BuildRecoveryMacbTimeline { .. } => Self::BuildRecoveryMacbTimeline,
+            CoreCommand::SearchUnallocatedKeywords { .. } => Self::SearchUnallocatedKeywords,
+            CoreCommand::DiffSnapperSnapshots { .. } => Self::DiffSnapperSnapshots,
+            CoreCommand::RollbackSnapperSnapshot { .. } => Self::RollbackSnapperSnapshot,
+            CoreCommand::ReloadExternalCarvingRules { .. } => Self::ReloadExternalCarvingRules,
+            CoreCommand::ProbeSmartStoryAndBenchmark { .. } => Self::ProbeSmartStoryAndBenchmark,
+            CoreCommand::ExportRmaDiagnosticBundle { .. } => Self::ExportRmaDiagnosticBundle,
+            CoreCommand::PlanEmergencyEvacuation { .. } => Self::PlanEmergencyEvacuation,
+            CoreCommand::ExecuteEmergencyEvacuation { .. } => Self::ExecuteEmergencyEvacuation,
+            CoreCommand::StitchCameraVideoAcr { .. } => Self::StitchCameraVideoAcr,
+            CoreCommand::ScanVirtualRaid { .. } => Self::ScanVirtualRaid,
+            CoreCommand::ScanRemoteDiskSsh { .. } => Self::ScanRemoteDiskSsh,
+            CoreCommand::PlanRemoteUpgrade { .. } => Self::PlanRemoteUpgrade,
+            CoreCommand::ApplyRemoteUpgrade { .. } => Self::ApplyRemoteUpgrade,
+            CoreCommand::RunEcmpTraceroute { .. } => Self::RunEcmpTraceroute,
+            CoreCommand::RenderPrometheusMetrics => Self::RenderPrometheusMetrics,
         }
     }
 
@@ -705,6 +863,7 @@ impl TaskKind {
                 | Self::DiskDuplicates
                 | Self::MediaDuplicates
                 | Self::BrokenFiles
+                | Self::HygieneScan
                 | Self::AgentsScan
                 | Self::JunkReport
                 | Self::RadarTimerStatus
@@ -772,6 +931,44 @@ impl TaskKind {
                 | Self::EvaluateSmartCareContext
                 | Self::InspectPackageDiskOwnership
                 | Self::InspectActiveCleanBlockers
+                | Self::LoadMediaThumbnail
+                | Self::InspectBtrfsCompsize
+                | Self::ScanAgentUsage
+                | Self::AuditMcpSecurity
+                | Self::SampleMcpFirewall
+                | Self::ListAgentFlightSessions
+                | Self::VerifySignedCleanupProposal
+                | Self::BuildCausalForensicsGraph
+                | Self::GetHelperStatus
+                | Self::InspectFileLocks
+                | Self::SampleAggregatedApps
+                | Self::ListTriggerRules
+                | Self::EvaluateTriggersNow
+                | Self::ListAppSleepStates
+                | Self::SampleNetworkTimeline
+                | Self::SampleNetworkAnomalies
+                | Self::InspectNetworkPcap
+                | Self::ExplainEntity
+                | Self::PickWindowTarget
+                | Self::ScanFilenameSanitize
+                | Self::ScanCorruptedVideosAndElf
+                | Self::ScanPupThreats
+                | Self::ListQuarantineEntries
+                | Self::VerifyMachineBundle
+                | Self::ListDatasetStatuses
+                | Self::GenerateDdrescueDomainMapfile
+                | Self::AnalyzeDdrescueBadSectorImpact
+                | Self::BuildRecoveryMacbTimeline
+                | Self::SearchUnallocatedKeywords
+                | Self::DiffSnapperSnapshots
+                | Self::ReloadExternalCarvingRules
+                | Self::ProbeSmartStoryAndBenchmark
+                | Self::PlanEmergencyEvacuation
+                | Self::ScanVirtualRaid
+                | Self::ScanRemoteDiskSsh
+                | Self::PlanRemoteUpgrade
+                | Self::RunEcmpTraceroute
+                | Self::RenderPrometheusMetrics
         )
     }
 
@@ -789,6 +986,7 @@ impl TaskKind {
             Self::DiskDuplicates => Some(BusyOp::DiskDuplicates),
             Self::MediaDuplicates => Some(BusyOp::DiskMediaDuplicates),
             Self::BrokenFiles => Some(BusyOp::DiskBrokenFiles),
+            Self::HygieneScan => Some(BusyOp::DiskDuplicates),
             Self::AgentsScan => Some(BusyOp::AgentsScan),
             Self::Snapshot => Some(BusyOp::Snapshot),
             Self::JunkReport => Some(BusyOp::JunkReport),
@@ -870,7 +1068,57 @@ impl TaskKind {
             Self::ImportCleanerMlXml => Some(BusyOp::CleanerMlImport),
             Self::InstallCommunityRulePack => Some(BusyOp::CommunityRuleInstall),
             Self::InspectPackageDiskOwnership => Some(BusyOp::PackageOwnership),
-            Self::InspectActiveCleanBlockers | Self::QuitBlockingProcesses => None,
+            Self::ExportDiskSnapshotNcdu2 => Some(BusyOp::DiskSnapshotExport),
+            Self::ScanAgentUsage => Some(BusyOp::AgentUsage),
+            Self::AuditMcpSecurity => Some(BusyOp::McpSecurity),
+            Self::PinMcpBaseline => Some(BusyOp::McpPinBaseline),
+            Self::MigrateMcpSecret => Some(BusyOp::McpSecretMigrate),
+            Self::SampleMcpFirewall => Some(BusyOp::McpFirewall),
+            Self::ListAgentFlightSessions => Some(BusyOp::FlightSessions),
+            Self::CaptureAgentFlightCheckpoint => Some(BusyOp::FlightCheckpoint),
+            Self::RewindAgentFlightSession => Some(BusyOp::FlightRewind),
+            Self::DeduplicateWorktreeReflinks => Some(BusyOp::WorktreeReflink),
+            Self::ProposeSignedCleanupPlan => Some(BusyOp::ProposalPropose),
+            Self::VerifySignedCleanupProposal => Some(BusyOp::ProposalVerify),
+            Self::ApplySignedCleanupProposal => Some(BusyOp::ProposalApply),
+            Self::BuildCausalForensicsGraph => Some(BusyOp::CausalForensics),
+            Self::GetHelperStatus => Some(BusyOp::HelperStatus),
+            Self::InstallHelperService | Self::UninstallHelperService => {
+                Some(BusyOp::HelperInstall)
+            }
+            Self::InspectFileLocks => Some(BusyOp::FileLocks),
+            Self::SampleAggregatedApps => Some(BusyOp::AggregatedApps),
+            Self::ListTriggerRules | Self::UpsertTriggerRule | Self::DeleteTriggerRule => {
+                Some(BusyOp::TriggerRules)
+            }
+            Self::EvaluateTriggersNow => Some(BusyOp::TriggersEvaluate),
+            Self::SleepApp | Self::WakeApp | Self::ListAppSleepStates => Some(BusyOp::AppSleep),
+            Self::RunProBalancePass => Some(BusyOp::ProBalance),
+            Self::SampleNetworkTimeline => Some(BusyOp::NetworkTimeline),
+            Self::SampleNetworkAnomalies => Some(BusyOp::NetworkAnomalies),
+            Self::ExportNetworkPcap | Self::InspectNetworkPcap => Some(BusyOp::NetworkPcap),
+            Self::ImportWinapp2Ini => Some(BusyOp::Winapp2Import),
+            Self::ExplainEntity => Some(BusyOp::ExplainEntity),
+            Self::PickWindowTarget => Some(BusyOp::PickWindowTarget),
+            Self::RunBatchSilentUninstall => Some(BusyOp::BatchUninstall),
+            Self::ScanFilenameSanitize | Self::ApplyFilenameSanitize => {
+                Some(BusyOp::FilenameSanitize)
+            }
+            Self::ScanCorruptedVideosAndElf => Some(BusyOp::MediaElfHygiene),
+            Self::WipeFreeSpace => Some(BusyOp::WipeFreeSpace),
+            Self::ScanPupThreats => Some(BusyOp::PupScan),
+            Self::QuarantineFile
+            | Self::ListQuarantineEntries
+            | Self::RestoreQuarantinedFile
+            | Self::PurgeQuarantinedFile => Some(BusyOp::Quarantine),
+            Self::VerifyMachineBundle => Some(BusyOp::BundleVerify),
+            Self::InstallDatasetPack | Self::ListDatasetStatuses => Some(BusyOp::DatasetStatus),
+            Self::InspectActiveCleanBlockers
+            | Self::QuitBlockingProcesses
+            | Self::RunCustomDiskHook
+            | Self::LoadMediaThumbnail
+            | Self::CompactWslVhdx
+            | Self::InspectBtrfsCompsize => None,
             Self::DetectPlatform
             | Self::Resources
             | Self::HardwareHealth
@@ -893,6 +1141,28 @@ impl TaskKind {
             | Self::RecoverySourceHex
             | Self::RecoveryDestCheck
             | Self::RecoveryPreview => None,
+            Self::UnlockEncryptedVolume => Some(BusyOp::RecoveryUnlockVolume),
+            Self::CloseUnlockedVolume => None,
+            Self::GenerateDdrescueDomainMapfile => Some(BusyOp::RecoveryDdrescueDomainMap),
+            Self::ApplyDdrescueFillMode => Some(BusyOp::RecoveryDdrescueFill),
+            Self::AnalyzeDdrescueBadSectorImpact => Some(BusyOp::RecoveryBadSectorImpact),
+            Self::RepairMp4Streaming => Some(BusyOp::Mp4Repair),
+            Self::BuildRecoveryMacbTimeline => Some(BusyOp::RecoveryMacbTimeline),
+            Self::SearchUnallocatedKeywords => Some(BusyOp::RecoveryKeywordSearch),
+            Self::DiffSnapperSnapshots => Some(BusyOp::RecoverySnapperDiff),
+            Self::RollbackSnapperSnapshot => Some(BusyOp::RecoverySnapperRollback),
+            Self::ReloadExternalCarvingRules => Some(BusyOp::RecoveryCarvingRules),
+            Self::ProbeSmartStoryAndBenchmark => Some(BusyOp::SmartStoryBenchmark),
+            Self::ExportRmaDiagnosticBundle => Some(BusyOp::RmaDiagnosticExport),
+            Self::PlanEmergencyEvacuation => Some(BusyOp::EmergencyEvacuationPlan),
+            Self::ExecuteEmergencyEvacuation => Some(BusyOp::EmergencyEvacuationRun),
+            Self::StitchCameraVideoAcr => Some(BusyOp::AcrVideoStitch),
+            Self::ScanVirtualRaid => Some(BusyOp::VirtualRaidScan),
+            Self::ScanRemoteDiskSsh => Some(BusyOp::RemoteDiskSsh),
+            Self::PlanRemoteUpgrade => Some(BusyOp::RemoteUpgradePlan),
+            Self::ApplyRemoteUpgrade => Some(BusyOp::RemoteUpgradeApply),
+            Self::RunEcmpTraceroute => Some(BusyOp::EcmpTraceroute),
+            Self::RenderPrometheusMetrics => Some(BusyOp::PrometheusMetrics),
         }
     }
 }
@@ -1411,7 +1681,7 @@ pub async fn run_tui(
         core_tx.clone(),
     );
     tracker.spawn(backend.clone(), CoreCommand::ScanAgents, core_tx.clone());
-    if state.config.auto_check_updates && state.active_tab != TabId::Update {
+    if state.config.auto_check_updates && !state.showing_update_view() {
         state.update_silent_auto_check = true;
         tracker.spawn(
             backend.clone(),
@@ -1510,14 +1780,12 @@ pub async fn run_tui(
                     match std::fs::write(&path, report) {
                         Ok(()) => {
                             state.last_clean_report_path = Some(path.clone());
-                            let msg = match state.language {
-                                Language::En => {
-                                    format!("Exported clean report to {}", path.display())
-                                }
-                                Language::Vi => {
-                                    format!("Đã xuất báo cáo dọn dẹp tới {}", path.display())
-                                }
-                            };
+                            let msg = tr_pick(
+                                state.language,
+                                &format!("Exported clean report to {}", path.display()),
+                                &format!("Đã xuất báo cáo dọn dẹp tới {}", path.display()),
+                            )
+                            .to_string();
                             state.set_banner(StatusLevel::Success, msg);
                         }
                         Err(err) => {
@@ -1576,6 +1844,90 @@ pub async fn run_tui(
                         }
                     }
                 }
+                TuiEffect::EmitCleanupScript { path, items, mode } => {
+                    let format = if path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("ps1"))
+                    {
+                        ScriptFormat::Ps1
+                    } else {
+                        ScriptFormat::Sh
+                    };
+                    match filter_cleanup_script_items(&state, items) {
+                        Ok((safe_items, _skipped)) if safe_items.is_empty() => {
+                            state.set_banner(
+                                StatusLevel::Warning,
+                                tr(state.language, "running_apps.all_skipped_notice"),
+                            );
+                        }
+                        Ok((safe_items, skipped)) => {
+                            let actions = clean_items_to_script_actions(&safe_items, mode);
+                            match emit_script(format, &format!("Cleaner ({mode:?})"), &actions)
+                                .and_then(|script| {
+                                    if let Some(parent) = path.parent()
+                                        && !parent.as_os_str().is_empty()
+                                    {
+                                        std::fs::create_dir_all(parent)
+                                            .map_err(BroomieError::Io)?;
+                                    }
+                                    std::fs::write(&path, script).map_err(BroomieError::Io)
+                                }) {
+                                Ok(()) => {
+                                    state.last_emitted_script_path = Some(path.clone());
+                                    let mut msg = tr_fmt(
+                                        state.language,
+                                        "cleaner.emit_script_done",
+                                        &[("path", &path.display().to_string())],
+                                    );
+                                    if skipped > 0 {
+                                        msg.push_str(&format!(" ({skipped} skipped)"));
+                                    }
+                                    state.set_banner(StatusLevel::Success, msg);
+                                }
+                                Err(err) => {
+                                    state.set_banner(StatusLevel::Error, format!("{err}"));
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            state.set_banner(StatusLevel::Error, err);
+                        }
+                    }
+                }
+                TuiEffect::ImportWinapp2File {
+                    path,
+                    expected_sha256,
+                    dry_run,
+                } => match std::fs::read_to_string(&path) {
+                    Ok(ini_content) => {
+                        let source_label = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("Winapp2.ini")
+                            .to_string();
+                        state.start_busy(
+                            BusyOp::Winapp2Import,
+                            Some(tr(state.language, "winapp2.title").to_string()),
+                        );
+                        tracker.spawn(
+                            backend.clone(),
+                            CoreCommand::ImportWinapp2Ini {
+                                source_label,
+                                ini_content,
+                                expected_sha256,
+                                dry_run,
+                            },
+                            core_tx.clone(),
+                        );
+                    }
+                    Err(err) => {
+                        state.set_banner(
+                            StatusLevel::Error,
+                            format!("Failed to read {}: {err}", path.display()),
+                        );
+                    }
+                },
                 TuiEffect::RefreshDaemonJobs => {
                     if let Some(dc) = backend.daemon_control() {
                         state.start_busy(BusyOp::DaemonControl, None);
@@ -1592,16 +1944,18 @@ pub async fn run_tui(
                             Ok(Ok(jobs)) => {
                                 state.daemon_background_jobs = jobs;
                                 state.mark_dirty_and_clamp_selections();
-                                let msg = match state.language {
-                                    Language::En => format!(
+                                let msg = tr_pick(
+                                    state.language,
+                                    &format!(
                                         "Daemon jobs refreshed ({} total)",
                                         state.daemon_background_jobs.len()
                                     ),
-                                    Language::Vi => format!(
+                                    &format!(
                                         "Đã làm mới tác vụ daemon ({} tác vụ)",
                                         state.daemon_background_jobs.len()
                                     ),
-                                };
+                                )
+                                .to_string();
                                 state.set_banner(StatusLevel::Info, msg);
                             }
                             Ok(Err(err)) => {
@@ -1615,15 +1969,11 @@ pub async fn run_tui(
                             }
                         }
                     } else {
-                        let msg = match state.language {
-                            Language::En => {
-                                "Standalone backend active (no background daemon socket connected)."
-                                    .to_string()
-                            }
-                            Language::Vi => {
-                                "Đang chạy chế độ độc lập (chưa kết nối daemon nền).".to_string()
-                            }
-                        };
+                        let msg = tr_pick(
+                            state.language,
+                            "Standalone backend active (no background daemon socket connected).",
+                            "Đang chạy chế độ độc lập (chưa kết nối daemon nền).",
+                        );
                         state.set_banner(StatusLevel::Info, msg);
                     }
                 }
@@ -2159,6 +2509,93 @@ pub(super) async fn prepare_force_update_backend(
     }
     state.daemon_status_info = None;
     state.daemon_background_jobs.clear();
+}
+
+/// Validates cleanup items against active-process checks and [`SafetyGuard`] before emitting
+/// an offline cleanup script, matching live cleaner safety semantics.
+pub(crate) fn filter_cleanup_script_items(
+    state: &AppState,
+    items: Vec<CleanItem>,
+) -> Result<(Vec<CleanItem>, usize), String> {
+    let guard = SafetyGuard::new(&state.paths, state.profile.privilege);
+    let inspector = SysProcessBackend::new();
+    let is_synthetic_mock_env =
+        state.profile.hostname == "broomie-mock" && !state.paths.home.exists();
+
+    let mut safe_items = Vec::with_capacity(items.len());
+    let mut skipped = 0usize;
+
+    for item in items {
+        if item.requires_elevation.is_some() && state.profile.privilege == PrivilegeLevel::User {
+            skipped += 1;
+            continue;
+        }
+        if guard
+            .check_active_process(&item, &inspector, false)
+            .is_err()
+        {
+            skipped += 1;
+            continue;
+        }
+        if is_synthetic_mock_env
+            && (!item.active_pids.is_empty()
+                || matches!(item.activity, Some(ProjectActivityStatus::Active { .. })))
+        {
+            skipped += 1;
+            continue;
+        }
+        let needs_path_validation = matches!(
+            item.method,
+            CleanMethod::FileDelete
+                | CleanMethod::CloudDehydrate
+                | CleanMethod::SqliteVacuum
+                | CleanMethod::SqliteDomainPrune { .. }
+        );
+        if needs_path_validation {
+            match guard.validate_path(&item.path, item.allowed_root.as_deref()) {
+                Ok(()) => {}
+                Err(SafetyError::Io { ref source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    if !is_synthetic_mock_env {
+                        skipped += 1;
+                        continue;
+                    }
+                }
+                Err(
+                    err @ (SafetyError::ProtectedPath { .. } | SafetyError::SymlinkEscape { .. }),
+                ) => {
+                    return Err(format!("Safety violation: {err}"));
+                }
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
+            }
+            if guard.is_whitelisted_path(&item.path) {
+                skipped += 1;
+                continue;
+            }
+        }
+        if matches!(item.method, CleanMethod::FileDelete)
+            && !is_synthetic_mock_env
+            && is_cloud_placeholder(&item.path)
+        {
+            skipped += 1;
+            continue;
+        }
+        if matches!(
+            item.method,
+            CleanMethod::SqliteVacuum | CleanMethod::SqliteDomainPrune { .. }
+        ) && guard.check_sqlite_wal_in_use(&item.path, false).is_err()
+        {
+            skipped += 1;
+            continue;
+        }
+        safe_items.push(item);
+    }
+
+    Ok((safe_items, skipped))
 }
 
 async fn detach_stopped_daemon_backend(backend: &mut Arc<dyn CoreBackend>, state: &mut AppState) {

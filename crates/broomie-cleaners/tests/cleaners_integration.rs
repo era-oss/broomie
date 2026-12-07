@@ -636,8 +636,20 @@ async fn privacy_cleaners_scan_and_guard_processes() {
         let conn = Connection::open(&cookies_db).expect("create cookies db");
         conn.execute_batch("CREATE TABLE moz_cookies (id INTEGER PRIMARY KEY, host TEXT);")
             .expect("create table");
-        conn.execute("INSERT INTO moz_cookies (host) VALUES ('example.com')", [])
-            .expect("insert");
+        for i in 0..100 {
+            conn.execute(
+                "INSERT INTO moz_cookies (host) VALUES (?1)",
+                [format!("stale-{i}-{}.example.net", "x".repeat(128))],
+            )
+            .expect("insert stale");
+        }
+        conn.execute("DELETE FROM moz_cookies WHERE id > 1", [])
+            .expect("free pages for vacuum");
+        conn.execute(
+            "UPDATE moz_cookies SET host = 'example.com' WHERE id = 1",
+            [],
+        )
+        .expect("set host");
     }
 
     let profile = fake_profile(OsKind::Linux(LinuxDistro::Arch));
@@ -1519,9 +1531,13 @@ risk = "Safe"
         .filter(|i| i.cleaner_id == "app.jetbrains")
         .map(|i| i.path.as_path())
         .collect();
-    assert_eq!(jb_items.len(), 2);
-    assert!(jb_items.contains(&root.join(".cache/JetBrains/RustRover2025/caches").as_path()));
+    assert_eq!(jb_items.len(), 1);
     assert!(jb_items.contains(&root.join(".cache/JetBrains/RustRover2025/log").as_path()));
+    assert!(
+        !all_items
+            .iter()
+            .any(|i| i.path == root.join(".cache/JetBrains/RustRover2025/caches"))
+    );
     let pw_items: Vec<&str> = all_items
         .iter()
         .filter(|i| i.path == root.join(".cache/ms-playwright"))

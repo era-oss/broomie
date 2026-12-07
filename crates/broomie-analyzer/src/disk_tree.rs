@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fs::Metadata;
+use std::ops::{BitOr, BitOrAssign};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering as AtomicOrdering};
 use std::time::Instant;
@@ -13,6 +14,10 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::AnalyzerError;
+use crate::space_lens::{
+    AgeMatrixCell, DiskSizeBasis, ExtensionBreakdownEntry, FlatFileEntry, MimeHistogramEntry,
+    build_age_matrix_and_mime_histogram, build_flat_file_index,
+};
 
 /// Throttled progress update emitted during long disk tree scans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +83,312 @@ pub struct DiskTreeCloudStats {
     pub placeholder_files: u64,
     /// Total logical/apparent size of those cloud-only placeholder files in bytes.
     pub placeholder_apparent_bytes: u64,
+}
+
+/// Maximum number of unreadable (`EACCES`/`EPERM`) directory paths captured per scan.
+pub const MAX_UNREADABLE_PATHS: usize = 200;
+const PRECOMPACT_FLAT_TOP_N: usize = 1000;
+
+/// Bitflags describing special filesystem provenance on a [`DiskTreeNode`] path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct NodeProvenanceFlags(pub u16);
+
+impl NodeProvenanceFlags {
+    /// Normal filesystem node with no special accounting caveats.
+    pub const NONE: Self = Self(0);
+    /// Directory is a different mount point skipped to stay on the root filesystem.
+    pub const SKIPPED_MOUNT: Self = Self(1 << 0);
+    /// Directory is a macOS APFS firmlink twin under `/System/Volumes/Data` skipped to avoid double counting.
+    pub const FIRMLINK_TWIN: Self = Self(1 << 1);
+    /// File is an additional hardlink to an already-counted inode.
+    pub const HARDLINK_DUPLICATE: Self = Self(1 << 2);
+    /// File is an APFS copy-on-write clone sharing all blocks with an already-counted file.
+    pub const APFS_CLONE: Self = Self(1 << 3);
+    /// File is sparse (`apparent_bytes > size_bytes * 1.5`).
+    pub const SPARSE_FILE: Self = Self(1 << 4);
+    /// Directory could not be traversed due to `EACCES` / `EPERM` permissions.
+    pub const PERMISSION_DENIED: Self = Self(1 << 5);
+    /// Directory or file resides in a sibling Git worktree dependency cache eligible for CoW reflink dedup.
+    pub const REFLINK_RECLAIMABLE: Self = Self(1 << 6);
+
+    /// Returns the raw bitmask value.
+    #[must_use]
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    /// Returns `true` when no flags are set.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns `true` if all bits in `other` are set in `self`.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Sets all bits from `other` into `self`.
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    /// Returns the union of `self` and `other`.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl BitOr for NodeProvenanceFlags {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for NodeProvenanceFlags {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// Companion metadata and pre-compacted Space Lens 3.0 indices returned by [`scan_disk_tree_full`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DiskTreeScanExtras {
+    /// Cloud-only placeholder counts and apparent bytes.
+    pub cloud_stats: DiskTreeCloudStats,
+    /// Total count of directories skipped due to `EACCES` / `EPERM`.
+    pub permission_denied_count: u64,
+    /// Sample of unreadable directory paths (capped at [`MAX_UNREADABLE_PATHS`]).
+    pub unreadable_paths: Vec<PathBuf>,
+    /// Special provenance flags keyed by path (`SKIPPED_MOUNT`, `FIRMLINK_TWIN`, `SPARSE_FILE`, etc.).
+    pub provenance_by_path: BTreeMap<PathBuf, NodeProvenanceFlags>,
+    /// Pre-compacted top files ordered by allocated bytes (computed before IPC tree compaction).
+    #[serde(default)]
+    pub precompacted_allocated_flat: Vec<FlatFileEntry>,
+    /// Pre-compacted top files ordered by apparent bytes (computed before IPC tree compaction).
+    #[serde(default)]
+    pub precompacted_apparent_flat: Vec<FlatFileEntry>,
+    /// Pre-compacted full-tree extension breakdown under `Allocated` basis (computed before IPC tree compaction).
+    #[serde(default)]
+    pub precompacted_extensions: Vec<ExtensionBreakdownEntry>,
+    /// Pre-compacted full-tree extension breakdown under `Apparent` basis (computed before IPC tree compaction).
+    #[serde(default)]
+    pub precompacted_apparent_extensions: Vec<ExtensionBreakdownEntry>,
+    /// Pre-compacted full-tree year × month age matrix (computed before IPC tree compaction).
+    #[serde(default)]
+    pub precompacted_age_matrix: Vec<AgeMatrixCell>,
+    /// Pre-compacted full-tree MIME/category histogram (computed before IPC tree compaction).
+    #[serde(default)]
+    pub precompacted_mime_histogram: Vec<MimeHistogramEntry>,
+    /// Estimated bytes reclaimable via Copy-on-Write worktree dependency reflinking (`node_modules`, `.venv`, `target`).
+    #[serde(default)]
+    pub reflink_reclaimable_bytes: u64,
+}
+
+impl DiskTreeScanExtras {
+    /// Populates all `precompacted_*` Space Lens 3.0 indices from the full uncompacted `tree`.
+    pub fn populate_precompacted_indices(&mut self, tree: &DiskTreeNode, top_n: usize) {
+        let (alloc_flat, extensions) = build_flat_file_index(tree, DiskSizeBasis::Allocated, top_n);
+        let (apparent_flat, apparent_extensions) =
+            build_flat_file_index(tree, DiskSizeBasis::Apparent, top_n);
+        let (age_matrix, mime_histogram) =
+            build_age_matrix_and_mime_histogram(tree, DiskSizeBasis::Allocated);
+
+        self.precompacted_allocated_flat = alloc_flat;
+        self.precompacted_apparent_flat = apparent_flat;
+        self.precompacted_extensions = extensions;
+        self.precompacted_apparent_extensions = apparent_extensions;
+        self.precompacted_age_matrix = age_matrix;
+        self.precompacted_mime_histogram = mime_histogram;
+        let _ = crate::space_lens::estimate_worktree_reflink_overlay(tree, self);
+    }
+
+    pub(crate) fn record_provenance(&mut self, path: PathBuf, flag: NodeProvenanceFlags) {
+        if flag.is_empty() {
+            return;
+        }
+        *self.provenance_by_path.entry(path).or_default() |= flag;
+    }
+
+    pub(crate) fn record_permission_denied(&mut self, path: PathBuf) {
+        self.permission_denied_count = self.permission_denied_count.saturating_add(1);
+        if self.unreadable_paths.len() < MAX_UNREADABLE_PATHS
+            && !self.unreadable_paths.contains(&path)
+        {
+            self.unreadable_paths.push(path.clone());
+        }
+        self.record_provenance(path, NodeProvenanceFlags::PERMISSION_DENIED);
+    }
+}
+
+/// Returns `true` if `name` ends with a sparse VM/container disk image extension.
+#[must_use]
+pub fn is_sparse_container_ext(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    [
+        ".vhdx",
+        ".vhd",
+        ".qcow2",
+        ".vmdk",
+        ".vdi",
+        ".raw",
+        ".img",
+        ".sparseimage",
+        ".sparsebundle",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+/// Returns `true` when a regular non-placeholder file is sparse (`apparent > physical * 1.5`)
+/// and either has positive allocated blocks or uses a sparse container extension (e.g. `.vhdx`, `data.img`).
+#[must_use]
+pub fn is_sparse_file_entry(
+    name: &str,
+    is_dir: bool,
+    is_placeholder: bool,
+    size_bytes: u64,
+    apparent_bytes: u64,
+) -> bool {
+    !is_dir
+        && !is_placeholder
+        && apparent_bytes > size_bytes.saturating_mul(3) / 2
+        && (size_bytes > 0 || is_sparse_container_ext(name))
+}
+
+/// Computes the set of APFS firmlink twin paths to skip under `root` from raw `/usr/share/firmlinks` content.
+#[must_use]
+pub fn compute_firmlink_twin_set(root: &Path, firmlinks_raw: &str) -> HashSet<PathBuf> {
+    let parsed = broomie_platform::parse_apfs_firmlinks(firmlinks_raw);
+    broomie_platform::firmlink_twin_exclusions(root, &parsed)
+        .into_iter()
+        .collect()
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn normalize_lexical_root(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Prefix(p) => out.push(p.as_os_str()),
+            std::path::Component::RootDir => out.push(std::path::MAIN_SEPARATOR_STR),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::Normal(seg) => out.push(seg),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(std::path::MAIN_SEPARATOR_STR)
+    } else {
+        out
+    }
+}
+
+/// Traversal policy for macOS APFS firmlinks and `/System/Volumes/Data` twins.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FirmlinkWalkPolicy {
+    pub twin_exclusions: HashSet<PathBuf>,
+    pub firmlink_mounts: HashSet<PathBuf>,
+    pub companion_data_dev: Option<u64>,
+}
+
+impl FirmlinkWalkPolicy {
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn from_firmlinks_raw(
+        root: &Path,
+        walk_root: &Path,
+        companion_data_dev: Option<u64>,
+        raw: &str,
+    ) -> Self {
+        let mut twin_exclusions = compute_firmlink_twin_set(root, raw);
+        if walk_root != root {
+            twin_exclusions.extend(compute_firmlink_twin_set(walk_root, raw));
+        }
+
+        let norm_root = normalize_lexical_root(root);
+        let norm_walk = normalize_lexical_root(walk_root);
+        let data_vol = Path::new("/System/Volumes/Data");
+        let mut firmlink_mounts = HashSet::new();
+        for entry in broomie_platform::parse_apfs_firmlinks(raw) {
+            let mount_path = Path::new("/").join(&entry.mount_relative);
+            if mount_path == data_vol || mount_path.starts_with(data_vol) {
+                continue;
+            }
+            if mount_path.starts_with(&norm_root) || mount_path.starts_with(&norm_walk) {
+                firmlink_mounts.insert(mount_path);
+            }
+        }
+
+        Self {
+            twin_exclusions,
+            firmlink_mounts,
+            companion_data_dev,
+        }
+    }
+
+    pub(crate) fn is_twin(&self, path: &Path) -> bool {
+        self.twin_exclusions.contains(path)
+    }
+
+    /// Returns `Some(next_expected_dev)` if directory traversal may descend into `child_path`,
+    /// allowing APFS firmlinks into `/System/Volumes/Data` while skipping unrelated mounts
+    /// (including `/System/Volumes/Data` itself when scanning `/`).
+    #[cfg_attr(not(any(unix, test)), allow(dead_code))]
+    pub(crate) fn next_dev_if_allowed(
+        &self,
+        child_path: &Path,
+        expected_dev: u64,
+        entry_dev: Option<u64>,
+        is_mount_point: bool,
+    ) -> Option<u64> {
+        let actual_dev = entry_dev.unwrap_or(expected_dev);
+        if !is_mount_point && actual_dev == expected_dev {
+            return Some(expected_dev);
+        }
+        if let Some(data_dev) = self.companion_data_dev
+            && self.firmlink_mounts.contains(child_path)
+            && entry_dev.is_none_or(|d| d == data_dev)
+        {
+            return Some(data_dev);
+        }
+        None
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn allows_jwalk_entry(&self, entry_path: &Path, actual_dev: u64) -> bool {
+        self.companion_data_dev.is_some_and(|data_dev| {
+            actual_dev == data_dev
+                && self
+                    .firmlink_mounts
+                    .iter()
+                    .any(|mount| entry_path == mount || entry_path.starts_with(mount))
+        })
+    }
+}
+
+fn collect_live_firmlink_policy(root: &Path, walk_root: &Path) -> FirmlinkWalkPolicy {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(raw) = std::fs::read_to_string("/usr/share/firmlinks") else {
+            return FirmlinkWalkPolicy::default();
+        };
+        let companion_data_dev = std::fs::symlink_metadata("/System/Volumes/Data")
+            .ok()
+            .map(|m| m.dev());
+        FirmlinkWalkPolicy::from_firmlinks_raw(root, walk_root, companion_data_dev, &raw)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (root, walk_root);
+        FirmlinkWalkPolicy::default()
+    }
 }
 
 /// High-value heavy directory or storage bucket surfaced for user review.
@@ -180,90 +491,6 @@ mod macos_apfs {
             attr_buf_size: usize,
             options: c_ulong,
         ) -> c_int;
-        fn getattrlistat(
-            dirfd: c_int,
-            path: *const c_char,
-            attr_list: *mut c_void,
-            attr_buf: *mut c_void,
-            attr_buf_size: usize,
-            options: c_ulong,
-        ) -> c_int;
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) enum CloneProbeOutcome {
-        Clone(ApfsCloneInfo),
-        NotClone,
-        UnsupportedFs,
-    }
-
-    fn parse_clone_attr_buf(buf: &CloneAttrBuf) -> CloneProbeOutcome {
-        if (buf.length as usize) < std::mem::size_of::<CloneAttrBuf>() {
-            return CloneProbeOutcome::UnsupportedFs;
-        }
-        let required_bits = ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_EXT_FLAGS;
-        if (buf.returned.forkattr & required_bits) != required_bits {
-            return CloneProbeOutcome::UnsupportedFs;
-        }
-        if buf.clone_id == 0 {
-            return CloneProbeOutcome::NotClone;
-        }
-        CloneProbeOutcome::Clone(ApfsCloneInfo {
-            clone_id: buf.clone_id,
-            shares_all_blocks: (buf.ext_flags & EF_SHARES_ALL_BLOCKS) != 0,
-        })
-    }
-
-    /// Queries APFS clone metadata relative to an open directory descriptor (`getattrlistat`),
-    /// avoiding heap `PathBuf::join` allocations and full path lookups.
-    pub(super) fn query_apfs_clone_info_at(
-        dirfd: c_int,
-        entry_name: &std::ffi::OsStr,
-    ) -> CloneProbeOutcome {
-        let bytes = entry_name.as_bytes();
-        if bytes.is_empty() || bytes.contains(&0) {
-            return CloneProbeOutcome::NotClone;
-        }
-        let mut stack_buf = [0u8; 256];
-        let mut heap_buf: Vec<u8> = Vec::new();
-        let c_ptr = if bytes.len() < stack_buf.len() {
-            stack_buf[..bytes.len()].copy_from_slice(bytes);
-            stack_buf[bytes.len()] = 0;
-            stack_buf.as_ptr().cast::<c_char>()
-        } else {
-            heap_buf.reserve_exact(bytes.len() + 1);
-            heap_buf.extend_from_slice(bytes);
-            heap_buf.push(0);
-            heap_buf.as_ptr().cast::<c_char>()
-        };
-        let mut attr_list = AttrList {
-            bitmapcount: ATTR_BIT_MAP_COUNT,
-            reserved: 0,
-            commonattr: ATTR_CMN_RETURNED_ATTRS,
-            volattr: 0,
-            dirattr: 0,
-            fileattr: 0,
-            forkattr: ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_EXT_FLAGS,
-        };
-        let mut buf = CloneAttrBuf::default();
-
-        // SAFETY: `dirfd` is an open directory descriptor, `c_ptr` points to a NUL-terminated
-        // filename buffer valid for this call, `attr_list` uses `ATTR_BIT_MAP_COUNT`, and `buf`
-        // is writable for `size_of::<CloneAttrBuf>()` bytes.
-        let rc = unsafe {
-            getattrlistat(
-                dirfd,
-                c_ptr,
-                (&raw mut attr_list).cast::<c_void>(),
-                (&raw mut buf).cast::<c_void>(),
-                std::mem::size_of::<CloneAttrBuf>(),
-                FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED,
-            )
-        };
-        if rc != 0 {
-            return CloneProbeOutcome::NotClone;
-        }
-        parse_clone_attr_buf(&buf)
     }
 
     /// Queries APFS `ATTR_CMNEXT_CLONEID` and `ATTR_CMNEXT_EXT_FLAGS` via `getattrlist`.
@@ -386,6 +613,22 @@ fn is_virtual_pseudo_fs_root(path: &Path) -> bool {
     }
 }
 
+/// Returns `true` on Windows for NTFS reparse points (junctions, symlinks, mount points)
+/// so directory walkers never recurse through junctions such as `AppData\Local\Application Data`.
+pub(crate) fn is_windows_reparse_point_metadata(meta: &Metadata) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
 struct ScanProgressTracker<'a> {
     started: Instant,
     last_emit_ms: AtomicU64,
@@ -469,8 +712,33 @@ struct SubtreeAccumulator {
     apparent_bytes: u64,
     file_count: u64,
     dir_count: u64,
-    cloud_stats: DiskTreeCloudStats,
+    extras: DiskTreeScanExtras,
     shared_candidates: Vec<SharedFileCandidate>,
+}
+
+fn merge_scan_extras(dst: &mut DiskTreeScanExtras, src: DiskTreeScanExtras) {
+    dst.cloud_stats.placeholder_files = dst
+        .cloud_stats
+        .placeholder_files
+        .saturating_add(src.cloud_stats.placeholder_files);
+    dst.cloud_stats.placeholder_apparent_bytes = dst
+        .cloud_stats
+        .placeholder_apparent_bytes
+        .saturating_add(src.cloud_stats.placeholder_apparent_bytes);
+    dst.permission_denied_count = dst
+        .permission_denied_count
+        .saturating_add(src.permission_denied_count);
+    for p in src.unreadable_paths {
+        if dst.unreadable_paths.len() >= MAX_UNREADABLE_PATHS {
+            break;
+        }
+        if !dst.unreadable_paths.contains(&p) {
+            dst.unreadable_paths.push(p);
+        }
+    }
+    for (p, flags) in src.provenance_by_path {
+        dst.record_provenance(p, flags);
+    }
 }
 
 impl SubtreeAccumulator {
@@ -479,14 +747,7 @@ impl SubtreeAccumulator {
         self.apparent_bytes = self.apparent_bytes.saturating_add(other.apparent_bytes);
         self.file_count = self.file_count.saturating_add(other.file_count);
         self.dir_count = self.dir_count.saturating_add(other.dir_count);
-        self.cloud_stats.placeholder_files = self
-            .cloud_stats
-            .placeholder_files
-            .saturating_add(other.cloud_stats.placeholder_files);
-        self.cloud_stats.placeholder_apparent_bytes = self
-            .cloud_stats
-            .placeholder_apparent_bytes
-            .saturating_add(other.cloud_stats.placeholder_apparent_bytes);
+        merge_scan_extras(&mut self.extras, other.extras);
         self.shared_candidates.extend(other.shared_candidates);
     }
 }
@@ -560,7 +821,7 @@ fn merge_shared_deltas_recursive(
 
 fn finalize_shared_candidates_into_tree(
     tree: &mut DiskTreeNode,
-    cloud_stats: &mut DiskTreeCloudStats,
+    extras: &mut DiskTreeScanExtras,
     mut shared_candidates: Vec<SharedFileCandidate>,
 ) {
     if shared_candidates.is_empty() {
@@ -576,14 +837,18 @@ fn finalize_shared_candidates_into_tree(
 
     for cand in shared_candidates {
         if cand.is_hardlink && !seen_hardlinks.insert((cand.dev, cand.ino)) {
+            extras.record_provenance(cand.full_path, NodeProvenanceFlags::HARDLINK_DUPLICATE);
             continue;
         }
         if cand.is_placeholder {
-            cloud_stats.placeholder_files = cloud_stats.placeholder_files.saturating_add(1);
-            cloud_stats.placeholder_apparent_bytes = cloud_stats
+            extras.cloud_stats.placeholder_files =
+                extras.cloud_stats.placeholder_files.saturating_add(1);
+            extras.cloud_stats.placeholder_apparent_bytes = extras
+                .cloud_stats
                 .placeholder_apparent_bytes
                 .saturating_add(cand.raw_apparent);
         }
+        let mut is_dup_clone = false;
         let (phys, apparent) = if cand.is_placeholder {
             (0, cand.raw_apparent)
         } else if let Some(clone_id) = cand.clone_id
@@ -595,10 +860,17 @@ fn finalize_shared_candidates_into_tree(
                 },
             )
         {
+            is_dup_clone = true;
             (0, cand.raw_apparent)
         } else {
             (cand.raw_phys, cand.raw_apparent)
         };
+
+        if is_dup_clone {
+            extras.record_provenance(cand.full_path.clone(), NodeProvenanceFlags::APFS_CLONE);
+        } else if is_sparse_file_entry(&cand.name, false, cand.is_placeholder, phys, apparent) {
+            extras.record_provenance(cand.full_path.clone(), NodeProvenanceFlags::SPARSE_FILE);
+        }
 
         let delta = per_parent.entry(cand.parent_kept_path).or_default();
         if cand.within_keep_limit {
@@ -650,10 +922,12 @@ pub(crate) fn prepare_safe_walk(
         root.to_path_buf()
     };
 
+    let firmlink_policy = collect_live_firmlink_policy(root, &walk_root);
     let walker = configure_walk(
         &walk_root,
         #[cfg(unix)]
         root_dev,
+        &firmlink_policy,
         cancel,
     );
     Ok((walk_root, root_meta, walker))
@@ -662,9 +936,13 @@ pub(crate) fn prepare_safe_walk(
 pub(crate) fn configure_walk(
     root: &Path,
     #[cfg(unix)] root_dev: Option<u64>,
+    firmlink_policy: &FirmlinkWalkPolicy,
     cancel: &CancellationToken,
 ) -> jwalk::WalkDir {
     let cancel_walk = cancel.clone();
+    let firmlink_policy = firmlink_policy.clone();
+    #[cfg(not(unix))]
+    let _ = &firmlink_policy;
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
     WalkDir::new(root)
         .parallelism(jwalk::Parallelism::RayonNewPool(threads))
@@ -679,23 +957,34 @@ pub(crate) fn configure_walk(
                 let Ok(entry) = res else {
                     return true;
                 };
+                if entry.file_type.is_symlink() {
+                    entry.read_children = None;
+                    return false;
+                }
                 if !entry.file_type.is_dir() {
                     return true;
                 }
                 let entry_path = entry.path();
                 #[cfg(unix)]
                 {
-                    if is_virtual_pseudo_fs_root(&entry_path) {
+                    if firmlink_policy.is_twin(&entry_path)
+                        || is_virtual_pseudo_fs_root(&entry_path)
+                    {
+                        entry.read_children = None;
                         return false;
                     }
                     if let Ok(meta) = entry.metadata() {
-                        if broomie_platform::is_cloud_placeholder_metadata(&meta) {
+                        if meta.file_type().is_symlink()
+                            || broomie_platform::is_cloud_placeholder_metadata(&meta)
+                        {
                             entry.read_children = None;
                             return false;
                         }
                         if let Some(expected_dev) = root_dev {
                             use std::os::unix::fs::MetadataExt;
-                            if meta.dev() != expected_dev {
+                            if meta.dev() != expected_dev
+                                && !firmlink_policy.allows_jwalk_entry(&entry_path, meta.dev())
+                            {
                                 entry.read_children = None;
                                 return false;
                             }
@@ -706,10 +995,13 @@ pub(crate) fn configure_walk(
                 #[cfg(not(unix))]
                 {
                     if is_virtual_pseudo_fs_root(&entry_path) {
+                        entry.read_children = None;
                         return false;
                     }
                     if let Ok(meta) = entry.metadata()
-                        && broomie_platform::is_cloud_placeholder_metadata(&meta)
+                        && (meta.file_type().is_symlink()
+                            || is_windows_reparse_point_metadata(&meta)
+                            || broomie_platform::is_cloud_placeholder_metadata(&meta))
                     {
                         entry.read_children = None;
                         return false;
@@ -1152,10 +1444,57 @@ pub fn parse_mft_data_runs(runlist: &[u8], cluster_size: u64) -> Vec<NtfsDataRun
 
 const NTFS_FILE_RECORD_IN_USE: u16 = 0x0001;
 const NTFS_FILE_RECORD_IS_DIR: u16 = 0x0002;
+const NTFS_ATTR_STANDARD_INFORMATION: u32 = 0x10;
+const NTFS_ATTR_ATTRIBUTE_LIST: u32 = 0x20;
 const NTFS_ATTR_FILE_NAME: u32 = 0x30;
 const NTFS_ATTR_DATA: u32 = 0x80;
 const NTFS_ATTR_END: u32 = 0xFFFF_FFFF;
 const NTFS_FRN_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+const NTFS_ROOT_FRN: u64 = 5;
+
+const WIN_FILE_ATTR_OFFLINE: u32 = 0x0000_1000;
+const WIN_FILE_ATTR_RECALL_ON_OPEN: u32 = 0x0004_0000;
+const WIN_FILE_ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+const WIN_CLOUD_PLACEHOLDER_MASK: u32 =
+    WIN_FILE_ATTR_OFFLINE | WIN_FILE_ATTR_RECALL_ON_OPEN | WIN_FILE_ATTR_RECALL_ON_DATA_ACCESS;
+
+/// Extended NTFS `$MFT` record capturing `$ATTRIBUTE_LIST`, physical allocated `$DATA` runs,
+/// sparse/apparent delta, timestamps, and Cloud Filter attributes while keeping [`MftRecordEntry`]
+/// unchanged for backwards compatibility.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MftExtendedRecord {
+    /// 48-bit NTFS file reference number (FRN).
+    pub file_ref_number: u64,
+    /// Parent directory's 48-bit file reference number.
+    pub parent_file_ref_number: u64,
+    /// File or directory basename.
+    pub name: String,
+    /// Physical allocated size in bytes from `$DATA` (`0` for dirs, sparse holes, and cloud placeholders).
+    pub allocated_bytes: u64,
+    /// Apparent/logical size in bytes from `$DATA`.
+    pub apparent_bytes: u64,
+    /// Whether this entry is a directory.
+    pub is_dir: bool,
+    /// Whether Windows Cloud Filter / Offline placeholder attributes are set.
+    pub is_cloud_placeholder: bool,
+    /// Last modification timestamp decoded from `$STANDARD_INFORMATION` or `$FILE_NAME`.
+    pub modified_at: Option<DateTime<Utc>>,
+    base_frn: u64,
+    best_name_rank: u8,
+    file_attributes: u32,
+    extension_frns: Vec<u64>,
+}
+
+fn windows_filetime_to_utc(filetime: u64) -> Option<DateTime<Utc>> {
+    const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+    if filetime < WINDOWS_TO_UNIX_EPOCH_100NS {
+        return None;
+    }
+    let rel_100ns = filetime - WINDOWS_TO_UNIX_EPOCH_100NS;
+    let secs = i64::try_from(rel_100ns / 10_000_000).ok()?;
+    let nanos = u32::try_from((rel_100ns % 10_000_000) * 100).unwrap_or(0);
+    DateTime::<Utc>::from_timestamp(secs, nanos)
+}
 
 fn apply_ntfs_usa_fixup(rec: &mut [u8]) -> bool {
     if rec.len() < 48 || !rec.len().is_multiple_of(512) {
@@ -1361,7 +1700,7 @@ pub fn parse_mft_records_from_slice(raw_mft: &[u8], record_size: usize) -> Vec<M
     out
 }
 
-#[cfg(target_os = "windows")]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn extract_mft_record_data_runs(raw_record: &[u8], cluster_size: u64) -> Option<Vec<NtfsDataRun>> {
     let mut rec = raw_record.to_vec();
     if !apply_ntfs_usa_fixup(&mut rec) {
@@ -1409,10 +1748,654 @@ fn extract_mft_record_data_runs(raw_record: &[u8], cluster_size: u64) -> Option<
     if runs.is_empty() { None } else { Some(runs) }
 }
 
+fn parse_single_extended_mft_record(
+    rec: &mut [u8],
+    fallback_frn: u64,
+    cluster_size: u64,
+) -> Option<MftExtendedRecord> {
+    if rec.len() < 48 || &rec[0..4] != b"FILE" {
+        return None;
+    }
+    let flags = u16::from_le_bytes([rec[0x16], rec[0x17]]);
+    if (flags & NTFS_FILE_RECORD_IN_USE) == 0 {
+        return None;
+    }
+    let base_frn = u64::from_le_bytes(rec[0x20..0x28].try_into().ok()?) & NTFS_FRN_MASK;
+    if !apply_ntfs_usa_fixup(rec) {
+        return None;
+    }
+
+    let first_attr_offset = u16::from_le_bytes([rec[0x14], rec[0x15]]) as usize;
+    if first_attr_offset < 0x2A || first_attr_offset >= rec.len() {
+        return None;
+    }
+
+    let frn = if first_attr_offset >= 0x30 {
+        let raw_num = u32::from_le_bytes(rec[0x2C..0x30].try_into().ok()?);
+        if raw_num != 0 {
+            u64::from(raw_num)
+        } else {
+            fallback_frn
+        }
+    } else {
+        fallback_frn
+    };
+    let is_dir = (flags & NTFS_FILE_RECORD_IS_DIR) != 0;
+
+    let mut best_rank = 0u8;
+    let mut best_parent = 0u64;
+    let mut best_name: Option<String> = None;
+    let mut allocated_bytes = 0u64;
+    let mut apparent_bytes = 0u64;
+    let mut saw_resident_data = false;
+    let mut saw_nonres_data = false;
+    let mut file_attributes = 0u32;
+    let mut modified_at: Option<DateTime<Utc>> = None;
+    let mut extension_frns = Vec::new();
+
+    let mut offset = first_attr_offset;
+    while offset.checked_add(16).is_some_and(|end| end <= rec.len()) {
+        let attr_type = u32::from_le_bytes(rec[offset..offset + 4].try_into().ok()?);
+        if attr_type == NTFS_ATTR_END {
+            break;
+        }
+        let attr_len = u32::from_le_bytes(rec[offset + 4..offset + 8].try_into().ok()?) as usize;
+        if attr_len < 16 {
+            break;
+        }
+        let Some(attr_end) = offset.checked_add(attr_len) else {
+            break;
+        };
+        if attr_end > rec.len() {
+            break;
+        }
+
+        let non_resident = rec[offset + 8];
+        let name_len = rec[offset + 9] as usize;
+
+        if attr_type == NTFS_ATTR_STANDARD_INFORMATION
+            && non_resident == 0
+            && offset + 24 <= attr_end
+        {
+            let content_len =
+                u32::from_le_bytes(rec[offset + 16..offset + 20].try_into().ok()?) as usize;
+            let content_off =
+                u16::from_le_bytes(rec[offset + 20..offset + 22].try_into().ok()?) as usize;
+            if let Some(si_start) = offset.checked_add(content_off)
+                && let Some(si_end) = si_start.checked_add(content_len)
+                && si_end <= attr_end
+            {
+                if content_len >= 0x10 && modified_at.is_none() {
+                    let mtime_raw =
+                        u64::from_le_bytes(rec[si_start + 0x08..si_start + 0x10].try_into().ok()?);
+                    modified_at = windows_filetime_to_utc(mtime_raw);
+                }
+                if content_len >= 0x24 {
+                    let attrs =
+                        u32::from_le_bytes(rec[si_start + 0x20..si_start + 0x24].try_into().ok()?);
+                    file_attributes |= attrs;
+                }
+            }
+        } else if attr_type == NTFS_ATTR_ATTRIBUTE_LIST
+            && non_resident == 0
+            && offset + 24 <= attr_end
+        {
+            let content_len =
+                u32::from_le_bytes(rec[offset + 16..offset + 20].try_into().ok()?) as usize;
+            let content_off =
+                u16::from_le_bytes(rec[offset + 20..offset + 22].try_into().ok()?) as usize;
+            if let Some(al_start) = offset.checked_add(content_off)
+                && let Some(al_end) = al_start.checked_add(content_len)
+                && al_end <= attr_end
+            {
+                let mut pos = al_start;
+                while pos.checked_add(26).is_some_and(|e| e <= al_end) {
+                    let entry_len = u16::from_le_bytes([rec[pos + 4], rec[pos + 5]]) as usize;
+                    if entry_len < 26 {
+                        break;
+                    }
+                    let Some(next_pos) = pos.checked_add(entry_len) else {
+                        break;
+                    };
+                    if next_pos > al_end {
+                        break;
+                    }
+                    let target_frn = u64::from_le_bytes(rec[pos + 16..pos + 24].try_into().ok()?)
+                        & NTFS_FRN_MASK;
+                    if target_frn != 0 && target_frn != frn && !extension_frns.contains(&target_frn)
+                    {
+                        extension_frns.push(target_frn);
+                    }
+                    pos = next_pos;
+                }
+            }
+        } else if attr_type == NTFS_ATTR_FILE_NAME && non_resident == 0 && offset + 24 <= attr_end {
+            let content_len =
+                u32::from_le_bytes(rec[offset + 16..offset + 20].try_into().ok()?) as usize;
+            let content_off =
+                u16::from_le_bytes(rec[offset + 20..offset + 22].try_into().ok()?) as usize;
+            if let Some(fn_start) = offset.checked_add(content_off)
+                && let Some(fn_end) = fn_start.checked_add(content_len)
+                && content_len >= 66
+                && fn_end <= attr_end
+            {
+                let parent_frn = u64::from_le_bytes(rec[fn_start..fn_start + 8].try_into().ok()?)
+                    & NTFS_FRN_MASK;
+                if modified_at.is_none() {
+                    let mtime_raw =
+                        u64::from_le_bytes(rec[fn_start + 0x10..fn_start + 0x18].try_into().ok()?);
+                    modified_at = windows_filetime_to_utc(mtime_raw);
+                }
+                let fn_flags =
+                    u32::from_le_bytes(rec[fn_start + 0x38..fn_start + 0x3C].try_into().ok()?);
+                file_attributes |= fn_flags;
+
+                let chars = rec[fn_start + 64] as usize;
+                let namespace = rec[fn_start + 65];
+                let name_bytes_len = chars.saturating_mul(2);
+                if 66usize
+                    .checked_add(name_bytes_len)
+                    .is_some_and(|n| n <= content_len)
+                {
+                    let name_slice = &rec[fn_start + 66..fn_start + 66 + name_bytes_len];
+                    let rank = ntfs_namespace_rank(namespace);
+                    if best_name.is_none() || rank > best_rank {
+                        let utf16: Vec<u16> = name_slice
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|&pair| u16::from_le_bytes(pair))
+                            .collect();
+                        best_rank = rank;
+                        best_parent = parent_frn;
+                        best_name = Some(String::from_utf16_lossy(&utf16));
+                    }
+                }
+            }
+        } else if attr_type == NTFS_ATTR_DATA && name_len == 0 && !is_dir {
+            if non_resident == 0 && offset + 24 <= attr_end && !saw_resident_data {
+                let real_size = u64::from(u32::from_le_bytes(
+                    rec[offset + 16..offset + 20].try_into().ok()?,
+                ));
+                apparent_bytes = real_size;
+                allocated_bytes = real_size;
+                saw_resident_data = true;
+            } else if non_resident == 1 && offset + 0x38 <= attr_end {
+                let starting_vcn =
+                    u64::from_le_bytes(rec[offset + 0x10..offset + 0x18].try_into().ok()?);
+                let alloc_hdr =
+                    u64::from_le_bytes(rec[offset + 0x28..offset + 0x30].try_into().ok()?);
+                let real_size =
+                    u64::from_le_bytes(rec[offset + 0x30..offset + 0x38].try_into().ok()?);
+                if starting_vcn == 0 && !saw_nonres_data {
+                    apparent_bytes = real_size;
+                    saw_nonres_data = true;
+                }
+                let run_off =
+                    u16::from_le_bytes(rec[offset + 0x20..offset + 0x22].try_into().ok()?) as usize;
+                if run_off >= 0x40
+                    && let Some(run_start) = offset.checked_add(run_off)
+                    && run_start < attr_end
+                    && cluster_size > 0
+                {
+                    let runs = parse_mft_data_runs(&rec[run_start..attr_end], cluster_size);
+                    let run_phys: u64 = runs
+                        .iter()
+                        .filter(|r| !r.is_sparse())
+                        .map(|r| r.byte_len)
+                        .fold(0u64, u64::saturating_add);
+                    allocated_bytes = allocated_bytes.saturating_add(run_phys);
+                } else if run_off == 0 && starting_vcn == 0 {
+                    allocated_bytes = allocated_bytes.saturating_add(alloc_hdr);
+                }
+            }
+        }
+
+        offset = attr_end;
+    }
+
+    // Retain `base_frn == 0` base records even when `$FILE_NAME` spilled into an
+    // `$ATTRIBUTE_LIST` extension record; unnamed orphan records are filtered after merging.
+    Some(MftExtendedRecord {
+        file_ref_number: frn,
+        parent_file_ref_number: best_parent,
+        name: best_name.unwrap_or_default(),
+        allocated_bytes: if is_dir { 0 } else { allocated_bytes },
+        apparent_bytes: if is_dir { 0 } else { apparent_bytes },
+        is_dir,
+        is_cloud_placeholder: false,
+        modified_at,
+        base_frn,
+        best_name_rank: best_rank,
+        file_attributes,
+        extension_frns,
+    })
+}
+
+fn parse_extended_mft_records_into(
+    raw_mft: &[u8],
+    record_size: usize,
+    cluster_size: u64,
+    base_frn_index: u64,
+    out: &mut Vec<MftExtendedRecord>,
+) {
+    if record_size < 48 || raw_mft.len() < record_size {
+        return;
+    }
+    let mut scratch = vec![0u8; record_size];
+    for (idx, chunk) in raw_mft.chunks_exact(record_size).enumerate() {
+        scratch.copy_from_slice(chunk);
+        if let Some(entry) = parse_single_extended_mft_record(
+            &mut scratch,
+            base_frn_index.saturating_add(idx as u64),
+            cluster_size,
+        ) {
+            out.push(entry);
+        }
+    }
+}
+
+/// Merges `$ATTRIBUTE_LIST` extension records (`base_frn != 0`) onto base FRN records and
+/// normalizes Cloud Filter placeholder attributes (`size_bytes = 0`).
+#[must_use]
+pub fn merge_extended_mft_records(raw_records: Vec<MftExtendedRecord>) -> Vec<MftExtendedRecord> {
+    let mut base_map: HashMap<u64, MftExtendedRecord> = HashMap::with_capacity(raw_records.len());
+    let mut extensions: Vec<MftExtendedRecord> = Vec::new();
+
+    for rec in raw_records {
+        if rec.base_frn == 0 {
+            base_map.entry(rec.file_ref_number).or_insert(rec);
+        } else {
+            extensions.push(rec);
+        }
+    }
+
+    for ext in extensions {
+        let Some(base) = base_map.get_mut(&ext.base_frn) else {
+            continue;
+        };
+        base.file_attributes |= ext.file_attributes;
+        if !base.is_dir {
+            base.allocated_bytes = base.allocated_bytes.saturating_add(ext.allocated_bytes);
+            if base.apparent_bytes == 0 && ext.apparent_bytes > 0 {
+                base.apparent_bytes = ext.apparent_bytes;
+            }
+        }
+        if base.modified_at.is_none() {
+            base.modified_at = ext.modified_at;
+        }
+        if !ext.name.is_empty() && ext.best_name_rank > base.best_name_rank {
+            base.name = ext.name;
+            base.parent_file_ref_number = ext.parent_file_ref_number;
+            base.best_name_rank = ext.best_name_rank;
+        }
+    }
+
+    let mut merged: Vec<MftExtendedRecord> = base_map.into_values().collect();
+    merged.retain(|rec| rec.file_ref_number == 5 || !rec.name.is_empty());
+    for rec in &mut merged {
+        let is_cloud = !rec.is_dir && (rec.file_attributes & WIN_CLOUD_PLACEHOLDER_MASK) != 0;
+        if is_cloud {
+            rec.is_cloud_placeholder = true;
+            rec.allocated_bytes = 0;
+        }
+    }
+    merged.sort_by_key(|r| r.file_ref_number);
+    merged
+}
+
+/// Parses raw `$MFT` record bytes into merged [`MftExtendedRecord`] values, resolving
+/// `$ATTRIBUTE_LIST` extension records, non-resident `$DATA` physical runs (treating sparse
+/// runs as 0 physical bytes), and Windows Cloud Filter placeholder attributes.
+#[must_use]
+pub fn parse_extended_mft_records_from_slice(
+    raw_mft: &[u8],
+    record_size: usize,
+    cluster_size: u64,
+) -> Vec<MftExtendedRecord> {
+    if record_size < 48 || raw_mft.len() < record_size {
+        return Vec::new();
+    }
+    let mut raw_records = Vec::with_capacity(raw_mft.len() / record_size);
+    parse_extended_mft_records_into(raw_mft, record_size, cluster_size, 0, &mut raw_records);
+    merge_extended_mft_records(raw_records)
+}
+
+fn ntfs_subpath_components(root_path: &Path) -> Vec<String> {
+    let raw = root_path.to_string_lossy();
+    let trimmed = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix(r"\??\"))
+        .unwrap_or(&raw);
+    let after_drive = if trimmed.len() >= 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+    {
+        &trimmed[2..]
+    } else {
+        trimmed
+    };
+    after_drive
+        .split(['\\', '/'])
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(str::to_string)
+        .collect()
+}
+
+/// Resolves the NTFS FRN for `root_path` (supporting both drive roots like `C:\` -> FRN 5 and
+/// subdirectories like `C:\Users\Alice\Projects`) by walking the parent-FRN chain.
+#[must_use]
+pub fn resolve_mft_root_frn(root_path: &Path, records: &[MftExtendedRecord]) -> Option<u64> {
+    let by_frn: HashMap<u64, &MftExtendedRecord> =
+        records.iter().map(|r| (r.file_ref_number, r)).collect();
+    if !by_frn.contains_key(&NTFS_ROOT_FRN) {
+        return None;
+    }
+    let components = ntfs_subpath_components(root_path);
+    if components.is_empty() {
+        return Some(NTFS_ROOT_FRN);
+    }
+
+    let mut children_by_parent: HashMap<u64, Vec<&MftExtendedRecord>> = HashMap::new();
+    for rec in records {
+        if rec.file_ref_number == rec.parent_file_ref_number || !rec.is_dir {
+            continue;
+        }
+        children_by_parent
+            .entry(rec.parent_file_ref_number)
+            .or_default()
+            .push(rec);
+    }
+
+    let mut current_frn = NTFS_ROOT_FRN;
+    for comp in components {
+        let candidates = children_by_parent.get(&current_frn)?;
+        let found = candidates.iter().find(|r| r.name == comp).or_else(|| {
+            candidates
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case(&comp))
+        })?;
+        current_frn = found.file_ref_number;
+    }
+    Some(current_frn)
+}
+
+/// Builds a [`DiskTreeNode`] and [`DiskTreeScanExtras`] from merged [`MftExtendedRecord`] values
+/// rooted at `root_frn`, tracking cloud placeholders (`DiskTreeCloudStats`) and `[Sparse]` files.
+#[must_use]
+pub fn build_disk_tree_from_extended_mft_records(
+    root_path: &Path,
+    root_frn: u64,
+    records: &[MftExtendedRecord],
+    max_depth: Option<usize>,
+) -> Option<(DiskTreeNode, DiskTreeScanExtras)> {
+    let mut by_frn: HashMap<u64, &MftExtendedRecord> = HashMap::with_capacity(records.len());
+    for rec in records {
+        by_frn.entry(rec.file_ref_number).or_insert(rec);
+    }
+    if !by_frn.contains_key(&root_frn) {
+        return None;
+    }
+
+    let mut children_by_parent: HashMap<u64, Vec<u64>> = HashMap::new();
+    for rec in records {
+        if rec.file_ref_number == rec.parent_file_ref_number {
+            continue;
+        }
+        children_by_parent
+            .entry(rec.parent_file_ref_number)
+            .or_default()
+            .push(rec.file_ref_number);
+    }
+
+    enum Frame {
+        Enter {
+            frn: u64,
+            path: PathBuf,
+            is_root: bool,
+            depth: usize,
+        },
+        Exit {
+            path: PathBuf,
+            name: String,
+            is_dir: bool,
+            own_alloc: u64,
+            own_apparent: u64,
+            modified_at: Option<DateTime<Utc>>,
+            child_count: usize,
+            extra_size: u64,
+            extra_apparent: u64,
+            extra_files: u64,
+            extra_dirs: u64,
+        },
+    }
+
+    let mut visited: HashSet<u64> = HashSet::with_capacity(by_frn.len());
+    visited.insert(root_frn);
+
+    let mut extras = DiskTreeScanExtras::default();
+    let mut stack = vec![Frame::Enter {
+        frn: root_frn,
+        path: root_path.to_path_buf(),
+        is_root: true,
+        depth: 0,
+    }];
+    let mut built: Vec<DiskTreeNode> = Vec::new();
+    let keep_limit = max_depth.unwrap_or(usize::MAX);
+
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Enter {
+                frn,
+                path,
+                is_root,
+                depth,
+            } => {
+                let Some(rec) = by_frn.get(&frn) else {
+                    continue;
+                };
+                let name = if is_root && (rec.name.is_empty() || rec.name == ".") {
+                    node_name(root_path)
+                } else {
+                    rec.name.clone()
+                };
+
+                if !rec.is_dir {
+                    if rec.is_cloud_placeholder {
+                        extras.cloud_stats.placeholder_files =
+                            extras.cloud_stats.placeholder_files.saturating_add(1);
+                        extras.cloud_stats.placeholder_apparent_bytes = extras
+                            .cloud_stats
+                            .placeholder_apparent_bytes
+                            .saturating_add(rec.apparent_bytes);
+                    } else if is_sparse_file_entry(
+                        &name,
+                        false,
+                        false,
+                        rec.allocated_bytes,
+                        rec.apparent_bytes,
+                    ) {
+                        extras.record_provenance(path.clone(), NodeProvenanceFlags::SPARSE_FILE);
+                    }
+                }
+
+                if rec.is_dir && depth >= keep_limit {
+                    let mut extra_size = 0u64;
+                    let mut extra_apparent = 0u64;
+                    let mut extra_files = 0u64;
+                    let mut extra_dirs = 0u64;
+                    let mut rollup_stack = Vec::new();
+                    if let Some(raw_children) = children_by_parent.get(&frn) {
+                        for &child_frn in raw_children {
+                            if by_frn.contains_key(&child_frn) && visited.insert(child_frn) {
+                                rollup_stack.push((child_frn, path.clone()));
+                            }
+                        }
+                    }
+                    while let Some((desc_frn, parent_p)) = rollup_stack.pop() {
+                        let Some(desc_rec) = by_frn.get(&desc_frn) else {
+                            continue;
+                        };
+                        let desc_path = parent_p.join(&desc_rec.name);
+                        if desc_rec.is_dir {
+                            extra_dirs = extra_dirs.saturating_add(1);
+                            if let Some(raw_children) = children_by_parent.get(&desc_frn) {
+                                for &child_frn in raw_children {
+                                    if by_frn.contains_key(&child_frn) && visited.insert(child_frn)
+                                    {
+                                        rollup_stack.push((child_frn, desc_path.clone()));
+                                    }
+                                }
+                            }
+                        } else {
+                            if desc_rec.is_cloud_placeholder {
+                                extras.cloud_stats.placeholder_files =
+                                    extras.cloud_stats.placeholder_files.saturating_add(1);
+                                extras.cloud_stats.placeholder_apparent_bytes = extras
+                                    .cloud_stats
+                                    .placeholder_apparent_bytes
+                                    .saturating_add(desc_rec.apparent_bytes);
+                            } else if is_sparse_file_entry(
+                                &desc_rec.name,
+                                false,
+                                false,
+                                desc_rec.allocated_bytes,
+                                desc_rec.apparent_bytes,
+                            ) {
+                                extras
+                                    .record_provenance(desc_path, NodeProvenanceFlags::SPARSE_FILE);
+                            }
+                            extra_size = extra_size.saturating_add(desc_rec.allocated_bytes);
+                            extra_apparent = extra_apparent.saturating_add(desc_rec.apparent_bytes);
+                            extra_files = extra_files.saturating_add(1);
+                        }
+                    }
+                    stack.push(Frame::Exit {
+                        path,
+                        name,
+                        is_dir: true,
+                        own_alloc: 0,
+                        own_apparent: 0,
+                        modified_at: rec.modified_at,
+                        child_count: 0,
+                        extra_size,
+                        extra_apparent,
+                        extra_files,
+                        extra_dirs,
+                    });
+                    continue;
+                }
+
+                let mut child_frns = Vec::new();
+                if rec.is_dir
+                    && let Some(raw_children) = children_by_parent.get(&frn)
+                {
+                    for &child_frn in raw_children {
+                        if by_frn.contains_key(&child_frn) && visited.insert(child_frn) {
+                            child_frns.push(child_frn);
+                        }
+                    }
+                }
+
+                let child_count = child_frns.len();
+                stack.push(Frame::Exit {
+                    path: path.clone(),
+                    name,
+                    is_dir: rec.is_dir,
+                    own_alloc: rec.allocated_bytes,
+                    own_apparent: rec.apparent_bytes,
+                    modified_at: rec.modified_at,
+                    child_count,
+                    extra_size: 0,
+                    extra_apparent: 0,
+                    extra_files: 0,
+                    extra_dirs: 0,
+                });
+
+                for child_frn in child_frns.into_iter().rev() {
+                    if let Some(child_rec) = by_frn.get(&child_frn) {
+                        stack.push(Frame::Enter {
+                            frn: child_frn,
+                            path: path.join(&child_rec.name),
+                            is_root: false,
+                            depth: depth + 1,
+                        });
+                    }
+                }
+            }
+            Frame::Exit {
+                path,
+                name,
+                is_dir,
+                own_alloc,
+                own_apparent,
+                modified_at,
+                child_count,
+                extra_size,
+                extra_apparent,
+                extra_files,
+                extra_dirs,
+            } => {
+                let split_idx = built.len().saturating_sub(child_count);
+                let mut children = built.split_off(split_idx);
+
+                let (size_bytes, apparent_bytes, file_count, dir_count) = if is_dir {
+                    let mut sz = extra_size;
+                    let mut app = extra_apparent;
+                    let mut fc = extra_files;
+                    let mut dc = extra_dirs;
+                    for child in &children {
+                        sz = sz.saturating_add(child.size_bytes);
+                        app = app.saturating_add(child.apparent_bytes);
+                        fc = fc.saturating_add(child.file_count);
+                        dc = dc
+                            .saturating_add(child.dir_count)
+                            .saturating_add(u64::from(child.is_dir));
+                    }
+                    sort_disk_children(&mut children);
+                    (sz, app, fc, dc)
+                } else {
+                    (own_alloc, own_apparent, 1, 0)
+                };
+
+                built.push(DiskTreeNode {
+                    name,
+                    path,
+                    size_bytes,
+                    apparent_bytes,
+                    file_count,
+                    dir_count,
+                    is_dir,
+                    modified_at,
+                    children,
+                });
+            }
+        }
+    }
+
+    built.pop().map(|tree| (tree, extras))
+}
+
+/// Pure-Rust synthetic `$MFT` slice-to-tree builder supporting subdirectory roots,
+/// `$ATTRIBUTE_LIST` extension merging, physical allocated runs (sparse -> 0), and Cloud Filter
+/// placeholders.
+#[must_use]
+pub fn build_disk_tree_from_extended_mft_slice(
+    raw_mft: &[u8],
+    record_size: usize,
+    cluster_size: u64,
+    root_path: &Path,
+    max_depth: Option<usize>,
+) -> Option<(DiskTreeNode, DiskTreeScanExtras)> {
+    let records = parse_extended_mft_records_from_slice(raw_mft, record_size, cluster_size);
+    let root_frn = resolve_mft_root_frn(root_path, &records)?;
+    build_disk_tree_from_extended_mft_records(root_path, root_frn, &records, max_depth)
+}
+
 #[cfg(target_os = "macos")]
 mod macos_bulk {
     use std::cell::RefCell;
-    use std::collections::{BinaryHeap, HashMap};
+    use std::collections::BinaryHeap;
     use std::ffi::{CStr, OsString, c_char, c_int, c_void};
     use std::fs::Metadata;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -1424,10 +2407,11 @@ mod macos_bulk {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        BoundedLargeFile, DiskTreeCloudStats, DiskTreeNode, LargeFileEntry, LargeOldFilter,
-        ScanProgressTracker, SharedFileCandidate, SubtreeAccumulator,
-        finalize_shared_candidates_into_tree, is_virtual_pseudo_fs_root, macos_apfs, modified_utc,
-        node_name, sort_disk_children,
+        BoundedLargeFile, DiskTreeNode, DiskTreeScanExtras, FirmlinkWalkPolicy, LargeFileEntry,
+        LargeOldFilter, NodeProvenanceFlags, ScanProgressTracker, SharedFileCandidate,
+        SubtreeAccumulator, finalize_shared_candidates_into_tree, is_sparse_file_entry,
+        is_virtual_pseudo_fs_root, macos_apfs, merge_scan_extras, modified_utc, node_name,
+        sort_disk_children,
     };
 
     const ATTR_BIT_MAP_COUNT: u16 = 5;
@@ -1456,7 +2440,6 @@ mod macos_bulk {
     const O_DIRECTORY: c_int = 0x0010_0000;
 
     const DOT_CSTR: &CStr = c".";
-    const BULK_CLONE_THRESHOLD: usize = 8;
 
     #[repr(C)]
     struct AttrList {
@@ -1523,10 +2506,10 @@ mod macos_bulk {
         static BULK_BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; 128 * 1024]);
     }
 
-    fn open_dir_nofollow(path: &Path) -> Option<FdGuard> {
+    fn open_dir_nofollow_res(path: &Path) -> Result<FdGuard, std::io::Error> {
         let bytes = path.as_os_str().as_bytes();
         if bytes.contains(&0) {
-            return None;
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
         }
         let mut stack_buf = [0u8; 1024];
         let mut heap_buf = Vec::new();
@@ -1543,7 +2526,19 @@ mod macos_bulk {
         // SAFETY: `c_ptr` points to a NUL-terminated path buffer valid for the duration of this
         // `open` call, and no `O_CREAT` flag is passed so no mode argument is read.
         let fd = unsafe { open(c_ptr, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) };
-        if fd < 0 { None } else { Some(FdGuard(fd)) }
+        if fd < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(FdGuard(fd))
+        }
+    }
+
+    fn open_dir_nofollow(path: &Path) -> Option<FdGuard> {
+        open_dir_nofollow_res(path).ok()
+    }
+
+    fn is_perm_denied(err: &std::io::Error) -> bool {
+        matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM))
     }
 
     fn reopen_dir_same(dirfd: c_int) -> Option<FdGuard> {
@@ -1577,10 +2572,16 @@ mod macos_bulk {
         link_count: u32,
         alloc_size: u64,
         data_length: u64,
+        clone_id: Option<u64>,
         modified_at: Option<DateTime<Utc>>,
     }
 
-    fn parse_bulk_entry(buf: &[u8], entry_off: usize, entry_end: usize) -> Option<BulkEntry> {
+    fn parse_bulk_entry(
+        buf: &[u8],
+        entry_off: usize,
+        entry_end: usize,
+        apfs_state: Option<&AtomicU8>,
+    ) -> Option<BulkEntry> {
         let mut pos = entry_off.checked_add(4)?;
         // SAFETY: `pos` advances strictly within `[entry_off, entry_end]` bounds inside `buf`.
         let returned: AttributeSet = unsafe { read_unaligned_at(buf, &mut pos, entry_end)? };
@@ -1595,6 +2596,8 @@ mod macos_bulk {
         let mut link_count: u32 = 1;
         let mut alloc_size: u64 = 0;
         let mut data_length: u64 = 0;
+        let mut raw_clone_id: u64 = 0;
+        let mut ext_flags: u64 = 0;
 
         if (returned.commonattr & ATTR_CMN_NAME) != 0 {
             let ref_pos = pos;
@@ -1655,6 +2658,41 @@ mod macos_bulk {
             data_length = u64::try_from(raw_len).unwrap_or(0);
         }
 
+        if (returned.forkattr & macos_apfs::ATTR_CMNEXT_CLONEID) != 0 {
+            // SAFETY: `pos` is checked against `entry_end` inside `read_unaligned_at`.
+            raw_clone_id = unsafe { read_unaligned_at(buf, &mut pos, entry_end)? };
+        }
+        if (returned.forkattr & macos_apfs::ATTR_CMNEXT_EXT_FLAGS) != 0 {
+            // SAFETY: `pos` is checked against `entry_end` inside `read_unaligned_at`.
+            ext_flags = unsafe { read_unaligned_at(buf, &mut pos, entry_end)? };
+        }
+
+        let required_fork = macos_apfs::ATTR_CMNEXT_CLONEID | macos_apfs::ATTR_CMNEXT_EXT_FLAGS;
+        if let Some(state) = apfs_state {
+            if (returned.forkattr & required_fork) == required_fork {
+                state
+                    .compare_exchange(0, 1, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed)
+                    .ok();
+            } else if obj_type == VREG
+                && alloc_size > 0
+                && !broomie_platform::cloud::is_macos_dataless_flags(flags)
+                && returned.forkattr == 0
+            {
+                state
+                    .compare_exchange(0, 2, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed)
+                    .ok();
+            }
+        }
+
+        let clone_id = if (returned.forkattr & required_fork) == required_fork
+            && raw_clone_id != 0
+            && (ext_flags & macos_apfs::EF_SHARES_ALL_BLOCKS) != 0
+        {
+            Some(raw_clone_id)
+        } else {
+            None
+        };
+
         Some(BulkEntry {
             name,
             is_dir: obj_type == VDIR,
@@ -1666,13 +2704,16 @@ mod macos_bulk {
             link_count,
             alloc_size,
             data_length,
+            clone_id,
             modified_at,
         })
     }
 
-    fn read_bulk_entries(
+    fn read_bulk_entries_with_options(
         dirfd: c_int,
         attr_list: &mut AttrList,
+        options: u64,
+        apfs_state: Option<&AtomicU8>,
         cancel: &CancellationToken,
     ) -> Result<Vec<BulkEntry>, ()> {
         let mut entries = Vec::new();
@@ -1690,7 +2731,7 @@ mod macos_bulk {
                         (attr_list as *mut AttrList).cast::<c_void>(),
                         buf.as_mut_ptr().cast::<c_void>(),
                         buf.len(),
-                        FSOPT_NOFOLLOW,
+                        options,
                     )
                 };
                 if count < 0 {
@@ -1715,7 +2756,7 @@ mod macos_bulk {
                     if entry_len < 24 || entry_end > buf.len() {
                         break;
                     }
-                    if let Some(item) = parse_bulk_entry(&buf, entry_off, entry_end) {
+                    if let Some(item) = parse_bulk_entry(&buf, entry_off, entry_end, apfs_state) {
                         let name_bytes = item.name.as_bytes();
                         if !name_bytes.is_empty() && name_bytes != b"." && name_bytes != b".." {
                             entries.push(item);
@@ -1728,223 +2769,51 @@ mod macos_bulk {
         Ok(entries)
     }
 
-    /// Pass-2 bulk query on the same open directory requesting `ATTR_CMN_OBJTYPE`,
-    /// `ATTR_CMN_FILEID`, and `ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_EXT_FLAGS` (with zero
-    /// `vol`/`dir`/`file` attrs so the field order is unambiguously `obj_type`, `file_id`,
-    /// `clone_id`, `ext_flags`). Returns `Some(map)` of `file_id -> clone_id` for entries where
-    /// `EF_SHARES_ALL_BLOCKS` is set, or `None` if bulk extended attributes are unsupported or
-    /// malformed so caller falls back to `getattrlistat`.
-    fn collect_dir_full_clones_bulk(
+    fn read_bulk_entries(
+        dirfd: c_int,
+        attr_list: &mut AttrList,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<BulkEntry>, ()> {
+        read_bulk_entries_with_options(dirfd, attr_list, FSOPT_NOFOLLOW, None, cancel)
+    }
+
+    fn read_bulk_entries_single_pass(
         dirfd: c_int,
         apfs_state: &AtomicU8,
         cancel: &CancellationToken,
-    ) -> Option<HashMap<u64, u64>> {
-        if apfs_state.load(AtomicOrdering::Relaxed) == 2 {
-            return Some(HashMap::new());
-        }
-        let clone_fd = reopen_dir_same(dirfd)?;
-        let mut attr_list = AttrList {
-            bitmapcount: ATTR_BIT_MAP_COUNT,
-            reserved: 0,
-            commonattr: ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_OBJTYPE | ATTR_CMN_FILEID,
-            volattr: 0,
-            dirattr: 0,
-            fileattr: 0,
-            forkattr: macos_apfs::ATTR_CMNEXT_CLONEID | macos_apfs::ATTR_CMNEXT_EXT_FLAGS,
-        };
-        let allowed_common = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_OBJTYPE | ATTR_CMN_FILEID;
-        let required_fork = macos_apfs::ATTR_CMNEXT_CLONEID | macos_apfs::ATTR_CMNEXT_EXT_FLAGS;
-        let mut clones: HashMap<u64, u64> = HashMap::new();
-        let mut saw_supported = false;
-        let mut saw_reg_without_fork = false;
-
-        let ok = BULK_BUF.with(|cell| {
-            let mut buf = cell.borrow_mut();
-            loop {
-                if cancel.is_cancelled() {
-                    return false;
-                }
-                // SAFETY: `clone_fd.0` is an open directory fd, `attr_list` uses
-                // `ATTR_BIT_MAP_COUNT`, and `buf` is writable for `buf.len()` bytes.
-                let count = unsafe {
-                    getattrlistbulk(
-                        clone_fd.0,
-                        (&raw mut attr_list).cast::<c_void>(),
-                        buf.as_mut_ptr().cast::<c_void>(),
-                        buf.len(),
-                        FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED,
-                    )
-                };
-                if count < 0 {
-                    return false;
-                }
-                if count == 0 {
-                    return true;
-                }
-
-                let mut entry_off = 0usize;
-                for _ in 0..count {
-                    if entry_off.checked_add(24).is_none_or(|e| e > buf.len()) {
-                        return false;
-                    }
-                    // SAFETY: `entry_off + 4 <= buf.len()` is verified immediately above.
-                    let entry_len = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(entry_off).cast::<u32>())
-                    } as usize;
-                    let Some(entry_end) = entry_off.checked_add(entry_len) else {
-                        return false;
-                    };
-                    if entry_len < 24 || entry_end > buf.len() {
-                        return false;
-                    }
-
-                    let mut pos = entry_off + 4;
-                    // SAFETY: `pos` advances within `[entry_off, entry_end]`.
-                    let Some(returned): Option<AttributeSet> =
-                        (unsafe { read_unaligned_at(&buf, &mut pos, entry_end) })
-                    else {
-                        return false;
-                    };
-                    if returned.volattr != 0
-                        || returned.dirattr != 0
-                        || returned.fileattr != 0
-                        || (returned.commonattr & !allowed_common) != 0
-                    {
-                        return false;
-                    }
-
-                    let obj_type = if (returned.commonattr & ATTR_CMN_OBJTYPE) != 0 {
-                        // SAFETY: `pos` is checked against `entry_end` inside `read_unaligned_at`.
-                        let Some(v): Option<u32> =
-                            (unsafe { read_unaligned_at(&buf, &mut pos, entry_end) })
-                        else {
-                            return false;
-                        };
-                        Some(v)
-                    } else {
-                        None
-                    };
-                    let file_id = if (returned.commonattr & ATTR_CMN_FILEID) != 0 {
-                        // SAFETY: `pos` is checked against `entry_end` inside `read_unaligned_at`.
-                        let Some(v): Option<u64> =
-                            (unsafe { read_unaligned_at(&buf, &mut pos, entry_end) })
-                        else {
-                            return false;
-                        };
-                        Some(v)
-                    } else {
-                        None
-                    };
-
-                    if (returned.forkattr & required_fork) == required_fork {
-                        saw_supported = true;
-                        // SAFETY: `pos` is checked against `entry_end` inside `read_unaligned_at`.
-                        let Some(clone_id): Option<u64> =
-                            (unsafe { read_unaligned_at(&buf, &mut pos, entry_end) })
-                        else {
-                            return false;
-                        };
-                        // SAFETY: `pos` is checked against `entry_end` inside `read_unaligned_at`.
-                        let Some(ext_flags): Option<u64> =
-                            (unsafe { read_unaligned_at(&buf, &mut pos, entry_end) })
-                        else {
-                            return false;
-                        };
-                        if let Some(fid) = file_id
-                            && (ext_flags & macos_apfs::EF_SHARES_ALL_BLOCKS) != 0
-                            && clone_id != 0
-                        {
-                            clones.insert(fid, clone_id);
-                        }
-                    } else if returned.forkattr == 0 && obj_type == Some(VREG) {
-                        saw_reg_without_fork = true;
-                    }
-
-                    entry_off = entry_end;
-                }
-            }
-        });
-
-        if ok {
-            if saw_supported {
-                apfs_state
-                    .compare_exchange(0, 1, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed)
-                    .ok();
-            } else if saw_reg_without_fork {
-                apfs_state
-                    .compare_exchange(0, 2, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed)
-                    .ok();
-            }
-            Some(clones)
+    ) -> Result<Vec<BulkEntry>, ()> {
+        let try_extended = apfs_state.load(AtomicOrdering::Relaxed) != 2;
+        let mut attr_list = scan_attr_list(try_extended);
+        let options = if try_extended {
+            FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED
         } else {
-            None
+            FSOPT_NOFOLLOW
+        };
+        match read_bulk_entries_with_options(
+            dirfd,
+            &mut attr_list,
+            options,
+            try_extended.then_some(apfs_state),
+            cancel,
+        ) {
+            Ok(entries) => Ok(entries),
+            Err(()) if try_extended && !cancel.is_cancelled() => {
+                apfs_state.store(2, AtomicOrdering::Relaxed);
+                let fallback_fd = reopen_dir_same(dirfd).ok_or(())?;
+                let mut fallback_attrs = scan_attr_list(false);
+                read_bulk_entries_with_options(
+                    fallback_fd.0,
+                    &mut fallback_attrs,
+                    FSOPT_NOFOLLOW,
+                    None,
+                    cancel,
+                )
+            }
+            Err(()) => Err(()),
         }
     }
 
-    fn resolve_clone_info_for_dir(
-        dirfd: c_int,
-        entries: &[BulkEntry],
-        apfs_state: &AtomicU8,
-        cancel: &CancellationToken,
-    ) -> HashMap<u64, u64> {
-        if apfs_state.load(AtomicOrdering::Relaxed) == 2 {
-            return HashMap::new();
-        }
-        let non_empty_reg_count = entries
-            .iter()
-            .filter(|e| {
-                !e.is_dir
-                    && e.is_reg
-                    && e.alloc_size > 0
-                    && !broomie_platform::cloud::is_macos_dataless_flags(e.flags)
-            })
-            .take(BULK_CLONE_THRESHOLD)
-            .count();
-        if non_empty_reg_count == 0 {
-            return HashMap::new();
-        }
-        if non_empty_reg_count >= BULK_CLONE_THRESHOLD
-            && let Some(clones) = collect_dir_full_clones_bulk(dirfd, apfs_state, cancel)
-        {
-            return clones;
-        }
-
-        let mut clones = HashMap::new();
-        for item in entries {
-            if apfs_state.load(AtomicOrdering::Relaxed) == 2 {
-                break;
-            }
-            if item.is_dir
-                || !item.is_reg
-                || item.alloc_size == 0
-                || broomie_platform::cloud::is_macos_dataless_flags(item.flags)
-            {
-                continue;
-            }
-            match macos_apfs::query_apfs_clone_info_at(dirfd, &item.name) {
-                macos_apfs::CloneProbeOutcome::Clone(info) => {
-                    apfs_state
-                        .compare_exchange(0, 1, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed)
-                        .ok();
-                    if info.shares_all_blocks && info.clone_id != 0 {
-                        clones.insert(item.file_id, info.clone_id);
-                    }
-                }
-                macos_apfs::CloneProbeOutcome::NotClone => {
-                    apfs_state
-                        .compare_exchange(0, 1, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed)
-                        .ok();
-                }
-                macos_apfs::CloneProbeOutcome::UnsupportedFs => {
-                    apfs_state.store(2, AtomicOrdering::Relaxed);
-                    break;
-                }
-            }
-        }
-        clones
-    }
-
-    fn scan_attr_list() -> AttrList {
+    fn scan_attr_list(include_clones: bool) -> AttrList {
         AttrList {
             bitmapcount: ATTR_BIT_MAP_COUNT,
             reserved: 0,
@@ -1958,7 +2827,11 @@ mod macos_bulk {
             volattr: 0,
             dirattr: ATTR_DIR_MOUNTSTATUS,
             fileattr: ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE | ATTR_FILE_DATALENGTH,
-            forkattr: 0,
+            forkattr: if include_clones {
+                macos_apfs::ATTR_CMNEXT_CLONEID | macos_apfs::ATTR_CMNEXT_EXT_FLAGS
+            } else {
+                0
+            },
         }
     }
 
@@ -1966,54 +2839,74 @@ mod macos_bulk {
     fn scan_dir_rollup_bulk(
         start_dir: PathBuf,
         kept_ancestor_path: &Path,
-        root_dev: u64,
+        expected_dev: u64,
+        firmlink_policy: &FirmlinkWalkPolicy,
         apfs_state: &AtomicU8,
         progress: &ScanProgressTracker<'_>,
         cancel: &CancellationToken,
     ) -> SubtreeAccumulator {
         let mut acc = SubtreeAccumulator::default();
-        let mut stack = vec![start_dir];
+        let mut stack = vec![(start_dir, expected_dev)];
 
-        while let Some(dir_path) = stack.pop() {
+        while let Some((dir_path, dir_expected_dev)) = stack.pop() {
             if cancel.is_cancelled() {
                 break;
             }
-            let Some(fd_guard) = open_dir_nofollow(&dir_path) else {
+            let fd_guard = match open_dir_nofollow_res(&dir_path) {
+                Ok(fd) => fd,
+                Err(err) => {
+                    if is_perm_denied(&err) {
+                        acc.extras.record_permission_denied(dir_path);
+                    }
+                    continue;
+                }
+            };
+            let Ok(entries) = read_bulk_entries_single_pass(fd_guard.0, apfs_state, cancel) else {
                 continue;
             };
-            let mut attr_list = scan_attr_list();
-            let Ok(entries) = read_bulk_entries(fd_guard.0, &mut attr_list, cancel) else {
-                continue;
-            };
-            let full_clones = resolve_clone_info_for_dir(fd_guard.0, &entries, apfs_state, cancel);
             drop(fd_guard);
 
             let mut dir_files = 0u64;
             let mut dir_bytes = 0u64;
-            let mut pending_subdirs: Vec<PathBuf> = Vec::new();
+            let mut pending_subdirs: Vec<(PathBuf, u64)> = Vec::new();
 
             for item in entries {
-                let entry_dev = item.dev.unwrap_or(root_dev);
+                let entry_dev = item.dev.unwrap_or(dir_expected_dev);
                 if item.is_dir {
-                    if item.is_mount_point
-                        || entry_dev != root_dev
+                    let child_path = dir_path.join(&item.name);
+                    if firmlink_policy.is_twin(&child_path) {
+                        acc.extras
+                            .record_provenance(child_path, NodeProvenanceFlags::FIRMLINK_TWIN);
+                        continue;
+                    }
+                    if is_virtual_pseudo_fs_root(&child_path)
                         || broomie_platform::cloud::is_macos_dataless_flags(item.flags)
                     {
                         continue;
                     }
-                    let child_path = dir_path.join(&item.name);
-                    if is_virtual_pseudo_fs_root(&child_path) {
+                    let Some(next_dev) = firmlink_policy.next_dev_if_allowed(
+                        &child_path,
+                        dir_expected_dev,
+                        item.dev,
+                        item.is_mount_point,
+                    ) else {
+                        acc.extras
+                            .record_provenance(child_path, NodeProvenanceFlags::SKIPPED_MOUNT);
                         continue;
-                    }
+                    };
                     acc.dir_count = acc.dir_count.saturating_add(1);
-                    pending_subdirs.push(child_path);
+                    pending_subdirs.push((child_path, next_dev));
                     continue;
                 }
 
                 let is_placeholder = broomie_platform::cloud::is_macos_dataless_flags(item.flags);
                 let raw_phys = if is_placeholder { 0 } else { item.alloc_size };
                 let raw_apparent = item.data_length;
-                let clone_id = full_clones.get(&item.file_id).copied();
+                let clone_id = if !is_placeholder && raw_phys > 0 && item.is_reg {
+                    item.clone_id
+                } else {
+                    None
+                };
                 let is_hardlink = item.link_count > 1;
 
                 if is_hardlink || clone_id.is_some() {
@@ -2035,10 +2928,20 @@ mod macos_bulk {
                     continue;
                 }
 
+                let child_name = item.name.to_string_lossy();
+                if is_sparse_file_entry(&child_name, false, is_placeholder, raw_phys, raw_apparent)
+                {
+                    acc.extras.record_provenance(
+                        dir_path.join(&item.name),
+                        NodeProvenanceFlags::SPARSE_FILE,
+                    );
+                }
+
                 if is_placeholder {
-                    acc.cloud_stats.placeholder_files =
-                        acc.cloud_stats.placeholder_files.saturating_add(1);
-                    acc.cloud_stats.placeholder_apparent_bytes = acc
+                    acc.extras.cloud_stats.placeholder_files =
+                        acc.extras.cloud_stats.placeholder_files.saturating_add(1);
+                    acc.extras.cloud_stats.placeholder_apparent_bytes = acc
+                        .extras
                         .cloud_stats
                         .placeholder_apparent_bytes
                         .saturating_add(raw_apparent);
@@ -2058,11 +2961,12 @@ mod macos_bulk {
             {
                 let sub_acc = pending_subdirs
                     .into_par_iter()
-                    .map(|sub| {
+                    .map(|(sub, sub_dev)| {
                         scan_dir_rollup_bulk(
                             sub,
                             kept_ancestor_path,
-                            root_dev,
+                            sub_dev,
+                            firmlink_policy,
                             apfs_state,
                             progress,
                             cancel,
@@ -2090,45 +2994,64 @@ mod macos_bulk {
         pre_fd: Option<FdGuard>,
         depth: usize,
         keep_limit: usize,
-        root_dev: u64,
+        expected_dev: u64,
+        firmlink_policy: &FirmlinkWalkPolicy,
         apfs_state: &AtomicU8,
         progress: &ScanProgressTracker<'_>,
         cancel: &CancellationToken,
-    ) -> Result<(DiskTreeNode, DiskTreeCloudStats, Vec<SharedFileCandidate>), ()> {
+    ) -> Result<(DiskTreeNode, DiskTreeScanExtras, Vec<SharedFileCandidate>), ()> {
         if cancel.is_cancelled() {
             return Err(());
         }
 
-        let empty_child_dir = || {
-            Ok((
-                DiskTreeNode {
-                    name: node_name_str.clone(),
-                    path: node_path.clone(),
-                    size_bytes: 0,
-                    apparent_bytes: 0,
-                    file_count: 0,
-                    dir_count: 0,
-                    is_dir: true,
-                    modified_at,
-                    children: Vec::new(),
-                },
-                DiskTreeCloudStats::default(),
-                Vec::new(),
-            ))
-        };
-
         let is_root = pre_fd.is_some();
-        let Some(fd_guard) = pre_fd.or_else(|| open_dir_nofollow(&fs_dir)) else {
-            return if !is_root && !cancel.is_cancelled() {
-                empty_child_dir()
-            } else {
-                Err(())
-            };
+        let fd_guard = match pre_fd {
+            Some(fd) => fd,
+            None => match open_dir_nofollow_res(&fs_dir) {
+                Ok(fd) => fd,
+                Err(err) => {
+                    if !is_root && !cancel.is_cancelled() {
+                        let mut extras = DiskTreeScanExtras::default();
+                        if is_perm_denied(&err) {
+                            extras.record_permission_denied(node_path.clone());
+                        }
+                        return Ok((
+                            DiskTreeNode {
+                                name: node_name_str,
+                                path: node_path,
+                                size_bytes: 0,
+                                apparent_bytes: 0,
+                                file_count: 0,
+                                dir_count: 0,
+                                is_dir: true,
+                                modified_at,
+                                children: Vec::new(),
+                            },
+                            extras,
+                            Vec::new(),
+                        ));
+                    }
+                    return Err(());
+                }
+            },
         };
-        let mut attr_list = scan_attr_list();
-        let Ok(entries) = read_bulk_entries(fd_guard.0, &mut attr_list, cancel) else {
+        let Ok(entries) = read_bulk_entries_single_pass(fd_guard.0, apfs_state, cancel) else {
             return if !is_root && !cancel.is_cancelled() {
-                empty_child_dir()
+                Ok((
+                    DiskTreeNode {
+                        name: node_name_str,
+                        path: node_path,
+                        size_bytes: 0,
+                        apparent_bytes: 0,
+                        file_count: 0,
+                        dir_count: 0,
+                        is_dir: true,
+                        modified_at,
+                        children: Vec::new(),
+                    },
+                    DiskTreeScanExtras::default(),
+                    Vec::new(),
+                ))
             } else {
                 Err(())
             };
@@ -2136,35 +3059,49 @@ mod macos_bulk {
 
         if depth >= keep_limit {
             let mut acc = SubtreeAccumulator::default();
-            let full_clones = resolve_clone_info_for_dir(fd_guard.0, &entries, apfs_state, cancel);
             drop(fd_guard);
 
             let mut dir_files = 0u64;
             let mut dir_bytes = 0u64;
-            let mut pending_subdirs: Vec<PathBuf> = Vec::new();
+            let mut pending_subdirs: Vec<(PathBuf, u64)> = Vec::new();
 
             for item in entries {
-                let entry_dev = item.dev.unwrap_or(root_dev);
+                let entry_dev = item.dev.unwrap_or(expected_dev);
                 if item.is_dir {
-                    if item.is_mount_point
-                        || entry_dev != root_dev
+                    let child_path = fs_dir.join(&item.name);
+                    if firmlink_policy.is_twin(&child_path) {
+                        acc.extras
+                            .record_provenance(child_path, NodeProvenanceFlags::FIRMLINK_TWIN);
+                        continue;
+                    }
+                    if is_virtual_pseudo_fs_root(&child_path)
                         || broomie_platform::cloud::is_macos_dataless_flags(item.flags)
                     {
                         continue;
                     }
-                    let child_path = fs_dir.join(&item.name);
-                    if is_virtual_pseudo_fs_root(&child_path) {
+                    let Some(next_dev) = firmlink_policy.next_dev_if_allowed(
+                        &child_path,
+                        expected_dev,
+                        item.dev,
+                        item.is_mount_point,
+                    ) else {
+                        acc.extras
+                            .record_provenance(child_path, NodeProvenanceFlags::SKIPPED_MOUNT);
                         continue;
-                    }
+                    };
                     acc.dir_count = acc.dir_count.saturating_add(1);
-                    pending_subdirs.push(child_path);
+                    pending_subdirs.push((child_path, next_dev));
                     continue;
                 }
 
                 let is_placeholder = broomie_platform::cloud::is_macos_dataless_flags(item.flags);
                 let raw_phys = if is_placeholder { 0 } else { item.alloc_size };
                 let raw_apparent = item.data_length;
-                let clone_id = full_clones.get(&item.file_id).copied();
+                let clone_id = if !is_placeholder && raw_phys > 0 && item.is_reg {
+                    item.clone_id
+                } else {
+                    None
+                };
                 let is_hardlink = item.link_count > 1;
 
                 if is_hardlink || clone_id.is_some() {
@@ -2186,10 +3123,20 @@ mod macos_bulk {
                     continue;
                 }
 
+                let child_name = item.name.to_string_lossy();
+                if is_sparse_file_entry(&child_name, false, is_placeholder, raw_phys, raw_apparent)
+                {
+                    acc.extras.record_provenance(
+                        fs_dir.join(&item.name),
+                        NodeProvenanceFlags::SPARSE_FILE,
+                    );
+                }
+
                 if is_placeholder {
-                    acc.cloud_stats.placeholder_files =
-                        acc.cloud_stats.placeholder_files.saturating_add(1);
-                    acc.cloud_stats.placeholder_apparent_bytes = acc
+                    acc.extras.cloud_stats.placeholder_files =
+                        acc.extras.cloud_stats.placeholder_files.saturating_add(1);
+                    acc.extras.cloud_stats.placeholder_apparent_bytes = acc
+                        .extras
                         .cloud_stats
                         .placeholder_apparent_bytes
                         .saturating_add(raw_apparent);
@@ -2207,9 +3154,15 @@ mod macos_bulk {
                 let sub_acc = if pending_subdirs.len() >= 2 && rayon::current_num_threads() > 1 {
                     pending_subdirs
                         .into_par_iter()
-                        .map(|sub| {
+                        .map(|(sub, sub_dev)| {
                             scan_dir_rollup_bulk(
-                                sub, &node_path, root_dev, apfs_state, progress, cancel,
+                                sub,
+                                &node_path,
+                                sub_dev,
+                                firmlink_policy,
+                                apfs_state,
+                                progress,
+                                cancel,
                             )
                         })
                         .reduce(SubtreeAccumulator::default, |mut a, b| {
@@ -2218,9 +3171,15 @@ mod macos_bulk {
                         })
                 } else {
                     let mut merged = SubtreeAccumulator::default();
-                    for sub in pending_subdirs {
+                    for (sub, sub_dev) in pending_subdirs {
                         merged.merge(scan_dir_rollup_bulk(
-                            sub, &node_path, root_dev, apfs_state, progress, cancel,
+                            sub,
+                            &node_path,
+                            sub_dev,
+                            firmlink_policy,
+                            apfs_state,
+                            progress,
+                            cancel,
                         ));
                     }
                     merged
@@ -2240,45 +3199,83 @@ mod macos_bulk {
                     modified_at,
                     children: Vec::new(),
                 },
-                acc.cloud_stats,
+                acc.extras,
                 acc.shared_candidates,
             ));
         }
 
-        let full_clones = resolve_clone_info_for_dir(fd_guard.0, &entries, apfs_state, cancel);
         drop(fd_guard);
 
         let mut size_bytes = 0u64;
         let mut apparent_bytes = 0u64;
         let mut file_count = 0u64;
         let mut dir_count = 0u64;
-        let mut cloud_stats = DiskTreeCloudStats::default();
+        let mut extras = DiskTreeScanExtras::default();
         let mut shared_candidates = Vec::new();
         let mut children: Vec<DiskTreeNode> = Vec::with_capacity(entries.len());
-        let mut subdirs: Vec<(PathBuf, String, Option<DateTime<Utc>>)> = Vec::new();
+        let mut subdirs: Vec<(PathBuf, String, Option<DateTime<Utc>>, u64)> = Vec::new();
         let mut dir_files = 0u64;
         let mut dir_bytes = 0u64;
 
         for item in entries {
-            let entry_dev = item.dev.unwrap_or(root_dev);
+            let entry_dev = item.dev.unwrap_or(expected_dev);
             let child_path = fs_dir.join(&item.name);
             let child_name = item.name.to_string_lossy().into_owned();
             if item.is_dir {
-                if item.is_mount_point
-                    || entry_dev != root_dev
+                if firmlink_policy.is_twin(&child_path) {
+                    extras
+                        .record_provenance(child_path.clone(), NodeProvenanceFlags::FIRMLINK_TWIN);
+                    children.push(DiskTreeNode {
+                        name: child_name,
+                        path: child_path,
+                        size_bytes: 0,
+                        apparent_bytes: 0,
+                        file_count: 0,
+                        dir_count: 0,
+                        is_dir: true,
+                        modified_at: item.modified_at,
+                        children: Vec::new(),
+                    });
+                    continue;
+                }
+                if is_virtual_pseudo_fs_root(&child_path)
                     || broomie_platform::cloud::is_macos_dataless_flags(item.flags)
-                    || is_virtual_pseudo_fs_root(&child_path)
                 {
                     continue;
                 }
-                subdirs.push((child_path, child_name, item.modified_at));
+                let Some(next_dev) = firmlink_policy.next_dev_if_allowed(
+                    &child_path,
+                    expected_dev,
+                    item.dev,
+                    item.is_mount_point,
+                ) else {
+                    extras
+                        .record_provenance(child_path.clone(), NodeProvenanceFlags::SKIPPED_MOUNT);
+                    children.push(DiskTreeNode {
+                        name: child_name,
+                        path: child_path,
+                        size_bytes: 0,
+                        apparent_bytes: 0,
+                        file_count: 0,
+                        dir_count: 0,
+                        is_dir: true,
+                        modified_at: item.modified_at,
+                        children: Vec::new(),
+                    });
+                    continue;
+                };
+                subdirs.push((child_path, child_name, item.modified_at, next_dev));
                 continue;
             }
 
             let is_placeholder = broomie_platform::cloud::is_macos_dataless_flags(item.flags);
             let raw_phys = if is_placeholder { 0 } else { item.alloc_size };
             let raw_apparent = item.data_length;
-            let clone_id = full_clones.get(&item.file_id).copied();
+            let clone_id = if !is_placeholder && raw_phys > 0 && item.is_reg {
+                item.clone_id
+            } else {
+                None
+            };
             let is_hardlink = item.link_count > 1;
 
             if is_hardlink || clone_id.is_some() {
@@ -2300,9 +3297,15 @@ mod macos_bulk {
                 continue;
             }
 
+            if is_sparse_file_entry(&child_name, false, is_placeholder, raw_phys, raw_apparent) {
+                extras.record_provenance(child_path.clone(), NodeProvenanceFlags::SPARSE_FILE);
+            }
+
             if is_placeholder {
-                cloud_stats.placeholder_files = cloud_stats.placeholder_files.saturating_add(1);
-                cloud_stats.placeholder_apparent_bytes = cloud_stats
+                extras.cloud_stats.placeholder_files =
+                    extras.cloud_stats.placeholder_files.saturating_add(1);
+                extras.cloud_stats.placeholder_apparent_bytes = extras
+                    .cloud_stats
                     .placeholder_apparent_bytes
                     .saturating_add(raw_apparent);
             }
@@ -2331,7 +3334,7 @@ mod macos_bulk {
             let sub_results: Vec<_> = if subdirs.len() >= 2 && rayon::current_num_threads() > 1 {
                 subdirs
                     .into_par_iter()
-                    .filter_map(|(sub_fs, sub_name, sub_mod)| {
+                    .filter_map(|(sub_fs, sub_name, sub_mod, sub_dev)| {
                         scan_dir_kept_bulk(
                             sub_fs.clone(),
                             sub_fs,
@@ -2340,7 +3343,8 @@ mod macos_bulk {
                             None,
                             depth + 1,
                             keep_limit,
-                            root_dev,
+                            sub_dev,
+                            firmlink_policy,
                             apfs_state,
                             progress,
                             cancel,
@@ -2351,7 +3355,7 @@ mod macos_bulk {
             } else {
                 subdirs
                     .into_iter()
-                    .filter_map(|(sub_fs, sub_name, sub_mod)| {
+                    .filter_map(|(sub_fs, sub_name, sub_mod, sub_dev)| {
                         scan_dir_kept_bulk(
                             sub_fs.clone(),
                             sub_fs,
@@ -2360,7 +3364,8 @@ mod macos_bulk {
                             None,
                             depth + 1,
                             keep_limit,
-                            root_dev,
+                            sub_dev,
+                            firmlink_policy,
                             apfs_state,
                             progress,
                             cancel,
@@ -2370,19 +3375,14 @@ mod macos_bulk {
                     .collect()
             };
 
-            for (child_node, sub_cloud, sub_shared) in sub_results {
+            for (child_node, sub_extras, sub_shared) in sub_results {
                 size_bytes = size_bytes.saturating_add(child_node.size_bytes);
                 apparent_bytes = apparent_bytes.saturating_add(child_node.apparent_bytes);
                 file_count = file_count.saturating_add(child_node.file_count);
                 dir_count = dir_count
                     .saturating_add(child_node.dir_count)
                     .saturating_add(1);
-                cloud_stats.placeholder_files = cloud_stats
-                    .placeholder_files
-                    .saturating_add(sub_cloud.placeholder_files);
-                cloud_stats.placeholder_apparent_bytes = cloud_stats
-                    .placeholder_apparent_bytes
-                    .saturating_add(sub_cloud.placeholder_apparent_bytes);
+                merge_scan_extras(&mut extras, sub_extras);
                 shared_candidates.extend(sub_shared);
                 children.push(child_node);
             }
@@ -2402,7 +3402,7 @@ mod macos_bulk {
                 modified_at,
                 children,
             },
-            cloud_stats,
+            extras,
             shared_candidates,
         ))
     }
@@ -2412,9 +3412,10 @@ mod macos_bulk {
         walk_root: &Path,
         root_meta: &Metadata,
         max_depth: Option<usize>,
+        firmlink_policy: &FirmlinkWalkPolicy,
         progress: &ScanProgressTracker<'_>,
         cancel: &CancellationToken,
-    ) -> Option<(DiskTreeNode, DiskTreeCloudStats)> {
+    ) -> Option<(DiskTreeNode, DiskTreeScanExtras)> {
         use std::os::unix::fs::MetadataExt;
         if cancel.is_cancelled() {
             return None;
@@ -2424,7 +3425,7 @@ mod macos_bulk {
         let keep_limit = max_depth.unwrap_or(usize::MAX);
         let apfs_state = AtomicU8::new(0);
 
-        let (mut tree, mut cloud_stats, shared_candidates) = scan_dir_kept_bulk(
+        let (mut tree, mut extras, shared_candidates) = scan_dir_kept_bulk(
             walk_root.to_path_buf(),
             root.to_path_buf(),
             node_name(root),
@@ -2433,6 +3434,7 @@ mod macos_bulk {
             0,
             keep_limit,
             root_dev,
+            firmlink_policy,
             &apfs_state,
             progress,
             cancel,
@@ -2443,8 +3445,8 @@ mod macos_bulk {
             return None;
         }
 
-        finalize_shared_candidates_into_tree(&mut tree, &mut cloud_stats, shared_candidates);
-        Some((tree, cloud_stats))
+        finalize_shared_candidates_into_tree(&mut tree, &mut extras, shared_candidates);
+        Some((tree, extras))
     }
 
     fn large_old_attr_list() -> AttrList {
@@ -2480,15 +3482,16 @@ mod macos_bulk {
 
     fn scan_large_old_dir_bulk(
         start_dir: PathBuf,
-        root_dev: u64,
+        expected_dev: u64,
+        firmlink_policy: &FirmlinkWalkPolicy,
         filter: &LargeOldFilter,
         now: DateTime<Utc>,
         cancel: &CancellationToken,
     ) -> BinaryHeap<BoundedLargeFile> {
         let mut heap: BinaryHeap<BoundedLargeFile> = BinaryHeap::with_capacity(filter.top);
-        let mut stack = vec![start_dir];
+        let mut stack = vec![(start_dir, expected_dev)];
 
-        while let Some(dir_path) = stack.pop() {
+        while let Some((dir_path, dir_expected_dev)) = stack.pop() {
             if cancel.is_cancelled() {
                 break;
             }
@@ -2501,19 +3504,23 @@ mod macos_bulk {
             };
             drop(fd_guard);
 
-            let mut subdirs: Vec<PathBuf> = Vec::new();
+            let mut subdirs: Vec<(PathBuf, u64)> = Vec::new();
             for item in entries {
-                let entry_dev = item.dev.unwrap_or(root_dev);
                 if item.is_dir {
-                    if item.is_mount_point
-                        || entry_dev != root_dev
+                    let sub = dir_path.join(&item.name);
+                    if firmlink_policy.is_twin(&sub)
+                        || is_virtual_pseudo_fs_root(&sub)
                         || broomie_platform::cloud::is_macos_dataless_flags(item.flags)
                     {
                         continue;
                     }
-                    let sub = dir_path.join(&item.name);
-                    if !is_virtual_pseudo_fs_root(&sub) {
-                        subdirs.push(sub);
+                    if let Some(next_dev) = firmlink_policy.next_dev_if_allowed(
+                        &sub,
+                        dir_expected_dev,
+                        item.dev,
+                        item.is_mount_point,
+                    ) {
+                        subdirs.push((sub, next_dev));
                     }
                     continue;
                 }
@@ -2555,7 +3562,9 @@ mod macos_bulk {
             if subdirs.len() >= 2 && rayon::current_num_threads() > 1 && !cancel.is_cancelled() {
                 let merged = subdirs
                     .into_par_iter()
-                    .map(|sub| scan_large_old_dir_bulk(sub, root_dev, filter, now, cancel))
+                    .map(|(sub, sub_dev)| {
+                        scan_large_old_dir_bulk(sub, sub_dev, firmlink_policy, filter, now, cancel)
+                    })
                     .reduce(
                         || BinaryHeap::with_capacity(filter.top),
                         |mut a, b| {
@@ -2579,6 +3588,7 @@ mod macos_bulk {
     pub(super) fn try_find_large_old_files_bulk(
         walk_root: &Path,
         root_meta: &Metadata,
+        firmlink_policy: &FirmlinkWalkPolicy,
         filter: &LargeOldFilter,
         now: DateTime<Utc>,
         cancel: &CancellationToken,
@@ -2594,19 +3604,23 @@ mod macos_bulk {
 
         let root_dev = root_meta.dev();
         let mut heap: BinaryHeap<BoundedLargeFile> = BinaryHeap::with_capacity(filter.top);
-        let mut subdirs = Vec::new();
+        let mut subdirs: Vec<(PathBuf, u64)> = Vec::new();
         for item in root_entries {
-            let entry_dev = item.dev.unwrap_or(root_dev);
             if item.is_dir {
-                if item.is_mount_point
-                    || entry_dev != root_dev
+                let sub = walk_root.join(&item.name);
+                if firmlink_policy.is_twin(&sub)
+                    || is_virtual_pseudo_fs_root(&sub)
                     || broomie_platform::cloud::is_macos_dataless_flags(item.flags)
                 {
                     continue;
                 }
-                let sub = walk_root.join(&item.name);
-                if !is_virtual_pseudo_fs_root(&sub) {
-                    subdirs.push(sub);
+                if let Some(next_dev) = firmlink_policy.next_dev_if_allowed(
+                    &sub,
+                    root_dev,
+                    item.dev,
+                    item.is_mount_point,
+                ) {
+                    subdirs.push((sub, next_dev));
                 }
                 continue;
             }
@@ -2645,7 +3659,9 @@ mod macos_bulk {
         if !subdirs.is_empty() && !cancel.is_cancelled() {
             let sub_heap = subdirs
                 .into_par_iter()
-                .map(|sub| scan_large_old_dir_bulk(sub, root_dev, filter, now, cancel))
+                .map(|(sub, sub_dev)| {
+                    scan_large_old_dir_bulk(sub, sub_dev, firmlink_policy, filter, now, cancel)
+                })
                 .reduce(
                     || BinaryHeap::with_capacity(filter.top),
                     |mut a, b| {
@@ -2683,42 +3699,46 @@ mod macos_bulk {
 
     fn measure_dir_bulk_inner(
         start_dir: PathBuf,
-        root_dev: u64,
+        expected_dev: u64,
+        firmlink_policy: &FirmlinkWalkPolicy,
         min_age_days: Option<u64>,
         now: DateTime<Utc>,
         apfs_state: &AtomicU8,
         cancel: &CancellationToken,
     ) -> MeasureAcc {
         let mut acc = MeasureAcc::default();
-        let mut stack = vec![start_dir];
+        let mut stack = vec![(start_dir, expected_dev)];
 
-        while let Some(dir_path) = stack.pop() {
+        while let Some((dir_path, dir_expected_dev)) = stack.pop() {
             if cancel.is_cancelled() {
                 break;
             }
             let Some(fd_guard) = open_dir_nofollow(&dir_path) else {
                 continue;
             };
-            let mut attr_list = scan_attr_list();
-            let Ok(entries) = read_bulk_entries(fd_guard.0, &mut attr_list, cancel) else {
+            let Ok(entries) = read_bulk_entries_single_pass(fd_guard.0, apfs_state, cancel) else {
                 continue;
             };
-            let full_clones = resolve_clone_info_for_dir(fd_guard.0, &entries, apfs_state, cancel);
             drop(fd_guard);
 
-            let mut subdirs = Vec::new();
+            let mut subdirs: Vec<(PathBuf, u64)> = Vec::new();
             for item in entries {
-                let entry_dev = item.dev.unwrap_or(root_dev);
+                let entry_dev = item.dev.unwrap_or(dir_expected_dev);
                 if item.is_dir {
-                    if item.is_mount_point
-                        || entry_dev != root_dev
+                    let sub = dir_path.join(&item.name);
+                    if firmlink_policy.is_twin(&sub)
+                        || is_virtual_pseudo_fs_root(&sub)
                         || broomie_platform::cloud::is_macos_dataless_flags(item.flags)
                     {
                         continue;
                     }
-                    let sub = dir_path.join(&item.name);
-                    if !is_virtual_pseudo_fs_root(&sub) {
-                        subdirs.push(sub);
+                    if let Some(next_dev) = firmlink_policy.next_dev_if_allowed(
+                        &sub,
+                        dir_expected_dev,
+                        item.dev,
+                        item.is_mount_point,
+                    ) {
+                        subdirs.push((sub, next_dev));
                     }
                     continue;
                 }
@@ -2742,7 +3762,7 @@ mod macos_bulk {
                 if phys == 0 {
                     continue;
                 }
-                let clone_id = full_clones.get(&item.file_id).copied();
+                let clone_id = if item.is_reg { item.clone_id } else { None };
                 let is_hardlink = item.link_count > 1;
                 if is_hardlink || clone_id.is_some() {
                     acc.shared.push(super::MeasureSharedCandidate {
@@ -2761,8 +3781,16 @@ mod macos_bulk {
             if subdirs.len() >= 2 && rayon::current_num_threads() > 1 && !cancel.is_cancelled() {
                 let sub = subdirs
                     .into_par_iter()
-                    .map(|s| {
-                        measure_dir_bulk_inner(s, root_dev, min_age_days, now, apfs_state, cancel)
+                    .map(|(s, sub_dev)| {
+                        measure_dir_bulk_inner(
+                            s,
+                            sub_dev,
+                            firmlink_policy,
+                            min_age_days,
+                            now,
+                            apfs_state,
+                            cancel,
+                        )
                     })
                     .reduce(MeasureAcc::default, |mut a, b| {
                         a.merge(b);
@@ -2780,33 +3808,37 @@ mod macos_bulk {
     pub(super) fn try_measure_dir_physical_bytes_bulk(
         walk_root: &Path,
         root_meta: &Metadata,
+        firmlink_policy: &FirmlinkWalkPolicy,
         min_age_days: Option<u64>,
         now: DateTime<Utc>,
         cancel: &CancellationToken,
     ) -> Option<u64> {
         use std::os::unix::fs::MetadataExt;
         let root_fd = open_dir_nofollow(walk_root)?;
-        let mut attr_list = scan_attr_list();
-        let root_entries = read_bulk_entries(root_fd.0, &mut attr_list, cancel).ok()?;
         let apfs_state = AtomicU8::new(0);
-        let full_clones = resolve_clone_info_for_dir(root_fd.0, &root_entries, &apfs_state, cancel);
+        let root_entries = read_bulk_entries_single_pass(root_fd.0, &apfs_state, cancel).ok()?;
         drop(root_fd);
 
         let root_dev = root_meta.dev();
         let mut acc = MeasureAcc::default();
-        let mut subdirs = Vec::new();
+        let mut subdirs: Vec<(PathBuf, u64)> = Vec::new();
         for item in root_entries {
             let entry_dev = item.dev.unwrap_or(root_dev);
             if item.is_dir {
-                if item.is_mount_point
-                    || entry_dev != root_dev
+                let sub = walk_root.join(&item.name);
+                if firmlink_policy.is_twin(&sub)
+                    || is_virtual_pseudo_fs_root(&sub)
                     || broomie_platform::cloud::is_macos_dataless_flags(item.flags)
                 {
                     continue;
                 }
-                let sub = walk_root.join(&item.name);
-                if !is_virtual_pseudo_fs_root(&sub) {
-                    subdirs.push(sub);
+                if let Some(next_dev) = firmlink_policy.next_dev_if_allowed(
+                    &sub,
+                    root_dev,
+                    item.dev,
+                    item.is_mount_point,
+                ) {
+                    subdirs.push((sub, next_dev));
                 }
                 continue;
             }
@@ -2830,7 +3862,7 @@ mod macos_bulk {
             if phys == 0 {
                 continue;
             }
-            let clone_id = full_clones.get(&item.file_id).copied();
+            let clone_id = if item.is_reg { item.clone_id } else { None };
             let is_hardlink = item.link_count > 1;
             if is_hardlink || clone_id.is_some() {
                 acc.shared.push(super::MeasureSharedCandidate {
@@ -2849,8 +3881,16 @@ mod macos_bulk {
         if !subdirs.is_empty() && !cancel.is_cancelled() {
             let sub = subdirs
                 .into_par_iter()
-                .map(|s| {
-                    measure_dir_bulk_inner(s, root_dev, min_age_days, now, &apfs_state, cancel)
+                .map(|(s, sub_dev)| {
+                    measure_dir_bulk_inner(
+                        s,
+                        sub_dev,
+                        firmlink_policy,
+                        min_age_days,
+                        now,
+                        &apfs_state,
+                        cancel,
+                    )
                 })
                 .reduce(MeasureAcc::default, |mut a, b| {
                     a.merge(b);
@@ -2869,18 +3909,23 @@ mod macos_bulk {
 
 #[cfg(target_os = "windows")]
 mod windows_mft {
+    use std::collections::{HashMap, HashSet};
     use std::ffi::c_void;
     use std::path::Path;
 
+    use chrono::{DateTime, Utc};
     use tokio_util::sync::CancellationToken;
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_HANDLE_EOF, GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_BEGIN, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdType,
-        GetFileSizeEx, OPEN_EXISTING, OpenFileById, ReadFile, SetFilePointerEx,
+        CreateFileW, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_SPARSE_FILE, FILE_BASIC_INFO, FILE_BEGIN, FILE_COMPRESSION_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_DESCRIPTOR,
+        FILE_ID_DESCRIPTOR_0, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileBasicInfo, FileCompressionInfo, FileIdType,
+        FileStandardInfo, GetFileInformationByHandleEx, OPEN_EXISTING, OpenFileById, ReadFile,
+        SetFilePointerEx,
     };
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::{
@@ -2889,8 +3934,10 @@ mod windows_mft {
     };
 
     use super::{
-        DiskTreeNode, MftRecordEntry, build_disk_tree_from_mft_records_with_max_depth,
-        extract_mft_record_data_runs, node_name, parse_mft_records_into, parse_ntfs_boot_sector,
+        DiskTreeNode, DiskTreeScanExtras, MftExtendedRecord, WIN_CLOUD_PLACEHOLDER_MASK,
+        build_disk_tree_from_extended_mft_records, extract_mft_record_data_runs,
+        merge_extended_mft_records, node_name, parse_extended_mft_records_into,
+        parse_ntfs_boot_sector, resolve_mft_root_frn, windows_filetime_to_utc,
     };
 
     const NTFS_ROOT_FRN: u64 = 5;
@@ -2915,15 +3962,23 @@ mod windows_mft {
         let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(raw);
         let bytes = trimmed.as_bytes();
         if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-            let rest = &trimmed[2..];
-            if rest.is_empty() || rest == r"\" || rest == "/" {
-                return Some((bytes[0] as char).to_ascii_uppercase());
-            }
+            return Some((bytes[0] as char).to_ascii_uppercase());
         }
         None
     }
 
-    fn query_file_size_by_id(volume_handle: HANDLE, raw_frn: u64) -> Option<u64> {
+    struct UsnFileInfo {
+        allocated_bytes: u64,
+        apparent_bytes: u64,
+        modified_at: Option<DateTime<Utc>>,
+    }
+
+    fn query_file_info_by_id(
+        volume_handle: HANDLE,
+        raw_frn: u64,
+        file_attributes: u32,
+        is_cloud: bool,
+    ) -> Option<UsnFileInfo> {
         let desc = FILE_ID_DESCRIPTOR {
             dwSize: std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32,
             Type: FileIdType,
@@ -2948,15 +4003,68 @@ mod windows_mft {
             return None;
         }
         let _file_guard = HandleGuard(file_handle);
-        let mut file_size: i64 = 0;
-        // SAFETY: `file_handle` is an open Win32 file handle guarded by `_file_guard` and
-        // `file_size` points to valid writable stack storage for `GetFileSizeEx`.
-        let ok = unsafe { GetFileSizeEx(file_handle, &mut file_size) };
-        if ok != 0 && file_size >= 0 {
-            Some(file_size as u64)
+
+        let mut std_info = FILE_STANDARD_INFO::default();
+        // SAFETY: `file_handle` is valid and `std_info` is writable for `FILE_STANDARD_INFO` bytes.
+        let std_ok = unsafe {
+            GetFileInformationByHandleEx(
+                file_handle,
+                FileStandardInfo,
+                (&raw mut std_info).cast::<c_void>(),
+                std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+            )
+        };
+        if std_ok == 0 || std_info.EndOfFile < 0 {
+            return None;
+        }
+
+        let apparent_bytes = std_info.EndOfFile as u64;
+        let allocated_bytes = if is_cloud {
+            0
+        } else if (file_attributes & (FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED)) != 0
+        {
+            let mut comp_info = FILE_COMPRESSION_INFO::default();
+            // SAFETY: `file_handle` is valid and `comp_info` is writable for `FILE_COMPRESSION_INFO` bytes.
+            let comp_ok = unsafe {
+                GetFileInformationByHandleEx(
+                    file_handle,
+                    FileCompressionInfo,
+                    (&raw mut comp_info).cast::<c_void>(),
+                    std::mem::size_of::<FILE_COMPRESSION_INFO>() as u32,
+                )
+            };
+            if comp_ok != 0 && comp_info.CompressedFileSize >= 0 {
+                comp_info.CompressedFileSize as u64
+            } else {
+                u64::try_from(std_info.AllocationSize).unwrap_or(apparent_bytes)
+            }
+        } else {
+            u64::try_from(std_info.AllocationSize).unwrap_or(apparent_bytes)
+        };
+
+        let mut basic_info = FILE_BASIC_INFO::default();
+        // SAFETY: `file_handle` is valid and `basic_info` is writable for `FILE_BASIC_INFO` bytes.
+        let basic_ok = unsafe {
+            GetFileInformationByHandleEx(
+                file_handle,
+                FileBasicInfo,
+                (&raw mut basic_info).cast::<c_void>(),
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        };
+        let modified_at = if basic_ok != 0 {
+            u64::try_from(basic_info.LastWriteTime)
+                .ok()
+                .and_then(windows_filetime_to_utc)
         } else {
             None
-        }
+        };
+
+        Some(UsnFileInfo {
+            allocated_bytes,
+            apparent_bytes,
+            modified_at,
+        })
     }
 
     fn read_volume_at(handle: HANDLE, offset: i64, buf: &mut [u8]) -> bool {
@@ -2996,15 +4104,16 @@ mod windows_mft {
         root: &Path,
         max_depth: Option<usize>,
         cancel: &CancellationToken,
-    ) -> Option<DiskTreeNode> {
+    ) -> Option<(DiskTreeNode, DiskTreeScanExtras)> {
         if cancel.is_cancelled() {
             return None;
         }
-        let mut boot_buf = [0u8; 512];
+        // Read 4096 bytes so raw unbuffered reads succeed on 4Kn NVMe physical sectors; the BPB sits in the first 512 bytes.
+        let mut boot_buf = [0u8; 4096];
         if !read_volume_at(handle, 0, &mut boot_buf) {
             return None;
         }
-        let boot = parse_ntfs_boot_sector(&boot_buf)?;
+        let boot = parse_ntfs_boot_sector(&boot_buf[..512])?;
         let sector_size = usize::from(boot.bytes_per_sector);
         let rec0_offset = i64::try_from(boot.mft_lcn.checked_mul(boot.cluster_size)?).ok()?;
         let rec0_read_len = boot.mft_record_size.max(sector_size);
@@ -3023,7 +4132,7 @@ mod windows_mft {
         let chunk_cap = (chunk_target / align_unit).max(1) * align_unit;
         let mut chunk_buf = vec![0u8; chunk_cap];
 
-        let mut records: Vec<MftRecordEntry> = Vec::new();
+        let mut raw_records: Vec<MftExtendedRecord> = Vec::new();
         let mut total_mft_bytes = 0u64;
         let mut frn_cursor = 0u64;
 
@@ -3052,11 +4161,12 @@ mod windows_mft {
                 if !read_volume_at(handle, disk_offset, &mut chunk_buf[..read_len]) {
                     return None;
                 }
-                parse_mft_records_into(
+                parse_extended_mft_records_into(
                     &chunk_buf[..read_len],
                     boot.mft_record_size,
+                    boot.cluster_size,
                     frn_cursor,
-                    &mut records,
+                    &mut raw_records,
                 );
                 let recs_in_chunk = (read_len / boot.mft_record_size) as u64;
                 frn_cursor = frn_cursor.saturating_add(recs_in_chunk);
@@ -3065,19 +4175,28 @@ mod windows_mft {
             }
         }
 
-        if records.is_empty() {
+        if raw_records.is_empty() {
             return None;
         }
+        let mut records = merge_extended_mft_records(raw_records);
         if !records.iter().any(|r| r.file_ref_number == NTFS_ROOT_FRN) {
-            records.push(MftRecordEntry {
+            records.push(MftExtendedRecord {
                 file_ref_number: NTFS_ROOT_FRN,
                 parent_file_ref_number: NTFS_ROOT_FRN,
                 name: node_name(root),
-                size_bytes: 0,
+                allocated_bytes: 0,
+                apparent_bytes: 0,
                 is_dir: true,
+                is_cloud_placeholder: false,
+                modified_at: None,
+                base_frn: 0,
+                best_name_rank: 4,
+                file_attributes: 0,
+                extension_frns: Vec::new(),
             });
         }
-        build_disk_tree_from_mft_records_with_max_depth(root, NTFS_ROOT_FRN, &records, max_depth)
+        let target_frn = resolve_mft_root_frn(root, &records)?;
+        build_disk_tree_from_extended_mft_records(root, target_frn, &records, max_depth)
     }
 
     #[allow(dead_code)]
@@ -3085,7 +4204,7 @@ mod windows_mft {
         root: &Path,
         max_depth: Option<usize>,
         cancel: &CancellationToken,
-    ) -> Option<DiskTreeNode> {
+    ) -> Option<(DiskTreeNode, DiskTreeScanExtras)> {
         if cancel.is_cancelled() {
             return None;
         }
@@ -3118,7 +4237,7 @@ mod windows_mft {
         root: &Path,
         max_depth: Option<usize>,
         cancel: &CancellationToken,
-    ) -> Option<DiskTreeNode> {
+    ) -> Option<(DiskTreeNode, DiskTreeScanExtras)> {
         if cancel.is_cancelled() {
             return None;
         }
@@ -3170,9 +4289,10 @@ mod windows_mft {
             return None;
         }
 
-        if let Some(tree) = try_scan_ntfs_mft_direct_with_handle(handle.0, root, max_depth, cancel)
+        if let Some((tree, extras)) =
+            try_scan_ntfs_mft_direct_with_handle(handle.0, root, max_depth, cancel)
         {
-            return Some(tree);
+            return Some((tree, extras));
         }
         if cancel.is_cancelled() {
             return None;
@@ -3186,8 +4306,8 @@ mod windows_mft {
         // 64 KiB buffer aligned to 8 bytes (`u64`) for `USN_RECORD_V2` reads.
         let mut aligned_buf = vec![0u64; 8192];
         let buf_bytes_len = (aligned_buf.len() * std::mem::size_of::<u64>()) as u32;
-        let mut records: Vec<MftRecordEntry> = Vec::new();
-        let mut file_targets: Vec<(usize, u64)> = Vec::new();
+        let mut records: Vec<MftExtendedRecord> = Vec::new();
+        let mut file_targets: Vec<(usize, u64, u64, u32, bool)> = Vec::new();
         let mut saw_root = false;
 
         loop {
@@ -3274,16 +4394,31 @@ mod windows_mft {
                             saw_root = true;
                         }
                         let is_dir = (usn_rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                        let is_cloud =
+                            !is_dir && (usn_rec.FileAttributes & WIN_CLOUD_PLACEHOLDER_MASK) != 0;
                         let rec_idx = records.len();
-                        records.push(MftRecordEntry {
+                        records.push(MftExtendedRecord {
                             file_ref_number: frn,
                             parent_file_ref_number: parent_frn,
                             name,
-                            size_bytes: 0,
+                            allocated_bytes: 0,
+                            apparent_bytes: 0,
                             is_dir,
+                            is_cloud_placeholder: is_cloud,
+                            modified_at: None,
+                            base_frn: 0,
+                            best_name_rank: 3,
+                            file_attributes: usn_rec.FileAttributes,
+                            extension_frns: Vec::new(),
                         });
                         if !is_dir {
-                            file_targets.push((rec_idx, usn_rec.FileReferenceNumber));
+                            file_targets.push((
+                                rec_idx,
+                                usn_rec.FileReferenceNumber,
+                                parent_frn,
+                                usn_rec.FileAttributes,
+                                is_cloud,
+                            ));
                         }
                     }
                 }
@@ -3302,21 +4437,63 @@ mod windows_mft {
             return None;
         }
 
+        if !saw_root {
+            records.push(MftExtendedRecord {
+                file_ref_number: NTFS_ROOT_FRN,
+                parent_file_ref_number: NTFS_ROOT_FRN,
+                name: node_name(root),
+                allocated_bytes: 0,
+                apparent_bytes: 0,
+                is_dir: true,
+                is_cloud_placeholder: false,
+                modified_at: None,
+                base_frn: 0,
+                best_name_rank: 4,
+                file_attributes: 0,
+                extension_frns: Vec::new(),
+            });
+        }
+
+        let target_frn = resolve_mft_root_frn(root, &records)?;
+
+        // Scope `OpenFileById` metadata queries to files actually inside `target_frn`'s subtree
+        // so scanning a small subdirectory does not stat the entire volume.
+        let mut dir_children: HashMap<u64, Vec<u64>> = HashMap::new();
+        for rec in &records {
+            if rec.is_dir && rec.file_ref_number != rec.parent_file_ref_number {
+                dir_children
+                    .entry(rec.parent_file_ref_number)
+                    .or_default()
+                    .push(rec.file_ref_number);
+            }
+        }
+        let mut subtree_dirs = HashSet::new();
+        let mut dir_stack = vec![target_frn];
+        while let Some(dir_frn) = dir_stack.pop() {
+            if !subtree_dirs.insert(dir_frn) {
+                continue;
+            }
+            if let Some(children) = dir_children.get(&dir_frn) {
+                dir_stack.extend(children.iter().copied());
+            }
+        }
+        file_targets.retain(|&(_, _, parent_frn, _, _)| subtree_dirs.contains(&parent_frn));
+
         let worker_count = std::thread::available_parallelism()
             .map_or(4, |n| n.get().clamp(2, 8))
             .min(file_targets.len().max(1));
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
         let file_count = std::sync::atomic::AtomicU64::new(0);
-        let total_resolved_bytes = std::sync::atomic::AtomicU64::new(0);
+        let resolved_ok_count = std::sync::atomic::AtomicU64::new(0);
         let vol_handle_addr = handle.0 as usize;
 
-        let chunk_results: Vec<Vec<(usize, u64)>> = std::thread::scope(|s| {
+        let chunk_results: Vec<Vec<(usize, UsnFileInfo)>> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(worker_count);
             for _ in 0..worker_count {
                 handles.push(s.spawn(|| {
                     let mut local_updates = Vec::new();
                     let mut local_count = 0u64;
-                    let mut local_bytes = 0u64;
+                    let mut local_ok = 0u64;
                     let vol_handle = vol_handle_addr as HANDLE;
                     const CHUNK: usize = 256;
                     loop {
@@ -3328,17 +4505,18 @@ mod windows_mft {
                             break;
                         }
                         let end = (start + CHUNK).min(file_targets.len());
-                        for &(rec_idx, raw_frn) in &file_targets[start..end] {
+                        for &(rec_idx, raw_frn, _, attrs, is_cloud) in &file_targets[start..end] {
                             local_count = local_count.saturating_add(1);
-                            if let Some(sz) = query_file_size_by_id(vol_handle, raw_frn) {
-                                local_updates.push((rec_idx, sz));
-                                local_bytes = local_bytes.saturating_add(sz);
+                            if let Some(info) =
+                                query_file_info_by_id(vol_handle, raw_frn, attrs, is_cloud)
+                            {
+                                local_updates.push((rec_idx, info));
+                                local_ok = local_ok.saturating_add(1);
                             }
                         }
                     }
                     file_count.fetch_add(local_count, std::sync::atomic::Ordering::Relaxed);
-                    total_resolved_bytes
-                        .fetch_add(local_bytes, std::sync::atomic::Ordering::Relaxed);
+                    resolved_ok_count.fetch_add(local_ok, std::sync::atomic::Ordering::Relaxed);
                     local_updates
                 }));
             }
@@ -3349,32 +4527,927 @@ mod windows_mft {
             return None;
         }
         for updates in chunk_results {
-            for (rec_idx, sz) in updates {
-                records[rec_idx].size_bytes = sz;
+            for (rec_idx, info) in updates {
+                records[rec_idx].apparent_bytes = info.apparent_bytes;
+                records[rec_idx].allocated_bytes = info.allocated_bytes;
+                records[rec_idx].modified_at = info.modified_at;
             }
         }
         let file_count = file_count.load(std::sync::atomic::Ordering::Relaxed);
-        let total_resolved_bytes = total_resolved_bytes.load(std::sync::atomic::Ordering::Relaxed);
-        if file_count > 0 && total_resolved_bytes == 0 {
+        let resolved_ok_count = resolved_ok_count.load(std::sync::atomic::Ordering::Relaxed);
+        if file_count > 0 && resolved_ok_count == 0 {
             tracing::debug!(
                 path = %root.display(),
                 file_count,
-                "MFT file size resolution returned zero total bytes; falling back to jwalk"
+                "MFT file info resolution failed for all subtree files; falling back to jwalk"
             );
             return None;
         }
 
-        if !saw_root {
-            records.push(MftRecordEntry {
-                file_ref_number: NTFS_ROOT_FRN,
-                parent_file_ref_number: NTFS_ROOT_FRN,
-                name: node_name(root),
-                size_bytes: 0,
-                is_dir: true,
+        build_disk_tree_from_extended_mft_records(root, target_frn, &records, max_depth)
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_statx {
+    use std::ffi::{CStr, CString, OsStr};
+    use std::fs::Metadata;
+    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+
+    use chrono::{DateTime, Utc};
+    use nix::dir::Dir;
+    use nix::fcntl::{AT_FDCWD, OFlag, openat};
+    use nix::sys::stat::Mode;
+    use rayon::prelude::*;
+    use tokio_util::sync::CancellationToken;
+
+    use super::{
+        DiskTreeNode, DiskTreeScanExtras, NodeProvenanceFlags, ScanProgressTracker,
+        SharedFileCandidate, SubtreeAccumulator, finalize_shared_candidates_into_tree,
+        is_sparse_file_entry, merge_scan_extras, modified_utc, node_name, sort_disk_children,
+    };
+
+    const STATX_MASK: libc::c_uint = libc::STATX_TYPE
+        | libc::STATX_MODE
+        | libc::STATX_NLINK
+        | libc::STATX_SIZE
+        | libc::STATX_BLOCKS
+        | libc::STATX_INO
+        | libc::STATX_MTIME;
+    const STATX_FLAGS: libc::c_int = libc::AT_SYMLINK_NOFOLLOW | libc::AT_STATX_DONT_SYNC;
+    const MAX_LIVE_PARENT_FD_DEPTH: usize = 64;
+
+    fn dir_open_flags() -> OFlag {
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum StatxScanError {
+        Unsupported,
+        Cancelled,
+    }
+
+    enum StatxEntryError {
+        Unsupported,
+        Skip,
+    }
+
+    enum PathChain<'a> {
+        Root(&'a Path),
+        Child {
+            parent: &'a PathChain<'a>,
+            name: &'a CStr,
+        },
+        Tail {
+            parent: &'a PathChain<'a>,
+            segments: &'a [CString],
+        },
+    }
+
+    impl PathChain<'_> {
+        fn build_path(&self, extra: &[CString], leaf: Option<&CStr>) -> PathBuf {
+            enum Seg<'a> {
+                One(&'a CStr),
+                Slice(&'a [CString]),
+            }
+            let mut chain_segs: Vec<Seg<'_>> = Vec::new();
+            let mut cur = self;
+            let root = loop {
+                match cur {
+                    PathChain::Root(p) => break *p,
+                    PathChain::Child { parent, name } => {
+                        chain_segs.push(Seg::One(name));
+                        cur = parent;
+                    }
+                    PathChain::Tail { parent, segments } => {
+                        if !segments.is_empty() {
+                            chain_segs.push(Seg::Slice(segments));
+                        }
+                        cur = parent;
+                    }
+                }
+            };
+            let mut out = root.to_path_buf();
+            for seg in chain_segs.into_iter().rev() {
+                match seg {
+                    Seg::One(c) => out.push(OsStr::from_bytes(c.to_bytes())),
+                    Seg::Slice(slice) => {
+                        for c in slice {
+                            out.push(OsStr::from_bytes(c.to_bytes()));
+                        }
+                    }
+                }
+            }
+            for c in extra {
+                out.push(OsStr::from_bytes(c.to_bytes()));
+            }
+            if let Some(leaf_c) = leaf {
+                out.push(OsStr::from_bytes(leaf_c.to_bytes()));
+            }
+            out
+        }
+    }
+
+    #[inline]
+    fn statx_entry(dir_fd: libc::c_int, c_name: &CStr) -> Result<libc::statx, StatxEntryError> {
+        let mut stx = std::mem::MaybeUninit::<libc::statx>::zeroed();
+        // SAFETY: `dir_fd` is an open directory descriptor, `c_name` is a valid NUL-terminated C
+        // string, and `stx` points to writable `libc::statx` storage.
+        let rc = unsafe {
+            libc::statx(
+                dir_fd,
+                c_name.as_ptr(),
+                STATX_FLAGS,
+                STATX_MASK,
+                stx.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            return if err.raw_os_error() == Some(libc::ENOSYS) {
+                Err(StatxEntryError::Unsupported)
+            } else {
+                Err(StatxEntryError::Skip)
+            };
+        }
+        // SAFETY: `libc::statx` returned 0, so `stx` is initialized by the kernel.
+        Ok(unsafe { stx.assume_init() })
+    }
+
+    #[inline]
+    fn statx_dev(stx: &libc::statx) -> u64 {
+        #[allow(clippy::unnecessary_cast)]
+        {
+            libc::makedev(stx.stx_dev_major, stx.stx_dev_minor) as u64
+        }
+    }
+
+    #[inline]
+    fn statx_mtime_utc(stx: &libc::statx) -> Option<DateTime<Utc>> {
+        if (stx.stx_mask & libc::STATX_MTIME) == 0 {
+            return None;
+        }
+        let nanos = stx.stx_mtime.tv_nsec.min(999_999_999);
+        DateTime::from_timestamp(stx.stx_mtime.tv_sec, nanos)
+    }
+
+    #[inline]
+    fn is_linux_pseudo_fs_entry(at_fs_root: bool, name_bytes: &[u8]) -> bool {
+        at_fs_root && matches!(name_bytes, b"proc" | b"sys" | b"dev")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_dir_rollup_statx(
+        mut current_dir: Dir,
+        chain: &PathChain<'_>,
+        kept_ancestor_path: &Path,
+        root_dev: u64,
+        at_fs_root: bool,
+        fd_depth: usize,
+        progress: &ScanProgressTracker<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<SubtreeAccumulator, StatxScanError> {
+        let mut acc = SubtreeAccumulator::default();
+        let mut tail_names: Vec<CString> = Vec::new();
+        let mut cur_at_fs_root = at_fs_root;
+
+        loop {
+            if cancel.is_cancelled() {
+                return Err(StatxScanError::Cancelled);
+            }
+            let dir_raw_fd = current_dir.as_raw_fd();
+            let mut dir_files = 0u64;
+            let mut dir_bytes = 0u64;
+            let mut pending_subdirs: Vec<CString> = Vec::new();
+
+            for entry_res in current_dir.iter() {
+                let Ok(entry) = entry_res else {
+                    continue;
+                };
+                let c_name = entry.file_name();
+                let name_bytes = c_name.to_bytes();
+                if name_bytes.is_empty() || name_bytes == b"." || name_bytes == b".." {
+                    continue;
+                }
+                let stx = match statx_entry(dir_raw_fd, c_name) {
+                    Ok(s) => s,
+                    Err(StatxEntryError::Unsupported) => return Err(StatxScanError::Unsupported),
+                    Err(StatxEntryError::Skip) => continue,
+                };
+                let is_dir = (libc::mode_t::from(stx.stx_mode) & libc::S_IFMT) == libc::S_IFDIR;
+                if is_dir {
+                    if is_linux_pseudo_fs_entry(cur_at_fs_root, name_bytes) {
+                        continue;
+                    }
+                    if statx_dev(&stx) != root_dev {
+                        let skip_path = chain.build_path(&tail_names, Some(c_name));
+                        acc.extras
+                            .record_provenance(skip_path, NodeProvenanceFlags::SKIPPED_MOUNT);
+                        continue;
+                    }
+                    acc.dir_count = acc.dir_count.saturating_add(1);
+                    pending_subdirs.push(c_name.to_owned());
+                    continue;
+                }
+
+                let raw_phys = stx.stx_blocks.saturating_mul(512);
+                let raw_apparent = stx.stx_size;
+                let is_hardlink = stx.stx_nlink > 1;
+                if is_hardlink {
+                    dir_files = dir_files.saturating_add(1);
+                    let full_path = chain.build_path(&tail_names, Some(c_name));
+                    let name = OsStr::from_bytes(name_bytes).to_string_lossy().into_owned();
+                    acc.shared_candidates.push(SharedFileCandidate {
+                        full_path,
+                        parent_kept_path: kept_ancestor_path.to_path_buf(),
+                        name,
+                        modified_at: statx_mtime_utc(&stx),
+                        dev: statx_dev(&stx),
+                        ino: stx.stx_ino,
+                        clone_id: None,
+                        is_placeholder: false,
+                        raw_phys,
+                        raw_apparent,
+                        within_keep_limit: false,
+                        is_hardlink: true,
+                    });
+                    continue;
+                }
+
+                let name_lossy = OsStr::from_bytes(name_bytes).to_string_lossy();
+                if is_sparse_file_entry(&name_lossy, false, false, raw_phys, raw_apparent) {
+                    let full_path = chain.build_path(&tail_names, Some(c_name));
+                    acc.extras
+                        .record_provenance(full_path, NodeProvenanceFlags::SPARSE_FILE);
+                }
+
+                acc.size_bytes = acc.size_bytes.saturating_add(raw_phys);
+                acc.apparent_bytes = acc.apparent_bytes.saturating_add(raw_apparent);
+                acc.file_count = acc.file_count.saturating_add(1);
+                dir_files = dir_files.saturating_add(1);
+                dir_bytes = dir_bytes.saturating_add(raw_phys);
+            }
+
+            progress.record_batch(dir_files, dir_bytes);
+
+            if pending_subdirs.is_empty() {
+                break;
+            }
+
+            if pending_subdirs.len() == 1 {
+                let Some(sub_cstr) = pending_subdirs.pop() else {
+                    break;
+                };
+                let next_fd = openat(
+                    current_dir.as_fd(),
+                    sub_cstr.as_c_str(),
+                    dir_open_flags(),
+                    Mode::empty(),
+                );
+                drop(current_dir);
+                let fd = match next_fd {
+                    Ok(fd) => fd,
+                    Err(nix::errno::Errno::EACCES | nix::errno::Errno::EPERM) => {
+                        let denied_path = chain.build_path(&tail_names, Some(sub_cstr.as_c_str()));
+                        acc.extras.record_permission_denied(denied_path);
+                        break;
+                    }
+                    Err(_) => break,
+                };
+                let Ok(next_dir) = Dir::from_fd(fd) else {
+                    break;
+                };
+                current_dir = next_dir;
+                tail_names.push(sub_cstr);
+                cur_at_fs_root = false;
+                continue;
+            }
+
+            let tail_chain = PathChain::Tail {
+                parent: chain,
+                segments: &tail_names,
+            };
+
+            if fd_depth < MAX_LIVE_PARENT_FD_DEPTH {
+                let parent_fd = current_dir.as_fd();
+                let sub_acc = if rayon::current_num_threads() > 1 {
+                    pending_subdirs
+                        .into_par_iter()
+                        .try_fold(SubtreeAccumulator::default, |mut fold, sub_cstr| {
+                            if cancel.is_cancelled() {
+                                return Err(StatxScanError::Cancelled);
+                            }
+                            let fd = match openat(
+                                parent_fd,
+                                sub_cstr.as_c_str(),
+                                dir_open_flags(),
+                                Mode::empty(),
+                            ) {
+                                Ok(fd) => fd,
+                                Err(nix::errno::Errno::EACCES | nix::errno::Errno::EPERM) => {
+                                    let denied_path =
+                                        tail_chain.build_path(&[], Some(sub_cstr.as_c_str()));
+                                    fold.extras.record_permission_denied(denied_path);
+                                    return Ok(fold);
+                                }
+                                Err(_) => return Ok(fold),
+                            };
+                            let Ok(sub_dir) = Dir::from_fd(fd) else {
+                                return Ok(fold);
+                            };
+                            let child_chain = PathChain::Child {
+                                parent: &tail_chain,
+                                name: sub_cstr.as_c_str(),
+                            };
+                            let part = scan_dir_rollup_statx(
+                                sub_dir,
+                                &child_chain,
+                                kept_ancestor_path,
+                                root_dev,
+                                false,
+                                fd_depth + 1,
+                                progress,
+                                cancel,
+                            )?;
+                            fold.merge(part);
+                            Ok(fold)
+                        })
+                        .try_reduce(SubtreeAccumulator::default, |mut a, b| {
+                            a.merge(b);
+                            Ok(a)
+                        })?
+                } else {
+                    let mut merged = SubtreeAccumulator::default();
+                    for sub_cstr in pending_subdirs {
+                        if cancel.is_cancelled() {
+                            return Err(StatxScanError::Cancelled);
+                        }
+                        let fd = match openat(
+                            parent_fd,
+                            sub_cstr.as_c_str(),
+                            dir_open_flags(),
+                            Mode::empty(),
+                        ) {
+                            Ok(fd) => fd,
+                            Err(nix::errno::Errno::EACCES | nix::errno::Errno::EPERM) => {
+                                let denied_path =
+                                    tail_chain.build_path(&[], Some(sub_cstr.as_c_str()));
+                                merged.extras.record_permission_denied(denied_path);
+                                continue;
+                            }
+                            Err(_) => continue,
+                        };
+                        let Ok(sub_dir) = Dir::from_fd(fd) else {
+                            continue;
+                        };
+                        let child_chain = PathChain::Child {
+                            parent: &tail_chain,
+                            name: sub_cstr.as_c_str(),
+                        };
+                        let part = scan_dir_rollup_statx(
+                            sub_dir,
+                            &child_chain,
+                            kept_ancestor_path,
+                            root_dev,
+                            false,
+                            fd_depth + 1,
+                            progress,
+                            cancel,
+                        )?;
+                        merged.merge(part);
+                    }
+                    merged
+                };
+                acc.merge(sub_acc);
+            } else {
+                let base_dir_path = tail_chain.build_path(&[], None);
+                drop(current_dir);
+                let sub_acc = if rayon::current_num_threads() > 1 {
+                    pending_subdirs
+                        .into_par_iter()
+                        .try_fold(SubtreeAccumulator::default, |mut fold, sub_cstr| {
+                            if cancel.is_cancelled() {
+                                return Err(StatxScanError::Cancelled);
+                            }
+                            let sub_path =
+                                base_dir_path.join(OsStr::from_bytes(sub_cstr.as_bytes()));
+                            let fd = match openat(
+                                AT_FDCWD,
+                                &sub_path,
+                                dir_open_flags(),
+                                Mode::empty(),
+                            ) {
+                                Ok(fd) => fd,
+                                Err(nix::errno::Errno::EACCES | nix::errno::Errno::EPERM) => {
+                                    fold.extras.record_permission_denied(sub_path);
+                                    return Ok(fold);
+                                }
+                                Err(_) => return Ok(fold),
+                            };
+                            let Ok(sub_dir) = Dir::from_fd(fd) else {
+                                return Ok(fold);
+                            };
+                            let sub_chain = PathChain::Root(&sub_path);
+                            let part = scan_dir_rollup_statx(
+                                sub_dir,
+                                &sub_chain,
+                                kept_ancestor_path,
+                                root_dev,
+                                false,
+                                0,
+                                progress,
+                                cancel,
+                            )?;
+                            fold.merge(part);
+                            Ok(fold)
+                        })
+                        .try_reduce(SubtreeAccumulator::default, |mut a, b| {
+                            a.merge(b);
+                            Ok(a)
+                        })?
+                } else {
+                    let mut merged = SubtreeAccumulator::default();
+                    for sub_cstr in pending_subdirs {
+                        if cancel.is_cancelled() {
+                            return Err(StatxScanError::Cancelled);
+                        }
+                        let sub_path = base_dir_path.join(OsStr::from_bytes(sub_cstr.as_bytes()));
+                        let fd = match openat(AT_FDCWD, &sub_path, dir_open_flags(), Mode::empty())
+                        {
+                            Ok(fd) => fd,
+                            Err(nix::errno::Errno::EACCES | nix::errno::Errno::EPERM) => {
+                                merged.extras.record_permission_denied(sub_path);
+                                continue;
+                            }
+                            Err(_) => continue,
+                        };
+                        let Ok(sub_dir) = Dir::from_fd(fd) else {
+                            continue;
+                        };
+                        let sub_chain = PathChain::Root(&sub_path);
+                        let part = scan_dir_rollup_statx(
+                            sub_dir,
+                            &sub_chain,
+                            kept_ancestor_path,
+                            root_dev,
+                            false,
+                            0,
+                            progress,
+                            cancel,
+                        )?;
+                        merged.merge(part);
+                    }
+                    merged
+                };
+                acc.merge(sub_acc);
+            }
+            break;
+        }
+
+        Ok(acc)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_dir_kept_statx(
+        mut dir: Dir,
+        fs_dir: PathBuf,
+        node_path: PathBuf,
+        node_name_str: String,
+        modified_at: Option<DateTime<Utc>>,
+        depth: usize,
+        keep_limit: usize,
+        root_dev: u64,
+        fd_depth: usize,
+        progress: &ScanProgressTracker<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<(DiskTreeNode, DiskTreeScanExtras, Vec<SharedFileCandidate>), StatxScanError> {
+        if cancel.is_cancelled() {
+            return Err(StatxScanError::Cancelled);
+        }
+
+        if depth >= keep_limit {
+            let chain = PathChain::Root(&fs_dir);
+            let acc = scan_dir_rollup_statx(
+                dir,
+                &chain,
+                &node_path,
+                root_dev,
+                depth == 0 && fs_dir == Path::new("/"),
+                fd_depth,
+                progress,
+                cancel,
+            )?;
+            return Ok((
+                DiskTreeNode {
+                    name: node_name_str,
+                    path: node_path,
+                    size_bytes: acc.size_bytes,
+                    apparent_bytes: acc.apparent_bytes,
+                    file_count: acc.file_count,
+                    dir_count: acc.dir_count,
+                    is_dir: true,
+                    modified_at,
+                    children: Vec::new(),
+                },
+                acc.extras,
+                acc.shared_candidates,
+            ));
+        }
+
+        let at_fs_root = depth == 0 && fs_dir == Path::new("/");
+        let dir_raw_fd = dir.as_raw_fd();
+
+        let mut size_bytes = 0u64;
+        let mut apparent_bytes = 0u64;
+        let mut file_count = 0u64;
+        let mut dir_count = 0u64;
+        let mut extras = DiskTreeScanExtras::default();
+        let mut shared_candidates = Vec::new();
+        let mut children: Vec<DiskTreeNode> = Vec::new();
+        let mut subdirs: Vec<(CString, PathBuf, String, Option<DateTime<Utc>>)> = Vec::new();
+        let mut dir_files = 0u64;
+        let mut dir_bytes = 0u64;
+
+        for entry_res in dir.iter() {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let c_name = entry.file_name();
+            let name_bytes = c_name.to_bytes();
+            if name_bytes.is_empty() || name_bytes == b"." || name_bytes == b".." {
+                continue;
+            }
+            let stx = match statx_entry(dir_raw_fd, c_name) {
+                Ok(s) => s,
+                Err(StatxEntryError::Unsupported) => return Err(StatxScanError::Unsupported),
+                Err(StatxEntryError::Skip) => continue,
+            };
+
+            let os_name = OsStr::from_bytes(name_bytes);
+            let child_name = os_name.to_string_lossy().into_owned();
+            let child_path = node_path.join(os_name);
+            let is_dir = (libc::mode_t::from(stx.stx_mode) & libc::S_IFMT) == libc::S_IFDIR;
+
+            if is_dir {
+                if is_linux_pseudo_fs_entry(at_fs_root, name_bytes) {
+                    continue;
+                }
+                if statx_dev(&stx) != root_dev {
+                    extras
+                        .record_provenance(child_path.clone(), NodeProvenanceFlags::SKIPPED_MOUNT);
+                    children.push(DiskTreeNode {
+                        name: child_name,
+                        path: child_path,
+                        size_bytes: 0,
+                        apparent_bytes: 0,
+                        file_count: 0,
+                        dir_count: 0,
+                        is_dir: true,
+                        modified_at: statx_mtime_utc(&stx),
+                        children: Vec::new(),
+                    });
+                    continue;
+                }
+                subdirs.push((
+                    c_name.to_owned(),
+                    child_path,
+                    child_name,
+                    statx_mtime_utc(&stx),
+                ));
+                continue;
+            }
+
+            let raw_phys = stx.stx_blocks.saturating_mul(512);
+            let raw_apparent = stx.stx_size;
+            let mod_at = statx_mtime_utc(&stx);
+
+            if stx.stx_nlink > 1 {
+                dir_files = dir_files.saturating_add(1);
+                shared_candidates.push(SharedFileCandidate {
+                    full_path: child_path,
+                    parent_kept_path: node_path.clone(),
+                    name: child_name,
+                    modified_at: mod_at,
+                    dev: statx_dev(&stx),
+                    ino: stx.stx_ino,
+                    clone_id: None,
+                    is_placeholder: false,
+                    raw_phys,
+                    raw_apparent,
+                    within_keep_limit: true,
+                    is_hardlink: true,
+                });
+                continue;
+            }
+
+            if is_sparse_file_entry(&child_name, false, false, raw_phys, raw_apparent) {
+                extras.record_provenance(child_path.clone(), NodeProvenanceFlags::SPARSE_FILE);
+            }
+
+            size_bytes = size_bytes.saturating_add(raw_phys);
+            apparent_bytes = apparent_bytes.saturating_add(raw_apparent);
+            file_count = file_count.saturating_add(1);
+            dir_files = dir_files.saturating_add(1);
+            dir_bytes = dir_bytes.saturating_add(raw_phys);
+
+            children.push(DiskTreeNode {
+                name: child_name,
+                path: child_path,
+                size_bytes: raw_phys,
+                apparent_bytes: raw_apparent,
+                file_count: 1,
+                dir_count: 0,
+                is_dir: false,
+                modified_at: mod_at,
+                children: Vec::new(),
             });
         }
 
-        build_disk_tree_from_mft_records_with_max_depth(root, NTFS_ROOT_FRN, &records, max_depth)
+        progress.record_batch(dir_files, dir_bytes);
+
+        if !subdirs.is_empty() {
+            enum OpenChild {
+                Dir(Dir),
+                PermissionDenied,
+                Skip,
+            }
+            let open_child =
+                |parent_fd: std::os::fd::BorrowedFd<'_>, sub_cstr: &CStr| -> OpenChild {
+                    match openat(parent_fd, sub_cstr, dir_open_flags(), Mode::empty()) {
+                        Ok(fd) => Dir::from_fd(fd).map_or(OpenChild::Skip, OpenChild::Dir),
+                        Err(nix::errno::Errno::EACCES | nix::errno::Errno::EPERM) => {
+                            OpenChild::PermissionDenied
+                        }
+                        Err(_) => OpenChild::Skip,
+                    }
+                };
+            let denied_tuple =
+                |sub_path: PathBuf, sub_name: String, sub_mod: Option<DateTime<Utc>>| {
+                    let mut ex = DiskTreeScanExtras::default();
+                    ex.record_permission_denied(sub_path.clone());
+                    (
+                        DiskTreeNode {
+                            name: sub_name,
+                            path: sub_path,
+                            size_bytes: 0,
+                            apparent_bytes: 0,
+                            file_count: 0,
+                            dir_count: 0,
+                            is_dir: true,
+                            modified_at: sub_mod,
+                            children: Vec::new(),
+                        },
+                        ex,
+                        Vec::new(),
+                    )
+                };
+
+            let sub_results: Vec<_> =
+                if subdirs.len() == 1 {
+                    if let Some((sub_cstr, sub_path, sub_name, sub_mod)) = subdirs.pop() {
+                        let next_dir = open_child(dir.as_fd(), sub_cstr.as_c_str());
+                        drop(dir);
+                        match next_dir {
+                            OpenChild::Dir(sub_dir) => vec![scan_dir_kept_statx(
+                                sub_dir,
+                                sub_path.clone(),
+                                sub_path,
+                                sub_name,
+                                sub_mod,
+                                depth + 1,
+                                keep_limit,
+                                root_dev,
+                                fd_depth,
+                                progress,
+                                cancel,
+                            )?],
+                            OpenChild::PermissionDenied => {
+                                vec![denied_tuple(sub_path, sub_name, sub_mod)]
+                            }
+                            OpenChild::Skip => Vec::new(),
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                } else if fd_depth < MAX_LIVE_PARENT_FD_DEPTH {
+                    let parent_fd = dir.as_fd();
+                    if subdirs.len() >= 2 && rayon::current_num_threads() > 1 {
+                        subdirs
+                            .into_par_iter()
+                            .filter_map(|(sub_cstr, sub_path, sub_name, sub_mod)| match open_child(
+                                parent_fd,
+                                sub_cstr.as_c_str(),
+                            ) {
+                                OpenChild::Dir(sub_dir) => Some(scan_dir_kept_statx(
+                                    sub_dir,
+                                    sub_path.clone(),
+                                    sub_path,
+                                    sub_name,
+                                    sub_mod,
+                                    depth + 1,
+                                    keep_limit,
+                                    root_dev,
+                                    fd_depth + 1,
+                                    progress,
+                                    cancel,
+                                )),
+                                OpenChild::PermissionDenied => {
+                                    Some(Ok(denied_tuple(sub_path, sub_name, sub_mod)))
+                                }
+                                OpenChild::Skip => None,
+                            })
+                            .collect::<Result<Vec<_>, StatxScanError>>()?
+                    } else {
+                        subdirs
+                            .into_iter()
+                            .filter_map(|(sub_cstr, sub_path, sub_name, sub_mod)| match open_child(
+                                parent_fd,
+                                sub_cstr.as_c_str(),
+                            ) {
+                                OpenChild::Dir(sub_dir) => Some(scan_dir_kept_statx(
+                                    sub_dir,
+                                    sub_path.clone(),
+                                    sub_path,
+                                    sub_name,
+                                    sub_mod,
+                                    depth + 1,
+                                    keep_limit,
+                                    root_dev,
+                                    fd_depth + 1,
+                                    progress,
+                                    cancel,
+                                )),
+                                OpenChild::PermissionDenied => {
+                                    Some(Ok(denied_tuple(sub_path, sub_name, sub_mod)))
+                                }
+                                OpenChild::Skip => None,
+                            })
+                            .collect::<Result<Vec<_>, StatxScanError>>()?
+                    }
+                } else {
+                    drop(dir);
+                    let open_from_path = |sub_path: &Path| -> OpenChild {
+                        match openat(AT_FDCWD, sub_path, dir_open_flags(), Mode::empty()) {
+                            Ok(fd) => Dir::from_fd(fd).map_or(OpenChild::Skip, OpenChild::Dir),
+                            Err(nix::errno::Errno::EACCES | nix::errno::Errno::EPERM) => {
+                                OpenChild::PermissionDenied
+                            }
+                            Err(_) => OpenChild::Skip,
+                        }
+                    };
+                    if subdirs.len() >= 2 && rayon::current_num_threads() > 1 {
+                        subdirs
+                            .into_par_iter()
+                            .filter_map(|(_sub_cstr, sub_path, sub_name, sub_mod)| {
+                                match open_from_path(&sub_path) {
+                                    OpenChild::Dir(sub_dir) => Some(scan_dir_kept_statx(
+                                        sub_dir,
+                                        sub_path.clone(),
+                                        sub_path,
+                                        sub_name,
+                                        sub_mod,
+                                        depth + 1,
+                                        keep_limit,
+                                        root_dev,
+                                        0,
+                                        progress,
+                                        cancel,
+                                    )),
+                                    OpenChild::PermissionDenied => {
+                                        Some(Ok(denied_tuple(sub_path, sub_name, sub_mod)))
+                                    }
+                                    OpenChild::Skip => None,
+                                }
+                            })
+                            .collect::<Result<Vec<_>, StatxScanError>>()?
+                    } else {
+                        subdirs
+                            .into_iter()
+                            .filter_map(|(_sub_cstr, sub_path, sub_name, sub_mod)| {
+                                match open_from_path(&sub_path) {
+                                    OpenChild::Dir(sub_dir) => Some(scan_dir_kept_statx(
+                                        sub_dir,
+                                        sub_path.clone(),
+                                        sub_path,
+                                        sub_name,
+                                        sub_mod,
+                                        depth + 1,
+                                        keep_limit,
+                                        root_dev,
+                                        0,
+                                        progress,
+                                        cancel,
+                                    )),
+                                    OpenChild::PermissionDenied => {
+                                        Some(Ok(denied_tuple(sub_path, sub_name, sub_mod)))
+                                    }
+                                    OpenChild::Skip => None,
+                                }
+                            })
+                            .collect::<Result<Vec<_>, StatxScanError>>()?
+                    }
+                };
+
+            for (child_node, sub_extras, sub_shared) in sub_results {
+                size_bytes = size_bytes.saturating_add(child_node.size_bytes);
+                apparent_bytes = apparent_bytes.saturating_add(child_node.apparent_bytes);
+                file_count = file_count.saturating_add(child_node.file_count);
+                dir_count = dir_count
+                    .saturating_add(child_node.dir_count)
+                    .saturating_add(1);
+                merge_scan_extras(&mut extras, sub_extras);
+                shared_candidates.extend(sub_shared);
+                children.push(child_node);
+            }
+        }
+
+        sort_disk_children(&mut children);
+
+        Ok((
+            DiskTreeNode {
+                name: node_name_str,
+                path: node_path,
+                size_bytes,
+                apparent_bytes,
+                file_count,
+                dir_count,
+                is_dir: true,
+                modified_at,
+                children,
+            },
+            extras,
+            shared_candidates,
+        ))
+    }
+
+    pub(super) fn try_scan_disk_tree_linux_statx(
+        root: &Path,
+        walk_root: &Path,
+        root_meta: &Metadata,
+        max_depth: Option<usize>,
+        progress: &ScanProgressTracker<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<(DiskTreeNode, DiskTreeScanExtras)>, StatxScanError> {
+        if cancel.is_cancelled() {
+            return Err(StatxScanError::Cancelled);
+        }
+        let root_fd = match openat(AT_FDCWD, walk_root, dir_open_flags(), Mode::empty()) {
+            Ok(fd) => fd,
+            Err(nix::errno::Errno::EACCES | nix::errno::Errno::EPERM) => {
+                let mut extras = DiskTreeScanExtras::default();
+                extras.record_permission_denied(root.to_path_buf());
+                return Ok(Some((
+                    DiskTreeNode {
+                        name: node_name(root),
+                        path: root.to_path_buf(),
+                        size_bytes: 0,
+                        apparent_bytes: 0,
+                        file_count: 0,
+                        dir_count: 0,
+                        is_dir: true,
+                        modified_at: modified_utc(root_meta),
+                        children: Vec::new(),
+                    },
+                    extras,
+                )));
+            }
+            Err(_) => return Ok(None),
+        };
+        let Ok(root_dir) = Dir::from_fd(root_fd) else {
+            return Ok(None);
+        };
+        let root_dev = match statx_entry(root_dir.as_raw_fd(), c".") {
+            Ok(stx) => statx_dev(&stx),
+            Err(StatxEntryError::Unsupported) => return Ok(None),
+            Err(StatxEntryError::Skip) => return Ok(None),
+        };
+
+        let keep_limit = max_depth.unwrap_or(usize::MAX);
+        match scan_dir_kept_statx(
+            root_dir,
+            walk_root.to_path_buf(),
+            root.to_path_buf(),
+            node_name(root),
+            modified_utc(root_meta),
+            0,
+            keep_limit,
+            root_dev,
+            0,
+            progress,
+            cancel,
+        ) {
+            Ok((mut tree, mut extras, shared_candidates)) => {
+                if cancel.is_cancelled() {
+                    return Err(StatxScanError::Cancelled);
+                }
+                finalize_shared_candidates_into_tree(&mut tree, &mut extras, shared_candidates);
+                Ok(Some((tree, extras)))
+            }
+            Err(StatxScanError::Unsupported) => Ok(None),
+            Err(StatxScanError::Cancelled) => Err(StatxScanError::Cancelled),
+        }
     }
 }
 
@@ -3407,14 +5480,41 @@ pub fn scan_disk_tree_with_progress(
     cancel: &CancellationToken,
     on_progress: Option<&(dyn Fn(DiskScanProgress) + Sync + Send)>,
 ) -> Result<(DiskTreeNode, DiskTreeCloudStats), AnalyzerError> {
+    scan_disk_tree_full_inner(root, max_depth, cancel, on_progress, false)
+        .map(|(tree, extras)| (tree, extras.cloud_stats))
+}
+
+/// Full Space Lens 3.0 scan returning `(DiskTreeNode, DiskTreeScanExtras)` with cloud stats,
+/// `EACCES`/`EPERM` unreadable paths (capped at 200), per-path provenance flags, and pre-compacted
+/// full-tree flat/extension/age/MIME indices computed before IPC compaction.
+pub fn scan_disk_tree_full(
+    root: &Path,
+    max_depth: Option<usize>,
+    cancel: &CancellationToken,
+    on_progress: Option<&(dyn Fn(DiskScanProgress) + Sync + Send)>,
+) -> Result<(DiskTreeNode, DiskTreeScanExtras), AnalyzerError> {
+    scan_disk_tree_full_inner(root, max_depth, cancel, on_progress, true)
+}
+
+fn scan_disk_tree_full_inner(
+    root: &Path,
+    max_depth: Option<usize>,
+    cancel: &CancellationToken,
+    on_progress: Option<&(dyn Fn(DiskScanProgress) + Sync + Send)>,
+    populate_precompacted: bool,
+) -> Result<(DiskTreeNode, DiskTreeScanExtras), AnalyzerError> {
     if cancel.is_cancelled() {
         return Err(AnalyzerError::Cancelled);
     }
 
     #[cfg(target_os = "windows")]
     {
-        if let Some(tree) = windows_mft::try_scan_ntfs_volume(root, max_depth, cancel) {
-            return Ok((tree, DiskTreeCloudStats::default()));
+        if let Some((tree, mut extras)) = windows_mft::try_scan_ntfs_volume(root, max_depth, cancel)
+        {
+            if populate_precompacted {
+                extras.populate_precompacted_indices(&tree, PRECOMPACT_FLAT_TOP_N);
+            }
+            return Ok((tree, extras));
         }
         if cancel.is_cancelled() {
             return Err(AnalyzerError::Cancelled);
@@ -3432,25 +5532,33 @@ pub fn scan_disk_tree_with_progress(
 
     if !root_meta.is_dir() {
         let is_file = root_meta.is_file();
-        let mut cloud_stats = DiskTreeCloudStats::default();
-        if is_file && broomie_platform::is_cloud_placeholder_metadata(&root_meta) {
-            cloud_stats.placeholder_files = 1;
-            cloud_stats.placeholder_apparent_bytes = root_meta.len();
+        let mut extras = DiskTreeScanExtras::default();
+        let is_placeholder = is_file && broomie_platform::is_cloud_placeholder_metadata(&root_meta);
+        if is_placeholder {
+            extras.cloud_stats.placeholder_files = 1;
+            extras.cloud_stats.placeholder_apparent_bytes = root_meta.len();
         }
-        return Ok((
-            DiskTreeNode {
-                name: node_name(root),
-                path: root.to_path_buf(),
-                size_bytes: physical_size(&root_meta),
-                apparent_bytes: root_meta.len(),
-                file_count: u64::from(is_file),
-                dir_count: 0,
-                is_dir: false,
-                modified_at: modified_utc(&root_meta),
-                children: Vec::new(),
-            },
-            cloud_stats,
-        ));
+        let phys = physical_size(&root_meta);
+        let apparent = root_meta.len();
+        let name = node_name(root);
+        if is_sparse_file_entry(&name, false, is_placeholder, phys, apparent) {
+            extras.record_provenance(root.to_path_buf(), NodeProvenanceFlags::SPARSE_FILE);
+        }
+        let tree = DiskTreeNode {
+            name,
+            path: root.to_path_buf(),
+            size_bytes: phys,
+            apparent_bytes: apparent,
+            file_count: u64::from(is_file),
+            dir_count: 0,
+            is_dir: false,
+            modified_at: modified_utc(&root_meta),
+            children: Vec::new(),
+        };
+        if populate_precompacted {
+            extras.populate_precompacted_indices(&tree, PRECOMPACT_FLAT_TOP_N);
+        }
+        return Ok((tree, extras));
     }
 
     let root_is_symlink = std::fs::symlink_metadata(root)
@@ -3463,13 +5571,23 @@ pub fn scan_disk_tree_with_progress(
     };
 
     let progress = ScanProgressTracker::new(on_progress);
+    let firmlink_policy = collect_live_firmlink_policy(root, &walk_root);
 
     #[cfg(target_os = "macos")]
     {
-        if let Some((tree, cloud_stats)) = macos_bulk::try_scan_disk_tree_getattrlistbulk(
-            root, &walk_root, &root_meta, max_depth, &progress, cancel,
+        if let Some((tree, mut extras)) = macos_bulk::try_scan_disk_tree_getattrlistbulk(
+            root,
+            &walk_root,
+            &root_meta,
+            max_depth,
+            &firmlink_policy,
+            &progress,
+            cancel,
         ) {
-            return Ok((tree, cloud_stats));
+            if populate_precompacted {
+                extras.populate_precompacted_indices(&tree, PRECOMPACT_FLAT_TOP_N);
+            }
+            return Ok((tree, extras));
         }
         if cancel.is_cancelled() {
             return Err(AnalyzerError::Cancelled);
@@ -3477,6 +5595,30 @@ pub fn scan_disk_tree_with_progress(
         tracing::debug!(
             path = %root.display(),
             "macOS getattrlistbulk fast path skipped or failed; falling back to parallel read_dir scanner"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        match linux_statx::try_scan_disk_tree_linux_statx(
+            root, &walk_root, &root_meta, max_depth, &progress, cancel,
+        ) {
+            Ok(Some((tree, mut extras))) => {
+                if populate_precompacted {
+                    extras.populate_precompacted_indices(&tree, PRECOMPACT_FLAT_TOP_N);
+                }
+                return Ok((tree, extras));
+            }
+            Ok(None) => {}
+            Err(linux_statx::StatxScanError::Cancelled) => return Err(AnalyzerError::Cancelled),
+            Err(linux_statx::StatxScanError::Unsupported) => {}
+        }
+        if cancel.is_cancelled() {
+            return Err(AnalyzerError::Cancelled);
+        }
+        tracing::debug!(
+            path = %root.display(),
+            "Linux statx/dirfd fast path skipped or unsupported; falling back to parallel read_dir scanner"
         );
     }
 
@@ -3492,7 +5634,7 @@ pub fn scan_disk_tree_with_progress(
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     let apfs_state = AtomicU8::new(0);
 
-    let (mut tree, mut cloud_stats, shared_candidates) = scan_dir_kept_parallel(
+    let (mut tree, mut extras, shared_candidates) = scan_dir_kept_parallel(
         walk_root,
         root.to_path_buf(),
         node_name(root),
@@ -3500,6 +5642,7 @@ pub fn scan_disk_tree_with_progress(
         0,
         keep_limit,
         root_dev,
+        &firmlink_policy,
         &apfs_state,
         &progress,
         cancel,
@@ -3509,8 +5652,11 @@ pub fn scan_disk_tree_with_progress(
         return Err(AnalyzerError::Cancelled);
     }
 
-    finalize_shared_candidates_into_tree(&mut tree, &mut cloud_stats, shared_candidates);
-    Ok((tree, cloud_stats))
+    finalize_shared_candidates_into_tree(&mut tree, &mut extras, shared_candidates);
+    if populate_precompacted {
+        extras.populate_precompacted_indices(&tree, PRECOMPACT_FLAT_TOP_N);
+    }
+    Ok((tree, extras))
 }
 
 /// Default node budget for `DiskTreeNode` payloads sent over daemon IPC.
@@ -3539,8 +5685,8 @@ pub fn count_disk_tree_nodes(tree: &DiskTreeNode) -> usize {
 ///
 /// Returns `true` if the tree was modified; trees already within `max_nodes` are untouched.
 pub fn compact_disk_tree_for_ipc(tree: &mut DiskTreeNode, max_nodes: usize) -> bool {
-    let mut total_nodes = count_disk_tree_nodes(tree);
-    if total_nodes <= max_nodes {
+    let initial_nodes = count_disk_tree_nodes(tree);
+    if initial_nodes <= max_nodes {
         return false;
     }
 
@@ -3549,67 +5695,95 @@ pub fn compact_disk_tree_for_ipc(tree: &mut DiskTreeNode, max_nodes: usize) -> b
         return true;
     }
 
-    let mut max_depth = 0usize;
-    {
-        let mut stack = vec![(tree as &DiskTreeNode, 0usize)];
-        while let Some((node, depth)) = stack.pop() {
-            if !node.children.is_empty() && depth > max_depth {
-                max_depth = depth;
+    struct CompactNodeInfo {
+        depth: usize,
+        subtree_nodes: usize,
+        child_count: usize,
+        size_bytes: u64,
+    }
+
+    enum Pass1Frame<'a> {
+        Enter(&'a DiskTreeNode, usize, Option<usize>),
+        Exit(usize, Option<usize>),
+    }
+
+    let mut nodes: Vec<CompactNodeInfo> = Vec::with_capacity(initial_nodes);
+    let mut stack = Vec::with_capacity(64);
+    stack.push(Pass1Frame::Enter(tree, 0, None));
+
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Pass1Frame::Enter(node, depth, parent_id) => {
+                let id = nodes.len();
+                nodes.push(CompactNodeInfo {
+                    depth,
+                    subtree_nodes: 1,
+                    child_count: node.children.len(),
+                    size_bytes: node.size_bytes,
+                });
+                stack.push(Pass1Frame::Exit(id, parent_id));
+                for child in node.children.iter().rev() {
+                    stack.push(Pass1Frame::Enter(child, depth + 1, Some(id)));
+                }
             }
-            for child in &node.children {
-                stack.push((child, depth + 1));
+            Pass1Frame::Exit(id, parent_id) => {
+                if let Some(pid) = parent_id {
+                    nodes[pid].subtree_nodes = nodes[pid]
+                        .subtree_nodes
+                        .saturating_add(nodes[id].subtree_nodes);
+                }
             }
         }
     }
 
-    for target_depth in (1..=max_depth).rev() {
-        if total_nodes <= max_nodes {
+    let mut prunable: Vec<usize> = (0..nodes.len())
+        .filter(|&id| nodes[id].depth >= 1 && nodes[id].child_count > 0)
+        .collect();
+    prunable.sort_unstable_by(|&a, &b| {
+        nodes[b]
+            .depth
+            .cmp(&nodes[a].depth)
+            .then_with(|| nodes[a].size_bytes.cmp(&nodes[b].size_bytes))
+            .then_with(|| a.cmp(&b))
+    });
+
+    let mut collapse = vec![false; nodes.len()];
+    let mut remaining = nodes.len();
+    for id in prunable {
+        if remaining <= max_nodes {
             break;
         }
-        let mut candidates: Vec<(u64, Vec<usize>)> = Vec::new();
-        let mut stack: Vec<(&DiskTreeNode, Vec<usize>)> = vec![(tree, Vec::new())];
-        while let Some((node, path)) = stack.pop() {
-            if path.len() == target_depth {
-                if !node.children.is_empty() {
-                    candidates.push((node.size_bytes, path));
-                }
-                continue;
-            }
-            for (idx, child) in node.children.iter().enumerate() {
-                if child.is_dir && !child.children.is_empty() {
-                    let mut next = path.clone();
-                    next.push(idx);
-                    stack.push((child, next));
-                }
-            }
-        }
-        candidates.sort_by_key(|a| a.0);
+        collapse[id] = true;
+        remaining = remaining.saturating_sub(nodes[id].child_count);
+    }
 
-        for (_sz, idx_path) in candidates {
-            if total_nodes <= max_nodes {
-                break;
+    let mut cursor = 0usize;
+    let mut mut_stack: Vec<&mut DiskTreeNode> = Vec::with_capacity(64);
+    mut_stack.push(tree);
+    while let Some(node) = mut_stack.pop() {
+        let id = cursor;
+        cursor += 1;
+        if collapse[id] {
+            node.children.clear();
+            cursor += nodes[id].subtree_nodes.saturating_sub(1);
+        } else {
+            for child in node.children.iter_mut().rev() {
+                mut_stack.push(child);
             }
-            let mut cur = &mut *tree;
-            for idx in idx_path {
-                cur = &mut cur.children[idx];
-            }
-            let removed = count_disk_tree_nodes(cur).saturating_sub(1);
-            cur.children.clear();
-            total_nodes = total_nodes.saturating_sub(removed);
         }
     }
 
     // Extreme flat directory fallback: keep only the largest top-level children within budget.
-    if total_nodes > max_nodes {
+    if remaining > max_nodes {
         let keep_children = max_nodes.saturating_sub(1);
         for child in &mut tree.children {
             if !child.children.is_empty() {
                 let removed = count_disk_tree_nodes(child).saturating_sub(1);
                 child.children.clear();
-                total_nodes = total_nodes.saturating_sub(removed);
+                remaining = remaining.saturating_sub(removed);
             }
         }
-        if total_nodes > max_nodes && tree.children.len() > keep_children {
+        if remaining > max_nodes && tree.children.len() > keep_children {
             tree.children.sort_by(|a, b| {
                 b.size_bytes
                     .cmp(&a.size_bytes)
@@ -3627,54 +5801,78 @@ pub fn compact_disk_tree_for_ipc(tree: &mut DiskTreeNode, max_nodes: usize) -> b
 fn scan_dir_rollup_parallel(
     start_dir: PathBuf,
     kept_ancestor_path: &Path,
-    root_dev: u64,
+    expected_dev: u64,
+    firmlink_policy: &FirmlinkWalkPolicy,
     apfs_state: &AtomicU8,
     progress: &ScanProgressTracker<'_>,
     cancel: &CancellationToken,
 ) -> Result<SubtreeAccumulator, AnalyzerError> {
     let mut acc = SubtreeAccumulator::default();
-    let mut stack = vec![start_dir];
+    let mut stack = vec![(start_dir, expected_dev)];
     #[cfg(not(unix))]
-    let _ = root_dev;
+    let _ = (expected_dev, firmlink_policy);
     #[cfg(not(target_os = "macos"))]
     let _ = apfs_state;
 
-    while let Some(dir_path) = stack.pop() {
+    while let Some((dir_path, dir_expected_dev)) = stack.pop() {
         if cancel.is_cancelled() {
             return Err(AnalyzerError::Cancelled);
         }
-        let Ok(rd) = std::fs::read_dir(&dir_path) else {
-            continue;
+        let rd = match std::fs::read_dir(&dir_path) {
+            Ok(rd) => rd,
+            Err(err) => {
+                if err.kind() == std::io::ErrorKind::PermissionDenied {
+                    acc.extras.record_permission_denied(dir_path);
+                }
+                continue;
+            }
         };
         let mut dir_files = 0u64;
         let mut dir_bytes = 0u64;
-        let mut pending_subdirs: Vec<PathBuf> = Vec::new();
+        let mut pending_subdirs: Vec<(PathBuf, u64)> = Vec::new();
 
         for entry_res in rd {
             let Ok(entry) = entry_res else {
                 continue;
             };
-            let child_path = entry.path();
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
             let is_dir = meta.is_dir();
 
             if is_dir {
+                let child_path = entry.path();
+                if firmlink_policy.is_twin(&child_path) {
+                    acc.extras
+                        .record_provenance(child_path, NodeProvenanceFlags::FIRMLINK_TWIN);
+                    continue;
+                }
                 if is_virtual_pseudo_fs_root(&child_path)
+                    || is_windows_reparse_point_metadata(&meta)
                     || broomie_platform::is_cloud_placeholder_metadata(&meta)
                 {
                     continue;
                 }
                 #[cfg(unix)]
-                {
+                let next_dev = {
                     use std::os::unix::fs::MetadataExt;
-                    if meta.dev() != root_dev {
+                    let entry_dev = meta.dev();
+                    let Some(next_dev) = firmlink_policy.next_dev_if_allowed(
+                        &child_path,
+                        dir_expected_dev,
+                        Some(entry_dev),
+                        false,
+                    ) else {
+                        acc.extras
+                            .record_provenance(child_path, NodeProvenanceFlags::SKIPPED_MOUNT);
                         continue;
-                    }
-                }
+                    };
+                    next_dev
+                };
+                #[cfg(not(unix))]
+                let next_dev = dir_expected_dev;
                 acc.dir_count = acc.dir_count.saturating_add(1);
-                pending_subdirs.push(child_path);
+                pending_subdirs.push((child_path, next_dev));
                 continue;
             }
 
@@ -3700,6 +5898,7 @@ fn scan_dir_rollup_parallel(
                 && meta.is_file()
                 && apfs_state.load(AtomicOrdering::Relaxed) != 2
             {
+                let child_path = entry.path();
                 if let Some(info) = query_apfs_clone_info(&child_path) {
                     apfs_state
                         .compare_exchange(0, 1, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed)
@@ -3721,7 +5920,7 @@ fn scan_dir_rollup_parallel(
             if is_hardlink || clone_id.is_some() {
                 dir_files = dir_files.saturating_add(1);
                 acc.shared_candidates.push(SharedFileCandidate {
-                    full_path: child_path,
+                    full_path: entry.path(),
                     parent_kept_path: kept_ancestor_path.to_path_buf(),
                     name: entry.file_name().to_string_lossy().into_owned(),
                     modified_at: modified_utc(&meta),
@@ -3737,10 +5936,17 @@ fn scan_dir_rollup_parallel(
                 continue;
             }
 
+            let child_name = entry.file_name().to_string_lossy().into_owned();
+            if is_sparse_file_entry(&child_name, false, is_placeholder, raw_phys, raw_apparent) {
+                acc.extras
+                    .record_provenance(entry.path(), NodeProvenanceFlags::SPARSE_FILE);
+            }
+
             if is_placeholder {
-                acc.cloud_stats.placeholder_files =
-                    acc.cloud_stats.placeholder_files.saturating_add(1);
-                acc.cloud_stats.placeholder_apparent_bytes = acc
+                acc.extras.cloud_stats.placeholder_files =
+                    acc.extras.cloud_stats.placeholder_files.saturating_add(1);
+                acc.extras.cloud_stats.placeholder_apparent_bytes = acc
+                    .extras
                     .cloud_stats
                     .placeholder_apparent_bytes
                     .saturating_add(raw_apparent);
@@ -3757,11 +5963,12 @@ fn scan_dir_rollup_parallel(
         if pending_subdirs.len() >= 2 && rayon::current_num_threads() > 1 {
             let sub_acc = pending_subdirs
                 .into_par_iter()
-                .try_fold(SubtreeAccumulator::default, |mut fold, sub| {
+                .try_fold(SubtreeAccumulator::default, |mut fold, (sub, sub_dev)| {
                     let part = scan_dir_rollup_parallel(
                         sub,
                         kept_ancestor_path,
-                        root_dev,
+                        sub_dev,
+                        firmlink_policy,
                         apfs_state,
                         progress,
                         cancel,
@@ -3790,18 +5997,26 @@ fn scan_dir_kept_parallel(
     modified_at: Option<DateTime<Utc>>,
     depth: usize,
     keep_limit: usize,
-    root_dev: u64,
+    expected_dev: u64,
+    firmlink_policy: &FirmlinkWalkPolicy,
     apfs_state: &AtomicU8,
     progress: &ScanProgressTracker<'_>,
     cancel: &CancellationToken,
-) -> Result<(DiskTreeNode, DiskTreeCloudStats, Vec<SharedFileCandidate>), AnalyzerError> {
+) -> Result<(DiskTreeNode, DiskTreeScanExtras, Vec<SharedFileCandidate>), AnalyzerError> {
     if cancel.is_cancelled() {
         return Err(AnalyzerError::Cancelled);
     }
 
     if depth >= keep_limit {
-        let acc =
-            scan_dir_rollup_parallel(fs_dir, &node_path, root_dev, apfs_state, progress, cancel)?;
+        let acc = scan_dir_rollup_parallel(
+            fs_dir,
+            &node_path,
+            expected_dev,
+            firmlink_policy,
+            apfs_state,
+            progress,
+            cancel,
+        )?;
         return Ok((
             DiskTreeNode {
                 name: node_name_str,
@@ -3814,31 +6029,38 @@ fn scan_dir_kept_parallel(
                 modified_at,
                 children: Vec::new(),
             },
-            acc.cloud_stats,
+            acc.extras,
             acc.shared_candidates,
         ));
     }
 
-    let Ok(rd) = std::fs::read_dir(&fs_dir) else {
-        return Ok((
-            DiskTreeNode {
-                name: node_name_str,
-                path: node_path,
-                size_bytes: 0,
-                apparent_bytes: 0,
-                file_count: 0,
-                dir_count: 0,
-                is_dir: true,
-                modified_at,
-                children: Vec::new(),
-            },
-            DiskTreeCloudStats::default(),
-            Vec::new(),
-        ));
+    let rd = match std::fs::read_dir(&fs_dir) {
+        Ok(rd) => rd,
+        Err(err) => {
+            let mut extras = DiskTreeScanExtras::default();
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                extras.record_permission_denied(node_path.clone());
+            }
+            return Ok((
+                DiskTreeNode {
+                    name: node_name_str,
+                    path: node_path,
+                    size_bytes: 0,
+                    apparent_bytes: 0,
+                    file_count: 0,
+                    dir_count: 0,
+                    is_dir: true,
+                    modified_at,
+                    children: Vec::new(),
+                },
+                extras,
+                Vec::new(),
+            ));
+        }
     };
 
     #[cfg(not(unix))]
-    let _ = root_dev;
+    let _ = (expected_dev, firmlink_policy);
     #[cfg(not(target_os = "macos"))]
     let _ = apfs_state;
 
@@ -3846,10 +6068,10 @@ fn scan_dir_kept_parallel(
     let mut apparent_bytes = 0u64;
     let mut file_count = 0u64;
     let mut dir_count = 0u64;
-    let mut cloud_stats = DiskTreeCloudStats::default();
+    let mut extras = DiskTreeScanExtras::default();
     let mut shared_candidates = Vec::new();
     let mut children: Vec<DiskTreeNode> = Vec::new();
-    let mut subdirs: Vec<(PathBuf, String, Option<DateTime<Utc>>)> = Vec::new();
+    let mut subdirs: Vec<(PathBuf, String, Option<DateTime<Utc>>, u64)> = Vec::new();
     let mut dir_files = 0u64;
     let mut dir_bytes = 0u64;
 
@@ -3864,23 +6086,58 @@ fn scan_dir_kept_parallel(
         let is_dir = meta.is_dir();
 
         if is_dir {
+            let child_name = entry.file_name().to_string_lossy().into_owned();
+            if firmlink_policy.is_twin(&child_path) {
+                extras.record_provenance(child_path.clone(), NodeProvenanceFlags::FIRMLINK_TWIN);
+                children.push(DiskTreeNode {
+                    name: child_name,
+                    path: child_path,
+                    size_bytes: 0,
+                    apparent_bytes: 0,
+                    file_count: 0,
+                    dir_count: 0,
+                    is_dir: true,
+                    modified_at: modified_utc(&meta),
+                    children: Vec::new(),
+                });
+                continue;
+            }
             if is_virtual_pseudo_fs_root(&child_path)
+                || is_windows_reparse_point_metadata(&meta)
                 || broomie_platform::is_cloud_placeholder_metadata(&meta)
             {
                 continue;
             }
             #[cfg(unix)]
-            {
+            let next_dev = {
                 use std::os::unix::fs::MetadataExt;
-                if meta.dev() != root_dev {
+                let entry_dev = meta.dev();
+                let Some(next_dev) = firmlink_policy.next_dev_if_allowed(
+                    &child_path,
+                    expected_dev,
+                    Some(entry_dev),
+                    false,
+                ) else {
+                    extras
+                        .record_provenance(child_path.clone(), NodeProvenanceFlags::SKIPPED_MOUNT);
+                    children.push(DiskTreeNode {
+                        name: child_name,
+                        path: child_path,
+                        size_bytes: 0,
+                        apparent_bytes: 0,
+                        file_count: 0,
+                        dir_count: 0,
+                        is_dir: true,
+                        modified_at: modified_utc(&meta),
+                        children: Vec::new(),
+                    });
                     continue;
-                }
-            }
-            subdirs.push((
-                child_path,
-                entry.file_name().to_string_lossy().into_owned(),
-                modified_utc(&meta),
-            ));
+                };
+                next_dev
+            };
+            #[cfg(not(unix))]
+            let next_dev = expected_dev;
+            subdirs.push((child_path, child_name, modified_utc(&meta), next_dev));
             continue;
         }
 
@@ -3945,9 +6202,15 @@ fn scan_dir_kept_parallel(
             continue;
         }
 
+        if is_sparse_file_entry(&child_name, false, is_placeholder, raw_phys, raw_apparent) {
+            extras.record_provenance(child_path.clone(), NodeProvenanceFlags::SPARSE_FILE);
+        }
+
         if is_placeholder {
-            cloud_stats.placeholder_files = cloud_stats.placeholder_files.saturating_add(1);
-            cloud_stats.placeholder_apparent_bytes = cloud_stats
+            extras.cloud_stats.placeholder_files =
+                extras.cloud_stats.placeholder_files.saturating_add(1);
+            extras.cloud_stats.placeholder_apparent_bytes = extras
+                .cloud_stats
                 .placeholder_apparent_bytes
                 .saturating_add(raw_apparent);
         }
@@ -3976,7 +6239,7 @@ fn scan_dir_kept_parallel(
         let sub_results: Vec<_> = if subdirs.len() >= 2 && rayon::current_num_threads() > 1 {
             subdirs
                 .into_par_iter()
-                .map(|(sub_fs, sub_name, sub_mod)| {
+                .map(|(sub_fs, sub_name, sub_mod, sub_dev)| {
                     scan_dir_kept_parallel(
                         sub_fs.clone(),
                         sub_fs,
@@ -3984,7 +6247,8 @@ fn scan_dir_kept_parallel(
                         sub_mod,
                         depth + 1,
                         keep_limit,
-                        root_dev,
+                        sub_dev,
+                        firmlink_policy,
                         apfs_state,
                         progress,
                         cancel,
@@ -3994,7 +6258,7 @@ fn scan_dir_kept_parallel(
         } else {
             subdirs
                 .into_iter()
-                .map(|(sub_fs, sub_name, sub_mod)| {
+                .map(|(sub_fs, sub_name, sub_mod, sub_dev)| {
                     scan_dir_kept_parallel(
                         sub_fs.clone(),
                         sub_fs,
@@ -4002,7 +6266,8 @@ fn scan_dir_kept_parallel(
                         sub_mod,
                         depth + 1,
                         keep_limit,
-                        root_dev,
+                        sub_dev,
+                        firmlink_policy,
                         apfs_state,
                         progress,
                         cancel,
@@ -4011,19 +6276,14 @@ fn scan_dir_kept_parallel(
                 .collect::<Result<Vec<_>, AnalyzerError>>()?
         };
 
-        for (child_node, sub_cloud, sub_shared) in sub_results {
+        for (child_node, sub_extras, sub_shared) in sub_results {
             size_bytes = size_bytes.saturating_add(child_node.size_bytes);
             apparent_bytes = apparent_bytes.saturating_add(child_node.apparent_bytes);
             file_count = file_count.saturating_add(child_node.file_count);
             dir_count = dir_count
                 .saturating_add(child_node.dir_count)
                 .saturating_add(1);
-            cloud_stats.placeholder_files = cloud_stats
-                .placeholder_files
-                .saturating_add(sub_cloud.placeholder_files);
-            cloud_stats.placeholder_apparent_bytes = cloud_stats
-                .placeholder_apparent_bytes
-                .saturating_add(sub_cloud.placeholder_apparent_bytes);
+            merge_scan_extras(&mut extras, sub_extras);
             shared_candidates.extend(sub_shared);
             children.push(child_node);
         }
@@ -4043,7 +6303,7 @@ fn scan_dir_kept_parallel(
             modified_at,
             children,
         },
-        cloud_stats,
+        extras,
         shared_candidates,
     ))
 }
@@ -4090,24 +6350,25 @@ fn push_large_bounded(heap: &mut BinaryHeap<BoundedLargeFile>, top: usize, cand:
 
 fn find_large_old_dir_parallel(
     start_dir: PathBuf,
-    root_dev: u64,
+    expected_dev: u64,
+    firmlink_policy: &FirmlinkWalkPolicy,
     filter: &LargeOldFilter,
     now: DateTime<Utc>,
     cancel: &CancellationToken,
 ) -> Result<BinaryHeap<BoundedLargeFile>, AnalyzerError> {
     let mut heap: BinaryHeap<BoundedLargeFile> = BinaryHeap::with_capacity(filter.top);
-    let mut stack = vec![start_dir];
+    let mut stack = vec![(start_dir, expected_dev)];
     #[cfg(not(unix))]
-    let _ = root_dev;
+    let _ = (expected_dev, firmlink_policy);
 
-    while let Some(dir_path) = stack.pop() {
+    while let Some((dir_path, dir_expected_dev)) = stack.pop() {
         if cancel.is_cancelled() {
             return Err(AnalyzerError::Cancelled);
         }
         let Ok(rd) = std::fs::read_dir(&dir_path) else {
             continue;
         };
-        let mut subdirs = Vec::new();
+        let mut subdirs: Vec<(PathBuf, u64)> = Vec::new();
         for entry_res in rd {
             let Ok(entry) = entry_res else {
                 continue;
@@ -4117,19 +6378,29 @@ fn find_large_old_dir_parallel(
                 continue;
             };
             if meta.is_dir() {
-                if is_virtual_pseudo_fs_root(&child_path)
+                if firmlink_policy.is_twin(&child_path)
+                    || is_virtual_pseudo_fs_root(&child_path)
+                    || is_windows_reparse_point_metadata(&meta)
                     || broomie_platform::is_cloud_placeholder_metadata(&meta)
                 {
                     continue;
                 }
                 #[cfg(unix)]
-                {
+                let next_dev = {
                     use std::os::unix::fs::MetadataExt;
-                    if meta.dev() != root_dev {
+                    let Some(next_dev) = firmlink_policy.next_dev_if_allowed(
+                        &child_path,
+                        dir_expected_dev,
+                        Some(meta.dev()),
+                        false,
+                    ) else {
                         continue;
-                    }
-                }
-                subdirs.push(child_path);
+                    };
+                    next_dev
+                };
+                #[cfg(not(unix))]
+                let next_dev = dir_expected_dev;
+                subdirs.push((child_path, next_dev));
                 continue;
             }
             if !meta.is_file() || broomie_platform::is_cloud_placeholder_metadata(&meta) {
@@ -4175,8 +6446,15 @@ fn find_large_old_dir_parallel(
                 .into_par_iter()
                 .try_fold(
                     || BinaryHeap::with_capacity(filter.top),
-                    |mut local, sub| {
-                        let part = find_large_old_dir_parallel(sub, root_dev, filter, now, cancel)?;
+                    |mut local, (sub, sub_dev)| {
+                        let part = find_large_old_dir_parallel(
+                            sub,
+                            sub_dev,
+                            firmlink_policy,
+                            filter,
+                            now,
+                            cancel,
+                        )?;
                         for item in part {
                             push_large_bounded(&mut local, filter.top, item);
                         }
@@ -4233,12 +6511,18 @@ pub fn find_large_old_files(
     };
 
     let now = Utc::now();
+    let firmlink_policy = collect_live_firmlink_policy(root, &walk_root);
 
     #[cfg(target_os = "macos")]
     {
-        if let Some(matches) =
-            macos_bulk::try_find_large_old_files_bulk(&walk_root, &root_meta, filter, now, cancel)
-        {
+        if let Some(matches) = macos_bulk::try_find_large_old_files_bulk(
+            &walk_root,
+            &root_meta,
+            &firmlink_policy,
+            filter,
+            now,
+            cancel,
+        ) {
             return Ok(matches);
         }
         if cancel.is_cancelled() {
@@ -4254,7 +6538,8 @@ pub fn find_large_old_files(
     #[cfg(not(unix))]
     let root_dev = 0u64;
 
-    let heap = find_large_old_dir_parallel(walk_root, root_dev, filter, now, cancel)?;
+    let heap =
+        find_large_old_dir_parallel(walk_root, root_dev, &firmlink_policy, filter, now, cancel)?;
     if cancel.is_cancelled() {
         return Err(AnalyzerError::Cancelled);
     }
@@ -4323,24 +6608,25 @@ impl MeasureParallelAcc {
 
 fn measure_dir_parallel_inner(
     start_dir: PathBuf,
-    root_dev: u64,
+    expected_dev: u64,
+    firmlink_policy: &FirmlinkWalkPolicy,
     min_age_days: Option<u64>,
     now: DateTime<Utc>,
     cancel: &CancellationToken,
 ) -> MeasureParallelAcc {
     let mut acc = MeasureParallelAcc::default();
-    let mut stack = vec![start_dir];
+    let mut stack = vec![(start_dir, expected_dev)];
     #[cfg(not(unix))]
-    let _ = root_dev;
+    let _ = (expected_dev, firmlink_policy);
 
-    while let Some(dir_path) = stack.pop() {
+    while let Some((dir_path, dir_expected_dev)) = stack.pop() {
         if cancel.is_cancelled() {
             return MeasureParallelAcc::default();
         }
         let Ok(rd) = std::fs::read_dir(&dir_path) else {
             continue;
         };
-        let mut subdirs = Vec::new();
+        let mut subdirs: Vec<(PathBuf, u64)> = Vec::new();
         for entry_res in rd {
             let Ok(entry) = entry_res else {
                 continue;
@@ -4350,19 +6636,29 @@ fn measure_dir_parallel_inner(
                 continue;
             };
             if meta.is_dir() {
-                if is_virtual_pseudo_fs_root(&child_path)
+                if firmlink_policy.is_twin(&child_path)
+                    || is_virtual_pseudo_fs_root(&child_path)
+                    || is_windows_reparse_point_metadata(&meta)
                     || broomie_platform::is_cloud_placeholder_metadata(&meta)
                 {
                     continue;
                 }
                 #[cfg(unix)]
-                {
+                let next_dev = {
                     use std::os::unix::fs::MetadataExt;
-                    if meta.dev() != root_dev {
+                    let Some(next_dev) = firmlink_policy.next_dev_if_allowed(
+                        &child_path,
+                        dir_expected_dev,
+                        Some(meta.dev()),
+                        false,
+                    ) else {
                         continue;
-                    }
-                }
-                subdirs.push(child_path);
+                    };
+                    next_dev
+                };
+                #[cfg(not(unix))]
+                let next_dev = dir_expected_dev;
+                subdirs.push((child_path, next_dev));
                 continue;
             }
             if let Some(min_days) = min_age_days {
@@ -4420,7 +6716,16 @@ fn measure_dir_parallel_inner(
         if subdirs.len() >= 2 && rayon::current_num_threads() > 1 && !cancel.is_cancelled() {
             let sub = subdirs
                 .into_par_iter()
-                .map(|s| measure_dir_parallel_inner(s, root_dev, min_age_days, now, cancel))
+                .map(|(s, sub_dev)| {
+                    measure_dir_parallel_inner(
+                        s,
+                        sub_dev,
+                        firmlink_policy,
+                        min_age_days,
+                        now,
+                        cancel,
+                    )
+                })
                 .reduce(MeasureParallelAcc::default, |mut a, b| {
                     a.merge(b);
                     a
@@ -4463,12 +6768,14 @@ pub(crate) fn measure_dir_physical_bytes_with_cancel(
     };
 
     let now = Utc::now();
+    let firmlink_policy = collect_live_firmlink_policy(root, &walk_root);
 
     #[cfg(target_os = "macos")]
     {
         if let Some(total) = macos_bulk::try_measure_dir_physical_bytes_bulk(
             &walk_root,
             &root_meta,
+            &firmlink_policy,
             min_age_days,
             now,
             cancel,
@@ -4488,7 +6795,14 @@ pub(crate) fn measure_dir_physical_bytes_with_cancel(
     #[cfg(not(unix))]
     let root_dev = 0u64;
 
-    let acc = measure_dir_parallel_inner(walk_root, root_dev, min_age_days, now, cancel);
+    let acc = measure_dir_parallel_inner(
+        walk_root,
+        root_dev,
+        &firmlink_policy,
+        min_age_days,
+        now,
+        cancel,
+    );
     if cancel.is_cancelled() {
         return 0;
     }
@@ -4657,4 +6971,301 @@ pub fn collect_hidden_space_insights(paths: &StandardPaths) -> Vec<HiddenSpaceIn
     });
 
     insights
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_test_mft_rec(
+        frn: u32,
+        base_frn: u64,
+        flags: u16,
+        usn: [u8; 2],
+        attrs: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let mut rec = vec![0u8; 1024];
+        rec[0..4].copy_from_slice(b"FILE");
+        rec[4..6].copy_from_slice(&0x30u16.to_le_bytes());
+        rec[6..8].copy_from_slice(&3u16.to_le_bytes());
+        rec[0x14..0x16].copy_from_slice(&0x38u16.to_le_bytes());
+        rec[0x16..0x18].copy_from_slice(&flags.to_le_bytes());
+        rec[0x20..0x28].copy_from_slice(&base_frn.to_le_bytes());
+        rec[0x2C..0x30].copy_from_slice(&frn.to_le_bytes());
+
+        let mut pos = 0x38usize;
+        for attr in attrs {
+            rec[pos..pos + attr.len()].copy_from_slice(attr);
+            pos += attr.len();
+        }
+        rec[pos..pos + 4].copy_from_slice(&NTFS_ATTR_END.to_le_bytes());
+
+        let s0 = [rec[510], rec[511]];
+        let s1 = [rec[1022], rec[1023]];
+        rec[0x30..0x32].copy_from_slice(&usn);
+        rec[0x32..0x34].copy_from_slice(&s0);
+        rec[0x34..0x36].copy_from_slice(&s1);
+        rec[510..512].copy_from_slice(&usn);
+        rec[1022..1024].copy_from_slice(&usn);
+        rec
+    }
+
+    fn mk_std_info(file_attrs: u32) -> Vec<u8> {
+        let len = 24 + 48;
+        let mut attr = vec![0u8; len];
+        attr[0..4].copy_from_slice(&NTFS_ATTR_STANDARD_INFORMATION.to_le_bytes());
+        attr[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        attr[16..20].copy_from_slice(&48u32.to_le_bytes());
+        attr[20..22].copy_from_slice(&24u16.to_le_bytes());
+        attr[24 + 0x20..24 + 0x24].copy_from_slice(&file_attrs.to_le_bytes());
+        attr
+    }
+
+    fn mk_attr_list(entries: &[(u32, u64)]) -> Vec<u8> {
+        let content_len = entries.len() * 32;
+        let total_len = 24 + content_len;
+        let mut attr = vec![0u8; total_len];
+        attr[0..4].copy_from_slice(&NTFS_ATTR_ATTRIBUTE_LIST.to_le_bytes());
+        attr[4..8].copy_from_slice(&(total_len as u32).to_le_bytes());
+        attr[16..20].copy_from_slice(&(content_len as u32).to_le_bytes());
+        attr[20..22].copy_from_slice(&24u16.to_le_bytes());
+        for (i, &(atype, target_frn)) in entries.iter().enumerate() {
+            let off = 24 + i * 32;
+            attr[off..off + 4].copy_from_slice(&atype.to_le_bytes());
+            attr[off + 4..off + 6].copy_from_slice(&32u16.to_le_bytes());
+            attr[off + 16..off + 24].copy_from_slice(&target_frn.to_le_bytes());
+        }
+        attr
+    }
+
+    fn mk_filename(parent_frn: u64, namespace: u8, name: &str, file_attrs: u32) -> Vec<u8> {
+        let utf16: Vec<u16> = name.encode_utf16().collect();
+        let content_len = 66 + utf16.len() * 2;
+        let total_len = (24 + content_len + 7) & !7;
+        let mut attr = vec![0u8; total_len];
+        attr[0..4].copy_from_slice(&NTFS_ATTR_FILE_NAME.to_le_bytes());
+        attr[4..8].copy_from_slice(&(total_len as u32).to_le_bytes());
+        attr[16..20].copy_from_slice(&(content_len as u32).to_le_bytes());
+        attr[20..22].copy_from_slice(&24u16.to_le_bytes());
+        attr[24..32].copy_from_slice(&parent_frn.to_le_bytes());
+        attr[24 + 0x38..24 + 0x3C].copy_from_slice(&file_attrs.to_le_bytes());
+        attr[24 + 64] = utf16.len() as u8;
+        attr[24 + 65] = namespace;
+        for (i, ch) in utf16.iter().enumerate() {
+            let off = 24 + 66 + i * 2;
+            attr[off..off + 2].copy_from_slice(&ch.to_le_bytes());
+        }
+        attr
+    }
+
+    fn mk_nonres_data(starting_vcn: u64, alloc: u64, real: u64, runlist: &[u8]) -> Vec<u8> {
+        let run_off = 0x40usize;
+        let total_len = (run_off + runlist.len() + 7) & !7;
+        let mut attr = vec![0u8; total_len];
+        attr[0..4].copy_from_slice(&NTFS_ATTR_DATA.to_le_bytes());
+        attr[4..8].copy_from_slice(&(total_len as u32).to_le_bytes());
+        attr[8] = 1;
+        attr[0x10..0x18].copy_from_slice(&starting_vcn.to_le_bytes());
+        attr[0x20..0x22].copy_from_slice(&(run_off as u16).to_le_bytes());
+        attr[0x28..0x30].copy_from_slice(&alloc.to_le_bytes());
+        attr[0x30..0x38].copy_from_slice(&real.to_le_bytes());
+        attr[run_off..run_off + runlist.len()].copy_from_slice(runlist);
+        attr
+    }
+
+    #[test]
+    fn extended_mft_handles_subdir_root_attr_list_sparse_runs_and_cloud_filter() {
+        // FRN 5: C:\
+        let r5 = build_test_mft_rec(5, 0, 3, [1, 0], &[mk_filename(5, 3, ".", 0)]);
+        // FRN 10: C:\Users
+        let r10 = build_test_mft_rec(10, 0, 3, [2, 0], &[mk_filename(5, 1, "Users", 0)]);
+        // FRN 11: C:\Users\Work
+        let r11 = build_test_mft_rec(11, 0, 3, [3, 0], &[mk_filename(10, 1, "Work", 0)]);
+        // FRN 12: C:\Users\Work\vm.vhdx — sparse run (4 clusters sparse + 2 clusters real = 8192 physical, 65536 apparent)
+        // Plus extension record FRN 13 referenced by $ATTRIBUTE_LIST adding 1 more real cluster (4096 physical)
+        let r12 = build_test_mft_rec(
+            12,
+            0,
+            1,
+            [4, 0],
+            &[
+                mk_std_info(0),
+                mk_attr_list(&[(NTFS_ATTR_DATA, 13)]),
+                mk_filename(11, 1, "vm.vhdx", 0),
+                // Run1: sparse 4 clusters (0x01, 0x04), Run2: 2 clusters at LCN 50 (0x11, 0x02, 0x32), End (0x00)
+                mk_nonres_data(0, 24_576, 65_536, &[0x01, 0x04, 0x11, 0x02, 0x32, 0x00]),
+            ],
+        );
+        let r13 = build_test_mft_rec(
+            13,
+            12,
+            1,
+            [5, 0],
+            &[mk_nonres_data(6, 4096, 0, &[0x11, 0x01, 0x64, 0x00])],
+        );
+        // FRN 14: Cloud placeholder file with FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS (0x0040_0000)
+        let r14 = build_test_mft_rec(
+            14,
+            0,
+            1,
+            [6, 0],
+            &[
+                mk_std_info(WIN_FILE_ATTR_RECALL_ON_DATA_ACCESS),
+                mk_filename(11, 1, "cloud.zip", 0),
+                mk_nonres_data(0, 40_960, 40_960, &[0x11, 0x0A, 0x10, 0x00]),
+            ],
+        );
+
+        let mut raw_mft = Vec::new();
+        raw_mft.extend_from_slice(&r5);
+        raw_mft.extend_from_slice(&r10);
+        raw_mft.extend_from_slice(&r11);
+        raw_mft.extend_from_slice(&r12);
+        raw_mft.extend_from_slice(&r13);
+        raw_mft.extend_from_slice(&r14);
+
+        let (tree, extras) = build_disk_tree_from_extended_mft_slice(
+            &raw_mft,
+            1024,
+            4096,
+            Path::new(r"C:\Users\Work"),
+            None,
+        )
+        .expect("should resolve subdirectory root FRN");
+
+        assert_eq!(tree.name, "Work");
+        assert_eq!(tree.file_count, 2);
+        // vm.vhdx: (2 + 1) * 4096 = 12288 physical; cloud.zip: 0 physical
+        assert_eq!(tree.size_bytes, 12_288);
+        assert_eq!(tree.apparent_bytes, 65_536 + 40_960);
+        assert_eq!(extras.cloud_stats.placeholder_files, 1);
+        assert_eq!(extras.cloud_stats.placeholder_apparent_bytes, 40_960);
+        assert!(
+            extras
+                .provenance_by_path
+                .get(&Path::new(r"C:\Users\Work").join("vm.vhdx"))
+                .is_some_and(|f| f.contains(NodeProvenanceFlags::SPARSE_FILE))
+        );
+    }
+
+    #[test]
+    fn firmlink_twin_set_and_scan_disk_tree_full_capture_sparse_and_precompacted() {
+        let firmlinks_raw = "# comment\nApplications\tApplications\nUsers\tUsers\n";
+        let twins = compute_firmlink_twin_set(Path::new("/"), firmlinks_raw);
+        assert!(twins.contains(Path::new("/System/Volumes/Data/Applications")));
+        assert!(twins.contains(Path::new("/System/Volumes/Data/Users")));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let big = tmp.path().join("disk.qcow2");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(1024 * 1024).unwrap(); // 1 MiB sparse file with 0 allocated blocks
+
+        let normal = tmp.path().join("hello.txt");
+        std::fs::write(&normal, b"hello world").unwrap();
+
+        let cancel = CancellationToken::new();
+        let (tree, extras) = scan_disk_tree_full(tmp.path(), None, &cancel, None).unwrap();
+        assert_eq!(tree.file_count, 2);
+        assert!(
+            extras
+                .provenance_by_path
+                .get(&big)
+                .is_some_and(|fl| fl.contains(NodeProvenanceFlags::SPARSE_FILE))
+        );
+        assert!(!extras.precompacted_apparent_flat.is_empty());
+        assert_eq!(extras.precompacted_apparent_flat[0].name, "disk.qcow2");
+        assert!(!extras.precompacted_extensions.is_empty());
+        assert!(!extras.precompacted_apparent_extensions.is_empty());
+        assert_eq!(
+            extras.precompacted_apparent_extensions[0].extension,
+            "qcow2"
+        );
+        assert_eq!(
+            extras.precompacted_apparent_extensions[0].total_bytes,
+            1024 * 1024
+        );
+        assert!(!extras.precompacted_mime_histogram.is_empty());
+    }
+
+    #[test]
+    fn firmlink_walk_policy_crosses_firmlinks_and_skips_data_mount_and_usb() {
+        let firmlinks_raw = "Applications\tApplications\nUsers\tUsers\nusr/local\tusr/local\n";
+        let policy = FirmlinkWalkPolicy::from_firmlinks_raw(
+            Path::new("/"),
+            Path::new("/"),
+            Some(200),
+            firmlinks_raw,
+        );
+        // Normal SSV path stays on dev 100
+        assert_eq!(
+            policy.next_dev_if_allowed(Path::new("/usr"), 100, Some(100), false),
+            Some(100)
+        );
+        // Nested firmlink /usr/local crosses into Data dev 200 even if macOS marks is_mount_point=true
+        assert_eq!(
+            policy.next_dev_if_allowed(Path::new("/usr/local"), 100, Some(200), true),
+            Some(200)
+        );
+        // Firmlink /Users crosses into Data dev 200 and children inside keep Data dev 200
+        let users_dev = policy
+            .next_dev_if_allowed(Path::new("/Users"), 100, Some(200), true)
+            .expect("firmlink /Users must cross into Data volume");
+        assert_eq!(users_dev, 200);
+        assert_eq!(
+            policy.next_dev_if_allowed(Path::new("/Users/alice"), users_dev, Some(200), false),
+            Some(200)
+        );
+        // Unrelated USB volume mounted inside /Users/alice is still skipped
+        assert_eq!(
+            policy.next_dev_if_allowed(Path::new("/Users/alice/USB"), users_dev, Some(300), true),
+            None
+        );
+        // /System/Volumes/Data itself is NOT a firmlink mount -> skipped when scanning /
+        assert_eq!(
+            policy.next_dev_if_allowed(Path::new("/System/Volumes/Data"), 100, Some(200), true),
+            None
+        );
+        assert!(policy.is_twin(Path::new("/System/Volumes/Data/Users")));
+    }
+
+    #[test]
+    fn extended_mft_keeps_attr_list_unnamed_base_and_zero_byte_prealloc_apparent() {
+        // FRN 5: C:\
+        let r5 = build_test_mft_rec(5, 0, 3, [1, 0], &[mk_filename(5, 3, ".", 0)]);
+        // FRN 20: base record whose $FILE_NAME spilled into extension record FRN 21,
+        // and whose non-resident $DATA is preallocated (alloc=32 KiB) with 0 real_size.
+        let r20 = build_test_mft_rec(
+            20,
+            0,
+            1,
+            [2, 0],
+            &[
+                mk_attr_list(&[(NTFS_ATTR_FILE_NAME, 21)]),
+                mk_nonres_data(0, 32_768, 0, &[0x11, 0x08, 0x10, 0x00]),
+            ],
+        );
+        // FRN 21: extension record holding the $FILE_NAME ("prealloc.bin")
+        let r21 = build_test_mft_rec(21, 20, 1, [3, 0], &[mk_filename(5, 1, "prealloc.bin", 0)]);
+        // FRN 22: truly unnamed non-root record with no extension name -> dropped post-merge
+        let r22 = build_test_mft_rec(22, 0, 1, [4, 0], &[]);
+
+        let mut raw_mft = Vec::new();
+        raw_mft.extend_from_slice(&r5);
+        raw_mft.extend_from_slice(&r20);
+        raw_mft.extend_from_slice(&r21);
+        raw_mft.extend_from_slice(&r22);
+
+        let (tree, _extras) =
+            build_disk_tree_from_extended_mft_slice(&raw_mft, 1024, 4096, Path::new(r"C:\"), None)
+                .expect("should build tree with attribute-list file");
+
+        assert_eq!(tree.file_count, 1);
+        let child = tree
+            .children
+            .iter()
+            .find(|c| c.name == "prealloc.bin")
+            .expect("unnamed base record with extension $FILE_NAME must survive merge");
+        assert_eq!(child.size_bytes, 32_768);
+        assert_eq!(child.apparent_bytes, 0);
+    }
 }

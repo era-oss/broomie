@@ -1,0 +1,29 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: EraOss.Broomie
+PackageVersion: 1.0.0
+PackageLocale: en-US
+Publisher: Era OSS
+PublisherUrl: https://github.com/era-oss/broomie
+PublisherSupportUrl: https://github.com/era-oss/broomie/issues
+PackageName: Broomie
+PackageUrl: https://github.com/era-oss/broomie
+License: GPL-3.0-only
+LicenseUrl: https://github.com/era-oss/broomie/blob/main/LICENSE
+Copyright: Copyright (c) Broomie Contributors
+ShortDescription: Cross-platform system cleaner, resource monitor, coding-agent manager, and read-only recovery suite.
+Description: >-
+  Broomie is a safe, local-first system and developer-cache cleaner, live resource monitor,
+  coding-agent process reaper, disk space analyzer, read-only data recovery toolkit, and
+  read-only Model Context Protocol (MCP) server.
+Moniker: broomie
+Tags:
+  - cleaner
+  - disk-analyzer
+  - system-monitor
+  - recovery
+  - mcp
+  - cli
+  - tui
+ReleaseNotesUrl: https://github.com/era-oss/broomie/releases/tag/v1.0.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

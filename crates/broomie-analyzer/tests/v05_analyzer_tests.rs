@@ -507,6 +507,15 @@ fn f11_all_23_package_manager_parsers_and_cancellation() {
         r#"{"installed":[{"name":"laravel/installer","version":"v5.7.0","latest":"v5.8.1"}]}"#,
     );
     assert_eq!(composer[0].name, "laravel/installer");
+    assert_eq!(
+        composer[0].update_command,
+        "composer global update laravel/installer"
+    );
+    assert_eq!(
+        build_upgrade_command_argv("composer", "laravel/installer", &composer[0].update_command)
+            .unwrap(),
+        vec!["composer", "global", "update", "laravel/installer"]
+    );
 
     let cancel = CancellationToken::new();
     cancel.cancel();
@@ -613,6 +622,7 @@ fn f11_sparkle_discovery_appcast_policy_cooldown_pin_and_safe_argv() {
             released_at: Some(now - ChronoDuration::days(30)),
             release_notes_url: None,
             requires_elevation: false,
+            semver_bucket: Default::default(),
         },
         UniversalUpgradeCandidate {
             manager: "npm".to_string(),
@@ -629,6 +639,7 @@ fn f11_sparkle_discovery_appcast_policy_cooldown_pin_and_safe_argv() {
             released_at: Some(now - ChronoDuration::days(2)),
             release_notes_url: None,
             requires_elevation: false,
+            semver_bucket: Default::default(),
         },
         UniversalUpgradeCandidate {
             manager: "brew".to_string(),
@@ -640,6 +651,7 @@ fn f11_sparkle_discovery_appcast_policy_cooldown_pin_and_safe_argv() {
             released_at: Some(now - ChronoDuration::days(14)),
             release_notes_url: None,
             requires_elevation: false,
+            semver_bucket: Default::default(),
         },
         UniversalUpgradeCandidate {
             manager: "pacman".to_string(),
@@ -656,6 +668,7 @@ fn f11_sparkle_discovery_appcast_policy_cooldown_pin_and_safe_argv() {
             released_at: Some(now - ChronoDuration::days(10)),
             release_notes_url: None,
             requires_elevation: true,
+            semver_bucket: Default::default(),
         },
         UniversalUpgradeCandidate {
             manager: "snap".to_string(),
@@ -667,6 +680,7 @@ fn f11_sparkle_discovery_appcast_policy_cooldown_pin_and_safe_argv() {
             released_at: None,
             release_notes_url: None,
             requires_elevation: true,
+            semver_bucket: Default::default(),
         },
         sparkle_cand,
     ];

@@ -10,7 +10,7 @@ use crate::agents::{
     AgentNode, AgentRole, AgentSignatures, AgentState, ClassifierThresholds, scan_agent_tree,
 };
 use crate::hardware::{BatteryHealth, sample_hardware_health};
-use crate::resources::{DiskStats, ResourceMonitor};
+use crate::resources::{DiskStats, collect_disks_from_sysinfo};
 
 const DEFAULT_SCHEDULE_INTERVAL_HOURS: u64 = 24;
 const DEFAULT_QUIET_HOURS_START: u8 = 22;
@@ -200,7 +200,7 @@ pub fn evaluate_smart_care_context_pure(
 }
 
 /// Evaluates Smart Care context against live battery telemetry, active agent processes via
-/// `inspector`, host disks via [`ResourceMonitor`], and the current local hour.
+/// `inspector`, host disks via `sysinfo::Disks`, and the current local hour.
 pub fn evaluate_smart_care_context(
     policy: &SmartCareSchedulePolicy,
     inspector: &dyn ProcessInspector,
@@ -220,10 +220,10 @@ pub fn evaluate_smart_care_context(
             }
         };
 
-    let disks = match ResourceMonitor::new() {
-        Ok(mut monitor) => monitor.sample().disks,
+    let disks = match sysinfo::Disks::new_with_refreshed_list() {
+        Ok(disk_list) => collect_disks_from_sysinfo(&disk_list, None),
         Err(err) => {
-            tracing::debug!(error = %err, "failed to initialize ResourceMonitor for smart care guard");
+            tracing::debug!(error = %err, "failed to refresh sysinfo::Disks for smart care guard");
             Vec::new()
         }
     };

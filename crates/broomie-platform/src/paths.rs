@@ -18,8 +18,11 @@ pub fn is_real_home_dir(home: &Path) -> bool {
     {
         return false;
     }
-    env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
+    #[cfg(windows)]
+    let real_home = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let real_home = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"));
+    real_home
         .map(PathBuf::from)
         .is_some_and(|real| real == home)
 }

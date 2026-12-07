@@ -1,25 +1,24 @@
 use broomie_core::Language;
 use broomie_core::platform::OsKind;
 use broomie_core::recovery::{
-    ConflictPolicy, DdrescuePhase, DestinationCheck, DrivePermissionNotice, EncryptionStatus,
-    HeatmapBin, LostPartitionStatus, MediaCategory, PartitionConfidence, PartitionDiscoverySource,
-    PartitionScheme, PreviewKind, Recoverability, ScanCategories, ScanMode, SnapshotProvider,
-    ValidationLevel, supported_carving_format_count,
+    ConflictPolicy, DdrescuePhase, DestinationCheck, DrivePermissionNotice, EncryptedContainerKind,
+    EncryptionStatus, HeatmapBin, LostPartitionStatus, MdatStrategy, MediaCategory,
+    PartitionConfidence, PartitionDiscoverySource, PartitionScheme, PreviewKind, Recoverability,
+    ScanCategories, ScanMode, SnapshotProvider, ValidationLevel, supported_carving_format_count,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, BorderType, Borders, Cell, List, ListItem, Paragraph, Row, Table, Wrap,
-};
+use ratatui::widgets::{Block, BorderType, Borders, Cell, ListItem, Paragraph, Row, Table, Wrap};
 
 use crate::app::{AppState, FocusPane, RecoverySubView};
 use crate::components::widgets::{
-    checkbox_span_with, format_bytes, glyphs, render_inline_search_bar,
-    render_scrollable_paragraph, render_subview_strip,
+    LayoutTier, checkbox_span_with, compute_viewport_window, format_bytes, glyphs,
+    render_inline_search_bar, render_scrollable_paragraph, render_subview_strip,
+    render_windowed_list, render_windowed_table, truncate_display, wrapped_line_count,
 };
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_fmt, tr_pick};
 use crate::theme::ThemePalette;
 
 /// Renders `[R] Recovery`: 4 sub-views (`Trash & Undo`, `Snapshots`, `Deep Scan`, `Sessions & Imaging`).
@@ -38,24 +37,20 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let part_lbl = if area.width >= 130 {
         tr(state.language, "recovery.partitions.title")
     } else {
-        match state.language {
-            Language::En => "Partitions",
-            Language::Vi => "Phân vùng",
-        }
+        tr_pick(state.language, "Partitions", "Phân vùng")
     };
     let vault_lbl = if area.width >= 140 {
         tr(state.language, "vault.title")
     } else {
-        match state.language {
-            Language::En => "Vault",
-            Language::Vi => "Kho CoW",
-        }
+        tr_pick(state.language, "Vault", "Kho CoW")
     };
     let (trash_lbl, snap_lbl, deep_lbl, img_lbl) = if area.width < 110 {
-        match state.language {
-            Language::En => ("Trash", "Snapshots", "Deep Scan", "Imaging"),
-            Language::Vi => ("Thùng rác", "Bản chụp", "Quét sâu", "Ảnh đĩa"),
-        }
+        (
+            tr_pick(state.language, "Trash", "Thùng rác"),
+            tr_pick(state.language, "Snapshots", "Bản chụp"),
+            tr_pick(state.language, "Deep Scan", "Quét sâu"),
+            tr_pick(state.language, "Imaging", "Ảnh đĩa"),
+        )
     } else {
         (
             tr(state.language, "recovery.tab.trash_undo"),
@@ -64,7 +59,16 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             tr(state.language, "recovery.tab.imaging"),
         )
     };
-    let sub_labels = [trash_lbl, snap_lbl, deep_lbl, img_lbl, part_lbl, vault_lbl];
+    let quarantine_lbl = tr(state.language, "quarantine.tab_label");
+    let sub_labels = [
+        trash_lbl,
+        snap_lbl,
+        deep_lbl,
+        img_lbl,
+        part_lbl,
+        vault_lbl,
+        quarantine_lbl,
+    ];
     let active_idx = match state.recovery_subview {
         RecoverySubView::TrashUndo => 0,
         RecoverySubView::Snapshots => 1,
@@ -72,6 +76,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         RecoverySubView::SessionsImaging => 3,
         RecoverySubView::Partitions => 4,
         RecoverySubView::Vault => 5,
+        RecoverySubView::Quarantine => 6,
     };
 
     let right_badge = match state.recovery_subview {
@@ -81,10 +86,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 .recovery_trash_items
                 .iter()
                 .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
-            let empty_lbl = match state.language {
-                Language::En => "Empty Trash",
-                Language::Vi => "Dọn Thùng rác",
-            };
+            let empty_lbl = tr_pick(state.language, "Empty Trash", "Dọn Thùng rác");
             let sel_count = state.recovery_selected_trash_ids.len();
             let sel_prefix = if sel_count > 0 {
                 format!("{sel_count} sel · ")
@@ -92,10 +94,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 String::new()
             };
             if state.backend_read_only {
-                let ro_lbl = match state.language {
-                    Language::En => "Read-Only",
-                    Language::Vi => "Chỉ đọc",
-                };
+                let ro_lbl = tr_pick(state.language, "Read-Only", "Chỉ đọc");
                 Some(Span::styled(
                     format!(
                         " {sel_prefix}{total_items} · {} · [E] {empty_lbl} ({ro_lbl}) ",
@@ -158,6 +157,14 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 palette.pill_success_style(),
             ))
         }
+        RecoverySubView::Quarantine => Some(Span::styled(
+            format!(
+                " {} · {} ",
+                state.quarantine_entries.len(),
+                tr(state.language, "quarantine.aead_badge")
+            ),
+            palette.pill_warning_style(),
+        )),
         _ => None,
     };
 
@@ -193,6 +200,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         RecoverySubView::SessionsImaging => render_sessions_imaging(frame, body_area, state),
         RecoverySubView::Partitions => render_lost_partitions(frame, body_area, state),
         RecoverySubView::Vault => render_vault(frame, body_area, state),
+        RecoverySubView::Quarantine => render_quarantine(frame, body_area, state),
     }
 }
 
@@ -207,30 +215,32 @@ fn render_safety_ladder_strip(
     }
     let active_tier = match state.recovery_subview {
         RecoverySubView::TrashUndo => 0usize,
-        RecoverySubView::Vault => 1usize,
+        RecoverySubView::Vault | RecoverySubView::Quarantine => 1usize,
         RecoverySubView::Snapshots => 2usize,
         RecoverySubView::DeepScan
         | RecoverySubView::SessionsImaging
         | RecoverySubView::Partitions => 3usize,
     };
     let narrow = area.width < 76;
-    let (prefix, tiers): (&str, [&str; 4]) = match state.language {
-        Language::En => (
-            if narrow { "Ladder: " } else { " Safety: " },
-            if narrow {
-                ["1 Trash", "2 Vault", "3 Snap", "4 Scan"]
-            } else {
-                ["1 Trash", "2 Vault", "3 Snapshots", "4 Deep Scan"]
-            },
-        ),
-        Language::Vi => (
-            if narrow { "Bậc: " } else { " An toàn: " },
-            if narrow {
-                ["1 Rác", "2 Kho", "3 Ảnh", "4 Quét"]
-            } else {
-                ["1 Thùng rác", "2 Kho bảo vệ", "3 Ảnh chụp", "4 Quét sâu"]
-            },
-        ),
+    let prefix = if narrow {
+        tr_pick(state.language, "Ladder: ", "Bậc: ")
+    } else {
+        tr_pick(state.language, " Safety: ", " An toàn: ")
+    };
+    let tiers: [&str; 4] = if narrow {
+        [
+            tr_pick(state.language, "1 Trash", "1 Rác"),
+            tr_pick(state.language, "2 Vault", "2 Kho"),
+            tr_pick(state.language, "3 Snap", "3 Ảnh"),
+            tr_pick(state.language, "4 Scan", "4 Quét"),
+        ]
+    } else {
+        [
+            tr_pick(state.language, "1 Trash", "1 Thùng rác"),
+            tr_pick(state.language, "2 Vault", "2 Kho bảo vệ"),
+            tr_pick(state.language, "3 Snapshots", "3 Ảnh chụp"),
+            tr_pick(state.language, "4 Deep Scan", "4 Quét sâu"),
+        ]
     };
     let mut spans = vec![Span::styled(prefix, palette.muted_style())];
     for (idx, lbl) in tiers.iter().enumerate() {
@@ -274,10 +284,11 @@ fn append_drive_permission_notice_lines(
 ) {
     let lang = state.language;
     let is_macos = matches!(state.profile.os, OsKind::MacOs { .. });
-    let title = match lang {
-        Language::En => "Raw Drive Permission Required",
-        Language::Vi => "Cần quyền truy cập ổ đĩa thô",
-    };
+    let title = tr_pick(
+        lang,
+        "Raw Drive Permission Required",
+        "Cần quyền truy cập ổ đĩa thô",
+    );
     let detail = if is_macos {
         tr(lang, "recovery.drive.permission_macos_detail")
     } else {
@@ -334,10 +345,11 @@ fn append_safe_dest_guard_lines(
             )));
         }
         Some((_, dst, DestinationCheck::Separate)) => {
-            let safe_lbl = match state.language {
-                Language::En => "Safe Destination Guard ✓",
-                Language::Vi => "Đích an toàn (khác ổ nguồn) ✓",
-            };
+            let safe_lbl = tr_pick(
+                state.language,
+                "Safe Destination Guard ✓",
+                "Đích an toàn (khác ổ nguồn) ✓",
+            );
             lines.push(Line::from(vec![
                 Span::styled(
                     format!("{safe_lbl}: "),
@@ -347,10 +359,11 @@ fn append_safe_dest_guard_lines(
             ]));
         }
         Some((_, dst, DestinationCheck::Unknown { reason })) => {
-            let warn_lbl = match state.language {
-                Language::En => "Destination check unverified",
-                Language::Vi => "Chưa xác minh ổ đích",
-            };
+            let warn_lbl = tr_pick(
+                state.language,
+                "Destination check unverified",
+                "Chưa xác minh ổ đích",
+            );
             lines.push(Line::from(Span::styled(
                 format!("{warn_lbl}: {} ({reason})", dst.display()),
                 Style::default().fg(palette.warning),
@@ -442,31 +455,26 @@ fn render_trash_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
         && (!state.recovery_trash_items.is_empty()
             || !state.recovery_trash_permission_notices.is_empty()
             || !state.recovery_trash_scanned);
-    let empty_pill = match state.language {
-        Language::En => {
-            if state.backend_read_only {
-                "[E] Empty Trash (Read-Only)".to_string()
-            } else if total_trash_items > 0 {
-                format!(
-                    "[E] Empty Trash ({total_trash_items} · {})",
-                    format_bytes(total_trash_bytes)
-                )
-            } else {
-                "[E] Empty Trash (Empty)".to_string()
-            }
-        }
-        Language::Vi => {
-            if state.backend_read_only {
-                "[E] Dọn Thùng rác (Chỉ đọc)".to_string()
-            } else if total_trash_items > 0 {
-                format!(
-                    "[E] Dọn Thùng rác ({total_trash_items} · {})",
-                    format_bytes(total_trash_bytes)
-                )
-            } else {
-                "[E] Dọn Thùng rác (Trống)".to_string()
-            }
-        }
+    let empty_pill = if state.backend_read_only {
+        tr_pick(
+            state.language,
+            "[E] Empty Trash (Read-Only)",
+            "[E] Dọn Thùng rác (Chỉ đọc)",
+        )
+        .to_string()
+    } else if total_trash_items > 0 {
+        format!(
+            "[E] {} ({total_trash_items} · {})",
+            tr_pick(state.language, "Empty Trash", "Dọn Thùng rác"),
+            format_bytes(total_trash_bytes)
+        )
+    } else {
+        tr_pick(
+            state.language,
+            "[E] Empty Trash (Empty)",
+            "[E] Dọn Thùng rác (Trống)",
+        )
+        .to_string()
     };
     let empty_pill_style = if can_empty_trash && total_trash_items > 0 {
         palette.pill_danger_style()
@@ -527,9 +535,39 @@ fn render_trash_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
         );
     }
 
-    let items: Vec<ListItem<'_>> = state
-        .filtered_recovery_trash_items()
-        .into_iter()
+    let trash_items = state.filtered_recovery_trash_items();
+    if trash_items.is_empty() {
+        state.list_body_area = Rect::default();
+        state.recovery_list_state.select(None);
+        let empty_msg = if let Some(notice) = state.recovery_trash_permission_notices.first() {
+            format!("{}: {}", notice.path.display(), notice.hint)
+        } else {
+            tr(state.language, "recovery.trash.empty").to_string()
+        };
+        let empty_style = if state.recovery_trash_permission_notices.is_empty() {
+            palette.muted_style()
+        } else {
+            Style::default().fg(palette.warning)
+        };
+        frame.render_widget(
+            Paragraph::new(empty_msg)
+                .style(empty_style)
+                .wrap(Wrap { trim: false }),
+            chunks[2],
+        );
+        return;
+    }
+
+    let len = trash_items.len();
+    let selected = state.recovery_trash_selected.min(len.saturating_sub(1));
+    let (start, end) = compute_viewport_window(
+        Some(selected),
+        state.recovery_list_state.offset(),
+        chunks[2].height as usize,
+        len,
+    );
+    let items: Vec<ListItem<'_>> = trash_items[start..end]
+        .iter()
         .map(|item| {
             let checked = state.recovery_selected_trash_ids.contains(&item.id);
             let orig = item
@@ -555,38 +593,19 @@ fn render_trash_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
             ListItem::new(line)
         })
         .collect();
-
-    if items.is_empty() {
-        state.list_body_area = Rect::default();
-        state.recovery_list_state.select(None);
-        let empty_msg = if let Some(notice) = state.recovery_trash_permission_notices.first() {
-            format!("{}: {}", notice.path.display(), notice.hint)
-        } else {
-            tr(state.language, "recovery.trash.empty").to_string()
-        };
-        let empty_style = if state.recovery_trash_permission_notices.is_empty() {
-            palette.muted_style()
-        } else {
-            Style::default().fg(palette.warning)
-        };
-        frame.render_widget(
-            Paragraph::new(empty_msg)
-                .style(empty_style)
-                .wrap(Wrap { trim: false }),
-            chunks[2],
-        );
-        return;
-    }
-
-    let len = items.len();
-    let selected = state.recovery_trash_selected.min(len.saturating_sub(1));
+    drop(trash_items);
     state.recovery_trash_selected = selected;
-    state.recovery_list_state.select(Some(selected));
     state.list_body_area = chunks[2];
-    let list = List::new(items)
-        .highlight_style(palette.highlight_style())
-        .highlight_symbol("▶ ");
-    frame.render_stateful_widget(list, chunks[2], &mut state.recovery_list_state);
+    render_windowed_list(
+        frame,
+        chunks[2],
+        items,
+        start,
+        Some(selected),
+        &mut state.recovery_list_state,
+        palette.highlight_style(),
+        "▶ ",
+    );
 }
 
 fn render_trash_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -648,10 +667,7 @@ fn render_trash_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
                     .unwrap_or_else(|| "—".to_string()),
             ),
         ]));
-        let trash_lbl = match state.language {
-            Language::En => "Trash: ",
-            Language::Vi => "Thùng rác: ",
-        };
+        let trash_lbl = tr_pick(state.language, "Trash: ", "Thùng rác: ");
         lines.push(Line::from(vec![
             Span::styled(trash_lbl, palette.muted_style()),
             Span::raw(item.trash_path.display().to_string()),
@@ -674,16 +690,21 @@ fn render_trash_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
 
     if let Some(empty_res) = &state.recovery_last_empty_trash {
         lines.push(Line::from(""));
-        let hdr = match state.language {
-            Language::En => "Last Empty Trash",
-            Language::Vi => "Lần dọn Thùng rác gần nhất",
-        };
+        let hdr = tr_pick(
+            state.language,
+            "Last Empty Trash",
+            "Lần dọn Thùng rác gần nhất",
+        );
         lines.push(Line::from(Span::styled(
-            format!(
-                "{hdr}: {} removed · {} freed · {} failed",
-                empty_res.items_removed,
-                format_bytes(empty_res.bytes_freed),
-                empty_res.failed_count
+            tr_fmt(
+                state.language,
+                "tui.recovery.empty_trash_summary",
+                &[
+                    ("hdr", hdr),
+                    ("removed", &empty_res.items_removed.to_string()),
+                    ("freed", &format_bytes(empty_res.bytes_freed)),
+                    ("failed", &empty_res.failed_count.to_string()),
+                ],
             ),
             Style::default().fg(if empty_res.failed_count > 0 {
                 palette.warning
@@ -696,12 +717,15 @@ fn render_trash_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
     if let Some(summary) = &state.recovery_last_export {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            format!(
-                "Last result: {} ok / {} skipped / {} failed ({})",
-                summary.succeeded,
-                summary.skipped,
-                summary.failed,
-                format_bytes(summary.bytes_written)
+            tr_fmt(
+                state.language,
+                "tui.recovery.last_export_result",
+                &[
+                    ("ok", &summary.succeeded.to_string()),
+                    ("skipped", &summary.skipped.to_string()),
+                    ("failed", &summary.failed.to_string()),
+                    ("bytes", &format_bytes(summary.bytes_written)),
+                ],
             ),
             Style::default().fg(palette.success),
         )));
@@ -795,8 +819,30 @@ fn render_snapshot_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
 
     if state.recovery_snapshot_browsing.is_some() {
         let has_parent = !state.recovery_snapshot_rel_path.as_os_str().is_empty();
-        let mut items: Vec<ListItem<'_>> = Vec::new();
-        if has_parent {
+        let parent_offset = usize::from(has_parent);
+        let total_len = state.recovery_snapshot_entries.len() + parent_offset;
+        if total_len == 0 {
+            state.list_body_area = Rect::default();
+            state.recovery_list_state.select(None);
+            frame.render_widget(
+                Paragraph::new(tr(state.language, "recovery.snapshots.empty"))
+                    .style(palette.muted_style()),
+                chunks[1],
+            );
+            return;
+        }
+        let selected = state
+            .recovery_snapshot_entry_selected
+            .min(total_len.saturating_sub(1));
+        state.recovery_snapshot_entry_selected = selected;
+        let (start, end) = compute_viewport_window(
+            Some(selected),
+            state.recovery_list_state.offset(),
+            chunks[1].height as usize,
+            total_len,
+        );
+        let mut items: Vec<ListItem<'_>> = Vec::with_capacity(end.saturating_sub(start));
+        if has_parent && start == 0 && end > 0 {
             items.push(ListItem::new(Line::from(vec![
                 Span::raw("    "),
                 Span::styled(
@@ -805,7 +851,9 @@ fn render_snapshot_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
                 ),
             ])));
         }
-        for entry in &state.recovery_snapshot_entries {
+        let entry_start = start.saturating_sub(parent_offset);
+        let entry_end = end.saturating_sub(parent_offset);
+        for entry in &state.recovery_snapshot_entries[entry_start..entry_end] {
             let checked = state
                 .recovery_selected_snapshot_paths
                 .contains(&entry.rel_path);
@@ -832,26 +880,17 @@ fn render_snapshot_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
                 Span::styled(size_txt, palette.muted_style()),
             ])));
         }
-        if items.is_empty() {
-            state.list_body_area = Rect::default();
-            state.recovery_list_state.select(None);
-            frame.render_widget(
-                Paragraph::new(tr(state.language, "recovery.snapshots.empty"))
-                    .style(palette.muted_style()),
-                chunks[1],
-            );
-            return;
-        }
-        let selected = state
-            .recovery_snapshot_entry_selected
-            .min(items.len().saturating_sub(1));
-        state.recovery_snapshot_entry_selected = selected;
-        state.recovery_list_state.select(Some(selected));
         state.list_body_area = chunks[1];
-        let list = List::new(items)
-            .highlight_style(palette.highlight_style())
-            .highlight_symbol("▶ ");
-        frame.render_stateful_widget(list, chunks[1], &mut state.recovery_list_state);
+        render_windowed_list(
+            frame,
+            chunks[1],
+            items,
+            start,
+            Some(selected),
+            &mut state.recovery_list_state,
+            palette.highlight_style(),
+            "▶ ",
+        );
         return;
     }
 
@@ -867,8 +906,18 @@ fn render_snapshot_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
         return;
     }
 
-    let items: Vec<ListItem<'_>> = state
-        .recovery_snapshots
+    let snap_len = state.recovery_snapshots.len();
+    let selected = state
+        .recovery_snapshot_selected
+        .min(snap_len.saturating_sub(1));
+    state.recovery_snapshot_selected = selected;
+    let (start, end) = compute_viewport_window(
+        Some(selected),
+        state.recovery_list_state.offset(),
+        chunks[1].height as usize,
+        snap_len,
+    );
+    let items: Vec<ListItem<'_>> = state.recovery_snapshots[start..end]
         .iter()
         .map(|snap| {
             let provider = format_snapshot_provider(snap.provider);
@@ -883,16 +932,17 @@ fn render_snapshot_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
             ]))
         })
         .collect();
-    let selected = state
-        .recovery_snapshot_selected
-        .min(items.len().saturating_sub(1));
-    state.recovery_snapshot_selected = selected;
-    state.recovery_list_state.select(Some(selected));
     state.list_body_area = chunks[1];
-    let list = List::new(items)
-        .highlight_style(palette.highlight_style())
-        .highlight_symbol("▶ ");
-    frame.render_stateful_widget(list, chunks[1], &mut state.recovery_list_state);
+    render_windowed_list(
+        frame,
+        chunks[1],
+        items,
+        start,
+        Some(selected),
+        &mut state.recovery_list_state,
+        palette.highlight_style(),
+        "▶ ",
+    );
 }
 
 fn render_snapshot_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -915,15 +965,12 @@ fn render_snapshot_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let (lbl_restore_dest, lbl_provider, lbl_root, lbl_note) = match state.language {
-        Language::En => ("Restore Dest: ", "Provider: ", "Root: ", "Note: "),
-        Language::Vi => (
-            "Đích khôi phục: ",
-            "Nhà cung cấp: ",
-            "Thư mục gốc: ",
-            "Ghi chú: ",
-        ),
-    };
+    let (lbl_restore_dest, lbl_provider, lbl_root, lbl_note) = (
+        tr_pick(state.language, "Restore Dest: ", "Đích khôi phục: "),
+        tr_pick(state.language, "Provider: ", "Nhà cung cấp: "),
+        tr_pick(state.language, "Root: ", "Thư mục gốc: "),
+        tr_pick(state.language, "Note: ", "Ghi chú: "),
+    );
     let mut lines = vec![Line::from(vec![
         Span::styled(lbl_restore_dest, palette.muted_style()),
         Span::raw(state.recovery_restore_dest.display().to_string()),
@@ -955,6 +1002,8 @@ fn render_snapshot_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
         }
     }
 
+    append_snapper_lines(&mut lines, state, &palette);
+
     let max_scroll =
         render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
     if focused {
@@ -981,31 +1030,23 @@ fn render_deep_scan(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     }
 }
 
-fn format_encryption_label(status: EncryptionStatus, lang: Language) -> &'static str {
-    match (status, lang) {
-        (EncryptionStatus::Unencrypted, Language::En) => "Unencrypted",
-        (EncryptionStatus::Unencrypted, Language::Vi) => "Không mã hóa",
-        (EncryptionStatus::Luks { .. }, Language::En) => "LUKS Locked",
-        (EncryptionStatus::Luks { .. }, Language::Vi) => "LUKS đang khóa",
-        (EncryptionStatus::BitLocker, Language::En) => "BitLocker Locked",
-        (EncryptionStatus::BitLocker, Language::Vi) => "BitLocker đang khóa",
-        (EncryptionStatus::FileVault, Language::En) => "FileVault Locked",
-        (EncryptionStatus::FileVault, Language::Vi) => "FileVault đang khóa",
-        (EncryptionStatus::DmCrypt, Language::En) => "Unlocked dm-crypt",
-        (EncryptionStatus::DmCrypt, Language::Vi) => "dm-crypt đã mở khóa",
-        (EncryptionStatus::Unknown, Language::En) => "Unknown",
-        (EncryptionStatus::Unknown, Language::Vi) => "Không rõ",
+fn format_encryption_label(status: EncryptionStatus, lang: broomie_core::Language) -> &'static str {
+    match status {
+        EncryptionStatus::Unencrypted => tr_pick(lang, "Unencrypted", "Không mã hóa"),
+        EncryptionStatus::Luks { .. } => tr_pick(lang, "LUKS Locked", "LUKS đang khóa"),
+        EncryptionStatus::BitLocker => tr_pick(lang, "BitLocker Locked", "BitLocker đang khóa"),
+        EncryptionStatus::FileVault => tr_pick(lang, "FileVault Locked", "FileVault đang khóa"),
+        EncryptionStatus::DmCrypt => tr_pick(lang, "Unlocked dm-crypt", "dm-crypt đã mở khóa"),
+        EncryptionStatus::Unknown => tr_pick(lang, "Unknown", "Không rõ"),
     }
 }
 
-fn format_scheme_label(scheme: PartitionScheme, lang: Language) -> &'static str {
-    match (scheme, lang) {
-        (PartitionScheme::Gpt, _) => "GPT",
-        (PartitionScheme::Mbr, _) => "MBR",
-        (PartitionScheme::Superfloppy, Language::En) => "Raw Volume",
-        (PartitionScheme::Superfloppy, Language::Vi) => "Ổ đĩa thô",
-        (PartitionScheme::Unknown, Language::En) => "Unknown",
-        (PartitionScheme::Unknown, Language::Vi) => "Không rõ",
+fn format_scheme_label(scheme: PartitionScheme, lang: broomie_core::Language) -> &'static str {
+    match scheme {
+        PartitionScheme::Gpt => "GPT",
+        PartitionScheme::Mbr => "MBR",
+        PartitionScheme::Superfloppy => tr_pick(lang, "Raw Volume", "Ổ đĩa thô"),
+        PartitionScheme::Unknown => tr_pick(lang, "Unknown", "Không rõ"),
     }
 }
 
@@ -1027,7 +1068,7 @@ pub fn recoverability_badge(
         ),
         Recoverability::TrimSuspected => (
             tr(lang, "recovery.score.trim_suspected").to_string(),
-            Color::Magenta,
+            palette.accent_secondary,
         ),
         Recoverability::Unverified => (
             tr(lang, "recovery.score.unverified").to_string(),
@@ -1075,10 +1116,7 @@ fn render_deep_scan_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
     // Source / Drive list with SSD TRIM / Locked Encryption / System Volume warnings
     let mut drive_lines = Vec::new();
     let cat_lbl = if state.recovery_categories == ScanCategories::all() {
-        match state.language {
-            Language::En => "All Types",
-            Language::Vi => "Mọi loại",
-        }
+        tr_pick(state.language, "All Types", "Mọi loại")
     } else if state.recovery_categories.contains(MediaCategory::Image) {
         "Images"
     } else if state.recovery_categories.contains(MediaCategory::Video) {
@@ -1090,11 +1128,9 @@ fn render_deep_scan_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
     } else {
         "Archives"
     };
-    let policy_lbl = match (state.recovery_conflict_policy, state.language) {
-        (ConflictPolicy::Rename, Language::En) => "Rename",
-        (ConflictPolicy::Rename, Language::Vi) => "Đổi tên",
-        (ConflictPolicy::Skip, Language::En) => "Skip",
-        (ConflictPolicy::Skip, Language::Vi) => "Bỏ qua",
+    let policy_lbl = match state.recovery_conflict_policy {
+        ConflictPolicy::Rename => tr_pick(state.language, "Rename", "Đổi tên"),
+        ConflictPolicy::Skip => tr_pick(state.language, "Skip", "Bỏ qua"),
     };
     let mut header_spans = vec![
         Span::styled(
@@ -1132,11 +1168,25 @@ fn render_deep_scan_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
         ));
     }
     drive_lines.push(Line::from(header_spans));
+    let header_rows = wrapped_line_count(&drive_lines, chunks[0].width).max(1);
+    let visible_drive_rows = (chunks[0].height as usize)
+        .saturating_sub(header_rows)
+        .clamp(1, 4);
     if state.recovery_drives.is_empty() {
         drive_lines.push(Line::from(Span::styled("—", palette.muted_style())));
     } else {
-        for (idx, drv) in state.recovery_drives.iter().enumerate().take(4) {
-            let active = idx == state.recovery_drive_selected;
+        let selected_drv = state
+            .recovery_drive_selected
+            .min(state.recovery_drives.len().saturating_sub(1));
+        let (drv_start, drv_end) = compute_viewport_window(
+            Some(selected_drv),
+            0,
+            visible_drive_rows,
+            state.recovery_drives.len(),
+        );
+        for (rel, drv) in state.recovery_drives[drv_start..drv_end].iter().enumerate() {
+            let idx = drv_start + rel;
+            let active = idx == selected_drv;
             let mut warn_tags = Vec::new();
             if drv.is_ssd == Some(true) {
                 warn_tags.push("[SSD TRIM]");
@@ -1239,7 +1289,24 @@ fn render_deep_scan_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
         return;
     }
 
-    let rows: Vec<Row<'_>> = filtered
+    let total_rows = filtered.len();
+    let selected = state
+        .recovery_candidate_selected
+        .min(total_rows.saturating_sub(1));
+    let body_area = Rect::new(
+        chunks[2].x,
+        chunks[2].y.saturating_add(1),
+        chunks[2].width,
+        chunks[2].height.saturating_sub(1),
+    );
+    let (start, end) = compute_viewport_window(
+        Some(selected),
+        state.recovery_table_state.offset(),
+        body_area.height as usize,
+        total_rows,
+    );
+
+    let rows: Vec<Row<'_>> = filtered[start..end]
         .iter()
         .map(|cand| {
             let checked = state.recovery_selected_candidate_ids.contains(&cand.id);
@@ -1265,18 +1332,17 @@ fn render_deep_scan_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
             ])
         })
         .collect();
-
-    let selected = state
-        .recovery_candidate_selected
-        .min(rows.len().saturating_sub(1));
+    let materialized_count = rows.len();
+    drop(filtered);
     state.recovery_candidate_selected = selected;
-    state.recovery_table_state.select(Some(selected));
-    state.list_body_area = chunks[2];
+    state.list_body_area = body_area;
 
-    let (col_name, col_type, col_size, col_score) = match state.language {
-        Language::En => ("Name", "Type", "Size", "Score"),
-        Language::Vi => ("Tên", "Loại", "Kích thước", "Độ tin cậy"),
-    };
+    let (col_name, col_type, col_size, col_score) = (
+        tr_pick(state.language, "Name", "Tên"),
+        tr_pick(state.language, "Type", "Loại"),
+        tr_pick(state.language, "Size", "Kích thước"),
+        tr_pick(state.language, "Score", "Độ tin cậy"),
+    );
     let header = Row::new(vec!["", col_name, col_type, col_size, col_score]).style(
         Style::default()
             .fg(palette.accent)
@@ -1294,7 +1360,15 @@ fn render_deep_scan_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
     )
     .header(header)
     .row_highlight_style(palette.highlight_style());
-    frame.render_stateful_widget(table, chunks[2], &mut state.recovery_table_state);
+    render_windowed_table(
+        frame,
+        chunks[2],
+        table,
+        materialized_count,
+        start,
+        Some(selected),
+        &mut state.recovery_table_state,
+    );
 }
 
 fn render_deep_scan_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -1381,20 +1455,12 @@ fn render_deep_scan_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut App
 
     append_safe_dest_guard_lines(&mut lines, state, &palette);
 
-    let (lbl_cand, lbl_rec, lbl_dest, lbl_unsupp) = match state.language {
-        Language::En => (
-            "Candidate #",
-            "Recoverability: ",
-            "Export Dest: ",
-            "Unsupported",
-        ),
-        Language::Vi => (
-            "Ứng viên #",
-            "Khả năng phục hồi: ",
-            "Đích xuất tệp: ",
-            "Không hỗ trợ",
-        ),
-    };
+    let (lbl_cand, lbl_rec, lbl_dest, lbl_unsupp) = (
+        tr_pick(state.language, "Candidate #", "Ứng viên #"),
+        tr_pick(state.language, "Recoverability: ", "Khả năng phục hồi: "),
+        tr_pick(state.language, "Export Dest: ", "Đích xuất tệp: "),
+        tr_pick(state.language, "Unsupported", "Không hỗ trợ"),
+    );
     let filtered = state.filtered_recovery_candidates();
     if let Some(cand) = filtered.get(
         state
@@ -1433,29 +1499,23 @@ fn render_deep_scan_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut App
             match preview.kind {
                 PreviewKind::ImageThumbnailPng => {
                     lines.push(Line::from(Span::styled(
-                        match state.language {
-                            Language::En => format!(
-                                "PNG Thumbnail: {}x{} ({} bytes)",
-                                preview.width.unwrap_or(0),
-                                preview.height.unwrap_or(0),
-                                preview.data.len()
-                            ),
-                            Language::Vi => format!(
-                                "Ảnh thu nhỏ PNG: {}x{} ({} byte)",
-                                preview.width.unwrap_or(0),
-                                preview.height.unwrap_or(0),
-                                preview.data.len()
-                            ),
-                        },
+                        format!(
+                            "{}: {}x{} ({} {})",
+                            tr_pick(state.language, "PNG Thumbnail", "Ảnh thu nhỏ PNG"),
+                            preview.width.unwrap_or(0),
+                            preview.height.unwrap_or(0),
+                            preview.data.len(),
+                            tr_pick(state.language, "bytes", "byte"),
+                        ),
                         Style::default().fg(palette.info),
                     )));
                 }
                 PreviewKind::TextSnippet | PreviewKind::HexDump => {
-                    let kind_lbl = match (preview.kind, state.language) {
-                        (PreviewKind::HexDump, Language::En) => "Hex Preview:",
-                        (PreviewKind::HexDump, Language::Vi) => "Xem trước Hex:",
-                        (_, Language::En) => "Text Preview:",
-                        (_, Language::Vi) => "Xem trước văn bản:",
+                    let kind_lbl = match preview.kind {
+                        PreviewKind::HexDump => {
+                            tr_pick(state.language, "Hex Preview:", "Xem trước Hex:")
+                        }
+                        _ => tr_pick(state.language, "Text Preview:", "Xem trước văn bản:"),
                     };
                     lines.push(Line::from(Span::styled(
                         kind_lbl,
@@ -1488,6 +1548,7 @@ fn render_deep_scan_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut App
     }
 
     append_mp4_repair_lines(&mut lines, state, &palette);
+    append_stage_abc_forensics_lines(&mut lines, state, &palette);
 
     let max_scroll =
         render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
@@ -1556,12 +1617,19 @@ fn render_sessions_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
         return;
     }
 
-    let items_unit = match state.language {
-        Language::En => "items",
-        Language::Vi => "mục",
-    };
-    let items: Vec<ListItem<'_>> = state
-        .recovery_sessions
+    let items_unit = tr_pick(state.language, "items", "mục");
+    let sess_len = state.recovery_sessions.len();
+    let selected = state
+        .recovery_session_selected
+        .min(sess_len.saturating_sub(1));
+    state.recovery_session_selected = selected;
+    let (start, end) = compute_viewport_window(
+        Some(selected),
+        state.recovery_list_state.offset(),
+        inner.height as usize,
+        sess_len,
+    );
+    let items: Vec<ListItem<'_>> = state.recovery_sessions[start..end]
         .iter()
         .map(|s| {
             ListItem::new(Line::from(vec![
@@ -1578,16 +1646,17 @@ fn render_sessions_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
             ]))
         })
         .collect();
-    let selected = state
-        .recovery_session_selected
-        .min(items.len().saturating_sub(1));
-    state.recovery_session_selected = selected;
-    state.recovery_list_state.select(Some(selected));
     state.list_body_area = inner;
-    let list = List::new(items)
-        .highlight_style(palette.highlight_style())
-        .highlight_symbol("▶ ");
-    frame.render_stateful_widget(list, inner, &mut state.recovery_list_state);
+    render_windowed_list(
+        frame,
+        inner,
+        items,
+        start,
+        Some(selected),
+        &mut state.recovery_list_state,
+        palette.highlight_style(),
+        "▶ ",
+    );
 }
 
 fn render_imaging_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -1620,25 +1689,19 @@ fn render_imaging_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppSt
             tr(state.language, "recovery.status.imaging"),
             Style::default().fg(palette.info),
         )));
-        lines.push(Line::from(match state.language {
-            Language::En => format!(
-                "Progress: {} / {} (unreadable: {})",
-                format_bytes(prog.bytes_done),
-                format_bytes(prog.total_bytes),
-                format_bytes(prog.bytes_unreadable)
-            ),
-            Language::Vi => format!(
-                "Tiến độ: {} / {} (không đọc được: {})",
-                format_bytes(prog.bytes_done),
-                format_bytes(prog.total_bytes),
-                format_bytes(prog.bytes_unreadable)
-            ),
-        }));
+        lines.push(Line::from(format!(
+            "{}: {} / {} ({}: {})",
+            tr_pick(state.language, "Progress", "Tiến độ"),
+            format_bytes(prog.bytes_done),
+            format_bytes(prog.total_bytes),
+            tr_pick(state.language, "unreadable", "không đọc được"),
+            format_bytes(prog.bytes_unreadable)
+        )));
     } else if let Some(summary) = &state.recovery_image_summary {
-        let (lbl_img, lbl_written) = match state.language {
-            Language::En => ("Image", "Written"),
-            Language::Vi => ("Ảnh đĩa", "Đã ghi"),
-        };
+        let (lbl_img, lbl_written) = (
+            tr_pick(state.language, "Image", "Ảnh đĩa"),
+            tr_pick(state.language, "Written", "Đã ghi"),
+        );
         lines.push(Line::from(format!(
             "{lbl_img}: {} -> {}",
             summary.source_path.display(),
@@ -1666,10 +1729,10 @@ fn render_imaging_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppSt
 
     if let Some(insp) = &state.recovery_inspection {
         lines.push(Line::from(""));
-        let (lbl_enc, lbl_layout) = match state.language {
-            Language::En => ("Encryption", "Layout"),
-            Language::Vi => ("Mã hóa", "Cấu trúc"),
-        };
+        let (lbl_enc, lbl_layout) = (
+            tr_pick(state.language, "Encryption", "Mã hóa"),
+            tr_pick(state.language, "Layout", "Cấu trúc"),
+        );
         lines.push(Line::from(format!(
             "{lbl_enc}: {} · {lbl_layout}: {}",
             format_encryption_label(insp.drive.encryption, state.language),
@@ -1766,6 +1829,7 @@ fn render_imaging_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppSt
     }
 
     append_mp4_repair_lines(&mut lines, state, &palette);
+    append_acr_stitch_lines(&mut lines, state, &palette);
 
     let max_scroll =
         render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
@@ -1821,15 +1885,15 @@ fn ddrescue_phase_strip(
 
 fn heatmap_bin_char_and_color(bin: &HeatmapBin, palette: &ThemePalette) -> (char, Color) {
     if bin.bad_bytes > 0 {
-        ('-', Color::Red)
+        ('-', palette.danger)
     } else if bin.non_scraped_bytes > 0 {
-        ('/', Color::Cyan)
+        ('/', palette.info)
     } else if bin.non_trimmed_bytes > 0 {
-        ('*', Color::Yellow)
+        ('*', palette.warning)
     } else if bin.untried_bytes > 0 {
         ('?', palette.fg_muted)
     } else {
-        ('+', Color::Green)
+        ('+', palette.success)
     }
 }
 
@@ -1883,6 +1947,23 @@ fn append_ddrescue_lines(
         palette.title_style(),
     )));
     if let Some(prog) = &state.ddrescue_progress {
+        if prog.thermal_paused {
+            let temp = prog
+                .temperature_c
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| "—".to_string());
+            lines.push(Line::from(Span::styled(
+                tr_fmt(lang, "ddrescue.thermal_paused_banner", &[("temp", &temp)]),
+                Style::default()
+                    .fg(palette.danger)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        } else if let Some(temp) = prog.temperature_c {
+            lines.push(Line::from(Span::styled(
+                format!("{}: {temp}°C", tr(lang, "ddrescue.thermal_pause_label")),
+                palette.muted_style(),
+            )));
+        }
         lines.push(ddrescue_phase_strip(Some(prog.phase), &[], lang, palette));
         lines.push(Line::from(format!(
             "+Rescued: {} / {}  ·  -Bad: {}  ·  *Trim: {}  ·  /Scrape: {}  ·  ?Untried: {}",
@@ -1928,10 +2009,10 @@ fn append_ddrescue_lines(
             palette,
         )));
         lines.push(Line::from(vec![
-            Span::styled("+ good ", Style::default().fg(Color::Green)),
-            Span::styled("- bad ", Style::default().fg(Color::Red)),
-            Span::styled("* trim ", Style::default().fg(Color::Yellow)),
-            Span::styled("/ scrape ", Style::default().fg(Color::Cyan)),
+            Span::styled("+ good ", Style::default().fg(palette.success)),
+            Span::styled("- bad ", Style::default().fg(palette.danger)),
+            Span::styled("* trim ", Style::default().fg(palette.warning)),
+            Span::styled("/ scrape ", Style::default().fg(palette.info)),
             Span::styled("? untried", palette.muted_style()),
         ]));
     } else {
@@ -1943,6 +2024,51 @@ fn append_ddrescue_lines(
                 state.ddrescue_max_retries
             ),
             palette.muted_style(),
+        )));
+    }
+    let dom_badge = if state.ddrescue_use_domain_map {
+        "ON"
+    } else {
+        "OFF"
+    };
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!(
+                "[U] {} [{dom_badge}]",
+                tr(lang, "ddrescue.domain_map_toggle")
+            ),
+            Style::default().fg(palette.info),
+        ),
+        Span::raw(" · "),
+        Span::styled(
+            format!("[X] {}", tr(lang, "ddrescue.fill_mode_btn")),
+            Style::default().fg(palette.accent_secondary),
+        ),
+    ]));
+    if let Some((path, range_count, domain_bytes, total_bytes)) = &state.ddrescue_domain_map_summary
+    {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  {}: {} ({range_count} ranges · {} / {})",
+                tr(lang, "ddrescue.domain_map_path"),
+                path.display(),
+                format_bytes(*domain_bytes),
+                format_bytes(*total_bytes),
+            ),
+            palette.muted_style(),
+        )));
+    }
+    if let Some(fill) = &state.ddrescue_last_fill_report {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  {}",
+                tr_fmt(
+                    lang,
+                    "ddrescue.fill_mode_done",
+                    &[("sectors", &fill.bad_ranges_filled.to_string())],
+                )
+            ),
+            Style::default().fg(palette.success),
         )));
     }
 }
@@ -1966,25 +2092,28 @@ fn render_lost_partitions(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
     }
 }
 
-fn format_partition_source(src: PartitionDiscoverySource, lang: Language) -> &'static str {
-    match (src, lang) {
-        (PartitionDiscoverySource::PrimaryGpt, Language::En) => "Primary GPT",
-        (PartitionDiscoverySource::PrimaryGpt, Language::Vi) => "GPT chính",
-        (PartitionDiscoverySource::BackupGpt, _) => "Backup GPT",
-        (PartitionDiscoverySource::Mbr, _) => "MBR",
-        (PartitionDiscoverySource::FilesystemSignatureScan, Language::En) => "FS Signature",
-        (PartitionDiscoverySource::FilesystemSignatureScan, Language::Vi) => "Chữ ký FS",
+fn format_partition_source(
+    src: PartitionDiscoverySource,
+    lang: broomie_core::Language,
+) -> &'static str {
+    match src {
+        PartitionDiscoverySource::PrimaryGpt => tr_pick(lang, "Primary GPT", "GPT chính"),
+        PartitionDiscoverySource::BackupGpt => "Backup GPT",
+        PartitionDiscoverySource::Mbr => "MBR",
+        PartitionDiscoverySource::FilesystemSignatureScan => {
+            tr_pick(lang, "FS Signature", "Chữ ký FS")
+        }
     }
 }
 
-fn format_partition_confidence(conf: PartitionConfidence, lang: Language) -> &'static str {
-    match (conf, lang) {
-        (PartitionConfidence::High, Language::En) => "High",
-        (PartitionConfidence::High, Language::Vi) => "Cao",
-        (PartitionConfidence::Medium, Language::En) => "Med",
-        (PartitionConfidence::Medium, Language::Vi) => "TB",
-        (PartitionConfidence::Low, Language::En) => "Low",
-        (PartitionConfidence::Low, Language::Vi) => "Thấp",
+fn format_partition_confidence(
+    conf: PartitionConfidence,
+    lang: broomie_core::Language,
+) -> &'static str {
+    match conf {
+        PartitionConfidence::High => tr_pick(lang, "High", "Cao"),
+        PartitionConfidence::Medium => tr_pick(lang, "Med", "TB"),
+        PartitionConfidence::Low => tr_pick(lang, "Low", "Thấp"),
     }
 }
 
@@ -2075,7 +2204,22 @@ fn render_partitions_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSt
         return;
     }
 
-    let rows: Vec<Row<'_>> = filtered
+    let row_len = filtered.len();
+    let selected = state.lost_partition_selected.min(row_len.saturating_sub(1));
+    let body_area = Rect::new(
+        chunks[2].x,
+        chunks[2].y.saturating_add(1),
+        chunks[2].width,
+        chunks[2].height.saturating_sub(1),
+    );
+    let (start, end) = compute_viewport_window(
+        Some(selected),
+        state.recovery_partitions_table_state.offset(),
+        body_area.height as usize,
+        row_len,
+    );
+
+    let rows: Vec<Row<'_>> = filtered[start..end]
         .iter()
         .map(|part| {
             let (status_lbl, status_color) = match part.status {
@@ -2108,23 +2252,18 @@ fn render_partitions_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSt
             ])
         })
         .collect();
-    let row_len = rows.len();
+    let materialized_count = rows.len();
     drop(filtered);
-
-    let selected = state.lost_partition_selected.min(row_len.saturating_sub(1));
     state.lost_partition_selected = selected;
-    state.recovery_partitions_table_state.select(Some(selected));
-    state.list_body_area = Rect::new(
-        chunks[2].x,
-        chunks[2].y.saturating_add(1),
-        chunks[2].width,
-        chunks[2].height.saturating_sub(1),
-    );
+    state.list_body_area = body_area;
 
-    let (col_off, col_sz, col_lbl, col_status, col_conf) = match lang {
-        Language::En => ("Offset", "Size", "Label", "Status", "Conf"),
-        Language::Vi => ("Vị trí", "Cỡ", "Nhãn", "Trạng thái", "Tin cậy"),
-    };
+    let (col_off, col_sz, col_lbl, col_status, col_conf) = (
+        tr_pick(lang, "Offset", "Vị trí"),
+        tr_pick(lang, "Size", "Cỡ"),
+        tr_pick(lang, "Label", "Nhãn"),
+        tr_pick(lang, "Status", "Trạng thái"),
+        tr_pick(lang, "Conf", "Tin cậy"),
+    );
     let table = Table::new(
         rows,
         [
@@ -2145,7 +2284,15 @@ fn render_partitions_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSt
     )
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");
-    frame.render_stateful_widget(table, chunks[2], &mut state.recovery_partitions_table_state);
+    render_windowed_table(
+        frame,
+        chunks[2],
+        table,
+        materialized_count,
+        start,
+        Some(selected),
+        &mut state.recovery_partitions_table_state,
+    );
 }
 
 fn render_partitions_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -2189,30 +2336,17 @@ fn render_partitions_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut Ap
             lbl_off,
             lbl_disc,
             lbl_label,
-        ) = match lang {
-            Language::En => (
-                "Source",
-                "Scheme",
-                "Valid",
-                "None/Invalid",
-                "Sector",
-                "Partition",
-                "Offset",
-                "Discovery",
-                "Label",
-            ),
-            Language::Vi => (
-                "Nguồn",
-                "Cấu trúc",
-                "Hợp lệ",
-                "Không có/Lỗi",
-                "Sector",
-                "Phân vùng",
-                "Vị trí",
-                "Phát hiện",
-                "Nhãn",
-            ),
-        };
+        ) = (
+            tr_pick(lang, "Source", "Nguồn"),
+            tr_pick(lang, "Scheme", "Cấu trúc"),
+            tr_pick(lang, "Valid", "Hợp lệ"),
+            tr_pick(lang, "None/Invalid", "Không có/Lỗi"),
+            "Sector",
+            tr_pick(lang, "Partition", "Phân vùng"),
+            tr_pick(lang, "Offset", "Vị trí"),
+            tr_pick(lang, "Discovery", "Phát hiện"),
+            tr_pick(lang, "Label", "Nhãn"),
+        );
         lines.push(Line::from(format!(
             "{lbl_src}: {} ({})",
             report.source_path.display(),
@@ -2276,6 +2410,9 @@ fn render_partitions_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut Ap
         )));
     }
 
+    append_virtual_raid_lines(&mut lines, state, &palette);
+    append_encrypted_unlock_lines(&mut lines, state, &palette);
+
     let max_scroll =
         render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
     if focused {
@@ -2289,6 +2426,11 @@ fn append_mp4_repair_lines(
     palette: &ThemePalette,
 ) {
     let lang = state.language;
+    let strategy_lbl = match state.mp4_mdat_strategy {
+        MdatStrategy::StrictSequential => tr(lang, "untrunc.strategy_strict"),
+        MdatStrategy::InterleavedAvScan => tr(lang, "untrunc.strategy_interleaved"),
+        MdatStrategy::MdatHeaderlessRecovery => tr(lang, "untrunc.strategy_headerless"),
+    };
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
         Span::styled(
@@ -2299,8 +2441,10 @@ fn append_mp4_repair_lines(
         ),
         Span::styled(
             format!(
-                "[M] {} · [G] Custom · [N] {}",
+                "[M] {} · [\\] {} · [W] {}: {strategy_lbl} · [N] {}",
                 tr(lang, "recovery.mp4_repair.run"),
+                tr(lang, "untrunc.repair_btn"),
+                tr(lang, "untrunc.strategy_label"),
                 if state.mp4_repair_dry_run {
                     "DRY-RUN"
                 } else {
@@ -2321,9 +2465,22 @@ fn append_mp4_repair_lines(
             tr(lang, "recovery.mp4_repair.reference"),
             rep.reference_path.display()
         )));
+        let streams = tr_fmt(
+            lang,
+            "untrunc.streams_summary",
+            &[
+                ("video", &rep.reconstructed_video_samples.to_string()),
+                ("audio", &rep.reconstructed_audio_samples.to_string()),
+            ],
+        );
+        let drift = tr_fmt(
+            lang,
+            "untrunc.drift_compensated",
+            &[("ms", &rep.drift_compensated_ms.to_string())],
+        );
         lines.push(Line::from(Span::styled(
             format!(
-                "  -> {} ({} tracks, {}v/{}a, {:.1}s, {})",
+                "  -> {} ({} tracks, {}v/{}a, {:.1}s, {}, {streams}, {drift})",
                 rep.output_path.display(),
                 rep.reference_tracks,
                 rep.reconstructed_video_samples,
@@ -2339,6 +2496,374 @@ fn append_mp4_repair_lines(
                 palette.muted_style(),
             )));
         }
+    }
+}
+
+fn append_snapper_lines(lines: &mut Vec<Line<'static>>, state: &AppState, palette: &ThemePalette) {
+    let lang = state.language;
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!(
+            "{} [n: {} / X: {}]",
+            tr(lang, "snapper.title"),
+            tr(lang, "snapper.diff_btn"),
+            tr(lang, "snapper.rollback_btn")
+        ),
+        palette.title_style(),
+    )));
+    lines.push(Line::from(format!(
+        "  {}: {} · {}: {} · {}: {}",
+        tr(lang, "snapper.config_label"),
+        state.snapper_config_name,
+        tr(lang, "snapper.pre_id_label"),
+        state.snapper_pre_id,
+        tr(lang, "snapper.post_id_label"),
+        state.snapper_post_id
+    )));
+    if let Some(diff) = &state.snapper_diff {
+        lines.push(Line::from(format!(
+            "  {} · {} · {}",
+            tr_fmt(
+                lang,
+                "snapper.created",
+                &[("count", &diff.created_count.to_string())]
+            ),
+            tr_fmt(
+                lang,
+                "snapper.deleted",
+                &[("count", &diff.deleted_count.to_string())]
+            ),
+            tr_fmt(
+                lang,
+                "snapper.modified",
+                &[("count", &diff.modified_count.to_string())]
+            ),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            format!("  {}", tr(lang, "snapper.empty")),
+            palette.muted_style(),
+        )));
+    }
+    if let Some(res) = &state.snapper_rollback_result {
+        let msg = if res.dry_run {
+            tr_fmt(
+                lang,
+                "snapper.dry_run_preview",
+                &[("cmd", &res.command_preview)],
+            )
+        } else {
+            res.detail.clone()
+        };
+        lines.push(Line::from(Span::styled(
+            format!("  {msg}"),
+            Style::default().fg(palette.info),
+        )));
+    }
+}
+
+fn append_encrypted_unlock_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    let lang = state.language;
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("{} ", tr(lang, "unlock.title")),
+            palette.title_style(),
+        ),
+        Span::styled(
+            format!(" {} ", tr(lang, "unlock.in_ram_badge")),
+            palette.pill_secondary_style(),
+        ),
+    ]));
+    lines.push(Line::from(Span::styled(
+        format!(
+            "  [z] {} · [Z] {} ({})",
+            tr(lang, "unlock.unlock_btn"),
+            tr(lang, "unlock.close_btn"),
+            tr(lang, "unlock.zero_disk_note")
+        ),
+        palette.muted_style(),
+    )));
+    if let (Some(session_id), Some(info)) = (
+        &state.unlocked_volume_session_id,
+        &state.unlocked_volume_info,
+    ) {
+        let kind_lbl = match info.container_kind {
+            EncryptedContainerKind::Luks2 => tr(lang, "unlock.luks2"),
+            EncryptedContainerKind::BitLocker => tr(lang, "unlock.bitlocker"),
+            EncryptedContainerKind::FileVault => tr(lang, "unlock.filevault"),
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  {} ({} / {}-bit)",
+                tr_fmt(
+                    lang,
+                    "unlock.unlocked_status",
+                    &[("kind", kind_lbl), ("id", session_id)],
+                ),
+                info.cipher,
+                info.key_bits
+            ),
+            Style::default().fg(palette.success),
+        )));
+    }
+}
+
+fn append_acr_stitch_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    let lang = state.language;
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!(
+            "{} [A: {}]",
+            tr(lang, "acr.title"),
+            tr(lang, "acr.stitch_btn")
+        ),
+        palette.title_style(),
+    )));
+    if let Some(rep) = &state.acr_stitch_report {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  {}",
+                tr_fmt(
+                    lang,
+                    "acr.gops_stitched",
+                    &[
+                        ("gops", &rep.gop_clusters_linked.to_string()),
+                        ("streams", &rep.output_files.len().to_string()),
+                    ],
+                )
+            ),
+            Style::default().fg(palette.success),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            format!("  {}", tr(lang, "acr.empty")),
+            palette.muted_style(),
+        )));
+    }
+}
+
+fn append_virtual_raid_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    let lang = state.language;
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!(
+            "{} [V: {}]",
+            tr(lang, "raid.title"),
+            tr(lang, "raid.scan_btn")
+        ),
+        palette.title_style(),
+    )));
+    if let Some(insp) = &state.virtual_raid_inspection {
+        lines.push(Line::from(format!(
+            "  {}: {:?} · {}: {}/{} ({})",
+            tr(lang, "raid.level"),
+            insp.level,
+            tr(lang, "raid.members"),
+            insp.present_members,
+            insp.total_members,
+            format_bytes(insp.logical_size_bytes),
+        )));
+        if insp.degraded {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  {}",
+                    tr_fmt(
+                        lang,
+                        "raid.degraded_badge",
+                        &[("missing", &insp.missing_member_slots.len().to_string())],
+                    )
+                ),
+                Style::default().fg(palette.warning),
+            )));
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            format!("  {}", tr(lang, "raid.empty")),
+            palette.muted_style(),
+        )));
+    }
+}
+
+fn append_stage_abc_forensics_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    let lang = state.language;
+    if !state.ddrescue_bad_sector_impact.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("[X] {}", tr(lang, "ddrescue.corruption_impact_btn")),
+            palette.title_style(),
+        )));
+        for entry in state.ddrescue_bad_sector_impact.iter().take(4) {
+            lines.push(Line::from(format!(
+                "  {} — {}",
+                entry.label,
+                tr_fmt(
+                    lang,
+                    "ddrescue.corruption_pct",
+                    &[
+                        ("pct", &format!("{:.1}", entry.corrupted_percent)),
+                        ("bytes", &format_bytes(entry.corrupted_bytes)),
+                    ],
+                )
+            )));
+        }
+    }
+    append_encrypted_unlock_lines(lines, state, palette);
+
+    if let Some((dev, _prev, new_grade, _reasons)) = state.smart_transition_alerts.last() {
+        let grade_lbl = match new_grade {
+            broomie_core::monitor::SmartHealthGrade::Healthy => tr(lang, "smart.healthy"),
+            broomie_core::monitor::SmartHealthGrade::Warning => tr(lang, "smart.warning"),
+            broomie_core::monitor::SmartHealthGrade::Failing => tr(lang, "smart.failing"),
+            broomie_core::monitor::SmartHealthGrade::Unknown => tr(lang, "monitor.smart_unknown"),
+        };
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            tr_fmt(
+                lang,
+                "evac.alert_banner",
+                &[("device", dev), ("grade", grade_lbl)],
+            ),
+            Style::default()
+                .fg(palette.danger)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!(
+            "{} [J: {} / Y: {}]",
+            tr(lang, "evac.wizard_title"),
+            tr(lang, "evac.scan_btn"),
+            tr(lang, "evac.run_btn")
+        ),
+        palette.title_style(),
+    )));
+    if let Some(plan) = &state.evacuation_plan {
+        lines.push(Line::from(format!(
+            "  {} -> {} ({}, {} items)",
+            plan.device_id,
+            plan.dest_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "—".to_string()),
+            format_bytes(plan.total_bytes),
+            plan.items.len()
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            format!("  {}", tr(lang, "evac.empty")),
+            palette.muted_style(),
+        )));
+    }
+    if let Some(summary) = &state.evacuation_summary {
+        let dest_s = summary.dest_dir.display().to_string();
+        let bytes_s = format_bytes(summary.bytes_copied);
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  {}",
+                tr_fmt(
+                    lang,
+                    "evac.done",
+                    &[
+                        ("count", &summary.files_copied.to_string()),
+                        ("bytes", &bytes_s),
+                        ("dest", &dest_s),
+                    ],
+                )
+            ),
+            Style::default().fg(palette.success),
+        )));
+    }
+
+    lines.push(Line::from(""));
+    let nsrl_state = if state.nsrl_skip_known_good {
+        "ON"
+    } else {
+        "OFF"
+    };
+    let nsrl_skipped = state
+        .nsrl_filter_report
+        .as_ref()
+        .map(|r| {
+            format!(
+                " ({})",
+                tr_fmt(
+                    lang,
+                    "nsrl.skipped_count",
+                    &[("count", &r.skipped_known_good.to_string())],
+                )
+            )
+        })
+        .unwrap_or_default();
+    lines.push(Line::from(format!(
+        "[b] {}: {nsrl_state}{nsrl_skipped} · [n] {} ({})",
+        tr(lang, "nsrl.skip_toggle"),
+        tr(lang, "carver_rules.reload_btn"),
+        tr_fmt(
+            lang,
+            "carver_rules.custom_rule_count",
+            &[("count", &state.external_carving_rules_count.to_string())],
+        )
+    )));
+
+    lines.push(Line::from(Span::styled(
+        format!("[B] {}", tr(lang, "forensics.macb_title")),
+        palette.title_style(),
+    )));
+    if let Some((macb, _csv)) = &state.macb_timeline {
+        lines.push(Line::from(format!(
+            "  {}",
+            tr_fmt(
+                lang,
+                "forensics.macb_cluster",
+                &[("count", &macb.total_events.to_string())],
+            )
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            format!("  {}", tr(lang, "forensics.macb_empty")),
+            palette.muted_style(),
+        )));
+    }
+
+    lines.push(Line::from(Span::styled(
+        format!("[Q] {}", tr(lang, "forensics.keyword_title")),
+        palette.title_style(),
+    )));
+    if let Some(kw) = &state.keyword_search_report {
+        lines.push(Line::from(format!(
+            "  {}",
+            tr_fmt(
+                lang,
+                "forensics.keyword_hits",
+                &[
+                    ("count", &kw.hits.len().to_string()),
+                    ("bytes", &format_bytes(kw.bytes_searched)),
+                ],
+            )
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            format!("  {}", tr(lang, "forensics.keyword_empty")),
+            palette.muted_style(),
+        )));
     }
 }
 
@@ -2408,20 +2933,13 @@ fn render_vault_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
             palette.muted_style(),
         )),
         Line::from(Span::styled(
-            match lang {
-                Language::En => format!(
-                    "[Enter/c] {} · [x] {} · [p] {} · [o] Dest",
-                    tr(lang, "vault.restore"),
-                    tr(lang, "vault.prune_expired"),
-                    tr(lang, "vault.protect_file"),
-                ),
-                Language::Vi => format!(
-                    "[Enter/c] {} · [x] {} · [p] {} · [o] Đích khôi phục",
-                    tr(lang, "vault.restore"),
-                    tr(lang, "vault.prune_expired"),
-                    tr(lang, "vault.protect_file"),
-                ),
-            },
+            format!(
+                "[Enter/c] {} · [x] {} · [p] {} · [o] {}",
+                tr(lang, "vault.restore"),
+                tr(lang, "vault.prune_expired"),
+                tr(lang, "vault.protect_file"),
+                tr_pick(lang, "Dest", "Đích khôi phục"),
+            ),
             Style::default().fg(palette.info),
         )),
     ];
@@ -2458,7 +2976,14 @@ fn render_vault_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
         return;
     }
 
-    let items: Vec<ListItem<'_>> = filtered
+    let sel = state.vault_selected.min(filtered.len().saturating_sub(1));
+    let (start, end) = compute_viewport_window(
+        Some(sel),
+        state.recovery_vault_list_state.offset(),
+        chunks[2].height as usize,
+        filtered.len(),
+    );
+    let items: Vec<ListItem<'_>> = filtered[start..end]
         .iter()
         .map(|entry| {
             let (badge_lbl, badge_style) = if entry.used_cow_clone {
@@ -2484,15 +3009,20 @@ fn render_vault_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
             ]))
         })
         .collect();
+    drop(filtered);
 
-    let sel = state.vault_selected.min(items.len().saturating_sub(1));
     state.vault_selected = sel;
-    state.recovery_vault_list_state.select(Some(sel));
     state.list_body_area = chunks[2];
-    let list = List::new(items)
-        .highlight_style(palette.highlight_style())
-        .highlight_symbol("▶ ");
-    frame.render_stateful_widget(list, chunks[2], &mut state.recovery_vault_list_state);
+    render_windowed_list(
+        frame,
+        chunks[2],
+        items,
+        start,
+        Some(sel),
+        &mut state.recovery_vault_list_state,
+        palette.highlight_style(),
+        "▶ ",
+    );
 }
 
 fn render_vault_inspector(
@@ -2550,24 +3080,14 @@ fn render_vault_inspector(
             Span::raw(" "),
             Span::styled(entry.id.clone(), palette.title_style()),
         ]));
-        let (lbl_orig, lbl_vault, lbl_root, lbl_sz, lbl_created, lbl_exp) = match lang {
-            Language::En => (
-                "Original",
-                "Vault",
-                "Watched Root",
-                "Size",
-                "Created",
-                "Expires",
-            ),
-            Language::Vi => (
-                "Đường dẫn gốc",
-                "Kho bảo vệ",
-                "Thư mục theo dõi",
-                "Kích thước",
-                "Ngày tạo",
-                "Hết hạn",
-            ),
-        };
+        let (lbl_orig, lbl_vault, lbl_root, lbl_sz, lbl_created, lbl_exp) = (
+            tr_pick(lang, "Original", "Đường dẫn gốc"),
+            tr_pick(lang, "Vault", "Kho bảo vệ"),
+            tr_pick(lang, "Watched Root", "Thư mục theo dõi"),
+            tr_pick(lang, "Size", "Kích thước"),
+            tr_pick(lang, "Created", "Ngày tạo"),
+            tr_pick(lang, "Expires", "Hết hạn"),
+        );
         lines.push(Line::from(format!("{lbl_orig}: {}", entry.original_path)));
         lines.push(Line::from(format!("{lbl_vault}: {}", entry.vault_path)));
         lines.push(Line::from(format!("{lbl_root}: {}", entry.watched_root)));
@@ -2586,20 +3106,14 @@ fn render_vault_inspector(
         )));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            match lang {
-                Language::En => format!(
-                    "[Enter/c] {} · [x] {} · [p] Protect · [o] Dest ({})",
-                    tr(lang, "vault.restore"),
-                    tr(lang, "vault.prune_expired"),
-                    state.recovery_restore_dest.display()
-                ),
-                Language::Vi => format!(
-                    "[Enter/c] {} · [x] {} · [p] Bảo vệ · [o] Đích ({})",
-                    tr(lang, "vault.restore"),
-                    tr(lang, "vault.prune_expired"),
-                    state.recovery_restore_dest.display()
-                ),
-            },
+            format!(
+                "[Enter/c] {} · [x] {} · [p] {} · [o] {} ({})",
+                tr(lang, "vault.restore"),
+                tr(lang, "vault.prune_expired"),
+                tr_pick(lang, "Protect", "Bảo vệ"),
+                tr_pick(lang, "Dest", "Đích"),
+                state.recovery_restore_dest.display()
+            ),
             Style::default().fg(palette.info),
         )));
     } else {
@@ -2636,10 +3150,7 @@ fn render_vault_inspector(
         )));
     }
     if let Some(prune) = &state.last_vault_prune {
-        let removed_lbl = match lang {
-            Language::En => "removed",
-            Language::Vi => "đã xóa",
-        };
+        let removed_lbl = tr_pick(lang, "removed", "đã xóa");
         lines.push(Line::from(Span::styled(
             format!(
                 "{}: {} {removed_lbl} ({})",
@@ -2648,6 +3159,261 @@ fn render_vault_inspector(
                 format_bytes(prune.freed_bytes)
             ),
             Style::default().fg(palette.info),
+        )));
+    }
+
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    if focused {
+        state.inspector_max_scroll = Some(max_scroll);
+    }
+}
+
+fn render_quarantine(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    if state.last_layout_tier == LayoutTier::Compact {
+        if state.focus_pane == FocusPane::Inspector {
+            state.list_body_area = Rect::default();
+            render_quarantine_inspector(frame, area, state, true);
+        } else {
+            render_quarantine_master(frame, area, state);
+        }
+    } else {
+        let chunks = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .split(area);
+        render_quarantine_master(frame, chunks[0], state);
+        render_quarantine_inspector(frame, chunks[1], state, false);
+    }
+}
+
+fn render_quarantine_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let lang = state.language;
+    let searching = state.search_active || !state.search_input.value().is_empty();
+    let focused = state.focus_pane == FocusPane::Master;
+    let border_style = if focused {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let title = format!(
+        " {} ({}) ",
+        tr(lang, "quarantine.title"),
+        state.quarantine_entries.len()
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(title, palette.title_style())));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Length(if searching { 1 } else { 0 }),
+            Constraint::Min(1),
+        ])
+        .split(inner);
+
+    let summary_lines = vec![
+        Line::from(vec![
+            Span::styled(
+                format!(" {} ", tr(lang, "quarantine.aead_badge")),
+                palette.pill_accent_style(),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                format!(" {} ", tr(lang, "quarantine.blake3_verified")),
+                palette.pill_success_style(),
+            ),
+        ]),
+        Line::from(Span::styled(
+            tr(lang, "quarantine.subtitle"),
+            palette.muted_style(),
+        )),
+    ];
+    frame.render_widget(Paragraph::new(summary_lines), chunks[0]);
+
+    let total_count = state.quarantine_entries.len();
+    let filtered = state.filtered_quarantine_entries();
+    let len = filtered.len();
+    if searching {
+        render_inline_search_bar(
+            frame,
+            chunks[1],
+            state.search_input.value(),
+            state.search_active,
+            len,
+            total_count,
+            state.icon_set,
+            lang,
+            &palette,
+        );
+    }
+
+    if len == 0 {
+        state.list_body_area = Rect::default();
+        state.recovery_quarantine_list_state.select(None);
+        frame.render_widget(
+            Paragraph::new(tr(lang, "quarantine.empty"))
+                .style(palette.muted_style())
+                .wrap(Wrap { trim: false }),
+            chunks[2],
+        );
+        return;
+    }
+
+    let sel = state.quarantine_selected.min(len - 1);
+    let (start, end) = compute_viewport_window(
+        Some(sel),
+        state.recovery_quarantine_list_state.offset(),
+        chunks[2].height as usize,
+        len,
+    );
+    let max_w = chunks[2].width.saturating_sub(2) as usize;
+    let items: Vec<ListItem<'_>> = filtered[start..end]
+        .iter()
+        .map(|entry| {
+            let status_key = match entry.status.as_str() {
+                "restored" => "quarantine.status_restored",
+                "purged" => "quarantine.status_purged",
+                _ => "quarantine.status_quarantined",
+            };
+            let status_lbl = tr(lang, status_key);
+            let status_style = match entry.status.as_str() {
+                "restored" => palette.pill_success_style(),
+                "purged" => palette.pill_danger_style(),
+                _ => palette.pill_warning_style(),
+            };
+            let label = truncate_display(
+                &format!(
+                    " {} · {} · {} ",
+                    entry.original_path,
+                    format_bytes(entry.size_bytes),
+                    entry.severity,
+                ),
+                max_w.saturating_sub(status_lbl.len() + 3),
+            );
+            ListItem::new(Line::from(vec![
+                Span::styled(format!(" {status_lbl} "), status_style),
+                Span::raw(label),
+            ]))
+        })
+        .collect();
+    drop(filtered);
+    state.quarantine_selected = sel;
+    state.list_body_area = chunks[2];
+    render_windowed_list(
+        frame,
+        chunks[2],
+        items,
+        start,
+        Some(sel),
+        &mut state.recovery_quarantine_list_state,
+        palette.highlight_style(),
+        "▶ ",
+    );
+}
+
+fn render_quarantine_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    compact_back_hint: bool,
+) {
+    let palette = state.palette();
+    let lang = state.language;
+    let focused = state.focus_pane == FocusPane::Inspector;
+    let border_style = if focused {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(lang, "quarantine.title")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if compact_back_hint {
+        lines.push(Line::from(Span::styled(
+            tr(lang, "cleaner.back_list_hint"),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+    }
+
+    let filtered = state.filtered_quarantine_entries();
+    if let Some(entry) = filtered
+        .get(
+            state
+                .quarantine_selected
+                .min(filtered.len().saturating_sub(1)),
+        )
+        .copied()
+    {
+        let status_key = match entry.status.as_str() {
+            "restored" => "quarantine.status_restored",
+            "purged" => "quarantine.status_purged",
+            _ => "quarantine.status_quarantined",
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {} ", tr(lang, status_key)),
+                palette.pill_warning_style(),
+            ),
+            Span::raw(" "),
+            Span::styled(entry.id.clone(), palette.title_style()),
+        ]));
+        lines.push(Line::from(format!("Path: {}", entry.original_path)));
+        lines.push(Line::from(format!("Blob: {}", entry.quarantine_path)));
+        lines.push(Line::from(format!(
+            "Size: {} · Rule: {} ({})",
+            format_bytes(entry.size_bytes),
+            entry.rule_id,
+            entry.severity
+        )));
+        lines.push(Line::from(format!("Reason: {}", entry.reason)));
+        lines.push(Line::from(format!(
+            "{} · BLAKE3: {}",
+            entry.cipher_suite,
+            entry.blake3_hex.chars().take(16).collect::<String>()
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "[Enter/c] {}  ·  [x] {}  ·  [p] {}",
+                tr(lang, "quarantine.restore_btn"),
+                tr(lang, "quarantine.purge_btn"),
+                tr(lang, "quarantine.quarantine_btn"),
+            ),
+            Style::default().fg(palette.accent),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            tr(lang, "quarantine.empty"),
+            palette.muted_style(),
         )));
     }
 

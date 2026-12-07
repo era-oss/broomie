@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cli::{SentinelArgs, SentinelSubcommand};
 use crate::commands::scan_clean::{
-    build_dry_run_clean_summary, ensure_clean_did_not_fail_all, extract_clean_summary,
+    ensure_clean_did_not_fail_all, evaluate_dry_run_with_safety, extract_clean_summary,
     write_clean_human,
 };
 use crate::commands::{ConfirmPolicy, CtrlCGuard, run_command};
@@ -147,7 +147,7 @@ async fn run_sentinel_clean(
     }
 
     let summary = if dry_run {
-        build_dry_run_clean_summary(items)
+        evaluate_dry_run_with_safety(backend, items, false)?.summary
     } else {
         let clean_events = run_command(
             backend,

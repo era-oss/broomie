@@ -12,7 +12,9 @@ use crate::fs_util::{
     emit_progress, expand_glob_path_with_cancel, is_excluded, list_processes_blocking_safe,
     make_item_id, matching_process_pids, run_blocking_scan,
 };
-use crate::privacy::sqlite_vacuum::{checkpoint_and_vacuum, db_and_wal_size};
+use crate::privacy::sqlite_vacuum::{
+    checkpoint_and_vacuum, db_and_wal_size, verify_sqlite_path_and_sidecars_safe,
+};
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
 };
@@ -66,143 +68,196 @@ const PRIVACY_SPECS: &[PrivacyDbSpec<'_>] = &[
         tables: &["moz_places"],
     },
     PrivacyDbSpec {
-        label: "Chrome/Chromium Cookies",
+        label: "Google Chrome Cookies",
+        process_names: &["chrome", "google-chrome", "chrome.exe", "Google Chrome"],
+        templates: &[
+            "$XDG_CONFIG_HOME/google-chrome/*/Network/Cookies",
+            "$XDG_CONFIG_HOME/google-chrome/*/Cookies",
+            "~/Library/Application Support/Google/Chrome/*/Network/Cookies",
+            "~/Library/Application Support/Google/Chrome/*/Cookies",
+            "%LOCALAPPDATA%/Google/Chrome/User Data/*/Network/Cookies",
+            "%LOCALAPPDATA%/Google/Chrome/User Data/*/Cookies",
+        ],
+        tables: &["cookies"],
+    },
+    PrivacyDbSpec {
+        label: "Chromium Cookies",
+        process_names: &["chromium", "chromium-browser", "chromium.exe", "Chromium"],
+        templates: &[
+            "$XDG_CONFIG_HOME/chromium/*/Network/Cookies",
+            "$XDG_CONFIG_HOME/chromium/*/Cookies",
+            "~/Library/Application Support/Chromium/*/Network/Cookies",
+            "~/Library/Application Support/Chromium/*/Cookies",
+            "%LOCALAPPDATA%/Chromium/User Data/*/Network/Cookies",
+            "%LOCALAPPDATA%/Chromium/User Data/*/Cookies",
+        ],
+        tables: &["cookies"],
+    },
+    PrivacyDbSpec {
+        label: "Brave Browser Cookies",
+        process_names: &["brave", "brave-browser", "brave.exe", "Brave Browser"],
+        templates: &[
+            "$XDG_CONFIG_HOME/BraveSoftware/Brave-Browser/*/Network/Cookies",
+            "$XDG_CONFIG_HOME/BraveSoftware/Brave-Browser/*/Cookies",
+            "~/Library/Application Support/BraveSoftware/Brave-Browser/*/Network/Cookies",
+            "~/Library/Application Support/BraveSoftware/Brave-Browser/*/Cookies",
+            "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/*/Network/Cookies",
+            "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/*/Cookies",
+        ],
+        tables: &["cookies"],
+    },
+    PrivacyDbSpec {
+        label: "Microsoft Edge Cookies",
         process_names: &[
-            "chrome",
-            "google-chrome",
-            "chrome.exe",
-            "Google Chrome",
-            "chromium",
-            "chromium-browser",
-            "chromium.exe",
-            "Chromium",
-            "brave",
-            "brave-browser",
-            "brave.exe",
-            "Brave Browser",
             "msedge",
             "microsoft-edge",
             "microsoft-edge-stable",
             "msedge.exe",
             "Microsoft Edge",
-            "vivaldi",
-            "vivaldi-bin",
-            "vivaldi.exe",
-            "Vivaldi",
-            "opera",
-            "opera.exe",
-            "Opera",
-            "Arc",
-            "Arc.exe",
-            "arc",
         ],
         templates: &[
-            "$XDG_CONFIG_HOME/google-chrome/*/Network/Cookies",
-            "$XDG_CONFIG_HOME/google-chrome/*/Cookies",
-            "$XDG_CONFIG_HOME/chromium/*/Network/Cookies",
-            "$XDG_CONFIG_HOME/chromium/*/Cookies",
-            "$XDG_CONFIG_HOME/BraveSoftware/Brave-Browser/*/Network/Cookies",
-            "$XDG_CONFIG_HOME/BraveSoftware/Brave-Browser/*/Cookies",
             "$XDG_CONFIG_HOME/microsoft-edge/*/Network/Cookies",
             "$XDG_CONFIG_HOME/microsoft-edge/*/Cookies",
+            "~/Library/Application Support/Microsoft Edge/*/Network/Cookies",
+            "~/Library/Application Support/Microsoft Edge/*/Cookies",
+            "%LOCALAPPDATA%/Microsoft/Edge/User Data/*/Network/Cookies",
+            "%LOCALAPPDATA%/Microsoft/Edge/User Data/*/Cookies",
+        ],
+        tables: &["cookies"],
+    },
+    PrivacyDbSpec {
+        label: "Vivaldi Cookies",
+        process_names: &["vivaldi", "vivaldi-bin", "vivaldi.exe", "Vivaldi"],
+        templates: &[
             "$XDG_CONFIG_HOME/vivaldi/*/Network/Cookies",
             "$XDG_CONFIG_HOME/vivaldi/*/Cookies",
+            "~/Library/Application Support/Vivaldi/*/Network/Cookies",
+            "~/Library/Application Support/Vivaldi/*/Cookies",
+            "%LOCALAPPDATA%/Vivaldi/User Data/*/Network/Cookies",
+            "%LOCALAPPDATA%/Vivaldi/User Data/*/Cookies",
+        ],
+        tables: &["cookies"],
+    },
+    PrivacyDbSpec {
+        label: "Opera Cookies",
+        process_names: &["opera", "opera.exe", "Opera"],
+        templates: &[
             "$XDG_CONFIG_HOME/opera/Network/Cookies",
             "$XDG_CONFIG_HOME/opera/Cookies",
             "$XDG_CONFIG_HOME/opera/*/Network/Cookies",
             "$XDG_CONFIG_HOME/opera/*/Cookies",
-            "~/Library/Application Support/Google/Chrome/*/Network/Cookies",
-            "~/Library/Application Support/Google/Chrome/*/Cookies",
-            "~/Library/Application Support/Chromium/*/Network/Cookies",
-            "~/Library/Application Support/Chromium/*/Cookies",
-            "~/Library/Application Support/BraveSoftware/Brave-Browser/*/Network/Cookies",
-            "~/Library/Application Support/BraveSoftware/Brave-Browser/*/Cookies",
-            "~/Library/Application Support/Microsoft Edge/*/Network/Cookies",
-            "~/Library/Application Support/Microsoft Edge/*/Cookies",
-            "~/Library/Application Support/Vivaldi/*/Network/Cookies",
-            "~/Library/Application Support/Vivaldi/*/Cookies",
             "~/Library/Application Support/com.operasoftware.Opera/Network/Cookies",
             "~/Library/Application Support/com.operasoftware.Opera/Cookies",
             "~/Library/Application Support/com.operasoftware.Opera/*/Network/Cookies",
             "~/Library/Application Support/com.operasoftware.Opera/*/Cookies",
-            "~/Library/Application Support/Arc/User Data/*/Network/Cookies",
-            "~/Library/Application Support/Arc/User Data/*/Cookies",
-            "%LOCALAPPDATA%/Google/Chrome/User Data/*/Network/Cookies",
-            "%LOCALAPPDATA%/Google/Chrome/User Data/*/Cookies",
-            "%LOCALAPPDATA%/Chromium/User Data/*/Network/Cookies",
-            "%LOCALAPPDATA%/Chromium/User Data/*/Cookies",
-            "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/*/Network/Cookies",
-            "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/*/Cookies",
-            "%LOCALAPPDATA%/Microsoft/Edge/User Data/*/Network/Cookies",
-            "%LOCALAPPDATA%/Microsoft/Edge/User Data/*/Cookies",
-            "%LOCALAPPDATA%/Vivaldi/User Data/*/Network/Cookies",
-            "%LOCALAPPDATA%/Vivaldi/User Data/*/Cookies",
             "%APPDATA%/Opera Software/Opera Stable/Network/Cookies",
             "%APPDATA%/Opera Software/Opera Stable/Cookies",
             "%APPDATA%/Opera Software/Opera Stable/*/Network/Cookies",
             "%APPDATA%/Opera Software/Opera Stable/*/Cookies",
+        ],
+        tables: &["cookies"],
+    },
+    PrivacyDbSpec {
+        label: "Arc Cookies",
+        process_names: &["Arc", "Arc.exe", "arc"],
+        templates: &[
+            "~/Library/Application Support/Arc/User Data/*/Network/Cookies",
+            "~/Library/Application Support/Arc/User Data/*/Cookies",
             "%LOCALAPPDATA%/Arc/User Data/*/Network/Cookies",
             "%LOCALAPPDATA%/Arc/User Data/*/Cookies",
         ],
         tables: &["cookies"],
     },
     PrivacyDbSpec {
-        label: "Chrome/Chromium History",
+        label: "Google Chrome History",
+        process_names: &["chrome", "google-chrome", "chrome.exe", "Google Chrome"],
+        templates: &[
+            "$XDG_CONFIG_HOME/google-chrome/*/History",
+            "~/Library/Application Support/Google/Chrome/*/History",
+            "%LOCALAPPDATA%/Google/Chrome/User Data/*/History",
+        ],
+        tables: &["urls"],
+    },
+    PrivacyDbSpec {
+        label: "Chromium History",
+        process_names: &["chromium", "chromium-browser", "chromium.exe", "Chromium"],
+        templates: &[
+            "$XDG_CONFIG_HOME/chromium/*/History",
+            "~/Library/Application Support/Chromium/*/History",
+            "%LOCALAPPDATA%/Chromium/User Data/*/History",
+        ],
+        tables: &["urls"],
+    },
+    PrivacyDbSpec {
+        label: "Brave Browser History",
+        process_names: &["brave", "brave-browser", "brave.exe", "Brave Browser"],
+        templates: &[
+            "$XDG_CONFIG_HOME/BraveSoftware/Brave-Browser/*/History",
+            "~/Library/Application Support/BraveSoftware/Brave-Browser/*/History",
+            "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/*/History",
+        ],
+        tables: &["urls"],
+    },
+    PrivacyDbSpec {
+        label: "Microsoft Edge History",
         process_names: &[
-            "chrome",
-            "google-chrome",
-            "chrome.exe",
-            "Google Chrome",
-            "chromium",
-            "chromium-browser",
-            "chromium.exe",
-            "Chromium",
-            "brave",
-            "brave-browser",
-            "brave.exe",
-            "Brave Browser",
             "msedge",
             "microsoft-edge",
             "microsoft-edge-stable",
             "msedge.exe",
             "Microsoft Edge",
-            "vivaldi",
-            "vivaldi-bin",
-            "vivaldi.exe",
-            "Vivaldi",
-            "opera",
-            "opera.exe",
-            "Opera",
-            "Arc",
-            "Arc.exe",
-            "arc",
         ],
         templates: &[
-            "$XDG_CONFIG_HOME/google-chrome/*/History",
-            "$XDG_CONFIG_HOME/chromium/*/History",
-            "$XDG_CONFIG_HOME/BraveSoftware/Brave-Browser/*/History",
             "$XDG_CONFIG_HOME/microsoft-edge/*/History",
+            "~/Library/Application Support/Microsoft Edge/*/History",
+            "%LOCALAPPDATA%/Microsoft/Edge/User Data/*/History",
+        ],
+        tables: &["urls"],
+    },
+    PrivacyDbSpec {
+        label: "Vivaldi History",
+        process_names: &["vivaldi", "vivaldi-bin", "vivaldi.exe", "Vivaldi"],
+        templates: &[
             "$XDG_CONFIG_HOME/vivaldi/*/History",
+            "~/Library/Application Support/Vivaldi/*/History",
+            "%LOCALAPPDATA%/Vivaldi/User Data/*/History",
+        ],
+        tables: &["urls"],
+    },
+    PrivacyDbSpec {
+        label: "Opera History",
+        process_names: &["opera", "opera.exe", "Opera"],
+        templates: &[
             "$XDG_CONFIG_HOME/opera/History",
             "$XDG_CONFIG_HOME/opera/*/History",
-            "~/Library/Application Support/Google/Chrome/*/History",
-            "~/Library/Application Support/Chromium/*/History",
-            "~/Library/Application Support/BraveSoftware/Brave-Browser/*/History",
-            "~/Library/Application Support/Microsoft Edge/*/History",
-            "~/Library/Application Support/Vivaldi/*/History",
             "~/Library/Application Support/com.operasoftware.Opera/History",
             "~/Library/Application Support/com.operasoftware.Opera/*/History",
-            "~/Library/Application Support/Arc/User Data/*/History",
-            "%LOCALAPPDATA%/Google/Chrome/User Data/*/History",
-            "%LOCALAPPDATA%/Chromium/User Data/*/History",
-            "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/*/History",
-            "%LOCALAPPDATA%/Microsoft/Edge/User Data/*/History",
-            "%LOCALAPPDATA%/Vivaldi/User Data/*/History",
             "%APPDATA%/Opera Software/Opera Stable/History",
             "%APPDATA%/Opera Software/Opera Stable/*/History",
+        ],
+        tables: &["urls"],
+    },
+    PrivacyDbSpec {
+        label: "Arc History",
+        process_names: &["Arc", "Arc.exe", "arc"],
+        templates: &[
+            "~/Library/Application Support/Arc/User Data/*/History",
             "%LOCALAPPDATA%/Arc/User Data/*/History",
         ],
         tables: &["urls"],
+    },
+    PrivacyDbSpec {
+        label: "Safari History",
+        process_names: &[
+            "Safari",
+            "com.apple.WebKit.WebContent",
+            "com.apple.WebKit.Networking",
+        ],
+        templates: &[
+            "~/Library/Safari/History.db",
+            "~/Library/Containers/com.apple.Safari/Data/Library/Safari/History.db",
+        ],
+        tables: &["history_items"],
     },
 ];
 
@@ -227,12 +282,12 @@ pub fn execute_sqlite_domain_prune(
     tables: &[String],
     whitelist_domains: &[String],
 ) -> Result<u64, CleanerError> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    verify_sqlite_path_and_sidecars_safe(path)?;
+    if !crate::dev::agent_storage::is_valid_sqlite_file(path) {
         return Err(CleanerError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
+            std::io::ErrorKind::InvalidData,
             format!(
-                "refusing to prune symlink or non-regular file: {}",
+                "refusing to prune non-SQLite file (missing SQLite format 3 header): {}",
                 path.display()
             ),
         )));
@@ -273,6 +328,7 @@ pub fn execute_sqlite_domain_prune(
 
             let is_moz_places = table.eq_ignore_ascii_case("moz_places");
             let is_chrome_urls = table.eq_ignore_ascii_case("urls");
+            let is_safari_history = table.eq_ignore_ascii_case("history_items");
 
             let bookmarked_place_ids: HashSet<i64> =
                 if is_moz_places && table_exists(&tx, "moz_bookmarks")? {
@@ -325,6 +381,8 @@ pub fn execute_sqlite_domain_prune(
                     delete_firefox_place_dependents(&tx, &to_delete)?;
                 } else if is_chrome_urls {
                     delete_chrome_url_dependents(&tx, &to_delete)?;
+                } else if is_safari_history {
+                    delete_safari_history_dependents(&tx, &to_delete)?;
                 }
 
                 let delete_sql = format!("DELETE FROM {table_ident} WHERE rowid = ?1");
@@ -337,8 +395,8 @@ pub fn execute_sqlite_domain_prune(
             if is_moz_places && table_exists(&tx, "moz_origins")? {
                 prune_orphaned_moz_origins(&tx, &normalized_wl)?;
             }
-            if is_chrome_urls && table_exists(&tx, "downloads_url_chains")? {
-                prune_url_column_table(&tx, "downloads_url_chains", &normalized_wl)?;
+            if is_chrome_urls {
+                prune_chrome_downloads(&tx, &normalized_wl)?;
             }
         }
 
@@ -381,6 +439,8 @@ fn delete_firefox_place_dependents(
         ("moz_historyvisits", "place_id"),
         ("moz_inputhistory", "place_id"),
         ("moz_places_metadata", "place_id"),
+        ("moz_annos", "place_id"),
+        ("moz_places_extra", "place_id"),
     ] {
         if table_exists(conn, dep_table)? && table_has_column(conn, dep_table, fk_col)? {
             let sql = format!(
@@ -456,6 +516,109 @@ fn delete_chrome_url_dependents(
         let mut kw_stmt = conn.prepare("DELETE FROM \"keyword_search_terms\" WHERE url_id = ?1")?;
         for &(_, url_id) in to_delete {
             kw_stmt.execute([url_id])?;
+        }
+    }
+    Ok(())
+}
+
+fn delete_safari_history_dependents(
+    conn: &Connection,
+    to_delete: &[(i64, i64)],
+) -> Result<(), CleanerError> {
+    if table_exists(conn, "history_visits")?
+        && table_has_column(conn, "history_visits", "history_item")?
+    {
+        let mut stmt = conn.prepare("DELETE FROM \"history_visits\" WHERE history_item = ?1")?;
+        for &(_, item_id) in to_delete {
+            stmt.execute([item_id])?;
+        }
+    }
+    Ok(())
+}
+
+fn prune_chrome_downloads(conn: &Connection, normalized_wl: &[String]) -> Result<(), CleanerError> {
+    let has_chains = table_exists(conn, "downloads_url_chains")?;
+    let has_downloads = table_exists(conn, "downloads")?;
+    if !has_chains && !has_downloads {
+        return Ok(());
+    }
+
+    let mut protected_download_ids: HashSet<i64> = HashSet::new();
+    let mut all_download_ids: HashSet<i64> = HashSet::new();
+
+    if has_chains
+        && table_has_column(conn, "downloads_url_chains", "url")?
+        && table_has_column(conn, "downloads_url_chains", "id")?
+    {
+        let mut stmt = conn.prepare("SELECT id, url FROM \"downloads_url_chains\"")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let dl_id: i64 = row.get(0)?;
+            let url: Option<String> = row.get(1)?;
+            all_download_ids.insert(dl_id);
+            let host = url.as_deref().map(extract_host).unwrap_or_default();
+            if is_domain_whitelisted(&host, normalized_wl) {
+                protected_download_ids.insert(dl_id);
+            }
+        }
+    } else if has_chains {
+        prune_url_column_table(conn, "downloads_url_chains", normalized_wl)?;
+    }
+
+    if has_downloads && table_has_column(conn, "downloads", "id")? {
+        let mut candidate_cols = Vec::new();
+        for col in ["tab_url", "tab_referrer_url", "site_url", "url"] {
+            if table_has_column(conn, "downloads", col)? {
+                candidate_cols.push(col);
+            }
+        }
+        let sql = if candidate_cols.is_empty() {
+            "SELECT id FROM \"downloads\"".to_string()
+        } else {
+            let quoted: Vec<String> = candidate_cols.iter().map(|c| quote_ident(c)).collect();
+            format!("SELECT id, {} FROM \"downloads\"", quoted.join(", "))
+        };
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let dl_id: i64 = row.get(0)?;
+            all_download_ids.insert(dl_id);
+            for col_idx in 1..=candidate_cols.len() {
+                let url: Option<String> = row.get(col_idx)?;
+                let host = url.as_deref().map(extract_host).unwrap_or_default();
+                if is_domain_whitelisted(&host, normalized_wl) {
+                    protected_download_ids.insert(dl_id);
+                }
+            }
+        }
+    }
+
+    let delete_ids: Vec<i64> = all_download_ids
+        .difference(&protected_download_ids)
+        .copied()
+        .collect();
+    if delete_ids.is_empty() {
+        return Ok(());
+    }
+
+    if has_chains && table_has_column(conn, "downloads_url_chains", "id")? {
+        let mut del = conn.prepare("DELETE FROM \"downloads_url_chains\" WHERE id = ?1")?;
+        for dl_id in &delete_ids {
+            del.execute([dl_id])?;
+        }
+    }
+    if table_exists(conn, "downloads_slices")?
+        && table_has_column(conn, "downloads_slices", "download_id")?
+    {
+        let mut del = conn.prepare("DELETE FROM \"downloads_slices\" WHERE download_id = ?1")?;
+        for dl_id in &delete_ids {
+            del.execute([dl_id])?;
+        }
+    }
+    if has_downloads && table_has_column(conn, "downloads", "id")? {
+        let mut del = conn.prepare("DELETE FROM \"downloads\" WHERE id = ?1")?;
+        for dl_id in &delete_ids {
+            del.execute([dl_id])?;
         }
     }
     Ok(())
@@ -542,7 +705,9 @@ pub(crate) fn extract_host(raw: &str) -> String {
         trimmed
     };
     let authority = after_scheme
-        .split(['/', '\\', '?', '#'])
+        .split([
+            '/', '\\', '?', '#', '"', '}', '{', ']', ',', '<', '>', ';', '`', '*',
+        ])
         .next()
         .unwrap_or("");
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
@@ -555,7 +720,7 @@ pub(crate) fn extract_host(raw: &str) -> String {
     } else {
         host_port.split(':').next().unwrap_or(host_port)
     };
-    host.trim_start_matches('.').to_ascii_lowercase()
+    host.trim_matches(['.', '\'', ' ']).to_ascii_lowercase()
 }
 
 pub(crate) fn is_domain_whitelisted(host: &str, whitelist: &[String]) -> bool {
@@ -622,18 +787,41 @@ impl CleanerModule for BrowserPrivacyCleaner {
                     let Some(expanded) = paths.expand_template(template) else {
                         continue;
                     };
-                    for path in expand_glob_path_with_cancel(&expanded, &cancel_bg)? {
+                    let matched = match expand_glob_path_with_cancel(&expanded, &cancel_bg) {
+                        Ok(paths) => paths,
+                        Err(CleanerError::Io(e))
+                            if e.kind() == std::io::ErrorKind::PermissionDenied =>
+                        {
+                            tracing::debug!(
+                                path = %expanded.display(),
+                                "skipping browser DB path without permission (e.g. missing macOS FDA)"
+                            );
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    for path in matched {
                         if cancel_bg.is_cancelled() {
                             return Err(CleanerError::Cancelled);
                         }
                         let Ok(meta) = std::fs::symlink_metadata(&path) else {
                             continue;
                         };
-                        if meta.file_type().is_symlink()
+                        if crate::fs_util::is_symlink_or_reparse_point(&meta)
                             || !meta.is_file()
                             || !seen.insert(path.clone())
                             || is_excluded(&path, &excludes)
+                            || verify_sqlite_path_and_sidecars_safe(&path).is_err()
                         {
+                            continue;
+                        }
+                        if let Err(err) = std::fs::File::open(&path) {
+                            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                                tracing::debug!(
+                                    path = %path.display(),
+                                    "skipping unreadable browser DB (missing FDA/permissions)"
+                                );
+                            }
                             continue;
                         }
                         let size_bytes = meta.len();
@@ -722,5 +910,110 @@ mod tests {
         assert!(is_domain_whitelisted("sub.example.com", &wl));
         assert!(!is_domain_whitelisted("evilgithub.com", &wl));
         assert!(!is_domain_whitelisted("", &wl));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn safari_history_db_scan_prune_and_permission_denied_resilience() {
+        use broomie_platform::{
+            MockProcessBackend, OsKind, PlatformProfile, PrivilegeLevel, StandardPaths,
+        };
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path();
+        let paths = StandardPaths::for_home(home.to_path_buf());
+        let cancel = CancellationToken::new();
+
+        let safari_history = home.join("Library/Safari/History.db");
+        std::fs::create_dir_all(safari_history.parent().expect("parent")).expect("mkdir");
+        {
+            let conn = Connection::open(&safari_history).expect("open safari history");
+            conn.execute_batch(
+                "CREATE TABLE history_items (id INTEGER PRIMARY KEY, url TEXT);
+                 CREATE TABLE history_visits (id INTEGER PRIMARY KEY, history_item INTEGER, visit_time REAL);",
+            )
+            .expect("schema");
+            conn.execute(
+                "INSERT INTO history_items (id, url) VALUES (1, 'https://github.com/rust'), (2, 'https://tracker.test/ad')",
+                [],
+            )
+            .expect("insert items");
+            conn.execute(
+                "INSERT INTO history_visits (id, history_item, visit_time) VALUES (10, 1, 1.0), (11, 2, 2.0)",
+                [],
+            )
+            .expect("insert visits");
+        }
+
+        // Unreadable sandboxed Safari DB (simulates missing macOS FDA EACCES/EPERM)
+        let sandbox_history =
+            home.join("Library/Containers/com.apple.Safari/Data/Library/Safari/History.db");
+        std::fs::create_dir_all(sandbox_history.parent().expect("parent")).expect("mkdir sandbox");
+        std::fs::write(&sandbox_history, b"SQLite format 3\0").expect("write sandbox");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sandbox_history, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 000");
+        }
+
+        let profile = PlatformProfile {
+            os: OsKind::MacOs {
+                version: "15.2".to_string(),
+            },
+            arch: "aarch64".to_string(),
+            hostname: "mac-test".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: Vec::new(),
+        };
+        let inspector = MockProcessBackend::default();
+        let wl = vec!["github.com".to_string()];
+        let ctx = ScanContext {
+            profile: &profile,
+            paths: &paths,
+            inspector: &inspector,
+            idle_days_threshold: 14,
+            excludes: &[],
+            whitelist_domains: &wl,
+            scan_home_projects: false,
+            include_recent_projects: false,
+            progress_tx: None,
+        };
+
+        let items = BrowserPrivacyCleaner
+            .scan(&ctx, &cancel)
+            .await
+            .expect("scan must succeed despite EACCES");
+        assert!(items.iter().any(|i| i.path == safari_history));
+
+        // Restore permissions so TempDir cleans up cleanly
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sandbox_history, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 644");
+        }
+
+        execute_sqlite_domain_prune(&safari_history, &["history_items".to_string()], &wl)
+            .expect("prune safari history");
+        let check = Connection::open(&safari_history).expect("reopen");
+        let urls: Vec<String> = check
+            .prepare("SELECT url FROM history_items")
+            .expect("prep")
+            .query_map([], |r| r.get(0))
+            .expect("query")
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(urls, vec!["https://github.com/rust"]);
+        let visit_count: i64 = check
+            .query_row("SELECT COUNT(*) FROM history_visits", [], |r| r.get(0))
+            .expect("count visits");
+        assert_eq!(visit_count, 1);
     }
 }

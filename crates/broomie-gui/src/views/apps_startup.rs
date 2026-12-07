@@ -3,13 +3,13 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use broomie_core::Language;
 use broomie_core::analyzer::{
-    BrowserExtensionInfo, InstalledApp, PersistenceCategory, RemnantConfidence, RemnantKind,
-    StartupBackend, UpgradeDecision,
+    BatchUninstallItem, BatchUninstallStatus, BrowserExtensionInfo, InstalledApp,
+    PersistenceCategory, RemnantConfidence, RemnantKind, StartupBackend, UpgradeDecision,
 };
 use broomie_core::platform::TrustStatus;
-use broomie_i18n::tr;
+use broomie_core::{ExplainerKind, Language};
+use broomie_i18n::{tr, tr_args, tr_fmt, tr_pick};
 use rune::{Align, Color, Cx, El, SurfaceFit, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Cell, Checkbox, ControlSize, IconButton, IconButtonVariant, RollingText,
@@ -17,9 +17,9 @@ use rune_kit::{
 };
 
 use crate::components::inspector::{
-    HubTabItem, InteractiveRow, MetricTileSize, StickyActionDock, apply_card_surface, empty_state,
-    h_divider, hub_tabs_bar_with_badges, kv_row, metric_tile_v2, neutral_badge, section_card,
-    status_pill, unified_empty_state,
+    HubTabItem, InteractiveRow, MetricTileSize, StickyActionDock, apply_card_surface,
+    callout_banner, empty_state, h_divider, hub_tabs_bar_with_badges, kv_row, metric_tile_v2,
+    neutral_badge, section_card, status_pill, unified_empty_state,
 };
 use crate::components::skeleton::skeleton_table_rows;
 use crate::state::tools::is_dev_package_manager;
@@ -31,7 +31,7 @@ use crate::state::{
     is_package_pinned, recompute_upgrade_plan_counts,
 };
 use crate::theme::BroomieTheme;
-use crate::views::pagination_bar;
+use crate::views::{pagination_bar, pagination_bar_with_page_size};
 use crate::widgets::GuiHost;
 
 fn format_startup_backend(backend: StartupBackend) -> &'static str {
@@ -283,46 +283,26 @@ pub(crate) fn app_icon_or_monogram(
 fn render_apps_dropzone_banner(state: &GuiState, theme: &BroomieTheme, lang: Language) -> El {
     let k = &theme.kit;
     let active = state.drag_drop_hover;
-    let (title, hint, badge_label) = match (cfg!(target_os = "macos"), active, lang) {
-        (true, true, Language::En) => (
-            "Release to inspect & uninstall dropped .app bundle",
-            "Broomie will scan the bundle and all leftover caches, containers, and preferences",
-            "Drag & Drop .app",
+    let (title, hint, badge_label) = match (cfg!(target_os = "macos"), active) {
+        (true, true) => (
+            tr(lang, "gui.apps.release_to_inspect_uninstall_dropped"),
+            tr(lang, "gui.apps.broomie_will_scan_the_bundle"),
+            tr(lang, "gui.apps.drag_drop_app"),
         ),
-        (true, true, Language::Vi) => (
-            "Thả ra để kiểm tra & gỡ cài đặt gói .app",
-            "Broomie sẽ quét gói ứng dụng cùng toàn bộ cache, container và tệp cấu hình còn sót",
-            "Kéo thả .app",
+        (true, false) => (
+            tr(lang, "gui.apps.drop_any_app_here_to"),
+            tr(lang, "gui.apps.drag_an_application_bundle_onto"),
+            tr(lang, "gui.apps.drag_drop_app"),
         ),
-        (true, false, Language::En) => (
-            "Drop any .app here to inspect & clean completely",
-            "Drag an application bundle onto this window for deep remnant & footprint analysis",
-            "Drag & Drop .app",
+        (false, true) => (
+            tr(lang, "gui.apps.release_to_analyze_dropped_app"),
+            tr(lang, "gui.apps.broomie_will_match_the_installed"),
+            tr(lang, "gui.apps.drag_drop_app_2"),
         ),
-        (true, false, Language::Vi) => (
-            "Kéo thả gói .app vào đây để kiểm tra & dọn triệt để",
-            "Kéo một gói ứng dụng vào cửa sổ để phân tích dung lượng và tệp tàn dư liên quan",
-            "Kéo thả .app",
-        ),
-        (false, true, Language::En) => (
-            "Release to analyze dropped app folder or package",
-            "Broomie will match the installed app or inspect leftover caches and configuration data",
-            "Drag & Drop App",
-        ),
-        (false, true, Language::Vi) => (
-            "Thả ra để phân tích thư mục hoặc gói ứng dụng",
-            "Broomie sẽ đối chiếu ứng dụng đã cài hoặc quét cache và cấu hình còn sót",
-            "Kéo thả ứng dụng",
-        ),
-        (false, false, Language::En) => (
-            "Drop any app folder or package here to analyze",
-            "Drag an application directory or desktop entry onto this window to inspect remnants",
-            "Drag & Drop App",
-        ),
-        (false, false, Language::Vi) => (
-            "Kéo thả thư mục hoặc gói ứng dụng vào đây để phân tích",
-            "Kéo thư mục ứng dụng hoặc lối tắt vào cửa sổ để kiểm tra tệp tàn dư liên quan",
-            "Kéo thả ứng dụng",
+        (false, false) => (
+            tr(lang, "gui.apps.drop_any_app_folder_or"),
+            tr(lang, "gui.apps.drag_an_application_directory_or"),
+            tr(lang, "gui.apps.drag_drop_app_2"),
         ),
     };
     let fill = if active {
@@ -399,21 +379,15 @@ fn render_uninstaller<S: GuiHost>(
 ) -> El {
     let k = &theme.kit;
     let lang = state.active_lang();
-    let apps = state.filtered_installed_apps();
+    let apps_len = state.filtered_installed_apps_len();
     let scanning_apps = state.running_tasks.iter().any(|t| t.slot == TaskSlot::Apps);
     let table_max_h = (win_h - 330.0).clamp(220.0, 560.0);
 
-    let search_placeholder = match lang {
-        Language::En => "Search apps by name, identifier, version, or path...",
-        Language::Vi => "Tìm ứng dụng theo tên, mã gói, phiên bản hoặc đường dẫn...",
-    };
+    let search_placeholder = tr(lang, "gui.apps.search_apps_by_name_identifier");
     let search_input = el().w(260.0).shrink().min_w(160.0).child(
         TextInput::new(&state.widgets.apps_search_edit)
             .placeholder(search_placeholder)
-            .label(match lang {
-                Language::En => "Search installed apps",
-                Language::Vi => "Tìm ứng dụng đã cài",
-            })
+            .label(tr(lang, "gui.apps.search_installed_apps"))
             .leading_icon(&glyphs::SEARCH)
             .clear_button()
             .width(None)
@@ -435,19 +409,16 @@ fn render_uninstaller<S: GuiHost>(
         .center_y()
         .child(search_input)
         .child(
-            Button::new(match lang {
-                Language::En => "Clear",
-                Language::Vi => "Xóa",
-            })
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .disabled(state.apps_search_query.is_empty())
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                s.gui_mut().widgets.apps_search_edit.clear();
-                dispatch(s, tx, GuiAction::SetAppsSearchQuery(String::new()));
-            })
-            .build(k)
-            .key("apps-search-clear-btn"),
+            Button::new(tr(lang, "key.clear"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .disabled(state.apps_search_query.is_empty())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    s.gui_mut().widgets.apps_search_edit.clear();
+                    dispatch(s, tx, GuiAction::SetAppsSearchQuery(String::new()));
+                })
+                .build(k)
+                .key("apps-search-clear-btn"),
         )
         .child(
             text(format!("{}:", tr(lang, "key.sort")))
@@ -457,12 +428,11 @@ fn render_uninstaller<S: GuiHost>(
 
     for sort_by in AppSortBy::ALL {
         let active = state.apps_sort_by == sort_by;
-        let sort_label = match (sort_by, lang) {
-            (AppSortBy::Name, Language::Vi) => "Tên",
-            (AppSortBy::Size, Language::Vi) => "Dung lượng",
-            (AppSortBy::InstallDate, Language::Vi) => "Ngày cài",
-            (AppSortBy::Source, Language::Vi) => "Nguồn",
-            _ => sort_by.label(),
+        let sort_label = match sort_by {
+            AppSortBy::Name => tr(lang, "gui.sort.name"),
+            AppSortBy::Size => tr(lang, "gui.sort.size"),
+            AppSortBy::InstallDate => tr_pick(lang, sort_by.label(), "Ngày cài"),
+            AppSortBy::Source => tr(lang, "gui.apps.filter_source"),
         };
         search_sort_row = search_sort_row.child(
             Button::new(sort_label)
@@ -480,11 +450,10 @@ fn render_uninstaller<S: GuiHost>(
         );
     }
     search_sort_row = search_sort_row.child(
-        Button::new(match (state.apps_sort_desc, lang) {
-            (true, Language::En) => "↓ Desc",
-            (false, Language::En) => "↑ Asc",
-            (true, Language::Vi) => "↓ Giảm",
-            (false, Language::Vi) => "↑ Tăng",
+        Button::new(if state.apps_sort_desc {
+            tr(lang, "gui.sort.dir_desc")
+        } else {
+            tr(lang, "gui.sort.dir_asc")
         })
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Mini)
@@ -547,23 +516,16 @@ fn render_uninstaller<S: GuiHost>(
         );
     }
 
-    let table_section = if apps.is_empty() && scanning_apps {
-        skeleton_table_rows(theme, "apps-scanning-skeleton", 6, reduced_motion)
-    } else if apps.is_empty() {
+    let table_section = if apps_len == 0 && scanning_apps {
+        skeleton_table_rows(theme, lang, "apps-scanning-skeleton", 6, reduced_motion)
+    } else if apps_len == 0 {
         unified_empty_state(
             theme,
             "apps-empty",
             &glyphs::SEARCH,
             Some(k.c.info.fg),
             tr(lang, "gui.apps.tab_uninstaller"),
-            match lang {
-                Language::En => {
-                    "No installed applications match the current filter (or refresh Apps & Startup)."
-                }
-                Language::Vi => {
-                    "Không có ứng dụng đã cài nào khớp bộ lọc hiện tại (hoặc nhấn Làm mới)."
-                }
-            },
+            tr(lang, "gui.apps.no_installed_applications_match_the"),
             Some(
                 Button::new(tr(lang, "jobs.refresh"))
                     .variant(ButtonVariant::Outline)
@@ -580,74 +542,43 @@ fn render_uninstaller<S: GuiHost>(
         let table = Table::new(
             |s: &S| &s.gui().widgets.apps_table,
             |s: &mut S| &mut s.gui_mut().widgets.apps_table,
-            |s: &S| s.gui().filtered_installed_apps().len(),
+            |s: &S| s.gui().filtered_installed_apps_len(),
             |s: &S, i| {
                 s.gui()
-                    .filtered_installed_apps()
-                    .get(i)
+                    .filtered_installed_app_at(i)
                     .map(|a| Cow::Owned(a.identifier.clone()))
                     .unwrap_or(Cow::Borrowed(""))
             },
         )
         .column(
-            TableColumn::new(
-                "name",
-                match lang {
-                    Language::En => "Application",
-                    Language::Vi => "Ứng dụng",
-                },
-            )
-            .flex(2.2)
-            .min(180.0)
-            .sortable(),
+            TableColumn::new("name", tr(lang, "gui.apps.uninstall_target_label"))
+                .flex(2.2)
+                .min(180.0)
+                .sortable(),
         )
         .column(
-            TableColumn::new(
-                "version",
-                match lang {
-                    Language::En => "Version",
-                    Language::Vi => "Phiên bản",
-                },
-            )
-            .width(86.0)
-            .min(68.0),
+            TableColumn::new("version", tr(lang, "tools.col_version"))
+                .width(86.0)
+                .min(68.0),
         )
         .column(
-            TableColumn::new(
-                "installed",
-                match lang {
-                    Language::En => "Installed",
-                    Language::Vi => "Ngày cài",
-                },
-            )
-            .width(96.0)
-            .min(78.0)
-            .sortable(),
+            TableColumn::new("installed", tr(lang, "gui.radar.status_installed"))
+                .width(96.0)
+                .min(78.0)
+                .sortable(),
         )
         .column(
-            TableColumn::new(
-                "source",
-                match lang {
-                    Language::En => "Source",
-                    Language::Vi => "Nguồn",
-                },
-            )
-            .width(108.0)
-            .min(96.0)
-            .sortable(),
+            TableColumn::new("source", tr(lang, "gui.apps.filter_source"))
+                .width(108.0)
+                .min(96.0)
+                .sortable(),
         )
         .column(
-            TableColumn::new(
-                "size",
-                match lang {
-                    Language::En => "App + Remnants",
-                    Language::Vi => "Ứng dụng + Tàn dư",
-                },
-            )
-            .width(172.0)
-            .min(152.0)
-            .align(Align::End)
-            .sortable(),
+            TableColumn::new("size", tr(lang, "gui.apps.app_remnants"))
+                .width(172.0)
+                .min(152.0)
+                .align(Align::End)
+                .sortable(),
         )
         .style(TableStyle {
             row_height: 50.0,
@@ -656,8 +587,7 @@ fn render_uninstaller<S: GuiHost>(
         .scroll_bar(true)
         .cell(move |s: &S, i, col_id| {
             let gui = s.gui();
-            let list = gui.filtered_installed_apps();
-            let Some(app) = list.get(i) else {
+            let Some(app) = gui.filtered_installed_app_at(i) else {
                 return Cell::text("");
             };
             match col_id {
@@ -797,6 +727,7 @@ fn render_uninstaller<S: GuiHost>(
             };
             s.gui_mut().apps_sort_by = sort;
             s.gui_mut().apps_sort_desc = matches!(dir, SortDir::Descending);
+            s.gui_mut().rebuild_apps_cache();
             let _ = tx;
         })
         .on_select(move |s: &mut S, row_id: &str, tx: &mut Tx| {
@@ -808,7 +739,7 @@ fn render_uninstaller<S: GuiHost>(
         })
         .build(host, k);
 
-        let table_h = (apps.len() as f32 * 50.0 + 38.0).clamp(160.0, table_max_h);
+        let table_h = (apps_len as f32 * 50.0 + 38.0).clamp(160.0, table_max_h);
         el().w_full()
             .h(table_h)
             .min_h(0.0)
@@ -823,10 +754,289 @@ fn render_uninstaller<S: GuiHost>(
         .min_h(0.0)
         .gap(12.0)
         .child(render_apps_dropzone_banner(state, theme, lang))
+        .child(render_uninstaller_v13_bar(state, theme, lang, dispatch))
         .child(search_sort_row)
         .child(filter_row)
         .child(table_section)
         .child(render_install_trace_card(state, theme, dispatch))
+}
+
+fn render_uninstaller_v13_bar<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let selected_app = state
+        .selected_app_id
+        .as_ref()
+        .and_then(|id| state.installed_apps.iter().find(|a| &a.identifier == id));
+
+    let hunter_btn = Button::new(tr(lang, "uninstaller.hunter_btn"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::PickWindowTarget);
+        })
+        .build(k)
+        .key("apps-hunter-pick-btn");
+
+    let mut top_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .child(hunter_btn);
+
+    if let Some(app) = selected_app {
+        let app_clone = app.clone();
+        let exp_name = app.name.clone();
+        let sleep_id = app.identifier.clone();
+        let sleep_name = app.name.clone();
+        let is_sleeping = state
+            .app_sleep_states
+            .iter()
+            .any(|st| st.app_id == app.identifier && st.state == "sleeping");
+        top_row = top_row
+            .child(
+                Button::new(tr(lang, "uninstaller.batch_add_btn"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::AddToBatchUninstallQueue(Box::new(BatchUninstallItem {
+                                app: app_clone.clone(),
+                                silent_plan: None,
+                                uninstall_program: None,
+                                uninstall_args: Vec::new(),
+                                include_remnants: true,
+                                keep_personal_data: true,
+                            })),
+                        );
+                    })
+                    .build(k)
+                    .key("apps-batch-add-btn"),
+            )
+            .child(
+                Button::new(tr(lang, "explainer.explain_btn"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::ExplainEntity {
+                                kind: ExplainerKind::Persistence,
+                                identifier: exp_name.clone(),
+                                detail: None,
+                                use_ai_fallback: false,
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key("apps-explain-btn"),
+            )
+            .child(if is_sleeping {
+                let wake_id = sleep_id.clone();
+                Button::new(tr(lang, "sleep.wake_btn"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::WakeApp(wake_id.clone()));
+                    })
+                    .build(k)
+                    .key("apps-wake-btn")
+            } else {
+                Button::new(tr(lang, "sleep.sleep_btn"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::RequestSleepApp {
+                                app_id: sleep_id.clone(),
+                                display_name: sleep_name.clone(),
+                                pids: Vec::new(),
+                                unit_names: Vec::new(),
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key("apps-sleep-btn")
+            });
+    }
+
+    if !state.batch_uninstall_queue.is_empty() {
+        top_row = top_row
+            .child(neutral_badge(
+                theme,
+                format!(
+                    "{}: {}",
+                    tr(lang, "uninstaller.batch_title"),
+                    state.batch_uninstall_queue.len()
+                ),
+            ))
+            .child(
+                Button::new(tr(lang, "uninstaller.batch_dry_run_btn"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Mini)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::RequestRunBatchSilentUninstall { dry_run: true },
+                        );
+                    })
+                    .build(k)
+                    .key("apps-batch-dry-run-btn"),
+            )
+            .child(
+                Button::new(tr(lang, "uninstaller.batch_run_btn"))
+                    .variant(ButtonVariant::Danger)
+                    .control_size(ControlSize::Mini)
+                    .disabled(state.backend_read_only)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::RequestRunBatchSilentUninstall { dry_run: false },
+                        );
+                    })
+                    .build(k)
+                    .key("apps-batch-run-btn"),
+            )
+            .child(
+                Button::new(tr(lang, "uninstaller.batch_clear_btn"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Mini)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ClearBatchUninstallQueue);
+                    })
+                    .build(k)
+                    .key("apps-batch-clear-btn"),
+            );
+    }
+
+    let mut box_col = col()
+        .key("apps-uninstaller-v13-bar")
+        .w_full()
+        .padding(10.0)
+        .gap(8.0)
+        .child(top_row);
+
+    if !state.batch_uninstall_queue.is_empty() {
+        let mut queue_col = col().key("apps-batch-queue-list").w_full().gap(4.0);
+        for (idx, queued) in state.batch_uninstall_queue.iter().enumerate() {
+            let app_id = queued.app.identifier.clone();
+            queue_col = queue_col.child(
+                row()
+                    .key(format!("apps-batch-item-{idx}"))
+                    .w_full()
+                    .padding(6.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(k.radius.xs)
+                    .fill(k.c.layer_02)
+                    .child(
+                        text(&queued.app.name)
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base)
+                            .truncate(),
+                    )
+                    .child(
+                        text(&queued.app.identifier)
+                            .font(k.ty.mono)
+                            .color(k.c.text_muted)
+                            .truncate()
+                            .grow(1.0),
+                    )
+                    .child(
+                        Button::new(tr(lang, "uninstaller.batch_remove_btn"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Mini)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::RemoveFromBatchUninstallQueue(app_id.clone()),
+                                );
+                            })
+                            .build(k)
+                            .key(format!("apps-batch-remove-{idx}")),
+                    ),
+            );
+        }
+        box_col = box_col.child(queue_col);
+    }
+
+    if let Some(picked) = &state.last_picked_window {
+        box_col = box_col.child(callout_banner(
+            theme,
+            "apps-hunter-result",
+            tr(lang, "uninstaller.hunter_btn"),
+            tr_fmt(
+                lang,
+                "uninstaller.hunter_result",
+                &[
+                    ("name", &picked.process_name),
+                    ("pid", &picked.pid.to_string()),
+                ],
+            ),
+            k.c.info.fg,
+            k.c.info.bg,
+            k.c.info.border,
+            Vec::new(),
+        ));
+    }
+    if let Some(exp) = &state.last_explanation {
+        box_col = box_col.child(callout_banner(
+            theme,
+            "apps-explainer-card",
+            format!("{} — {}", tr(lang, "explainer.title"), exp.title),
+            format!("{} ({})", exp.summary, exp.safety_notes),
+            k.c.info.fg,
+            k.c.info.bg,
+            k.c.info.border,
+            Vec::new(),
+        ));
+    }
+    if let Some(batch) = &state.last_batch_uninstall {
+        for (bi, res) in batch.results.iter().enumerate() {
+            let st_key = match res.status {
+                BatchUninstallStatus::Pending => "uninstaller.batch_status_pending",
+                BatchUninstallStatus::Running => "uninstaller.batch_status_running",
+                BatchUninstallStatus::Succeeded => "uninstaller.batch_status_succeeded",
+                BatchUninstallStatus::Failed => "uninstaller.batch_status_failed",
+                BatchUninstallStatus::ManualRequired => "uninstaller.batch_status_manual",
+            };
+            box_col = box_col.child(
+                row()
+                    .key(format!("batch-uninstall-res-{bi}"))
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(&res.app_name)
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base),
+                    )
+                    .child(neutral_badge(theme, tr(lang, st_key)))
+                    .child(
+                        text(&res.message)
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .truncate(),
+                    ),
+            );
+        }
+    }
+
+    apply_card_surface(box_col, theme, k.radius.md)
 }
 
 fn render_install_trace_card<S: GuiHost>(
@@ -1072,44 +1282,27 @@ fn render_install_trace_card<S: GuiHost>(
 fn orphan_age_badge_info(lang: Language, reason: &str) -> Option<(&'static str, bool)> {
     let lower = reason.to_ascii_lowercase();
     if lower.contains("> 30 days") || lower.contains(">30 days") {
-        Some((
-            match lang {
-                Language::En => "Stale >30d",
-                Language::Vi => "Cũ >30 ngày",
-            },
-            true,
-        ))
+        Some((tr(lang, "gui.apps.stale_30d"), true))
     } else if lower.contains("within 30 days") {
-        Some((
-            match lang {
-                Language::En => "Recent <30d",
-                Language::Vi => "Gần đây <30 ngày",
-            },
-            false,
-        ))
+        Some((tr(lang, "gui.apps.recent_30d"), false))
     } else {
         None
     }
 }
 
 pub(crate) fn localize_orphan_reason<'a>(lang: Language, reason: &'a str) -> Cow<'a, str> {
-    if lang == Language::En {
-        return Cow::Borrowed(reason);
-    }
     match reason {
         "Ambiguous, short, or vendor-like name; manual review recommended" => {
-            Cow::Borrowed("Tên thư mục ngắn, mơ hồ hoặc theo nhà cung cấp; nên kiểm tra thủ công")
+            Cow::Borrowed(tr(lang, "gui.apps.orphan_reason.ambiguous"))
         }
         "Reverse-DNS bundle identifier with no matching installed app or sibling" => {
-            Cow::Borrowed("Mã gói reverse-DNS không khớp với ứng dụng nào đang cài đặt")
+            Cow::Borrowed(tr(lang, "gui.apps.orphan_reason.rdns"))
         }
         "Uninstalled app data with no matching installed app or sibling and mtime > 30 days" => {
-            Cow::Borrowed("Dữ liệu ứng dụng đã gỡ, không khớp ứng dụng đang cài và đã quá 30 ngày")
+            Cow::Borrowed(tr(lang, "gui.apps.orphan_reason.stale_uninstalled"))
         }
         "Standalone app-named entry with no matching installed app (modified within 30 days)" => {
-            Cow::Borrowed(
-                "Thư mục tên ứng dụng độc lập không khớp ứng dụng đang cài (sửa trong 30 ngày qua)",
-            )
+            Cow::Borrowed(tr(lang, "gui.apps.orphan_reason.recent_uninstalled"))
         }
         other => Cow::Borrowed(other),
     }
@@ -1236,6 +1429,7 @@ fn render_orphans<S: GuiHost>(
         .filter(|o| state.selected_orphan_ids.contains(&o.id))
         .fold(0u64, |acc, o| acc.saturating_add(o.size_bytes));
 
+    let mut def_count = 0usize;
     let mut high_count = 0usize;
     let mut med_count = 0usize;
     let mut low_count = 0usize;
@@ -1245,6 +1439,10 @@ fn render_orphans<S: GuiHost>(
     for entry in all_entries {
         unique_apps.insert(entry.app_guess.to_ascii_lowercase());
         match entry.confidence {
+            RemnantConfidence::Definite => {
+                def_count += 1;
+                high_bytes = high_bytes.saturating_add(entry.size_bytes);
+            }
             RemnantConfidence::High => {
                 high_count += 1;
                 high_bytes = high_bytes.saturating_add(entry.size_bytes);
@@ -1288,10 +1486,11 @@ fn render_orphans<S: GuiHost>(
             )
             .size(MetricTileSize::Compact)
             .accent(k.c.text_accent)
-            .detail(match lang {
-                Language::En => format!("{} former app(s)", unique_apps.len()),
-                Language::Vi => format!("{} ứng dụng cũ", unique_apps.len()),
-            })
+            .detail(tr_args(
+                lang,
+                "gui.apps.former_app_s",
+                &[&unique_apps.len().to_string()],
+            ))
             .build(theme)
             .shrink(),
         )
@@ -1302,10 +1501,15 @@ fn render_orphans<S: GuiHost>(
                 all_entries.len().to_string(),
             )
             .size(MetricTileSize::Compact)
-            .detail(match lang {
-                Language::En => format!("{high_count} high · {med_count} med · {low_count} low"),
-                Language::Vi => format!("{high_count} cao · {med_count} TB · {low_count} thấp"),
-            })
+            .detail(tr_fmt(
+                lang,
+                "gui.apps.high_med_low",
+                &[
+                    ("high_count", &high_count.to_string()),
+                    ("med_count", &med_count.to_string()),
+                    ("low_count", &low_count.to_string()),
+                ],
+            ))
             .build(theme)
             .shrink(),
         )
@@ -1317,10 +1521,11 @@ fn render_orphans<S: GuiHost>(
             )
             .size(MetricTileSize::Compact)
             .accent(k.c.success.fg)
-            .detail(match lang {
-                Language::En => format!("{high_count} safest item(s)"),
-                Language::Vi => format!("{high_count} mục an toàn nhất"),
-            })
+            .detail(tr_fmt(
+                lang,
+                "gui.apps.safest_item_s",
+                &[("high_count", &high_count.to_string())],
+            ))
             .progress(high_ratio, k.c.success.fg)
             .build(theme)
             .shrink(),
@@ -1339,18 +1544,14 @@ fn render_orphans<S: GuiHost>(
             })
             .rolling(true)
             .reduced_motion(reduced_motion)
-            .detail(match lang {
-                Language::En => format!(
-                    "{} of {} selected",
-                    state.selected_orphan_ids.len(),
-                    all_entries.len()
-                ),
-                Language::Vi => format!(
-                    "Đã chọn {}/{} mục",
-                    state.selected_orphan_ids.len(),
-                    all_entries.len()
-                ),
-            })
+            .detail(tr_args(
+                lang,
+                "gui.apps.of_selected",
+                &[
+                    &state.selected_orphan_ids.len().to_string(),
+                    &all_entries.len().to_string(),
+                ],
+            ))
             .progress(selected_ratio, k.c.info.fg)
             .build(theme)
             .shrink(),
@@ -1389,15 +1590,11 @@ fn render_orphans<S: GuiHost>(
 
     for sort_by in OrphanSortBy::ALL {
         let active = state.orphan_sort_by == sort_by;
-        let sort_label = match (sort_by, lang) {
-            (OrphanSortBy::Confidence, Language::En) => "Confidence",
-            (OrphanSortBy::Confidence, Language::Vi) => "Độ tin cậy",
-            (OrphanSortBy::Size, Language::En) => "Size",
-            (OrphanSortBy::Size, Language::Vi) => "Dung lượng",
-            (OrphanSortBy::Name, Language::En) => "App",
-            (OrphanSortBy::Name, Language::Vi) => "Ứng dụng",
-            (OrphanSortBy::Kind, Language::En) => "Category",
-            (OrphanSortBy::Kind, Language::Vi) => "Loại",
+        let sort_label = match sort_by {
+            OrphanSortBy::Confidence => tr(lang, "gui.apps.filter_confidence"),
+            OrphanSortBy::Size => tr(lang, "gui.sort.size"),
+            OrphanSortBy::Name => tr_pick(lang, "App", "Ứng dụng"),
+            OrphanSortBy::Kind => tr_pick(lang, "Category", "Loại"),
         };
         search_sort_row = search_sort_row.child(
             Button::new(sort_label)
@@ -1415,11 +1612,10 @@ fn render_orphans<S: GuiHost>(
         );
     }
     search_sort_row = search_sort_row.child(
-        Button::new(match (state.orphan_sort_desc, lang) {
-            (true, Language::En) => "↓ Desc",
-            (false, Language::En) => "↑ Asc",
-            (true, Language::Vi) => "↓ Giảm",
-            (false, Language::Vi) => "↑ Tăng",
+        Button::new(if state.orphan_sort_desc {
+            tr(lang, "gui.sort.dir_desc")
+        } else {
+            tr(lang, "gui.sort.dir_asc")
         })
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Mini)
@@ -1430,12 +1626,18 @@ fn render_orphans<S: GuiHost>(
         .key("orphans-sort-dir-btn"),
     );
 
-    let conf_options: [(Option<RemnantConfidenceFilter>, &str, usize, &str); 4] = [
+    let conf_options: [(Option<RemnantConfidenceFilter>, &str, usize, &str); 5] = [
         (
             None,
             tr(lang, "upgrade.filter_all"),
             all_entries.len(),
             "all",
+        ),
+        (
+            Some(RemnantConfidenceFilter::Definite),
+            format_remnant_confidence_localized(lang, RemnantConfidence::Definite),
+            def_count,
+            "definite",
         ),
         (
             Some(RemnantConfidenceFilter::High),
@@ -1630,10 +1832,11 @@ fn render_orphans<S: GuiHost>(
     }
 
     bulk_row = bulk_row.child(spacer()).child(
-        text(match lang {
-            Language::En => format!("Showing {} of {}", orphans.len(), all_entries.len()),
-            Language::Vi => format!("Hiển thị {}/{}", orphans.len(), all_entries.len()),
-        })
+        text(tr_args(
+            lang,
+            "gui.apps.showing_of",
+            &[&orphans.len().to_string(), &all_entries.len().to_string()],
+        ))
         .font(k.ty.small)
         .color(k.c.text_faint),
     );
@@ -1664,7 +1867,7 @@ fn render_orphans<S: GuiHost>(
     );
 
     let list_section = if orphans.is_empty() && scanning_apps {
-        skeleton_table_rows(theme, "orphans-scanning-skeleton", 6, reduced_motion)
+        skeleton_table_rows(theme, lang, "orphans-scanning-skeleton", 6, reduced_motion)
     } else if orphans.is_empty() {
         if all_entries.is_empty() {
             let scan_cta = Button::new(tr(lang, "jobs.refresh"))
@@ -1733,7 +1936,7 @@ fn render_orphans<S: GuiHost>(
             let checked = state.selected_orphan_ids.contains(&entry.id);
             let inspected = active_inspect_id == Some(entry.id.as_str());
             let conf_role = match entry.confidence {
-                RemnantConfidence::High => k.c.success,
+                RemnantConfidence::Definite | RemnantConfidence::High => k.c.success,
                 RemnantConfidence::Medium => k.c.warning,
                 RemnantConfidence::Low => k.c.info,
             };
@@ -1902,18 +2105,14 @@ fn render_orphans<S: GuiHost>(
     };
 
     // Floating Frosted-Glass Sticky Action Dock
-    let selected_count_badge = match lang {
-        Language::En => format!(
-            "{} / {} selected",
-            state.selected_orphan_ids.len(),
-            all_entries.len()
-        ),
-        Language::Vi => format!(
-            "Đã chọn {}/{}",
-            state.selected_orphan_ids.len(),
-            all_entries.len()
-        ),
-    };
+    let selected_count_badge = tr_args(
+        lang,
+        "gui.apps.selected",
+        &[
+            &state.selected_orphan_ids.len().to_string(),
+            &all_entries.len().to_string(),
+        ],
+    );
     let clean_cta_label = if state.selected_orphan_ids.is_empty() {
         tr(lang, "gui.apps.clean_orphans").to_string()
     } else {
@@ -2107,13 +2306,7 @@ fn semver_diff_badge(theme: &BroomieTheme, lang: Language, kind: SemVerDiffKind)
             k.c.warning.bg,
             k.c.warning.border,
         ),
-        SemVerDiffKind::Update => neutral_badge(
-            theme,
-            match lang {
-                Language::En => "Update",
-                Language::Vi => "Cập nhật",
-            },
-        ),
+        SemVerDiffKind::Update => neutral_badge(theme, tr(lang, "tab.update")),
     }
 }
 
@@ -2339,11 +2532,10 @@ fn render_outdated<S: GuiHost>(
                 format!(
                     "{}: {}",
                     tr(lang, "upgrade.snapshot_hook"),
-                    match (snap_enabled, lang) {
-                        (true, Language::En) => "Active",
-                        (false, Language::En) => "Off",
-                        (true, Language::Vi) => "Bật",
-                        (false, Language::Vi) => "Tắt",
+                    if snap_enabled {
+                        tr_pick(lang, "Active", "Bật")
+                    } else {
+                        tr(lang, "tools.off")
                     }
                 ),
                 if snap_enabled {
@@ -2366,10 +2558,11 @@ fn render_outdated<S: GuiHost>(
         )
         .child(neutral_badge(
             theme,
-            match lang {
-                Language::En => format!("Cooldown: {cooldown_days}d"),
-                Language::Vi => format!("Chờ ổn định: {cooldown_days} ngày"),
-            },
+            tr_fmt(
+                lang,
+                "gui.apps.cooldown_d",
+                &[("cooldown_days", &cooldown_days.to_string())],
+            ),
         ))
         .child(
             text(tr(lang, "upgrade.cooldown_note"))
@@ -2532,17 +2725,15 @@ fn render_outdated<S: GuiHost>(
             ))
             .child(neutral_badge(
                 theme,
-                match lang {
-                    Language::En => format!("{} manager(s) checked", full_checked.len()),
-                    Language::Vi => format!("Đã kiểm tra {} trình quản lý", full_checked.len()),
-                },
+                tr_args(
+                    lang,
+                    "gui.apps.manager_s_checked",
+                    &[&full_checked.len().to_string()],
+                ),
             ));
         if !all_cmds.is_empty() {
             let cmds_copy = all_cmds.clone();
-            let toast_msg = match lang {
-                Language::En => "Copied all update commands",
-                Language::Vi => "Đã sao chép toàn bộ lệnh cập nhật",
-            };
+            let toast_msg = tr(lang, "gui.apps.copied_all_update_commands");
             status_row = status_row.child(spacer()).child(
                 Button::new(tr(lang, "gui.apps.copy_all_updates"))
                     .variant(ButtonVariant::Outline)
@@ -2585,10 +2776,7 @@ fn render_outdated<S: GuiHost>(
         }
     } else if !all_cmds.is_empty() {
         let cmds_copy = all_cmds.clone();
-        let toast_msg = match lang {
-            Language::En => "Copied all update commands",
-            Language::Vi => "Đã sao chép toàn bộ lệnh cập nhật",
-        };
+        let toast_msg = tr(lang, "gui.apps.copied_all_update_commands");
         body = body.child(
             row()
                 .w_full()
@@ -2598,10 +2786,11 @@ fn render_outdated<S: GuiHost>(
                 .flex_wrap()
                 .child(neutral_badge(
                     theme,
-                    match lang {
-                        Language::En => format!("{} outdated package(s)", unified_rows.len()),
-                        Language::Vi => format!("{} gói cần cập nhật", unified_rows.len()),
-                    },
+                    tr_args(
+                        lang,
+                        "gui.apps.outdated_package_s",
+                        &[&unified_rows.len().to_string()],
+                    ),
                 ))
                 .child(spacer())
                 .child(
@@ -2628,6 +2817,7 @@ fn render_outdated<S: GuiHost>(
     if scanning_apps && unified_rows.is_empty() {
         body = body.child(skeleton_table_rows(
             theme,
+            lang,
             "outdated-scanning-skeleton",
             6,
             reduced_motion,
@@ -2668,11 +2858,67 @@ fn render_outdated<S: GuiHost>(
             state,
             dispatch,
         );
+        let patch_minor_n = unified_rows
+            .iter()
+            .filter(|r| {
+                matches!(
+                    classify_semver_diff(&r.current_version, &r.latest_version),
+                    SemVerDiffKind::Patch | SemVerDiffKind::Minor
+                )
+            })
+            .count();
+        let major_n = unified_rows
+            .iter()
+            .filter(|r| {
+                classify_semver_diff(&r.current_version, &r.latest_version) == SemVerDiffKind::Major
+            })
+            .count();
+        let unknown_n = unified_rows.len().saturating_sub(patch_minor_n + major_n);
+
         let mut matrix = col()
             .key("upgrade-semver-matrix")
             .w_full()
             .min_w(0.0)
-            .gap(6.0);
+            .gap(6.0)
+            .child(
+                row()
+                    .key("upgrade-semver-buckets-row")
+                    .w_full()
+                    .gap(8.0)
+                    .flex_wrap()
+                    .center_y()
+                    .child(neutral_badge(
+                        theme,
+                        format!(
+                            "{} / {}: {}",
+                            tr(lang, "upgrade.bucket_patch"),
+                            tr(lang, "upgrade.bucket_minor"),
+                            patch_minor_n
+                        ),
+                    ))
+                    .child(neutral_badge(
+                        theme,
+                        format!("{}: {}", tr(lang, "upgrade.bucket_major"), major_n),
+                    ))
+                    .child(neutral_badge(
+                        theme,
+                        format!("{}: {}", tr(lang, "upgrade.bucket_unknown"), unknown_n),
+                    ))
+                    .child(
+                        Button::new(tr(lang, "upgrade.bundle_diff"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Mini)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::PickFile(FilePickTarget::MachineBundleVerifyFile),
+                                );
+                            })
+                            .build(k)
+                            .key("upgrade-verify-bundle-btn"),
+                    ),
+            );
         if let Some(bar) = page_bar {
             matrix = matrix.child(bar);
         }
@@ -2727,25 +2973,15 @@ fn render_outdated<S: GuiHost>(
                     ),
                     k.c.warning,
                 ),
-                Some(UpgradeDecision::SkippedFiltered) => (
-                    match lang {
-                        Language::En => "Skipped".to_string(),
-                        Language::Vi => "Bỏ qua".to_string(),
-                    },
-                    k.c.info,
-                ),
+                Some(UpgradeDecision::SkippedFiltered) => {
+                    (tr(lang, "impact.skipped").to_string(), k.c.info)
+                }
                 Some(UpgradeDecision::ManualOnly { reason }) => (
                     format!("{}: {reason}", tr(lang, "upgrade.status_manual")),
                     k.c.warning,
                 ),
                 None if is_pinned => (tr(lang, "upgrade.status_pinned").to_string(), k.c.info),
-                None => (
-                    match lang {
-                        Language::En => "Outdated".to_string(),
-                        Language::Vi => "Cần cập nhật".to_string(),
-                    },
-                    k.c.info,
-                ),
+                None => (tr(lang, "gui.apps.outdated").to_string(), k.c.info),
             };
 
             let checked = matches!(item.decision, Some(UpgradeDecision::Ready));
@@ -2767,11 +3003,10 @@ fn render_outdated<S: GuiHost>(
 
             let mgr_pin = item.manager.clone();
             let name_pin = item.name.clone();
-            let pin_btn = Button::new(match (is_pinned, lang) {
-                (true, Language::En) => "Unpin",
-                (false, Language::En) => "Pin",
-                (true, Language::Vi) => "Bỏ ghim",
-                (false, Language::Vi) => "Ghim",
+            let pin_btn = Button::new(if is_pinned {
+                tr(lang, "gui.apps.unpin")
+            } else {
+                tr(lang, "gui.apps.pin")
             })
             .variant(if is_pinned {
                 ButtonVariant::Submit
@@ -2793,29 +3028,23 @@ fn render_outdated<S: GuiHost>(
             .key(format!("upgrade-pin-btn-{idx}"));
 
             let cmd_copy = item.update_command.clone();
-            let copy_toast = match lang {
-                Language::En => "Update command copied",
-                Language::Vi => "Đã sao chép lệnh cập nhật",
-            };
-            let copy_btn = Button::new(match lang {
-                Language::En => "Copy",
-                Language::Vi => "Chép",
-            })
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Mini)
-            .icon(&glyphs::COPY)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(
-                    s,
-                    tx,
-                    GuiAction::CopyText {
-                        text: cmd_copy.clone(),
-                        toast_message: copy_toast.to_string(),
-                    },
-                );
-            })
-            .build(k)
-            .key(format!("outdated-cmd-{idx}"));
+            let copy_toast = tr(lang, "gui.apps.update_command_copied");
+            let copy_btn = Button::new(tr(lang, "key.copy"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .icon(&glyphs::COPY)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::CopyText {
+                            text: cmd_copy.clone(),
+                            toast_message: copy_toast.to_string(),
+                        },
+                    );
+                })
+                .build(k)
+                .key(format!("outdated-cmd-{idx}"));
 
             let mut top_line = row()
                 .w_full()
@@ -2929,7 +3158,11 @@ fn render_outdated<S: GuiHost>(
                     res.succeeded,
                     res.failed,
                     res.skipped,
-                    if res.dry_run { " [Dry-Run]" } else { "" }
+                    if res.dry_run {
+                        tr(lang, "recovery.tag_dry_run")
+                    } else {
+                        ""
+                    }
                 ),
                 true,
             ));
@@ -2956,6 +3189,7 @@ fn render_outdated<S: GuiHost>(
         for pkg in &bundle.packages {
             bundle_summary.push_str(&format!("{}:{}@{}\n", pkg.manager, pkg.name, pkg.version));
         }
+        let copy_bundle_toast = tr(lang, "upgrade.copied_bundle").to_string();
         body = body.child(
             row()
                 .key("upgrade-machine-bundle-card")
@@ -2969,20 +3203,23 @@ fn render_outdated<S: GuiHost>(
                 .fill(k.c.layer_02)
                 .border(1.0, k.c.border_muted)
                 .child(
-                    text(format!(
-                        "Bundle ({} / {}): {} package(s) across {} manager(s), {} Sparkle app(s)",
-                        bundle.os,
-                        bundle.arch,
-                        bundle.packages.len(),
-                        bundle.managers.len(),
-                        bundle.sparkle_apps.len()
+                    text(tr_fmt(
+                        lang,
+                        "upgrade.bundle_summary",
+                        &[
+                            ("os", &bundle.os),
+                            ("arch", &bundle.arch),
+                            ("pkgs", &bundle.packages.len().to_string()),
+                            ("mgrs", &bundle.managers.len().to_string()),
+                            ("sparkle", &bundle.sparkle_apps.len().to_string()),
+                        ],
                     ))
                     .font(k.ty.small_medium)
                     .color(k.c.text_base),
                 )
                 .child(spacer())
                 .child(
-                    Button::new("Copy Bundle")
+                    Button::new(tr(lang, "upgrade.copy_bundle"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Mini)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -2991,7 +3228,7 @@ fn render_outdated<S: GuiHost>(
                                 tx,
                                 GuiAction::CopyText {
                                     text: bundle_summary.clone(),
-                                    toast_message: "Copied Machine Bundle manifest".to_string(),
+                                    toast_message: copy_bundle_toast.clone(),
                                 },
                             );
                         })
@@ -3006,12 +3243,15 @@ fn render_outdated<S: GuiHost>(
             kv_row(
                 theme,
                 tr(lang, "upgrade.bundle_diff"),
-                format!(
-                    "+{} added • -{} removed • ~{} changed • {} unchanged",
-                    diff.added.len(),
-                    diff.removed.len(),
-                    diff.changed.len(),
-                    diff.unchanged_count
+                tr_fmt(
+                    lang,
+                    "upgrade.bundle_diff_summary",
+                    &[
+                        ("added", &diff.added.len().to_string()),
+                        ("removed", &diff.removed.len().to_string()),
+                        ("changed", &diff.changed.len().to_string()),
+                        ("unchanged", &diff.unchanged_count.to_string()),
+                    ],
                 ),
                 true,
             )
@@ -3023,15 +3263,7 @@ fn render_outdated<S: GuiHost>(
         theme,
         "apps-universal-upgrade-card",
         tr(lang, "upgrade.title"),
-        Some(match lang {
-            Language::En => {
-                "Unified SemVer diff matrix across OS & toolchain managers with 1-click pinning"
-            }
-            Language::Vi => {
-                "Ma trận nâng cấp SemVer hợp nhất cho mọi trình quản lý gói với nút ghim 1 lần bấm"
-            }
-        }
-        .to_string()),
+        Some(tr(lang, "gui.apps.unified_semver_diff_matrix_across").to_string()),
         Some(k.c.info.fg),
         None,
         vec![preview_btn, dry_run_btn, apply_btn],
@@ -3052,17 +3284,15 @@ fn render_outdated<S: GuiHost>(
                     .join(" && ")
             })
             .unwrap_or_default();
-        let dock_toast = match lang {
-            Language::En => "Copied selected upgrade commands",
-            Language::Vi => "Đã sao chép lệnh nâng cấp đã chọn",
-        };
+        let dock_toast = tr(lang, "gui.apps.copied_selected_upgrade_commands");
         let dock = StickyActionDock::new("upgrade-sticky-dock")
             .leading(status_pill(
                 theme,
-                match lang {
-                    Language::En => format!("{ready_count} package(s) selected"),
-                    Language::Vi => format!("Đã chọn {ready_count} gói"),
-                },
+                tr_fmt(
+                    lang,
+                    "gui.apps.package_s_selected",
+                    &[("ready_count", &ready_count.to_string())],
+                ),
                 k.c.info.fg,
                 k.c.info.bg,
                 k.c.info.border,
@@ -3158,7 +3388,7 @@ fn render_startup<S: GuiHost>(
             theme,
             "startup-empty",
             tr(lang, "gui.apps.tab_startup"),
-            "No startup items match the current search filter.",
+            tr(lang, "apps.startup.empty_filtered"),
         );
     }
 
@@ -3321,19 +3551,21 @@ fn render_extensions<S: GuiHost>(
                 theme,
                 "extensions-empty",
                 tr(lang, "privacy.extensions"),
-                match lang {
-                    Language::En => {
-                        "No browser extensions found or scanned yet. Click Refresh to inspect installed extensions."
-                    }
-                    Language::Vi => {
-                        "Chưa tìm thấy hoặc chưa quét tiện ích trình duyệt. Nhấn Làm mới để kiểm tra."
-                    }
-                },
+                tr(lang, "gui.apps.no_browser_extensions_found_or"),
             ));
     }
 
+    let (e_start, e_end, exts_pager) = pagination_bar_with_page_size(
+        theme,
+        "apps-extensions",
+        GuiListKind::AppsExtensions,
+        exts.len(),
+        25,
+        state,
+        dispatch,
+    );
     let mut list_col = col().w_full().min_h(0.0).gap(6.0);
-    for (idx, ext) in exts.iter().take(60).enumerate() {
+    for (idx, ext) in exts[e_start..e_end].iter().enumerate() {
         let has_critical = ext
             .risk_flags
             .iter()
@@ -3423,14 +3655,21 @@ fn render_extensions<S: GuiHost>(
                 .child(
                     col().grow(1.0).shrink().gap(4.0).child(badge_row).child(
                         text(format!(
-                            "{} • {} • perms: {}",
+                            "{} • {} • {}",
                             ext.id,
                             ext.path.display(),
-                            if ext.permissions.is_empty() {
-                                "—".to_string()
-                            } else {
-                                ext.permissions.join(", ")
-                            }
+                            tr_fmt(
+                                lang,
+                                "apps.extensions.perms",
+                                &[(
+                                    "list",
+                                    &if ext.permissions.is_empty() {
+                                        "—".to_string()
+                                    } else {
+                                        ext.permissions.join(", ")
+                                    },
+                                )],
+                            )
                         ))
                         .font(k.ty.mono)
                         .color(k.c.text_muted)
@@ -3443,6 +3682,9 @@ fn render_extensions<S: GuiHost>(
                         .color(k.c.text_accent),
                 ),
         );
+    }
+    if let Some(pager_el) = exts_pager {
+        list_col = list_col.child(pager_el);
     }
 
     col()
@@ -3491,7 +3733,7 @@ fn trust_badge(theme: &BroomieTheme, lang: broomie_core::Language, status: Trust
             k.c.danger.bg,
             k.c.danger.border,
         ),
-        TrustStatus::Unknown => neutral_badge(theme, "Unknown"),
+        TrustStatus::Unknown => neutral_badge(theme, tr(lang, "monitor.smart_unknown")),
     }
 }
 
@@ -3539,7 +3781,11 @@ fn render_persistence<S: GuiHost>(
         bar = bar
             .child(neutral_badge(
                 theme,
-                format!("{} total", report.total_count),
+                tr_fmt(
+                    lang,
+                    "persistence.total_count",
+                    &[("count", &report.total_count.to_string())],
+                ),
             ))
             .child(neutral_badge(
                 theme,
@@ -3622,8 +3868,17 @@ fn render_persistence<S: GuiHost>(
         ));
     }
 
+    let (p_start, p_end, persist_pager) = pagination_bar_with_page_size(
+        theme,
+        "apps-persistence",
+        GuiListKind::AppsPersistence,
+        entries.len(),
+        25,
+        state,
+        dispatch,
+    );
     let mut list_col = col().w_full().min_h(0.0).gap(6.0);
-    for (idx, entry) in entries.iter().take(80).enumerate() {
+    for (idx, entry) in entries[p_start..p_end].iter().enumerate() {
         let mut badge_row = row()
             .w_full()
             .gap(6.0)
@@ -3707,6 +3962,9 @@ fn render_persistence<S: GuiHost>(
         }
 
         list_col = list_col.child(row_el);
+    }
+    if let Some(pager_el) = persist_pager {
+        list_col = list_col.child(pager_el);
     }
 
     out.child(list_col)
@@ -3794,6 +4052,7 @@ mod tests {
                         released_at: None,
                         release_notes_url: None,
                         requires_elevation: false,
+                        semver_bucket: Default::default(),
                     },
                     decision: UpgradeDecision::Ready,
                 },
@@ -3812,6 +4071,7 @@ mod tests {
                         released_at: None,
                         release_notes_url: None,
                         requires_elevation: false,
+                        semver_bucket: Default::default(),
                     },
                     decision: UpgradeDecision::Ready,
                 },
@@ -3831,6 +4091,7 @@ mod tests {
                         released_at: None,
                         release_notes_url: None,
                         requires_elevation: false,
+                        semver_bucket: Default::default(),
                     },
                     decision: UpgradeDecision::SkippedPinned,
                 },

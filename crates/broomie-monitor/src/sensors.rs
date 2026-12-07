@@ -12,6 +12,10 @@ use broomie_platform::ProcessInspector;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+pub use crate::resources::{
+    EnergyImpactTier, ProcessEnergyImpact, ProcessEnergyInput, compute_process_energy_impacts,
+};
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::cmd::run_command_bounded;
 
@@ -146,6 +150,27 @@ pub struct ParsedDrmFdinfo {
     pub gtt_bytes: u64,
 }
 
+/// Neural Processing Unit (NPU / Apple ANE / Intel VPU / AMD XDNA) telemetry.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NpuTelemetry {
+    /// Whether an NPU / ANE accelerator device was detected on the host.
+    pub available: bool,
+    /// Hardware vendor (`Intel`, `AMD`, `Apple`, `Qualcomm`, etc.).
+    pub vendor: Option<String>,
+    /// Accelerator model or SoC ANE label.
+    pub model: Option<String>,
+    /// Kernel driver or telemetry backend (`amdxdna`, `intel_vpu`, `IOReport`, `PDH`, etc.).
+    pub driver: Option<String>,
+    /// Current NPU utilization percentage (`0.0..=100.0`), if exposed.
+    pub utilization_percent: Option<f32>,
+    /// NPU / ANE power draw in Watts, if exposed.
+    pub power_watts: Option<f32>,
+    /// NPU memory usage in bytes, if exposed.
+    pub memory_used_bytes: Option<u64>,
+    /// Diagnostic note explaining availability or partial telemetry.
+    pub note: Option<String>,
+}
+
 /// Combined platform deep-sensor telemetry snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeepSensorsSnapshot {
@@ -161,6 +186,9 @@ pub struct DeepSensorsSnapshot {
     pub gpus: Vec<GpuDeviceTelemetry>,
     /// Per-process GPU engine & VRAM usage (populated on Linux DRM `fdinfo`).
     pub process_gpu_usage: Vec<ProcessGpuUsage>,
+    /// Neural Processing Unit / Apple Neural Engine telemetry.
+    #[serde(default)]
+    pub npu: Option<NpuTelemetry>,
     /// Diagnostic notes about unavailable or partial probes.
     pub notes: Vec<String>,
 }
@@ -651,6 +679,11 @@ pub fn sample_deep_sensors(inspector: &dyn ProcessInspector) -> DeepSensorsSnaps
             linux_psi: None,
             gpus: Vec::new(),
             process_gpu_usage: Vec::new(),
+            npu: Some(NpuTelemetry {
+                available: false,
+                note: Some("NPU telemetry is unsupported on this OS.".to_string()),
+                ..Default::default()
+            }),
             notes: vec!["Deep platform sensors are not implemented for this OS.".to_string()],
         }
     }
@@ -834,6 +867,8 @@ fn sample_linux_deep_sensors(
         notes.push("Process list unavailable for DRM fdinfo GPU attribution.".to_string());
     }
 
+    let npu = sample_linux_accel_npu();
+
     DeepSensorsSnapshot {
         captured_at,
         platform,
@@ -841,6 +876,7 @@ fn sample_linux_deep_sensors(
         linux_psi,
         gpus,
         process_gpu_usage,
+        npu: Some(npu),
         notes,
     }
 }
@@ -909,19 +945,72 @@ fn sample_macos_deep_sensors(captured_at: DateTime<Utc>, platform: String) -> De
         notes.push("Rootless ioreg AppleARMIODevice/NVMe probes returned no data.".to_string());
     }
 
-    let apple_silicon = parse_macos_ioreg_apple_silicon(
+    let mut apple_silicon = parse_macos_ioreg_apple_silicon(
         &combined_ioreg,
         soc_brand.as_deref(),
         mem_pressure.as_deref(),
     );
+
+    let mut gpus = query_macos_ioaccelerator_native();
+    if gpus.is_empty()
+        && let Some(accel_raw) = remaining_budget(deadline).and_then(|budget| {
+            run_command_bounded(
+                "ioreg",
+                &["-rlc", "IOAccelerator"],
+                budget.min(Duration::from_millis(350)),
+                SENSORS_MAX_CMD_BYTES,
+            )
+        })
+    {
+        gpus = parse_macos_ioaccelerator_ioreg(&accel_raw);
+    }
+
+    let mut ane_busy_percent: Option<f32> = None;
+    if let Some(ioreport) = query_macos_ioreport_native() {
+        if apple_silicon.gpu_power_watts.is_none() {
+            apple_silicon.gpu_power_watts = ioreport.gpu_power_watts;
+        }
+        if apple_silicon.ane_power_watts.is_none() {
+            apple_silicon.ane_power_watts = ioreport.ane_power_watts;
+        }
+        if apple_silicon.cpu_power_watts.is_none() {
+            apple_silicon.cpu_power_watts = ioreport.cpu_power_watts;
+        }
+        if let Some(gpu_busy) = ioreport.gpu_busy_percent {
+            if let Some(first) = gpus.first_mut() {
+                if first.busy_percent.is_none() {
+                    first.busy_percent = Some(gpu_busy);
+                }
+            } else {
+                gpus.push(GpuDeviceTelemetry {
+                    card: "gpu0".to_string(),
+                    vendor: apple_silicon
+                        .soc_model
+                        .clone()
+                        .unwrap_or_else(|| "Apple GPU".to_string()),
+                    busy_percent: Some(gpu_busy),
+                    vram_used_bytes: None,
+                    vram_total_bytes: None,
+                    temp_celsius: apple_silicon.gpu_temp_celsius,
+                });
+            }
+        }
+        if let Some(ane_busy) = ioreport.ane_busy_percent {
+            ane_busy_percent = Some(ane_busy);
+            notes.push(format!("ANE utilization (IOReport): {ane_busy:.1}%"));
+        }
+    }
+
+    let npu = build_macos_ane_npu_telemetry(&apple_silicon, ane_busy_percent);
 
     DeepSensorsSnapshot {
         captured_at,
         platform,
         apple_silicon: Some(apple_silicon),
         linux_psi: None,
-        gpus: Vec::new(),
+        gpus,
         process_gpu_usage: Vec::new(),
+        npu: Some(npu),
         notes,
     }
 }
@@ -932,49 +1021,94 @@ fn sample_windows_deep_sensors(
     platform: String,
 ) -> DeepSensorsSnapshot {
     let mut notes = Vec::new();
-    let mut gpus = Vec::new();
+    let mut gpus = query_windows_dxgi_gpus();
+    let pdh_gpu = query_windows_pdh_gpu_engine();
 
-    let ps_cmd = "Get-CimInstance -ClassName Win32_VideoController -ErrorAction SilentlyContinue | Select-Object Name,AdapterRAM | ConvertTo-Json -Compress";
-    if let Some(raw) = run_command_bounded(
-        "powershell",
-        &["-NoProfile", "-NonInteractive", "-Command", ps_cmd],
-        SENSORS_TOTAL_BUDGET,
-        SENSORS_MAX_CMD_BYTES,
-    ) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) {
-            let items: Vec<&serde_json::Map<String, serde_json::Value>> = match &val {
-                serde_json::Value::Array(arr) => arr.iter().filter_map(|v| v.as_object()).collect(),
-                serde_json::Value::Object(obj) => vec![obj],
-                _ => Vec::new(),
-            };
-            for (idx, obj) in items.into_iter().enumerate() {
-                let name = obj
-                    .get("Name")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("GPU");
-                let vram_total = obj.get("AdapterRAM").and_then(|v| v.as_u64());
-                gpus.push(GpuDeviceTelemetry {
-                    card: format!("gpu{idx}"),
-                    vendor: name.to_string(),
-                    busy_percent: None,
-                    vram_used_bytes: None,
-                    vram_total_bytes: vram_total,
-                    temp_celsius: None,
-                });
+    if let Some(ref pdh) = pdh_gpu {
+        if let Some(first) = gpus.first_mut()
+            && first.busy_percent.is_none()
+        {
+            first.busy_percent = Some(pdh.total_busy_percent);
+        }
+        for gpu in &mut gpus {
+            if let Some(&luid_busy) = pdh.by_luid_hex.get(&gpu.card) {
+                gpu.busy_percent = Some(luid_busy);
             }
         }
-    } else {
-        notes.push(
-            "Windows GPU/thermal CIM probe timed out or unavailable; returning partial snapshot."
-                .to_string(),
-        );
+    }
+
+    if let Some(nvml_gpus) = query_windows_nvml_gpus() {
+        for nv in nvml_gpus {
+            if let Some(existing) = gpus
+                .iter_mut()
+                .find(|g| g.vendor.eq_ignore_ascii_case("NVIDIA") || g.vendor.contains("NVIDIA"))
+            {
+                if existing.temp_celsius.is_none() {
+                    existing.temp_celsius = nv.temp_celsius;
+                }
+                if existing.busy_percent.is_none() {
+                    existing.busy_percent = nv.busy_percent;
+                }
+                if existing.vram_used_bytes.is_none() {
+                    existing.vram_used_bytes = nv.vram_used_bytes;
+                }
+                if existing.vram_total_bytes.is_none() {
+                    existing.vram_total_bytes = nv.vram_total_bytes;
+                }
+            } else {
+                gpus.push(nv);
+            }
+        }
+    }
+
+    if gpus.is_empty() {
+        let ps_cmd = "Get-CimInstance -ClassName Win32_VideoController -ErrorAction SilentlyContinue | Select-Object Name,AdapterRAM | ConvertTo-Json -Compress";
+        if let Some(raw) = run_command_bounded(
+            "powershell",
+            &["-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+            SENSORS_TOTAL_BUDGET,
+            SENSORS_MAX_CMD_BYTES,
+        ) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) {
+                let items: Vec<&serde_json::Map<String, serde_json::Value>> = match &val {
+                    serde_json::Value::Array(arr) => {
+                        arr.iter().filter_map(|v| v.as_object()).collect()
+                    }
+                    serde_json::Value::Object(obj) => vec![obj],
+                    _ => Vec::new(),
+                };
+                for (idx, obj) in items.into_iter().enumerate() {
+                    let name = obj
+                        .get("Name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("GPU");
+                    let vram_total = obj.get("AdapterRAM").and_then(|v| v.as_u64());
+                    gpus.push(GpuDeviceTelemetry {
+                        card: format!("gpu{idx}"),
+                        vendor: name.to_string(),
+                        busy_percent: pdh_gpu.as_ref().map(|p| p.total_busy_percent),
+                        vram_used_bytes: None,
+                        vram_total_bytes: vram_total,
+                        temp_celsius: None,
+                    });
+                }
+            }
+        } else {
+            notes.push(
+                "Windows GPU/thermal DXGI+PDH+CIM probe unavailable; returning partial snapshot."
+                    .to_string(),
+            );
+        }
     }
 
     if gpus.is_empty() && notes.is_empty() {
         notes.push("No Windows GPU telemetry entries reported.".to_string());
     }
+
+    let npu = build_windows_npu_from_pdh(pdh_gpu.as_ref());
+    let process_gpu_usage = pdh_gpu.map(|p| p.per_pid_usage).unwrap_or_default();
 
     DeepSensorsSnapshot {
         captured_at,
@@ -982,7 +1116,1938 @@ fn sample_windows_deep_sensors(
         apple_silicon: None,
         linux_psi: None,
         gpus,
-        process_gpu_usage: Vec::new(),
+        process_gpu_usage,
+        npu: Some(npu),
         notes,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-OS Pure Parsers & Native GPU/ANE FFI (PDH + DXGI + NVML + IOKit/IOReport)
+// ---------------------------------------------------------------------------
+
+/// Parsed Windows PDH `\GPU Engine(*)\Utilization Percentage` instance identifier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PdhGpuEngineInstance {
+    /// Process identifier (`pid_<N>`).
+    pub pid: u32,
+    /// Formatted adapter LUID key (`luid_0x..._0x...`).
+    pub luid_key: String,
+    /// Physical adapter index (`phys_<N>`).
+    pub phys_index: u32,
+    /// Engine index (`eng_<N>`).
+    pub eng_index: u32,
+    /// Engine type string (e.g. `3D`, `Compute`, `Copy`, `VideoDecode`).
+    pub eng_type: String,
+}
+
+/// Aggregated GPU utilization from PDH GPU Engine samples.
+#[derive(Debug, Clone, Default)]
+pub struct PdhGpuUtilizationSummary {
+    /// Peak/total GPU utilization percentage (`0.0..=100.0`).
+    pub total_busy_percent: f32,
+    /// Peak utilization keyed by adapter LUID string.
+    pub by_luid_hex: std::collections::HashMap<String, f32>,
+    /// Per-process GPU utilization summaries.
+    pub per_pid_usage: Vec<ProcessGpuUsage>,
+    /// Peak NPU engine utilization percentage (`*NPU*`), if any NPU engine instances reported.
+    pub npu_busy_percent: Option<f32>,
+}
+
+/// Parses a Windows PDH GPU Engine counter instance string such as
+/// `pid_4242_luid_0x00000000_0x00010A42_phys_0_eng_0_engtype_3D`.
+pub fn parse_pdh_gpu_engine_instance(instance: &str) -> Option<PdhGpuEngineInstance> {
+    let trimmed = instance.trim();
+    let rest = trimmed.strip_prefix("pid_")?;
+    let (pid_str, after_pid) = rest.split_once("_luid_")?;
+    let pid = pid_str.parse::<u32>().ok()?;
+
+    let (luid_part, after_luid) = after_pid.split_once("_phys_")?;
+    let (phys_str, after_phys) = after_luid.split_once("_eng_")?;
+    let phys_index = phys_str.parse::<u32>().ok()?;
+
+    let (eng_str, eng_type) = after_phys.split_once("_engtype_")?;
+    let eng_index = eng_str.parse::<u32>().ok()?;
+    if eng_type.is_empty() {
+        return None;
+    }
+
+    Some(PdhGpuEngineInstance {
+        pid,
+        luid_key: format!("luid_{luid_part}"),
+        phys_index,
+        eng_index,
+        eng_type: eng_type.to_string(),
+    })
+}
+
+/// Aggregates Windows PDH GPU Engine counter samples into adapter-level and per-process telemetry.
+pub fn aggregate_pdh_gpu_utilization(samples: &[(&str, f64)]) -> PdhGpuUtilizationSummary {
+    use std::collections::HashMap;
+
+    let mut luid_engine_totals: HashMap<(String, u32, String), f64> = HashMap::new();
+    let mut pid_engine_totals: HashMap<(u32, String), f64> = HashMap::new();
+    let mut npu_total: Option<f64> = None;
+
+    for &(instance, value) in samples {
+        if !value.is_finite() || value < 0.0 {
+            continue;
+        }
+        let Some(parsed) = parse_pdh_gpu_engine_instance(instance) else {
+            if instance.to_ascii_lowercase().contains("npu") {
+                *npu_total.get_or_insert(0.0) += value;
+            }
+            continue;
+        };
+        if parsed.eng_type.to_ascii_lowercase().contains("npu") {
+            *npu_total.get_or_insert(0.0) += value;
+        }
+        let luid_key = (
+            parsed.luid_key.clone(),
+            parsed.eng_index,
+            parsed.eng_type.clone(),
+        );
+        *luid_engine_totals.entry(luid_key).or_insert(0.0) += value;
+
+        let pid_key = (parsed.pid, parsed.eng_type);
+        *pid_engine_totals.entry(pid_key).or_insert(0.0) += value;
+    }
+
+    let mut by_luid_hex: HashMap<String, f32> = HashMap::new();
+    let mut total_busy = 0.0f32;
+    for ((luid, _, _), pct) in luid_engine_totals {
+        let clamped = (pct as f32).clamp(0.0, 100.0);
+        let entry = by_luid_hex.entry(luid).or_insert(0.0);
+        if clamped > *entry {
+            *entry = clamped;
+        }
+        if clamped > total_busy {
+            total_busy = clamped;
+        }
+    }
+
+    let mut per_pid_map: HashMap<u32, (String, f64)> = HashMap::new();
+    for ((pid, eng_type), pct) in pid_engine_totals {
+        let clamped = pct.clamp(0.0, 100.0);
+        if clamped <= 0.0 {
+            continue;
+        }
+        let entry = per_pid_map
+            .entry(pid)
+            .or_insert_with(|| (eng_type.clone(), 0.0));
+        if clamped > entry.1 {
+            *entry = (eng_type, clamped);
+        }
+    }
+
+    let mut per_pid_usage: Vec<ProcessGpuUsage> = per_pid_map
+        .into_iter()
+        .map(|(pid, (engine, pct))| ProcessGpuUsage {
+            pid,
+            process_name: String::new(),
+            driver: "wddm".to_string(),
+            engine,
+            // Encode tenths of percent in `busy_ns`? Wait: keep `busy_ns` in nanoseconds
+            // corresponding to a 1-second PDH sample (`pct% * 10_000_000 ns`).
+            busy_ns: (pct * 10_000_000.0).round() as u64,
+            vram_bytes: 0,
+            gtt_bytes: 0,
+        })
+        .collect();
+    per_pid_usage.sort_by(|a, b| b.busy_ns.cmp(&a.busy_ns).then_with(|| a.pid.cmp(&b.pid)));
+
+    PdhGpuUtilizationSummary {
+        total_busy_percent: total_busy,
+        by_luid_hex,
+        per_pid_usage,
+        npu_busy_percent: npu_total.map(|v| (v as f32).clamp(0.0, 100.0)),
+    }
+}
+
+/// Normalizes a PCI vendor ID to a human-readable GPU vendor string.
+pub fn normalize_gpu_vendor_id(vendor_id: u32) -> &'static str {
+    match vendor_id {
+        0x10DE => "NVIDIA",
+        0x1002 => "AMD",
+        0x8086 => "Intel",
+        0x1414 => "Microsoft",
+        0x106B => "Apple",
+        _ => "Unknown",
+    }
+}
+
+/// Parses `ioreg -rlc IOAccelerator` output into macOS [`GpuDeviceTelemetry`] entries.
+pub fn parse_macos_ioaccelerator_ioreg(raw: &str) -> Vec<GpuDeviceTelemetry> {
+    let mut gpus = Vec::new();
+    let mut cur_card: Option<String> = None;
+    let mut cur_vendor = "Apple".to_string();
+    let mut cur_busy: Option<f32> = None;
+    let mut cur_vram_used: Option<u64> = None;
+    let mut cur_vram_total: Option<u64> = None;
+
+    let flush = |gpus: &mut Vec<GpuDeviceTelemetry>,
+                 card: &mut Option<String>,
+                 vendor: &mut String,
+                 busy: &mut Option<f32>,
+                 used: &mut Option<u64>,
+                 total: &mut Option<u64>| {
+        if let Some(c) = card.take()
+            && (busy.is_some() || used.is_some() || total.is_some())
+        {
+            gpus.push(GpuDeviceTelemetry {
+                card: c,
+                vendor: vendor.clone(),
+                busy_percent: *busy,
+                vram_used_bytes: *used,
+                vram_total_bytes: *total,
+                temp_celsius: None,
+            });
+        }
+        *vendor = "Apple".to_string();
+        *busy = None;
+        *used = None;
+        *total = None;
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(after) = trimmed.strip_prefix("+-o ") {
+            flush(
+                &mut gpus,
+                &mut cur_card,
+                &mut cur_vendor,
+                &mut cur_busy,
+                &mut cur_vram_used,
+                &mut cur_vram_total,
+            );
+            let name = after.split('<').next().unwrap_or(after).trim().to_string();
+            cur_card = Some(name);
+            continue;
+        }
+        let Some((lhs, rhs)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = lhs.trim().trim_matches('"');
+        let key_lower = key.to_ascii_lowercase();
+        let val = rhs.trim();
+
+        if key_lower == "model" {
+            let cleaned = val.trim_matches('"').trim();
+            if !cleaned.is_empty() {
+                cur_vendor = cleaned.to_string();
+            }
+        } else if key_lower == "performance statistics" || key_lower == "performancestatistics" {
+            // Inline dict `{ "Device Utilization %" = 12, "In use system memory" = 4096, ... }`
+            for pair in val.trim_matches(|c| c == '{' || c == '}').split(',') {
+                let Some((pk, pv)) = pair.split_once('=') else {
+                    continue;
+                };
+                let pkl = pk.trim().trim_matches('"').to_ascii_lowercase();
+                if let Some(num) = parse_first_f32_token(pv) {
+                    if pkl.contains("device utilization") || pkl.contains("gpu activity") {
+                        cur_busy = Some(num.clamp(0.0, 100.0));
+                    } else if pkl == "vramusedbytes"
+                        || pkl == "in use system memory"
+                        || pkl == "in use system memory (driver)"
+                    {
+                        cur_vram_used = Some(num.max(0.0).round() as u64);
+                    } else if pkl == "vramtotalbytes" || pkl == "alloc system memory" {
+                        cur_vram_total = Some(num.max(0.0).round() as u64);
+                    }
+                }
+            }
+        } else if (key_lower.contains("device utilization") || key_lower.contains("gpu activity"))
+            && let Some(num) = parse_first_f32_token(val)
+        {
+            cur_busy = Some(num.clamp(0.0, 100.0));
+        } else if (key_lower == "vramusedbytes" || key_lower == "in use system memory")
+            && let Some(v) = val.parse::<u64>().ok()
+        {
+            cur_vram_used = Some(v);
+        } else if (key_lower == "vramtotalbytes" || key_lower == "alloc system memory")
+            && let Some(v) = val.parse::<u64>().ok()
+        {
+            cur_vram_total = Some(v);
+        }
+    }
+
+    flush(
+        &mut gpus,
+        &mut cur_card,
+        &mut cur_vendor,
+        &mut cur_busy,
+        &mut cur_vram_used,
+        &mut cur_vram_total,
+    );
+    gpus
+}
+
+/// Summary of macOS `IOReport` GPU & ANE utilization and energy telemetry.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MacOsIoReportSummary {
+    /// GPU active utilization percentage (`0.0..=100.0`).
+    pub gpu_busy_percent: Option<f32>,
+    /// Apple Neural Engine active utilization percentage (`0.0..=100.0`).
+    pub ane_busy_percent: Option<f32>,
+    /// CPU package power in Watts from `Energy Model`.
+    pub cpu_power_watts: Option<f32>,
+    /// GPU power in Watts from `Energy Model`.
+    pub gpu_power_watts: Option<f32>,
+    /// ANE power in Watts from `Energy Model`.
+    pub ane_power_watts: Option<f32>,
+}
+
+/// Decodes macOS `IOReport` channel readings `(group, channel_name, active_residency_or_uj, total_residency)`
+/// over `sample_duration_secs` into [`MacOsIoReportSummary`].
+pub fn parse_macos_ioreport_channels(
+    channels: &[(&str, &str, u64, u64)],
+    sample_duration_secs: f32,
+) -> MacOsIoReportSummary {
+    let mut summary = MacOsIoReportSummary::default();
+    let dt = sample_duration_secs.max(1e-3);
+
+    for &(group, channel, val, total) in channels {
+        let gl = group.to_ascii_lowercase();
+        let cl = channel.to_ascii_lowercase();
+
+        if gl.contains("gpu") && total > 0 {
+            let pct = ((val as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32;
+            if cl.contains("idle") || cl == "off" {
+                let busy = (100.0 - pct).clamp(0.0, 100.0);
+                summary.gpu_busy_percent =
+                    Some(summary.gpu_busy_percent.map_or(busy, |b| b.max(busy)));
+            } else if cl.contains("active") || cl.contains("gpuph") || cl.contains("p1") {
+                summary.gpu_busy_percent =
+                    Some(summary.gpu_busy_percent.map_or(pct, |b| b.max(pct)));
+            }
+        } else if gl.contains("ane") && total > 0 {
+            let pct = ((val as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32;
+            if cl.contains("idle") || cl == "off" {
+                let busy = (100.0 - pct).clamp(0.0, 100.0);
+                summary.ane_busy_percent =
+                    Some(summary.ane_busy_percent.map_or(busy, |b| b.max(busy)));
+            } else if cl.contains("active") || cl.contains("on") {
+                summary.ane_busy_percent =
+                    Some(summary.ane_busy_percent.map_or(pct, |b| b.max(pct)));
+            }
+        } else if gl.contains("energy") {
+            // IOReport Energy Model reports microjoules (or millijoules on older kernels).
+            // Values > 1_000_000 uJ over a short interval correspond to Watts = uJ / 1e6 / dt.
+            let watts = (val as f32) / 1_000_000.0 / dt;
+            if cl.contains("gpu") {
+                summary.gpu_power_watts = Some(watts);
+            } else if cl.contains("ane") {
+                summary.ane_power_watts = Some(watts);
+            } else if cl.contains("cpu") || cl.contains("ecpu") || cl.contains("pcpu") {
+                summary.cpu_power_watts = Some(summary.cpu_power_watts.unwrap_or(0.0) + watts);
+            }
+        }
+    }
+
+    summary
+}
+
+/// Normalizes an `IOReport` Energy Model integer counter to microjoules (`uJ`) using its unit label.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn normalize_ioreport_energy_uj(raw: u64, unit_label: Option<&str>) -> u64 {
+    match unit_label.map(str::trim) {
+        Some("mJ") | Some("mj") => raw.saturating_mul(1_000),
+        Some("nJ") | Some("nj") => raw / 1_000,
+        Some("J") | Some("j") => raw.saturating_mul(1_000_000),
+        _ => raw, // "uJ" or unknown defaults to microjoules
+    }
+}
+
+/// Summarizes multi-state `IOReport` residencies (e.g. `IDLE`/`OFF` vs `P1`/`P2`/`ACTIVE`) into a
+/// single `(group, channel, active_residency, total_residency)` tuple for [`parse_macos_ioreport_channels`].
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn summarize_ioreport_state_residencies(
+    group: &str,
+    channel: &str,
+    states: &[(&str, u64)],
+) -> Option<(String, String, u64, u64)> {
+    let total: u64 = states
+        .iter()
+        .map(|(_, v)| *v)
+        .fold(0u64, u64::saturating_add);
+    if total == 0 {
+        return None;
+    }
+
+    let mut idle_sum = 0u64;
+    let mut has_idle_state = false;
+    for &(name, val) in states {
+        let nl = name.trim().to_ascii_lowercase();
+        if nl == "idle" || nl == "off" || nl == "inact" || nl.contains("idle") {
+            has_idle_state = true;
+            idle_sum = idle_sum.saturating_add(val);
+        }
+    }
+
+    if has_idle_state {
+        return Some((
+            group.to_string(),
+            "IDLE".to_string(),
+            idle_sum.min(total),
+            total,
+        ));
+    }
+
+    // Fallback when only explicit active states are reported alongside unknown states.
+    let active_sum: u64 = states
+        .iter()
+        .filter(|(name, _)| {
+            let nl = name.trim().to_ascii_lowercase();
+            nl.contains("active") || nl == "on" || nl.starts_with('p') || nl.starts_with('v')
+        })
+        .map(|(_, v)| *v)
+        .fold(0u64, u64::saturating_add);
+
+    if active_sum > 0 {
+        Some((
+            group.to_string(),
+            "ACTIVE".to_string(),
+            active_sum.min(total),
+            total,
+        ))
+    } else {
+        Some((group.to_string(), channel.to_string(), 0, total))
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_dxgi {
+    use super::*;
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct Guid {
+        pub data1: u32,
+        pub data2: u16,
+        pub data3: u16,
+        pub data4: [u8; 8],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct DxgiLuid {
+        pub low_part: u32,
+        pub high_part: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct DxgiAdapterDesc1 {
+        pub description: [u16; 128],
+        pub vendor_id: u32,
+        pub device_id: u32,
+        pub sub_sys_id: u32,
+        pub revision: u32,
+        pub dedicated_video_memory: usize,
+        pub dedicated_system_memory: usize,
+        pub shared_system_memory: usize,
+        pub adapter_luid: DxgiLuid,
+        pub flags: u32,
+    }
+
+    impl Default for DxgiAdapterDesc1 {
+        fn default() -> Self {
+            // SAFETY: `DxgiAdapterDesc1` is a plain-old-data C struct.
+            unsafe { std::mem::zeroed() }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct DxgiQueryVideoMemoryInfo {
+        pub budget: u64,
+        pub current_usage: u64,
+        pub available_for_reservation: u64,
+        pub current_reservation: u64,
+    }
+
+    #[repr(C)]
+    pub struct IDXGIFactory1Vtbl {
+        pub query_interface:
+            unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+        pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        pub release: unsafe extern "system" fn(*mut c_void) -> u32,
+        pub set_private_data: *const c_void,
+        pub set_private_data_interface: *const c_void,
+        pub get_private_data: *const c_void,
+        pub get_parent: *const c_void,
+        pub enum_adapters: *const c_void,
+        pub make_window_association: *const c_void,
+        pub get_window_association: *const c_void,
+        pub create_swap_chain: *const c_void,
+        pub create_software_adapter: *const c_void,
+        pub enum_adapters1:
+            unsafe extern "system" fn(*mut c_void, u32, *mut *mut IDXGIAdapter1Com) -> i32,
+        pub is_current: *const c_void,
+    }
+
+    #[repr(C)]
+    pub struct IDXGIFactory1Com {
+        pub vtbl: *const IDXGIFactory1Vtbl,
+    }
+
+    #[repr(C)]
+    pub struct IDXGIAdapter1Vtbl {
+        pub query_interface:
+            unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+        pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        pub release: unsafe extern "system" fn(*mut c_void) -> u32,
+        pub set_private_data: *const c_void,
+        pub set_private_data_interface: *const c_void,
+        pub get_private_data: *const c_void,
+        pub get_parent: *const c_void,
+        pub enum_outputs: *const c_void,
+        pub get_desc: *const c_void,
+        pub check_interface_support: *const c_void,
+        pub get_desc1: unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> i32,
+    }
+
+    #[repr(C)]
+    pub struct IDXGIAdapter1Com {
+        pub vtbl: *const IDXGIAdapter1Vtbl,
+    }
+
+    #[repr(C)]
+    pub struct IDXGIAdapter3Vtbl {
+        pub query_interface:
+            unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+        pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        pub release: unsafe extern "system" fn(*mut c_void) -> u32,
+        pub set_private_data: *const c_void,
+        pub set_private_data_interface: *const c_void,
+        pub get_private_data: *const c_void,
+        pub get_parent: *const c_void,
+        pub enum_outputs: *const c_void,
+        pub get_desc: *const c_void,
+        pub check_interface_support: *const c_void,
+        pub get_desc1: unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> i32,
+        pub get_desc2: *const c_void,
+        pub register_hw_content_protection: *const c_void,
+        pub unregister_hw_content_protection: *const c_void,
+        pub query_video_memory_info:
+            unsafe extern "system" fn(*mut c_void, u32, u32, *mut DxgiQueryVideoMemoryInfo) -> i32,
+    }
+
+    #[repr(C)]
+    pub struct IDXGIAdapter3Com {
+        pub vtbl: *const IDXGIAdapter3Vtbl,
+    }
+
+    pub const IID_IDXGI_FACTORY1: Guid = Guid {
+        data1: 0x770a_ae78,
+        data2: 0xf26f,
+        data3: 0x4dba,
+        data4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
+    };
+
+    pub const IID_IDXGI_ADAPTER3: Guid = Guid {
+        data1: 0x6459_67a4,
+        data2: 0x1392,
+        data3: 0x4310,
+        data4: [0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd],
+    };
+
+    pub const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
+    pub const DXGI_MEMORY_SEGMENT_GROUP_LOCAL: u32 = 0;
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_dxgi_gpus() -> Vec<GpuDeviceTelemetry> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use win_dxgi::*;
+    use windows_sys::Win32::System::LibraryLoader::{FreeLibrary, GetProcAddress, LoadLibraryW};
+
+    let mut lib_name: Vec<u16> = std::ffi::OsStr::new("dxgi.dll").encode_wide().collect();
+    lib_name.push(0);
+    // SAFETY: `lib_name` is null-terminated UTF-16.
+    let hmod = unsafe { LoadLibraryW(lib_name.as_ptr()) };
+    if hmod.is_null() {
+        return Vec::new();
+    }
+
+    type CreateFactory1Fn = unsafe extern "system" fn(*const Guid, *mut *mut c_void) -> i32;
+    // SAFETY: `hmod` is a valid module handle and `"CreateDXGIFactory1\0"` is null-terminated ASCII.
+    let proc = unsafe { GetProcAddress(hmod, c"CreateDXGIFactory1".as_ptr().cast()) };
+    let Some(proc_ptr) = proc else {
+        // SAFETY: `hmod` was loaded by `LoadLibraryW`.
+        unsafe {
+            let _ = FreeLibrary(hmod);
+        }
+        return Vec::new();
+    };
+
+    // SAFETY: `CreateDXGIFactory1` has `unsafe extern "system" fn(*const Guid, *mut *mut c_void) -> i32` signature.
+    let create_factory1: CreateFactory1Fn = unsafe { std::mem::transmute(proc_ptr) };
+
+    let mut factory_ptr: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `IID_IDXGI_FACTORY1` and `factory_ptr` are valid pointers.
+    let hr = unsafe { create_factory1(&IID_IDXGI_FACTORY1, &mut factory_ptr) };
+    if hr < 0 || factory_ptr.is_null() {
+        // SAFETY: `hmod` was loaded by `LoadLibraryW`.
+        unsafe {
+            let _ = FreeLibrary(hmod);
+        }
+        return Vec::new();
+    }
+
+    let factory = factory_ptr.cast::<IDXGIFactory1Com>();
+    let mut gpus = Vec::new();
+
+    for idx in 0..8u32 {
+        let mut adapter1: *mut IDXGIAdapter1Com = std::ptr::null_mut();
+        // SAFETY: `factory` is a valid `IDXGIFactory1` COM pointer with valid vtable.
+        let enum_hr =
+            unsafe { ((*(*factory).vtbl).enum_adapters1)(factory.cast(), idx, &mut adapter1) };
+        if enum_hr < 0 || adapter1.is_null() {
+            break;
+        }
+
+        let mut desc = DxgiAdapterDesc1::default();
+        // SAFETY: `adapter1` is a valid `IDXGIAdapter1` COM pointer.
+        let desc_hr = unsafe { ((*(*adapter1).vtbl).get_desc1)(adapter1.cast(), &mut desc) };
+        if desc_hr >= 0 && (desc.flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 {
+            let mut vram_used = None;
+            let mut adapter3_ptr: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `adapter1` supports `QueryInterface` for `IID_IDXGI_ADAPTER3` on WDDM 2+.
+            let qi_hr = unsafe {
+                ((*(*adapter1).vtbl).query_interface)(
+                    adapter1.cast(),
+                    &IID_IDXGI_ADAPTER3,
+                    &mut adapter3_ptr,
+                )
+            };
+            if qi_hr >= 0 && !adapter3_ptr.is_null() {
+                let adapter3 = adapter3_ptr.cast::<IDXGIAdapter3Com>();
+                let mut vmem = DxgiQueryVideoMemoryInfo::default();
+                // SAFETY: `adapter3` is a valid `IDXGIAdapter3` COM pointer; slot 14 is `QueryVideoMemoryInfo`.
+                let qv_hr = unsafe {
+                    ((*(*adapter3).vtbl).query_video_memory_info)(
+                        adapter3.cast(),
+                        0,
+                        DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                        &mut vmem,
+                    )
+                };
+                if qv_hr >= 0 {
+                    vram_used = Some(vmem.current_usage);
+                }
+                // SAFETY: `adapter3` was returned by `QueryInterface` and must be released.
+                unsafe {
+                    ((*(*adapter3).vtbl).release)(adapter3.cast());
+                }
+            }
+
+            let luid_card = format!(
+                "luid_0x{:08X}_0x{:08X}",
+                desc.adapter_luid.high_part as u32, desc.adapter_luid.low_part
+            );
+            let vendor = normalize_gpu_vendor_id(desc.vendor_id).to_string();
+            gpus.push(GpuDeviceTelemetry {
+                card: luid_card,
+                vendor,
+                busy_percent: None,
+                vram_used_bytes: vram_used,
+                vram_total_bytes: u64::try_from(desc.dedicated_video_memory)
+                    .ok()
+                    .filter(|&b| b > 0),
+                temp_celsius: None,
+            });
+        }
+
+        // SAFETY: `adapter1` was returned by `EnumAdapters1` and must be released.
+        unsafe {
+            ((*(*adapter1).vtbl).release)(adapter1.cast());
+        }
+    }
+
+    // SAFETY: `factory` was returned by `CreateDXGIFactory1` and must be released.
+    unsafe {
+        ((*(*factory).vtbl).release)(factory.cast());
+        let _ = FreeLibrary(hmod);
+    }
+
+    gpus
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_pdh_gpu_engine() -> Option<PdhGpuUtilizationSummary> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Performance::{
+        PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
+        PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
+        PdhOpenQueryW,
+    };
+
+    let mut query: PDH_HQUERY = std::ptr::null_mut();
+    // SAFETY: `query` is a valid stack out-pointer for `PdhOpenQueryW`.
+    if unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query) } != 0 || query.is_null() {
+        return None;
+    }
+
+    let mut counter: PDH_HCOUNTER = std::ptr::null_mut();
+    let mut path_w: Vec<u16> = std::ffi::OsStr::new(r"\GPU Engine(*)\Utilization Percentage")
+        .encode_wide()
+        .collect();
+    path_w.push(0);
+
+    // SAFETY: `query`, `path_w`, and `counter` are valid pointers.
+    if unsafe { PdhAddEnglishCounterW(query, path_w.as_ptr(), 0, &mut counter) } != 0
+        || counter.is_null()
+    {
+        // SAFETY: `query` was opened by `PdhOpenQueryW`.
+        unsafe {
+            let _ = PdhCloseQuery(query);
+        }
+        return None;
+    }
+
+    // Rate counters require two samples separated by a brief interval.
+    // SAFETY: `query` is an open PDH query handle.
+    if unsafe { PdhCollectQueryData(query) } != 0 {
+        // SAFETY: `query` was opened by `PdhOpenQueryW`.
+        unsafe {
+            let _ = PdhCloseQuery(query);
+        }
+        return None;
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    // SAFETY: `query` is an open PDH query handle.
+    if unsafe { PdhCollectQueryData(query) } != 0 {
+        // SAFETY: `query` was opened by `PdhOpenQueryW`.
+        unsafe {
+            let _ = PdhCloseQuery(query);
+        }
+        return None;
+    }
+
+    let mut buf_size: u32 = 0;
+    let mut item_count: u32 = 0;
+    // SAFETY: First call probes required buffer size.
+    let rc0 = unsafe {
+        PdhGetFormattedCounterArrayW(
+            counter,
+            PDH_FMT_DOUBLE,
+            &mut buf_size,
+            &mut item_count,
+            std::ptr::null_mut(),
+        )
+    };
+    if rc0 != PDH_MORE_DATA || buf_size == 0 {
+        // SAFETY: `query` was opened by `PdhOpenQueryW`.
+        unsafe {
+            let _ = PdhCloseQuery(query);
+        }
+        return None;
+    }
+
+    let mut backing = vec![0u64; (buf_size as usize).div_ceil(8)];
+    // SAFETY: `backing` is 8-byte aligned and at least `buf_size` bytes long.
+    let rc1 = unsafe {
+        PdhGetFormattedCounterArrayW(
+            counter,
+            PDH_FMT_DOUBLE,
+            &mut buf_size,
+            &mut item_count,
+            backing.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>(),
+        )
+    };
+    if rc1 != 0 {
+        // SAFETY: `query` was opened by `PdhOpenQueryW`.
+        unsafe {
+            let _ = PdhCloseQuery(query);
+        }
+        return None;
+    }
+
+    let mut pairs: Vec<(String, f64)> = Vec::with_capacity(item_count as usize);
+    let items_ptr = backing.as_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+    for i in 0..(item_count as usize) {
+        // SAFETY: `i < item_count` and `PdhGetFormattedCounterArrayW` populated `item_count` entries inside `backing`.
+        let item = unsafe { &*items_ptr.add(i) };
+        if item.szName.is_null() {
+            continue;
+        }
+        let mut len = 0usize;
+        // SAFETY: `item.szName` is a valid null-terminated UTF-16 string within `backing`.
+        unsafe {
+            while len < 512 && *item.szName.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(item.szName, len);
+            let name = String::from_utf16_lossy(slice);
+            let val = item.FmtValue.Anonymous.doubleValue;
+            pairs.push((name, val));
+        }
+    }
+
+    // SAFETY: `query` was opened by `PdhOpenQueryW`.
+    unsafe {
+        let _ = PdhCloseQuery(query);
+    }
+
+    let borrowed: Vec<(&str, f64)> = pairs.iter().map(|(s, v)| (s.as_str(), *v)).collect();
+    Some(aggregate_pdh_gpu_utilization(&borrowed))
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_nvml_gpus() -> Option<Vec<GpuDeviceTelemetry>> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::{FreeLibrary, GetProcAddress, LoadLibraryW};
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct NvmlUtilization {
+        gpu: u32,
+        memory: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct NvmlMemory {
+        total: u64,
+        free: u64,
+        used: u64,
+    }
+
+    let mut lib_name: Vec<u16> = std::ffi::OsStr::new("nvml.dll").encode_wide().collect();
+    lib_name.push(0);
+    // SAFETY: `lib_name` is null-terminated UTF-16; returns null when NVIDIA driver is absent.
+    let hmod = unsafe { LoadLibraryW(lib_name.as_ptr()) };
+    if hmod.is_null() {
+        return None;
+    }
+
+    type NvmlInitFn = unsafe extern "C" fn() -> i32;
+    type NvmlShutdownFn = unsafe extern "C" fn() -> i32;
+    type NvmlCountFn = unsafe extern "C" fn(*mut u32) -> i32;
+    type NvmlHandleFn = unsafe extern "C" fn(u32, *mut *mut c_void) -> i32;
+    type NvmlTempFn = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
+    type NvmlUtilFn = unsafe extern "C" fn(*mut c_void, *mut NvmlUtilization) -> i32;
+    type NvmlMemFn = unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> i32;
+
+    // SAFETY: All symbol names are null-terminated ASCII strings resolved from `nvml.dll`.
+    let (init_p, shut_p, cnt_p, hdl_p, temp_p, util_p, mem_p) = unsafe {
+        (
+            GetProcAddress(hmod, c"nvmlInit_v2".as_ptr().cast()),
+            GetProcAddress(hmod, c"nvmlShutdown".as_ptr().cast()),
+            GetProcAddress(hmod, c"nvmlDeviceGetCount_v2".as_ptr().cast()),
+            GetProcAddress(hmod, c"nvmlDeviceGetHandleByIndex_v2".as_ptr().cast()),
+            GetProcAddress(hmod, c"nvmlDeviceGetTemperature".as_ptr().cast()),
+            GetProcAddress(hmod, c"nvmlDeviceGetUtilizationRates".as_ptr().cast()),
+            GetProcAddress(hmod, c"nvmlDeviceGetMemoryInfo".as_ptr().cast()),
+        )
+    };
+
+    let (Some(init_p), Some(shut_p), Some(cnt_p), Some(hdl_p)) = (init_p, shut_p, cnt_p, hdl_p)
+    else {
+        // SAFETY: `hmod` was loaded by `LoadLibraryW`.
+        unsafe {
+            let _ = FreeLibrary(hmod);
+        }
+        return None;
+    };
+
+    // SAFETY: Function pointer signatures match NVIDIA NVML C ABI.
+    let nvml_init: NvmlInitFn = unsafe { std::mem::transmute(init_p) };
+    // SAFETY: Function pointer signature matches `nvmlShutdown`.
+    let nvml_shutdown: NvmlShutdownFn = unsafe { std::mem::transmute(shut_p) };
+    // SAFETY: Function pointer signature matches `nvmlDeviceGetCount_v2`.
+    let nvml_count: NvmlCountFn = unsafe { std::mem::transmute(cnt_p) };
+    // SAFETY: Function pointer signature matches `nvmlDeviceGetHandleByIndex_v2`.
+    let nvml_handle: NvmlHandleFn = unsafe { std::mem::transmute(hdl_p) };
+
+    // SAFETY: Initializes NVML library.
+    if unsafe { nvml_init() } != 0 {
+        // SAFETY: `hmod` was loaded by `LoadLibraryW`.
+        unsafe {
+            let _ = FreeLibrary(hmod);
+        }
+        return None;
+    }
+
+    let mut count = 0u32;
+    let mut out = Vec::new();
+    // SAFETY: `count` is a valid stack out-pointer.
+    if unsafe { nvml_count(&mut count) } == 0 {
+        for idx in 0..count.min(8) {
+            let mut dev: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `dev` is a valid stack out-pointer.
+            if unsafe { nvml_handle(idx, &mut dev) } != 0 || dev.is_null() {
+                continue;
+            }
+            let temp_celsius = temp_p.and_then(|p| {
+                // SAFETY: Signature matches `nvmlDeviceGetTemperature`.
+                let f: NvmlTempFn = unsafe { std::mem::transmute(p) };
+                let mut t = 0u32;
+                // SAFETY: `dev` is a valid NVML device handle; sensor `0` is `NVML_TEMPERATURE_GPU`.
+                (unsafe { f(dev, 0, &mut t) } == 0).then_some(t as f32)
+            });
+            let busy_percent = util_p.and_then(|p| {
+                // SAFETY: Signature matches `nvmlDeviceGetUtilizationRates`.
+                let f: NvmlUtilFn = unsafe { std::mem::transmute(p) };
+                let mut u = NvmlUtilization::default();
+                // SAFETY: `dev` is a valid NVML device handle.
+                (unsafe { f(dev, &mut u) } == 0).then_some(u.gpu.min(100) as f32)
+            });
+            let (vram_used_bytes, vram_total_bytes) = mem_p
+                .and_then(|p| {
+                    // SAFETY: Signature matches `nvmlDeviceGetMemoryInfo`.
+                    let f: NvmlMemFn = unsafe { std::mem::transmute(p) };
+                    let mut m = NvmlMemory::default();
+                    // SAFETY: `dev` is a valid NVML device handle.
+                    (unsafe { f(dev, &mut m) } == 0).then_some((Some(m.used), Some(m.total)))
+                })
+                .unwrap_or((None, None));
+
+            out.push(GpuDeviceTelemetry {
+                card: format!("nvml{idx}"),
+                vendor: "NVIDIA".to_string(),
+                busy_percent,
+                vram_used_bytes,
+                vram_total_bytes,
+                temp_celsius,
+            });
+        }
+    }
+
+    // SAFETY: `nvml_init` succeeded so `nvml_shutdown` balances it before `FreeLibrary`.
+    unsafe {
+        let _ = nvml_shutdown();
+        let _ = FreeLibrary(hmod);
+    }
+
+    Some(out)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn decode_cf_model_bytes(raw: &[u8]) -> Option<String> {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let s = String::from_utf8_lossy(&raw[..end]).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn decode_ioreport_simple_int(raw_val: i64) -> Option<u64> {
+    (raw_val != i64::MIN && raw_val >= 0).then_some(raw_val as u64)
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_ioaccelerator_native() -> Vec<GpuDeviceTelemetry> {
+    use std::ffi::c_void;
+
+    type CFTypeRef = *const c_void;
+    type CFAllocatorRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type CFMutableDictionaryRef = *mut c_void;
+    type CFStringRef = *const c_void;
+    type CFDataRef = *const c_void;
+    type CFNumberRef = *const c_void;
+    type IOObjectT = u32;
+    type IOIteratorT = u32;
+    type MachPortT = u32;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_NUMBER_SINT64_TYPE: libc::c_int = 4;
+
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOServiceMatching(name: *const libc::c_char) -> CFMutableDictionaryRef;
+        fn IOServiceGetMatchingServices(
+            main_port: MachPortT,
+            matching: CFMutableDictionaryRef,
+            existing: *mut IOIteratorT,
+        ) -> i32;
+        fn IOIteratorNext(iterator: IOIteratorT) -> IOObjectT;
+        fn IORegistryEntryCreateCFProperties(
+            entry: IOObjectT,
+            properties: *mut CFMutableDictionaryRef,
+            allocator: CFAllocatorRef,
+            options: u32,
+        ) -> i32;
+        fn IORegistryEntryGetName(entry: IOObjectT, name: *mut libc::c_char) -> i32;
+        fn IOObjectRelease(object: IOObjectT) -> i32;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFAllocatorDefault: CFAllocatorRef;
+        fn CFRelease(cf: CFTypeRef);
+        fn CFGetTypeID(cf: CFTypeRef) -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFDataGetTypeID() -> usize;
+        fn CFDataGetLength(the_data: CFDataRef) -> isize;
+        fn CFDataGetBytePtr(the_data: CFDataRef) -> *const u8;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFDictionaryGetTypeID() -> usize;
+        fn CFStringCreateWithCString(
+            alloc: CFAllocatorRef,
+            c_str: *const libc::c_char,
+            encoding: u32,
+        ) -> CFStringRef;
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut libc::c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
+        fn CFNumberGetValue(
+            number: CFNumberRef,
+            the_type: libc::c_int,
+            value_ptr: *mut c_void,
+        ) -> u8;
+    }
+
+    unsafe fn cf_str(cstr: &std::ffi::CStr) -> CFStringRef {
+        // SAFETY: `kCFAllocatorDefault` and `cstr` are valid CoreFoundation inputs.
+        unsafe {
+            CFStringCreateWithCString(
+                kCFAllocatorDefault,
+                cstr.as_ptr(),
+                K_CF_STRING_ENCODING_UTF8,
+            )
+        }
+    }
+
+    unsafe fn dict_get_i64(dict: CFDictionaryRef, key: &std::ffi::CStr) -> Option<i64> {
+        // SAFETY: `dict` and `val` CoreFoundation types are verified via `CFGetTypeID` before unboxing.
+        unsafe {
+            if dict.is_null() || CFGetTypeID(dict) != CFDictionaryGetTypeID() {
+                return None;
+            }
+            let k = cf_str(key);
+            if k.is_null() {
+                return None;
+            }
+            let val = CFDictionaryGetValue(dict, k);
+            CFRelease(k);
+            if val.is_null() || CFGetTypeID(val) != CFNumberGetTypeID() {
+                return None;
+            }
+            let mut out: i64 = 0;
+            if CFNumberGetValue(
+                val,
+                K_CF_NUMBER_SINT64_TYPE,
+                std::ptr::addr_of_mut!(out).cast(),
+            ) != 0
+            {
+                Some(out)
+            } else {
+                None
+            }
+        }
+    }
+
+    unsafe fn dict_get_string(dict: CFDictionaryRef, key: &std::ffi::CStr) -> Option<String> {
+        // SAFETY: `dict` and `val` CoreFoundation types are checked against `CFString` or `CFData` before reading.
+        unsafe {
+            if dict.is_null() || CFGetTypeID(dict) != CFDictionaryGetTypeID() {
+                return None;
+            }
+            let k = cf_str(key);
+            if k.is_null() {
+                return None;
+            }
+            let val = CFDictionaryGetValue(dict, k);
+            CFRelease(k);
+            if val.is_null() {
+                return None;
+            }
+            let val_type = CFGetTypeID(val);
+            if val_type == CFStringGetTypeID() {
+                let mut buf = [0i8; 256];
+                if CFStringGetCString(val, buf.as_mut_ptr(), 256, K_CF_STRING_ENCODING_UTF8) != 0 {
+                    Some(
+                        std::ffi::CStr::from_ptr(buf.as_ptr())
+                            .to_string_lossy()
+                            .trim()
+                            .to_string(),
+                    )
+                } else {
+                    None
+                }
+            } else if val_type == CFDataGetTypeID() {
+                let len = CFDataGetLength(val);
+                let ptr = CFDataGetBytePtr(val);
+                if len <= 0 || ptr.is_null() {
+                    return None;
+                }
+                let bounded = usize::try_from(len).unwrap_or(0).min(4096);
+                let slice = std::slice::from_raw_parts(ptr, bounded);
+                decode_cf_model_bytes(slice)
+            } else {
+                None
+            }
+        }
+    }
+
+    // SAFETY: `IOServiceMatching` consumes the literal name `"IOAccelerator"` and returns a matching dict.
+    let matching = unsafe { IOServiceMatching(c"IOAccelerator".as_ptr()) };
+    if matching.is_null() {
+        return Vec::new();
+    }
+    let mut iter: IOIteratorT = 0;
+    // SAFETY: `IOServiceGetMatchingServices` takes ownership of `matching` and populates `iter`.
+    let kr = unsafe { IOServiceGetMatchingServices(0, matching, &mut iter) };
+    if kr != 0 || iter == 0 {
+        return Vec::new();
+    }
+
+    let mut gpus = Vec::new();
+    loop {
+        // SAFETY: `iter` is a live IOKit iterator.
+        let service = unsafe { IOIteratorNext(iter) };
+        if service == 0 {
+            break;
+        }
+
+        let mut name_buf = [0i8; 128];
+        // SAFETY: `service` is a valid IOKit registry entry.
+        let card = if unsafe { IORegistryEntryGetName(service, name_buf.as_mut_ptr()) } == 0 {
+            // SAFETY: `IORegistryEntryGetName` guarantees a null-terminated `io_name_t` buffer.
+            unsafe {
+                std::ffi::CStr::from_ptr(name_buf.as_ptr())
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        } else {
+            format!("ioaccel{}", gpus.len())
+        };
+
+        let mut props: CFMutableDictionaryRef = std::ptr::null_mut();
+        // SAFETY: `service` is valid; `props` receives a retained CFMutableDictionaryRef.
+        if unsafe { IORegistryEntryCreateCFProperties(service, &mut props, kCFAllocatorDefault, 0) }
+            == 0
+            && !props.is_null()
+        {
+            // SAFETY: `props` is a valid CFDictionaryRef.
+            let vendor = unsafe { dict_get_string(props, c"model") }
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Apple".to_string());
+
+            let mut busy_percent = None;
+            let mut vram_used_bytes = None;
+            let mut vram_total_bytes = None;
+
+            // SAFETY: `props` is a valid CFDictionaryRef; lookup `PerformanceStatistics` sub-dict.
+            let perf_key = unsafe { cf_str(c"PerformanceStatistics") };
+            if !perf_key.is_null() {
+                // SAFETY: `perf_key` and `props` are valid CoreFoundation refs.
+                let perf_val = unsafe { CFDictionaryGetValue(props, perf_key) };
+                // SAFETY: `perf_key` was created by `cf_str`.
+                unsafe { CFRelease(perf_key) };
+                // SAFETY: Verify `perf_val` is actually a CFDictionary before passing to `dict_get_i64`.
+                if !perf_val.is_null()
+                    && unsafe { CFGetTypeID(perf_val) == CFDictionaryGetTypeID() }
+                {
+                    // SAFETY: `perf_val` is the `PerformanceStatistics` CFDictionaryRef.
+                    unsafe {
+                        if let Some(pct) = dict_get_i64(perf_val, c"Device Utilization %")
+                            .or_else(|| dict_get_i64(perf_val, c"GPU Activity(%)"))
+                        {
+                            busy_percent = Some((pct as f32).clamp(0.0, 100.0));
+                        }
+                        if let Some(used) = dict_get_i64(perf_val, c"vramUsedBytes")
+                            .or_else(|| dict_get_i64(perf_val, c"In use system memory"))
+                            .filter(|&v| v >= 0)
+                        {
+                            vram_used_bytes = Some(used as u64);
+                        }
+                        if let Some(tot) = dict_get_i64(perf_val, c"vramTotalBytes")
+                            .or_else(|| dict_get_i64(perf_val, c"Alloc system memory"))
+                            .filter(|&v| v > 0)
+                        {
+                            vram_total_bytes = Some(tot as u64);
+                        }
+                    }
+                }
+            }
+
+            gpus.push(GpuDeviceTelemetry {
+                card,
+                vendor,
+                busy_percent,
+                vram_used_bytes,
+                vram_total_bytes,
+                temp_celsius: None,
+            });
+            // SAFETY: `props` was retained by `IORegistryEntryCreateCFProperties`.
+            unsafe { CFRelease(props) };
+        }
+
+        // SAFETY: `service` was retained by `IOIteratorNext`.
+        unsafe {
+            let _ = IOObjectRelease(service);
+        }
+    }
+
+    // SAFETY: `iter` was retained by `IOServiceGetMatchingServices`.
+    unsafe {
+        let _ = IOObjectRelease(iter);
+    }
+
+    gpus
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_ioreport_native() -> Option<MacOsIoReportSummary> {
+    use std::ffi::{CStr, c_void};
+
+    // Dynamically probe `libIOReport.dylib` via `dlopen` so builds never require private SDK stubs.
+    type CFTypeRef = *const c_void;
+    type CFAllocatorRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type CFMutableDictionaryRef = *mut c_void;
+    type CFArrayRef = *const c_void;
+    type CFStringRef = *const c_void;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFAllocatorDefault: CFAllocatorRef;
+        fn CFRelease(cf: CFTypeRef);
+        fn CFGetTypeID(cf: CFTypeRef) -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFStringCreateWithCString(
+            alloc: CFAllocatorRef,
+            c_str: *const libc::c_char,
+            encoding: u32,
+        ) -> CFStringRef;
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut libc::c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFDictionaryGetCount(the_dict: CFDictionaryRef) -> isize;
+        fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
+        fn CFArrayGetTypeID() -> usize;
+        fn CFArrayGetCount(the_array: CFArrayRef) -> isize;
+        fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: isize) -> *const c_void;
+    }
+
+    unsafe fn cf_string_to_rust(cf_str: CFStringRef) -> Option<String> {
+        // SAFETY: Check `CFGetTypeID` before calling `CFStringGetCString`.
+        if cf_str.is_null() || unsafe { CFGetTypeID(cf_str) != CFStringGetTypeID() } {
+            return None;
+        }
+        let mut buf = [0i8; 256];
+        // SAFETY: `cf_str` is a valid CFStringRef and `buf` is 256 bytes.
+        if unsafe { CFStringGetCString(cf_str, buf.as_mut_ptr(), 256, K_CF_STRING_ENCODING_UTF8) }
+            != 0
+        {
+            // SAFETY: `CFStringGetCString` guarantees null-terminated UTF-8 in `buf`.
+            let s = unsafe { CStr::from_ptr(buf.as_ptr()) }
+                .to_string_lossy()
+                .trim()
+                .to_string();
+            (!s.is_empty()).then_some(s)
+        } else {
+            None
+        }
+    }
+
+    // SAFETY: Opening standard system dylib with RTLD_LAZY.
+    let handle = unsafe { libc::dlopen(c"/usr/lib/libIOReport.dylib".as_ptr(), libc::RTLD_LAZY) };
+    if handle.is_null() {
+        return None;
+    }
+
+    type CopyChannelsInGroupFn =
+        unsafe extern "C" fn(CFStringRef, CFStringRef, u64, u64, u64) -> CFMutableDictionaryRef;
+    type CreateSubFn = unsafe extern "C" fn(
+        *const c_void,
+        CFMutableDictionaryRef,
+        *mut CFMutableDictionaryRef,
+        u64,
+        *const c_void,
+    ) -> *mut c_void;
+    type CreateSamplesFn =
+        unsafe extern "C" fn(*mut c_void, CFMutableDictionaryRef, *const c_void) -> CFDictionaryRef;
+    type CreateSamplesDeltaFn =
+        unsafe extern "C" fn(CFDictionaryRef, CFDictionaryRef, *const c_void) -> CFDictionaryRef;
+    type ChannelGetStrFn = unsafe extern "C" fn(CFDictionaryRef) -> CFStringRef;
+    type SimpleGetIntFn = unsafe extern "C" fn(CFDictionaryRef, i32) -> i64;
+    type StateGetCountFn = unsafe extern "C" fn(CFDictionaryRef) -> i32;
+    type StateGetNameFn = unsafe extern "C" fn(CFDictionaryRef, i32) -> CFStringRef;
+    type StateGetResidencyFn = unsafe extern "C" fn(CFDictionaryRef, i32) -> i64;
+
+    // SAFETY: Resolving public/standard symbols from `libIOReport.dylib`.
+    let (
+        copy_grp,
+        create_sub,
+        create_samp,
+        create_delta,
+        get_group_sym,
+        get_name_sym,
+        get_unit_sym,
+        get_int_sym,
+        state_count_sym,
+        state_name_sym,
+        state_res_sym,
+    ) = unsafe {
+        (
+            libc::dlsym(handle, c"IOReportCopyChannelsInGroup".as_ptr()),
+            libc::dlsym(handle, c"IOReportCreateSubscription".as_ptr()),
+            libc::dlsym(handle, c"IOReportCreateSamples".as_ptr()),
+            libc::dlsym(handle, c"IOReportCreateSamplesDelta".as_ptr()),
+            libc::dlsym(handle, c"IOReportChannelGetGroup".as_ptr()),
+            libc::dlsym(handle, c"IOReportChannelGetChannelName".as_ptr()),
+            libc::dlsym(handle, c"IOReportChannelGetUnitLabel".as_ptr()),
+            libc::dlsym(handle, c"IOReportSimpleGetIntegerValue".as_ptr()),
+            libc::dlsym(handle, c"IOReportStateGetCount".as_ptr()),
+            libc::dlsym(handle, c"IOReportStateGetNameForIndex".as_ptr()),
+            libc::dlsym(handle, c"IOReportStateGetResidency".as_ptr()),
+        )
+    };
+
+    if copy_grp.is_null()
+        || create_sub.is_null()
+        || create_samp.is_null()
+        || create_delta.is_null()
+        || get_group_sym.is_null()
+        || get_name_sym.is_null()
+    {
+        // SAFETY: `handle` was opened by `dlopen`.
+        unsafe {
+            let _ = libc::dlclose(handle);
+        }
+        return None;
+    }
+
+    // SAFETY: Function pointer casts match `libIOReport.dylib` C ABI.
+    let copy_channels: CopyChannelsInGroupFn = unsafe { std::mem::transmute(copy_grp) };
+    // SAFETY: Function pointer cast matches `IOReportCreateSubscription`.
+    let create_subscription: CreateSubFn = unsafe { std::mem::transmute(create_sub) };
+    // SAFETY: Function pointer cast matches `IOReportCreateSamples`.
+    let create_samples: CreateSamplesFn = unsafe { std::mem::transmute(create_samp) };
+    // SAFETY: Function pointer cast matches `IOReportCreateSamplesDelta`.
+    let create_samples_delta: CreateSamplesDeltaFn = unsafe { std::mem::transmute(create_delta) };
+    // SAFETY: Function pointer cast matches `IOReportChannelGetGroup`.
+    let get_group: ChannelGetStrFn = unsafe { std::mem::transmute(get_group_sym) };
+    // SAFETY: Function pointer cast matches `IOReportChannelGetChannelName`.
+    let get_channel_name: ChannelGetStrFn = unsafe { std::mem::transmute(get_name_sym) };
+    let get_unit_label: Option<ChannelGetStrFn> = (!get_unit_sym.is_null()).then(|| {
+        // SAFETY: Function pointer cast matches `IOReportChannelGetUnitLabel`.
+        unsafe { std::mem::transmute(get_unit_sym) }
+    });
+    let get_simple_int: Option<SimpleGetIntFn> = (!get_int_sym.is_null()).then(|| {
+        // SAFETY: Function pointer cast matches `IOReportSimpleGetIntegerValue`.
+        unsafe { std::mem::transmute(get_int_sym) }
+    });
+    let state_get_count: Option<StateGetCountFn> = (!state_count_sym.is_null()).then(|| {
+        // SAFETY: Function pointer cast matches `IOReportStateGetCount`.
+        unsafe { std::mem::transmute(state_count_sym) }
+    });
+    let state_get_name: Option<StateGetNameFn> = (!state_name_sym.is_null()).then(|| {
+        // SAFETY: Function pointer cast matches `IOReportStateGetNameForIndex`.
+        unsafe { std::mem::transmute(state_name_sym) }
+    });
+    let state_get_residency: Option<StateGetResidencyFn> = (!state_res_sym.is_null()).then(|| {
+        // SAFETY: Function pointer cast matches `IOReportStateGetResidency`.
+        unsafe { std::mem::transmute(state_res_sym) }
+    });
+
+    struct GroupSubscription {
+        sub: *mut c_void,
+        sub_channels: CFMutableDictionaryRef,
+        s1: CFDictionaryRef,
+    }
+
+    let mut subs: Vec<GroupSubscription> = Vec::new();
+    for group_cstr in [c"GPU Stats", c"ANE Stats", c"Energy Model"] {
+        // SAFETY: `group_cstr` is a static CStr.
+        let group_cf = unsafe {
+            CFStringCreateWithCString(
+                kCFAllocatorDefault,
+                group_cstr.as_ptr(),
+                K_CF_STRING_ENCODING_UTF8,
+            )
+        };
+        if group_cf.is_null() {
+            continue;
+        }
+        // SAFETY: Queries channels for this group from `libIOReport`.
+        let channels = unsafe { copy_channels(group_cf, std::ptr::null(), 0, 0, 0) };
+        // SAFETY: `group_cf` was created by `CFStringCreateWithCString`.
+        unsafe { CFRelease(group_cf) };
+        if channels.is_null() {
+            continue;
+        }
+        // SAFETY: `channels` is a valid CFDictionaryRef.
+        if unsafe { CFDictionaryGetCount(channels) } == 0 {
+            // SAFETY: `channels` was retained by `copy_channels`.
+            unsafe { CFRelease(channels) };
+            continue;
+        }
+
+        let mut sub_channels: CFMutableDictionaryRef = std::ptr::null_mut();
+        // SAFETY: Creates an IOReport subscription for the discovered group channels.
+        let sub = unsafe {
+            create_subscription(
+                std::ptr::null(),
+                channels,
+                &mut sub_channels,
+                0,
+                std::ptr::null(),
+            )
+        };
+        // SAFETY: `channels` was retained by `copy_channels`.
+        unsafe { CFRelease(channels) };
+        if sub.is_null() || sub_channels.is_null() {
+            if !sub_channels.is_null() {
+                // SAFETY: `sub_channels` was populated by `create_subscription`.
+                unsafe { CFRelease(sub_channels) };
+            }
+            if !sub.is_null() {
+                // SAFETY: `sub` was returned by `create_subscription`.
+                unsafe { CFRelease(sub) };
+            }
+            continue;
+        }
+
+        // SAFETY: Captures initial sample dictionary `s1`.
+        let s1 = unsafe { create_samples(sub, sub_channels, std::ptr::null()) };
+        if s1.is_null() {
+            // SAFETY: Releases `sub_channels` and `sub`.
+            unsafe {
+                CFRelease(sub_channels);
+                CFRelease(sub);
+            }
+            continue;
+        }
+        subs.push(GroupSubscription {
+            sub,
+            sub_channels,
+            s1,
+        });
+    }
+
+    if subs.is_empty() {
+        // SAFETY: `handle` was opened by `dlopen`.
+        unsafe {
+            let _ = libc::dlclose(handle);
+        }
+        return None;
+    }
+
+    let t0 = Instant::now();
+    std::thread::sleep(Duration::from_millis(50));
+    let elapsed_secs = t0.elapsed().as_secs_f32().max(1e-3);
+
+    // SAFETY: Creates CFString key `"IOReportChannels"` to read the delta sample array directly.
+    let channels_key = unsafe {
+        CFStringCreateWithCString(
+            kCFAllocatorDefault,
+            c"IOReportChannels".as_ptr(),
+            K_CF_STRING_ENCODING_UTF8,
+        )
+    };
+    // SAFETY: `CFArrayGetTypeID` returns the runtime CoreFoundation array type ID.
+    let array_type_id = unsafe { CFArrayGetTypeID() };
+
+    let mut decoded_tuples: Vec<(String, String, u64, u64)> = Vec::new();
+
+    for gs in &subs {
+        // SAFETY: Captures second sample dictionary `s2`.
+        let s2 = unsafe { create_samples(gs.sub, gs.sub_channels, std::ptr::null()) };
+        let delta = if !s2.is_null() {
+            // SAFETY: `gs.s1` and `s2` are valid sample dictionaries from the same subscription.
+            unsafe { create_samples_delta(gs.s1, s2, std::ptr::null()) }
+        } else {
+            std::ptr::null()
+        };
+
+        if !delta.is_null() && !channels_key.is_null() {
+            // SAFETY: `delta` and `channels_key` are valid CoreFoundation objects.
+            let arr = unsafe { CFDictionaryGetValue(delta, channels_key) };
+            // SAFETY: Verifies `arr` is non-null and actually a `CFArrayRef` before indexing.
+            if !arr.is_null() && unsafe { CFGetTypeID(arr) } == array_type_id {
+                // SAFETY: `arr` is a valid `CFArrayRef`.
+                let count = unsafe { CFArrayGetCount(arr) };
+                for idx in 0..count {
+                    // SAFETY: `0 <= idx < count` for `CFArrayRef`.
+                    let item = unsafe { CFArrayGetValueAtIndex(arr, idx) };
+                    if item.is_null() {
+                        continue;
+                    }
+                    // SAFETY: `item` is an `IOReport` sample dictionary inside `"IOReportChannels"`.
+                    let group = unsafe { cf_string_to_rust(get_group(item)) }.unwrap_or_default();
+                    // SAFETY: `item` is a valid channel sample dictionary.
+                    let channel =
+                        unsafe { cf_string_to_rust(get_channel_name(item)) }.unwrap_or_default();
+                    if group.is_empty() && channel.is_empty() {
+                        continue;
+                    }
+
+                    let mut handled_states = false;
+                    if let (Some(sc_fn), Some(sn_fn), Some(sr_fn)) =
+                        (state_get_count, state_get_name, state_get_residency)
+                    {
+                        // SAFETY: `item` is a valid channel sample dictionary.
+                        let n_states = unsafe { sc_fn(item) };
+                        if n_states > 0 {
+                            handled_states = true;
+                            let mut states: Vec<(String, u64)> =
+                                Vec::with_capacity(n_states as usize);
+                            for s_idx in 0..n_states {
+                                // SAFETY: `0 <= s_idx < n_states`.
+                                let s_name = unsafe { cf_string_to_rust(sn_fn(item, s_idx)) }
+                                    .unwrap_or_default();
+                                // SAFETY: `0 <= s_idx < n_states`.
+                                let res = unsafe { sr_fn(item, s_idx) };
+                                if res >= 0 {
+                                    states.push((s_name, res as u64));
+                                }
+                            }
+                            let borrowed: Vec<(&str, u64)> =
+                                states.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+                            if let Some(tuple) =
+                                summarize_ioreport_state_residencies(&group, &channel, &borrowed)
+                            {
+                                decoded_tuples.push(tuple);
+                            }
+                        }
+                    }
+
+                    if !handled_states && let Some(simple_fn) = get_simple_int {
+                        // SAFETY: `item` is a valid channel sample dictionary and `idx = 0` per `libIOReport` ABI.
+                        let raw_val = unsafe { simple_fn(item, 0) };
+                        if let Some(val_u64) = decode_ioreport_simple_int(raw_val) {
+                            let unit = get_unit_label.and_then(|u_fn| {
+                                // SAFETY: `item` is a valid channel sample dictionary.
+                                unsafe { cf_string_to_rust(u_fn(item)) }
+                            });
+                            let normalized = if group.to_ascii_lowercase().contains("energy") {
+                                normalize_ioreport_energy_uj(val_u64, unit.as_deref())
+                            } else {
+                                val_u64
+                            };
+                            decoded_tuples.push((group, channel, normalized, 0));
+                        }
+                    }
+                }
+            }
+        }
+
+        // SAFETY: Releases per-subscription sample objects.
+        unsafe {
+            if !delta.is_null() {
+                CFRelease(delta);
+            }
+            if !s2.is_null() {
+                CFRelease(s2);
+            }
+            CFRelease(gs.s1);
+            CFRelease(gs.sub_channels);
+            CFRelease(gs.sub);
+        }
+    }
+
+    // SAFETY: Releases `channels_key` and closes `libIOReport.dylib`.
+    unsafe {
+        if !channels_key.is_null() {
+            CFRelease(channels_key);
+        }
+        let _ = libc::dlclose(handle);
+    }
+
+    if decoded_tuples.is_empty() {
+        return None;
+    }
+
+    let borrowed: Vec<(&str, &str, u64, u64)> = decoded_tuples
+        .iter()
+        .map(|(g, c, v, t)| (g.as_str(), c.as_str(), *v, *t))
+        .collect();
+    let summary = parse_macos_ioreport_channels(&borrowed, elapsed_secs);
+    if summary.gpu_busy_percent.is_some()
+        || summary.ane_busy_percent.is_some()
+        || summary.cpu_power_watts.is_some()
+        || summary.gpu_power_watts.is_some()
+        || summary.ane_power_watts.is_some()
+    {
+        Some(summary)
+    } else {
+        None
+    }
+}
+
+/// Parses Linux `/sys/class/accel/accel*` device attributes into [`NpuTelemetry`].
+pub fn parse_linux_accel_npu_sysfs(
+    accel_name: &str,
+    driver_name: Option<&str>,
+    vendor_id: Option<&str>,
+    device_id: Option<&str>,
+    utilization_raw: Option<&str>,
+    power_microwatts: Option<u64>,
+    memory_used_bytes: Option<u64>,
+) -> NpuTelemetry {
+    let driver = driver_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let vendor_norm = vendor_id.map(str::trim).map(|v| {
+        if v.eq_ignore_ascii_case("0x8086") {
+            "Intel".to_string()
+        } else if v.eq_ignore_ascii_case("0x1022") || v.eq_ignore_ascii_case("0x1002") {
+            "AMD".to_string()
+        } else if v.eq_ignore_ascii_case("0x17cb") {
+            "Qualcomm".to_string()
+        } else {
+            v.to_string()
+        }
+    });
+    let vendor = vendor_norm.or_else(|| {
+        driver.as_deref().and_then(|d| {
+            let dl = d.to_ascii_lowercase();
+            if dl.contains("vpu") || dl.contains("intel") {
+                Some("Intel".to_string())
+            } else if dl.contains("xdna") || dl.contains("amd") {
+                Some("AMD".to_string())
+            } else {
+                None
+            }
+        })
+    });
+    let model = match (
+        driver.as_deref(),
+        device_id.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(d), Some(dev)) if d.eq_ignore_ascii_case("amdxdna") => {
+            Some(format!("AMD XDNA NPU ({dev})"))
+        }
+        (Some(d), Some(dev)) if d.contains("vpu") => Some(format!("Intel AI Boost NPU ({dev})")),
+        (Some(d), _) => Some(format!("{d} ({accel_name})")),
+        (None, Some(dev)) => Some(format!("{accel_name} ({dev})")),
+        (None, None) => Some(accel_name.to_string()),
+    };
+
+    let utilization_percent = utilization_raw
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 100.0));
+    let power_watts = power_microwatts.map(|uw| (uw as f32) / 1_000_000.0);
+
+    NpuTelemetry {
+        available: true,
+        vendor,
+        model,
+        driver,
+        utilization_percent,
+        power_watts,
+        memory_used_bytes,
+        note: None,
+    }
+}
+
+/// Builds [`NpuTelemetry`] from macOS Apple Silicon ANE sensor & `IOReport` readings.
+pub fn build_macos_ane_npu_telemetry(
+    apple_silicon: &AppleSiliconSensors,
+    ane_busy_percent: Option<f32>,
+) -> NpuTelemetry {
+    let is_apple_silicon = apple_silicon
+        .soc_model
+        .as_deref()
+        .is_some_and(|m| m.to_ascii_lowercase().contains("apple"));
+    let available =
+        is_apple_silicon || apple_silicon.ane_power_watts.is_some() || ane_busy_percent.is_some();
+
+    if !available {
+        return NpuTelemetry {
+            available: false,
+            note: Some("Apple Neural Engine (ANE) not detected on this Mac.".to_string()),
+            ..Default::default()
+        };
+    }
+
+    NpuTelemetry {
+        available: true,
+        vendor: Some("Apple".to_string()),
+        model: Some(
+            apple_silicon
+                .soc_model
+                .as_deref()
+                .map(|m| format!("{m} ANE"))
+                .unwrap_or_else(|| "Apple Neural Engine".to_string()),
+        ),
+        driver: Some("AppleANE / IOReport".to_string()),
+        utilization_percent: ane_busy_percent.map(|v| v.clamp(0.0, 100.0)),
+        power_watts: apple_silicon.ane_power_watts,
+        memory_used_bytes: None,
+        note: (ane_busy_percent.is_none() && apple_silicon.ane_power_watts.is_none())
+            .then(|| "ANE detected via SoC; live IOReport ANE residency unavailable.".to_string()),
+    }
+}
+
+/// Builds [`NpuTelemetry`] from Windows PDH `\GPU Engine(*NPU*)\Utilization Percentage` summary.
+pub fn build_windows_npu_from_pdh(pdh: Option<&PdhGpuUtilizationSummary>) -> NpuTelemetry {
+    if let Some(summary) = pdh
+        && let Some(pct) = summary.npu_busy_percent
+    {
+        return NpuTelemetry {
+            available: true,
+            vendor: Some("Windows NPU".to_string()),
+            model: Some("WDDM / MCDM NPU Engine".to_string()),
+            driver: Some("PDH GPU Engine (*NPU*)".to_string()),
+            utilization_percent: Some(pct.clamp(0.0, 100.0)),
+            power_watts: None,
+            memory_used_bytes: None,
+            note: None,
+        };
+    }
+
+    NpuTelemetry {
+        available: false,
+        note: Some(
+            "Windows NPU PDH counters (\\GPU Engine(*NPU*)\\Utilization Percentage) unavailable or no NPU detected."
+                .to_string(),
+        ),
+        ..Default::default()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sample_linux_accel_npu() -> NpuTelemetry {
+    use std::fs;
+    use std::path::Path;
+
+    let accel_root = Path::new("/sys/class/accel");
+    let Ok(entries) = fs::read_dir(accel_root) else {
+        return NpuTelemetry {
+            available: false,
+            note: Some("No Linux /sys/class/accel NPU device found.".to_string()),
+            ..Default::default()
+        };
+    };
+
+    let mut accels: Vec<_> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("accel").then_some((name, e.path()))
+        })
+        .collect();
+    accels.sort_by(|a, b| a.0.cmp(&b.0));
+
+    if let Some((name, path)) = accels.into_iter().next() {
+        let dev_dir = path.join("device");
+        let driver = fs::read_link(dev_dir.join("driver"))
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+        let vendor = fs::read_to_string(dev_dir.join("vendor")).ok();
+        let device = fs::read_to_string(dev_dir.join("device")).ok();
+        let util = fs::read_to_string(dev_dir.join("npu_busy_percent"))
+            .or_else(|_| fs::read_to_string(dev_dir.join("utilization")))
+            .or_else(|_| fs::read_to_string(dev_dir.join("busy_percent")))
+            .ok();
+        let mem_used = read_sysfs_u64(&dev_dir.join("mem_info_vram_used"))
+            .or_else(|| read_sysfs_u64(&dev_dir.join("memory_used")));
+        let power_uw = fs::read_dir(dev_dir.join("hwmon")).ok().and_then(|dirs| {
+            dirs.flatten().find_map(|hw| {
+                read_sysfs_u64(&hw.path().join("power1_input"))
+                    .or_else(|| read_sysfs_u64(&hw.path().join("power1_average")))
+            })
+        });
+
+        return parse_linux_accel_npu_sysfs(
+            &name,
+            driver.as_deref(),
+            vendor.as_deref(),
+            device.as_deref(),
+            util.as_deref(),
+            power_uw,
+            mem_used,
+        );
+    }
+
+    NpuTelemetry {
+        available: false,
+        note: Some("No Linux /sys/class/accel/accel* NPU device detected.".to_string()),
+        ..Default::default()
+    }
+}
+
+/// Parses Linux `/proc/<pid>/status` text and sums `voluntary_ctxt_switches` and
+/// `nonvoluntary_ctxt_switches` as a cumulative process wakeup counter.
+pub fn parse_linux_proc_status_ctxt_switches(raw: &str) -> Option<u64> {
+    let mut voluntary: Option<u64> = None;
+    let mut nonvoluntary: Option<u64> = None;
+
+    for line in raw.lines() {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        match key.trim() {
+            "voluntary_ctxt_switches" => {
+                voluntary = val.trim().parse::<u64>().ok();
+            }
+            "nonvoluntary_ctxt_switches" => {
+                nonvoluntary = val.trim().parse::<u64>().ok();
+            }
+            _ => {}
+        }
+    }
+
+    match (voluntary, nonvoluntary) {
+        (Some(v), Some(nv)) => Some(v.saturating_add(nv)),
+        (Some(v), None) => Some(v),
+        (None, Some(nv)) => Some(nv),
+        (None, None) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_pdh_gpu_engine_parser_and_aggregator_work_on_linux() {
+        let inst = "pid_4242_luid_0x00000000_0x00010A42_phys_0_eng_0_engtype_3D";
+        let parsed = parse_pdh_gpu_engine_instance(inst).expect("valid pdh gpu instance");
+        assert_eq!(parsed.pid, 4242);
+        assert_eq!(parsed.luid_key, "luid_0x00000000_0x00010A42");
+        assert_eq!(parsed.phys_index, 0);
+        assert_eq!(parsed.eng_index, 0);
+        assert_eq!(parsed.eng_type, "3D");
+
+        assert!(parse_pdh_gpu_engine_instance("invalid_instance").is_none());
+
+        let summary = aggregate_pdh_gpu_utilization(&[
+            (
+                "pid_100_luid_0x00000000_0x00010A42_phys_0_eng_0_engtype_3D",
+                32.5,
+            ),
+            (
+                "pid_200_luid_0x00000000_0x00010A42_phys_0_eng_0_engtype_3D",
+                15.0,
+            ),
+            (
+                "pid_200_luid_0x00000000_0x00010A42_phys_0_eng_1_engtype_Copy",
+                4.0,
+            ),
+        ]);
+        assert!((summary.total_busy_percent - 47.5).abs() < 0.01);
+        assert_eq!(
+            summary
+                .by_luid_hex
+                .get("luid_0x00000000_0x00010A42")
+                .copied(),
+            Some(47.5)
+        );
+        assert_eq!(summary.per_pid_usage.len(), 2);
+        assert_eq!(summary.per_pid_usage[0].pid, 100);
+        assert_eq!(summary.per_pid_usage[0].engine, "3D");
+    }
+
+    #[test]
+    fn macos_ioaccelerator_and_ioreport_parsers_work_on_linux() {
+        let ioreg_sample = r#"
++-o AGXAcceleratorG15S  <class AGXAcceleratorG15S, id 0x100000512, registered, matched, active, busy 0>
+    {
+      "model" = "Apple M3 Pro"
+      "PerformanceStatistics" = {"In use system memory"=536870912,"Alloc system memory"=2147483648,"Device Utilization %"=24}
+    }
+"#;
+        let gpus = parse_macos_ioaccelerator_ioreg(ioreg_sample);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].card, "AGXAcceleratorG15S");
+        assert_eq!(gpus[0].vendor, "Apple M3 Pro");
+        assert_eq!(gpus[0].busy_percent, Some(24.0));
+        assert_eq!(gpus[0].vram_used_bytes, Some(536_870_912));
+        assert_eq!(gpus[0].vram_total_bytes, Some(2_147_483_648));
+
+        let ioreport = parse_macos_ioreport_channels(
+            &[
+                ("GPU Stats", "GPUPH", 350, 1000),
+                ("ANE Stats", "IDLE", 800, 1000),
+                ("Energy Model", "GPU Energy", 4_200_000, 0),
+                ("Energy Model", "ANE Energy", 800_000, 0),
+                ("Energy Model", "ECPU", 1_500_000, 0),
+                ("Energy Model", "PCPU", 3_500_000, 0),
+            ],
+            1.0,
+        );
+        assert_eq!(ioreport.gpu_busy_percent, Some(35.0));
+        assert!((ioreport.ane_busy_percent.expect("ane busy") - 20.0).abs() < 0.01);
+        assert!((ioreport.gpu_power_watts.expect("gpu w") - 4.2).abs() < 0.01);
+        assert!((ioreport.ane_power_watts.expect("ane w") - 0.8).abs() < 0.01);
+        assert!((ioreport.cpu_power_watts.expect("cpu w") - 5.0).abs() < 0.01);
+
+        // Verify multi-state residency collapsing and unit normalization helpers.
+        let gpu_state = summarize_ioreport_state_residencies(
+            "GPU Stats",
+            "GPUPH",
+            &[("OFF", 700), ("P1", 200), ("P2", 100)],
+        )
+        .expect("gpu state");
+        assert_eq!(gpu_state.1, "IDLE");
+        assert_eq!(gpu_state.2, 700);
+        assert_eq!(gpu_state.3, 1000);
+
+        let ane_state = summarize_ioreport_state_residencies(
+            "ANE Stats",
+            "ANE",
+            &[("ACTIVE", 250), ("IDLE", 750)],
+        )
+        .expect("ane state");
+        assert_eq!(normalize_ioreport_energy_uj(4_200, Some("mJ")), 4_200_000);
+        assert_eq!(
+            normalize_ioreport_energy_uj(4_200_000_000, Some("nJ")),
+            4_200_000
+        );
+        assert_eq!(
+            normalize_ioreport_energy_uj(4_200_000, Some("uJ")),
+            4_200_000
+        );
+
+        let summarized = parse_macos_ioreport_channels(
+            &[
+                (
+                    gpu_state.0.as_str(),
+                    gpu_state.1.as_str(),
+                    gpu_state.2,
+                    gpu_state.3,
+                ),
+                (
+                    ane_state.0.as_str(),
+                    ane_state.1.as_str(),
+                    ane_state.2,
+                    ane_state.3,
+                ),
+                (
+                    "Energy Model",
+                    "GPU Energy",
+                    normalize_ioreport_energy_uj(2_500, Some("mJ")),
+                    0,
+                ),
+            ],
+            1.0,
+        );
+        assert!((summarized.gpu_busy_percent.expect("gpu") - 30.0).abs() < 0.01);
+        assert!((summarized.ane_busy_percent.expect("ane") - 25.0).abs() < 0.01);
+        assert!((summarized.gpu_power_watts.expect("gpu w") - 2.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn mon02_cf_model_bytes_and_ioreport_simple_int_decoding() {
+        assert_eq!(
+            decode_cf_model_bytes(b"Apple M3 Max\0\0\0").as_deref(),
+            Some("Apple M3 Max")
+        );
+        assert_eq!(decode_cf_model_bytes(b"\0\0  "), None);
+        assert_eq!(decode_ioreport_simple_int(0), Some(0));
+        assert_eq!(decode_ioreport_simple_int(4_200_000), Some(4_200_000));
+        assert_eq!(decode_ioreport_simple_int(-1), None);
+        assert_eq!(decode_ioreport_simple_int(i64::MIN), None);
     }
 }

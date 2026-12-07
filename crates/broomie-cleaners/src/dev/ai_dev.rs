@@ -98,26 +98,28 @@ impl CleanerModule for AiDevCleaner {
                 notes: Some("Regenerable GPT4All temporary cache"),
             },
             DevTargetSpec {
-                label: "llama.cpp Inference Cache",
+                label: "llama.cpp Model & Inference Cache",
                 env_overrides: &[],
                 templates: &[
                     "$XDG_CACHE_HOME/llama.cpp",
                     "~/.cache/llama.cpp",
                     "~/Library/Caches/llama.cpp",
                 ],
-                risk: RiskLevel::Safe,
-                notes: Some("Regenerable llama.cpp model download and prompt/KV cache"),
+                risk: RiskLevel::Moderate,
+                notes: Some(
+                    "Cached GGUF model downloads and KV/prompt state (large re-download if deleted)",
+                ),
             },
             DevTargetSpec {
-                label: "MLX Cache",
+                label: "MLX Model Cache",
                 env_overrides: &[],
                 templates: &[
                     "$XDG_CACHE_HOME/mlx",
                     "~/.cache/mlx",
                     "~/Library/Caches/mlx",
                 ],
-                risk: RiskLevel::Safe,
-                notes: Some("Regenerable Apple MLX framework cache"),
+                risk: RiskLevel::Moderate,
+                notes: Some("Apple MLX compiled kernels and cached model artifacts"),
             },
             DevTargetSpec {
                 label: "ComfyUI Model Weights",
@@ -143,7 +145,7 @@ impl CleanerModule for AiDevCleaner {
                 notes: Some("Regenerable ComfyUI temporary preview and scratch files"),
             },
             DevTargetSpec {
-                label: "PyTorch & Triton Kernel Caches",
+                label: "PyTorch Hub & Triton Caches",
                 env_overrides: &[("TORCH_HOME", ""), ("VLLM_CACHE_ROOT", "")],
                 templates: &[
                     "$XDG_CACHE_HOME/torch",
@@ -152,8 +154,10 @@ impl CleanerModule for AiDevCleaner {
                     "$XDG_CACHE_HOME/vllm",
                     "~/.cache/vllm",
                 ],
-                risk: RiskLevel::Safe,
-                notes: None,
+                risk: RiskLevel::Moderate,
+                notes: Some(
+                    "Pretrained PyTorch Hub / torchvision / Whisper checkpoints and Triton/vLLM kernel caches",
+                ),
             },
         ];
 

@@ -8,6 +8,12 @@ process_names = ["aider"]
 
 [[targets]]
 label = "Aider Ctags & Cache"
-paths = ["~/.aider.tags.cache.v*", "$XDG_CACHE_HOME/aider", "~/.cache/aider"]
+# Linux/generic ~/.aider.tags.cache.v* and ~/.cache/aider remain age-gated (14d) via ai.agent_storage.
+paths = [
+  "~/Library/Caches/aider",
+  "~/Library/Application Support/aider/cache",
+  "%LOCALAPPDATA%/aider/cache",
+  "%APPDATA%/aider/cache",
+]
 risk = "Safe"
-notes = "Preserves .aider.chat.history.md and .aider.input.history"
+notes = "Preserves .aider.chat.history.md and .aider.input.history; 14-day age gate enforced by ai.agent_storage on ~/.cache/aider"

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Broomie v1.0.0 opt-in minimal-privilege LaunchDaemon template (GPL-3.0-only) -->
+<!-- Replace __ALLOWED_UID__ with your numeric UID (`id -u`), or run `broomie helper install` to generate and load this plist automatically. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>dev.broomie.helper</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Applications/Broomie.app/Contents/Library/LaunchServices/dev.broomie.helper</string>
+        <string>--allowed-uid</string>
+        <string>__ALLOWED_UID__</string>
+        <string>--socket</string>
+        <string>/var/run/broomie-helper/helper.sock</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>/var/log/broomie-helper.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/broomie-helper.err.log</string>
+</dict>
+</plist>

@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use broomie_platform::{OsKind, PlatformProfile, StandardPaths};
 use serde::{Deserialize, Serialize};
@@ -124,7 +123,7 @@ fn collect_linux_autostart(paths: &StandardPaths, out: &mut Vec<StartupEntry>) {
             if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
                 continue;
             }
-            if let Ok(content) = std::fs::read_to_string(&path)
+            if let Some(content) = read_bounded_startup_text(&path, 256 * 1024, true)
                 && let Some(mut entry) = parse_xdg_autostart_desktop(&content, &path)
                 && seen_ids.insert(entry.id.clone())
             {
@@ -411,8 +410,45 @@ fn collect_macos_launch_agents(paths: &StandardPaths, out: &mut Vec<StartupEntry
     }
 }
 
+fn read_bounded_startup_text(path: &Path, max_bytes: u64, reject_symlink: bool) -> Option<String> {
+    use std::io::Read;
+    let meta = if reject_symlink {
+        std::fs::symlink_metadata(path).ok()?
+    } else {
+        std::fs::metadata(path).ok()?
+    };
+    if (reject_symlink && meta.file_type().is_symlink())
+        || !meta.is_file()
+        || meta.len() > max_bytes
+    {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len().min(max_bytes)).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 fn read_plist_as_xml_text(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
+    use std::io::Read;
+    const MAX_PLIST_BYTES: u64 = 2 * 1024 * 1024;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_PLIST_BYTES {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(MAX_PLIST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_PLIST_BYTES {
+        return None;
+    }
     if bytes.starts_with(b"bplist") {
         #[cfg(target_os = "macos")]
         {
@@ -421,6 +457,7 @@ fn read_plist_as_xml_text(path: &Path) -> Option<String> {
                 std::ffi::OsStr::new("xml1"),
                 std::ffi::OsStr::new("-o"),
                 std::ffi::OsStr::new("-"),
+                std::ffi::OsStr::new("--"),
                 path.as_os_str(),
             ];
             let output = broomie_platform::run_command_bounded_os(
@@ -428,7 +465,7 @@ fn read_plist_as_xml_text(path: &Path) -> Option<String> {
                 &args,
                 &[],
                 std::time::Duration::from_secs(3),
-                2 * 1024 * 1024,
+                MAX_PLIST_BYTES as usize,
             )
             .ok()?;
             if output.status.success() {
@@ -838,6 +875,15 @@ fn read_startup_approved_map(
     map
 }
 
+fn is_safe_systemd_unit_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('-')
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains("..")
+        && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 /// Enables or disables a [`StartupEntry`] using its corresponding backend.
 pub fn set_startup_enabled(entry: &StartupEntry, enabled: bool) -> Result<(), AnalyzerError> {
     match entry.backend {
@@ -848,6 +894,13 @@ pub fn set_startup_enabled(entry: &StartupEntry, enabled: bool) -> Result<(), An
                     entry.id
                 ))
             })?;
+            let meta = std::fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 256 * 1024 {
+                return Err(AnalyzerError::ParseError(format!(
+                    "refusing non-regular or symlink XDG autostart file '{}'",
+                    path.display()
+                )));
+            }
             if path.starts_with("/etc/xdg/autostart") {
                 let user_dir = default_user_autostart_dir()?;
                 set_xdg_autostart_enabled(path, &user_dir, enabled)?;
@@ -859,9 +912,18 @@ pub fn set_startup_enabled(entry: &StartupEntry, enabled: bool) -> Result<(), An
                 && let Some(sys_path) = path
                     .file_name()
                     .map(|fname| Path::new("/etc/xdg/autostart").join(fname))
-                    .filter(|p| p.is_file())
+                    .filter(|p| {
+                        std::fs::symlink_metadata(p)
+                            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                    })
             {
-                let sys_content = std::fs::read_to_string(&sys_path)?;
+                let sys_content = read_bounded_startup_text(&sys_path, 256 * 1024, true)
+                    .ok_or_else(|| {
+                        AnalyzerError::ParseError(format!(
+                            "unable to read bounded system desktop file '{}'",
+                            sys_path.display()
+                        ))
+                    })?;
                 let updated = update_xdg_desktop_enabled(&sys_content, true);
                 std::fs::write(path, &updated)?;
                 return Ok(());
@@ -878,14 +940,24 @@ pub fn set_startup_enabled(entry: &StartupEntry, enabled: bool) -> Result<(), An
             }
         }
         StartupBackend::SystemdUser => {
+            if !is_safe_systemd_unit_id(&entry.id) {
+                return Err(AnalyzerError::ParseError(format!(
+                    "invalid systemd unit identifier '{}'",
+                    entry.id
+                )));
+            }
             let action = if enabled { "enable" } else { "disable" };
-            let output = Command::new("systemctl")
-                .args(["--user", action, "--", &entry.id])
-                .output()
-                .map_err(|e| AnalyzerError::CommandFailed {
-                    program: "systemctl".to_string(),
-                    reason: e.to_string(),
-                })?;
+            let output = broomie_platform::run_command_bounded(
+                "systemctl",
+                &["--user", action, "--", &entry.id],
+                &[],
+                std::time::Duration::from_secs(5),
+                256 * 1024,
+            )
+            .map_err(|e| AnalyzerError::CommandFailed {
+                program: "systemctl".to_string(),
+                reason: e.to_string(),
+            })?;
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
                 return Err(AnalyzerError::CommandFailed {
@@ -908,14 +980,30 @@ pub fn set_startup_enabled(entry: &StartupEntry, enabled: bool) -> Result<(), An
                         entry.id
                     ))
                 })?;
+                let meta = std::fs::symlink_metadata(path)?;
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(AnalyzerError::ParseError(format!(
+                        "refusing symlink or non-regular LaunchAgent plist '{}'",
+                        path.display()
+                    )));
+                }
                 let subcmd = if enabled { "load" } else { "unload" };
-                let output = Command::new("launchctl")
-                    .args([subcmd, "-w", &path.to_string_lossy()])
-                    .output()
-                    .map_err(|e| AnalyzerError::CommandFailed {
-                        program: "launchctl".to_string(),
-                        reason: e.to_string(),
-                    })?;
+                let args = [
+                    std::ffi::OsStr::new(subcmd),
+                    std::ffi::OsStr::new("-w"),
+                    path.as_os_str(),
+                ];
+                let output = broomie_platform::run_command_bounded_os(
+                    "launchctl",
+                    &args,
+                    &[],
+                    std::time::Duration::from_secs(5),
+                    256 * 1024,
+                )
+                .map_err(|e| AnalyzerError::CommandFailed {
+                    program: "launchctl".to_string(),
+                    reason: e.to_string(),
+                })?;
                 if !output.status.success() {
                     return Err(AnalyzerError::CommandFailed {
                         program: "launchctl".to_string(),
@@ -939,6 +1027,13 @@ pub fn set_startup_enabled(entry: &StartupEntry, enabled: bool) -> Result<(), An
                     entry.id
                 ))
             })?;
+            let meta = std::fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(AnalyzerError::ParseError(format!(
+                    "refusing symlink or non-regular startup folder entry '{}'",
+                    path.display()
+                )));
+            }
             let fname = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
                 AnalyzerError::ParseError("invalid startup file name".to_string())
             })?;
@@ -951,7 +1046,7 @@ pub fn set_startup_enabled(entry: &StartupEntry, enabled: bool) -> Result<(), An
             };
             let target = path.with_file_name(target_name);
             if target != *path {
-                if target.exists() {
+                if std::fs::symlink_metadata(&target).is_ok() {
                     return Err(AnalyzerError::ParseError(format!(
                         "target startup entry '{}' already exists",
                         target.display()
@@ -961,7 +1056,14 @@ pub fn set_startup_enabled(entry: &StartupEntry, enabled: bool) -> Result<(), An
             }
             Ok(())
         }
-        StartupBackend::WindowsRunKey => set_windows_run_key_enabled(&entry.id, enabled),
+        StartupBackend::WindowsRunKey => {
+            if entry.id.is_empty() || entry.id.contains('\0') {
+                return Err(AnalyzerError::ParseError(
+                    "invalid Windows Run key entry id".to_string(),
+                ));
+            }
+            set_windows_run_key_enabled(&entry.id, enabled)
+        }
     }
 }
 
@@ -977,7 +1079,12 @@ pub fn set_xdg_autostart_enabled(
     user_autostart_dir: &Path,
     enabled: bool,
 ) -> Result<PathBuf, AnalyzerError> {
-    let content = std::fs::read_to_string(source_path)?;
+    let content = read_bounded_startup_text(source_path, 256 * 1024, true).ok_or_else(|| {
+        AnalyzerError::ParseError(format!(
+            "refusing symlink, oversized, or unreadable XDG autostart file '{}'",
+            source_path.display()
+        ))
+    })?;
     let updated = update_xdg_desktop_enabled(&content, enabled);
 
     let in_user_dir = source_path.starts_with(user_autostart_dir);
@@ -996,6 +1103,12 @@ pub fn set_xdg_autostart_enabled(
         user_autostart_dir.join(filename)
     };
 
+    if std::fs::symlink_metadata(&target_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(AnalyzerError::ParseError(format!(
+            "refusing to write through XDG autostart symlink '{}'",
+            target_path.display()
+        )));
+    }
     std::fs::write(&target_path, updated)?;
     Ok(target_path)
 }
@@ -1377,5 +1490,23 @@ mod tests {
             exhausted,
             "ERROR_MORE_DATA retry loop must terminate within MAX_REG_ENUM_RETRIES"
         );
+    }
+
+    #[test]
+    fn startup_rejects_unsafe_systemd_ids_and_symlink_autostart_targets() {
+        assert!(!is_safe_systemd_unit_id("../evil.service"));
+        assert!(!is_safe_systemd_unit_id("--now"));
+        assert!(!is_safe_systemd_unit_id("bad/unit.service"));
+        assert!(is_safe_systemd_unit_id("my-worker@1.service"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside.desktop");
+        std::fs::write(&outside, "[Desktop Entry]\nExec=ok\n").unwrap();
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link.desktop");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(set_xdg_autostart_enabled(&link, tmp.path(), false).is_err());
+        }
     }
 }

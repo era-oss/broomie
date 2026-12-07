@@ -5,13 +5,13 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use broomie_platform::{PlatformProfile, SupportStatus};
-use jwalk::WalkDir;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
 use crate::fs_util::{
-    emit_progress, expand_glob_path_with_cancel, is_excluded, is_protected_cleaner_target,
-    list_processes_blocking_safe, make_item_id, matching_process_pids, run_blocking_scan,
+    adaptive_walk_dir, emit_progress, expand_glob_path_with_cancel, is_excluded,
+    is_protected_cleaner_target, list_processes_blocking_safe, make_item_id, matching_process_pids,
+    run_blocking_scan,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
@@ -28,9 +28,43 @@ const ATTACHMENT_CACHE_TEMPLATES: &[&str] = &[
     "~/Library/Mail Downloads",
     // macOS Microsoft Outlook cached attachment files
     "~/Library/Group Containers/UBF8T346G9.Office/Outlook/Outlook 15 Profiles/*/Files",
+    // Windows Microsoft Outlook temporary attachment & Olk caches (never .pst/.ost)
+    "%LOCALAPPDATA%/Microsoft/Windows/INetCache/Content.Outlook",
+    "%LOCALAPPDATA%/Microsoft/Windows/Temporary Internet Files/Content.Outlook",
+    "%LOCALAPPDATA%/Microsoft/Olk/Attachments",
+    // Linux Outlook / PWA / Electron client caches
+    "$XDG_CONFIG_HOME/outlook-for-linux/Cache",
+    "~/.config/outlook-for-linux/Cache",
+    "$XDG_CACHE_HOME/outlook-for-linux",
+    "~/.cache/outlook-for-linux",
+    // Thunderbird OfflineCache (never ImapMail / Mail stores)
+    "$XDG_CACHE_HOME/thunderbird/*/OfflineCache",
+    "~/.cache/thunderbird/*/OfflineCache",
+    "~/Library/Caches/Thunderbird/Profiles/*/OfflineCache",
+    "%LOCALAPPDATA%/Thunderbird/Profiles/*/OfflineCache",
+    // GNOME Geary attachment cache (preserves ~/.local/share/geary/geary.db)
+    "$XDG_CACHE_HOME/geary",
+    "~/.cache/geary",
+    "~/.var/app/org.gnome.Geary/cache/geary",
+    // GNOME Evolution mail cache (preserves ~/.local/share/evolution)
+    "$XDG_CACHE_HOME/evolution/mail",
+    "~/.cache/evolution/mail",
+    "~/.var/app/org.gnome.Evolution/cache/evolution/mail",
 ];
 
-const MAIL_PROCESS_NAMES: &[&str] = &["Mail", "thunderbird", "thunderbird-bin", "outlook"];
+const MAIL_PROCESS_NAMES: &[&str] = &[
+    "Mail",
+    "thunderbird",
+    "thunderbird-bin",
+    "outlook",
+    "OUTLOOK.EXE",
+    "olk.exe",
+    "Microsoft Outlook",
+    "outlook-for-linux",
+    "geary",
+    "evolution",
+    "evolution-alarm-notify",
+];
 
 const FORBIDDEN_MAILBOX_FILENAMES: &[&str] = &[
     "inbox",
@@ -66,13 +100,17 @@ const FORBIDDEN_MAIL_EXTENSIONS: &[&str] = &[
     "db-journal",
     "mbox",
     "emlx",
+    "ost",
+    "pst",
+    "cmeta",
+    "ibex",
 ];
 
-/// Cleaner for large, aged cached email attachments in Apple Mail and Outlook.
+/// Cleaner for large, aged cached email attachments in Apple Mail, Outlook, Thunderbird, Geary, and Evolution.
 ///
 /// Only targets attachment cache directories and strictly excludes mail databases, indices,
-/// and mailbox stores (`.msf`, `.sqlite`, `.db`, extensionless folders, `From ` mbox files,
-/// `INBOX`, `Sent`, `Drafts`, `Trash`).
+/// and mailbox stores (`.msf`, `.sqlite`, `.db`, `.ost`, `.pst`, extensionless folders, `From `
+/// mbox files, `INBOX`, `Sent`, `Drafts`, `Trash`).
 pub struct MailAttachmentsCleaner;
 
 #[async_trait]
@@ -81,7 +119,7 @@ impl CleanerModule for MailAttachmentsCleaner {
         CleanerMeta {
             id: "system.mail_attachments".to_string(),
             name: "Mail & Messaging Heavy Attachments".to_string(),
-            description: "Large (>=10 MiB) aged (>=30 days) cached attachments in Apple Mail and Outlook (preserves mail databases and Thunderbird mbox stores)"
+            description: "Large (>=10 MiB) aged (>=30 days) cached attachments in Apple Mail, Outlook, Thunderbird, Geary, and Evolution (preserves mail databases and mbox/pst/ost stores)"
                 .to_string(),
             category: CleanerCategory::App,
             risk: RiskLevel::Moderate,
@@ -217,26 +255,25 @@ pub fn scan_heavy_attachments_in(
     let mut items = Vec::new();
     let allowed_root: PathBuf = dir.to_path_buf();
 
-    for entry in WalkDir::new(dir)
-        .parallelism(jwalk::Parallelism::Serial)
-        .follow_links(false)
-        .skip_hidden(false)
-        .into_iter()
-        .flatten()
-    {
+    for entry in adaptive_walk_dir(dir).into_iter().flatten() {
         if cancel.is_cancelled() {
             break;
         }
 
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        let ft = entry.file_type();
+        if ft.is_symlink() || !ft.is_file() {
             continue;
         }
 
+        let path = entry.path();
         if is_protected_cleaner_target(&path) || is_forbidden_mail_file(&path) {
+            continue;
+        }
+
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
         }
 
@@ -350,4 +387,110 @@ fn has_mbox_header(path: &Path) -> bool {
     };
     let mut header = [0u8; 5];
     file.read_exact(&mut header).is_ok() && &header == b"From "
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use broomie_platform::{
+        LinuxDistro, MockProcessBackend, OsKind, PlatformProfile, PrivilegeLevel, StandardPaths,
+    };
+    use tempfile::TempDir;
+
+    #[allow(clippy::expect_used)]
+    fn set_age_days(path: &Path, days: u64) {
+        let target = SystemTime::now() - Duration::from_secs(days * 86_400);
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open file for mtime");
+        f.set_modified(target).expect("set modified time");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn mail_attachments_covers_thunderbird_geary_evolution_outlook_and_guards_mailboxes() {
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path();
+        let paths = StandardPaths::for_home(home.to_path_buf());
+        let cancel = CancellationToken::new();
+        let big = vec![b'a'; (DEFAULT_MIN_ATTACHMENT_BYTES + 512) as usize];
+
+        let mut valid_targets = vec![
+            home.join(".cache/thunderbird/abc.default/OfflineCache/old_video.mp4"),
+            home.join(".cache/geary/acct1/attachments/huge_deck.pdf"),
+            home.join(".cache/evolution/mail/uid1/cache/archive.tar.gz"),
+            home.join(
+                "AppData/Local/Microsoft/Windows/INetCache/Content.Outlook/XYZ123/report.zip",
+            ),
+            home.join("AppData/Local/Microsoft/Olk/Attachments/big_image.png"),
+            home.join(".cache/outlook-for-linux/Cache/att_payload.bin"),
+        ];
+        for p in &valid_targets {
+            std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            std::fs::write(p, &big).expect("write valid");
+            set_age_days(p, 45);
+        }
+
+        // Forbidden mailbox stores inside scanned cache trees must be excluded
+        let forbidden = vec![
+            home.join(".cache/evolution/mail/uid1/folders.db"),
+            home.join(".cache/evolution/mail/uid1/summary"),
+            home.join(".cache/evolution/mail/uid1/INBOX"),
+            home.join("AppData/Local/Microsoft/Olk/Attachments/mailbox.ost"),
+            home.join("AppData/Local/Microsoft/Olk/Attachments/archive.pst"),
+            home.join(".thunderbird/abc.default/ImapMail/imap.test/big.zip"),
+        ];
+        for p in &forbidden {
+            std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir forbidden");
+            std::fs::write(p, &big).expect("write forbidden");
+            set_age_days(p, 60);
+        }
+
+        let profile = PlatformProfile {
+            os: OsKind::Linux(LinuxDistro::Arch),
+            arch: "x86_64".to_string(),
+            hostname: "test".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: Vec::new(),
+        };
+        let inspector = MockProcessBackend::default();
+        let ctx = ScanContext {
+            profile: &profile,
+            paths: &paths,
+            inspector: &inspector,
+            idle_days_threshold: 14,
+            excludes: &[],
+            whitelist_domains: &[],
+            scan_home_projects: false,
+            include_recent_projects: false,
+            progress_tx: None,
+        };
+
+        let items = MailAttachmentsCleaner
+            .scan(&ctx, &cancel)
+            .await
+            .expect("scan mail attachments");
+
+        valid_targets.sort();
+        for expected in &valid_targets {
+            assert!(
+                items.iter().any(|i| i.path == *expected),
+                "missing mail cache target {}",
+                expected.display()
+            );
+        }
+        for bad in &forbidden {
+            assert!(
+                !items.iter().any(|i| i.path == *bad),
+                "forbidden mailbox file {} must never be emitted",
+                bad.display()
+            );
+        }
+    }
 }

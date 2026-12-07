@@ -59,6 +59,13 @@ async fn main() {
     for &section in &GuiSection::ALL {
         drop(adapter.refresh_section(&mut base_state, section).await);
     }
+    base_state.settings_tab = broomie_gui::SettingsTab::UpdatesAbout;
+    drop(
+        adapter
+            .refresh_section(&mut base_state, GuiSection::Settings)
+            .await,
+    );
+    base_state.settings_tab = broomie_gui::SettingsTab::Appearance;
     // Sample resources a few extra times so live CPU/Net sparklines draw rich curves.
     for _ in 0..8 {
         drop(

@@ -1,4 +1,4 @@
-use broomie_core::{DiagnosticLevel, Language};
+use broomie_core::DiagnosticLevel;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -8,10 +8,11 @@ use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, 
 use crate::action::Action;
 use crate::app::{AppState, FocusPane, LogFilter, LogSessionFilter};
 use crate::components::widgets::{
-    format_os_label, format_privilege_label, glyphs, render_inline_search_bar,
-    render_scrollable_paragraph, render_subview_strip,
+    compute_viewport_window, format_os_label, format_privilege_label, glyphs,
+    render_inline_search_bar, render_scrollable_paragraph, render_subview_strip,
+    render_windowed_table,
 };
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_pick};
 
 /// Renders `[9] Logs`: 1-row borderless filter strip (`All (N) │ Errors (E) │ Warnings (W)`),
 /// inline `/search`, responsive Master-Detail split with `FocusPane` highlight, and scrollable Detail pane.
@@ -130,10 +131,27 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         (saved_bar_area, &state.last_saved_diagnostic_report_path)
     {
         let label = tr(state.language, "logs.saved_path_label");
+        let full_path = saved_path.display().to_string();
+        let prefix = format!(" {label}: ");
+        let max_path_w = (saved_area.width as usize).saturating_sub(prefix.chars().count());
+        let display_path = if full_path.chars().count() <= max_path_w {
+            full_path
+        } else {
+            let keep = max_path_w.saturating_sub(3);
+            let tail: String = full_path
+                .chars()
+                .rev()
+                .take(keep)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            format!("...{tail}")
+        };
         let saved_line = Line::from(vec![
-            Span::styled(format!(" {label}: "), palette.muted_style()),
+            Span::styled(prefix, palette.muted_style()),
             Span::styled(
-                saved_path.display().to_string(),
+                display_path,
                 Style::default()
                     .fg(palette.success)
                     .add_modifier(Modifier::BOLD),
@@ -177,31 +195,18 @@ fn render_logs_action_bar(
 
     let palette = state.palette();
     let has_rows = visible_count > 0;
-    let copy_one_label = match state.language {
-        Language::En => " [y] Copy Report ",
-        Language::Vi => " [y] Chép Báo cáo ",
-    }
+    let copy_one_label =
+        tr_pick(state.language, " [y] Copy Report ", " [y] Chép Báo cáo ").to_string();
+    let copy_all_label = tr_pick(
+        state.language,
+        &format!(" [Y] Copy All ({visible_count}) "),
+        &format!(" [Y] Chép tất cả ({visible_count}) "),
+    )
     .to_string();
-    let copy_all_label = match state.language {
-        Language::En => format!(" [Y] Copy All ({visible_count}) "),
-        Language::Vi => format!(" [Y] Chép tất cả ({visible_count}) "),
-    };
     let save_label = format!(" [e] {} ", tr(state.language, "logs.save_report"));
-    let session_label = match state.language {
-        Language::En => " [o] Session ",
-        Language::Vi => " [o] Phiên ",
-    }
-    .to_string();
-    let clear_label = match state.language {
-        Language::En => " [x] Clear ",
-        Language::Vi => " [x] Xóa ",
-    }
-    .to_string();
-    let reload_label = match state.language {
-        Language::En => " [r] Reload ",
-        Language::Vi => " [r] Nạp lại ",
-    }
-    .to_string();
+    let session_label = tr_pick(state.language, " [o] Session ", " [o] Phiên ").to_string();
+    let clear_label = tr_pick(state.language, " [x] Clear ", " [x] Xóa ").to_string();
+    let reload_label = tr_pick(state.language, " [r] Reload ", " [r] Nạp lại ").to_string();
 
     let primary_style = if has_rows {
         palette.pill_accent_style()
@@ -274,50 +279,6 @@ fn render_master_pane(
 
     let filtered = state.filtered_diagnostic_logs();
     let row_count = filtered.len();
-    let table_rows: Vec<Row<'_>> = filtered
-        .iter()
-        .map(|entry| {
-            let (lvl_badge, lvl_style) = match entry.level {
-                DiagnosticLevel::Error => (
-                    format!("{} ERR", g.error),
-                    Style::default()
-                        .fg(palette.danger)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                DiagnosticLevel::Warn => (
-                    format!("{} WRN", g.warn),
-                    Style::default()
-                        .fg(palette.warning)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                DiagnosticLevel::Info => {
-                    (format!("{} INF", g.info), Style::default().fg(palette.info))
-                }
-            };
-            let (origin_badge, origin_style) = if entry.is_persisted_history() {
-                (
-                    tr(state.language, "gui.logs.badge_history"),
-                    palette.muted_style(),
-                )
-            } else {
-                (
-                    tr(state.language, "gui.logs.badge_live"),
-                    Style::default()
-                        .fg(palette.accent)
-                        .add_modifier(Modifier::BOLD),
-                )
-            };
-            let ts = entry.timestamp.format("%H:%M:%S").to_string();
-            let one_line_msg = entry.message.replace(['\n', '\r'], " ");
-            Row::new(vec![
-                Cell::from(Span::styled(lvl_badge, lvl_style)),
-                Cell::from(Span::styled(origin_badge, origin_style)),
-                Cell::from(Span::styled(ts, palette.muted_style())),
-                Cell::from(entry.source.clone()),
-                Cell::from(one_line_msg),
-            ])
-        })
-        .collect();
     drop(filtered);
 
     let border_style = if state.focus_pane == FocusPane::Master {
@@ -381,8 +342,61 @@ fn render_master_pane(
         table_area.width,
         table_area.height.saturating_sub(1),
     );
-    let mut table_state = std::mem::take(&mut state.logs_table_state);
-    table_state.select(Some(selected_idx));
+    let sel = selected_idx.min(row_count - 1);
+    let (start, end) = compute_viewport_window(
+        Some(sel),
+        state.logs_table_state.offset(),
+        state.list_body_area.height as usize,
+        row_count,
+    );
+    let filtered = state.filtered_diagnostic_logs();
+    let table_rows: Vec<Row<'_>> = (start..end)
+        .filter_map(|i| filtered.get(i))
+        .map(|entry| {
+            let (lvl_badge, lvl_style) = match entry.level {
+                DiagnosticLevel::Error => (
+                    format!("{} ERR", g.error),
+                    Style::default()
+                        .fg(palette.danger)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                DiagnosticLevel::Warn => (
+                    format!("{} WRN", g.warn),
+                    Style::default()
+                        .fg(palette.warning)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                DiagnosticLevel::Info => {
+                    (format!("{} INF", g.info), Style::default().fg(palette.info))
+                }
+            };
+            let (origin_badge, origin_style) = if entry.is_persisted_history() {
+                (
+                    tr(state.language, "gui.logs.badge_history"),
+                    palette.muted_style(),
+                )
+            } else {
+                (
+                    tr(state.language, "gui.logs.badge_live"),
+                    Style::default()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                )
+            };
+            let ts = entry.timestamp.format("%H:%M:%S").to_string();
+            let one_line_msg = entry.message.replace(['\n', '\r'], " ");
+            Row::new(vec![
+                Cell::from(Span::styled(lvl_badge, lvl_style)),
+                Cell::from(Span::styled(origin_badge, origin_style)),
+                Cell::from(Span::styled(ts, palette.muted_style())),
+                Cell::from(entry.source.clone()),
+                Cell::from(one_line_msg),
+            ])
+        })
+        .collect();
+    let materialized_count = table_rows.len();
+    drop(filtered);
+
     let table = Table::new(
         table_rows,
         [
@@ -405,8 +419,15 @@ fn render_master_pane(
     )
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");
-    frame.render_stateful_widget(table, table_area, &mut table_state);
-    state.logs_table_state = table_state;
+    render_windowed_table(
+        frame,
+        table_area,
+        table,
+        materialized_count,
+        start,
+        Some(sel),
+        &mut state.logs_table_state,
+    );
 }
 
 fn render_detail_pane(

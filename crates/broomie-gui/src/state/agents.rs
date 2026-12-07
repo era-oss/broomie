@@ -2,6 +2,37 @@ use broomie_core::monitor::{AgentNode, AgentRole, AgentState};
 
 use super::{GuiState, format_agent_role};
 
+/// Sub-tabs within the Coding Agents workspace (AI Command Center 2.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentsSubView {
+    #[default]
+    LiveTree,
+    UsageCost,
+    McpSecurity,
+    FlightRecorder,
+    Proposals,
+}
+
+impl AgentsSubView {
+    pub const ALL: [Self; 5] = [
+        Self::LiveTree,
+        Self::UsageCost,
+        Self::McpSecurity,
+        Self::FlightRecorder,
+        Self::Proposals,
+    ];
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::LiveTree => "agents.tab_live_tree",
+            Self::UsageCost => "agents.tab_usage_cost",
+            Self::McpSecurity => "agents.tab_mcp_security",
+            Self::FlightRecorder => "agents.tab_flight_recorder",
+            Self::Proposals => "agents.tab_proposals",
+        }
+    }
+}
+
 /// Flattened coding-agent row used for rendering the agent tree in a table or inspector list.
 #[derive(Debug, Clone)]
 pub struct FlatAgentRow {

@@ -1,14 +1,15 @@
-use std::collections::HashMap;
-use std::path::Path;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use broomie_core::recovery::RecoveryCandidate;
 use broomie_core::{
     BroomieError, CoreBackend, CoreCommand, CoreEvent, DEFAULT_UPDATE_REPO, DiagnosticEntry,
-    RealCoreBackend, ScanProfile, UpdatePackage, global_diagnostics,
+    Language, RealCoreBackend, ScanProfile, UpdatePackage, global_diagnostics,
 };
+use broomie_i18n::{tr, tr_fmt};
 use rune::{AppHandle, Tx};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -128,7 +129,7 @@ impl GuiTaskManager {
     }
 
     /// Snapshots active user-visible tasks (excluding silent periodic `MonitorTick` polls).
-    pub(super) fn running_tasks_snapshot(&self) -> Vec<RunningTaskInfo> {
+    pub(super) fn running_tasks_snapshot(&self, lang: Language) -> Vec<RunningTaskInfo> {
         let mut out: Vec<RunningTaskInfo> = self
             .slots
             .keys()
@@ -136,6 +137,9 @@ impl GuiTaskManager {
             .map(|&slot| {
                 if let Some(info) = self.meta.get(&slot) {
                     let mut info = info.clone();
+                    if info.total_steps > 1 && info.label == slot.default_label(Language::En) {
+                        info.label = slot.default_label(lang).to_string();
+                    }
                     if info.progress_fraction.is_none() && info.total_steps > 1 {
                         info.progress_fraction = Some(
                             (info.completed_steps as f32 / info.total_steps as f32).clamp(0.0, 1.0),
@@ -145,7 +149,7 @@ impl GuiTaskManager {
                 } else {
                     RunningTaskInfo {
                         slot,
-                        label: slot.default_label(broomie_core::Language::En).to_string(),
+                        label: slot.default_label(lang).to_string(),
                         detail: String::new(),
                         total_steps: 1,
                         completed_steps: 0,
@@ -266,22 +270,100 @@ impl GuiTaskManager {
                 let (ev_tx, ev_rx) = mpsc::channel::<CoreEvent>(128);
                 let backend_exec = Arc::clone(&backend);
                 let cancel_exec = cancel.clone();
-                let exec_fut = tokio::spawn(async move {
-                    backend_exec.execute(cmd, ev_tx, cancel_exec).await
-                });
+                let wants_thumb_decode = matches!(&cmd, CoreCommand::LoadMediaThumbnail { .. });
+                let wants_fan_sample = matches!(
+                    &cmd,
+                    CoreCommand::SampleResources | CoreCommand::SampleDeepSensors
+                );
+                type DecodedThumbnailQueue = Arc<Mutex<VecDeque<(PathBuf, u32, u32, Vec<u8>)>>>;
+                let decoded_thumbs: DecodedThumbnailQueue =
+                    Arc::new(Mutex::new(VecDeque::new()));
+                let sampled_fan_rpm: Arc<Mutex<Option<Option<u32>>>> = Arc::new(Mutex::new(None));
+
+                let exec_fut = if wants_thumb_decode {
+                    let (raw_ev_tx, mut raw_ev_rx) = mpsc::channel::<CoreEvent>(128);
+                    let decoded_thumbs_worker = Arc::clone(&decoded_thumbs);
+                    let ev_tx_fwd = ev_tx.clone();
+                    tokio::spawn(async move {
+                        while let Some(ev) = raw_ev_rx.recv().await {
+                            let fwd = match ev {
+                                CoreEvent::MediaThumbnailReady { path, png_bytes } => {
+                                    if !png_bytes.is_empty() {
+                                        let decoded = tokio::task::spawn_blocking(move || {
+                                            image::load_from_memory(&png_bytes).ok().map(|img| {
+                                                let rgba = img.to_rgba8();
+                                                let (w, h) = rgba.dimensions();
+                                                (w, h, rgba.into_raw())
+                                            })
+                                        })
+                                        .await
+                                        .ok()
+                                        .flatten();
+                                        if let Some((w, h, rgba)) = decoded
+                                            && let Ok(mut q) = decoded_thumbs_worker.lock()
+                                        {
+                                            q.push_back((path.clone(), w, h, rgba));
+                                        }
+                                    }
+                                    CoreEvent::MediaThumbnailReady {
+                                        path,
+                                        png_bytes: Vec::new(),
+                                    }
+                                }
+                                other => other,
+                            };
+                            if ev_tx_fwd.send(fwd).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    drop(ev_tx);
+                    tokio::spawn(async move {
+                        backend_exec.execute(cmd, raw_ev_tx, cancel_exec).await
+                    })
+                } else {
+                    tokio::spawn(async move {
+                        backend_exec.execute(cmd, ev_tx, cancel_exec).await
+                    })
+                };
+
+                if wants_fan_sample {
+                    let sampled_fan_out = Arc::clone(&sampled_fan_rpm);
+                    tokio::spawn(async move {
+                        let rpm = sample_host_fan_rpm().await;
+                        if let Ok(mut slot) = sampled_fan_out.lock() {
+                            *slot = Some(rpm);
+                        }
+                    });
+                }
 
                 let handle_ref = handle.clone();
                 let saw_auth_failed = Arc::new(AtomicBool::new(false));
                 let saw_auth_failed_ev = Arc::clone(&saw_auth_failed);
+                let decoded_thumbs_drain = Arc::clone(&decoded_thumbs);
+                let sampled_fan_drain = Arc::clone(&sampled_fan_rpm);
                 drain_batched_events(ev_rx, move |prog, candidates, ev| {
                     let has_ev = ev.is_some();
                     if matches!(ev, Some(CoreEvent::ElevationAuthFailed(_))) {
                         saw_auth_failed_ev.store(true, Ordering::Release);
                     }
-                    let prog_meta = prog.as_ref().and_then(progress_update_from_event);
+                    let decoded_batch: Vec<(PathBuf, u32, u32, Vec<u8>)> = decoded_thumbs_drain
+                        .lock()
+                        .map(|mut q| q.drain(..).collect())
+                        .unwrap_or_default();
+                    let next_fan_rpm = sampled_fan_drain.lock().ok().and_then(|mut g| g.take());
                     handle_ref.update(move |s: &mut RuneAppState, tx: &mut Tx| {
                         if s.tasks.is_current(slot, gen_id) {
-                            if let Some((frac, detail)) = prog_meta {
+                            if let Some(rpm) = next_fan_rpm {
+                                s.gui.fan_rpm = rpm;
+                            }
+                            for (p, w, h, rgba) in decoded_batch {
+                                s.gui.insert_media_thumbnail_rgba(p, w, h, rgba);
+                            }
+                            if let Some((frac, detail)) = prog
+                                .as_ref()
+                                .and_then(|p| progress_update_from_event(s.gui.active_lang(), p))
+                            {
                                 s.tasks.update_slot_progress(slot, gen_id, frac, detail);
                                 sync_task_state(&mut s.gui, &s.tasks);
                             }
@@ -315,6 +397,18 @@ impl GuiTaskManager {
                                     ev,
                                     CoreEvent::QuitBlockingProcessesCompleted(_)
                                 );
+                                let quit_retry_report = match &ev {
+                                    CoreEvent::QuitBlockingProcessesCompleted(rep) => {
+                                        Some(rep.clone())
+                                    }
+                                    _ => None,
+                                };
+                                let smart_alert_device = match &ev {
+                                    CoreEvent::SmartFailureTransitionAlert { device_id, .. } => {
+                                        Some(device_id.clone())
+                                    }
+                                    _ => None,
+                                };
                                 if let CoreEvent::Error(ref msg) = ev {
                                     s.gui.apply_task_slot_error(slot, msg.clone());
                                 }
@@ -322,6 +416,26 @@ impl GuiTaskManager {
                                     ev,
                                     env!("CARGO_PKG_VERSION"),
                                 ));
+                                if let Some(alert_device_id) = smart_alert_device {
+                                    s.gui.recovery.evacuation_wizard_open = true;
+                                    s.gui.section = crate::state::GuiSection::Recovery;
+                                    s.gui.recovery.sub_tab = crate::state::RecoverySubTab::Imaging;
+                                    let source_mount = s
+                                        .gui
+                                        .recovery
+                                        .selected_source_path
+                                        .clone()
+                                        .unwrap_or_else(|| s.home_dir.clone());
+                                    s.spawn_command(
+                                        TaskSlot::RecoveryMeta,
+                                        CoreCommand::PlanEmergencyEvacuation {
+                                            device_id: alert_device_id,
+                                            source_mount,
+                                            dest_dir: s.gui.recovery.evacuation_dest_dir.clone(),
+                                        },
+                                    );
+                                    s.sync_task_state();
+                                }
                                 if is_uninstaller_ready {
                                     s.tasks.enqueue_visible_app_icons(&mut s.gui);
                                 }
@@ -349,22 +463,17 @@ impl GuiTaskManager {
                                         CoreCommand::InspectActiveCleanBlockers { items },
                                     );
                                     s.sync_task_state();
+                                } else if let Some(ref rep) = quit_retry_report {
+                                    handle_quit_blocking_retry(s, rep);
                                 }
                                 if let Some(root) = refresh_disk_root {
                                     s.gui.preserve_disk_breadcrumb_on_next_scan = true;
-                                    s.tasks.spawn_commands(
+                                    s.tasks.spawn_command(
                                         TaskSlot::DiskTree,
-                                        vec![
-                                            CoreCommand::ScanDisk {
-                                                root: root.clone(),
-                                                max_depth: Some(3),
-                                            },
-                                            CoreCommand::InspectVolumeSpaceBreakdown {
-                                                root,
-                                                scanned_bytes: 0,
-                                                cloud_apparent_bytes: 0,
-                                            },
-                                        ],
+                                        CoreCommand::ScanDisk {
+                                            root,
+                                            max_depth: Some(3),
+                                        },
                                     );
                                     sync_task_state(&mut s.gui, &s.tasks);
                                 }
@@ -532,7 +641,7 @@ impl GuiTaskManager {
 
 pub(super) fn sync_task_state(gui: &mut GuiState, tasks: &GuiTaskManager) {
     gui.active_slot_count = tasks.active_count();
-    gui.running_tasks = tasks.running_tasks_snapshot();
+    gui.running_tasks = tasks.running_tasks_snapshot(gui.active_lang());
 }
 
 pub(super) fn handle_slot_post_completion(
@@ -558,13 +667,34 @@ pub(super) fn handle_slot_post_completion(
     }
     if slot == TaskSlot::BlockerInspect && s.gui.pending_blocker_check.take().is_some() {
         s.gui.busy = false;
-        s.gui.status_message = "Active process check did not complete".to_string();
+        s.gui.status_message =
+            tr(s.gui.active_lang(), "tasks.blocker_check_incomplete").to_string();
         s.gui.maybe_flush_pending_update_popup();
     } else if matches!(slot, TaskSlot::BlockerInspect | TaskSlot::BlockerQuit)
         && let Some(modal) = &mut s.gui.running_apps_modal
         && modal.busy
     {
         modal.busy = false;
+    }
+    if slot == TaskSlot::DiskTree
+        && std::mem::take(&mut s.gui.pending_volume_reconcile_after_root_scan)
+        && let Some(tree) = &s.gui.disk_tree
+    {
+        let root = tree.path.clone();
+        let scanned_bytes = tree.size_bytes;
+        let cloud_apparent_bytes = s
+            .gui
+            .disk_tree_extras
+            .as_ref()
+            .map_or(0, |e| e.cloud_stats.placeholder_apparent_bytes);
+        s.spawn_command(
+            TaskSlot::DiskReconcile,
+            CoreCommand::InspectVolumeSpaceBreakdown {
+                root,
+                scanned_bytes,
+                cloud_apparent_bytes,
+            },
+        );
     }
     if slot == TaskSlot::RecoveryMeta {
         s.maybe_auto_fetch_recovery_details();
@@ -619,17 +749,24 @@ pub(super) fn handle_slot_post_completion(
     s.gui.busy = !s.gui.running_tasks.is_empty();
 }
 
-fn progress_update_from_event(ev: &CoreEvent) -> Option<(Option<f32>, String)> {
+fn progress_update_from_event(lang: Language, ev: &CoreEvent) -> Option<(Option<f32>, String)> {
     match ev {
         CoreEvent::UpdateProgress(p) => Some((
             Some(p.overall_fraction()),
             match p.total_bytes {
-                Some(total) if p.stage == broomie_core::UpdateStage::Downloading => format!(
-                    "Self-update: {} / {}",
-                    format_bytes(p.downloaded_bytes),
-                    format_bytes(total)
+                Some(total) if p.stage == broomie_core::UpdateStage::Downloading => tr_fmt(
+                    lang,
+                    "tasks.update_downloading",
+                    &[
+                        ("done", &format_bytes(p.downloaded_bytes)),
+                        ("total", &format_bytes(total)),
+                    ],
                 ),
-                _ => format!("Self-update: {:?}", p.stage),
+                _ => tr_fmt(
+                    lang,
+                    "tasks.update_stage",
+                    &[("stage", &format!("{:?}", p.stage))],
+                ),
             },
         )),
         CoreEvent::ScanProgress {
@@ -638,9 +775,14 @@ fn progress_update_from_event(ev: &CoreEvent) -> Option<(Option<f32>, String)> {
             found_bytes,
         } => Some((
             None,
-            format!(
-                "{module_id}: {scanned_files} files ({})",
-                format_bytes(*found_bytes)
+            tr_fmt(
+                lang,
+                "tasks.scan_progress",
+                &[
+                    ("module", module_id),
+                    ("files", &scanned_files.to_string()),
+                    ("bytes", &format_bytes(*found_bytes)),
+                ],
             ),
         )),
         CoreEvent::CleanProgress {
@@ -649,9 +791,14 @@ fn progress_update_from_event(ev: &CoreEvent) -> Option<(Option<f32>, String)> {
             freed_bytes,
         } => Some((
             Some((*completed as f32 / (*total).max(1) as f32).clamp(0.0, 1.0)),
-            format!(
-                "Cleaning {completed}/{total} ({})",
-                format_bytes(*freed_bytes)
+            tr_fmt(
+                lang,
+                "tasks.clean_progress",
+                &[
+                    ("completed", &completed.to_string()),
+                    ("total", &total.to_string()),
+                    ("bytes", &format_bytes(*freed_bytes)),
+                ],
             ),
         )),
         CoreEvent::RecoveryScanProgress { progress, .. } => {
@@ -660,12 +807,15 @@ fn progress_update_from_event(ev: &CoreEvent) -> Option<(Option<f32>, String)> {
             });
             Some((
                 frac,
-                format!(
-                    "{}: {} / {} ({} found)",
-                    progress.phase,
-                    format_bytes(progress.bytes_scanned),
-                    format_bytes(progress.total_bytes),
-                    progress.candidates_found
+                tr_fmt(
+                    lang,
+                    "tasks.recovery_scan_progress",
+                    &[
+                        ("phase", &progress.phase),
+                        ("done", &format_bytes(progress.bytes_scanned)),
+                        ("total", &format_bytes(progress.total_bytes)),
+                        ("found", &progress.candidates_found.to_string()),
+                    ],
                 ),
             ))
         }
@@ -686,16 +836,56 @@ fn progress_update_from_event(ev: &CoreEvent) -> Option<(Option<f32>, String)> {
                 .then(|| (p.bytes_rescued as f32 / p.total_bytes as f32).clamp(0.0, 1.0));
             Some((
                 frac,
-                format!(
-                    "{:?} pass {}: {} / {}",
-                    p.phase,
-                    p.pass,
-                    format_bytes(p.bytes_rescued),
-                    format_bytes(p.total_bytes)
+                tr_fmt(
+                    lang,
+                    "tasks.ddrescue_progress",
+                    &[
+                        ("phase", &format!("{:?}", p.phase)),
+                        ("pass", &p.pass.to_string()),
+                        ("rescued", &format_bytes(p.bytes_rescued)),
+                        ("total", &format_bytes(p.total_bytes)),
+                    ],
                 ),
             ))
         }
         _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_hwmon_fan_rpm_sync() -> Option<u32> {
+    let entries = std::fs::read_dir(Path::new("/sys/class/hwmon")).ok()?;
+    for entry in entries.flatten() {
+        let Ok(files) = std::fs::read_dir(entry.path()) else {
+            continue;
+        };
+        for f in files.flatten() {
+            let name = f.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with("fan")
+                && name_str.ends_with("_input")
+                && let Ok(raw) = std::fs::read_to_string(f.path())
+                && let Ok(rpm) = raw.trim().parse::<u32>()
+                && rpm > 0
+            {
+                return Some(rpm);
+            }
+        }
+    }
+    None
+}
+
+async fn sample_host_fan_rpm() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        tokio::task::spawn_blocking(read_linux_hwmon_fan_rpm_sync)
+            .await
+            .ok()
+            .flatten()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
     }
 }
 
@@ -789,11 +979,28 @@ pub(crate) fn on_slot_cancelled(gui: &mut GuiState, slot: TaskSlot) {
         TaskSlot::Apps => {
             gui.pending_dropped_app_path = None;
         }
+        TaskSlot::DiskTree => {
+            gui.disk_rescanning = false;
+            gui.disk_drill_scanning_path = None;
+            gui.disk_expecting_drill_extras = false;
+            gui.pending_volume_reconcile_after_root_scan = false;
+        }
+        TaskSlot::DiskMeta => {
+            gui.disk_hook_running = false;
+        }
+        TaskSlot::Optimize => {
+            gui.wsl_compacting = false;
+        }
+        TaskSlot::MediaThumbnails => {
+            gui.media_thumbnails_requested.clear();
+        }
         TaskSlot::Mutation => {
             gui.apps_reload_needed = false;
             gui.dev_clean_rescan_needed = None;
             gui.settings_save_pending = false;
             gui.smart_care_applying = false;
+            gui.disk_hook_running = false;
+            gui.wsl_compacting = false;
             gui.clear_pending_elevation_auth();
             if let Some(prompt) = &mut gui.elevation_prompt {
                 prompt.submitting = false;
@@ -803,12 +1010,13 @@ pub(crate) fn on_slot_cancelled(gui: &mut GuiState, slot: TaskSlot) {
             gui.hidden_insight_running = None;
         }
         TaskSlot::BasketRisk => {
+            let lang = gui.active_lang();
             if let Some(review) = &mut gui.basket_risk_review
                 && review.scanning
             {
                 review.scanning = false;
                 if review.error.is_none() {
-                    review.error = Some("Basket risk inspection did not complete".to_string());
+                    review.error = Some(tr(lang, "tasks.basket_risk_incomplete").to_string());
                 }
             }
         }
@@ -855,6 +1063,9 @@ pub(super) fn build_section_commands(
                 CoreCommand::SampleResources,
                 CoreCommand::SampleHardwareHealth,
                 CoreCommand::ScanAgents,
+                CoreCommand::ScanAgentUsage {
+                    persist_offsets: false,
+                },
                 CoreCommand::GetAutoStartStatus,
                 CoreCommand::GetSpaceReclaimedAnalytics { days: 30 },
                 CoreCommand::EvaluateSmartCareContext {
@@ -872,6 +1083,7 @@ pub(super) fn build_section_commands(
                     include_recent_projects: false,
                     sweep_days: None,
                 },
+                CoreCommand::ScanTrashAndAuditUndo,
                 CoreCommand::ScanCloudStorage,
                 CoreCommand::InspectBrowserDomainStorage,
                 CoreCommand::ScanOsTraces,
@@ -906,23 +1118,20 @@ pub(super) fn build_section_commands(
             };
             (
                 TaskSlot::DiskTree,
-                vec![
-                    CoreCommand::ScanDisk {
-                        root: root.clone(),
-                        max_depth: Some(3),
-                    },
-                    CoreCommand::InspectVolumeSpaceBreakdown {
-                        root,
-                        scanned_bytes: 0,
-                        cloud_apparent_bytes: 0,
-                    },
-                ],
+                vec![CoreCommand::ScanDisk {
+                    root,
+                    max_depth: Some(3),
+                }],
             )
         }
         GuiSection::Recovery => (
             TaskSlot::RecoveryMeta,
             vec![
                 CoreCommand::ScanTrashAndAuditUndo,
+                CoreCommand::ListQuarantineEntries {
+                    status_filter: None,
+                    limit: 200,
+                },
                 CoreCommand::ListSnapshots,
                 CoreCommand::ListRecoveryDrives,
                 CoreCommand::ListRecoverySessions { limit: 30 },
@@ -934,6 +1143,9 @@ pub(super) fn build_section_commands(
             TaskSlot::MonitorInit,
             vec![
                 CoreCommand::SampleResources,
+                CoreCommand::SampleAggregatedApps {
+                    include_background_services: gui.monitor_show_bg_services,
+                },
                 CoreCommand::SampleHardwareHealth,
                 CoreCommand::SamplePredictiveSmart,
                 CoreCommand::SampleProcessNetwork { top: 10 },
@@ -942,10 +1154,33 @@ pub(super) fn build_section_commands(
                 },
                 CoreCommand::SampleDeepSensors,
                 CoreCommand::ProfileBootTime,
+                CoreCommand::ListTriggerRules,
+                CoreCommand::EvaluateTriggersNow,
+                CoreCommand::ListAppSleepStates,
+                CoreCommand::SampleNetworkTimeline {
+                    since_hours: gui.net_tm_since_hours,
+                    bucket_secs: 60,
+                    process_filter: (!gui.net_tm_process_filter.trim().is_empty())
+                        .then(|| gui.net_tm_process_filter.trim().to_string()),
+                    country_filter: (!gui.net_tm_country_filter.trim().is_empty())
+                        .then(|| gui.net_tm_country_filter.trim().to_string()),
+                },
+                CoreCommand::SampleNetworkAnomalies,
             ],
         ),
         GuiSection::Agents => {
-            let mut cmds = vec![CoreCommand::ScanAgents];
+            let mut cmds = vec![
+                CoreCommand::ScanAgents,
+                CoreCommand::ScanAgentUsage {
+                    persist_offsets: false,
+                },
+                CoreCommand::AuditMcpSecurity {
+                    probe_live_schemas: gui.mcp_probe_live,
+                    project_roots: Vec::new(),
+                },
+                CoreCommand::SampleMcpFirewall,
+                CoreCommand::ListAgentFlightSessions { limit: 30 },
+            ];
             if gui.agent_storage.is_none() {
                 cmds.push(CoreCommand::ScanAgentStorage);
             }
@@ -955,6 +1190,9 @@ pub(super) fn build_section_commands(
             TaskSlot::Radar,
             vec![
                 CoreCommand::GenerateJunkReport {
+                    since_hours: gui.radar_since_hours,
+                },
+                CoreCommand::BuildCausalForensicsGraph {
                     since_hours: gui.radar_since_hours,
                 },
                 CoreCommand::RadarTimerStatus,
@@ -979,6 +1217,7 @@ pub(super) fn build_section_commands(
                     hide_verified_os: gui.persistence_hide_verified_os,
                 },
                 CoreCommand::ListInstallTraces { limit: 50 },
+                CoreCommand::ListAppSleepStates,
             ],
         ),
         GuiSection::Optimize => {
@@ -996,26 +1235,104 @@ pub(super) fn build_section_commands(
             }
             (TaskSlot::Optimize, cmds)
         }
-        GuiSection::Settings => (
-            TaskSlot::Startup,
-            vec![
+        GuiSection::Settings => {
+            let mut cmds = vec![
                 CoreCommand::GetAutoStartStatus,
                 CoreCommand::GetTouchIdStatus,
-            ],
-        ),
-        GuiSection::Update => (
-            TaskSlot::Update,
-            vec![CoreCommand::CheckUpdate {
-                repo: DEFAULT_UPDATE_REPO.to_string(),
-                target_package: UpdatePackage::Gui,
-                force: false,
-                current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-            }],
-        ),
+                CoreCommand::GetHelperStatus,
+                CoreCommand::ListDatasetStatuses,
+            ];
+            if gui.settings_tab == crate::state::SettingsTab::UpdatesAbout
+                && gui.config.auto_check_updates
+                && gui.update_check.is_none()
+                && !gui.update_checking
+            {
+                cmds.push(CoreCommand::CheckUpdate {
+                    repo: DEFAULT_UPDATE_REPO.to_string(),
+                    target_package: UpdatePackage::Gui,
+                    force: false,
+                    current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                });
+            }
+            (TaskSlot::Startup, cmds)
+        }
         GuiSection::Logs => (
             TaskSlot::DaemonJobs,
             vec![CoreCommand::ListDiagnosticLogs { limit: 200 }],
         ),
+    }
+}
+
+pub(super) fn handle_quit_blocking_retry(
+    s: &mut RuneAppState,
+    rep: &broomie_core::QuitBlockingReport,
+) {
+    if !std::mem::take(&mut s.gui.pending_lock_retry_in_flight) {
+        return;
+    }
+    let clean =
+        rep.still_running.is_empty() && rep.failed.is_empty() && rep.skipped_protected.is_empty();
+    if clean {
+        if let Some(cmd) = s.gui.pending_lock_retry_command.take() {
+            let lang = s.gui.active_lang();
+            let msg = broomie_i18n::tr(lang, "locks.retrying_status").to_string();
+            s.gui.status_message = msg.clone();
+            s.gui.push_toast(
+                crate::state::GuiToastLevel::Info,
+                broomie_i18n::tr(lang, "locks.title"),
+                msg,
+                None,
+            );
+            let retry_slot = match &*cmd {
+                CoreCommand::RestoreTrashItems { .. } => TaskSlot::RecoveryExport,
+                CoreCommand::EmptyTrash { .. } => TaskSlot::RecoveryEmptyTrash,
+                _ => TaskSlot::Mutation,
+            };
+            s.gui.busy = true;
+            s.spawn_command(retry_slot, *cmd);
+        }
+    } else {
+        s.gui.pending_lock_retry_command = None;
+        let lang = s.gui.active_lang();
+        let perm_hint = broomie_i18n::tr(lang, "locks.partial_permission_warn");
+        let first_err = rep
+            .failed
+            .first()
+            .map(|(pid, err)| format!("PID {pid}: {err}"));
+        let still_running = rep.still_running.len();
+        let failed = rep.failed.len();
+        let skipped_protected = rep.skipped_protected.len();
+        let msg = if let Some(err) = first_err {
+            tr_fmt(
+                lang,
+                "tasks.lock_retry_partial_with_err",
+                &[
+                    ("err", &err),
+                    ("running", &still_running.to_string()),
+                    ("failed", &failed.to_string()),
+                    ("protected", &skipped_protected.to_string()),
+                    ("hint", perm_hint),
+                ],
+            )
+        } else {
+            tr_fmt(
+                lang,
+                "tasks.lock_retry_partial",
+                &[
+                    ("running", &still_running.to_string()),
+                    ("failed", &failed.to_string()),
+                    ("protected", &skipped_protected.to_string()),
+                    ("hint", perm_hint),
+                ],
+            )
+        };
+        s.gui.status_message = msg.clone();
+        s.gui.push_toast(
+            crate::state::GuiToastLevel::Warn,
+            broomie_i18n::tr(lang, "locks.title"),
+            msg,
+            None,
+        );
     }
 }
 

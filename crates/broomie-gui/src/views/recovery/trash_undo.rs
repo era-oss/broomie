@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use broomie_core::Language;
 use broomie_core::platform::OsKind;
 use broomie_core::recovery::DestinationCheck;
-use broomie_i18n::tr;
+use broomie_i18n::{tr, tr_fmt};
 use rune::{Align, El, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Cell, Checkbox, ControlSize, Table, TableColumn, TableStyle, TextInput,
@@ -134,12 +134,12 @@ pub(super) fn render_trash_undo<S: GuiHost>(
     );
 
     // 2. System Trash browser (Virtualized rune_kit::Table)
-    let filtered_count = rec.filtered_trash_items(&state.search_query).len();
+    let filtered_count = rec.filtered_trash_items_len(&state.search_query);
     let dest_label = rec
         .trash_restore_dest
         .as_ref()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "Original Path".to_string());
+        .unwrap_or_else(|| tr(lang, "recovery.trash.original_path").to_string());
 
     let trash_controls = row()
         .w_full()
@@ -162,7 +162,7 @@ pub(super) fn render_trash_undo<S: GuiHost>(
             ),
         )
         .child(
-            Button::new("Select All")
+            Button::new(tr(lang, "gui.cleaner.select_all"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -171,7 +171,7 @@ pub(super) fn render_trash_undo<S: GuiHost>(
                 .build(k),
         )
         .child(
-            Button::new("Clear")
+            Button::new(tr(lang, "key.clear"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -182,10 +182,7 @@ pub(super) fn render_trash_undo<S: GuiHost>(
         .child(spacer())
         .child(neutral_badge(
             theme,
-            match lang {
-                Language::En => format!("Dest: {dest_label}"),
-                Language::Vi => format!("Đích: {dest_label}"),
-            },
+            tr_fmt(lang, "gui.rec_trash.dest", &[("dest_label", &dest_label)]),
         ))
         .child(
             Button::new(tr(lang, "picker.choose_folder"))
@@ -201,18 +198,15 @@ pub(super) fn render_trash_undo<S: GuiHost>(
                 .build(k),
         )
         .child(
-            Button::new(match lang {
-                Language::En => "Reset Path",
-                Language::Vi => "Đặt lại",
-            })
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .disabled(rec.trash_restore_dest.is_none())
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::SetRecoveryTrashRestoreDest(None));
-            })
-            .build(k)
-            .key("recovery-trash-dest-reset-btn"),
+            Button::new(tr(lang, "gui.rec_trash.reset_path"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .disabled(rec.trash_restore_dest.is_none())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetRecoveryTrashRestoreDest(None));
+                })
+                .build(k)
+                .key("recovery-trash-dest-reset-btn"),
         )
         .child(
             Button::new(tr(lang, "recovery.trash.restore_selected"))
@@ -246,26 +240,29 @@ pub(super) fn render_trash_undo<S: GuiHost>(
             |s: &mut S| &mut s.gui_mut().widgets.recovery_trash_table,
             |s: &S| {
                 let g = s.gui();
-                g.recovery.filtered_trash_items(&g.search_query).len()
+                g.recovery.filtered_trash_items_len(&g.search_query)
             },
             |s: &S, i| {
                 let g = s.gui();
                 g.recovery
-                    .filtered_trash_items(&g.search_query)
-                    .get(i)
+                    .filtered_trash_item_at(&g.search_query, i)
                     .map(|it| Cow::Owned(it.id.clone()))
                     .unwrap_or(Cow::Borrowed(""))
             },
         )
         .column(
             TableColumn::new("sel", "")
-                .label("Select")
+                .label(tr(lang, "recovery.trash.col_select"))
                 .width(36.0)
                 .min(36.0)
                 .max(36.0)
                 .resizable(false),
         )
-        .column(TableColumn::new("name", "Name").flex(1.6).min(140.0))
+        .column(
+            TableColumn::new("name", tr(lang, "gui.sort.name"))
+                .flex(1.6)
+                .min(140.0),
+        )
         .column(
             TableColumn::new("orig", tr(lang, "recovery.trash.col.original_path"))
                 .flex(2.0)
@@ -277,7 +274,7 @@ pub(super) fn render_trash_undo<S: GuiHost>(
                 .min(110.0),
         )
         .column(
-            TableColumn::new("size", "Size")
+            TableColumn::new("size", tr(lang, "gui.sort.size"))
                 .width(96.0)
                 .min(76.0)
                 .align(Align::End),
@@ -289,8 +286,7 @@ pub(super) fn render_trash_undo<S: GuiHost>(
         .scroll_bar(true)
         .cell(move |s: &S, i, col_id| {
             let g = s.gui();
-            let items = g.recovery.filtered_trash_items(&g.search_query);
-            let Some(item) = items.get(i) else {
+            let Some(item) = g.recovery.filtered_trash_item_at(&g.search_query, i) else {
                 return Cell::text("");
             };
             match col_id {
@@ -355,11 +351,7 @@ pub(super) fn render_trash_undo<S: GuiHost>(
     };
 
     let pending_check = DestinationCheck::Unknown {
-        reason: match lang {
-            Language::En => "Destination volume check pending",
-            Language::Vi => "Đang chờ kiểm tra ổ đĩa đích",
-        }
-        .to_string(),
+        reason: tr(lang, "gui.rec_trash.destination_volume_check_pending").to_string(),
     };
     let trash_dest_check_ref = if rec.trash_restore_dest.is_some() {
         Some(rec.current_trash_dest_check().unwrap_or(&pending_check))
@@ -371,10 +363,7 @@ pub(super) fn render_trash_undo<S: GuiHost>(
         theme,
         lang,
         "recovery-trash-dest-flow",
-        match lang {
-            Language::En => "OS Trash",
-            Language::Vi => "Thùng rác",
-        },
+        tr(lang, "gui.rec_trash.os_trash"),
         &dest_label,
         trash_dest_check_ref,
     );
@@ -524,14 +513,14 @@ pub(super) fn render_cow_vault<S: GuiHost>(
     let vault_status_pill = if vault_enabled {
         status_pill(
             theme,
-            "Vault Opt-In Active",
+            tr(lang, "vault.status_active"),
             k.c.success.fg,
             k.c.success.bg,
             k.c.success.border,
         )
         .key("recovery-vault-status-pill")
     } else {
-        neutral_badge(theme, "Opt-In Disabled").key("recovery-vault-status-pill")
+        neutral_badge(theme, tr(lang, "vault.status_disabled")).key("recovery-vault-status-pill")
     };
 
     let vault_controls = row()
@@ -543,7 +532,7 @@ pub(super) fn render_cow_vault<S: GuiHost>(
         .child(
             el().grow(1.0).shrink().min_w(200.0).child(
                 TextInput::new(&state.widgets.vault_protect_path_edit)
-                    .placeholder("Path inside watched folder to snapshot in Vault...")
+                    .placeholder(tr(lang, "vault.protect_placeholder"))
                     .width(None)
                     .on_edit(|s: &mut S| &mut s.gui_mut().widgets.vault_protect_path_edit)
                     .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -589,17 +578,10 @@ pub(super) fn render_cow_vault<S: GuiHost>(
         .trash_restore_dest
         .as_ref()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| match lang {
-            Language::En => "Original Path (in-place restore)".to_string(),
-            Language::Vi => "Đường dẫn gốc (khôi phục tại chỗ)".to_string(),
-        });
+        .unwrap_or_else(|| tr(lang, "gui.rec_trash.original_path_in_place_restore").to_string());
 
     let pending_vault_check = DestinationCheck::Unknown {
-        reason: match lang {
-            Language::En => "Destination volume check pending",
-            Language::Vi => "Đang chờ kiểm tra ổ đĩa đích",
-        }
-        .to_string(),
+        reason: tr(lang, "gui.rec_trash.destination_volume_check_pending").to_string(),
     };
     let vault_dest_check_ref = if rec.trash_restore_dest.is_some() {
         Some(
@@ -645,18 +627,15 @@ pub(super) fn render_cow_vault<S: GuiHost>(
                 .key("recovery-vault-dest-pick-btn"),
         )
         .child(
-            Button::new(match lang {
-                Language::En => "Original Path",
-                Language::Vi => "Đường dẫn gốc",
-            })
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .disabled(rec.trash_restore_dest.is_none())
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::SetRecoveryTrashRestoreDest(None));
-            })
-            .build(k)
-            .key("recovery-vault-dest-reset-btn"),
+            Button::new(tr(lang, "recovery.trash.col.original_path"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .disabled(rec.trash_restore_dest.is_none())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetRecoveryTrashRestoreDest(None));
+                })
+                .build(k)
+                .key("recovery-vault-dest-reset-btn"),
         );
 
     let mut vault_body = col()
@@ -791,11 +770,17 @@ pub(super) fn render_cow_vault<S: GuiHost>(
                                     .truncate(),
                             )
                             .child(
-                                text(format!(
-                                    "{} · root {} · expires {}",
-                                    format_bytes(entry.size_bytes),
-                                    entry.watched_root,
-                                    entry.expires_at.format("%Y-%m-%d"),
+                                text(tr_fmt(
+                                    lang,
+                                    "vault.entry_meta",
+                                    &[
+                                        ("size", &format_bytes(entry.size_bytes)),
+                                        ("root", &entry.watched_root),
+                                        (
+                                            "expires",
+                                            &entry.expires_at.format("%Y-%m-%d").to_string(),
+                                        ),
+                                    ],
                                 ))
                                 .font(k.ty.small)
                                 .color(k.c.text_muted)

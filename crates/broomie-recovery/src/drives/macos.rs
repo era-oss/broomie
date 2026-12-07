@@ -5,45 +5,419 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+#[cfg(target_os = "macos")]
+use crate::drives::{detect_encryption_from_header, detect_partition_scheme, open_source_readonly};
 use crate::model::{DestinationCheck, DriveEntry, RecoveryError};
+#[cfg(target_os = "macos")]
+use crate::model::{EncryptionStatus, PartitionScheme};
+
+#[cfg(target_os = "macos")]
+const DKIOCGETBLOCKSIZE: libc::c_ulong = 0x4004_6418;
+#[cfg(target_os = "macos")]
+const DKIOCGETBLOCKCOUNT: libc::c_ulong = 0x4008_6419;
+#[cfg(target_os = "macos")]
+const DKIOCISSOLIDSTATE: libc::c_ulong = 0x4004_644F;
+
+#[cfg(target_os = "macos")]
+fn query_macos_bsd_ioctl(dev_path: &Path) -> (Option<u32>, Option<u64>, Option<bool>) {
+    use std::os::fd::AsRawFd;
+
+    let Ok(file) = open_source_readonly(dev_path) else {
+        return (None, None, None);
+    };
+    let fd = file.as_raw_fd();
+
+    let mut blk_size: u32 = 0;
+    // SAFETY: `fd` is an open BSD disk descriptor and `blk_size` is a `u32` out-buffer for `DKIOCGETBLOCKSIZE`.
+    let sector_size = if unsafe { libc::ioctl(fd, DKIOCGETBLOCKSIZE, &mut blk_size) } == 0
+        && blk_size >= 512
+        && blk_size.is_power_of_two()
+    {
+        Some(blk_size)
+    } else {
+        None
+    };
+
+    let mut blk_count: u64 = 0;
+    // SAFETY: `fd` is an open BSD disk descriptor and `blk_count` is a `u64` out-buffer for `DKIOCGETBLOCKCOUNT`.
+    let total_bytes = if let Some(sec) = sector_size
+        && unsafe { libc::ioctl(fd, DKIOCGETBLOCKCOUNT, &mut blk_count) } == 0
+        && blk_count > 0
+    {
+        Some(blk_count.saturating_mul(u64::from(sec)))
+    } else {
+        None
+    };
+
+    let mut solid: u32 = 0;
+    // SAFETY: `fd` is an open BSD disk descriptor and `solid` is a `u32` out-buffer for `DKIOCISSOLIDSTATE`.
+    let is_ssd = if unsafe { libc::ioctl(fd, DKIOCISSOLIDSTATE, &mut solid) } == 0 {
+        Some(solid != 0)
+    } else {
+        None
+    };
+
+    (sector_size, total_bytes, is_ssd)
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Default)]
+struct DaDiskDescription {
+    name: Option<String>,
+    total_bytes: Option<u64>,
+    sector_size: Option<u32>,
+    removable: Option<bool>,
+    filesystem: Option<String>,
+    mount_point: Option<std::path::PathBuf>,
+}
+
+#[cfg(target_os = "macos")]
+fn query_disk_arbitration_description(bsd_name: &str) -> Option<DaDiskDescription> {
+    use std::ffi::{CStr, CString, c_void};
+    use std::path::PathBuf;
+
+    type CFTypeRef = *const c_void;
+    type CFAllocatorRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFURLRef = *const c_void;
+    type DASessionRef = *const c_void;
+    type DADiskRef = *const c_void;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_NUMBER_SINT64_TYPE: libc::c_int = 4;
+    const K_CF_URL_POSIX_PATH_STYLE: libc::c_long = 0;
+
+    #[link(name = "DiskArbitration", kind = "framework")]
+    unsafe extern "C" {
+        fn DASessionCreate(allocator: CFAllocatorRef) -> DASessionRef;
+        fn DADiskCreateFromBSDName(
+            allocator: CFAllocatorRef,
+            session: DASessionRef,
+            name: *const libc::c_char,
+        ) -> DADiskRef;
+        fn DADiskCopyDescription(disk: DADiskRef) -> CFDictionaryRef;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFAllocatorDefault: CFAllocatorRef;
+        fn CFRelease(cf: CFTypeRef);
+        fn CFStringCreateWithCString(
+            alloc: CFAllocatorRef,
+            c_str: *const libc::c_char,
+            encoding: u32,
+        ) -> CFStringRef;
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut libc::c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
+        fn CFNumberGetValue(number: CFTypeRef, the_type: libc::c_int, value_ptr: *mut c_void)
+        -> u8;
+        fn CFBooleanGetValue(boolean: CFTypeRef) -> u8;
+        fn CFURLCopyFileSystemPath(an_url: CFURLRef, path_style: libc::c_long) -> CFStringRef;
+    }
+
+    unsafe fn cf_str(key: &CStr) -> CFStringRef {
+        // SAFETY: `kCFAllocatorDefault` and `key` are valid CoreFoundation arguments.
+        unsafe {
+            CFStringCreateWithCString(kCFAllocatorDefault, key.as_ptr(), K_CF_STRING_ENCODING_UTF8)
+        }
+    }
+
+    unsafe fn cf_string_to_rust(s: CFStringRef) -> Option<String> {
+        if s.is_null() {
+            return None;
+        }
+        let mut buf = [0i8; 512];
+        // SAFETY: `s` is a valid CFStringRef and `buf` is 512 bytes.
+        if unsafe { CFStringGetCString(s, buf.as_mut_ptr(), 512, K_CF_STRING_ENCODING_UTF8) } != 0 {
+            // SAFETY: `CFStringGetCString` writes null-terminated UTF-8.
+            let text = unsafe { CStr::from_ptr(buf.as_ptr()) }
+                .to_string_lossy()
+                .trim()
+                .to_string();
+            (!text.is_empty()).then_some(text)
+        } else {
+            None
+        }
+    }
+
+    unsafe fn dict_str(dict: CFDictionaryRef, key: &CStr) -> Option<String> {
+        // SAFETY: `key` is a static CStr; temporary CFString is released after lookup.
+        unsafe {
+            let k = cf_str(key);
+            if k.is_null() {
+                return None;
+            }
+            let val = CFDictionaryGetValue(dict, k);
+            CFRelease(k);
+            cf_string_to_rust(val)
+        }
+    }
+
+    unsafe fn dict_i64(dict: CFDictionaryRef, key: &CStr) -> Option<i64> {
+        // SAFETY: `key` is a static CStr; temporary CFString is released after lookup.
+        unsafe {
+            let k = cf_str(key);
+            if k.is_null() {
+                return None;
+            }
+            let val = CFDictionaryGetValue(dict, k);
+            CFRelease(k);
+            if val.is_null() {
+                return None;
+            }
+            let mut out = 0i64;
+            (CFNumberGetValue(
+                val,
+                K_CF_NUMBER_SINT64_TYPE,
+                std::ptr::addr_of_mut!(out).cast(),
+            ) != 0)
+                .then_some(out)
+        }
+    }
+
+    unsafe fn dict_bool(dict: CFDictionaryRef, key: &CStr) -> Option<bool> {
+        // SAFETY: `key` is a static CStr; temporary CFString is released after lookup.
+        unsafe {
+            let k = cf_str(key);
+            if k.is_null() {
+                return None;
+            }
+            let val = CFDictionaryGetValue(dict, k);
+            CFRelease(k);
+            if val.is_null() {
+                None
+            } else {
+                Some(CFBooleanGetValue(val) != 0)
+            }
+        }
+    }
+
+    unsafe fn dict_url_path(dict: CFDictionaryRef, key: &CStr) -> Option<PathBuf> {
+        // SAFETY: `key` is a static CStr; URL path CFString is released after conversion.
+        unsafe {
+            let k = cf_str(key);
+            if k.is_null() {
+                return None;
+            }
+            let url = CFDictionaryGetValue(dict, k);
+            CFRelease(k);
+            if url.is_null() {
+                return None;
+            }
+            let path_cf = CFURLCopyFileSystemPath(url, K_CF_URL_POSIX_PATH_STYLE);
+            if path_cf.is_null() {
+                return None;
+            }
+            let path = cf_string_to_rust(path_cf).map(PathBuf::from);
+            CFRelease(path_cf);
+            path
+        }
+    }
+
+    let c_bsd = CString::new(bsd_name).ok()?;
+    // SAFETY: `DASessionCreate` returns a retained session or null.
+    let session = unsafe { DASessionCreate(kCFAllocatorDefault) };
+    if session.is_null() {
+        return None;
+    }
+    // SAFETY: `session` and `c_bsd` are valid.
+    let disk = unsafe { DADiskCreateFromBSDName(kCFAllocatorDefault, session, c_bsd.as_ptr()) };
+    if disk.is_null() {
+        // SAFETY: `session` was retained by `DASessionCreate`.
+        unsafe { CFRelease(session) };
+        return None;
+    }
+    // SAFETY: `disk` is a valid DADiskRef.
+    let desc = unsafe { DADiskCopyDescription(disk) };
+    if desc.is_null() {
+        // SAFETY: Release `disk` and `session`.
+        unsafe {
+            CFRelease(disk);
+            CFRelease(session);
+        }
+        return None;
+    }
+
+    // SAFETY: `desc` is a valid CFDictionaryRef from `DADiskCopyDescription`.
+    let result = unsafe {
+        DaDiskDescription {
+            name: dict_str(desc, c"DAVolumeName")
+                .or_else(|| dict_str(desc, c"DAMediaName"))
+                .or_else(|| dict_str(desc, c"DADeviceModel")),
+            total_bytes: dict_i64(desc, c"DAMediaSize").and_then(|v| u64::try_from(v).ok()),
+            sector_size: dict_i64(desc, c"DAMediaBlockSize").and_then(|v| u32::try_from(v).ok()),
+            removable: dict_bool(desc, c"DAMediaRemovable")
+                .or_else(|| dict_bool(desc, c"DADeviceInternal").map(|internal| !internal)),
+            filesystem: dict_str(desc, c"DAVolumeKind"),
+            mount_point: dict_url_path(desc, c"DAVolumePath"),
+        }
+    };
+
+    // SAFETY: Release `desc`, `disk`, and `session`.
+    unsafe {
+        CFRelease(desc);
+        CFRelease(disk);
+        CFRelease(session);
+    }
+
+    Some(result)
+}
+
+#[cfg(target_os = "macos")]
+fn query_fdesetup_filevault_on() -> Option<bool> {
+    let out = std::process::Command::new("fdesetup")
+        .args(["status"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_fdesetup_status(&text)
+}
 
 #[cfg(target_os = "macos")]
 pub fn list_drives() -> Result<Vec<DriveEntry>, RecoveryError> {
-    use crate::model::{EncryptionStatus, PartitionScheme};
+    use std::os::unix::fs::FileExt;
     use std::path::PathBuf;
 
-    let output = std::process::Command::new("diskutil")
-        .args(["list"])
-        .output()?;
-    if !output.status.success() {
-        return Ok(Vec::new());
+    let mut disk_ids: Vec<String> = Vec::new();
+    if let Ok(out) = std::process::Command::new("diskutil")
+        .args(["list", "-plist"])
+        .output()
+        && out.status.success()
+    {
+        disk_ids = parse_diskutil_list_plist(&String::from_utf8_lossy(&out.stdout));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut entries = Vec::new();
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("/dev/disk") {
-            let dev_str = trimmed.split_whitespace().next().unwrap_or("");
-            if dev_str.is_empty() {
-                continue;
+
+    if disk_ids.is_empty() {
+        let output = std::process::Command::new("diskutil")
+            .args(["list"])
+            .output()?;
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("/dev/disk")
+                    && let Some(dev_str) = trimmed.split_whitespace().next()
+                    && let Some(id) = parse_bsd_disk_name(dev_str)
+                    && !disk_ids.contains(&id)
+                {
+                    disk_ids.push(id);
+                }
             }
-            let id = dev_str.trim_start_matches("/dev/").to_string();
-            entries.push(DriveEntry {
-                id: id.clone(),
-                name: id,
-                device_path: PathBuf::from(dev_str),
-                mount_points: Vec::new(),
-                total_bytes: 0,
-                sector_size: 512,
-                filesystem: None,
-                removable: trimmed.contains("external"),
-                is_ssd: None,
-                is_system_volume: false,
-                encryption: EncryptionStatus::Unknown,
-                scheme: PartitionScheme::Unknown,
-            });
         }
     }
+
+    let root_disk_id = resolve_mount_bsd_disk(Path::new("/")).ok();
+    let data_disk_id = resolve_mount_bsd_disk(Path::new("/System/Volumes/Data")).ok();
+    let global_filevault_on = query_fdesetup_filevault_on();
+
+    let mut entries = Vec::new();
+    for id in disk_ids {
+        let dev_str = format!("/dev/{id}");
+        let dev_path = PathBuf::from(&dev_str);
+        let rdev_path = PathBuf::from(format!("/dev/r{id}"));
+
+        let da = query_disk_arbitration_description(&id);
+        let (ioctl_sec, ioctl_total, ioctl_ssd) = query_macos_bsd_ioctl(&rdev_path);
+        let plist_rich = std::process::Command::new("diskutil")
+            .args(["info", "-plist", &id])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| parse_diskutil_rich_info_plist(&String::from_utf8_lossy(&o.stdout)));
+
+        let mut mount_points = Vec::new();
+        if let Some(mp) = da.as_ref().and_then(|d| d.mount_point.clone()) {
+            mount_points.push(mp);
+        }
+        if let Some(mp) = plist_rich.as_ref().and_then(|p| p.mount_point.clone())
+            && !mount_points.contains(&mp)
+        {
+            mount_points.push(mp);
+        }
+
+        let is_system_volume = Some(&id) == root_disk_id.as_ref()
+            || Some(&id) == data_disk_id.as_ref()
+            || mount_points
+                .iter()
+                .any(|mp| mp == Path::new("/") || mp == Path::new("/System/Volumes/Data"));
+
+        let sector_size = ioctl_sec
+            .or_else(|| da.as_ref().and_then(|d| d.sector_size))
+            .or_else(|| plist_rich.as_ref().and_then(|p| p.sector_size))
+            .unwrap_or(512);
+        let total_bytes = ioctl_total
+            .or_else(|| da.as_ref().and_then(|d| d.total_bytes))
+            .or_else(|| plist_rich.as_ref().and_then(|p| p.total_bytes))
+            .unwrap_or(0);
+        let is_ssd = ioctl_ssd.or_else(|| plist_rich.as_ref().and_then(|p| p.solid_state));
+        let removable = da
+            .as_ref()
+            .and_then(|d| d.removable)
+            .or_else(|| plist_rich.as_ref().and_then(|p| p.removable))
+            .unwrap_or(false);
+        let filesystem = da
+            .as_ref()
+            .and_then(|d| d.filesystem.clone())
+            .or_else(|| plist_rich.as_ref().and_then(|p| p.filesystem.clone()));
+        let name = da
+            .as_ref()
+            .and_then(|d| d.name.clone())
+            .or_else(|| plist_rich.as_ref().and_then(|p| p.volume_name.clone()))
+            .unwrap_or_else(|| id.clone());
+
+        let mut encryption = EncryptionStatus::Unknown;
+        let mut scheme = PartitionScheme::Unknown;
+        if let Ok(file) =
+            open_source_readonly(&rdev_path).or_else(|_| open_source_readonly(&dev_path))
+        {
+            let mut hdr = [0u8; 8192];
+            if let Ok(n) = file.read_at(&mut hdr, 0)
+                && n > 0
+            {
+                encryption = detect_encryption_from_header(&hdr[..n]);
+                scheme = detect_partition_scheme(&hdr[..n], sector_size);
+            }
+        }
+        if matches!(
+            encryption,
+            EncryptionStatus::Unknown | EncryptionStatus::Unencrypted
+        ) && let Some(ref rich) = plist_rich
+        {
+            if rich.filevault == Some(true) || rich.encrypted == Some(true) {
+                encryption = EncryptionStatus::FileVault;
+            } else if rich.filevault == Some(false) && rich.encrypted == Some(false) {
+                encryption = EncryptionStatus::Unencrypted;
+            }
+        }
+        if is_system_volume
+            && matches!(encryption, EncryptionStatus::Unknown)
+            && global_filevault_on == Some(true)
+        {
+            encryption = EncryptionStatus::FileVault;
+        }
+
+        entries.push(DriveEntry {
+            id,
+            name,
+            device_path: dev_path,
+            mount_points,
+            total_bytes,
+            sector_size,
+            filesystem,
+            removable,
+            is_ssd,
+            is_system_volume,
+            encryption,
+            scheme,
+        });
+    }
+
     Ok(entries)
 }
 
@@ -535,11 +909,112 @@ pub(crate) fn evaluate_disk_sets(
     }
 }
 
+/// Rich macOS `diskutil info -plist` metadata for drive discovery (solid-state, FileVault, size).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct MacOsDiskRichInfo {
+    pub(crate) volume_name: Option<String>,
+    pub(crate) mount_point: Option<std::path::PathBuf>,
+    pub(crate) filesystem: Option<String>,
+    pub(crate) total_bytes: Option<u64>,
+    pub(crate) sector_size: Option<u32>,
+    pub(crate) solid_state: Option<bool>,
+    pub(crate) removable: Option<bool>,
+    pub(crate) filevault: Option<bool>,
+    pub(crate) encrypted: Option<bool>,
+}
+
+/// Parses `fdesetup status` output into `Some(true)` (`FileVault is On.`) / `Some(false)` (`FileVault is Off.`).
+pub(crate) fn parse_fdesetup_status(raw: &str) -> Option<bool> {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("filevault is on") {
+        Some(true)
+    } else if lower.contains("filevault is off") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Parses `diskutil list -plist` XML output into BSD disk identifiers (`disk0`, `disk0s1`, ...).
+pub(crate) fn parse_diskutil_list_plist(xml: &str) -> Vec<String> {
+    let Some(PlistValue::Dict(dict)) = parse_plist_xml(xml) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    if let Some(PlistValue::Array(all_disks)) = dict.get("AllDisks") {
+        for item in all_disks {
+            if let Some(s) = item.as_str()
+                && let Some(norm) = parse_bsd_disk_name(s)
+                && !ids.contains(&norm)
+            {
+                ids.push(norm);
+            }
+        }
+    }
+    ids
+}
+
+/// Parses `diskutil info -plist` XML output into [`MacOsDiskRichInfo`].
+pub(crate) fn parse_diskutil_rich_info_plist(xml: &str) -> Option<MacOsDiskRichInfo> {
+    let PlistValue::Dict(dict) = parse_plist_xml(xml)? else {
+        return None;
+    };
+
+    let volume_name = dict
+        .get("VolumeName")
+        .or_else(|| dict.get("MediaName"))
+        .and_then(PlistValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let mount_point = dict
+        .get("MountPoint")
+        .and_then(PlistValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from);
+    let filesystem = dict
+        .get("FilesystemType")
+        .or_else(|| dict.get("FilesystemName"))
+        .and_then(PlistValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let total_bytes = dict
+        .get("TotalSize")
+        .or_else(|| dict.get("Size"))
+        .and_then(PlistValue::as_u64);
+    let sector_size = dict
+        .get("DeviceBlockSize")
+        .and_then(PlistValue::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let solid_state = dict.get("SolidState").and_then(PlistValue::as_bool);
+    let removable = dict
+        .get("RemovableMedia")
+        .or_else(|| dict.get("Removable"))
+        .and_then(PlistValue::as_bool);
+    let filevault = dict.get("FileVault").and_then(PlistValue::as_bool);
+    let encrypted = dict.get("Encryption").and_then(PlistValue::as_bool);
+
+    Some(MacOsDiskRichInfo {
+        volume_name,
+        mount_point,
+        filesystem,
+        total_bytes,
+        sector_size,
+        solid_state,
+        removable,
+        filevault,
+        encrypted,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PlistValue {
     Dict(BTreeMap<String, PlistValue>),
     Array(Vec<PlistValue>),
     String(String),
+    Integer(i64),
     Bool(bool),
     Other,
 }
@@ -555,6 +1030,13 @@ impl PlistValue {
     fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::Integer(n) => u64::try_from(*n).ok(),
             _ => None,
         }
     }
@@ -659,6 +1141,17 @@ impl<'a> XmlCursor<'a> {
                     Some(PlistValue::String(String::new()))
                 } else {
                     Some(PlistValue::String(self.read_text_until("</string>")?))
+                }
+            }
+            "integer" => {
+                if self_closing {
+                    Some(PlistValue::Other)
+                } else {
+                    let raw = self.read_text_until("</integer>")?;
+                    match raw.trim().parse::<i64>() {
+                        Ok(n) => Some(PlistValue::Integer(n)),
+                        Err(_) => Some(PlistValue::Other),
+                    }
                 }
             }
             "dict" => {
@@ -942,5 +1435,49 @@ devfs             400  400         0   100%    /dev
             evaluate_disk_sets(src_virt, dst_apfs4),
             DestinationCheck::Unknown { .. }
         ));
+    }
+
+    #[test]
+    fn parses_macos_diskutil_rich_info_list_and_fdesetup_cross_platform() {
+        assert_eq!(parse_fdesetup_status("FileVault is On.\n"), Some(true));
+        assert_eq!(parse_fdesetup_status("FileVault is Off.\n"), Some(false));
+        assert_eq!(parse_fdesetup_status("unknown"), None);
+
+        let list_xml = r#"<plist version="1.0"><dict><key>AllDisks</key><array>
+            <string>disk0</string><string>disk0s1</string><string>disk3s5</string>
+        </array></dict></plist>"#;
+        assert_eq!(
+            parse_diskutil_list_plist(list_xml),
+            vec![
+                "disk0".to_string(),
+                "disk0s1".to_string(),
+                "disk3s5".to_string()
+            ]
+        );
+
+        let rich_xml = r#"<plist version="1.0"><dict>
+            <key>VolumeName</key><string>Macintosh HD - Data</string>
+            <key>MountPoint</key><string>/System/Volumes/Data</string>
+            <key>FilesystemType</key><string>apfs</string>
+            <key>TotalSize</key><integer>994662584320</integer>
+            <key>DeviceBlockSize</key><integer>4096</integer>
+            <key>SolidState</key><true/>
+            <key>RemovableMedia</key><false/>
+            <key>FileVault</key><true/>
+            <key>Encryption</key><true/>
+        </dict></plist>"#;
+        let rich = parse_diskutil_rich_info_plist(rich_xml).expect("rich info");
+        assert_eq!(rich.volume_name.as_deref(), Some("Macintosh HD - Data"));
+        assert_eq!(
+            rich.mount_point.as_deref(),
+            Some(Path::new("/System/Volumes/Data"))
+        );
+        assert_eq!(rich.filesystem.as_deref(), Some("apfs"));
+        assert_eq!(rich.total_bytes, Some(994_662_584_320));
+        assert_eq!(rich.sector_size, Some(4096));
+        assert_eq!(rich.solid_state, Some(true));
+        assert_eq!(rich.removable, Some(false));
+        assert_eq!(rich.filevault, Some(true));
+        assert_eq!(rich.encrypted, Some(true));
     }
 }

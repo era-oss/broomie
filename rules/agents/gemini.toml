@@ -8,5 +8,15 @@ process_names = ["gemini", "gemini-cli"]
 
 [[targets]]
 label = "Gemini CLI Caches"
-paths = ["~/.gemini/tmp", "$XDG_CACHE_HOME/gemini", "~/.cache/gemini"]
+paths = [
+  "$XDG_CACHE_HOME/gemini",
+  "~/.cache/gemini",
+  "~/Library/Caches/gemini",
+  "~/Library/Application Support/gemini/cache",
+  "~/Library/Application Support/gemini/logs",
+  "%LOCALAPPDATA%/gemini/cache",
+  "%APPDATA%/gemini/cache",
+  "%APPDATA%/gemini/logs",
+]
 risk = "Safe"
+notes = "Preserves ~/.gemini/tmp per-project chat history and /chat save checkpoints"

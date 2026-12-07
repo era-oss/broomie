@@ -5,13 +5,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use broomie_analyzer::{
-    BasketItem, BrokenFilesReport, DedupeAction, DiskSnapshotDiff, DiskTreeNode, DuplicateReport,
-    HygieneScanReport, LargeOldFilter, MediaDuplicateReport, VolumeSpaceBreakdown,
-    ZeroLossDedupeItemResult, ZeroLossDedupeReport, collect_hidden_space_insights,
-    deduplicate_group_zero_loss, diff_disk_snapshots, export_ncdu_json,
-    find_broken_and_mismatched_files, find_duplicates, find_empty_and_broken, find_large_old_files,
-    find_media_duplicates, inspect_volume_space_breakdown, scan_disk_tree,
-    scan_disk_tree_with_progress,
+    BasketItem, BrokenFilesReport, BtrfsCompsizeReport, DedupeAction, DiskSnapshotDiff,
+    DiskTreeNode, DuplicateReport, HygieneScanReport, LargeOldFilter, MediaDuplicateReport,
+    VolumeSpaceBreakdown, ZeroLossDedupeItemResult, ZeroLossDedupeReport,
+    collect_hidden_space_insights, decode_media_thumbnail, deduplicate_group_zero_loss,
+    diff_disk_snapshots, export_ncdu_binary, export_ncdu_json, find_broken_and_mismatched_files,
+    find_duplicates, find_empty_and_broken, find_large_old_files, find_media_duplicates,
+    inspect_volume_space_breakdown, probe_btrfs_compsize, reconcile_volume_space, scan_disk_tree,
+    scan_disk_tree_full,
 };
 use broomie_storage::{AuditRecord, DiskSnapshotRecord, DiskSnapshotSummary};
 use chrono::Utc;
@@ -48,7 +49,7 @@ impl RealCoreBackend {
         let cancel_bg = cancel.clone();
         let events_bg = events.clone();
         let root_bg = root.clone();
-        let (mut tree, cloud_stats) = tokio::task::spawn_blocking(move || {
+        let (mut tree, extras) = tokio::task::spawn_blocking(move || {
             let progress_cb = |progress: broomie_analyzer::DiskScanProgress| {
                 drop(events_bg.try_send(CoreEvent::ScanProgress {
                     module_id: "disk_tree".to_string(),
@@ -56,7 +57,7 @@ impl RealCoreBackend {
                     found_bytes: progress.found_bytes,
                 }));
             };
-            scan_disk_tree_with_progress(&root_bg, max_depth, &cancel_bg, Some(&progress_cb))
+            scan_disk_tree_full(&root_bg, max_depth, &cancel_bg, Some(&progress_cb))
         })
         .await
         .map_err(|e| BroomieError::Other(format!("disk scan join error: {e}")))??;
@@ -84,11 +85,13 @@ impl RealCoreBackend {
                 root,
                 captured_at: Instant::now(),
                 scanned_bytes: tree.size_bytes,
-                cloud_apparent_bytes: cloud_stats.placeholder_apparent_bytes,
+                cloud_apparent_bytes: extras.cloud_stats.placeholder_apparent_bytes,
+                permission_denied_count: extras.permission_denied_count,
             });
         }
 
         Self::emit(&events, CoreEvent::DiskTreeReady(tree)).await;
+        Self::emit(&events, CoreEvent::DiskTreeExtrasReady(extras)).await;
         Ok(())
     }
 
@@ -257,6 +260,24 @@ impl RealCoreBackend {
         Ok(())
     }
 
+    pub(super) async fn cmd_scan_hygiene(
+        &self,
+        root: PathBuf,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        let cancel_bg = cancel.clone();
+        let report =
+            tokio::task::spawn_blocking(move || -> Result<HygieneScanReport, BroomieError> {
+                Ok(find_empty_and_broken(&root, &cancel_bg)?)
+            })
+            .await
+            .map_err(|e| BroomieError::Other(format!("scan hygiene join error: {e}")))??;
+
+        Self::emit(&events, CoreEvent::HygieneReady(report)).await;
+        Ok(())
+    }
+
     pub(super) async fn cmd_deduplicate_group_zero_loss(
         &self,
         keep: PathBuf,
@@ -378,6 +399,7 @@ impl RealCoreBackend {
                         DedupeAction::Reflink => "Reflink",
                         DedupeAction::Hardlink => "Hardlink",
                         DedupeAction::Trash => "Trash",
+                        DedupeAction::ExtentDedupe => "ExtentDedupe",
                     };
                     let audits: Vec<AuditRecord> = report
                         .results
@@ -669,7 +691,7 @@ impl RealCoreBackend {
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
         }
-        let (eff_scanned, eff_cloud) = if scanned_bytes == 0 && cloud_apparent_bytes == 0 {
+        let (eff_scanned, eff_cloud, perm_denied_count) = {
             let guard = self
                 .last_disk_scan_metrics
                 .lock()
@@ -678,20 +700,41 @@ impl RealCoreBackend {
                 && cached.root == root
                 && cached.captured_at.elapsed() < Duration::from_secs(120)
             {
-                (cached.scanned_bytes, cached.cloud_apparent_bytes)
+                if scanned_bytes == 0 && cloud_apparent_bytes == 0 {
+                    (
+                        cached.scanned_bytes,
+                        cached.cloud_apparent_bytes,
+                        cached.permission_denied_count,
+                    )
+                } else {
+                    (
+                        scanned_bytes,
+                        cloud_apparent_bytes,
+                        cached.permission_denied_count,
+                    )
+                }
             } else {
-                (scanned_bytes, cloud_apparent_bytes)
+                (scanned_bytes, cloud_apparent_bytes, 0)
             }
-        } else {
-            (scanned_bytes, cloud_apparent_bytes)
         };
-        let breakdown: VolumeSpaceBreakdown = tokio::task::spawn_blocking(move || {
+        let mut breakdown: VolumeSpaceBreakdown = tokio::task::spawn_blocking(move || {
             inspect_volume_space_breakdown(&root, eff_scanned, eff_cloud)
         })
         .await
         .map_err(|e| {
             BroomieError::Other(format!("inspect volume space breakdown join error: {e}"))
         })?;
+        breakdown.reconciliation = Some(reconcile_volume_space(
+            breakdown.used_bytes,
+            eff_scanned,
+            eff_scanned.saturating_add(eff_cloud),
+            breakdown.apfs_local_snapshots_bytes,
+            breakdown.purgeable_bytes,
+            breakdown.container_other_volumes_bytes,
+            perm_denied_count,
+            0,
+            eff_cloud,
+        ));
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
         }
@@ -740,7 +783,10 @@ impl RealCoreBackend {
         let cancel_bg = cancel.clone();
         let events_bg = events.clone();
 
-        let summary = tokio::task::spawn_blocking(move || {
+        let item_paths: Vec<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
+        let helper_opt_in = self.read_config().helper_opt_in_enabled;
+
+        let summary = match tokio::task::spawn_blocking(move || {
             guard.execute_user_basket_clean_with_progress(
                 &items,
                 mode,
@@ -760,12 +806,249 @@ impl RealCoreBackend {
             )
         })
         .await
-        .map_err(|e| BroomieError::Other(format!("clean collector basket join error: {e}")))??;
+        .map_err(|e| BroomieError::Other(format!("clean collector basket join error: {e}")))?
+        {
+            Ok(summary) => summary,
+            Err(err) => {
+                let err_str = err.to_string();
+                super::v13::maybe_emit_failure_locks(
+                    "CleanCollectorBasket",
+                    item_paths,
+                    &[err_str.as_str()],
+                    &events,
+                    self.inspector.clone(),
+                    helper_opt_in,
+                    self.read_only,
+                )
+                .await;
+                return Err(err);
+            }
+        };
+
+        let lock_err_paths: Vec<PathBuf> = summary
+            .outcomes
+            .iter()
+            .filter(|o| {
+                o.error
+                    .as_deref()
+                    .is_some_and(super::v13::is_lock_related_error_message)
+            })
+            .map(|o| o.path.clone())
+            .collect();
+        let lock_err_msgs: Vec<String> = summary
+            .outcomes
+            .iter()
+            .filter_map(|o| o.error.clone())
+            .collect();
 
         if mode != DeletionMode::DryRun && summary.succeeded_count > 0 {
             self.invalidate_disk_scan_metrics();
         }
         Self::emit(&events, CoreEvent::CleanCompleted(summary)).await;
+        if !lock_err_paths.is_empty() {
+            let lock_err_refs: Vec<&str> = lock_err_msgs.iter().map(String::as_str).collect();
+            super::v13::maybe_emit_failure_locks(
+                "CleanCollectorBasket",
+                lock_err_paths,
+                &lock_err_refs,
+                &events,
+                self.inspector.clone(),
+                helper_opt_in,
+                self.read_only,
+            )
+            .await;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn cmd_run_custom_disk_hook(
+        &self,
+        hook_id: String,
+        command_template: String,
+        target_path: PathBuf,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        if hook_id.trim().is_empty() {
+            return Err(BroomieError::NotFound(
+                "custom disk hook id must not be empty".to_string(),
+            ));
+        }
+
+        let cfg = self.read_config();
+        let registered = cfg
+            .custom_disk_hooks
+            .iter()
+            .find(|h| h.id == hook_id)
+            .ok_or_else(|| {
+                BroomieError::NotFound(format!(
+                    "custom disk hook '{hook_id}' is not registered in config.custom_disk_hooks"
+                ))
+            })?;
+        if registered.command_template != command_template {
+            return Err(BroomieError::SafetyViolation(SafetyError::InvalidPath {
+                path: target_path,
+                reason: format!(
+                    "custom disk hook '{hook_id}' command_template does not match persisted configuration"
+                ),
+            }));
+        }
+        let resolved_template = registered.command_template.clone();
+
+        let guard = self.guard.clone();
+        let cancel_bg = cancel.clone();
+        let target_bg = target_path.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            crate::safety::execute_custom_disk_hook(
+                &guard,
+                &resolved_template,
+                &target_bg,
+                crate::safety::CUSTOM_DISK_HOOK_TIMEOUT,
+                &cancel_bg,
+            )
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("custom disk hook join error: {e}")))??;
+
+        Self::emit(
+            &events,
+            CoreEvent::CustomDiskHookCompleted {
+                hook_id,
+                target_path,
+                exit_code: output.exit_code,
+                stdout: output.stdout,
+                stderr: output.stderr,
+                truncated: output.truncated,
+            },
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_load_media_thumbnail(
+        &self,
+        path: PathBuf,
+        max_dim: u32,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let path_bg = path.clone();
+        let png_bytes =
+            tokio::task::spawn_blocking(move || decode_media_thumbnail(&path_bg, max_dim))
+                .await
+                .map_err(|e| BroomieError::Other(format!("media thumbnail join error: {e}")))??;
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(&events, CoreEvent::MediaThumbnailReady { path, png_bytes }).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_export_disk_snapshot_ncdu2(
+        &self,
+        root: PathBuf,
+        out_path: PathBuf,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        let guard = self.guard.clone();
+        let cancel_bg = cancel.clone();
+        let out_bg = out_path.clone();
+
+        let bytes_written = tokio::task::spawn_blocking(move || -> Result<u64, BroomieError> {
+            guard.validate_recovery_target(&out_bg)?;
+            if let Ok(meta) = std::fs::symlink_metadata(&out_bg)
+                && meta.file_type().is_symlink()
+            {
+                return Err(BroomieError::SafetyViolation(SafetyError::SymlinkEscape {
+                    path: out_bg.clone(),
+                    target: std::fs::read_link(&out_bg).unwrap_or_else(|_| out_bg.clone()),
+                    allowed_root: out_bg.parent().unwrap_or(&out_bg).to_path_buf(),
+                }));
+            }
+
+            let tree = scan_disk_tree(&root, None, &cancel_bg)?;
+            let parent = out_bg
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            std::fs::create_dir_all(parent)?;
+
+            let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+            let mut counter = CountingWriter {
+                inner: std::io::BufWriter::new(tmp.as_file_mut()),
+                bytes: 0,
+            };
+            export_ncdu_binary(&tree, &mut counter)?;
+            counter.flush()?;
+            let written = counter.bytes;
+            drop(counter);
+            tmp.persist(&out_bg).map_err(|e| e.error)?;
+            Ok(written)
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("export ncdu2 snapshot join error: {e}")))??;
+
+        Self::emit(
+            &events,
+            CoreEvent::DiskSnapshotExported {
+                out_path,
+                bytes_written,
+            },
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_inspect_btrfs_compsize(
+        &self,
+        path: PathBuf,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let path_bg = path.clone();
+        let report =
+            tokio::task::spawn_blocking(move || -> Result<BtrfsCompsizeReport, BroomieError> {
+                if !path_bg.exists() {
+                    return Err(BroomieError::NotFound(format!(
+                        "path '{}' does not exist",
+                        path_bg.display()
+                    )));
+                }
+                Ok(
+                    probe_btrfs_compsize(&path_bg).unwrap_or_else(|| BtrfsCompsizeReport {
+                        target_path: path_bg,
+                        uncompressed_bytes: 0,
+                        disk_compressed_bytes: 0,
+                        referenced_bytes: 0,
+                        compression_ratio: 1.0,
+                        codec_breakdown: Vec::new(),
+                        source: "unavailable".to_string(),
+                    }),
+                )
+            })
+            .await
+            .map_err(|e| BroomieError::Other(format!("btrfs compsize join error: {e}")))??;
+
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(&events, CoreEvent::BtrfsCompsizeReady(report)).await;
         Ok(())
     }
 }

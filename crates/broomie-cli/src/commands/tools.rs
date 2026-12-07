@@ -25,7 +25,7 @@ use crate::cli::{
     UninstallSubcommand, UninstallTraceSubcommand,
 };
 use crate::commands::scan_clean::{
-    build_dry_run_clean_summary, ensure_clean_did_not_fail_all, extract_clean_summary,
+    ensure_clean_did_not_fail_all, evaluate_dry_run_with_safety, extract_clean_summary,
     write_clean_human,
 };
 use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
@@ -707,8 +707,9 @@ fn write_uninstaller_list_human(
     Ok(())
 }
 
-fn format_confidence_tag(confidence: RemnantConfidence) -> &'static str {
+pub(crate) fn format_confidence_tag(confidence: RemnantConfidence) -> &'static str {
     match confidence {
+        RemnantConfidence::Definite => "[Definite]",
         RemnantConfidence::High => "[High]",
         RemnantConfidence::Medium => "[Medium]",
         RemnantConfidence::Low => "[Low]",
@@ -913,7 +914,7 @@ async fn execute_remnant_trash(
     }
 
     if dry_run {
-        return Ok(build_dry_run_clean_summary(items));
+        return Ok(evaluate_dry_run_with_safety(backend, items, false)?.summary);
     }
 
     let clean_events = run_command(
@@ -1015,7 +1016,7 @@ pub async fn run_privacy(
             }
 
             let summary = if mode == DeletionMode::DryRun {
-                build_dry_run_clean_summary(items)
+                evaluate_dry_run_with_safety(backend, items, false)?.summary
             } else {
                 let clean_events = run_command(
                     backend,

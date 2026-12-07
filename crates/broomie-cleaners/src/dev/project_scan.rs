@@ -15,15 +15,14 @@ use jwalk::WalkDirGeneric;
 use rayon::prelude::*;
 use tokio_util::sync::CancellationToken;
 
-use crate::dev::git_hygiene::{GitDirtyContext, inspect_project_git_dirty};
+use crate::dev::git_hygiene::{GitDirtyContext, find_enclosing_git_root, inspect_git_dirty_root};
 use crate::dev::go::has_go_cache_readme_signature;
-use crate::dev::rust::{
-    DEFAULT_CARGO_SWEEP_MAX_AGE_DAYS, cargo_sweep_items_for_target_with_cancel,
-};
+use crate::dev::rust::{DEFAULT_CARGO_SWEEP_MAX_AGE_DAYS, measure_target_and_sweep_items};
 use crate::error::CleanerError;
 use crate::fs_util::{
+    active_service_working_dir_or_cloud_mount_reason, collect_active_service_working_dirs,
     is_excluded, is_protected_cleaner_target, list_processes_blocking_safe, make_item_id,
-    measure_path, normalize_proc_token, run_blocking_scan,
+    measure_path_with_progress, merge_whitelist_excludes, normalize_proc_token, run_blocking_scan,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, CleanerProgress,
@@ -236,7 +235,8 @@ impl CleanerModule for HomeProjectScanner {
 
         let home_dir = ctx.paths.home.clone();
         let processes = list_processes_blocking_safe(ctx.inspector)?;
-        let excludes: Vec<String> = ctx.excludes.to_vec();
+        let excludes = merge_whitelist_excludes(ctx.paths, ctx.excludes);
+        let active_service_dirs = collect_active_service_working_dirs(ctx.paths);
         let idle_threshold = ctx.idle_days_threshold;
         let include_recent = ctx.include_recent_projects;
         let progress_tx = ctx.progress_tx.clone();
@@ -286,13 +286,31 @@ impl CleanerModule for HomeProjectScanner {
                 .collect::<HashSet<_>>()
                 .into_iter()
                 .collect();
-            let git_dirty_by_project: HashMap<PathBuf, GitDirtyContext> = unique_project_dirs
-                .into_par_iter()
+            let project_to_git_root: HashMap<PathBuf, PathBuf> = unique_project_dirs
+                .into_iter()
                 .filter_map(|dir| {
+                    find_enclosing_git_root(&dir, &scan_root).map(|git_root| (dir, git_root))
+                })
+                .collect();
+            let unique_git_roots: Vec<PathBuf> = project_to_git_root
+                .values()
+                .cloned()
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            let git_dirty_by_root: HashMap<PathBuf, GitDirtyContext> = unique_git_roots
+                .into_par_iter()
+                .filter_map(|git_root| {
                     if cancel_bg.is_cancelled() {
                         return None;
                     }
-                    inspect_project_git_dirty(&dir, &scan_root).map(|ctx| (dir, ctx))
+                    Some((git_root.clone(), inspect_git_dirty_root(&git_root)))
+                })
+                .collect();
+            let git_dirty_by_project: HashMap<PathBuf, &GitDirtyContext> = project_to_git_root
+                .iter()
+                .filter_map(|(proj, root)| {
+                    git_dirty_by_root.get(root).map(|ctx| (proj.clone(), ctx))
                 })
                 .collect();
 
@@ -306,28 +324,6 @@ impl CleanerModule for HomeProjectScanner {
                     if cancel_bg.is_cancelled() {
                         return Err(CleanerError::Cancelled);
                     }
-                    let (size_bytes, file_count) = measure_path(&art.artifact_path, &cancel_bg)?;
-                    if size_bytes == 0 && file_count == 0 {
-                        return Ok(Vec::new());
-                    }
-
-                    let total_files = scanned_files_counter
-                        .fetch_add(file_count, Ordering::Relaxed)
-                        .saturating_add(file_count);
-                    let total_bytes = found_bytes_counter
-                        .fetch_add(size_bytes, Ordering::Relaxed)
-                        .saturating_add(size_bytes);
-                    if let Some(tx) = &progress_tx
-                        && tx
-                            .send(CleanerProgress {
-                                module_id: "dev.projects".to_string(),
-                                scanned_files: total_files,
-                                found_bytes: total_bytes,
-                            })
-                            .is_err()
-                    {
-                        tracing::trace!("progress receiver dropped");
-                    }
 
                     let active_pids =
                         find_active_build_pids(&processes, &art.project_dir, &scan_root);
@@ -337,9 +333,9 @@ impl CleanerModule for HomeProjectScanner {
                         &art.artifact_path,
                         &art.manifest_paths,
                     );
-                    let git_dirty = git_dirty_by_project.get(&art.project_dir);
+                    let git_dirty = git_dirty_by_project.get(&art.project_dir).copied();
 
-                    let (activity, mut selected_by_default, mut notes) = if !active_pids.is_empty() {
+                    let (mut activity, mut selected_by_default, mut notes) = if !active_pids.is_empty() {
                         (
                             ProjectActivityStatus::Active {
                                 pids: active_pids.clone(),
@@ -399,6 +395,99 @@ impl CleanerModule for HomeProjectScanner {
                         });
                     }
 
+                    let mole_guard_note = active_service_working_dir_or_cloud_mount_reason(
+                        &art.project_dir,
+                        &active_service_dirs,
+                    )
+                    .or_else(|| {
+                        active_service_working_dir_or_cloud_mount_reason(
+                            &art.artifact_path,
+                            &active_service_dirs,
+                        )
+                    });
+                    if let Some(guard_note) = &mole_guard_note {
+                        selected_by_default = false;
+                        notes = Some(match notes {
+                            Some(existing) => format!("{existing}; {guard_note}"),
+                            None => guard_note.clone(),
+                        });
+                    }
+
+                    let cargo_locked = art.is_rust_target
+                        && crate::dev::rust::is_cargo_lock_actively_locked(
+                            &art.artifact_path.join(".cargo-lock"),
+                        );
+                    if cargo_locked {
+                        selected_by_default = false;
+                        activity = ProjectActivityStatus::Active {
+                            pids: active_pids.clone(),
+                        };
+                        notes = Some(match notes {
+                            Some(existing) => {
+                                format!("{existing}; Active Cargo build lock (.cargo-lock)")
+                            }
+                            None => "Active Cargo build lock (.cargo-lock)".to_string(),
+                        });
+                    }
+
+                    let (size_bytes, file_count, sweep_items) = if art.is_rust_target {
+                        let (sb, fc, sweep) = measure_target_and_sweep_items(
+                            &art.project_dir,
+                            &art.artifact_path,
+                            !selected_by_default,
+                            DEFAULT_CARGO_SWEEP_MAX_AGE_DAYS,
+                            &cancel_bg,
+                        )?;
+                        if sb > 0 || fc > 0 {
+                            let total_files = scanned_files_counter
+                                .fetch_add(fc, Ordering::Relaxed)
+                                .saturating_add(fc);
+                            let total_bytes = found_bytes_counter
+                                .fetch_add(sb, Ordering::Relaxed)
+                                .saturating_add(sb);
+                            if let Some(tx) = &progress_tx
+                                && tx
+                                    .send(CleanerProgress {
+                                        module_id: "dev.projects".to_string(),
+                                        scanned_files: total_files,
+                                        found_bytes: total_bytes,
+                                    })
+                                    .is_err()
+                            {
+                                tracing::trace!("progress receiver dropped");
+                            }
+                        }
+                        (sb, fc, sweep)
+                    } else {
+                        let (sb, fc) =
+                            measure_path_with_progress(&art.artifact_path, &cancel_bg, |df, db| {
+                                if df == 0 && db == 0 {
+                                    return;
+                                }
+                                let total_files = scanned_files_counter
+                                    .fetch_add(df, Ordering::Relaxed)
+                                    .saturating_add(df);
+                                let total_bytes = found_bytes_counter
+                                    .fetch_add(db, Ordering::Relaxed)
+                                    .saturating_add(db);
+                                if let Some(tx) = &progress_tx
+                                    && tx
+                                        .send(CleanerProgress {
+                                            module_id: "dev.projects".to_string(),
+                                            scanned_files: total_files,
+                                            found_bytes: total_bytes,
+                                        })
+                                        .is_err()
+                                {
+                                    tracing::trace!("progress receiver dropped");
+                                }
+                            })?;
+                        (sb, fc, Vec::new())
+                    };
+                    if size_bytes == 0 && file_count == 0 {
+                        return Ok(Vec::new());
+                    }
+
                     let project_name = art
                         .project_dir
                         .file_name()
@@ -432,11 +521,7 @@ impl CleanerModule for HomeProjectScanner {
                     }];
 
                     if art.is_rust_target && !selected_by_default {
-                        for mut sweep_item in cargo_sweep_items_for_target_with_cancel(
-                            &art.project_dir,
-                            DEFAULT_CARGO_SWEEP_MAX_AGE_DAYS,
-                            &cancel_bg,
-                        )? {
+                        for mut sweep_item in sweep_items {
                             if is_excluded(&sweep_item.path, &excludes)
                                 || is_protected_cleaner_target(&sweep_item.path)
                                 || is_container_or_vm_storage_path(
@@ -468,6 +553,13 @@ impl CleanerModule for HomeProjectScanner {
                                 sweep_item.notes = Some(match sweep_item.notes {
                                     Some(existing) => format!("{existing}; {badge}"),
                                     None => badge.clone(),
+                                });
+                            }
+                            if let Some(guard_note) = &mole_guard_note {
+                                sweep_item.selected_by_default = false;
+                                sweep_item.notes = Some(match sweep_item.notes {
+                                    Some(existing) => format!("{existing}; {guard_note}"),
+                                    None => guard_note.clone(),
                                 });
                             }
                             emitted.push(sweep_item);
@@ -684,7 +776,7 @@ fn collect_project_artifacts_with_parallelism(
                     }
                 } else if child.file_type().is_dir() && child.file_name() == "ProjectSettings" {
                     let version_file = child.path().join("ProjectVersion.txt");
-                    if version_file.is_file() {
+                    if is_real_file(&version_file) {
                         has_unity = true;
                         manifests.push(version_file);
                     }
@@ -907,7 +999,7 @@ fn collect_project_artifacts_with_parallelism(
                         name.as_str(),
                         ".claude" | ".codex" | ".gemini" | ".vscode" | ".idea" | ".cursor"
                     )
-                    && child_path.join("CACHEDIR.TAG").is_file()
+                    && is_real_file(&child_path.join("CACHEDIR.TAG"))
                     && is_valid_cachedir_tag(&child_path.join("CACHEDIR.TAG"))
                 {
                     artifact_label = Some("Standard Cache Directory (CACHEDIR.TAG)");
@@ -1078,8 +1170,10 @@ fn is_workspace_root_dir(dir: &Path) -> bool {
         "Package.swift",
         "CMakeLists.txt",
     ];
-    WORKSPACE_MANIFESTS.iter().any(|m| dir.join(m).is_file())
-        || dir.join(".moon").join("workspace.yml").is_file()
+    WORKSPACE_MANIFESTS
+        .iter()
+        .any(|m| is_real_file(&dir.join(m)))
+        || is_real_file(&dir.join(".moon").join("workspace.yml"))
 }
 
 fn find_active_build_pids(
@@ -1156,19 +1250,19 @@ fn scan_recent_mtime_bounded(
     max_depth: usize,
     max_entries: usize,
     latest: &mut Option<SystemTime>,
-) {
+) -> bool {
     let root_dev = path_device_id(root);
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
     let mut visited = 0usize;
 
     while let Some((dir, depth)) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+            return true;
         };
         for entry in entries.flatten() {
             visited += 1;
             if visited > max_entries {
-                return;
+                return true;
             }
             let path = entry.path();
             if path == skip_path {
@@ -1179,12 +1273,18 @@ fn scan_recent_mtime_bounded(
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
-            if meta.is_file()
+            if !meta.file_type().is_symlink()
+                && meta.is_file()
                 && let Ok(mtime) = meta.modified()
             {
                 update_latest(latest, mtime);
             }
-            if meta.is_dir() && depth < max_depth {
+            if !meta.file_type().is_symlink()
+                && meta.is_dir()
+                && !name_str.starts_with('.')
+                && !PRUNED_DIRS.contains(&name_str.as_ref())
+                && !is_container_or_vm_storage_path(&path, None)
+            {
                 #[cfg(unix)]
                 if let Some(expected_dev) = root_dev {
                     use std::os::unix::fs::MetadataExt;
@@ -1194,15 +1294,13 @@ fn scan_recent_mtime_bounded(
                 }
                 #[cfg(not(unix))]
                 let _ = root_dev;
-                if !name_str.starts_with('.')
-                    && !PRUNED_DIRS.contains(&name_str.as_ref())
-                    && !is_container_or_vm_storage_path(&path, None)
-                {
+                if depth < max_depth {
                     stack.push((path, depth + 1));
                 }
             }
         }
     }
+    false
 }
 
 fn compute_idle_days(
@@ -1234,6 +1332,7 @@ fn compute_idle_days(
     if let Ok(entries) = std::fs::read_dir(artifact_path) {
         for entry in entries.flatten().take(64) {
             if let Ok(meta) = std::fs::symlink_metadata(entry.path())
+                && !meta.file_type().is_symlink()
                 && meta.is_file()
                 && let Ok(mtime) = meta.modified()
             {
@@ -1241,7 +1340,11 @@ fn compute_idle_days(
             }
         }
     }
-    scan_recent_mtime_bounded(project_dir, artifact_path, 3, 256, &mut latest);
+    if scan_recent_mtime_bounded(project_dir, artifact_path, 3, 256, &mut latest) {
+        // Fail closed when traversal hits entry/permission limits so large active repos are
+        // never misclassified as stale/idle.
+        return 0;
+    }
 
     let Some(latest_mtime) = latest else {
         return 0;

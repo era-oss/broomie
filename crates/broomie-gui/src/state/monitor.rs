@@ -64,39 +64,131 @@ impl GuiState {
         self.net_tx_history.push_back(tx_kib.max(0.0));
     }
 
+    /// Rebuilds cached sorted & filtered process indices on [`GuiState`].
+    pub fn rebuild_process_cache(&mut self) {
+        self.cached_sorted_process_indices = self.compute_sorted_process_indices();
+        let src_len = self.resources.as_ref().map_or(0, |r| r.top_processes.len());
+        self.cached_process_filter_key = (
+            src_len,
+            self.search_query.clone(),
+            self.monitor_port_filter.clone(),
+            self.process_sort,
+        );
+    }
+
+    fn is_process_cache_valid(&self) -> bool {
+        let src_len = self.resources.as_ref().map_or(0, |r| r.top_processes.len());
+        self.cached_process_filter_key.0 == src_len
+            && self.cached_process_filter_key.1 == self.search_query
+            && self.cached_process_filter_key.2 == self.monitor_port_filter
+            && self.cached_process_filter_key.3 == self.process_sort
+    }
+
+    fn compute_sorted_process_indices(&self) -> Vec<usize> {
+        let Some(res) = &self.resources else {
+            return Vec::new();
+        };
+        let raw_query = if !self.monitor_port_filter.trim().is_empty() {
+            self.monitor_port_filter.trim()
+        } else {
+            self.search_query.trim()
+        };
+        let query = raw_query.to_ascii_lowercase();
+        let port_filter: Option<u16> = query
+            .strip_prefix(':')
+            .or_else(|| query.strip_prefix("port:"))
+            .and_then(|s| s.trim().parse::<u16>().ok());
+
+        let mut procs: Vec<usize> = res
+            .top_processes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, p)| {
+                if let Some(port) = port_filter {
+                    let matches_bw = self.process_bandwidth.as_ref().is_some_and(|bw| {
+                        bw.processes.iter().any(|bp| {
+                            bp.pid == p.pid
+                                && bp.top_hosts.iter().any(|h| h.remote_port == Some(port))
+                        })
+                    });
+                    let matches_net = self.process_network.iter().any(|np| {
+                        np.pid == p.pid
+                            && (np.local_ports.contains(&port)
+                                || np.remote_endpoints.iter().any(|ep| {
+                                    ep.rsplit(':').next().and_then(|s| s.parse::<u16>().ok())
+                                        == Some(port)
+                                }))
+                    });
+                    return (matches_bw || matches_net).then_some(idx);
+                }
+                (query.is_empty()
+                    || p.name.to_ascii_lowercase().contains(&query)
+                    || p.pid.to_string().contains(&query))
+                .then_some(idx)
+            })
+            .collect();
+        procs.sort_by(|&ia, &ib| {
+            let a = &res.top_processes[ia];
+            let b = &res.top_processes[ib];
+            match self.process_sort {
+                ProcessSort::Cpu => b
+                    .cpu_percent
+                    .partial_cmp(&a.cpu_percent)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| b.mem_bytes.cmp(&a.mem_bytes)),
+                ProcessSort::Ram => b
+                    .mem_bytes
+                    .cmp(&a.mem_bytes)
+                    .then_with(|| a.pid.cmp(&b.pid)),
+                ProcessSort::DiskWrite => b
+                    .disk_write_bytes_per_sec
+                    .partial_cmp(&a.disk_write_bytes_per_sec)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| a.pid.cmp(&b.pid)),
+                ProcessSort::Pid => a.pid.cmp(&b.pid),
+            }
+        });
+        procs
+    }
+
+    /// Returns count of sorted & filtered processes in `O(1)` when cache is warm.
+    pub fn sorted_processes_len(&self) -> usize {
+        if self.is_process_cache_valid() {
+            self.cached_sorted_process_indices.len()
+        } else {
+            self.compute_sorted_process_indices().len()
+        }
+    }
+
+    /// Returns sorted & filtered process at `idx` in `O(1)` when cache is warm.
+    pub fn sorted_process_at(&self, idx: usize) -> Option<&TopProcessEntry> {
+        let res = self.resources.as_ref()?;
+        if self.is_process_cache_valid() {
+            self.cached_sorted_process_indices
+                .get(idx)
+                .and_then(|&src| res.top_processes.get(src))
+        } else {
+            let indices = self.compute_sorted_process_indices();
+            indices.get(idx).and_then(|&src| res.top_processes.get(src))
+        }
+    }
+
     /// Returns top processes sorted by [`Self::process_sort`] and filtered by [`Self::search_query`].
     pub fn sorted_processes(&self) -> Vec<&TopProcessEntry> {
         let Some(res) = &self.resources else {
             return Vec::new();
         };
-        let query = self.search_query.trim().to_ascii_lowercase();
-        let mut procs: Vec<&TopProcessEntry> = res
-            .top_processes
-            .iter()
-            .filter(|p| {
-                query.is_empty()
-                    || p.name.to_ascii_lowercase().contains(&query)
-                    || p.pid.to_string().contains(&query)
-            })
-            .collect();
-        procs.sort_by(|a, b| match self.process_sort {
-            ProcessSort::Cpu => b
-                .cpu_percent
-                .partial_cmp(&a.cpu_percent)
-                .unwrap_or(Ordering::Equal)
-                .then_with(|| b.mem_bytes.cmp(&a.mem_bytes)),
-            ProcessSort::Ram => b
-                .mem_bytes
-                .cmp(&a.mem_bytes)
-                .then_with(|| a.pid.cmp(&b.pid)),
-            ProcessSort::DiskWrite => b
-                .disk_write_bytes_per_sec
-                .partial_cmp(&a.disk_write_bytes_per_sec)
-                .unwrap_or(Ordering::Equal)
-                .then_with(|| a.pid.cmp(&b.pid)),
-            ProcessSort::Pid => a.pid.cmp(&b.pid),
-        });
-        procs
+        if self.is_process_cache_valid() {
+            return self
+                .cached_sorted_process_indices
+                .iter()
+                .filter_map(|&idx| res.top_processes.get(idx))
+                .collect();
+        }
+        self.compute_sorted_process_indices()
+            .into_iter()
+            .filter_map(|idx| res.top_processes.get(idx))
+            .collect()
     }
 
     /// Computes a deterministic 0–100 [`SystemHealthScore`] from [`Self::resources`],

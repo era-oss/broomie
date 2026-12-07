@@ -1,19 +1,38 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use broomie_platform::{
-    PackageManager, PlatformProfile, run_command_bounded_in_dir, run_command_bounded_os,
+    PackageManager, PlatformProfile, run_command_bounded_in_dir_with_cancel,
+    run_command_bounded_os_with_cancel,
 };
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-const OUTDATED_CMD_TIMEOUT: Duration = Duration::from_secs(4);
-const QUICK_CMD_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_OUTDATED_CMD_TIMEOUT: Duration = Duration::from_secs(6);
+const SLOW_OUTDATED_CMD_TIMEOUT: Duration = Duration::from_secs(12);
+const QUICK_CMD_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_OUTDATED_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_GO_BINARIES: usize = 24;
 const MAX_GO_LOOKUP_MODULES: usize = 16;
+const GO_LIST_BATCH_SIZE: usize = 8;
+const GO_FALLBACK_CONCURRENCY: usize = 4;
+const MAX_PIPX_VENVS: usize = 16;
+const PIPX_PROBE_CONCURRENCY: usize = 4;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MAX_SPARKLE_APPS: usize = 24;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const SPARKLE_PROBE_CONCURRENCY: usize = 4;
+
+fn manager_probe_timeout(manager_id: &str) -> Duration {
+    match manager_id {
+        "brew" | "winget" | "dnf" => SLOW_OUTDATED_CMD_TIMEOUT,
+        "npm" | "pip" => DEFAULT_OUTDATED_CMD_TIMEOUT,
+        _ => DEFAULT_OUTDATED_CMD_TIMEOUT,
+    }
+}
 
 /// Canonical identifiers for all 25+ supported package managers in [`collect_outdated_packages`]
 /// and universal upgrade planning.
@@ -47,6 +66,18 @@ pub struct OutdatedReport {
     pub checked_managers: Vec<String>,
     /// Total wall-clock duration in milliseconds.
     pub duration_ms: u64,
+}
+
+/// Optional release metadata associated with an [`OutdatedPackage`] (keyed by `(manager, name)`).
+///
+/// Kept as an additive sidecar type so existing [`OutdatedPackage`] and [`OutdatedReport`]
+/// struct literals remain 100% backward compatible.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutdatedPackageMeta {
+    /// Release timestamp if available from the package manager or Sparkle appcast feed.
+    pub released_at: Option<DateTime<Utc>>,
+    /// Release notes URL if provided by the package manager or Sparkle appcast feed.
+    pub release_notes_url: Option<String>,
 }
 
 fn extract_brew_installed_version(entry: &serde_json::Value) -> String {
@@ -423,6 +454,7 @@ fn is_known_winget_source(token: &str) -> bool {
 pub fn parse_winget_upgrade(raw: &str) -> Vec<OutdatedPackage> {
     let mut packages = Vec::new();
     let mut header_cols: Option<WingetHeaderCols> = None;
+    let mut last_pre_separator_cols: Option<usize> = None;
     let mut past_separator = false;
 
     for raw_line in raw.lines() {
@@ -439,6 +471,7 @@ pub fn parse_winget_upgrade(raw: &str) -> Vec<OutdatedPackage> {
 
         let lower = segment.to_ascii_lowercase();
         if header_cols.is_none()
+            && !past_separator
             && let Some(cols) = find_winget_header_cols(untrimmed)
         {
             header_cols = Some(cols);
@@ -451,6 +484,10 @@ pub fn parse_winget_upgrade(raw: &str) -> Vec<OutdatedPackage> {
         }
 
         if !past_separator {
+            let hdr_cols = split_multi_spaces(segment);
+            if hdr_cols.len() >= 4 {
+                last_pre_separator_cols = Some(hdr_cols.len());
+            }
             continue;
         }
 
@@ -464,7 +501,8 @@ pub fn parse_winget_upgrade(raw: &str) -> Vec<OutdatedPackage> {
             continue;
         }
 
-        let saw_source_col = header_cols.as_ref().is_some_and(|c| c.source_col.is_some());
+        let saw_source_col = header_cols.as_ref().is_some_and(|c| c.source_col.is_some())
+            || last_pre_separator_cols.is_some_and(|n| n >= 5);
         let parsed = header_cols
             .as_ref()
             .and_then(|cols| slice_winget_row_by_char_cols(untrimmed, cols))
@@ -474,7 +512,9 @@ pub fn parse_winget_upgrade(raw: &str) -> Vec<OutdatedPackage> {
                     && (saw_source_col || cols.last().is_some_and(|s| is_known_winget_source(s)))
                 {
                     cols.pop();
-                } else if cols.len() == 4 && cols.last().is_some_and(|s| is_known_winget_source(s))
+                } else if cols.len() == 4
+                    && (cols.last().is_some_and(|s| is_known_winget_source(s))
+                        || (saw_source_col && segment.split_whitespace().count() >= 5))
                 {
                     // `Name` and `Id` were separated by only one space while `Source` stayed
                     // in `cols[3]`; let the right-anchored fallback separate `Name` and `Id`.
@@ -1044,7 +1084,86 @@ pub fn parse_pip_outdated_json(raw: &str) -> Vec<OutdatedPackage> {
     parse_py_pip_outdated_json(raw, "pip", "pip install --upgrade")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PipxInstalledVenv {
+    venv_name: String,
+    package_name: String,
+    current_version: String,
+}
+
+fn normalize_pep503_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_dash = false;
+    for ch in name.trim().chars() {
+        if matches!(ch, '-' | '_' | '.') {
+            if !prev_dash {
+                out.push('-');
+                prev_dash = true;
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_dash = false;
+        }
+    }
+    out
+}
+
+fn extract_pipx_package_name(venv_name: &str, main_pkg: &serde_json::Value) -> String {
+    main_pkg
+        .get("package")
+        .or_else(|| main_pkg.get("package_name"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(venv_name)
+        .to_string()
+}
+
+fn parse_pipx_installed_venvs(raw: &str) -> Vec<PipxInstalledVenv> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return Vec::new();
+    };
+    let Some(venvs) = val.get("venvs").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+
+    let mut installed = Vec::new();
+    for (venv_name, venv) in venvs {
+        if venv_name.trim().is_empty() {
+            continue;
+        }
+        let main_pkg = venv
+            .get("metadata")
+            .and_then(|m| m.get("main_package"))
+            .unwrap_or(venv);
+        let package_name = extract_pipx_package_name(venv_name, main_pkg);
+        let current_version = main_pkg
+            .get("package_version")
+            .or_else(|| main_pkg.get("version"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        installed.push(PipxInstalledVenv {
+            venv_name: venv_name.clone(),
+            package_name,
+            current_version,
+        });
+    }
+    installed
+}
+
 /// Parses `pipx list --json` output into [`OutdatedPackage`] entries when outdated metadata is present.
+///
+/// Note: upstream `pipx list --json` only emits installed venv metadata (`metadata.main_package`)
+/// without remote `latest_version` fields; [`probe_pipx_outdated`] inspects each venv with
+/// `pipx runpip <venv> list --outdated --format=json` when `latest_version` is absent.
 pub fn parse_pipx_list_json(raw: &str) -> Vec<OutdatedPackage> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1060,6 +1179,8 @@ pub fn parse_pipx_list_json(raw: &str) -> Vec<OutdatedPackage> {
                 .get("metadata")
                 .and_then(|m| m.get("main_package"))
                 .unwrap_or(venv);
+            let pkg_name = extract_pipx_package_name(name, main_pkg);
+            let display_name = if name.is_empty() { &pkg_name } else { name };
             let current = main_pkg
                 .get("package_version")
                 .or_else(|| main_pkg.get("version"))
@@ -1072,13 +1193,13 @@ pub fn parse_pipx_list_json(raw: &str) -> Vec<OutdatedPackage> {
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .unwrap_or_default();
-            if !name.is_empty() && !latest.is_empty() && latest != current {
+            if !display_name.is_empty() && !latest.is_empty() && latest != current {
                 packages.push(OutdatedPackage {
                     manager: "pipx".to_string(),
-                    name: name.clone(),
+                    name: display_name.to_string(),
                     current_version: current.to_string(),
                     latest_version: latest.to_string(),
-                    update_command: format!("pipx upgrade {name}"),
+                    update_command: format!("pipx upgrade {display_name}"),
                 });
             }
         }
@@ -1087,6 +1208,7 @@ pub fn parse_pipx_list_json(raw: &str) -> Vec<OutdatedPackage> {
         for item in outdated {
             let Some(name) = item
                 .get("name")
+                .or_else(|| item.get("package"))
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1096,6 +1218,7 @@ pub fn parse_pipx_list_json(raw: &str) -> Vec<OutdatedPackage> {
             let current = item
                 .get("current")
                 .or_else(|| item.get("package_version"))
+                .or_else(|| item.get("version"))
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .unwrap_or_default();
@@ -1573,7 +1696,7 @@ pub fn parse_composer_outdated_json(raw: &str) -> Vec<OutdatedPackage> {
             name: name.to_string(),
             current_version: current.to_string(),
             latest_version: latest.to_string(),
-            update_command: format!("composer global require {name}"),
+            update_command: format!("composer global update {name}"),
         });
     }
     packages
@@ -1582,10 +1705,8 @@ pub fn parse_composer_outdated_json(raw: &str) -> Vec<OutdatedPackage> {
 /// Extracts `(app_name, current_version, feed_url)` from a macOS XML `Info.plist` containing a
 /// Sparkle `SUFeedURL` entry.
 pub fn parse_sparkle_info_plist(raw: &str, app_path: &Path) -> Option<(String, String, String)> {
-    let feed_url = crate::uninstaller::extract_plist_string(raw, "SUFeedURL")?;
-    if !feed_url.starts_with("https://") && !feed_url.starts_with("http://") {
-        return None;
-    }
+    let raw_feed = crate::uninstaller::extract_plist_string(raw, "SUFeedURL")?;
+    let feed_url = crate::upgrade::validate_safe_public_https_url(&raw_feed)?;
     let version = crate::uninstaller::extract_plist_string(raw, "CFBundleShortVersionString")
         .or_else(|| crate::uninstaller::extract_plist_string(raw, "CFBundleVersion"))?;
     let name = crate::uninstaller::extract_plist_string(raw, "CFBundleDisplayName")
@@ -1602,6 +1723,15 @@ pub(crate) fn binary_exists_in_path(bin: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
+    #[cfg(target_os = "windows")]
+    let pathext: Vec<String> = std::env::var("PATHEXT")
+        .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string())
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
     for dir in std::env::split_paths(&path_var) {
         let candidate: PathBuf = dir.join(bin);
         if candidate.is_file() {
@@ -1609,9 +1739,11 @@ pub(crate) fn binary_exists_in_path(bin: &str) -> bool {
         }
         #[cfg(target_os = "windows")]
         {
-            let exe_candidate: PathBuf = dir.join(format!("{bin}.exe"));
-            if exe_candidate.is_file() {
-                return true;
+            for ext in &pathext {
+                let ext_candidate: PathBuf = dir.join(format!("{bin}{ext}"));
+                if ext_candidate.is_file() {
+                    return true;
+                }
             }
         }
     }
@@ -1634,9 +1766,17 @@ fn run_read_only_bounded_in_dir(
     if cancel.is_cancelled() {
         return None;
     }
-    let out =
-        run_command_bounded_in_dir(program, args, &[], cwd, timeout, MAX_OUTDATED_STDOUT_BYTES)
-            .ok()?;
+    let should_cancel = || cancel.is_cancelled();
+    let out = run_command_bounded_in_dir_with_cancel(
+        program,
+        args,
+        &[],
+        cwd,
+        timeout,
+        MAX_OUTDATED_STDOUT_BYTES,
+        Some(&should_cancel),
+    )
+    .ok()?;
     if cancel.is_cancelled() {
         return None;
     }
@@ -1778,14 +1918,6 @@ const MANAGER_PROBES: &[ManagerProbeSpec] = &[
         parser: parse_pip_outdated_json,
     },
     ManagerProbeSpec {
-        id: "pipx",
-        bin: "pipx",
-        args: &["list", "--json"],
-        accept_exit_codes: &[0],
-        combine_stderr: false,
-        parser: parse_pipx_list_json,
-    },
-    ManagerProbeSpec {
         id: "npm",
         bin: "npm",
         args: &["outdated", "-g", "--json"],
@@ -1879,13 +2011,107 @@ fn probe_yarn_global_outdated(cancel: &CancellationToken) -> Option<Vec<Outdated
         "yarn",
         &["outdated", "--json"],
         Some(&global_dir),
-        OUTDATED_CMD_TIMEOUT,
+        manager_probe_timeout("yarn"),
         cancel,
     )?;
     if !matches!(out_cap.exit_code, Some(0 | 1)) {
         return None;
     }
     Some(parse_yarn_outdated(&out_cap.stdout))
+}
+
+fn match_pipx_outdated_for_venv(
+    venv: &PipxInstalledVenv,
+    pip_outdated: &[OutdatedPackage],
+) -> Option<OutdatedPackage> {
+    let target_norm = normalize_pep503_name(&venv.package_name);
+    let fallback_norm = normalize_pep503_name(&venv.venv_name);
+    let found = pip_outdated.iter().find(|pkg| {
+        let pkg_norm = normalize_pep503_name(&pkg.name);
+        pkg_norm == target_norm || pkg_norm == fallback_norm
+    })?;
+    let current = if venv.current_version.is_empty() {
+        found.current_version.clone()
+    } else {
+        venv.current_version.clone()
+    };
+    if found.latest_version.is_empty() || found.latest_version == current {
+        return None;
+    }
+    Some(OutdatedPackage {
+        manager: "pipx".to_string(),
+        name: venv.venv_name.clone(),
+        current_version: current,
+        latest_version: found.latest_version.clone(),
+        update_command: format!("pipx upgrade {}", venv.venv_name),
+    })
+}
+
+fn probe_pipx_outdated(cancel: &CancellationToken) -> Option<Vec<OutdatedPackage>> {
+    if cancel.is_cancelled() || !binary_exists_in_path("pipx") {
+        return None;
+    }
+    let list_cap = run_read_only_bounded_in_dir(
+        "pipx",
+        &["list", "--json"],
+        None,
+        manager_probe_timeout("pipx"),
+        cancel,
+    )?;
+    if list_cap.exit_code != Some(0) {
+        return None;
+    }
+    let pre_parsed = parse_pipx_list_json(&list_cap.stdout);
+    if !pre_parsed.is_empty() {
+        return Some(pre_parsed);
+    }
+
+    let venvs: Vec<PipxInstalledVenv> = parse_pipx_installed_venvs(&list_cap.stdout)
+        .into_iter()
+        .take(MAX_PIPX_VENVS)
+        .collect();
+    if venvs.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let mut packages = Vec::new();
+    for chunk in venvs.chunks(PIPX_PROBE_CONCURRENCY) {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let batch: Vec<Option<OutdatedPackage>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(chunk.len());
+            for venv in chunk {
+                handles.push(s.spawn(move || {
+                    if cancel.is_cancelled() {
+                        return None;
+                    }
+                    let cap = run_read_only_bounded_in_dir(
+                        "pipx",
+                        &[
+                            "runpip",
+                            &venv.venv_name,
+                            "list",
+                            "--outdated",
+                            "--format=json",
+                        ],
+                        None,
+                        manager_probe_timeout("pipx"),
+                        cancel,
+                    )?;
+                    if cap.exit_code != Some(0) {
+                        return None;
+                    }
+                    let pip_outdated = parse_pip_outdated_json(&cap.stdout);
+                    match_pipx_outdated_for_venv(venv, &pip_outdated)
+                }));
+            }
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        packages.extend(batch.into_iter().flatten());
+    }
+
+    Some(packages)
 }
 
 fn resolve_go_bin_dirs(cancel: &CancellationToken) -> Option<Vec<PathBuf>> {
@@ -1972,15 +2198,18 @@ fn probe_go_outdated(cancel: &CancellationToken) -> Option<Vec<OutdatedPackage>>
     for f in &bin_files {
         os_args.push(f.as_os_str());
     }
-    let ver_out = run_command_bounded_os(
+    let should_cancel = || cancel.is_cancelled();
+    let ver_out = run_command_bounded_os_with_cancel(
         "go",
         &os_args,
         &[],
-        OUTDATED_CMD_TIMEOUT,
+        None,
+        manager_probe_timeout("go"),
         MAX_OUTDATED_STDOUT_BYTES,
+        Some(&should_cancel),
     )
     .ok()?;
-    if cancel.is_cancelled() || !ver_out.status.success() {
+    if cancel.is_cancelled() || (!ver_out.status.success() && ver_out.stdout.is_empty()) {
         return None;
     }
 
@@ -2000,37 +2229,78 @@ fn probe_go_outdated(cancel: &CancellationToken) -> Option<Vec<OutdatedPackage>>
         .into_iter()
         .collect();
 
-    let latest_by_mod: std::collections::BTreeMap<String, String> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(unique_mods.len());
-        for mod_path in unique_mods {
-            handles.push(s.spawn(move || {
-                if cancel.is_cancelled() {
-                    return None;
-                }
-                let target = format!("{mod_path}@latest");
-                let cap = run_read_only_bounded_in_dir(
-                    "go",
-                    &["list", "-m", "-f", "{{.Version}}", &target],
-                    None,
-                    OUTDATED_CMD_TIMEOUT,
-                    cancel,
-                )?;
-                if cap.exit_code != Some(0) {
-                    return None;
-                }
-                let latest = cap.stdout.lines().next().map(str::trim).unwrap_or_default();
-                if latest.is_empty() {
-                    None
-                } else {
-                    Some((mod_path, latest.to_string()))
-                }
-            }));
+    let go_timeout = manager_probe_timeout("go");
+    let mut latest_by_mod: BTreeMap<String, String> = BTreeMap::new();
+    let mut fallback_mods: Vec<String> = Vec::new();
+
+    for batch in unique_mods.chunks(GO_LIST_BATCH_SIZE) {
+        if cancel.is_cancelled() {
+            return None;
         }
-        handles
-            .into_iter()
-            .filter_map(|h| h.join().ok().flatten())
-            .collect()
-    });
+        let targets: Vec<String> = batch.iter().map(|m| format!("{m}@latest")).collect();
+        let mut args: Vec<&str> = Vec::with_capacity(5 + targets.len());
+        args.push("list");
+        args.push("-m");
+        args.push("-e");
+        args.push("-f");
+        args.push("{{.Path}}\t{{.Version}}\t{{if .Error}}{{.Error.Err}}{{end}}");
+        args.push("--");
+        for t in &targets {
+            args.push(t.as_str());
+        }
+
+        if let Some(cap) = run_read_only_bounded_in_dir("go", &args, None, go_timeout, cancel)
+            && cap.exit_code == Some(0)
+        {
+            let parsed = parse_go_list_batch_output(&cap.stdout);
+            if !parsed.is_empty() {
+                latest_by_mod.extend(parsed);
+                continue;
+            }
+        }
+        if cancel.is_cancelled() {
+            return None;
+        }
+        fallback_mods.extend(batch.iter().cloned());
+    }
+
+    for chunk in fallback_mods.chunks(GO_FALLBACK_CONCURRENCY) {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let chunk_map: BTreeMap<String, String> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(chunk.len());
+            for mod_path in chunk {
+                handles.push(s.spawn(move || {
+                    if cancel.is_cancelled() {
+                        return None;
+                    }
+                    let target = format!("{mod_path}@latest");
+                    let cap = run_read_only_bounded_in_dir(
+                        "go",
+                        &["list", "-m", "-f", "{{.Version}}", "--", &target],
+                        None,
+                        go_timeout,
+                        cancel,
+                    )?;
+                    if cap.exit_code != Some(0) {
+                        return None;
+                    }
+                    let latest = cap.stdout.lines().next().map(str::trim).unwrap_or_default();
+                    if latest.is_empty() {
+                        None
+                    } else {
+                        Some((mod_path.clone(), latest.to_string()))
+                    }
+                }));
+            }
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok().flatten())
+                .collect()
+        });
+        latest_by_mod.extend(chunk_map);
+    }
 
     let packages = modules
         .iter()
@@ -2074,10 +2344,172 @@ fn manager_selected_by_filter(
     included_ok && !excluded
 }
 
+/// Parses batched `go list -m -e -f '{{.Path}}\t{{.Version}}\t{{if .Error}}{{.Error.Err}}{{end}}'` output.
+pub(crate) fn parse_go_list_batch_output(raw: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut cols = trimmed.splitn(3, '\t');
+        let Some(mod_path) = cols.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(version) = cols.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let error_col = cols.next().map(str::trim).unwrap_or_default();
+        if !error_col.is_empty() {
+            continue;
+        }
+        map.insert(mod_path.to_string(), version.to_string());
+    }
+    map
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn collect_sparkle_outdated_with_fetcher<F>(
+    apps: &[crate::upgrade::SparkleAppInfo],
+    cancel: &CancellationToken,
+    fetch_xml: F,
+) -> (
+    Vec<OutdatedPackage>,
+    BTreeMap<(String, String), OutdatedPackageMeta>,
+)
+where
+    F: Fn(&str) -> Option<String> + Sync,
+{
+    let mut packages = Vec::new();
+    let mut meta = BTreeMap::new();
+    if apps.is_empty() || cancel.is_cancelled() {
+        return (packages, meta);
+    }
+
+    let capped = &apps[..apps.len().min(MAX_SPARKLE_APPS)];
+    for chunk in capped.chunks(SPARKLE_PROBE_CONCURRENCY) {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let candidates: Vec<Option<crate::upgrade::UniversalUpgradeCandidate>> =
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(chunk.len());
+                for app in chunk {
+                    let fetch_ref = &fetch_xml;
+                    handles.push(s.spawn(move || {
+                        if cancel.is_cancelled() {
+                            return None;
+                        }
+                        let xml = fetch_ref(&app.feed_url)?;
+                        if cancel.is_cancelled() {
+                            return None;
+                        }
+                        crate::upgrade::parse_sparkle_appcast_xml(app, &xml)
+                    }));
+                }
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            });
+
+        for cand in candidates.into_iter().flatten() {
+            meta.insert(
+                ("sparkle".to_string(), cand.name.clone()),
+                OutdatedPackageMeta {
+                    released_at: cand.released_at,
+                    release_notes_url: cand.release_notes_url,
+                },
+            );
+            packages.push(OutdatedPackage {
+                manager: "sparkle".to_string(),
+                name: cand.name,
+                current_version: cand.current_version,
+                latest_version: cand.latest_version,
+                update_command: cand.update_command,
+            });
+        }
+    }
+
+    (packages, meta)
+}
+
+#[cfg(target_os = "macos")]
+fn default_macos_sparkle_app_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let sys_apps = PathBuf::from("/Applications");
+    if sys_apps.is_dir() {
+        dirs.push(sys_apps);
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| broomie_platform::is_real_home_dir(h))
+    {
+        let user_apps = home.join("Applications");
+        if user_apps.is_dir() {
+            dirs.push(user_apps);
+        }
+    }
+    dirs
+}
+
+#[cfg(target_os = "macos")]
+fn probe_macos_sparkle_outdated(
+    cancel: &CancellationToken,
+) -> Option<(
+    Vec<OutdatedPackage>,
+    BTreeMap<(String, String), OutdatedPackageMeta>,
+)> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let app_dirs = default_macos_sparkle_app_dirs();
+    if app_dirs.is_empty() {
+        return None;
+    }
+    let apps = crate::upgrade::discover_sparkle_apps_in_dirs(&app_dirs);
+    if apps.is_empty() {
+        return None;
+    }
+
+    let timeout = manager_probe_timeout("sparkle");
+    let (packages, meta) = collect_sparkle_outdated_with_fetcher(&apps, cancel, |feed_url| {
+        let safe_url = crate::upgrade::validate_safe_public_https_url(feed_url)?;
+        let cap = run_read_only_bounded_in_dir(
+            "curl",
+            &[
+                "-fsSL",
+                "--globoff",
+                "--max-time",
+                "6",
+                "--connect-timeout",
+                "3",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--max-redirs",
+                "3",
+                "--",
+                &safe_url,
+            ],
+            None,
+            timeout,
+            cancel,
+        )?;
+        if cap.exit_code == Some(0) {
+            Some(cap.stdout)
+        } else {
+            None
+        }
+    });
+    if cancel.is_cancelled() {
+        return None;
+    }
+    Some((packages, meta))
+}
+
 /// Strictly read-only outdated package collector across 20+ detected package managers.
 ///
-/// Probes detected managers in parallel with a bounded 4-second timeout (honoring `cancel`) and
-/// gracefully skips missing, offline, or failing managers without failing the whole report.
+/// Probes detected managers in parallel with per-manager timeouts (honoring `cancel` immediately)
+/// and gracefully skips missing, offline, or failing managers without failing the whole report.
 pub fn collect_outdated_packages(
     profile: &PlatformProfile,
     cancel: &CancellationToken,
@@ -2093,16 +2525,36 @@ pub fn collect_outdated_packages_filtered(
     excluded_managers: &[String],
     cancel: &CancellationToken,
 ) -> OutdatedReport {
+    collect_outdated_packages_with_meta(profile, included_managers, excluded_managers, cancel).0
+}
+
+/// Policy-filtered variant of [`collect_outdated_packages`] returning both [`OutdatedReport`] and
+/// per-package [`OutdatedPackageMeta`] (`released_at`, `release_notes_url`) keyed by
+/// `(manager, package_name)`.
+pub fn collect_outdated_packages_with_meta(
+    profile: &PlatformProfile,
+    included_managers: &[String],
+    excluded_managers: &[String],
+    cancel: &CancellationToken,
+) -> (
+    OutdatedReport,
+    BTreeMap<(String, String), OutdatedPackageMeta>,
+) {
     let started = Instant::now();
     let mut packages = Vec::new();
     let mut checked_managers = Vec::new();
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut meta: BTreeMap<(String, String), OutdatedPackageMeta> = BTreeMap::new();
 
     if cancel.is_cancelled() {
-        return OutdatedReport {
-            packages,
-            checked_managers,
-            duration_ms: 0,
-        };
+        return (
+            OutdatedReport {
+                packages,
+                checked_managers,
+                duration_ms: 0,
+            },
+            meta,
+        );
     }
 
     let active_specs: Vec<&ManagerProbeSpec> = MANAGER_PROBES
@@ -2112,25 +2564,22 @@ pub fn collect_outdated_packages_filtered(
                 && should_probe_manager(profile, spec)
         })
         .collect();
+    let probe_pipx = manager_selected_by_filter("pipx", included_managers, excluded_managers)
+        && binary_exists_in_path("pipx");
     let probe_yarn = manager_selected_by_filter("yarn", included_managers, excluded_managers)
         && binary_exists_in_path("yarn");
     let probe_go = manager_selected_by_filter("go", included_managers, excluded_managers)
         && binary_exists_in_path("go");
 
     let mut probe_results: Vec<(&'static str, Vec<OutdatedPackage>)> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(active_specs.len() + 2);
+        let mut handles = Vec::with_capacity(active_specs.len() + 3);
         for spec in active_specs {
             handles.push(s.spawn(move || {
                 if cancel.is_cancelled() {
                     return None;
                 }
-                let cap = run_read_only_bounded_in_dir(
-                    spec.bin,
-                    spec.args,
-                    None,
-                    OUTDATED_CMD_TIMEOUT,
-                    cancel,
-                )?;
+                let timeout = manager_probe_timeout(spec.id);
+                let cap = run_read_only_bounded_in_dir(spec.bin, spec.args, None, timeout, cancel)?;
                 let code = cap.exit_code?;
                 if !spec.accept_exit_codes.contains(&code) {
                     return None;
@@ -2153,7 +2602,7 @@ pub fn collect_outdated_packages_filtered(
                         "uv",
                         &["pip", "list", "--outdated", "--format=json"],
                         None,
-                        OUTDATED_CMD_TIMEOUT,
+                        timeout,
                         cancel,
                     )
                     && pip_cap.exit_code == Some(0)
@@ -2169,6 +2618,9 @@ pub fn collect_outdated_packages_filtered(
                 }
                 Some((spec.id, parsed))
             }));
+        }
+        if probe_pipx {
+            handles.push(s.spawn(move || probe_pipx_outdated(cancel).map(|pkgs| ("pipx", pkgs))));
         }
         if probe_yarn {
             handles.push(
@@ -2186,11 +2638,14 @@ pub fn collect_outdated_packages_filtered(
     probe_results.retain(|(_, _)| !cancel.is_cancelled());
 
     if cancel.is_cancelled() {
-        return OutdatedReport {
-            packages: Vec::new(),
-            checked_managers: Vec::new(),
-            duration_ms: 0,
-        };
+        return (
+            OutdatedReport {
+                packages: Vec::new(),
+                checked_managers: Vec::new(),
+                duration_ms: 0,
+            },
+            BTreeMap::new(),
+        );
     }
 
     for (manager_id, parsed) in probe_results {
@@ -2201,9 +2656,11 @@ pub fn collect_outdated_packages_filtered(
     #[cfg(target_os = "macos")]
     if !cancel.is_cancelled()
         && manager_selected_by_filter("sparkle", included_managers, excluded_managers)
-        && Path::new("/Applications").is_dir()
+        && let Some((sparkle_pkgs, sparkle_meta)) = probe_macos_sparkle_outdated(cancel)
     {
         checked_managers.push("sparkle".to_string());
+        packages.extend(sparkle_pkgs);
+        meta.extend(sparkle_meta);
     }
 
     checked_managers.sort();
@@ -2219,11 +2676,14 @@ pub fn collect_outdated_packages_filtered(
 
     let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
-    OutdatedReport {
-        packages,
-        checked_managers,
-        duration_ms,
-    }
+    (
+        OutdatedReport {
+            packages,
+            checked_managers,
+            duration_ms,
+        },
+        meta,
+    )
 }
 
 #[cfg(test)]
@@ -2246,5 +2706,213 @@ mod tests {
             &excl_cargo
         ));
         assert!(manager_selected_by_filter("pip", &empty, &excl_cargo));
+    }
+
+    #[test]
+    fn pipx_installed_venv_metadata_and_pep503_matching_work_without_latest_version() {
+        let real_pipx_json = r#"{
+            "pipx_spec_version": "0.1",
+            "venvs": {
+                "ansible-core": {
+                    "metadata": {
+                        "main_package": {
+                            "package": "ansible_core",
+                            "package_or_url": "ansible-core",
+                            "package_version": "2.16.0"
+                        }
+                    }
+                },
+                "ruff": {
+                    "metadata": {
+                        "main_package": {
+                            "package": "ruff",
+                            "package_version": "0.5.0"
+                        }
+                    }
+                }
+            }
+        }"#;
+        assert!(parse_pipx_list_json(real_pipx_json).is_empty());
+
+        let venvs = parse_pipx_installed_venvs(real_pipx_json);
+        assert_eq!(venvs.len(), 2);
+
+        let ansible = venvs
+            .iter()
+            .find(|v| v.venv_name == "ansible-core")
+            .expect("ansible-core venv");
+        assert_eq!(ansible.package_name, "ansible_core");
+        assert_eq!(ansible.current_version, "2.16.0");
+
+        let pip_outdated = parse_pip_outdated_json(
+            r#"[{"name":"ansible-core","version":"2.16.0","latest_version":"2.17.1"}]"#,
+        );
+        let matched = match_pipx_outdated_for_venv(ansible, &pip_outdated)
+            .expect("PEP 503 matching should match ansible_core with ansible-core");
+        assert_eq!(matched.manager, "pipx");
+        assert_eq!(matched.name, "ansible-core");
+        assert_eq!(matched.current_version, "2.16.0");
+        assert_eq!(matched.latest_version, "2.17.1");
+        assert_eq!(matched.update_command, "pipx upgrade ansible-core");
+    }
+
+    #[test]
+    fn composer_outdated_and_go_batch_and_manager_timeouts_are_accurate() {
+        let composer = parse_composer_outdated_json(
+            r#"{"installed":[{"name":"laravel/installer","version":"v5.7.0","latest":"v5.8.1"}]}"#,
+        );
+        assert_eq!(composer.len(), 1);
+        assert_eq!(
+            composer[0].update_command,
+            "composer global update laravel/installer"
+        );
+
+        let batch = "\
+github.com/cli/cli/v2\tv2.62.0\t\n\
+example.com/private/pkg\t\tmodule example.com/private/pkg: reading failed\n\
+golang.org/x/tools\tv0.27.0\t\n";
+        let parsed = parse_go_list_batch_output(batch);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed.get("github.com/cli/cli/v2").map(String::as_str),
+            Some("v2.62.0")
+        );
+        assert!(!parsed.contains_key("example.com/private/pkg"));
+
+        assert_eq!(manager_probe_timeout("brew"), Duration::from_secs(12));
+        assert_eq!(manager_probe_timeout("winget"), Duration::from_secs(12));
+        assert_eq!(manager_probe_timeout("dnf"), Duration::from_secs(12));
+        assert_eq!(manager_probe_timeout("npm"), Duration::from_secs(6));
+        assert_eq!(manager_probe_timeout("pip"), Duration::from_secs(6));
+    }
+
+    #[test]
+    fn sparkle_fetcher_populates_outdated_package_meta_and_enforces_cooldown() {
+        use chrono::Duration as ChronoDuration;
+
+        let apps = vec![
+            crate::upgrade::SparkleAppInfo {
+                app_name: "RecentApp".to_string(),
+                bundle_id: Some("com.example.recent".to_string()),
+                current_version: "1.0.0".to_string(),
+                feed_url: "https://example.com/recent.xml".to_string(),
+                app_path: PathBuf::from("/Applications/RecentApp.app"),
+            },
+            crate::upgrade::SparkleAppInfo {
+                app_name: "MatureApp".to_string(),
+                bundle_id: Some("com.example.mature".to_string()),
+                current_version: "2.0.0".to_string(),
+                feed_url: "https://example.com/mature.xml".to_string(),
+                app_path: PathBuf::from("/Applications/MatureApp.app"),
+            },
+        ];
+
+        let recent_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel><item>
+    <pubDate>Thu, 03 Dec 2026 12:00:00 +0000</pubDate>
+    <sparkle:releaseNotesLink>https://example.com/notes/1.1.0</sparkle:releaseNotesLink>
+    <enclosure url="https://example.com/RecentApp-1.1.0.dmg" sparkle:shortVersionString="1.1.0"/>
+  </item></channel>
+</rss>"#;
+        let mature_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel><item>
+    <pubDate>Mon, 02 Nov 2026 12:00:00 +0000</pubDate>
+    <sparkle:releaseNotesLink>https://example.com/notes/2.1.0</sparkle:releaseNotesLink>
+    <enclosure url="https://example.com/MatureApp-2.1.0.dmg" sparkle:shortVersionString="2.1.0"/>
+  </item></channel>
+</rss>"#;
+
+        let cancel = CancellationToken::new();
+        let (pkgs, mut meta) = collect_sparkle_outdated_with_fetcher(&apps, &cancel, |url| {
+            if url.contains("recent") {
+                Some(recent_xml.to_string())
+            } else {
+                Some(mature_xml.to_string())
+            }
+        });
+        assert_eq!(pkgs.len(), 2);
+        assert_eq!(meta.len(), 2);
+        assert_eq!(
+            meta.get(&("sparkle".to_string(), "RecentApp".to_string()))
+                .and_then(|m| m.release_notes_url.as_deref()),
+            Some("https://example.com/notes/1.1.0")
+        );
+
+        // Also include an npm package with sidecar release metadata to test Ready vs SkippedCooldown.
+        let now = DateTime::parse_from_rfc3339("2026-12-04T12:00:00Z")
+            .expect("valid timestamp")
+            .with_timezone(&Utc);
+        let mut all_pkgs = pkgs;
+        all_pkgs.push(OutdatedPackage {
+            manager: "npm".to_string(),
+            name: "typescript".to_string(),
+            current_version: "5.4.5".to_string(),
+            latest_version: "5.5.2".to_string(),
+            update_command: "npm install -g typescript@latest".to_string(),
+        });
+        meta.insert(
+            ("npm".to_string(), "typescript".to_string()),
+            OutdatedPackageMeta {
+                released_at: Some(now - ChronoDuration::days(2)),
+                release_notes_url: None,
+            },
+        );
+
+        let report = OutdatedReport {
+            packages: all_pkgs,
+            checked_managers: vec!["npm".to_string(), "sparkle".to_string()],
+            duration_ms: 10,
+        };
+        let policy = crate::upgrade::UpgradePolicy {
+            min_release_age_days: 7,
+            ..Default::default()
+        };
+        let plan = crate::upgrade::plan_universal_upgrade_with_meta(report, &meta, &policy, now);
+        assert_eq!(plan.skipped_cooldown_count, 2); // RecentApp (1d) + typescript (2d)
+        assert_eq!(plan.manual_only_count, 1); // MatureApp (32d -> past cooldown -> ManualOnly for sparkle)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_read_only_bounded_kills_subprocess_immediately_on_cancel() {
+        let cancel = CancellationToken::new();
+        let cancel_bg = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            cancel_bg.cancel();
+        });
+        let started = Instant::now();
+        let cap = run_read_only_bounded_in_dir(
+            "sh",
+            &["-c", "sleep 10"],
+            None,
+            Duration::from_secs(10),
+            &cancel,
+        );
+        assert!(cap.is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn sparkle_url_validation_and_localized_winget_header_handling() {
+        // SEC-26: local/insecure Sparkle feed URLs are rejected before probe.
+        let insecure_plist = "<plist><dict><key>CFBundleName</key><string>Bad</string><key>CFBundleShortVersionString</key><string>1.0</string><key>SUFeedURL</key><string>http://127.0.0.1/feed.xml</string></dict></plist>";
+        assert!(
+            parse_sparkle_info_plist(insecure_plist, Path::new("/Applications/Bad.app")).is_none()
+        );
+
+        // SEC-36: localized German winget table with 5 multi-space columns drops localized Source column.
+        let de_winget = "\
+Name                        Paket-ID                     Version       Verfügbar     Quelle
+---------------------------------------------------------------------------------------------------
+Demo Tool                   Vendor.DemoTool              1.0.0         1.1.0         customsrc
+";
+        let pkgs = parse_winget_upgrade(de_winget);
+        assert_eq!(pkgs.len(), 1);
+        assert_eq!(pkgs[0].name, "Vendor.DemoTool");
+        assert_eq!(pkgs[0].current_version, "1.0.0");
+        assert_eq!(pkgs[0].latest_version, "1.1.0");
     }
 }

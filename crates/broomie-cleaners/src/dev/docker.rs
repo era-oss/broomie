@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -276,43 +276,77 @@ fn is_valid_buildx_builder_name(name: &str) -> bool {
 }
 
 /// Parses `docker buildx ls` tabular output and returns deduplicated, sorted inactive builder
-/// names (excluding the header row, indented node lines, `default`, and active `*` builders).
+/// names (excluding `default`, active `*`, non-local `remote`/`kubernetes`/`cloud` drivers, and
+/// any builder whose header or indented node lines show active/running state).
 pub fn parse_inactive_buildx_builders(output: &str) -> Vec<String> {
-    let mut builders = Vec::new();
+    let mut candidate_builders: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut blocked_builders: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut current_builder: Option<String> = None;
 
     for line in output.lines() {
         if line.trim().is_empty() {
             continue;
         }
-        // Indented lines belong to builder nodes/endpoints, not top-level builders.
         if line.chars().next().is_some_and(char::is_whitespace) {
+            if let Some(ref bname) = current_builder {
+                let lower = line.to_ascii_lowercase();
+                let is_node_inactive = lower
+                    .split_whitespace()
+                    .any(|tok| matches!(tok, "inactive" | "stopped"));
+                let is_node_running = lower
+                    .split_whitespace()
+                    .any(|tok| matches!(tok, "running" | "starting" | "busy"));
+                if is_node_running || (!is_node_inactive && !lower.trim().is_empty()) {
+                    blocked_builders.insert(bname.clone());
+                }
+            }
             continue;
         }
 
         let mut parts = line.split_whitespace();
         let Some(raw_name) = parts.next() else {
+            current_builder = None;
             continue;
         };
         let Some(second_col) = parts.next() else {
+            current_builder = None;
             continue;
         };
 
         if raw_name.eq_ignore_ascii_case("NAME/NODE") || raw_name.eq_ignore_ascii_case("NAME") {
+            current_builder = None;
             continue;
         }
-        if raw_name.ends_with('*') || second_col == "*" {
+        let is_selected = raw_name.ends_with('*') || second_col == "*";
+        let name = raw_name.trim_end_matches('*').to_string();
+        let driver = if second_col == "*" {
+            parts.next().unwrap_or("")
+        } else {
+            second_col
+        };
+        let rest_lower = parts.collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+        let is_local_container = driver.eq_ignore_ascii_case("docker-container");
+
+        if !is_valid_buildx_builder_name(&name) {
+            current_builder = None;
             continue;
         }
-        if raw_name == "default" {
+
+        current_builder = Some(name.clone());
+        if is_selected || name == "default" || !is_local_container || rest_lower.contains("running")
+        {
+            blocked_builders.insert(name);
             continue;
         }
-        if is_valid_buildx_builder_name(raw_name) {
-            builders.push(raw_name.to_string());
-        }
+        candidate_builders.insert(name);
     }
 
+    let mut builders: Vec<String> = candidate_builders
+        .difference(&blocked_builders)
+        .cloned()
+        .collect();
     builders.sort();
-    builders.dedup();
     builders
 }
 
@@ -840,7 +874,7 @@ pub fn build_docker_items(breakdown: &DockerDfBreakdown) -> Vec<CleanItem> {
             "docker_dangling_image_prune",
             "Docker Dangling Images (image prune)",
             docker_root,
-            breakdown.images_bytes,
+            0,
             RiskLevel::Safe,
             "docker",
             &["image", "prune", "-f"],
@@ -970,19 +1004,28 @@ impl CleanerModule for DockerDevCleaner {
         let mut items = Vec::new();
         let mut total_bytes = 0u64;
 
-        let docker_root = PathBuf::from("/var/lib/docker");
+        let docker_root = if cfg!(target_os = "macos") {
+            ctx.paths
+                .expand_template("~/Library/Containers/com.docker.docker")
+                .unwrap_or_else(|| PathBuf::from("/var/lib/docker"))
+        } else if cfg!(target_os = "windows") {
+            ctx.paths
+                .expand_template("%LOCALAPPDATA%/Docker")
+                .unwrap_or_else(|| PathBuf::from("/var/lib/docker"))
+        } else {
+            PathBuf::from("/var/lib/docker")
+        };
         if ctx.profile.has_toolchain(DevToolchain::Docker)
             && !is_excluded(&docker_root, ctx.excludes)
+            && !is_excluded(Path::new("/var/lib/docker"), ctx.excludes)
         {
             if let Some(breakdown) = probe_reclaimable_breakdown("docker", cancel).await?
                 && breakdown.total_bytes() > 0
             {
                 total_bytes = total_bytes.saturating_add(breakdown.total_bytes());
-                items.extend(
-                    build_docker_items(&breakdown)
-                        .into_iter()
-                        .filter(|item| item.size_bytes > 0),
-                );
+                let mut docker_items = build_docker_items(&breakdown);
+                deduplicate_overlapping_prune_items(&mut docker_items);
+                items.extend(docker_items.into_iter().filter(|item| item.size_bytes > 0));
             }
 
             let inactive_builders = probe_inactive_buildx_builders(cancel).await?;

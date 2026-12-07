@@ -12,6 +12,7 @@ use std::time::SystemTime;
 
 use broomie_platform::{StandardPaths, sha256_file_hex, sha256_hex};
 use chrono::{DateTime, Utc};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -477,22 +478,44 @@ struct OciDescriptor {
 
 fn digest_to_ollama_blob_name(digest: &str) -> Option<(String, Option<String>)> {
     let trimmed = digest.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('\0')
+    {
         return None;
     }
     if let Some(hex) = trimmed.strip_prefix("sha256:") {
-        if hex.is_empty() {
+        if !is_valid_sha256_hex(hex) {
             return None;
         }
-        return Some((format!("sha256-{hex}"), Some(hex.to_ascii_lowercase())));
+        return Some((
+            format!("sha256-{}", hex.to_ascii_lowercase()),
+            Some(hex.to_ascii_lowercase()),
+        ));
     }
     if let Some(hex) = trimmed.strip_prefix("sha256-") {
-        if hex.is_empty() {
+        if !is_valid_sha256_hex(hex) {
             return None;
         }
-        return Some((trimmed.to_string(), Some(hex.to_ascii_lowercase())));
+        return Some((
+            format!("sha256-{}", hex.to_ascii_lowercase()),
+            Some(hex.to_ascii_lowercase()),
+        ));
     }
-    Some((trimmed.replace(':', "-"), None))
+    if let Some((alg, hex)) = trimmed.split_once(':')
+        && !alg.is_empty()
+        && alg.bytes().all(|b| b.is_ascii_alphanumeric())
+        && hex.len() >= 16
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Some((
+            format!("{}-{}", alg.to_ascii_lowercase(), hex.to_ascii_lowercase()),
+            None,
+        ));
+    }
+    None
 }
 
 fn scan_ollama_root(
@@ -743,6 +766,7 @@ fn scan_huggingface_root(
             .ok()
             .and_then(|m| m.modified().ok());
 
+        let mut saw_regular_snapshot_file = false;
         if is_real_dir(&snapshots_dir) {
             for entry_res in serial_walk_dir(&snapshots_dir) {
                 if cancel.is_cancelled() {
@@ -778,6 +802,7 @@ fn scan_huggingface_root(
                         }
                     }
                 } else if meta.is_file() {
+                    saw_regular_snapshot_file = true;
                     let len = meta.len();
                     unique_files.entry(entry_path.clone()).or_insert(len);
                     latest_mtime = max_system_time(latest_mtime, meta.modified().ok());
@@ -828,7 +853,7 @@ fn scan_huggingface_root(
             models.push(entry);
         }
 
-        if is_real_dir(&blobs_dir) {
+        if is_real_dir(&blobs_dir) && !saw_regular_snapshot_file {
             let Ok(blob_entries) = std::fs::read_dir(&blobs_dir) else {
                 continue;
             };
@@ -878,11 +903,17 @@ fn resolve_hf_blob_target(snapshot_file: &Path, blobs_dir: &Path) -> Option<Path
     } else {
         snapshot_file.parent()?.join(target)
     };
-    let normalized = normalize_lexical(&joined)?;
-    if normalized.parent() != Some(blobs_dir) {
-        return None;
+    let blobs_canon =
+        std::fs::canonicalize(blobs_dir).or_else(|_| normalize_lexical(blobs_dir).ok_or(()));
+    let target_canon = std::fs::canonicalize(&joined)
+        .ok()
+        .or_else(|| normalize_lexical(&joined))?;
+    if target_canon.parent() == blobs_canon.as_deref().ok()
+        || normalize_lexical(&joined).as_ref().and_then(|p| p.parent()) == Some(blobs_dir)
+    {
+        return regular_file_meta(&target_canon).map(|_| target_canon);
     }
-    regular_file_meta(&normalized).map(|_| normalized)
+    None
 }
 
 fn normalize_lexical(path: &Path) -> Option<PathBuf> {
@@ -1035,19 +1066,63 @@ fn compute_duplicate_clusters(
             continue;
         }
 
+        let fp_results: Vec<(String, DedupCandidate)> = bucket
+            .into_par_iter()
+            .filter_map(|cand| {
+                if cancel.is_cancelled() {
+                    return None;
+                }
+                prefilter_fingerprint(&cand.file_path, size_bytes).map(|fp| (fp, cand))
+            })
+            .collect();
+        if cancel.is_cancelled() {
+            return (Vec::new(), HashMap::new());
+        }
+
         let mut by_prefilter: BTreeMap<String, Vec<DedupCandidate>> = BTreeMap::new();
-        for cand in bucket {
-            if cancel.is_cancelled() {
-                return (Vec::new(), HashMap::new());
-            }
-            if let Some(fp) = prefilter_fingerprint(&cand.file_path, size_bytes) {
-                by_prefilter.entry(fp).or_default().push(cand);
-            }
+        for (fp, cand) in fp_results {
+            by_prefilter.entry(fp).or_default().push(cand);
         }
 
         for (_fp, pre_group) in by_prefilter {
             if pre_group.len() < 2 || !has_multiple_physical_copies(&pre_group) {
                 continue;
+            }
+
+            // Deduplicate hashing work across paths not already in `hash_by_path` and without
+            // a valid pre-parsed SHA-256 digest (e.g., Ollama manifests).
+            let paths_to_hash: Vec<PathBuf> = pre_group
+                .iter()
+                .filter(|cand| {
+                    !hash_by_path.contains_key(&cand.file_path)
+                        && !cand
+                            .entry
+                            .sha256
+                            .as_deref()
+                            .is_some_and(is_valid_sha256_hex)
+                })
+                .map(|cand| cand.file_path.clone())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+
+            let computed_hashes: Vec<(PathBuf, Option<String>)> = paths_to_hash
+                .into_par_iter()
+                .map(|path| {
+                    if cancel.is_cancelled() {
+                        return (path, None);
+                    }
+                    let digest = sha256_file_hex(&path, u64::MAX);
+                    (path, digest)
+                })
+                .collect();
+            if cancel.is_cancelled() {
+                return (Vec::new(), HashMap::new());
+            }
+            for (path, digest_opt) in computed_hashes {
+                if let Some(digest) = digest_opt {
+                    hash_by_path.entry(path).or_insert(digest);
+                }
             }
 
             let mut by_sha: BTreeMap<String, Vec<DedupCandidate>> = BTreeMap::new();
@@ -1057,17 +1132,21 @@ fn compute_duplicate_clusters(
                 }
                 let sha = if let Some(cached) = hash_by_path.get(&cand.file_path) {
                     Some(cached.clone())
-                } else if let Some(existing) = cand.entry.sha256.clone() {
-                    // Verify existing hash matches or compute directly if small/unknown.
-                    let computed = sha256_file_hex(&cand.file_path, u64::MAX);
-                    computed.or(Some(existing))
-                } else {
-                    sha256_file_hex(&cand.file_path, u64::MAX)
-                };
-                if let Some(digest) = sha {
+                } else if let Some(existing) = cand
+                    .entry
+                    .sha256
+                    .as_deref()
+                    .filter(|s| is_valid_sha256_hex(s))
+                {
+                    let digest = existing.to_ascii_lowercase();
                     hash_by_path
                         .entry(cand.file_path.clone())
                         .or_insert_with(|| digest.clone());
+                    Some(digest)
+                } else {
+                    None
+                };
+                if let Some(digest) = sha {
                     cand.entry.sha256 = Some(digest.clone());
                     by_sha.entry(digest).or_default().push(cand);
                 }
@@ -1119,11 +1198,16 @@ fn count_physical_copies(group: &[DedupCandidate]) -> usize {
     distinct_inodes.len().saturating_add(unkeyed_paths.len())
 }
 
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn prefilter_fingerprint(path: &Path, size_bytes: u64) -> Option<String> {
     let mut file = File::open(path).ok()?;
     let mut sample = Vec::with_capacity(PREFILTER_CHUNK_BYTES * 2);
 
-    let head_len = (size_bytes as usize).min(PREFILTER_CHUNK_BYTES);
+    let head_len = usize::try_from(size_bytes.min(PREFILTER_CHUNK_BYTES as u64))
+        .unwrap_or(PREFILTER_CHUNK_BYTES);
     let mut head = vec![0u8; head_len];
     file.read_exact(&mut head).ok()?;
     sample.extend_from_slice(&head);
@@ -1216,4 +1300,23 @@ fn contains_token(haystack: &str, token: &str) -> bool {
         start = idx + 1;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cln17_digest_to_ollama_blob_name_rejects_traversal_and_non_hex() {
+        assert!(digest_to_ollama_blob_name("sha256:../../etc/passwd").is_none());
+        assert!(digest_to_ollama_blob_name("sha256:deadbeef").is_none());
+        assert!(digest_to_ollama_blob_name("bad/algo:0123456789abcdef").is_none());
+        assert!(digest_to_ollama_blob_name(&format!("sha256:{}", "z".repeat(64))).is_none());
+        let valid_hex = "a".repeat(64);
+        let parsed = digest_to_ollama_blob_name(&format!("sha256:{valid_hex}"));
+        assert_eq!(
+            parsed,
+            Some((format!("sha256-{valid_hex}"), Some(valid_hex)))
+        );
+    }
 }

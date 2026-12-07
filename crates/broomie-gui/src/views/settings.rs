@@ -11,22 +11,23 @@
 
 use broomie_core::platform::OsKind;
 use broomie_core::{
-    AutoStartMode, BackendMode, ElevationPreference, Language, ScanProfile, ThemeKind,
+    AutoStartMode, BackendMode, DatasetPackKind, ElevationPreference, Language, ScanProfile,
+    ThemeKind,
 };
-use broomie_i18n::tr;
+use broomie_i18n::{tr, tr_fmt};
 use rune::{Cx, El, Transition, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, SegmentedControl, Switch, TextInput, glyphs};
 
 use crate::components::inspector::{
-    HubTabItem, StickyActionDock, bento_card, grouped_section, h_divider, hub_tabs_bar_with_badges,
-    kv_row, neutral_badge, setting_row, status_pill,
+    HubTabItem, StickyActionDock, bento_card, callout_banner, grouped_section, h_divider,
+    hub_tabs_bar_with_badges, kv_row, neutral_badge, setting_row, status_pill,
 };
 use crate::components::sidebar::ICON_BRAND;
 use crate::state::{
     FilePickTarget, FolderPickTarget, GuiAction, GuiState, PermissionEntry, PermissionRequirement,
     PermissionStatus, SettingsTab, format_autostart_backend, format_autostart_mode,
-    format_deletion_mode, format_os, format_privilege_level, format_runtime_mode_badge,
-    format_scan_profile, theme_i18n_key,
+    format_deletion_mode_localized, format_os, format_privilege_level_localized,
+    format_runtime_mode_badge, format_scan_profile, theme_i18n_key,
 };
 use crate::theme::BroomieTheme;
 use crate::views::update;
@@ -133,9 +134,11 @@ pub fn render<S: GuiHost>(
         SettingsTab::SmartCareRules => render_smart_care_rules_tab(state, theme, dispatch),
         SettingsTab::DaemonStartup => render_daemon_startup_tab(state, theme, dispatch),
         SettingsTab::Permissions => render_permissions_tab(state, theme, dispatch),
+        SettingsTab::Datasets => render_datasets_tab(state, theme, dispatch),
         SettingsTab::UpdatesAbout => {
             render_updates_about_tab(host, state, theme, cx, layer, dispatch)
         }
+        SettingsTab::SystemHelper => render_system_helper_tab(state, theme, dispatch),
     };
 
     let mut root = col()
@@ -160,12 +163,9 @@ pub fn render<S: GuiHost>(
                 .key("settings-unsaved-badge"),
             )
             .center(
-                text(match lang {
-                    Language::En => "Review changes or save to apply across Broomie.",
-                    Language::Vi => "Xem lại thay đổi hoặc nhấn Lưu để áp dụng.",
-                })
-                .font(k.ty.small)
-                .color(k.c.text_muted),
+                text(tr(lang, "gui.settings.review_changes_or_save_to"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
             )
             .trailing_items(vec![
                 Button::new(tr(lang, "settings.reset"))
@@ -405,37 +405,27 @@ fn render_appearance_tab<S: GuiHost>(
         Some(tr(lang, "settings.theme_desc").to_string()),
         None,
         None,
-        vec![neutral_badge(
-            theme,
-            match lang {
-                Language::En => "8 Themes",
-                Language::Vi => "8 Giao diện",
-            },
-        )],
+        vec![neutral_badge(theme, tr(lang, "gui.settings.8_themes"))],
         theme_cards_row,
     );
 
     let lang_labels = ["English (EN)", "Tiếng Việt (VI)"];
-    let lang_idx = Some(match draft.lang {
-        Language::En => 0,
-        Language::Vi => 1,
+    let lang_idx = Some(usize::from(draft.lang != Language::En));
+    let ui_mode_labels = [tr(lang, "ui_mode.standard"), tr(lang, "ui_mode.power")];
+    let ui_mode_idx = Some(match state.ui_mode {
+        crate::state::GuiUiMode::Standard => 0,
+        crate::state::GuiUiMode::Power => 1,
     });
 
     let prefs_group = grouped_section(
         theme,
         "settings-appearance-prefs",
-        match lang {
-            Language::En => "Language, Window Material & Setup",
-            Language::Vi => "Ngôn ngữ, Chất liệu cửa sổ & Thiết lập",
-        },
+        tr(lang, "gui.settings.language_window_material_setup"),
         vec![
             setting_row(
                 theme,
                 "settings-row-language",
-                match lang {
-                    Language::En => "Display Language",
-                    Language::Vi => "Ngôn ngữ hiển thị",
-                },
+                tr(lang, "gui.settings.display_language"),
                 Some(tr(lang, "settings.lang_desc").to_string()),
                 SegmentedControl::new(&lang_labels, lang_idx)
                     .fit()
@@ -448,55 +438,56 @@ fn render_appearance_tab<S: GuiHost>(
             ),
             setting_row(
                 theme,
-                "settings-row-vibrancy",
-                match lang {
-                    Language::En => "Native Sidebar Vibrancy",
-                    Language::Vi => "Hiệu ứng trong mờ thanh bên (OS Vibrancy)",
-                },
+                "settings-row-ui-mode",
+                tr(lang, "ui_mode.label"),
                 Some(
-                    match lang {
-                        Language::En => "Session-only toggle applying translucent OS sidebar material (macOS vibrancy / Windows Mica) when glass effects are enabled (disabled in High Contrast).",
-                        Language::Vi => "Tùy chọn theo phiên làm việc: áp dụng nền kính mờ hệ thống (macOS Vibrancy / Windows Mica) khi bật hiệu ứng kính (tắt ở chế độ Tương phản cao).",
+                    if state.ui_mode == crate::state::GuiUiMode::Power {
+                        tr(lang, "ui_mode.power_desc")
+                    } else {
+                        tr(lang, "ui_mode.standard_desc")
                     }
                     .to_string(),
                 ),
+                SegmentedControl::new(&ui_mode_labels, ui_mode_idx)
+                    .fit()
+                    .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
+                        let next = if idx == 1 {
+                            crate::state::GuiUiMode::Power
+                        } else {
+                            crate::state::GuiUiMode::Standard
+                        };
+                        dispatch(s, tx, GuiAction::SetUiMode(next));
+                    })
+                    .build(k)
+                    .key("settings-ui-mode-picker"),
+            ),
+            setting_row(
+                theme,
+                "settings-row-vibrancy",
+                tr(lang, "gui.settings.native_sidebar_vibrancy"),
+                Some(tr(lang, "gui.settings.session_only_toggle_applying_translu").to_string()),
                 Switch::new(state.sidebar_vibrancy && theme.allows_glass())
                     .disabled(theme.is_high_contrast())
                     .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ToggleSidebarVibrancy);
                     })
                     .build(k)
-                    .label(match lang {
-                        Language::En => "Native Sidebar Vibrancy",
-                        Language::Vi => "Hiệu ứng trong mờ thanh bên",
-                    })
+                    .label(tr(lang, "gui.settings.native_sidebar_vibrancy"))
                     .key("settings-sidebar-vibrancy-switch"),
             ),
             setting_row(
                 theme,
                 "settings-row-onboarding",
-                match lang {
-                    Language::En => "First-Run Setup Wizard",
-                    Language::Vi => "Trình hướng dẫn thiết lập ban đầu",
-                },
-                Some(
-                    match lang {
-                        Language::En => "Walk through safety defaults, OS permissions readiness, and run a guided quick scan.",
-                        Language::Vi => "Xem lại chế độ an toàn mặc định, quyền hệ thống và chạy quét nhanh.",
-                    }
-                    .to_string(),
-                ),
-                Button::new(match lang {
-                    Language::En => "Re-open Setup Wizard",
-                    Language::Vi => "Mở lại Hướng dẫn thiết lập",
-                })
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::OpenOnboarding);
-                })
-                .build(k)
-                .key("settings-open-onboarding-btn"),
+                tr(lang, "gui.settings.first_run_setup_wizard"),
+                Some(tr(lang, "gui.settings.walk_through_safety_defaults_os").to_string()),
+                Button::new(tr(lang, "gui.settings.re_open_setup_wizard"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::OpenOnboarding);
+                    })
+                    .build(k)
+                    .key("settings-open-onboarding-btn"),
             ),
         ],
     );
@@ -776,10 +767,7 @@ fn render_cleaning_vault_tab<S: GuiHost>(
     let protection_card = bento_card(
         theme,
         "settings-protection-card",
-        match lang {
-            Language::En => "Exclusions & Cookie Allowlist",
-            Language::Vi => "Đường dẫn loại trừ & Miền được giữ lại",
-        },
+        tr(lang, "gui.settings.exclusions_cookie_allowlist"),
         None,
         None,
         None,
@@ -858,13 +846,17 @@ fn render_cleaning_vault_tab<S: GuiHost>(
             setting_row(
                 theme,
                 "settings-vault-row-retention",
-                format!("Retention ({}d)", draft.vault_config.retention_days),
+                tr_fmt(
+                    lang,
+                    "settings.vault_retention",
+                    &[("days", &draft.vault_config.retention_days.to_string())],
+                ),
                 None,
                 retention_btns,
             ),
             el().w_full().px(16.0).py(10.0).child(kv_row(
                 theme,
-                "Vault Root",
+                tr(lang, "settings.vault_root"),
                 draft.vault_config.vault_root.display().to_string(),
                 true,
             )),
@@ -891,7 +883,7 @@ fn render_smart_care_rules_tab<S: GuiHost>(
     let sched = &draft.smart_care_schedule;
 
     let quiet_presets: [(&str, Option<u8>, Option<u8>); 4] = [
-        ("Off", None, None),
+        (tr(lang, "settings.quiet_hours_off"), None, None),
         ("22:00–07:00", Some(22), Some(7)),
         ("23:00–08:00", Some(23), Some(8)),
         ("00:00–06:00", Some(0), Some(6)),
@@ -923,7 +915,7 @@ fn render_smart_care_rules_tab<S: GuiHost>(
     for &pct in &[0u8, 5, 10, 15, 20] {
         threshold_btns = threshold_btns.child(
             Button::new(if pct == 0 {
-                "Off".to_string()
+                tr(lang, "settings.quiet_hours_off").to_string()
             } else {
                 format!("{pct}%")
             })
@@ -949,14 +941,14 @@ fn render_smart_care_rules_tab<S: GuiHost>(
             setting_row(
                 theme,
                 "settings-row-sc-enabled",
-                "Scheduled Smart Care",
+                tr(lang, "settings.scheduled_smart_care"),
                 Some(tr(lang, "smart_care.context_deferred").to_string()),
                 Switch::new(sched.enabled)
                     .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ToggleSmartCareScheduleEnabled);
                     })
                     .build(k)
-                    .label("Scheduled Smart Care")
+                    .label(tr(lang, "settings.scheduled_smart_care"))
                     .key("settings-smart-care-enabled"),
             ),
             setting_row(
@@ -1158,20 +1150,20 @@ fn render_smart_care_rules_tab<S: GuiHost>(
     let vt_status_badge = if vt_configured {
         status_pill(
             theme,
-            "Configured (••••••••)",
+            tr(lang, "settings.vt.configured"),
             k.c.success.fg,
             k.c.success.bg,
             k.c.success.border,
         )
         .key("settings-vt-status-pill")
     } else {
-        neutral_badge(theme, "Not configured (Opt-In)").key("settings-vt-status-pill")
+        neutral_badge(theme, tr(lang, "settings.vt.not_configured")).key("settings-vt-status-pill")
     };
 
     let security_card = bento_card(
         theme,
         "settings-virustotal",
-        "VirusTotal API Key (Opt-In)",
+        tr(lang, "settings.vt.title"),
         Some(tr(lang, "persistence.vt_lookup").to_string()),
         None,
         Some(&glyphs::LOCK),
@@ -1181,7 +1173,7 @@ fn render_smart_care_rules_tab<S: GuiHost>(
             .min_w(0.0)
             .gap(8.0)
             .child(
-                text("Optional VirusTotal v3 API key used only when you explicitly click SHA-256 lookup in Persistence Audit. Raw keys are masked and never written to logs or diagnostics.")
+                text(tr(lang, "settings.vt.desc"))
                     .font(k.ty.small)
                     .color(k.c.text_muted)
                     .wrap(),
@@ -1196,7 +1188,7 @@ fn render_smart_care_rules_tab<S: GuiHost>(
                     .child(
                         el().grow(1.0).shrink().min_w(180.0).child(
                             TextInput::new(&state.widgets.vt_api_key_edit)
-                                .placeholder("•••••••• (enter new API key)")
+                                .placeholder(tr(lang, "settings.vt.placeholder"))
                                 .secure()
                                 .width(None)
                                 .on_edit(|s: &mut S| &mut s.gui_mut().widgets.vt_api_key_edit)
@@ -1312,21 +1304,27 @@ fn render_smart_care_rules_tab<S: GuiHost>(
             .child(kv_row(
                 theme,
                 &rep.source_label,
-                format!(
-                    "{} imported · {} warning(s) · {} rejected",
-                    rep.imported_rules.len(),
-                    rep.warnings.len(),
-                    rep.rejected_entries.len(),
+                tr_fmt(
+                    lang,
+                    "settings.rules.import_summary",
+                    &[
+                        ("imported", &rep.imported_rules.len().to_string()),
+                        ("warnings", &rep.warnings.len().to_string()),
+                        ("rejected", &rep.rejected_entries.len().to_string()),
+                    ],
                 ),
                 true,
             ));
         for rule in &rep.imported_rules {
             rep_col = rep_col.child(
-                text(format!(
-                    "✓ {} ({}) — {} target(s)",
-                    rule.id,
-                    rule.name,
-                    rule.targets.len()
+                text(tr_fmt(
+                    lang,
+                    "settings.rules.rule_targets",
+                    &[
+                        ("id", &rule.id),
+                        ("name", &rule.name),
+                        ("count", &rule.targets.len().to_string()),
+                    ],
                 ))
                 .font(k.ty.mono)
                 .color(k.c.success.fg)
@@ -1396,7 +1394,7 @@ fn render_smart_care_rules_tab<S: GuiHost>(
                 .child(
                     el().grow(1.0).shrink().min_w(180.0).child(
                         TextInput::new(&state.widgets.community_rule_toml_edit)
-                            .placeholder("TOML rule definition...")
+                            .placeholder(tr(lang, "settings.rules.toml_placeholder"))
                             .width(None)
                             .on_edit(|s: &mut S| &mut s.gui_mut().widgets.community_rule_toml_edit)
                             .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -1490,14 +1488,16 @@ fn render_smart_care_rules_tab<S: GuiHost>(
         rules_body,
     );
 
-    col()
+    let mut rules_tab = col()
         .w_full()
         .min_w(0.0)
         .gap(16.0)
         .child(smart_care_group)
-        .child(agents_upgrade_group)
-        .child(security_card)
-        .child(rules_linter_card)
+        .child(agents_upgrade_group);
+    if state.ui_mode == crate::state::GuiUiMode::Power {
+        rules_tab = rules_tab.child(security_card).child(rules_linter_card);
+    }
+    rules_tab
 }
 
 fn render_daemon_startup_tab<S: GuiHost>(
@@ -1636,7 +1636,7 @@ fn render_daemon_startup_tab<S: GuiHost>(
             setting_row(
                 theme,
                 "settings-row-daemon-timeout",
-                "Daemon Idle Timeout",
+                tr(lang, "settings.daemon_idle_timeout"),
                 Some(tr(lang, "settings.daemon_idle_timeout_desc").to_string()),
                 timeout_btns,
             ),
@@ -1664,6 +1664,42 @@ fn render_daemon_startup_tab<S: GuiHost>(
                     .build(k)
                     .label(tr(lang, "settings.minimize_to_tray"))
                     .key("settings-minimize-to-tray"),
+            ),
+            setting_row(
+                theme,
+                "settings-row-tray-popover",
+                tr(lang, "tray.popover.title"),
+                Some(tr(lang, "tray.floating.click_hint").to_string()),
+                Switch::new(state.config.tray_popover_enabled)
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleTrayPopoverEnabled);
+                    })
+                    .build(k)
+                    .key("settings-tray-popover-switch"),
+            ),
+            setting_row(
+                theme,
+                "settings-row-floating-widget",
+                tr(lang, "tray.popover.floating_toggle"),
+                Some(tr(lang, "tray.floating.title").to_string()),
+                Switch::new(state.config.tray_floating_widget_enabled)
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleTrayFloatingWidget);
+                    })
+                    .build(k)
+                    .key("settings-floating-widget-switch"),
+            ),
+            setting_row(
+                theme,
+                "settings-row-explainer-ai",
+                tr(lang, "explainer.ai_opt_in_badge"),
+                Some(tr(lang, "explainer.ai_opt_in_notice").to_string()),
+                Switch::new(state.config.explainer_ai_opt_in)
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleExplainerAiOptIn);
+                    })
+                    .build(k)
+                    .key("settings-explainer-ai-switch"),
             ),
         ],
     );
@@ -1808,24 +1844,26 @@ fn render_permissions_tab<S: GuiHost>(
     let is_macos = matches!(state.profile.os, OsKind::MacOs { .. });
 
     let grant_all_label = if missing_any == 0 {
-        match lang {
-            Language::En => "Re-verify All".to_string(),
-            Language::Vi => "Kiểm tra lại tất cả".to_string(),
-        }
+        tr(lang, "gui.settings.re_verify_all").to_string()
     } else {
-        match lang {
-            Language::En => format!("Grant All Missing ({missing_any})"),
-            Language::Vi => format!("Xin tất cả ({missing_any})"),
-        }
+        tr_fmt(
+            lang,
+            "gui.settings.grant_all_missing",
+            &[("missing_any", &missing_any.to_string())],
+        )
     };
 
     let readiness_pill = if all_req_ok {
         status_pill(
             theme,
-            match lang {
-                Language::En => format!("Ready ({granted}/{applicable} granted)"),
-                Language::Vi => format!("Sẵn sàng ({granted}/{applicable} đã cấp)"),
-            },
+            tr_fmt(
+                lang,
+                "gui.settings.ready_granted",
+                &[
+                    ("granted", &granted.to_string()),
+                    ("applicable", &applicable.to_string()),
+                ],
+            ),
             k.c.success.fg,
             k.c.success.bg,
             k.c.success.border,
@@ -1833,14 +1871,15 @@ fn render_permissions_tab<S: GuiHost>(
     } else {
         status_pill(
             theme,
-            match lang {
-                Language::En => {
-                    format!("{missing_req} required missing ({granted}/{applicable} granted)")
-                }
-                Language::Vi => {
-                    format!("Thiếu {missing_req} quyền bắt buộc ({granted}/{applicable} đã cấp)")
-                }
-            },
+            tr_fmt(
+                lang,
+                "gui.settings.required_missing_granted",
+                &[
+                    ("missing_req", &missing_req.to_string()),
+                    ("granted", &granted.to_string()),
+                    ("applicable", &applicable.to_string()),
+                ],
+            ),
             k.c.warning.fg,
             k.c.warning.bg,
             k.c.warning.border,
@@ -1858,10 +1897,11 @@ fn render_permissions_tab<S: GuiHost>(
         .child(neutral_badge(theme, format_os(&state.profile.os)));
     if let Some(checked) = &snap.checked_at_label {
         summary_row = summary_row.child(
-            text(match lang {
-                Language::En => format!("Checked {checked}"),
-                Language::Vi => format!("Kiểm tra lúc {checked}"),
-            })
+            text(tr_fmt(
+                lang,
+                "gui.settings.checked",
+                &[("checked", checked)],
+            ))
             .font(k.ty.small)
             .color(k.c.text_faint),
         );
@@ -1910,35 +1950,19 @@ fn render_permissions_tab<S: GuiHost>(
 
     if is_macos && !all_req_ok {
         overview_body = overview_body.child(
-            text(match lang {
-                Language::En => "Tip: Clicking Grant All prompts Desktop/Documents/Downloads dialogs natively and opens System Settings for Full Disk Access & App Management.",
-                Language::Vi => "Mẹo: Nhấn Xin tất cả sẽ bật hộp thoại cấp quyền thư mục trực tiếp và mở Cài đặt hệ thống cho Truy cập toàn bộ ổ đĩa & Quản lý ứng dụng.",
-            })
-            .font(k.ty.small)
-            .color(k.c.text_muted)
-            .wrap()
-            .w_full(),
+            text(tr(lang, "gui.settings.tip_clicking_grant_all_prompts"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
         );
     }
 
     let overview_card = bento_card(
         theme,
         "settings-permissions-overview",
-        match lang {
-            Language::En => "System & macOS Permissions",
-            Language::Vi => "Quyền truy cập Hệ thống & macOS",
-        },
-        Some(
-            match lang {
-                Language::En => {
-                    "See every permission Broomie needs, request all missing permissions at once, or grant each item individually."
-                }
-                Language::Vi => {
-                    "Xem toàn bộ quyền Broomie cần dùng, xin tất cả quyền còn thiếu trong một lần hoặc cấp riêng từng mục."
-                }
-            }
-            .to_string(),
-        ),
+        tr(lang, "gui.settings.system_macos_permissions"),
+        Some(tr(lang, "gui.settings.see_every_permission_broomie_needs").to_string()),
         Some(if all_req_ok {
             k.c.success.fg
         } else {
@@ -1946,17 +1970,14 @@ fn render_permissions_tab<S: GuiHost>(
         }),
         Some(&glyphs::LOCK),
         vec![
-            Button::new(match lang {
-                Language::En => "Setup Wizard",
-                Language::Vi => "Hướng dẫn thiết lập",
-            })
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::OpenOnboarding);
-            })
-            .build(k)
-            .key("settings-permissions-onboarding-btn"),
+            Button::new(tr(lang, "gui.settings.setup_wizard"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::OpenOnboarding);
+                })
+                .build(k)
+                .key("settings-permissions-onboarding-btn"),
             Button::new(tr(lang, "jobs.refresh"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
@@ -1996,20 +2017,14 @@ fn render_permissions_tab<S: GuiHost>(
     let required_group = grouped_section(
         theme,
         "settings-permissions-required",
-        match lang {
-            Language::En => "Required Permissions",
-            Language::Vi => "Quyền bắt buộc",
-        },
+        tr(lang, "gui.settings.required_permissions"),
         required_rows,
     );
 
     let optional_group = grouped_section(
         theme,
         "settings-permissions-optional",
-        match lang {
-            Language::En => "Recommended & Optional Capabilities",
-            Language::Vi => "Quyền khuyến nghị & Tùy chọn",
-        },
+        tr(lang, "gui.settings.recommended_optional_capabilities"),
         optional_rows,
     );
 
@@ -2323,39 +2338,46 @@ fn render_updates_about_tab<S: GuiHost>(
             .w_full()
             .min_w(0.0)
             .gap(6.0)
-            .child(kv_row(theme, "OS", format_os(&state.profile.os), false))
-            .child(kv_row(theme, "Architecture", &state.profile.arch, true))
             .child(kv_row(
                 theme,
-                "Privilege",
-                format_privilege_level(state.profile.privilege),
+                tr(lang, "settings.env.os"),
+                format_os(&state.profile.os),
                 false,
             ))
             .child(kv_row(
                 theme,
-                "Runtime",
+                tr(lang, "settings.env.arch"),
+                &state.profile.arch,
+                true,
+            ))
+            .child(kv_row(
+                theme,
+                tr(lang, "settings.env.privilege"),
+                format_privilege_level_localized(lang, state.profile.privilege),
+                false,
+            ))
+            .child(kv_row(
+                theme,
+                tr(lang, "settings.env.runtime"),
                 format_runtime_mode_badge(&state.runtime_info.mode),
                 false,
             ))
             .child(kv_row(
                 theme,
-                "Default Deletion",
-                format_deletion_mode(state.deletion_mode),
+                tr(lang, "settings.env.default_deletion"),
+                format_deletion_mode_localized(lang, state.deletion_mode),
                 false,
             ))
             .child(kv_row(
                 theme,
-                "Default Profile",
+                tr(lang, "settings.env.default_profile"),
                 format_scan_profile(state.config.default_profile),
                 false,
             )),
     );
 
     let k = &theme.kit;
-    let about_tagline = match lang {
-        Language::En => "Cross-platform developer & system utility suite",
-        Language::Vi => "Bộ công cụ hệ thống & developer đa nền tảng",
-    };
+    let about_tagline = tr(lang, "gui.settings.cross_platform_developer_system_util");
     let about_brand_hero = row()
         .key("settings-about-brand")
         .w_full()
@@ -2444,6 +2466,526 @@ fn render_updates_about_tab<S: GuiHost>(
         .child(update_el)
         .child(env_card)
         .child(about_card)
+}
+
+fn render_system_helper_tab<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+
+    let (installed, running, service_name, endpoint, ebpf_mode, binary_path, caps) =
+        if let Some(st) = &state.helper_status {
+            (
+                st.installed,
+                st.running,
+                st.service_name.as_str(),
+                st.socket_endpoint.as_str(),
+                st.ebpf_mode.as_str(),
+                st.binary_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "—".to_string()),
+                st.capabilities.as_ref(),
+            )
+        } else {
+            (
+                false,
+                false,
+                "broomie-helper",
+                "—",
+                "user_space_fallback",
+                "—".to_string(),
+                None,
+            )
+        };
+
+    let install_pill = status_pill(
+        theme,
+        tr(
+            lang,
+            if installed {
+                "helper.status_installed"
+            } else {
+                "helper.status_not_installed"
+            },
+        ),
+        if installed {
+            k.c.success.fg
+        } else {
+            k.c.text_muted
+        },
+        if installed {
+            k.c.success.bg
+        } else {
+            k.c.layer_02
+        },
+        if installed {
+            k.c.success.border
+        } else {
+            k.c.border_muted
+        },
+    );
+
+    let running_pill = status_pill(
+        theme,
+        tr(
+            lang,
+            if state.helper_status.is_none() {
+                "helper.status_unavailable"
+            } else if running {
+                "helper.status_running"
+            } else {
+                "helper.status_stopped"
+            },
+        ),
+        if running {
+            k.c.success.fg
+        } else {
+            k.c.warning.fg
+        },
+        if running {
+            k.c.success.bg
+        } else {
+            k.c.warning.bg
+        },
+        if running {
+            k.c.success.border
+        } else {
+            k.c.warning.border
+        },
+    );
+
+    let refresh_btn = Button::new(tr(lang, "helper.refresh_btn"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::RefreshHelperStatus);
+        })
+        .build(k)
+        .key("settings-helper-refresh-btn");
+
+    let dry_run_btn = Button::new(tr(lang, "helper.dry_run_btn"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::DryRunInstallHelperService);
+        })
+        .build(k)
+        .key("settings-helper-dryrun-btn");
+
+    let install_btn = Button::new(tr(lang, "helper.install_btn"))
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Small)
+        .disabled(installed)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::RequestInstallHelperService);
+        })
+        .build(k)
+        .key("settings-helper-install-btn");
+
+    let uninstall_btn = Button::new(tr(lang, "helper.uninstall_btn"))
+        .variant(ButtonVariant::Danger)
+        .control_size(ControlSize::Small)
+        .disabled(!installed)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::RequestUninstallHelperService);
+        })
+        .build(k)
+        .key("settings-helper-uninstall-btn");
+
+    let helper_card = bento_card(
+        theme,
+        "settings-system-helper-card",
+        tr(lang, "helper.title"),
+        Some(tr(lang, "helper.opt_in_desc").to_string()),
+        Some(k.c.info.fg),
+        Some(&glyphs::LOCK),
+        vec![install_pill, running_pill],
+        col()
+            .w_full()
+            .min_w(0.0)
+            .gap(10.0)
+            .child(setting_row(
+                theme,
+                "settings-helper-opt-in-row",
+                tr(lang, "helper.opt_in_label"),
+                Some(tr(lang, "helper.opt_in_desc").to_string()),
+                Switch::new(state.config.helper_opt_in_enabled)
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleHelperOptIn);
+                    })
+                    .build(k)
+                    .label(tr(lang, "helper.opt_in_label"))
+                    .key("settings-helper-opt-in-switch"),
+            ))
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .flex_wrap()
+                    .child(refresh_btn)
+                    .child(dry_run_btn)
+                    .child(install_btn)
+                    .child(uninstall_btn),
+            )
+            .child(kv_row(
+                theme,
+                tr(lang, "helper.status_label"),
+                service_name,
+                true,
+            ))
+            .child(kv_row(
+                theme,
+                tr(lang, "settings.daemon_socket"),
+                endpoint,
+                true,
+            ))
+            .child(kv_row(
+                theme,
+                tr(lang, "update.binary_label"),
+                binary_path,
+                true,
+            ))
+            .child(kv_row(
+                theme,
+                &format!("eBPF {}", tr(lang, "gui.modal.confirm_mode")),
+                ebpf_mode,
+                true,
+            ))
+            .child(
+                text(tr(lang, "helper.ebpf_fallback_note"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full(),
+            ),
+    );
+
+    let mut caps_row = row().w_full().min_w(0.0).gap(6.0).flex_wrap();
+    for (label_key, supported) in [
+        (
+            "helper.cap_ebpf",
+            caps.is_some() && ebpf_mode.starts_with("CoreEbpfActive"),
+        ),
+        (
+            "helper.cap_locks",
+            caps.is_some_and(|c| c.lock_inspection_supported),
+        ),
+        (
+            "helper.cap_priority",
+            caps.is_some_and(|c| c.priority_adjust_supported),
+        ),
+        (
+            "helper.cap_sensors",
+            caps.is_some_and(|c| c.sensor_read_supported),
+        ),
+    ] {
+        caps_row = caps_row.child(status_pill(
+            theme,
+            tr(lang, label_key),
+            if supported {
+                k.c.success.fg
+            } else {
+                k.c.text_muted
+            },
+            if supported {
+                k.c.success.bg
+            } else {
+                k.c.layer_02
+            },
+            if supported {
+                k.c.success.border
+            } else {
+                k.c.border_muted
+            },
+        ));
+    }
+
+    let caps_card = bento_card(
+        theme,
+        "settings-helper-capabilities-card",
+        tr(lang, "helper.capabilities_title"),
+        Some(tr(lang, "helper.peer_auth_desc").to_string()),
+        Some(k.c.success.fg),
+        None,
+        vec![],
+        col()
+            .w_full()
+            .min_w(0.0)
+            .gap(10.0)
+            .child(kv_row(
+                theme,
+                tr(lang, "helper.peer_auth_label"),
+                tr(lang, "helper.peer_auth_desc"),
+                false,
+            ))
+            .child(caps_row)
+            .child(callout_banner(
+                theme,
+                "settings-helper-guarantee-banner",
+                tr(lang, "helper.capabilities_title"),
+                tr(lang, "helper.zero_destructive_guarantee"),
+                k.c.success.fg,
+                k.c.success.bg,
+                k.c.success.border,
+                vec![],
+            )),
+    );
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(16.0)
+        .child(helper_card)
+        .child(caps_card)
+}
+
+fn render_datasets_tab<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+
+    let refresh_btn = Button::new(tr(lang, "datasets.refresh_btn"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::RefreshDatasetStatuses);
+        })
+        .build(k)
+        .key("settings-datasets-refresh-btn");
+
+    let kinds = [
+        (DatasetPackKind::GeoIpCountryMmdb, "GeoIP Country (.mmdb)"),
+        (DatasetPackKind::GeoIpAsnMmdb, "GeoIP ASN (.mmdb)"),
+        (DatasetPackKind::Winapp2Ini, "Winapp2.ini"),
+        (
+            DatasetPackKind::NsrlBloomFilter,
+            "NSRL Bloom Filter (nsrl_bloom.bin)",
+        ),
+    ];
+    let kind_labels: Vec<&str> = kinds.iter().map(|(_, lbl)| *lbl).collect();
+    let kind_idx = kinds
+        .iter()
+        .position(|(kd, _)| *kd == state.dataset_selected_kind);
+
+    let embedded_packs: [(&str, Option<&str>, &[DatasetPackKind]); 7] = [
+        ("datasets.pack_services_ports", Some("6,000+"), &[]),
+        ("datasets.pack_app_blueprints", Some("300+"), &[]),
+        ("datasets.pack_explainer_db", None, &[]),
+        ("datasets.pack_pup_signatures", None, &[]),
+        (
+            "datasets.pack_winapp2",
+            None,
+            &[DatasetPackKind::Winapp2Ini],
+        ),
+        (
+            "datasets.pack_geoip_mmdb",
+            None,
+            &[
+                DatasetPackKind::GeoIpCountryMmdb,
+                DatasetPackKind::GeoIpAsnMmdb,
+            ],
+        ),
+        (
+            "datasets.nsrl_pack_name",
+            None,
+            &[DatasetPackKind::NsrlBloomFilter],
+        ),
+    ];
+
+    let mut body = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .child(
+            text(tr(lang, "datasets.subtitle"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        )
+        .child(callout_banner(
+            theme,
+            "settings-datasets-zero-network",
+            tr(lang, "datasets.title"),
+            tr(lang, "datasets.zero_startup_network_note"),
+            k.c.success.fg,
+            k.c.success.bg,
+            k.c.success.border,
+            Vec::new(),
+        ));
+
+    for (idx, (key, count_badge, opt_in_kinds)) in embedded_packs.iter().enumerate() {
+        let mut pack_row = row()
+            .key(format!("dataset-embedded-{idx}"))
+            .w_full()
+            .padding(6.0)
+            .gap(8.0)
+            .center_y()
+            .radius(k.radius.xs)
+            .fill(k.c.layer_02)
+            .child(
+                text(tr(lang, key))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_base),
+            )
+            .child(spacer());
+        if opt_in_kinds.is_empty() {
+            pack_row = pack_row.child(neutral_badge(theme, tr(lang, "datasets.status_embedded")));
+            if let Some(count) = count_badge {
+                pack_row = pack_row.child(neutral_badge(theme, *count));
+            }
+        } else {
+            let installed = state
+                .dataset_statuses
+                .iter()
+                .any(|ds| ds.installed && opt_in_kinds.contains(&ds.kind));
+            let status_key = if installed {
+                "datasets.status_installed"
+            } else {
+                "datasets.status_not_installed"
+            };
+            pack_row = pack_row
+                .child(neutral_badge(theme, tr(lang, status_key)))
+                .child(neutral_badge(theme, tr(lang, "datasets.badge_opt_in")));
+        }
+        body = body.child(pack_row);
+    }
+
+    for (idx, ds) in state.dataset_statuses.iter().enumerate() {
+        let st_key = if ds.installed {
+            "datasets.status_installed"
+        } else {
+            "datasets.status_not_installed"
+        };
+        let mut r = row()
+            .key(format!("dataset-status-{idx}"))
+            .w_full()
+            .padding(6.0)
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .radius(k.radius.xs)
+            .fill(k.c.layer_02)
+            .child(text(&ds.name).font(k.ty.small_medium).color(k.c.text_base))
+            .child(neutral_badge(theme, tr(lang, st_key)));
+        if let Some(sha) = &ds.sha256 {
+            r = r.child(neutral_badge(
+                theme,
+                format!(
+                    "{}: {}",
+                    tr(lang, "datasets.verified_badge"),
+                    sha.chars().take(12).collect::<String>()
+                ),
+            ));
+        }
+        body = body.child(r);
+    }
+
+    body = body
+        .child(
+            SegmentedControl::new(&kind_labels, kind_idx)
+                .fit()
+                .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
+                    if let Some(&(kd, _)) = kinds.get(idx) {
+                        dispatch(s, tx, GuiAction::SetDatasetSelectedKind(kd));
+                    }
+                })
+                .build(k)
+                .key("settings-datasets-kind-select"),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    el().w(220.0).child(
+                        TextInput::new(&state.v13_edits.dataset_local_path)
+                            .placeholder(tr(lang, "datasets.local_path_label"))
+                            .width(None)
+                            .on_edit(|s: &mut S| &mut s.gui_mut().v13_edits.dataset_local_path)
+                            .on_change(move |s: &mut S, tx: &mut Tx| {
+                                let v = s.gui().v13_edits.dataset_local_path.text.clone();
+                                dispatch(s, tx, GuiAction::SetDatasetLocalPathDraft(v));
+                            })
+                            .build(k)
+                            .key("settings-datasets-local-input"),
+                    ),
+                )
+                .child(
+                    Button::new(tr(lang, "picker.choose_file"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::PickFile(FilePickTarget::DatasetLocalPackFile),
+                            );
+                        })
+                        .build(k)
+                        .key("settings-datasets-pick-file"),
+                )
+                .child(
+                    el().w(220.0).child(
+                        TextInput::new(&state.v13_edits.dataset_url)
+                            .placeholder(tr(lang, "datasets.download_url_label"))
+                            .width(None)
+                            .on_edit(|s: &mut S| &mut s.gui_mut().v13_edits.dataset_url)
+                            .on_change(move |s: &mut S, tx: &mut Tx| {
+                                let v = s.gui().v13_edits.dataset_url.text.clone();
+                                dispatch(s, tx, GuiAction::SetDatasetUrlDraft(v));
+                            })
+                            .build(k)
+                            .key("settings-datasets-url-input"),
+                    ),
+                )
+                .child(
+                    el().w(180.0).child(
+                        TextInput::new(&state.v13_edits.dataset_sha256)
+                            .placeholder(tr(lang, "datasets.sha256_pin_label"))
+                            .width(None)
+                            .on_edit(|s: &mut S| &mut s.gui_mut().v13_edits.dataset_sha256)
+                            .on_change(move |s: &mut S, tx: &mut Tx| {
+                                let v = s.gui().v13_edits.dataset_sha256.text.clone();
+                                dispatch(s, tx, GuiAction::SetDatasetSha256Draft(v));
+                            })
+                            .build(k)
+                            .key("settings-datasets-sha256-input"),
+                    ),
+                )
+                .child(
+                    Button::new(tr(lang, "datasets.install_btn"))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::InstallSelectedDatasetPack);
+                        })
+                        .build(k)
+                        .key("settings-datasets-install-btn"),
+                ),
+        );
+
+    let datasets_card = bento_card(
+        theme,
+        "settings-datasets-card",
+        tr(lang, "datasets.title"),
+        None,
+        Some(k.c.info.fg),
+        None,
+        vec![refresh_btn],
+        body,
+    );
+
+    col().w_full().min_w(0.0).gap(16.0).child(datasets_card)
 }
 
 #[cfg(test)]
