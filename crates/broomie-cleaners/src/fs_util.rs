@@ -1755,7 +1755,12 @@ impl ProtectedScanContext {
             if !segs.is_empty() && !ephemeral_root_segments.contains(&segs) {
                 ephemeral_root_segments.push(segs);
             }
-            if let Ok(canon) = std::fs::canonicalize(root) {
+            if root.is_absolute()
+                && !root
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                let canon = canonicalize_with_existing_prefix(root);
                 if !expanded_ephemeral_cache_roots.contains(&canon) {
                     expanded_ephemeral_cache_roots.push(canon.clone());
                 }

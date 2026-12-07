@@ -266,10 +266,11 @@ impl SafetyGuard {
             if !ephemeral_cache_roots.contains(&root) {
                 ephemeral_cache_roots.push(root.clone());
             }
-            if let Ok(canon) = std::fs::canonicalize(&root)
-                && !ephemeral_cache_roots.contains(&canon)
-            {
-                ephemeral_cache_roots.push(canon);
+            if root.is_absolute() && !root.components().any(|c| matches!(c, Component::ParentDir)) {
+                let canon = canonicalize_with_existing_prefix(&root);
+                if !ephemeral_cache_roots.contains(&canon) {
+                    ephemeral_cache_roots.push(canon);
+                }
             }
         }
         let mut ephemeral_root_segments = Vec::new();
