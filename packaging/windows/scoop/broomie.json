@@ -6,7 +6,7 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/era-oss/broomie/releases/download/v1.0.0/broomie-cli-x86_64-pc-windows-msvc.zip",
-      "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+      "hash": "ff39237a56c0f54977ebd64620c0953b70856b5008eb8b216b7eddf02505d21d"
     }
   },
   "bin": [
