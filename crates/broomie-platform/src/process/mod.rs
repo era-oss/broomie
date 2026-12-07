@@ -1657,4 +1657,15 @@ mod tests {
         );
         assert_eq!(linux::parse_dbus_connection_unix_pid("(uint32 0,)\n"), None);
     }
+
+    #[test]
+    fn live_process_name_matches_handles_case_and_comm_truncation() {
+        assert!(live_process_name_matches(
+            "background-indexer",
+            "background-inde"
+        ));
+        assert!(live_process_name_matches("CoreAudioD", "coreaudiod"));
+        assert!(!live_process_name_matches("background-indexer", "launchd"));
+        assert!(!live_process_name_matches("worker", ""));
+    }
 }
