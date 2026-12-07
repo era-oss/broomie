@@ -545,7 +545,7 @@ async fn safety_guard_collector_basket_hard_floor_blocks_even_when_markers_confi
     let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
     let cancel = CancellationToken::new();
 
-    let mut hard_floor_paths = vec![
+    let hard_floor_paths = vec![
         PathBuf::from("/"),
         PathBuf::from("/etc"),
         paths.home.clone(),
@@ -554,9 +554,9 @@ async fn safety_guard_collector_basket_hard_floor_blocks_even_when_markers_confi
         gnupg_folder.clone(),
         archived_repo.join(".git"),
         archived_repo.join(".env"),
+        #[cfg(unix)]
+        escape_dir.clone(),
     ];
-    #[cfg(unix)]
-    hard_floor_paths.push(escape_dir.clone());
 
     let basket_items: Vec<BasketItem> = hard_floor_paths
         .iter()

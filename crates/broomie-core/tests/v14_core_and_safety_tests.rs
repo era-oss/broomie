@@ -1315,11 +1315,10 @@ async fn ddrescue_create_image_wires_config_thermal_threshold_and_live_probe()
     let src_path = tmp.path().join("src_disk.img");
     std::fs::write(&src_path, &src_bytes)?;
     // 1. Live `CreateDdrescueImage` via `create_ddrescue_image_with_thermal` keeps 0 source writes.
-    let mut dest_td_opt: Option<tempfile::TempDir> = None;
     #[cfg(unix)]
-    {
+    let dest_td_opt: Option<tempfile::TempDir> = {
         use std::os::unix::fs::MetadataExt;
-        if let Ok(src_meta) = std::fs::metadata(&src_path) {
+        std::fs::metadata(&src_path).ok().and_then(|src_meta| {
             let mut candidates = vec![
                 PathBuf::from("/var/tmp"),
                 PathBuf::from("/tmp"),
@@ -1328,7 +1327,7 @@ async fn ddrescue_create_image_wires_config_thermal_threshold_and_live_probe()
             if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
                 candidates.insert(0, PathBuf::from(runtime_dir));
             }
-            dest_td_opt = candidates.into_iter().find_map(|p| {
+            candidates.into_iter().find_map(|p| {
                 let meta = std::fs::metadata(&p).ok()?;
                 if meta.dev() == src_meta.dev()
                     || matches!(
@@ -1346,9 +1345,11 @@ async fn ddrescue_create_image_wires_config_thermal_threshold_and_live_probe()
                 std::fs::write(&probe, b"ok").ok()?;
                 std::fs::remove_file(&probe).ok()?;
                 Some(td)
-            });
-        }
-    }
+            })
+        })
+    };
+    #[cfg(not(unix))]
+    let dest_td_opt: Option<tempfile::TempDir> = None;
     let out_dir = dest_td_opt
         .as_ref()
         .map_or_else(|| tmp.path().to_path_buf(), |td| td.path().to_path_buf());
