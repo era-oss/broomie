@@ -515,9 +515,16 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn synthetic_pid_1_with_mismatched_identity_is_not_treated_as_live_os_realtime() {
         let mismatch = mk_proc(1, "synthetic-not-init-or-launchd", 90.0);
         assert!(!is_live_os_realtime(&mismatch));
+    }
+
+    #[test]
+    fn probalance_high_synthetic_pid_never_collides_with_live_os_realtime() {
+        let synthetic = mk_proc(400_400, "background-indexer", 90.0);
+        assert!(!is_live_os_realtime(&synthetic));
     }
 }

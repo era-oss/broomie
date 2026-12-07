@@ -462,6 +462,26 @@ mod native {
                 return false;
             }
         }
+
+        let max_path = usize::try_from(libc::PROC_PIDPATHINFO_MAXSIZE).unwrap_or(4096);
+        let mut path_buf = vec![0u8; max_path];
+        let path_len = u32::try_from(path_buf.len()).unwrap_or(4096);
+        // SAFETY: `path_buf` is writable for `path_len` bytes.
+        let path_ret =
+            unsafe { libc::proc_pidpath(raw_pid, path_buf.as_mut_ptr().cast(), path_len) };
+        if path_ret > 0
+            && let Ok(len) = usize::try_from(path_ret)
+            && let Some(slice) = path_buf.get(..len)
+        {
+            let exe_path = String::from_utf8_lossy(slice);
+            if let Some(file_name) = std::path::Path::new(exe_path.as_ref())
+                .file_name()
+                .and_then(|s| s.to_str())
+                && !crate::process::live_process_name_matches(&proc_info.name, file_name)
+            {
+                return false;
+            }
+        }
         true
     }
 
