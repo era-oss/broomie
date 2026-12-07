@@ -14,7 +14,7 @@ use crate::fs_util::{
     emit_progress, expand_glob_path_with_cancel_and_cache, has_glob_meta, is_excluded,
     is_protected_cleaner_target, is_symlink_or_reparse_point, list_processes_blocking_safe,
     make_item_id, matching_process_pids, measure_dir_if_safe_for_clean, run_blocking_scan,
-    shared_protected_scan_context,
+    run_walk_with_serial_fallback, shared_protected_scan_context,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
@@ -693,22 +693,33 @@ fn dir_has_excluded_descendant(
     excludes: &[String],
     cancel: &CancellationToken,
 ) -> Result<bool, CleanerError> {
-    for entry_res in crate::fs_util::adaptive_walk_dir(dir) {
-        if cancel.is_cancelled() {
-            return Err(CleanerError::Cancelled);
+    run_walk_with_serial_fallback(dir, |walker| {
+        for entry_res in walker {
+            if cancel.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
+            let entry = match entry_res {
+                Ok(entry) => entry,
+                Err(err) => {
+                    if err.is_busy() {
+                        return Err(CleanerError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            err.to_string(),
+                        )));
+                    }
+                    // Fail closed: if any child cannot be traversed, do not emit the parent directory blindly.
+                    return Ok(true);
+                }
+            };
+            if entry.depth() == 0 {
+                continue;
+            }
+            if is_excluded(&entry.path(), excludes) {
+                return Ok(true);
+            }
         }
-        let Ok(entry) = entry_res else {
-            // Fail closed: if any child cannot be traversed, do not emit the parent directory blindly.
-            return Ok(true);
-        };
-        if entry.depth() == 0 {
-            continue;
-        }
-        if is_excluded(&entry.path(), excludes) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+        Ok(false)
+    })
 }
 
 fn expand_dir_honoring_excludes(

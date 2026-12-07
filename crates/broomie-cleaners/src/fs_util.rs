@@ -51,6 +51,28 @@ pub(crate) fn adaptive_walk_dir(path: &Path) -> WalkDir {
         .skip_hidden(false)
 }
 
+/// Runs a `jwalk` traversal using [`adaptive_walk_dir`] and automatically retries once with
+/// [`serial_walk_dir`] if Rayon's thread pool reports a `TimedOut` (`is_busy()`) abort.
+pub(crate) fn run_walk_with_serial_fallback<T, F>(
+    path: &Path,
+    mut run: F,
+) -> Result<T, CleanerError>
+where
+    F: FnMut(WalkDir) -> Result<T, CleanerError>,
+{
+    match run(adaptive_walk_dir(path)) {
+        Err(CleanerError::Io(ref err)) if err.kind() == std::io::ErrorKind::TimedOut => {
+            tracing::debug!(
+                path = %path.display(),
+                error = %err,
+                "jwalk busy timeout on Rayon pool; retrying serially"
+            );
+            run(serial_walk_dir(path))
+        }
+        other => other,
+    }
+}
+
 /// Returns `true` if `meta` represents a symlink or (on Windows) a reparse point such as
 /// an NTFS directory junction or volume mount point.
 #[allow(clippy::needless_bool)]
@@ -161,59 +183,70 @@ where
         return Ok((len, 1));
     }
 
-    let mut total_bytes: u64 = 0;
-    let mut file_count: u64 = 0;
-    let mut batch_files: u64 = 0;
-    let mut batch_bytes: u64 = 0;
+    let mut reported_files: u64 = 0;
+    let mut reported_bytes: u64 = 0;
 
-    for entry_res in adaptive_walk_dir(path) {
-        if cancel.is_cancelled() {
-            return Err(CleanerError::Cancelled);
-        }
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(err) => {
-                if err.is_busy() {
-                    tracing::warn!(
+    run_walk_with_serial_fallback(path, |walker| {
+        let mut total_bytes: u64 = 0;
+        let mut file_count: u64 = 0;
+        let mut batch_files: u64 = 0;
+
+        for entry_res in walker {
+            if cancel.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(err) => {
+                    if err.is_busy() {
+                        tracing::warn!(
+                            path = %path.display(),
+                            error = %err,
+                            "jwalk busy timeout during directory measurement"
+                        );
+                        return Err(CleanerError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            err.to_string(),
+                        )));
+                    }
+                    tracing::debug!(
                         path = %path.display(),
                         error = %err,
-                        "jwalk busy timeout during directory measurement"
+                        "skipping unreadable entry during measure_path"
                     );
-                    return Err(CleanerError::Io(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        err.to_string(),
-                    )));
+                    continue;
                 }
-                tracing::debug!(
-                    path = %path.display(),
-                    error = %err,
-                    "skipping unreadable entry during measure_path"
-                );
-                continue;
-            }
-        };
-        let ft = entry.file_type();
-        if ft.is_file() || ft.is_symlink() {
-            file_count += 1;
-            batch_files += 1;
-            if let Ok(m) = entry.metadata() {
-                let len = m.len();
-                total_bytes = total_bytes.saturating_add(len);
-                batch_bytes = batch_bytes.saturating_add(len);
-            }
-            if batch_files >= PROGRESS_BATCH_FILES {
-                on_chunk(batch_files, batch_bytes);
-                batch_files = 0;
-                batch_bytes = 0;
+            };
+            let ft = entry.file_type();
+            if ft.is_file() || ft.is_symlink() {
+                file_count += 1;
+                batch_files += 1;
+                if let Ok(m) = entry.metadata() {
+                    total_bytes = total_bytes.saturating_add(m.len());
+                }
+                if batch_files >= PROGRESS_BATCH_FILES {
+                    let df = file_count.saturating_sub(reported_files);
+                    let db = total_bytes.saturating_sub(reported_bytes);
+                    if df > 0 || db > 0 {
+                        on_chunk(df, db);
+                        reported_files = reported_files.max(file_count);
+                        reported_bytes = reported_bytes.max(total_bytes);
+                    }
+                    batch_files = 0;
+                }
             }
         }
-    }
 
-    if batch_files > 0 || batch_bytes > 0 {
-        on_chunk(batch_files, batch_bytes);
-    }
+        let df = file_count.saturating_sub(reported_files);
+        let db = total_bytes.saturating_sub(reported_bytes);
+        if df > 0 || db > 0 {
+            on_chunk(df, db);
+            reported_files = reported_files.max(file_count);
+            reported_bytes = reported_bytes.max(total_bytes);
+        }
 
-    Ok((total_bytes, file_count))
+        Ok((total_bytes, file_count))
+    })
 }
 
 /// Hardlink-aware size measurement summary: `(apparent_bytes, dedup_bytes, unique_file_count)`.
@@ -247,61 +280,64 @@ pub(crate) fn measure_path_hardlink_stats(
         });
     }
 
-    let mut stats = HardlinkPathStats::default();
-    #[cfg(unix)]
-    let mut seen_inodes: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
+    run_walk_with_serial_fallback(path, |walker| {
+        let mut stats = HardlinkPathStats::default();
+        #[cfg(unix)]
+        let mut seen_inodes: std::collections::HashSet<(u64, u64)> =
+            std::collections::HashSet::new();
 
-    for entry_res in adaptive_walk_dir(path) {
-        if cancel.is_cancelled() {
-            return Err(CleanerError::Cancelled);
-        }
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(err) => {
-                if err.is_busy() {
-                    tracing::warn!(
+        for entry_res in walker {
+            if cancel.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(err) => {
+                    if err.is_busy() {
+                        tracing::warn!(
+                            path = %path.display(),
+                            error = %err,
+                            "jwalk busy timeout during hardlink-aware directory measurement"
+                        );
+                        return Err(CleanerError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            err.to_string(),
+                        )));
+                    }
+                    tracing::debug!(
                         path = %path.display(),
                         error = %err,
-                        "jwalk busy timeout during hardlink-aware directory measurement"
+                        "skipping unreadable entry during measure_path_dedup_inodes"
                     );
-                    return Err(CleanerError::Io(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        err.to_string(),
-                    )));
-                }
-                tracing::debug!(
-                    path = %path.display(),
-                    error = %err,
-                    "skipping unreadable entry during measure_path_dedup_inodes"
-                );
-                continue;
-            }
-        };
-        let ft = entry.file_type();
-        if ft.is_symlink() {
-            continue;
-        }
-        if ft.is_file() {
-            let Ok(m) = entry.metadata() else {
-                continue;
-            };
-            let len = m.len();
-            stats.apparent_bytes = stats.apparent_bytes.saturating_add(len);
-
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if m.nlink() > 1 && !seen_inodes.insert((m.dev(), m.ino())) {
                     continue;
                 }
+            };
+            let ft = entry.file_type();
+            if ft.is_symlink() {
+                continue;
             }
+            if ft.is_file() {
+                let Ok(m) = entry.metadata() else {
+                    continue;
+                };
+                let len = m.len();
+                stats.apparent_bytes = stats.apparent_bytes.saturating_add(len);
 
-            stats.file_count += 1;
-            stats.dedup_bytes = stats.dedup_bytes.saturating_add(len);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if m.nlink() > 1 && !seen_inodes.insert((m.dev(), m.ino())) {
+                        continue;
+                    }
+                }
+
+                stats.file_count += 1;
+                stats.dedup_bytes = stats.dedup_bytes.saturating_add(len);
+            }
         }
-    }
 
-    Ok(stats)
+        Ok(stats)
+    })
 }
 
 /// Measures `(deduplicated_bytes, unique_file_count)` for `path`, deduplicating Unix hardlinks
@@ -533,50 +569,54 @@ fn expand_recursive_glob(
     let stripped_text = strip_windows_verbatim_prefix(&raw_text);
     let normalized = stripped_text.replace('\\', "/");
     let matcher = Glob::new(&normalized)?.compile_matcher();
-    let mut results = BTreeSet::new();
+    let results = run_walk_with_serial_fallback(&prefix, |walker| {
+        let mut results = BTreeSet::new();
 
-    for entry_res in adaptive_walk_dir(&prefix) {
-        if cancel.is_cancelled() {
-            return Err(CleanerError::Cancelled);
-        }
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(err) => {
-                if err.is_busy() {
-                    tracing::warn!(
+        for entry_res in walker {
+            if cancel.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(err) => {
+                    if err.is_busy() {
+                        tracing::warn!(
+                            path = %prefix.display(),
+                            error = %err,
+                            "jwalk busy timeout during recursive glob expansion"
+                        );
+                        return Err(CleanerError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            err.to_string(),
+                        )));
+                    }
+                    tracing::debug!(
                         path = %prefix.display(),
                         error = %err,
-                        "jwalk busy timeout during recursive glob expansion"
+                        "skipping unreadable entry during recursive glob expansion"
                     );
-                    return Err(CleanerError::Io(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        err.to_string(),
-                    )));
+                    continue;
                 }
-                tracing::debug!(
-                    path = %prefix.display(),
-                    error = %err,
-                    "skipping unreadable entry during recursive glob expansion"
-                );
+            };
+            if entry.file_type().is_symlink() {
                 continue;
             }
-        };
-        if entry.file_type().is_symlink() {
-            continue;
+            let p = entry.path();
+            if entry
+                .metadata()
+                .is_ok_and(|m| is_symlink_or_reparse_point(&m))
+            {
+                continue;
+            }
+            let p_lossy = p.to_string_lossy();
+            let p_norm = strip_windows_verbatim_prefix(&p_lossy).replace('\\', "/");
+            if matcher.is_match(p_norm.as_str()) {
+                results.insert(p);
+            }
         }
-        let p = entry.path();
-        if entry
-            .metadata()
-            .is_ok_and(|m| is_symlink_or_reparse_point(&m))
-        {
-            continue;
-        }
-        let p_lossy = p.to_string_lossy();
-        let p_norm = strip_windows_verbatim_prefix(&p_lossy).replace('\\', "/");
-        if matcher.is_match(p_norm.as_str()) {
-            results.insert(p);
-        }
-    }
+
+        Ok(results)
+    })?;
 
     Ok(results.into_iter().collect())
 }
@@ -2209,149 +2249,160 @@ where
     let allow_root_git = ctx.is_ephemeral_git_cache_root(path);
     let allow_root_env = ctx.is_ephemeral_env_build_cache_root(path);
 
-    let mut total_bytes: u64 = 0;
-    let mut file_count: u64 = 0;
-    let mut batch_files: u64 = 0;
-    let mut batch_bytes: u64 = 0;
+    let mut reported_files: u64 = 0;
+    let mut reported_bytes: u64 = 0;
 
-    for entry_res in adaptive_walk_dir(path) {
-        if cancel.is_cancelled() {
-            return Err(CleanerError::Cancelled);
-        }
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(err) => {
-                if err.is_busy() {
-                    tracing::warn!(
+    run_walk_with_serial_fallback(path, |walker| {
+        let mut total_bytes: u64 = 0;
+        let mut file_count: u64 = 0;
+        let mut batch_files: u64 = 0;
+
+        for entry_res in walker {
+            if cancel.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(err) => {
+                    if err.is_busy() {
+                        tracing::warn!(
+                            path = %path.display(),
+                            error = %err,
+                            "jwalk busy timeout during safe directory measurement"
+                        );
+                        return Err(CleanerError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            err.to_string(),
+                        )));
+                    }
+                    tracing::debug!(
                         path = %path.display(),
                         error = %err,
-                        "jwalk busy timeout during safe directory measurement"
+                        "failing closed on unreadable entry during safe directory measurement"
+                    );
+                    return Ok(None);
+                }
+            };
+            if let Some(child_err) = entry.read_children.as_ref().and_then(|rc| rc.error()) {
+                if child_err.is_busy() {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %child_err,
+                        "jwalk busy timeout reading subdirectory during safe directory measurement"
                     );
                     return Err(CleanerError::Io(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
-                        err.to_string(),
+                        child_err.to_string(),
                     )));
                 }
                 tracing::debug!(
-                    path = %path.display(),
-                    error = %err,
-                    "failing closed on unreadable entry during safe directory measurement"
-                );
-                return Ok(None);
-            }
-        };
-        if let Some(child_err) = entry.read_children.as_ref().and_then(|rc| rc.error()) {
-            if child_err.is_busy() {
-                tracing::warn!(
-                    path = %path.display(),
+                    path = %entry.path().display(),
                     error = %child_err,
-                    "jwalk busy timeout reading subdirectory during safe directory measurement"
+                    "failing closed on unreadable subdirectory during safe directory measurement"
                 );
-                return Err(CleanerError::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    child_err.to_string(),
-                )));
-            }
-            tracing::debug!(
-                path = %entry.path().display(),
-                error = %child_err,
-                "failing closed on unreadable subdirectory during safe directory measurement"
-            );
-            return Ok(None);
-        }
-        if entry.depth() == 0 {
-            continue;
-        }
-        let ft = entry.file_type();
-        let entry_meta = entry.metadata().ok();
-        let entry_is_reparse =
-            entry_meta.as_ref().is_some_and(is_symlink_or_reparse_point) || ft.is_symlink();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileTypeExt;
-            if ft.is_socket() || ft.is_fifo() || ft.is_block_device() || ft.is_char_device() {
                 return Ok(None);
             }
-        }
-
-        let raw_name = entry.file_name().to_string_lossy();
-        let name = if cfg!(windows) {
-            raw_name.trim_end_matches(['.', ' '])
-        } else {
-            raw_name.as_ref()
-        };
-        let entry_path = entry.path();
-        if is_protected_credential_component_name(name) {
-            return Ok(None);
-        }
-        if is_protected_env_component_name(name)
-            && (!allow_root_env
-                || entry_is_reparse
-                || !ctx.is_ephemeral_build_cache_env_path(&entry_path))
-        {
-            return Ok(None);
-        }
-        if ft.is_dir() {
-            if entry_is_reparse || child_mounts.contains(&entry_path) {
-                return Ok(None);
+            if entry.depth() == 0 {
+                continue;
             }
+            let ft = entry.file_type();
+            let entry_meta = entry.metadata().ok();
+            let entry_is_reparse =
+                entry_meta.as_ref().is_some_and(is_symlink_or_reparse_point) || ft.is_symlink();
             #[cfg(unix)]
             {
-                use std::os::unix::fs::MetadataExt;
-                let Some(ref dir_meta) = entry_meta else {
-                    return Ok(None);
-                };
-                if dir_meta.dev() != root_dev {
+                use std::os::unix::fs::FileTypeExt;
+                if ft.is_socket() || ft.is_fifo() || ft.is_block_device() || ft.is_char_device() {
                     return Ok(None);
                 }
             }
-            #[cfg(not(unix))]
-            if entry_meta.is_none() {
+
+            let raw_name = entry.file_name().to_string_lossy();
+            let name = if cfg!(windows) {
+                raw_name.trim_end_matches(['.', ' '])
+            } else {
+                raw_name.as_ref()
+            };
+            let entry_path = entry.path();
+            if is_protected_credential_component_name(name) {
                 return Ok(None);
             }
-        }
-        if name.eq_ignore_ascii_case(".git")
-            && (!allow_root_git
-                || entry_is_reparse
-                || !ctx.is_ephemeral_cache_git_path(&entry_path))
-        {
-            return Ok(None);
-        }
-        if is_protected_cleaner_target(&entry_path)
-            || ctx.is_protected_resolved_path_with_exemptions(
-                &entry_path,
-                allow_root_git && !entry_is_reparse,
-                allow_root_env && !entry_is_reparse,
-            )
-            || is_container_or_vm_storage_path(&entry_path, ctx.home_dir.as_deref())
-        {
-            return Ok(None);
-        }
-        if ft.is_symlink() && ctx.symlink_points_to_protected(&entry_path) {
-            return Ok(None);
-        }
-
-        if ft.is_file() || entry_is_reparse {
-            file_count += 1;
-            batch_files += 1;
-            if let Some(m) = entry_meta {
-                let len = m.len();
-                total_bytes = total_bytes.saturating_add(len);
-                batch_bytes = batch_bytes.saturating_add(len);
+            if is_protected_env_component_name(name)
+                && (!allow_root_env
+                    || entry_is_reparse
+                    || !ctx.is_ephemeral_build_cache_env_path(&entry_path))
+            {
+                return Ok(None);
             }
-            if batch_files >= PROGRESS_BATCH_FILES {
-                on_chunk(batch_files, batch_bytes);
-                batch_files = 0;
-                batch_bytes = 0;
+            if ft.is_dir() {
+                if entry_is_reparse || child_mounts.contains(&entry_path) {
+                    return Ok(None);
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let Some(ref dir_meta) = entry_meta else {
+                        return Ok(None);
+                    };
+                    if dir_meta.dev() != root_dev {
+                        return Ok(None);
+                    }
+                }
+                #[cfg(not(unix))]
+                if entry_meta.is_none() {
+                    return Ok(None);
+                }
+            }
+            if name.eq_ignore_ascii_case(".git")
+                && (!allow_root_git
+                    || entry_is_reparse
+                    || !ctx.is_ephemeral_cache_git_path(&entry_path))
+            {
+                return Ok(None);
+            }
+            if is_protected_cleaner_target(&entry_path)
+                || ctx.is_protected_resolved_path_with_exemptions(
+                    &entry_path,
+                    allow_root_git && !entry_is_reparse,
+                    allow_root_env && !entry_is_reparse,
+                )
+                || is_container_or_vm_storage_path(&entry_path, ctx.home_dir.as_deref())
+            {
+                return Ok(None);
+            }
+            if ft.is_symlink() && ctx.symlink_points_to_protected(&entry_path) {
+                return Ok(None);
+            }
+
+            if ft.is_file() || entry_is_reparse {
+                file_count += 1;
+                batch_files += 1;
+                if let Some(m) = entry_meta {
+                    total_bytes = total_bytes.saturating_add(m.len());
+                }
+                if batch_files >= PROGRESS_BATCH_FILES {
+                    let df = file_count.saturating_sub(reported_files);
+                    let db = total_bytes.saturating_sub(reported_bytes);
+                    if df > 0 || db > 0 {
+                        on_chunk(df, db);
+                        reported_files = reported_files.max(file_count);
+                        reported_bytes = reported_bytes.max(total_bytes);
+                    }
+                    batch_files = 0;
+                }
             }
         }
-    }
 
-    if batch_files > 0 || batch_bytes > 0 {
-        on_chunk(batch_files, batch_bytes);
-    }
+        let df = file_count.saturating_sub(reported_files);
+        let db = total_bytes.saturating_sub(reported_bytes);
+        if df > 0 || db > 0 {
+            on_chunk(df, db);
+            reported_files = reported_files.max(file_count);
+            reported_bytes = reported_bytes.max(total_bytes);
+        }
 
-    Ok(Some((total_bytes, file_count)))
+        Ok(Some((total_bytes, file_count)))
+    })
 }
 
 /// Loads the Mole-compatible plain-text whitelist from `paths.config_dir.join("whitelist")`

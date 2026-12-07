@@ -14,8 +14,8 @@ use crate::dev::resolve_env_override_paths;
 use crate::dev::{DevTargetSpec, scan_dev_targets};
 use crate::error::CleanerError;
 use crate::fs_util::{
-    adaptive_walk_dir, is_protected_cleaner_target, is_real_dir, make_item_id, measure_path,
-    normalize_lexical_path,
+    is_protected_cleaner_target, is_real_dir, make_item_id, measure_path, normalize_lexical_path,
+    run_walk_with_serial_fallback,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, ProjectActivityStatus,
@@ -1013,103 +1013,109 @@ pub(crate) fn measure_target_and_sweep_items(
         is_symlink: bool,
     }
 
-    let mut total_bytes: u64 = 0;
-    let mut file_count: u64 = 0;
-    let mut bucket_entries: BTreeMap<PathBuf, BucketEntryAcc> = BTreeMap::new();
+    let (total_bytes, file_count, bucket_entries) =
+        run_walk_with_serial_fallback(target_dir, |walker| {
+            let mut total_bytes: u64 = 0;
+            let mut file_count: u64 = 0;
+            let mut bucket_entries: BTreeMap<PathBuf, BucketEntryAcc> = BTreeMap::new();
 
-    for entry_res in adaptive_walk_dir(target_dir) {
-        if cancel.is_cancelled() {
-            return Err(CleanerError::Cancelled);
-        }
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(err) => {
-                if err.is_busy() {
-                    return Err(CleanerError::Io(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        err.to_string(),
-                    )));
+            for entry_res in walker {
+                if cancel.is_cancelled() {
+                    return Err(CleanerError::Cancelled);
                 }
-                continue;
-            }
-        };
-        let ft = entry.file_type();
-        let entry_path = entry.path();
-        let meta_opt = if ft.is_file() || ft.is_symlink() || (can_sweep && entry.depth() == 3) {
-            entry.metadata().ok()
-        } else {
-            None
-        };
+                let entry = match entry_res {
+                    Ok(e) => e,
+                    Err(err) => {
+                        if err.is_busy() {
+                            return Err(CleanerError::Io(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                err.to_string(),
+                            )));
+                        }
+                        continue;
+                    }
+                };
+                let ft = entry.file_type();
+                let entry_path = entry.path();
+                let meta_opt =
+                    if ft.is_file() || ft.is_symlink() || (can_sweep && entry.depth() == 3) {
+                        entry.metadata().ok()
+                    } else {
+                        None
+                    };
 
-        if ft.is_file() || ft.is_symlink() {
-            file_count += 1;
-            if let Some(ref m) = meta_opt {
-                total_bytes = total_bytes.saturating_add(m.len());
-            }
-        }
-
-        if can_sweep && entry.depth() >= 3 {
-            let Ok(rel) = entry_path.strip_prefix(target_dir) else {
-                continue;
-            };
-            let mut comps = rel.components();
-            let (
-                Some(Component::Normal(prof_os)),
-                Some(Component::Normal(bucket_os)),
-                Some(Component::Normal(item_os)),
-            ) = (comps.next(), comps.next(), comps.next())
-            else {
-                continue;
-            };
-            let Some(prof) = prof_os.to_str() else {
-                continue;
-            };
-            let Some(bucket) = bucket_os.to_str() else {
-                continue;
-            };
-            if !matches!(prof, "debug" | "release")
-                || locked_profiles.contains(prof)
-                || !matches!(bucket, "deps" | ".fingerprint" | "build" | "incremental")
-                || item_os == ".cargo-lock"
-            {
-                continue;
-            }
-            let item_path = target_dir.join(prof_os).join(bucket_os).join(item_os);
-            let acc = bucket_entries.entry(item_path).or_default();
-            if entry.depth() == 3 {
-                if ft.is_symlink() {
-                    acc.is_symlink = true;
-                    continue;
+                if ft.is_file() || ft.is_symlink() {
+                    file_count += 1;
+                    if let Some(ref m) = meta_opt {
+                        total_bytes = total_bytes.saturating_add(m.len());
+                    }
                 }
-                if let Some(ref m) = meta_opt {
-                    acc.root_mtime = m.modified().ok();
-                    if ft.is_file() {
+
+                if can_sweep && entry.depth() >= 3 {
+                    let Ok(rel) = entry_path.strip_prefix(target_dir) else {
+                        continue;
+                    };
+                    let mut comps = rel.components();
+                    let (
+                        Some(Component::Normal(prof_os)),
+                        Some(Component::Normal(bucket_os)),
+                        Some(Component::Normal(item_os)),
+                    ) = (comps.next(), comps.next(), comps.next())
+                    else {
+                        continue;
+                    };
+                    let Some(prof) = prof_os.to_str() else {
+                        continue;
+                    };
+                    let Some(bucket) = bucket_os.to_str() else {
+                        continue;
+                    };
+                    if !matches!(prof, "debug" | "release")
+                        || locked_profiles.contains(prof)
+                        || !matches!(bucket, "deps" | ".fingerprint" | "build" | "incremental")
+                        || item_os == ".cargo-lock"
+                    {
+                        continue;
+                    }
+                    let item_path = target_dir.join(prof_os).join(bucket_os).join(item_os);
+                    let acc = bucket_entries.entry(item_path).or_default();
+                    if entry.depth() == 3 {
+                        if ft.is_symlink() {
+                            acc.is_symlink = true;
+                            continue;
+                        }
+                        if let Some(ref m) = meta_opt {
+                            acc.root_mtime = m.modified().ok();
+                            if ft.is_file() {
+                                acc.file_count += 1;
+                                acc.bytes = acc.bytes.saturating_add(m.len());
+                                if let Ok(mtime) = m.modified() {
+                                    acc.latest_file_mtime = Some(match acc.latest_file_mtime {
+                                        Some(prev) => prev.max(mtime),
+                                        None => mtime,
+                                    });
+                                }
+                            }
+                        }
+                    } else if !acc.is_symlink && (ft.is_file() || ft.is_symlink()) {
                         acc.file_count += 1;
-                        acc.bytes = acc.bytes.saturating_add(m.len());
-                        if let Ok(mtime) = m.modified() {
-                            acc.latest_file_mtime = Some(match acc.latest_file_mtime {
-                                Some(prev) => prev.max(mtime),
-                                None => mtime,
-                            });
+                        if let Some(ref m) = meta_opt {
+                            acc.bytes = acc.bytes.saturating_add(m.len());
+                            if ft.is_file()
+                                && let Ok(mtime) = m.modified()
+                            {
+                                acc.latest_file_mtime = Some(match acc.latest_file_mtime {
+                                    Some(prev) => prev.max(mtime),
+                                    None => mtime,
+                                });
+                            }
                         }
                     }
                 }
-            } else if !acc.is_symlink && (ft.is_file() || ft.is_symlink()) {
-                acc.file_count += 1;
-                if let Some(ref m) = meta_opt {
-                    acc.bytes = acc.bytes.saturating_add(m.len());
-                    if ft.is_file()
-                        && let Ok(mtime) = m.modified()
-                    {
-                        acc.latest_file_mtime = Some(match acc.latest_file_mtime {
-                            Some(prev) => prev.max(mtime),
-                            None => mtime,
-                        });
-                    }
-                }
             }
-        }
-    }
+
+            Ok((total_bytes, file_count, bucket_entries))
+        })?;
 
     if !can_sweep || bucket_entries.is_empty() {
         return Ok((total_bytes, file_count, Vec::new()));
@@ -1183,58 +1189,60 @@ fn measure_entry_stats_serial(
         return Ok((meta.len(), 1, meta.modified().ok()));
     }
 
-    let mut total_bytes: u64 = 0;
-    let mut file_count: u64 = 0;
-    let mut latest_file_mtime: Option<SystemTime> = None;
+    run_walk_with_serial_fallback(path, |walker| {
+        let mut total_bytes: u64 = 0;
+        let mut file_count: u64 = 0;
+        let mut latest_file_mtime: Option<SystemTime> = None;
 
-    for entry_res in adaptive_walk_dir(path) {
-        if cancel.is_cancelled() {
-            return Err(CleanerError::Cancelled);
-        }
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(err) => {
-                if err.is_busy() {
-                    tracing::warn!(
+        for entry_res in walker {
+            if cancel.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(err) => {
+                    if err.is_busy() {
+                        tracing::warn!(
+                            path = %path.display(),
+                            error = %err,
+                            "jwalk busy timeout during cargo-sweep directory traversal"
+                        );
+                        return Err(CleanerError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            err.to_string(),
+                        )));
+                    }
+                    tracing::debug!(
                         path = %path.display(),
                         error = %err,
-                        "jwalk busy timeout during cargo-sweep directory traversal"
+                        "skipping unreadable cargo-sweep entry"
                     );
-                    return Err(CleanerError::Io(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        err.to_string(),
-                    )));
+                    continue;
                 }
-                tracing::debug!(
-                    path = %path.display(),
-                    error = %err,
-                    "skipping unreadable cargo-sweep entry"
-                );
-                continue;
-            }
-        };
-        let ft = entry.file_type();
-        if ft.is_file() || ft.is_symlink() {
-            file_count += 1;
-            if let Ok(m) = entry.metadata() {
-                total_bytes = total_bytes.saturating_add(m.len());
-                if ft.is_file()
-                    && let Ok(mtime) = m.modified()
-                {
-                    latest_file_mtime = Some(match latest_file_mtime {
-                        Some(prev) => prev.max(mtime),
-                        None => mtime,
-                    });
+            };
+            let ft = entry.file_type();
+            if ft.is_file() || ft.is_symlink() {
+                file_count += 1;
+                if let Ok(m) = entry.metadata() {
+                    total_bytes = total_bytes.saturating_add(m.len());
+                    if ft.is_file()
+                        && let Ok(mtime) = m.modified()
+                    {
+                        latest_file_mtime = Some(match latest_file_mtime {
+                            Some(prev) => prev.max(mtime),
+                            None => mtime,
+                        });
+                    }
                 }
             }
         }
-    }
 
-    Ok((
-        total_bytes,
-        file_count,
-        latest_file_mtime.or_else(|| meta.modified().ok()),
-    ))
+        Ok((
+            total_bytes,
+            file_count,
+            latest_file_mtime.or_else(|| meta.modified().ok()),
+        ))
+    })
 }
 
 /// Global Rust toolchain cache cleaner (`~/.cargo/registry/cache`, `git/db`, `sccache`).
