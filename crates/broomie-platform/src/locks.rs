@@ -1276,9 +1276,12 @@ fn query_windows_restart_manager(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use crate::process::mock::MockProcessBackend;
+    #[cfg(target_os = "linux")]
     use crate::process::{ProcessInfo, ProcessStatus};
 
+    #[cfg(target_os = "linux")]
     fn make_proc(pid: u32, name: &str, exe: Option<&str>) -> ProcessInfo {
         ProcessInfo {
             pid,

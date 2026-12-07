@@ -4,10 +4,11 @@ use broomie_platform::{
     AppGroupSource, FileLockReport, MockProcessBackend, PickedWindowTarget, PlatformError,
     ProcessInfo, ProcessInspector, ProcessSignaler, ProcessStatus, SignalKind, SysProcessBackend,
     classify_windows_app_group, ensure_not_critical_sleep_target, inspect_file_locks_userspace,
-    inspect_window_at_pid, lower_process_priority_unprivileged, parse_linux_cgroup_v2,
-    parse_macos_bundle_group, pick_window_target, resolve_process_app_group,
+    parse_linux_cgroup_v2, parse_macos_bundle_group, pick_window_target, resolve_process_app_group,
     validate_unprivileged_renice,
 };
+#[cfg(target_os = "linux")]
+use broomie_platform::{inspect_window_at_pid, lower_process_priority_unprivileged};
 
 fn make_proc(pid: u32, ppid: Option<u32>, name: &str, exe: Option<&str>) -> ProcessInfo {
     ProcessInfo {

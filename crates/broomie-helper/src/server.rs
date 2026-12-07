@@ -273,7 +273,11 @@ impl HelperServer {
                 }
 
                 let handle = connected.as_raw_handle() as HANDLE;
-                match crate::peer_auth::resolve_named_pipe_client_sid(handle, &self.expected_sid) {
+                // SAFETY: `connected` stays alive in this block so `handle` is an open named pipe server handle.
+                let peer_res = unsafe {
+                    crate::peer_auth::resolve_named_pipe_client_sid(handle, &self.expected_sid)
+                };
+                match peer_res {
                     Ok(peer_sid) => {
                         return Ok(AcceptedClient::Pipe {
                             server: connected,

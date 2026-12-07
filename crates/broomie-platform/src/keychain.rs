@@ -714,8 +714,9 @@ mod os_impl {
             let raw_bytes = unsafe { std::slice::from_raw_parts(cred.CredentialBlob, blob_len) };
             if blob_len.is_multiple_of(2) {
                 let mut wide = Zeroizing::new(Vec::with_capacity(blob_len / 2));
-                for chunk in raw_bytes.chunks_exact(2) {
-                    wide.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+                let (pairs, _) = raw_bytes.as_chunks::<2>();
+                for &[lo, hi] in pairs {
+                    wide.push(u16::from_le_bytes([lo, hi]));
                 }
                 if let Ok(decoded) = String::from_utf16(&wide) {
                     return Ok(Some(Zeroizing::new(decoded)));

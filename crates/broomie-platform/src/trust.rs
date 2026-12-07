@@ -494,8 +494,9 @@ fn verify_windows_authenticode(binary_path: &Path, sha256: Option<String>) -> Bi
         let (Some(prov_raw), Some(sgnr_raw)) = (p_prov, p_sgnr) else {
             return (false, None, None);
         };
-        // SAFETY: Signatures match `wintrust.h` `WTHelperProvDataFromStateData` and `WTHelperGetProvSignerFromChain`.
+        // SAFETY: Signature matches `wintrust.h` `WTHelperProvDataFromStateData`.
         let wt_prov: FnProvData = unsafe { std::mem::transmute(prov_raw) };
+        // SAFETY: Signature matches `wintrust.h` `WTHelperGetProvSignerFromChain`.
         let wt_sgnr: FnGetSigner = unsafe { std::mem::transmute(sgnr_raw) };
 
         // SAFETY: `h_state_data` is live between `WTD_STATEACTION_VERIFY` and `WTD_STATEACTION_CLOSE`.
@@ -570,18 +571,21 @@ fn verify_windows_authenticode(binary_path: &Path, sha256: Option<String>) -> Bi
                 c"CryptCATAdminEnumCatalogFromHash".as_ptr().cast(),
             )
         };
+        // SAFETY: `wintrust_mod` is a valid loaded `wintrust.dll` module.
         let p_info = unsafe {
             GetProcAddress(
                 wintrust_mod,
                 c"CryptCATCatalogInfoFromContext".as_ptr().cast(),
             )
         };
+        // SAFETY: `wintrust_mod` is a valid loaded `wintrust.dll` module.
         let p_rel_cat = unsafe {
             GetProcAddress(
                 wintrust_mod,
                 c"CryptCATAdminReleaseCatalogContext".as_ptr().cast(),
             )
         };
+        // SAFETY: `wintrust_mod` is a valid loaded `wintrust.dll` module.
         let p_rel_ctx =
             unsafe { GetProcAddress(wintrust_mod, c"CryptCATAdminReleaseContext".as_ptr().cast()) };
         let (Some(enum_raw), Some(info_raw), Some(rel_cat_raw), Some(rel_ctx_raw)) =
@@ -590,10 +594,13 @@ fn verify_windows_authenticode(binary_path: &Path, sha256: Option<String>) -> Bi
             return None;
         };
 
-        // SAFETY: Signatures match `mscat.h`.
+        // SAFETY: Signature matches `mscat.h` `CryptCATAdminEnumCatalogFromHash`.
         let cat_enum: FnEnumCat = unsafe { std::mem::transmute(enum_raw) };
+        // SAFETY: Signature matches `mscat.h` `CryptCATCatalogInfoFromContext`.
         let cat_info_fn: FnCatInfo = unsafe { std::mem::transmute(info_raw) };
+        // SAFETY: Signature matches `mscat.h` `CryptCATAdminReleaseCatalogContext`.
         let cat_rel_cat: FnRelCat = unsafe { std::mem::transmute(rel_cat_raw) };
+        // SAFETY: Signature matches `mscat.h` `CryptCATAdminReleaseContext`.
         let cat_rel_ctx: FnRelCtx = unsafe { std::mem::transmute(rel_ctx_raw) };
 
         let mut h_cat_admin: isize = 0;
@@ -658,6 +665,7 @@ fn verify_windows_authenticode(binary_path: &Path, sha256: Option<String>) -> Bi
         let mut hash_len: u32 = 0;
         let mut hash = Vec::new();
         let hash_ok = if using_ctx2 {
+            // SAFETY: `wintrust_mod` is a valid loaded `wintrust.dll` module.
             if let Some(p_calc2) = unsafe {
                 GetProcAddress(
                     wintrust_mod,
@@ -671,6 +679,7 @@ fn verify_windows_authenticode(binary_path: &Path, sha256: Option<String>) -> Bi
                     unsafe { calc2(h_cat_admin, h_file, &mut hash_len, std::ptr::null_mut(), 0) };
                 if hash_len > 0 {
                     hash.resize(hash_len as usize, 0);
+                    // SAFETY: `hash` was resized to `hash_len` bytes and handles are valid.
                     unsafe { calc2(h_cat_admin, h_file, &mut hash_len, hash.as_mut_ptr(), 0) != 0 }
                 } else {
                     false
@@ -678,11 +687,14 @@ fn verify_windows_authenticode(binary_path: &Path, sha256: Option<String>) -> Bi
             } else {
                 false
             }
-        } else if let Some(p_calc) = unsafe {
-            GetProcAddress(
-                wintrust_mod,
-                c"CryptCATAdminCalcHashFromFileHandle".as_ptr().cast(),
-            )
+        } else if let Some(p_calc) = {
+            // SAFETY: `wintrust_mod` is a valid loaded `wintrust.dll` module.
+            unsafe {
+                GetProcAddress(
+                    wintrust_mod,
+                    c"CryptCATAdminCalcHashFromFileHandle".as_ptr().cast(),
+                )
+            }
         } {
             // SAFETY: Signature matches `CryptCATAdminCalcHashFromFileHandle`.
             let calc: FnCalcHash = unsafe { std::mem::transmute(p_calc) };
@@ -690,6 +702,7 @@ fn verify_windows_authenticode(binary_path: &Path, sha256: Option<String>) -> Bi
             let _ = unsafe { calc(h_file, &mut hash_len, std::ptr::null_mut(), 0) };
             if hash_len > 0 {
                 hash.resize(hash_len as usize, 0);
+                // SAFETY: `hash` was resized to `hash_len` bytes and `h_file` is valid.
                 unsafe { calc(h_file, &mut hash_len, hash.as_mut_ptr(), 0) != 0 }
             } else {
                 false
@@ -1544,7 +1557,6 @@ fn detect_fs_and_ssd_macos(path: &Path) -> (Option<String>, Option<bool>) {
     use std::os::unix::ffi::OsStrExt;
 
     #[link(name = "IOKit", kind = "framework")]
-    #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         fn IOBSDNameMatching(main_port: u32, options: u32, bsd_name: *const c_char) -> *mut c_void;
         fn IOServiceGetMatchingService(main_port: u32, matching: *mut c_void) -> u32;
@@ -1556,7 +1568,10 @@ fn detect_fs_and_ssd_macos(path: &Path) -> (Option<String>, Option<bool>) {
             options: u32,
         ) -> *const c_void;
         fn IOObjectRelease(object: u32) -> i32;
+    }
 
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
         fn CFStringCreateWithCString(
             alloc: *const c_void,
             c_str: *const c_char,

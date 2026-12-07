@@ -618,7 +618,12 @@ mod windows_impl {
     /// Verifies the connected client on `pipe_handle` matches `expected_sid` using
     /// `GetNamedPipeClientProcessId` -> `OpenProcess` -> `OpenProcessToken` -> `TokenUser`,
     /// avoiding `ImpersonateNamedPipeClient` before reading a byte (`ERROR_CANNOT_IMPERSONATE`).
-    pub fn resolve_named_pipe_client_sid(
+    ///
+    /// # Safety
+    ///
+    /// `pipe_handle` must be either null or a valid, currently open Windows named pipe server
+    /// handle for the duration of the call.
+    pub unsafe fn resolve_named_pipe_client_sid(
         pipe_handle: HANDLE,
         expected_sid: &str,
     ) -> Result<String, HelperError> {
@@ -650,11 +655,17 @@ mod windows_impl {
     }
 
     /// Verifies the connected client on `pipe_handle` matches `expected_sid`.
-    pub fn verify_named_pipe_client_sid(
+    ///
+    /// # Safety
+    ///
+    /// `pipe_handle` must be either null or a valid, currently open Windows named pipe server
+    /// handle for the duration of the call.
+    pub unsafe fn verify_named_pipe_client_sid(
         pipe_handle: HANDLE,
         expected_sid: &str,
     ) -> Result<(), HelperError> {
-        resolve_named_pipe_client_sid(pipe_handle, expected_sid).map(|_| ())
+        // SAFETY: Caller guarantees `pipe_handle` is valid or null.
+        unsafe { resolve_named_pipe_client_sid(pipe_handle, expected_sid) }.map(|_| ())
     }
 
     /// Verifies the server side of a connected client pipe handle is owned by `expected_sid`,

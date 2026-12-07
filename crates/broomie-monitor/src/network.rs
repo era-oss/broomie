@@ -2361,8 +2361,8 @@ fn probe_windows_etw_kernel_network_available() -> bool {
     let (mut backing, total_bytes) =
         allocate_aligned_etw_properties_backing(props_size, &wide_name);
 
-    // SAFETY: `backing` is 8-byte aligned (`Vec<u64>`) and at least `size_of::<EVENT_TRACE_PROPERTIES>() + name_bytes` bytes long.
     let props_ptr = backing.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>();
+    // SAFETY: `backing` is 8-byte aligned (`Vec<u64>`) and at least `size_of::<EVENT_TRACE_PROPERTIES>() + name_bytes` bytes long.
     unsafe {
         let props = &mut *props_ptr;
         props.Wnode.BufferSize = u32::try_from(total_bytes).unwrap_or(0);
