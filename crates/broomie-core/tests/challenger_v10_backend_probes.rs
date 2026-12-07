@@ -5,8 +5,10 @@ use std::path::{Path, PathBuf};
 use broomie_core::cleaners::fs_util::is_excluded;
 use broomie_core::cleaners::privacy::{MetadataFormat, inspect_file_metadata, scrub_file_metadata};
 use broomie_core::cleaners::{
-    CleanItem, CleanMethod, CleanerCategory, CleanerRegistry, RiskLevel, ScanContext, ScanFilter,
+    CleanItem, CleanerCategory, CleanerRegistry, ScanContext, ScanFilter,
 };
+#[cfg(unix)]
+use broomie_core::cleaners::{CleanMethod, RiskLevel};
 use broomie_core::platform::{
     MockProcessBackend, OsKind, PlatformProfile, PrivilegeLevel, StandardPaths,
 };
@@ -53,6 +55,7 @@ fn test_profile() -> PlatformProfile {
     }
 }
 
+#[cfg(unix)]
 fn make_clean_item(id: &str, path: PathBuf, allowed_root: Option<PathBuf>, size: u64) -> CleanItem {
     CleanItem {
         id: id.to_string(),

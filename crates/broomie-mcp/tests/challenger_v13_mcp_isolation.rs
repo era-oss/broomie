@@ -1,5 +1,6 @@
 #![allow(clippy::expect_used)]
 
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(unix)]
@@ -27,6 +28,7 @@ async fn rpc(backend: &Arc<dyn CoreBackend>, payload: Value) -> Value {
     serde_json::from_str(&resp).expect("valid JSON-RPC response")
 }
 
+#[cfg(unix)]
 fn snapshot_tree_no_shm_wal(root: &Path) -> Vec<(PathBuf, bool, Vec<u8>)> {
     fn walk(dir: &Path, out: &mut Vec<(PathBuf, bool, Vec<u8>)>) {
         let mut entries: Vec<_> = std::fs::read_dir(dir)

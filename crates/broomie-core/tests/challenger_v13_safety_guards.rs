@@ -18,13 +18,13 @@ use broomie_core::sleep_mode::sleep_app;
 use broomie_monitor::validate_trigger_hook_target;
 #[cfg(unix)]
 use broomie_monitor::{ProBalancePolicy, ProBalanceTracker, evaluate_probalance_candidates_at};
+use broomie_platform::StandardPaths;
 #[cfg(unix)]
 use broomie_platform::{
-    MockProcessBackend, PlatformError, ProcessSignaler, SignalKind, SysProcessBackend,
-    ensure_not_critical_sleep_target, lower_process_priority_unprivileged,
+    MockProcessBackend, PlatformError, ProcessInfo, ProcessSignaler, ProcessStatus, SignalKind,
+    SysProcessBackend, ensure_not_critical_sleep_target, lower_process_priority_unprivileged,
     validate_unprivileged_renice,
 };
-use broomie_platform::{ProcessInfo, ProcessStatus, StandardPaths};
 use broomie_recovery::ConflictPolicy;
 use broomie_storage::{StorageDb, TriggerRuleRecord};
 #[cfg(unix)]
@@ -106,6 +106,7 @@ async fn run_cmd(
     Ok(out)
 }
 
+#[cfg(unix)]
 fn mk_proc(pid: u32, ppid: Option<u32>, name: &str, cpu_percent: f32) -> ProcessInfo {
     ProcessInfo {
         pid,
