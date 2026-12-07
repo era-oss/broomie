@@ -98,6 +98,7 @@ async fn challenger_auto_locksmith_emits_only_on_lock_errors_and_surfaces_open_f
             } => {
                 assert_eq!(failed_operation, op);
                 assert_eq!(target_paths, vec![locked_file.clone()]);
+                let _ = &lock_report;
                 #[cfg(target_os = "linux")]
                 assert!(
                     lock_report

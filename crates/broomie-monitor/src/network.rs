@@ -2603,14 +2603,16 @@ fn query_tcp_row_estats(row: &WindowsTcpTableRow) -> (Option<(u64, u64)>, bool) 
         return (None, false);
     }
 
-    let mut mib6 = MIB_TCP6ROW::default();
-    mib6.State = row.state_code as MIB_TCP_STATE;
+    let mut mib6 = MIB_TCP6ROW {
+        State: row.state_code as MIB_TCP_STATE,
+        dwLocalScopeId: row.local_scope_id,
+        dwLocalPort: row.raw_local_port,
+        dwRemoteScopeId: row.remote_scope_id,
+        dwRemotePort: row.raw_remote_port,
+        ..Default::default()
+    };
     mib6.LocalAddr.u.Byte = row.raw_local_addr;
-    mib6.dwLocalScopeId = row.local_scope_id;
-    mib6.dwLocalPort = row.raw_local_port;
     mib6.RemoteAddr.u.Byte = row.raw_remote_addr;
-    mib6.dwRemoteScopeId = row.remote_scope_id;
-    mib6.dwRemotePort = row.raw_remote_port;
 
     // SAFETY: `mib6`, `rw`, and `rod` are valid stack structs matching Win32 IPv6 EStats ABI.
     let set_rc = unsafe {
