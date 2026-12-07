@@ -739,7 +739,7 @@ mod tests {
 
     use super::attach_job_with_token;
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn attach_cancel_detaches_without_killing_background_job() {
         let dir = tempfile::tempdir().expect("tempdir");
         let sock_dir = dir.path().join("s");
@@ -764,9 +764,11 @@ mod tests {
         let home = dir.path().join("home");
         let paths = StandardPaths::for_home(home);
         let cfg = BroomieConfig::default();
+        // Force User privilege so Windows CI's Administrator token does not invoke a 15s DISM probe.
+        let mut profile = PlatformProfile::detect();
+        profile.privilege = broomie_core::platform::PrivilegeLevel::User;
         let real = Arc::new(
-            RealCoreBackend::with_context(PlatformProfile::detect(), paths, cfg, None)
-                .expect("real backend"),
+            RealCoreBackend::with_context(profile, paths, cfg, None).expect("real backend"),
         );
 
         let shutdown = CancellationToken::new();
@@ -816,7 +818,8 @@ mod tests {
 
         // Background job on daemon must NOT be cancelled; wait for completion.
         let mut final_state = None;
-        for _ in 0..500 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while tokio::time::Instant::now() < deadline {
             let jobs = client.list_background_jobs().await.expect("list jobs");
             if let Some(found) = jobs.iter().find(|j| j.job_id == job.job_id)
                 && found.state != BackgroundJobState::Running
@@ -824,7 +827,7 @@ mod tests {
                 final_state = Some(found.state);
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert_eq!(final_state, Some(BackgroundJobState::Completed));
 

@@ -557,21 +557,92 @@ pub fn query_apfs_clone_info(path: &Path) -> Option<ApfsCloneInfo> {
     macos_apfs::query_apfs_clone_info(path)
 }
 
-#[cfg(unix)]
-fn physical_size(meta: &Metadata) -> u64 {
+fn physical_size<F>(meta: &Metadata, get_path: F) -> u64
+where
+    F: FnOnce() -> PathBuf,
+{
     if broomie_platform::is_cloud_placeholder_metadata(meta) {
         return 0;
     }
-    use std::os::unix::fs::MetadataExt;
-    meta.blocks().saturating_mul(512)
+    #[cfg(unix)]
+    {
+        let _ = get_path;
+        use std::os::unix::fs::MetadataExt;
+        meta.blocks().saturating_mul(512)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_SPARSE_FILE,
+        };
+        if (meta.file_attributes() & (FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED)) != 0
+            && let Some(actual) = query_windows_compressed_file_size(&get_path())
+        {
+            return actual;
+        }
+        meta.len()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = get_path;
+        meta.len()
+    }
 }
 
-#[cfg(not(unix))]
-fn physical_size(meta: &Metadata) -> u64 {
-    if broomie_platform::is_cloud_placeholder_metadata(meta) {
-        return 0;
+#[cfg(windows)]
+fn query_windows_compressed_file_size(path: &Path) -> Option<u64> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_COMPRESSION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FileCompressionInfo, GetFileInformationByHandleEx, OPEN_EXISTING,
+    };
+
+    struct HandleGuard(HANDLE);
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() {
+                // SAFETY: `self.0` was returned by `CreateFileW` and has not yet been closed.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
     }
-    meta.len()
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `wide` is NUL-terminated UTF-16 and security/template pointers are null per `CreateFileW`.
+    let raw_handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if raw_handle == INVALID_HANDLE_VALUE || raw_handle.is_null() {
+        return None;
+    }
+    let _guard = HandleGuard(raw_handle);
+
+    let mut comp_info = FILE_COMPRESSION_INFO::default();
+    // SAFETY: `raw_handle` is a valid open file handle and `comp_info` holds `FILE_COMPRESSION_INFO`.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            raw_handle,
+            FileCompressionInfo,
+            (&raw mut comp_info).cast::<c_void>(),
+            std::mem::size_of::<FILE_COMPRESSION_INFO>() as u32,
+        )
+    };
+    (ok != 0 && comp_info.CompressedFileSize >= 0).then_some(comp_info.CompressedFileSize as u64)
 }
 
 fn modified_utc(meta: &Metadata) -> Option<DateTime<Utc>> {
@@ -5538,7 +5609,7 @@ fn scan_disk_tree_full_inner(
             extras.cloud_stats.placeholder_files = 1;
             extras.cloud_stats.placeholder_apparent_bytes = root_meta.len();
         }
-        let phys = physical_size(&root_meta);
+        let phys = physical_size(&root_meta, || root.to_path_buf());
         let apparent = root_meta.len();
         let name = node_name(root);
         if is_sparse_file_entry(&name, false, is_placeholder, phys, apparent) {
@@ -5880,7 +5951,7 @@ fn scan_dir_rollup_parallel(
             let raw_phys = if is_placeholder {
                 0
             } else {
-                physical_size(&meta)
+                physical_size(&meta, || entry.path())
             };
             let raw_apparent = meta.len();
 
@@ -6145,7 +6216,7 @@ fn scan_dir_kept_parallel(
         let raw_phys = if is_placeholder {
             0
         } else {
-            physical_size(&meta)
+            physical_size(&meta, || child_path.clone())
         };
         let raw_apparent = meta.len();
         let mod_at = modified_utc(&meta);
@@ -6674,7 +6745,7 @@ fn measure_dir_parallel_inner(
                     continue;
                 }
             }
-            let phys = physical_size(&meta);
+            let phys = physical_size(&meta, || child_path.clone());
             if phys == 0 {
                 continue;
             }
