@@ -651,11 +651,24 @@ async fn f16_smart_predictive_persistence_trends_and_recovery_gate() {
         RealCoreBackend::with_context(linux_profile(), paths, BroomieConfig::default(), Some(db))
             .expect("real backend");
     let smart_evs = dispatch(&backend, CoreCommand::SamplePredictiveSmart).await;
-    assert!(matches!(
-        smart_evs.as_slice(),
-        [CoreEvent::PredictiveSmartReady { reports, trends }]
-            if reports.len() == trends.len()
-    ));
+    assert!(
+        smart_evs.iter().all(|e| matches!(
+            e,
+            CoreEvent::PredictiveSmartReady { .. } | CoreEvent::SmartFailureTransitionAlert { .. }
+        )),
+        "unexpected smart events: {smart_evs:?}"
+    );
+    assert_eq!(
+        smart_evs
+            .iter()
+            .filter(|e| matches!(
+                e,
+                CoreEvent::PredictiveSmartReady { reports, trends } if reports.len() == trends.len()
+            ))
+            .count(),
+        1,
+        "expected one PredictiveSmartReady with matching reports/trends lengths: {smart_evs:?}"
+    );
 
     // Verify trend delta escalation and SQLite smart_samples persistence via MockCoreBackend
     let mock = MockCoreBackend::new();

@@ -357,10 +357,21 @@ async fn real_core_backend_handles_orphan_outdated_hw_net_read_only_and_keep_dat
     ));
 
     let hw_evs = dispatch(&ro_backend, CoreCommand::SampleHardwareHealth).await;
-    assert!(matches!(
-        hw_evs.as_slice(),
-        [CoreEvent::HardwareHealthReady(_)]
-    ));
+    assert!(
+        hw_evs.iter().all(|e| matches!(
+            e,
+            CoreEvent::HardwareHealthReady(_) | CoreEvent::SmartFailureTransitionAlert { .. }
+        )),
+        "unexpected hardware health events: {hw_evs:?}"
+    );
+    assert_eq!(
+        hw_evs
+            .iter()
+            .filter(|e| matches!(e, CoreEvent::HardwareHealthReady(_)))
+            .count(),
+        1,
+        "expected exactly one HardwareHealthReady event: {hw_evs:?}"
+    );
 
     let net_evs = dispatch(&ro_backend, CoreCommand::SampleProcessNetwork { top: 5 }).await;
     match net_evs.as_slice() {
