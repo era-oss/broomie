@@ -720,6 +720,8 @@ impl RealCoreBackend {
                 let cli_runner = self.hygiene_cli_runner.clone();
                 let storage = self.storage_arc();
                 let session_id = file_summary.session_id.clone();
+                let guard_clone = self.guard.clone();
+                let inspector_clone = self.inspector.clone();
                 let cancel_bg = cancel.clone();
                 let cli_steps = plan.cli_steps;
 
@@ -828,8 +830,72 @@ impl RealCoreBackend {
                                 });
                             }
                             Err(BroomieError::Cancelled) => return Err(BroomieError::Cancelled),
+                            Err(err)
+                                if step.item_id == "dev_sweep.go_clean_cache"
+                                    && crate::safety::is_cli_tool_unavailable(&err)
+                                    && broomie_cleaners::dev::go::is_verified_go_build_cache(
+                                        &step.measure_path,
+                                    ) =>
+                            {
+                                let fallback_item = CleanItem {
+                                    id: step.item_id.clone(),
+                                    cleaner_id: "dev.hygiene_sweep".to_string(),
+                                    label: "Go Build Cache (GOCACHE)".to_string(),
+                                    allowed_root: step
+                                        .measure_path
+                                        .parent()
+                                        .map(std::path::Path::to_path_buf),
+                                    path: step.measure_path.clone(),
+                                    size_bytes: before_bytes,
+                                    file_count: 1,
+                                    category: CleanerCategory::DevGlobal,
+                                    risk: broomie_cleaners::RiskLevel::Safe,
+                                    method: broomie_cleaners::CleanMethod::FileDelete,
+                                    selected_by_default: true,
+                                    requires_elevation: None,
+                                    active_pids: Vec::new(),
+                                    activity: None,
+                                    guard_process_names: vec![
+                                        "go".to_string(),
+                                        "gopls".to_string(),
+                                    ],
+                                    guard_app_label: Some("Go".to_string()),
+                                    notes: Some(
+                                        "Cleaned verified Go build cache via SafetyGuard fallback after `go` shim/binary failed".to_string(),
+                                    ),
+                                };
+                                match guard_clone.execute_clean(
+                                    &[fallback_item],
+                                    mode,
+                                    false,
+                                    inspector_clone.as_ref(),
+                                    storage.as_deref(),
+                                    &cancel_bg,
+                                ) {
+                                    Ok(fallback_summary) => {
+                                        if let Some(out) = fallback_summary.outcomes.into_iter().next()
+                                        {
+                                            outcomes.push(out);
+                                        }
+                                    }
+                                    Err(BroomieError::Cancelled) => {
+                                        return Err(BroomieError::Cancelled);
+                                    }
+                                    Err(fallback_err) => {
+                                        outcomes.push(CleanItemOutcome {
+                                            item_id: step.item_id,
+                                            path: step.measure_path,
+                                            size_bytes: 0,
+                                            outcome: "Failed".to_string(),
+                                            error: Some(fallback_err.to_string()),
+                                        });
+                                    }
+                                }
+                            }
                             Err(err) => {
-                                let err_msg = err.to_string();
+                                let sanitized =
+                                    crate::safety::sanitize_cli_shim_error(&step.program, err);
+                                let err_msg = sanitized.to_string();
                                 if let Some(db) = storage.as_deref()
                                     && let Err(aerr) = db.record_audit(&AuditRecord {
                                         id: None,

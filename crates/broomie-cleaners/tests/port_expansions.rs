@@ -824,6 +824,7 @@ async fn upgraded_dev_and_system_cleaners_emit_expected_methods() {
             args: vec!["clean".to_string(), "-modcache".to_string()],
         }
     );
+    assert_eq!(gomod.allowed_root, Some(root.join("go/pkg")));
 
     // Python uv cache uses `uv cache clean`
     let py_items = PythonDevCleaner.scan(&ctx, &cancel).await.expect("py scan");

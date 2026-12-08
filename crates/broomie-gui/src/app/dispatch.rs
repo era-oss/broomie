@@ -1625,7 +1625,6 @@ fn spawn_preview_file_safe(gui: &mut GuiState, path: PathBuf) {
         {
             tracing::debug!(%err, "failed to spawn broomie-preview thread");
         }
-        return;
     }
     #[cfg(not(target_os = "macos"))]
     {

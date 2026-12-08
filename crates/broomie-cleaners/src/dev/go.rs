@@ -239,70 +239,82 @@ impl CleanerModule for GoDevCleaner {
 
             // 2. Active GOMODCACHE only (precedence: GOMODCACHE > GOPATH/pkg/mod > ~/go/pkg/mod)
             // because `go clean -modcache` operates only on the single active Go module cache.
-            if has_go {
-                let mut mod_candidates = Vec::new();
-                mod_candidates.extend(resolve_env_override_paths("GOMODCACHE", "", &paths.home));
-                if mod_candidates.is_empty() {
-                    mod_candidates.extend(resolve_env_override_paths(
-                        "GOPATH",
-                        "pkg/mod",
-                        &paths.home,
-                    ));
+            let mut mod_candidates = Vec::new();
+            mod_candidates.extend(resolve_env_override_paths("GOMODCACHE", "", &paths.home));
+            if mod_candidates.is_empty() {
+                mod_candidates.extend(resolve_env_override_paths(
+                    "GOPATH",
+                    "pkg/mod",
+                    &paths.home,
+                ));
+            }
+            if let Some(default_mod) = paths.expand_template("~/go/pkg/mod")
+                && crate::fs_util::is_real_dir(&default_mod)
+            {
+                mod_candidates.push(default_mod);
+            }
+
+            for mod_dir in mod_candidates
+                .into_iter()
+                .filter(|d| crate::fs_util::is_real_dir(d))
+                .take(1)
+            {
+                if cancel_bg.is_cancelled() {
+                    return Err(CleanerError::Cancelled);
                 }
-                if let Some(default_mod) = paths.expand_template("~/go/pkg/mod")
-                    && crate::fs_util::is_real_dir(&default_mod)
+                if !seen.insert(mod_dir.clone())
+                    || is_excluded(&mod_dir, &excludes)
+                    || is_protected_cleaner_target(&mod_dir)
                 {
-                    mod_candidates.push(default_mod);
+                    continue;
                 }
+                let (size_bytes, file_count) = measure_path(&mod_dir, &cancel_bg)?;
+                if size_bytes == 0 && file_count == 0 {
+                    continue;
+                }
+                total_files = total_files.saturating_add(file_count);
+                total_bytes = total_bytes.saturating_add(size_bytes);
 
-                for mod_dir in mod_candidates.into_iter().filter(|d| crate::fs_util::is_real_dir(d)).take(1) {
-                    if cancel_bg.is_cancelled() {
-                        return Err(CleanerError::Cancelled);
-                    }
-                    if !seen.insert(mod_dir.clone())
-                        || is_excluded(&mod_dir, &excludes)
-                        || is_protected_cleaner_target(&mod_dir)
-                    {
-                        continue;
-                    }
-                    let (size_bytes, file_count) = measure_path(&mod_dir, &cancel_bg)?;
-                    if size_bytes == 0 && file_count == 0 {
-                        continue;
-                    }
-                    total_files = total_files.saturating_add(file_count);
-                    total_bytes = total_bytes.saturating_add(size_bytes);
-
-                    let mut notes = "Runs `go clean -modcache` to remove read-only module cache; requires re-downloading modules on next build".to_string();
-                    if !active_pids.is_empty() {
-                        notes.push_str(&format!(
-                            "; Active process guard: {} running process(es) detected",
-                            active_pids.len()
-                        ));
-                    }
-
-                    extra.push(CleanItem {
-                        id: make_item_id("dev.go", &mod_dir.to_string_lossy()),
-                        cleaner_id: "dev.go".to_string(),
-                        label: "Go Module Cache (GOMODCACHE)".to_string(),
-                        path: mod_dir,
-                        allowed_root: None,
-                        size_bytes,
-                        file_count,
-                        category: CleanerCategory::DevGlobal,
-                        risk: RiskLevel::Moderate,
-                        method: CleanMethod::CliCommand {
+                let (method, mut notes) = if has_go {
+                    (
+                        CleanMethod::CliCommand {
                             program: "go".to_string(),
                             args: vec!["clean".to_string(), "-modcache".to_string()],
                         },
-                        selected_by_default: false,
-                        requires_elevation: None,
-                        active_pids: active_pids.clone(),
-                        activity: None,
-                        guard_process_names: go_proc_names.clone(),
-                        guard_app_label: Some("Go".to_string()),
-                        notes: Some(notes),
-                    });
+                        "Runs `go clean -modcache` (or SafetyGuard direct removal if `go` shim/binary is unavailable) to remove read-only module cache; requires re-downloading modules on next build".to_string(),
+                    )
+                } else {
+                    (
+                        CleanMethod::FileDelete,
+                        "Orphaned Go module cache (read-only files cleaned safely via SafetyGuard); requires re-downloading modules if Go is reinstalled".to_string(),
+                    )
+                };
+                if !active_pids.is_empty() {
+                    notes.push_str(&format!(
+                        "; Active process guard: {} running process(es) detected",
+                        active_pids.len()
+                    ));
                 }
+
+                extra.push(CleanItem {
+                    id: make_item_id("dev.go", &mod_dir.to_string_lossy()),
+                    cleaner_id: "dev.go".to_string(),
+                    label: "Go Module Cache (GOMODCACHE)".to_string(),
+                    allowed_root: mod_dir.parent().map(Path::to_path_buf),
+                    path: mod_dir,
+                    size_bytes,
+                    file_count,
+                    category: CleanerCategory::DevGlobal,
+                    risk: RiskLevel::Moderate,
+                    method,
+                    selected_by_default: false,
+                    requires_elevation: None,
+                    active_pids: active_pids.clone(),
+                    activity: None,
+                    guard_process_names: go_proc_names.clone(),
+                    guard_app_label: Some("Go".to_string()),
+                    notes: Some(notes),
+                });
             }
 
             Ok((extra, total_files, total_bytes))

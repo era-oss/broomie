@@ -4120,3 +4120,1021 @@ fn nested_intermediate_hop_symlinks_to_etc_localtime_and_ssh_chains_are_strictly
     assert!(ssh_file_link.symlink_metadata().is_ok());
     assert!(ssh_dir_link.symlink_metadata().is_ok());
 }
+
+#[cfg(unix)]
+static PATH_ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(unix)]
+struct PathPrependGuard {
+    prev_path: Option<std::ffi::OsString>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(unix)]
+impl PathPrependGuard {
+    fn prepend(bin_dir: &Path) -> Self {
+        let lock = PATH_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prev_path = std::env::var_os("PATH");
+        let mut combined = std::ffi::OsString::from(bin_dir.as_os_str());
+        if let Some(ref existing) = prev_path
+            && !existing.is_empty()
+        {
+            combined.push(":");
+            combined.push(existing);
+        }
+        // SAFETY: Serialized across tests via `PATH_ENV_TEST_LOCK` and restored by `Drop`.
+        unsafe {
+            std::env::set_var("PATH", combined);
+        }
+        Self {
+            prev_path,
+            _lock: lock,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PathPrependGuard {
+    fn drop(&mut self) {
+        // SAFETY: Serialized via `PATH_ENV_TEST_LOCK`; restores original process `PATH`.
+        unsafe {
+            match self.prev_path.take() {
+                Some(prev) => std::env::set_var("PATH", prev),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[allow(clippy::expect_used)]
+fn write_executable_shim_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::create_dir_all(dir).expect("mkdir fake bin");
+    let script_path = dir.join(name);
+    std::fs::write(&script_path, body).expect("write shim script");
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod 0755 shim");
+    script_path
+}
+
+#[cfg(unix)]
+#[test]
+fn go_modcache_mise_shim_error_falls_back_to_safe_readonly_cleanup() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let fake_bin = tmp.path().join("fake_bin");
+    write_executable_shim_script(
+        &fake_bin,
+        "go",
+        "#!/bin/sh\n\
+         cat >&2 <<'EOF'\n\
+         mise ERROR No version is set for shim: go. Run `mise use -g go@1.27.4` to set a default, or `mise x go@1.27.4 -- go` to run it once.\n\
+         mise ERROR Version: 2026.12.4 linux-x64 (2026-12-06)\n\
+         mise ERROR Run with --verbose or MISE_VERBOSE=1 for more information\n\
+         EOF\n\
+         exit 1\n",
+    );
+
+    // Construct a Go-style module cache with 0o555 directories and 0o444 files.
+    let mod_root = home.join("go/pkg/mod");
+    let pkg_dir = mod_root.join("github.com/example/pkg@v1.2.3");
+    let nested_dir = pkg_dir.join("internal/cache");
+    std::fs::create_dir_all(&nested_dir).expect("mkdir modcache");
+    let f1 = pkg_dir.join("go.mod");
+    let f2 = nested_dir.join("module.zip");
+    std::fs::write(&f1, b"module github.com/example/pkg\n").expect("write go.mod");
+    std::fs::write(&f2, b"zip-payload-bytes-1234").expect("write zip");
+    let expected_bytes =
+        u64::try_from(b"module github.com/example/pkg\n".len() + b"zip-payload-bytes-1234".len())
+            .expect("u64");
+
+    // Mark files 0o444 and every directory under pkg/mod 0o555 (bottom-up).
+    for f in [&f1, &f2] {
+        std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o444)).expect("chmod 0444");
+    }
+    for d in [
+        nested_dir.as_path(),
+        pkg_dir.join("internal").as_path(),
+        pkg_dir.as_path(),
+        mod_root.join("github.com/example").as_path(),
+        mod_root.join("github.com").as_path(),
+        mod_root.as_path(),
+    ] {
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o555)).expect("chmod 0555");
+    }
+
+    let paths = StandardPaths::for_home(home.clone());
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+    let db = StorageDb::open_in_memory().expect("db");
+
+    let item = CleanItem {
+        id: "dev.go:modcache_test".to_string(),
+        cleaner_id: "dev.go".to_string(),
+        label: "Go Module Cache (GOMODCACHE)".to_string(),
+        path: mod_root.clone(),
+        allowed_root: Some(home.join("go/pkg")),
+        size_bytes: expected_bytes,
+        file_count: 2,
+        category: CleanerCategory::DevGlobal,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::CliCommand {
+            program: "go".to_string(),
+            args: vec!["clean".to_string(), "-modcache".to_string()],
+        },
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: vec!["go".to_string(), "gopls".to_string()],
+        guard_app_label: Some("Go".to_string()),
+        notes: None,
+    };
+
+    let _path_guard = PathPrependGuard::prepend(&fake_bin);
+    let summary = guard
+        .execute_clean(
+            &[item],
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            Some(&db),
+            &CancellationToken::new(),
+        )
+        .expect("mise shim fallback must succeed cleanly");
+
+    assert_eq!(summary.succeeded_count, 1);
+    assert_eq!(summary.failed_count, 0);
+    assert_eq!(summary.skipped_count, 0);
+    assert_eq!(summary.freed_bytes, expected_bytes);
+    assert_eq!(summary.outcomes[0].outcome, "Deleted");
+    assert!(
+        !mod_root.exists(),
+        "read-only pkg/mod tree must be completely removed with 0 leftovers"
+    );
+
+    // Also verify Shred mode on a 0o555/0o444 tree with FileDelete (e.g. orphaned GOMODCACHE).
+    let mod_shred = home.join("go/pkg/mod");
+    let sub_shred = mod_shred.join("example.org/shred@v0.1.0");
+    std::fs::create_dir_all(&sub_shred).expect("mkdir shred");
+    let sf = sub_shred.join("data.bin");
+    std::fs::write(&sf, b"shred-readonly-modcache").expect("write shred");
+    std::fs::set_permissions(&sf, std::fs::Permissions::from_mode(0o444)).expect("chmod 0444");
+    for d in [
+        sub_shred.as_path(),
+        mod_shred.join("example.org").as_path(),
+        mod_shred.as_path(),
+    ] {
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o555)).expect("chmod 0555");
+    }
+    let shred_item = CleanItem {
+        id: "dev.go:shred_test".to_string(),
+        cleaner_id: "dev.go".to_string(),
+        label: "Go Module Cache (GOMODCACHE)".to_string(),
+        path: mod_shred.clone(),
+        allowed_root: Some(home.join("go/pkg")),
+        size_bytes: 23,
+        file_count: 1,
+        category: CleanerCategory::DevGlobal,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+    let shred_sum = guard
+        .execute_clean(
+            &[shred_item],
+            DeletionMode::Shred,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect("shred on readonly Go modcache succeeds");
+    assert_eq!(shred_sum.succeeded_count, 1);
+    assert!(!mod_shred.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn readonly_cache_cleanup_never_chmods_or_deletes_symlink_targets() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let ssh_dir = home.join(".ssh");
+    std::fs::create_dir_all(&ssh_dir).expect("mkdir ssh");
+    let ssh_key = ssh_dir.join("id_ed25519");
+    std::fs::write(&ssh_key, b"PRIVATE-KEY").expect("write key");
+
+    // Outside unprotected targets marked read-only: must remain 0o444/0o555 and intact.
+    let outside_dir = home.join("Projects/keep_dir");
+    std::fs::create_dir_all(&outside_dir).expect("mkdir outside");
+    let outside_file = outside_dir.join("keep.txt");
+    std::fs::write(&outside_file, b"keep-me-intact").expect("write outside");
+    std::fs::set_permissions(&outside_file, std::fs::Permissions::from_mode(0o444))
+        .expect("chmod 0444 outside_file");
+    std::fs::set_permissions(&outside_dir, std::fs::Permissions::from_mode(0o555))
+        .expect("chmod 0555 outside_dir");
+
+    // 1. Nested symlinks inside 0o555 cache dir pointing to unprotected outside files/dirs:
+    //    only the symlink entry itself is unlinked; external targets are untouched & un-chmodded.
+    let cache_dir = home.join("go/pkg/mod");
+    let inner_dir = cache_dir.join("example.com/mod@v1.0.0");
+    std::fs::create_dir_all(&inner_dir).expect("mkdir inner");
+    let link_to_file = inner_dir.join("ext_file_link");
+    let link_to_dir = inner_dir.join("ext_dir_link");
+    symlink(&outside_file, &link_to_file).expect("symlink file");
+    symlink(&outside_dir, &link_to_dir).expect("symlink dir");
+    std::fs::set_permissions(&inner_dir, std::fs::Permissions::from_mode(0o555))
+        .expect("chmod 0555 inner");
+    std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o555))
+        .expect("chmod 0555 cache");
+
+    let paths = StandardPaths::for_home(home.clone());
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+
+    for mode in [DeletionMode::Permanent, DeletionMode::Shred] {
+        if !cache_dir.exists() {
+            std::fs::create_dir_all(&inner_dir).expect("remkdir inner");
+            symlink(&outside_file, &link_to_file).expect("symlink file");
+            symlink(&outside_dir, &link_to_dir).expect("symlink dir");
+            std::fs::set_permissions(&inner_dir, std::fs::Permissions::from_mode(0o555))
+                .expect("chmod 0555 inner");
+            std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o555))
+                .expect("chmod 0555 cache");
+        }
+        let item = make_file_item(
+            "ro-symlink-test",
+            cache_dir.clone(),
+            Some(home.join("go/pkg")),
+            8,
+        );
+        let sum = guard
+            .execute_clean(
+                &[item],
+                mode,
+                false,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+            )
+            .expect("cleanup with safe external symlinks succeeds");
+        assert_eq!(sum.succeeded_count, 1);
+        assert!(!cache_dir.exists());
+
+        let f_mode = std::fs::symlink_metadata(&outside_file)
+            .expect("outside_file intact")
+            .permissions()
+            .mode()
+            & 0o777;
+        let d_mode = std::fs::symlink_metadata(&outside_dir)
+            .expect("outside_dir intact")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(f_mode, 0o444, "external symlink target file mode changed!");
+        assert_eq!(d_mode, 0o555, "external symlink target dir mode changed!");
+        assert_eq!(
+            std::fs::read(&outside_file).expect("read outside"),
+            b"keep-me-intact"
+        );
+    }
+
+    // 2. Protected symlink inside 0o555 cache dir must fail closed with ProtectedPath.
+    let prot_cache = home.join("go/pkg/mod");
+    std::fs::create_dir_all(&prot_cache).expect("mkdir prot_cache");
+    symlink(&ssh_key, prot_cache.join("ssh_link")).expect("symlink ssh");
+    std::fs::set_permissions(&prot_cache, std::fs::Permissions::from_mode(0o555))
+        .expect("chmod 0555 prot_cache");
+    let prot_res = guard.execute_clean(
+        &[make_file_item(
+            "ro-prot-symlink",
+            prot_cache.clone(),
+            Some(home.join("go/pkg")),
+            8,
+        )],
+        DeletionMode::Permanent,
+        false,
+        &inspector,
+        None,
+        &CancellationToken::new(),
+    );
+    assert!(matches!(
+        prot_res,
+        Err(BroomieError::SafetyViolation(
+            SafetyError::ProtectedPath { .. }
+        ))
+    ));
+    assert!(ssh_key.exists());
+
+    // 3. Top-level item.path being a symlink on a `dev.go` fallback must fail closed with
+    //    SymlinkEscape and NEVER chmod or delete the symlink target.
+    let fake_bin = tmp.path().join("fake_bin");
+    write_executable_shim_script(
+        &fake_bin,
+        "go",
+        "#!/bin/sh\necho 'mise ERROR No version is set for shim: go.' >&2\nexit 1\n",
+    );
+    let mod_symlink = home.join("go/pkg/mod_link");
+    symlink(&outside_dir, &mod_symlink).expect("symlink mod_link -> outside_dir");
+    let sym_item = CleanItem {
+        id: "dev.go:sym_target".to_string(),
+        cleaner_id: "dev.go".to_string(),
+        label: "Go Module Cache (GOMODCACHE)".to_string(),
+        path: mod_symlink.clone(),
+        allowed_root: Some(home.join("go/pkg")),
+        size_bytes: 16,
+        file_count: 1,
+        category: CleanerCategory::DevGlobal,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::CliCommand {
+            program: "go".to_string(),
+            args: vec!["clean".to_string(), "-modcache".to_string()],
+        },
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+    let _path_guard = PathPrependGuard::prepend(&fake_bin);
+    let sym_res = guard.execute_clean(
+        &[sym_item],
+        DeletionMode::Permanent,
+        false,
+        &inspector,
+        None,
+        &CancellationToken::new(),
+    );
+    assert!(matches!(
+        sym_res,
+        Err(BroomieError::SafetyViolation(
+            SafetyError::SymlinkEscape { .. }
+        ))
+    ));
+    assert_eq!(
+        std::fs::symlink_metadata(&outside_dir)
+            .expect("outside_dir still exists")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o555
+    );
+    assert!(outside_file.exists());
+
+    // Restore write bit on temp dir so TempDir cleans up cleanly.
+    std::fs::set_permissions(&prot_cache, std::fs::Permissions::from_mode(0o755))
+        .expect("restore 0755");
+    std::fs::set_permissions(&outside_dir, std::fs::Permissions::from_mode(0o755))
+        .expect("restore 0755 outside");
+}
+
+#[cfg(unix)]
+#[test]
+fn opaque_cli_command_does_not_delete_path_on_shim_failure_and_sanitizes_error() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let fake_bin = tmp.path().join("fake_bin");
+    write_executable_shim_script(
+        &fake_bin,
+        "docker",
+        "#!/bin/sh\n\
+         echo 'mise ERROR No version is set for shim: docker. Run `mise use -g docker@latest`.' >&2\n\
+         echo 'mise ERROR Version: 2026.12.4 linux-x64 (2026-12-06)' >&2\n\
+         echo 'mise ERROR Run with --verbose or MISE_VERBOSE=1 for more information' >&2\n\
+         exit 1\n",
+    );
+    write_executable_shim_script(
+        &fake_bin,
+        "uv",
+        "#!/bin/sh\n\
+         echo 'No preset version installed for command uv' >&2\n\
+         exit 1\n",
+    );
+
+    let docker_state = home.join(".docker");
+    std::fs::create_dir_all(&docker_state).expect("mkdir docker");
+    let docker_cfg = docker_state.join("config.json");
+    std::fs::write(&docker_cfg, b"{\"auths\":{}}").expect("write docker cfg");
+
+    let uv_cache = home.join(".cache/uv");
+    std::fs::create_dir_all(&uv_cache).expect("mkdir uv");
+    let uv_whl = uv_cache.join("keep.whl");
+    std::fs::write(&uv_whl, b"wheel-bytes").expect("write uv");
+
+    let paths = StandardPaths::for_home(home.clone());
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+
+    let docker_item = CleanItem {
+        id: "dev.docker:system_prune".to_string(),
+        cleaner_id: "dev.docker".to_string(),
+        label: "Docker System Prune".to_string(),
+        path: docker_state.clone(),
+        allowed_root: None,
+        size_bytes: 1024,
+        file_count: 1,
+        category: CleanerCategory::DevGlobal,
+        risk: RiskLevel::Caution,
+        method: CleanMethod::CliCommand {
+            program: "docker".to_string(),
+            args: vec!["system".to_string(), "prune".to_string(), "-f".to_string()],
+        },
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+    let uv_prune_item = CleanItem {
+        id: "dev.python:uv_prune".to_string(),
+        cleaner_id: "dev.python".to_string(),
+        label: "uv Cache Prune (Unreferenced Only)".to_string(),
+        path: uv_cache.clone(),
+        allowed_root: None,
+        size_bytes: 0,
+        file_count: 1,
+        category: CleanerCategory::DevGlobal,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::CliCommand {
+            program: "uv".to_string(),
+            args: vec![
+                "cache".to_string(),
+                "prune".to_string(),
+                "--cache-dir".to_string(),
+                uv_cache.to_string_lossy().into_owned(),
+            ],
+        },
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+
+    assert!(
+        !broomie_core::safety::cli_command_supports_safe_dir_fallback(
+            &docker_item,
+            "docker",
+            &["system".into(), "prune".into(), "-f".into()],
+        )
+    );
+    assert!(
+        !broomie_core::safety::cli_command_supports_safe_dir_fallback(
+            &uv_prune_item,
+            "uv",
+            &[
+                "cache".into(),
+                "prune".into(),
+                "--cache-dir".into(),
+                uv_cache.to_string_lossy().into_owned(),
+            ],
+        )
+    );
+
+    let _path_guard = PathPrependGuard::prepend(&fake_bin);
+    let summary = guard
+        .execute_clean(
+            &[docker_item, uv_prune_item],
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect("batch returns failure summary");
+
+    assert_eq!(summary.succeeded_count, 0);
+    assert_eq!(summary.failed_count, 2);
+    assert!(
+        docker_cfg.exists(),
+        "docker config dir must NEVER be deleted on shim failure"
+    );
+    assert!(
+        uv_whl.exists(),
+        "uv cache prune must NEVER fall back to deleting entire uv cache"
+    );
+    let docker_err = summary.outcomes[0].error.as_deref().unwrap_or("");
+    assert!(
+        docker_err.contains("version-manager shim for `docker`")
+            && !docker_err.contains("Run with --verbose")
+            && !docker_err.contains("mise ERROR Version:"),
+        "expected sanitized single-line shim error, got: {docker_err}"
+    );
+
+    // Conversely, `uv cache clean --cache-dir` IS eligible for safe fallback when shim fails.
+    let uv_clean_item = CleanItem {
+        id: "dev.python:uv_clean".to_string(),
+        cleaner_id: "dev.python".to_string(),
+        label: "uv Package Cache".to_string(),
+        path: uv_cache.clone(),
+        allowed_root: Some(home.join(".cache")),
+        size_bytes: 11,
+        file_count: 1,
+        category: CleanerCategory::DevGlobal,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::CliCommand {
+            program: "uv".to_string(),
+            args: vec![
+                "cache".to_string(),
+                "clean".to_string(),
+                "--cache-dir".to_string(),
+                uv_cache.to_string_lossy().into_owned(),
+            ],
+        },
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+    let uv_sum = guard
+        .execute_clean(
+            &[uv_clean_item],
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect("uv cache clean fallback succeeds");
+    assert_eq!(uv_sum.succeeded_count, 1);
+    assert!(!uv_cache.exists());
+}
+
+#[test]
+fn clean_method_and_legacy_clean_item_serde_backwards_compatible() {
+    let legacy_json = r#"{
+        "id": "dev.go:_home_u_go_pkg_mod",
+        "cleaner_id": "dev.go",
+        "label": "Go Module Cache (GOMODCACHE)",
+        "path": "/home/u/go/pkg/mod",
+        "allowed_root": null,
+        "size_bytes": 1024,
+        "file_count": 4,
+        "category": "DevGlobal",
+        "risk": "Moderate",
+        "method": {
+            "CliCommand": {
+                "program": "go",
+                "args": ["clean", "-modcache"]
+            }
+        },
+        "selected_by_default": false,
+        "requires_elevation": null,
+        "active_pids": [],
+        "activity": null,
+        "notes": null
+    }"#;
+    let decoded: CleanItem =
+        serde_json::from_str(legacy_json).expect("legacy CleanItem JSON must deserialize");
+    assert_eq!(
+        decoded.method,
+        CleanMethod::CliCommand {
+            program: "go".to_string(),
+            args: vec!["clean".to_string(), "-modcache".to_string()],
+        }
+    );
+    assert!(decoded.guard_process_names.is_empty());
+    assert!(decoded.guard_app_label.is_none());
+
+    let encoded = serde_json::to_string(&decoded).expect("serialize CleanItem");
+    let redecoded: CleanItem = serde_json::from_str(&encoded).expect("roundtrip CleanItem");
+    assert_eq!(redecoded.method, decoded.method);
+    assert!(
+        broomie_core::safety::cli_command_supports_safe_dir_fallback(
+            &redecoded,
+            "go",
+            &["clean".to_string(), "-modcache".to_string()],
+        )
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn go_modcache_trash_mode_relaxes_validated_readonly_tree_and_never_chmods_symlinks() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let fake_bin = tmp.path().join("fake_bin");
+    write_executable_shim_script(
+        &fake_bin,
+        "go",
+        "#!/bin/sh\n\
+         echo '\x1b[31mmise ERROR\x1b[0m No version is set for shim: go.' >&2\n\
+         exit 1\n",
+    );
+    write_executable_shim_script(
+        &fake_bin,
+        "mise",
+        "#!/bin/sh\n\
+         echo 'mise ERROR go@1.22.0 is not installed' >&2\n\
+         exit 1\n",
+    );
+
+    let ssh_dir = home.join(".ssh");
+    std::fs::create_dir_all(&ssh_dir).expect("mkdir ssh");
+    let ssh_key = ssh_dir.join("id_ed25519");
+    std::fs::write(&ssh_key, b"PRIVATE-KEY").expect("write key");
+
+    // External read-only target referenced by nested symlinks: must stay 0o444/0o555 and intact.
+    let outside_dir = home.join("Projects/keep_readonly");
+    std::fs::create_dir_all(&outside_dir).expect("mkdir outside");
+    let outside_file = outside_dir.join("keep.txt");
+    std::fs::write(&outside_file, b"keep-trash-ext").expect("write outside");
+    std::fs::set_permissions(&outside_file, std::fs::Permissions::from_mode(0o444))
+        .expect("chmod 0444 outside_file");
+    std::fs::set_permissions(&outside_dir, std::fs::Permissions::from_mode(0o555))
+        .expect("chmod 0555 outside_dir");
+
+    let paths = StandardPaths::for_home(home.clone());
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+
+    // Probe whether the OS Trash backend works in this environment using a normal writable dir.
+    let canary_dir = home.join(".cache/trash-canary");
+    std::fs::create_dir_all(&canary_dir).expect("mkdir canary");
+    std::fs::write(canary_dir.join("ok.txt"), b"ok").expect("write canary");
+    #[cfg(target_os = "linux")]
+    let canon_canary = std::fs::canonicalize(&canary_dir).expect("canon canary");
+    let canary_sum = guard
+        .execute_clean(
+            &[make_file_item(
+                "canary-trash",
+                canary_dir.clone(),
+                Some(home.join(".cache")),
+                2,
+            )],
+            DeletionMode::Trash,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect("canary trash returns summary");
+    let trash_available = canary_sum.succeeded_count == 1;
+    #[cfg(target_os = "linux")]
+    if trash_available && let Ok(items) = trash::os_limited::list() {
+        let matching: Vec<_> = items
+            .into_iter()
+            .filter(|t| t.original_path() == canon_canary)
+            .collect();
+        if !matching.is_empty() {
+            trash::os_limited::purge_all(matching).expect("purge canary trash item");
+        }
+    }
+
+    // 1. execute_cli_safe_dir_fallback in DeletionMode::Trash with 0o555 root + 0o555 subdirs + 0o444 files
+    //    + nested external symlinks.
+    let mod_root = home.join("go/pkg/mod");
+    let pkg_dir = mod_root.join("github.com/example/pkg@v1.0.0");
+    let nested_dir = pkg_dir.join("internal");
+    std::fs::create_dir_all(&nested_dir).expect("mkdir modcache");
+    let f1 = pkg_dir.join("go.mod");
+    let f2 = nested_dir.join("mod.zip");
+    std::fs::write(&f1, b"module example\n").expect("write go.mod");
+    std::fs::write(&f2, b"payload-123456").expect("write zip");
+    symlink(&outside_file, nested_dir.join("ext_file_link")).expect("symlink file");
+    symlink(&outside_dir, nested_dir.join("ext_dir_link")).expect("symlink dir");
+    for f in [&f1, &f2] {
+        std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o444)).expect("chmod 0444");
+    }
+    for d in [
+        nested_dir.as_path(),
+        pkg_dir.as_path(),
+        mod_root.join("github.com/example").as_path(),
+        mod_root.join("github.com").as_path(),
+        mod_root.as_path(),
+    ] {
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o555)).expect("chmod 0555");
+    }
+    #[cfg(target_os = "linux")]
+    let canon_mod_root = std::fs::canonicalize(&mod_root).expect("canon mod_root");
+
+    {
+        let _path_guard = PathPrependGuard::prepend(&fake_bin);
+        let cli_item = CleanItem {
+            id: "dev.go:modcache_trash".to_string(),
+            cleaner_id: "dev.go".to_string(),
+            label: "Go Module Cache (GOMODCACHE)".to_string(),
+            path: mod_root.clone(),
+            allowed_root: Some(home.join("go/pkg")),
+            size_bytes: 29,
+            file_count: 2,
+            category: CleanerCategory::DevGlobal,
+            risk: RiskLevel::Moderate,
+            method: CleanMethod::CliCommand {
+                program: "go".to_string(),
+                args: vec!["clean".to_string(), "-modcache".to_string()],
+            },
+            selected_by_default: false,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
+            notes: None,
+        };
+        let cli_trash_sum = guard
+            .execute_clean(
+                &[cli_item],
+                DeletionMode::Trash,
+                false,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+            )
+            .expect("CLI fallback Trash returns summary");
+        if trash_available {
+            assert_eq!(cli_trash_sum.succeeded_count, 1);
+            assert_eq!(cli_trash_sum.failed_count, 0);
+            assert_eq!(cli_trash_sum.outcomes[0].outcome, "Trashed");
+            assert!(!mod_root.exists());
+            #[cfg(target_os = "linux")]
+            {
+                let matching: Vec<_> = trash::os_limited::list()
+                    .expect("list trash")
+                    .into_iter()
+                    .filter(|t| t.original_path() == canon_mod_root)
+                    .collect();
+                assert!(
+                    !matching.is_empty(),
+                    "trashed modcache must appear in FreeDesktop Trash"
+                );
+                trash::os_limited::purge_all(matching)
+                    .expect("purging trashed Go modcache must succeed without EACCES");
+            }
+        } else {
+            assert_eq!(cli_trash_sum.outcomes[0].outcome, "Failed");
+        }
+
+        // Also verify `mise uninstall` real error is NEVER rewritten as an unconfigured shim error.
+        let mise_item = CleanItem {
+            id: "dev.mise:uninstall_test".to_string(),
+            cleaner_id: "dev.mise".to_string(),
+            label: "mise Runtime".to_string(),
+            path: home.join(".local/share/mise/installs/go/1.22.0"),
+            allowed_root: None,
+            size_bytes: 0,
+            file_count: 1,
+            category: CleanerCategory::DevGlobal,
+            risk: RiskLevel::Moderate,
+            method: CleanMethod::CliCommand {
+                program: "mise".to_string(),
+                args: vec![
+                    "uninstall".to_string(),
+                    "--yes".to_string(),
+                    "go@1.22.0".to_string(),
+                ],
+            },
+            selected_by_default: false,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
+            notes: None,
+        };
+        let mise_sum = guard
+            .execute_clean(
+                &[mise_item],
+                DeletionMode::Trash,
+                false,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+            )
+            .expect("mise uninstall batch returns failure summary");
+        assert_eq!(mise_sum.failed_count, 1);
+        let mise_err = mise_sum.outcomes[0].error.as_deref().unwrap_or("");
+        assert!(
+            mise_err.contains("mise ERROR go@1.22.0 is not installed")
+                && !mise_err.contains("version-manager shim for"),
+            "mise CLI error must not be rewritten as shim error: {mise_err}"
+        );
+    }
+
+    // 2. Direct CleanMethod::FileDelete in DeletionMode::Trash with 0o755 root + 0o555 subdirs
+    //    + 0o444 files + nested external symlinks (protects against Trash-poisoning layout).
+    let fd_mod = home.join("go/pkg/mod_filedelete");
+    let fd_sub = fd_mod.join("example.org/ro@v0.2.0");
+    std::fs::create_dir_all(&fd_sub).expect("mkdir fd_sub");
+    let fd_file = fd_sub.join("pkg.go");
+    std::fs::write(&fd_file, b"package ro\n").expect("write pkg.go");
+    symlink(&outside_file, fd_sub.join("ext_file_link")).expect("symlink file");
+    symlink(&outside_dir, fd_sub.join("ext_dir_link")).expect("symlink dir");
+    std::fs::set_permissions(&fd_file, std::fs::Permissions::from_mode(0o444)).expect("chmod 0444");
+    for d in [fd_sub.as_path(), fd_mod.join("example.org").as_path()] {
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o555)).expect("chmod 0555");
+    }
+    #[cfg(target_os = "linux")]
+    let canon_fd_mod = std::fs::canonicalize(&fd_mod).expect("canon fd_mod");
+
+    let fd_sum = guard
+        .execute_clean(
+            &[make_file_item(
+                "dev.go:filedelete_trash",
+                fd_mod.clone(),
+                Some(home.join("go/pkg")),
+                11,
+            )],
+            DeletionMode::Trash,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect("FileDelete Trash returns summary");
+    if trash_available {
+        assert_eq!(fd_sum.succeeded_count, 1);
+        assert_eq!(fd_sum.outcomes[0].outcome, "Trashed");
+        assert!(!fd_mod.exists());
+        #[cfg(target_os = "linux")]
+        {
+            let matching: Vec<_> = trash::os_limited::list()
+                .expect("list trash")
+                .into_iter()
+                .filter(|t| t.original_path() == canon_fd_mod)
+                .collect();
+            assert!(!matching.is_empty());
+            trash::os_limited::purge_all(matching)
+                .expect("purging trashed 0o755/0o555 tree must succeed without EACCES");
+        }
+    }
+
+    // 3. Direct FileDelete in DeletionMode::Trash on a standalone 0o444 regular file.
+    let ro_single = home.join("go/pkg/readonly-single.txt");
+    std::fs::write(&ro_single, b"readonly-single").expect("write ro_single");
+    std::fs::set_permissions(&ro_single, std::fs::Permissions::from_mode(0o444))
+        .expect("chmod 0444 ro_single");
+    #[cfg(target_os = "linux")]
+    let canon_ro_single = std::fs::canonicalize(&ro_single).expect("canon ro_single");
+    let ro_single_sum = guard
+        .execute_clean(
+            &[make_file_item(
+                "ro-single-trash",
+                ro_single.clone(),
+                Some(home.join("go/pkg")),
+                15,
+            )],
+            DeletionMode::Trash,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect("Trash on 0o444 regular file returns summary");
+    if trash_available {
+        assert_eq!(ro_single_sum.succeeded_count, 1);
+        assert!(!ro_single.exists());
+        #[cfg(target_os = "linux")]
+        {
+            let matching: Vec<_> = trash::os_limited::list()
+                .expect("list trash")
+                .into_iter()
+                .filter(|t| t.original_path() == canon_ro_single)
+                .collect();
+            if !matching.is_empty() {
+                trash::os_limited::purge_all(matching).expect("purge ro_single");
+            }
+        }
+    }
+
+    // 4. External symlink targets must remain completely untouched and un-chmodded (0o444/0o555).
+    assert_eq!(
+        std::fs::symlink_metadata(&outside_file)
+            .expect("outside_file intact")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o444,
+        "external symlink target file permissions must never change during Trash"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&outside_dir)
+            .expect("outside_dir intact")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o555,
+        "external symlink target dir permissions must never change during Trash"
+    );
+    assert_eq!(
+        std::fs::read(&outside_file).expect("read outside"),
+        b"keep-trash-ext"
+    );
+
+    // 5. Protected symlink inside 0o555 tree in DeletionMode::Trash must fail closed with
+    //    ProtectedPath BEFORE relaxing any directory/file permissions.
+    let prot_root = home.join("go/pkg/mod_prot");
+    let prot_sub = prot_root.join("sub");
+    std::fs::create_dir_all(&prot_sub).expect("mkdir prot_sub");
+    let prot_leaf = prot_sub.join("a.txt");
+    std::fs::write(&prot_leaf, b"keep-mode").expect("write prot_leaf");
+    symlink(&ssh_key, prot_sub.join("ssh_link")).expect("symlink ssh");
+    std::fs::set_permissions(&prot_leaf, std::fs::Permissions::from_mode(0o444))
+        .expect("chmod 0444 prot_leaf");
+    std::fs::set_permissions(&prot_sub, std::fs::Permissions::from_mode(0o555))
+        .expect("chmod 0555 prot_sub");
+    std::fs::set_permissions(&prot_root, std::fs::Permissions::from_mode(0o555))
+        .expect("chmod 0555 prot_root");
+
+    let prot_res = guard.execute_clean(
+        &[make_file_item(
+            "prot-trash-no-chmod",
+            prot_root.clone(),
+            Some(home.join("go/pkg")),
+            9,
+        )],
+        DeletionMode::Trash,
+        false,
+        &inspector,
+        None,
+        &CancellationToken::new(),
+    );
+    assert!(matches!(
+        prot_res,
+        Err(BroomieError::SafetyViolation(
+            SafetyError::ProtectedPath { .. }
+        ))
+    ));
+    assert_eq!(
+        std::fs::symlink_metadata(&prot_root)
+            .expect("prot_root")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o555,
+        "rejected tree must NOT be chmodded before validation completes"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&prot_sub)
+            .expect("prot_sub")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o555
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&prot_leaf)
+            .expect("prot_leaf")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o444
+    );
+    assert!(ssh_key.exists());
+
+    // Restore write bits so TempDir cleans up cleanly.
+    for d in [
+        outside_dir.as_path(),
+        prot_root.as_path(),
+        prot_sub.as_path(),
+    ] {
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).expect("restore 0755");
+    }
+    if mod_root.exists() {
+        for d in [
+            mod_root.as_path(),
+            mod_root.join("github.com").as_path(),
+            mod_root.join("github.com/example").as_path(),
+            pkg_dir.as_path(),
+            nested_dir.as_path(),
+        ] {
+            if d.exists() {
+                std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755))
+                    .expect("restore 0755");
+            }
+        }
+    }
+    if fd_mod.exists() {
+        for d in [fd_mod.join("example.org").as_path(), fd_sub.as_path()] {
+            if d.exists() {
+                std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755))
+                    .expect("restore 0755");
+            }
+        }
+    }
+}
