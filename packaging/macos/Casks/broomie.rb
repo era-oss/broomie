@@ -3,8 +3,8 @@ cask "broomie" do
   arch arm: "aarch64-apple-darwin", intel: "x86_64-apple-darwin"
 
   version "1.1.0"
-  sha256 arm:   "0000000000000000000000000000000000000000000000000000000000000000",
-         intel: "0000000000000000000000000000000000000000000000000000000000000000"
+  sha256 arm:   "56c107653c6eb9fa864e0d08b3422dd9f9a58fa1eba723a1caf220130cd0be9c",
+         intel: "02376f7b204750a6e73fd8b29c2a1ec671f3836c3472692868c0311f35a3d1b3"
 
   url "https://github.com/era-oss/broomie/releases/download/v#{version}/broomie-gui-v#{version}-#{arch}.dmg",
       verified: "github.com/era-oss/broomie/"
