@@ -3,10 +3,12 @@
 pub mod celebration;
 pub mod charts;
 pub mod detail_inspector;
+pub mod filter_bar;
 pub mod header;
 pub mod inspector;
 pub mod markdown;
 pub mod modals;
+pub mod progress_bar;
 pub mod sidebar;
 pub mod skeleton;
 pub mod toasts;

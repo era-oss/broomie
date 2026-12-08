@@ -146,6 +146,7 @@ fn protocol_roundtrip_and_schema_validation() {
         finished_at: None,
         event_count: 3,
         error: None,
+        dedup_key: Some("scan.disk_tree".to_string()),
     };
     let status = DaemonStatusInfo {
         pid: 4242,
@@ -298,6 +299,16 @@ fn protocol_roundtrip_and_schema_validation() {
     );
     assert!(schema["$defs"]["DaemonStatusInfo"]["properties"]["pid"].is_object());
     assert!(schema["$defs"]["BackgroundJobInfo"]["properties"]["job_id"].is_object());
+    assert!(schema["$defs"]["BackgroundJobInfo"]["properties"]["dedup_key"].is_object());
+
+    // Wire compatibility: older peers omitting `dedup_key` still deserialize cleanly,
+    // and `dedup_key: None` is omitted from serialized JSON.
+    let legacy_json = r#"{"job_id":"job-9","label":"legacy","state":"running","started_at":"2026-01-01T00:00:00Z","finished_at":null,"event_count":0,"error":null}"#;
+    let legacy_job: BackgroundJobInfo =
+        serde_json::from_str(legacy_json).expect("deserialize legacy BackgroundJobInfo");
+    assert_eq!(legacy_job.dedup_key, None);
+    let re_json = serde_json::to_string(&legacy_job).expect("serialize BackgroundJobInfo");
+    assert!(!re_json.contains("dedup_key"));
 }
 
 #[cfg(unix)]
@@ -1025,6 +1036,7 @@ async fn security_isolation_elevated_ipc_rejected_and_local_routing_plus_standal
                 credential: ElevationCredential::Password(ElevationPassword::new(
                     "secret-never-sent".to_string(),
                 )),
+                allow_permanent_for_elevated: false,
             }),
         },
     )
@@ -1112,6 +1124,7 @@ async fn security_isolation_elevated_ipc_rejected_and_local_routing_plus_standal
                 mode: DeletionMode::DryRun,
                 allow_active: false,
                 credential: ElevationCredential::NativePrompt,
+                allow_permanent_for_elevated: false,
             },
             ev_tx,
             CancellationToken::new(),
@@ -1600,6 +1613,7 @@ async fn create_disk_image_is_mutating_and_disconnect_fails_pending_and_new_rpcs
                 mode: DeletionMode::DryRun,
                 allow_active: false,
                 credential: ElevationCredential::NativePrompt,
+                allow_permanent_for_elevated: false,
             },
             elev_tx,
             CancellationToken::new(),
@@ -1933,6 +1947,7 @@ async fn newer_schema_db_degrades_gracefully_without_crashing_or_corrupting() {
                     mode: DeletionMode::DryRun,
                     allow_active: false,
                     credential: ElevationCredential::NativePrompt,
+                    allow_permanent_for_elevated: false,
                 },
                 tx,
                 CancellationToken::new(),
@@ -3969,4 +3984,197 @@ async fn caller_cancel_while_waiting_on_reconnect_does_not_abort_other_waiters()
     if let Some(h) = srv2_task {
         h.await.expect("srv2 joined");
     }
+}
+
+#[tokio::test]
+async fn apply_update_busy_check_and_failed_download_never_stop_running_daemon() {
+    use broomie_core::{
+        SelfUpdateRequest, UpdateCheckResult, UpdateInstallTarget, UpdatePackage,
+        check_daemon_busy_for_self_update, run_self_update_with_pre_swap,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (paths, backend) = isolated_backend(&tmp);
+    let ep = isolated_endpoint(&tmp, "update_order_check");
+    let sd = CancellationToken::new();
+    let srv_handle = start_bound_server(ep.clone(), backend, None, sd.clone()).await;
+
+    // 1. Read-only busy check succeeds without stopping the running idle daemon.
+    check_daemon_busy_for_self_update(&ep)
+        .await
+        .expect("idle busy check succeeds");
+    assert!(
+        connect_existing(&ep, ClientKind::Cli)
+            .await
+            .expect("connect")
+            .is_some(),
+        "read-only busy check must leave running daemon alive"
+    );
+
+    // 2. Cancelled or failing self-update download/verify must NEVER trigger pre_swap_hook (daemon shutdown).
+    let hook_called = AtomicBool::new(false);
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+
+    let mut check = UpdateCheckResult {
+        current_version: "0.9.0".to_string(),
+        latest_version: "1.0.0".to_string(),
+        update_available: true,
+        release_url: "https://github.com/era-oss/broomie/releases/tag/v1.0.0".to_string(),
+        asset_name: Some("broomie-cli-x86_64-unknown-linux-gnu.tar.xz".to_string()),
+        asset_url: Some(
+            "https://github.com/era-oss/broomie/releases/download/v1.0.0/broomie-cli-x86_64-unknown-linux-gnu.tar.xz"
+                .to_string(),
+        ),
+        sha256_url: Some(
+            "https://github.com/era-oss/broomie/releases/download/v1.0.0/broomie-cli-x86_64-unknown-linux-gnu.tar.xz.sha256"
+                .to_string(),
+        ),
+        ..Default::default()
+    };
+
+    let target = UpdateInstallTarget::StandaloneBinary {
+        exe: tmp.path().join("bin/broomie"),
+    };
+    let res = run_self_update_with_pre_swap(
+        &SelfUpdateRequest {
+            info: &check,
+            target: &target,
+            package: UpdatePackage::Cli,
+            target_triple: "x86_64-unknown-linux-gnu",
+            staging_root: &paths.cache_dir.join("updates"),
+        },
+        &mut |_| {},
+        &cancelled,
+        || {
+            hook_called.store(true, Ordering::SeqCst);
+            Ok(())
+        },
+    );
+    assert!(res.is_err());
+    assert!(
+        !hook_called.load(Ordering::SeqCst),
+        "pre_swap_hook must not stop daemon when update fails or cancels before swap"
+    );
+
+    // Non-allowlisted URL also aborts before pre_swap_hook.
+    check.asset_url = Some("https://evil.example/broomie.tar.xz".to_string());
+    let fresh_cancel = CancellationToken::new();
+    let res_bad_url = run_self_update_with_pre_swap(
+        &SelfUpdateRequest {
+            info: &check,
+            target: &target,
+            package: UpdatePackage::Cli,
+            target_triple: "x86_64-unknown-linux-gnu",
+            staging_root: &paths.cache_dir.join("updates"),
+        },
+        &mut |_| {},
+        &fresh_cancel,
+        || {
+            hook_called.store(true, Ordering::SeqCst);
+            Ok(())
+        },
+    );
+    assert!(res_bad_url.is_err());
+    assert!(!hook_called.load(Ordering::SeqCst));
+
+    // Daemon must still be alive and serving after failed update attempts.
+    assert!(
+        connect_existing(&ep, ClientKind::Cli)
+            .await
+            .expect("connect")
+            .is_some(),
+        "daemon must stay alive after failed/cancelled update"
+    );
+
+    sd.cancel();
+    srv_handle.await.expect("join").expect("clean shutdown");
+}
+
+#[test]
+fn daemon_wire_compat_clean_items_elevated_allow_permanent_field() {
+    use broomie_core::platform::ElevationTool;
+
+    let item = CleanItem {
+        id: "system.linux:coredump".to_string(),
+        cleaner_id: "system.linux".to_string(),
+        category: CleanerCategory::System,
+        label: "systemd Coredumps".to_string(),
+        path: PathBuf::from("/var/lib/systemd/coredump"),
+        allowed_root: None,
+        size_bytes: 4096,
+        file_count: 1,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::CliCommand {
+            program: "find".to_string(),
+            args: vec!["/var/lib/systemd/coredump".to_string()],
+        },
+        selected_by_default: false,
+        requires_elevation: Some(ElevationPlan {
+            tool: ElevationTool::Sudo,
+            command: "sudo".to_string(),
+            args: vec!["find".to_string(), "/var/lib/systemd/coredump".to_string()],
+            description: "Remove coredumps".to_string(),
+            requires_tty: false,
+            target_program: "find".to_string(),
+            target_args: vec!["/var/lib/systemd/coredump".to_string()],
+            supports_password_stdin: false,
+        }),
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+
+    // 1. Default (`false`) omits the field on the wire for legacy compatibility.
+    let default_cmd = CoreCommand::CleanItemsElevated {
+        items: vec![item.clone()],
+        mode: DeletionMode::Trash,
+        allow_active: false,
+        credential: ElevationCredential::NativePrompt,
+        allow_permanent_for_elevated: false,
+    };
+    let wire_default = serde_json::to_string(&ClientFrame::Execute {
+        req_id: 7,
+        cmd: Box::new(default_cmd),
+    })
+    .expect("serialize default CleanItemsElevated frame");
+    assert!(
+        !wire_default.contains("allow_permanent_for_elevated"),
+        "default false must omit allow_permanent_for_elevated from wire JSON: {wire_default}"
+    );
+    let parsed_default: ClientFrame =
+        serde_json::from_str(&wire_default).expect("deserialize legacy frame without field");
+    assert!(matches!(
+        parsed_default,
+        ClientFrame::Execute { req_id: 7, cmd }
+            if matches!(*cmd, CoreCommand::CleanItemsElevated { allow_permanent_for_elevated: false, .. })
+    ));
+
+    // 2. Explicit `true` serializes and round-trips through ClientFrame NDJSON JSON.
+    let consented_cmd = CoreCommand::CleanItemsElevated {
+        items: vec![item],
+        mode: DeletionMode::Trash,
+        allow_active: false,
+        credential: ElevationCredential::NativePrompt,
+        allow_permanent_for_elevated: true,
+    };
+    let wire_consented = serde_json::to_string(&ClientFrame::Execute {
+        req_id: 8,
+        cmd: Box::new(consented_cmd),
+    })
+    .expect("serialize consented CleanItemsElevated frame");
+    assert!(
+        wire_consented.contains("\"allow_permanent_for_elevated\":true"),
+        "explicit true must be emitted on the wire: {wire_consented}"
+    );
+    let parsed_consented: ClientFrame =
+        serde_json::from_str(&wire_consented).expect("deserialize consented frame");
+    assert!(matches!(
+        parsed_consented,
+        ClientFrame::Execute { req_id: 8, cmd }
+            if matches!(*cmd, CoreCommand::CleanItemsElevated { allow_permanent_for_elevated: true, mode: DeletionMode::Trash, .. })
+    ));
 }

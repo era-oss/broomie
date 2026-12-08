@@ -1361,7 +1361,13 @@ fn decode_audio_metadata(
         .filter(|&ms| ms > 0);
     let bitrate = props.audio_bitrate().or_else(|| props.overall_bitrate());
     let is_lossless = match tagged.file_type() {
-        FileType::Flac | FileType::Wav | FileType::Aiff | FileType::Ape | FileType::WavPack => true,
+        FileType::Flac
+        | FileType::Wav
+        | FileType::Aiff
+        | FileType::Ape
+        | FileType::WavPack
+        | FileType::Dsf
+        | FileType::Dff => true,
         FileType::Mp4 => is_mp4_lossless(path),
         _ => default_is_lossless,
     };

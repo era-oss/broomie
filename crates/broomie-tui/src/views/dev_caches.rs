@@ -38,20 +38,21 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         .constraints([Constraint::Length(1), Constraint::Min(3)])
         .split(area);
 
-    let sub_labels = [
-        tr_pick(state.language, "Caches", "Bộ nhớ đệm"),
-        tr_pick(state.language, "AI Models", "Mô hình AI"),
-        tr_pick(state.language, "Agents Data", "Dữ liệu Agent"),
-        tr_pick(state.language, "Git Hygiene", "Vệ sinh Git"),
-        tr_pick(state.language, "Dev Infra", "Hạ tầng Dev"),
-    ];
-    let active_idx = match state.dev_subview {
-        DevSubView::Caches => 0,
-        DevSubView::AiModels => 1,
-        DevSubView::AgentStorage => 2,
-        DevSubView::GitHygiene => 3,
-        DevSubView::DevInfra => 4,
-    };
+    let visible = DevSubView::visible_list(state.ui_mode());
+    let sub_labels: Vec<&str> = visible
+        .iter()
+        .map(|s| match s {
+            DevSubView::Caches => tr_pick(state.language, "Caches", "Bộ nhớ đệm"),
+            DevSubView::AiModels => tr_pick(state.language, "AI Models", "Mô hình AI"),
+            DevSubView::AgentStorage => tr_pick(state.language, "Agents Data", "Dữ liệu Agent"),
+            DevSubView::GitHygiene => tr_pick(state.language, "Git Hygiene", "Vệ sinh Git"),
+            DevSubView::DevInfra => tr_pick(state.language, "Dev Infra", "Hạ tầng Dev"),
+        })
+        .collect();
+    let active_idx = visible
+        .iter()
+        .position(|&s| s == state.dev_subview)
+        .unwrap_or(0);
 
     let right_badge = match state.dev_subview {
         DevSubView::Caches => {
@@ -1640,6 +1641,28 @@ fn render_git_hygiene_inspector(
             for rec in &repo.recommendations {
                 lines.push(Line::from(format!("• {rec}")));
             }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "[g] {}",
+                    tr(state.language, "git_hygiene.repo.optimize_selected_btn")
+                ),
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            if let Some(opt) = &state.last_git_optimize {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "{}: {}/{} ({})",
+                        tr(state.language, "git_hygiene.repo.summary_title"),
+                        opt.succeeded,
+                        opt.attempted,
+                        format_bytes(opt.total_reclaimed_bytes),
+                    ),
+                    Style::default().fg(palette.success),
+                )));
+            }
         }
     }
 
@@ -2123,6 +2146,15 @@ fn render_dev_infra_inspector(
                 lines.push(Line::from(format!("  $ {cmd}")));
             }
             lines.push(Line::from(disk.compaction_plan.note.clone()));
+            if disk.runtime == VmDiskRuntime::Wsl2 {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    format!("[K] {}", tr(state.language, "wsl_compact.compact_btn")),
+                    Style::default()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                )));
+            }
         }
     }
 

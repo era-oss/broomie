@@ -2,7 +2,7 @@
 //! and Linux in-window PopupMenu / FieldMenu fallbacks.
 
 use broomie_core::cleaners::{GitRepoOptimizePreset, plan_git_repo_optimize_commands};
-use broomie_core::platform::OsKind;
+use broomie_core::platform::{OsKind, PrivilegeLevel};
 use broomie_core::{BackgroundJobState, BlockingProcessKind, DeletionMode, Language, ThemeKind};
 use broomie_i18n::{tr, tr_args, tr_fmt};
 use rune::{
@@ -120,7 +120,10 @@ fn mount_confirm_modal<S: GuiHost>(
 
     let is_uninstall_review = matches!(modal.action, GuiConfirmAction::UninstallApp { .. })
         && state.uninstall_review.is_some();
-    let is_basket_confirm = matches!(modal.action, GuiConfirmAction::CleanCollectorBasket { .. });
+    let is_basket_confirm = matches!(
+        modal.action,
+        GuiConfirmAction::CleanCollectorBasket { .. } | GuiConfirmAction::CleanLargeFiles { .. }
+    );
     let update_modal = matches!(modal.action, GuiConfirmAction::ApplyUpdate { .. });
     let update_force = matches!(modal.action, GuiConfirmAction::ApplyUpdate { force: true });
     let update_bg_work = if update_modal {
@@ -240,6 +243,33 @@ fn mount_confirm_modal<S: GuiHost>(
                         .w_full(),
                 ),
         );
+    }
+    if let Some(breakdown) = confirm_elevated_trash_breakdown(state, &modal.action) {
+        let elev_s = breakdown.elevated_permanent_count.to_string();
+        let detail = if breakdown.trash_user_count > 0 {
+            let trash_s = breakdown.trash_user_count.to_string();
+            tr_fmt(
+                lang,
+                "clean.confirm.elevated_trash_mixed_warning",
+                &[("elev_count", &elev_s), ("trash_count", &trash_s)],
+            )
+        } else {
+            tr_fmt(
+                lang,
+                "clean.confirm.elevated_trash_only_warning",
+                &[("elev_count", &elev_s)],
+            )
+        };
+        content = content.child(callout_banner(
+            theme,
+            "confirm-elevated-permanent-warning",
+            tr(lang, "clean.confirm.elevated_permanent_title"),
+            detail,
+            k.c.warning.fg,
+            k.c.warning.bg,
+            k.c.warning.border,
+            Vec::new(),
+        ));
     }
 
     if let (GuiConfirmAction::UninstallApp { remnants_only, .. }, Some(review)) =
@@ -725,7 +755,9 @@ fn mount_confirm_modal<S: GuiHost>(
         );
     }
 
-    if let GuiConfirmAction::CleanCollectorBasket { items, .. } = &modal.action {
+    if let GuiConfirmAction::CleanCollectorBasket { items, .. }
+    | GuiConfirmAction::CleanLargeFiles { items, .. } = &modal.action
+    {
         let risk_review = state.basket_risk_review.as_ref();
         if risk_review.is_some_and(|r| r.scanning) {
             content = content.child(callout_banner(
@@ -784,6 +816,14 @@ fn mount_confirm_modal<S: GuiHost>(
                     k.c.warning.fg,
                     k.c.warning.bg,
                     k.c.warning.border,
+                ));
+            } else if report.is_some_and(|r| r.is_cloud_placeholder) {
+                item_row = item_row.child(status_pill(
+                    theme,
+                    tr(lang, "space_lens.basket_badge_cloud_only"),
+                    k.c.info.fg,
+                    k.c.info.bg,
+                    k.c.info.border,
                 ));
             }
             basket_list = basket_list.child(
@@ -883,6 +923,33 @@ fn mount_confirm_modal<S: GuiHost>(
                     k.c.warning.fg,
                     k.c.warning.bg,
                     k.c.warning.border,
+                    Vec::new(),
+                ));
+            }
+            if review.any_cloud_placeholder() {
+                let mut providers: Vec<&str> = Vec::new();
+                for p in review
+                    .reports
+                    .iter()
+                    .filter(|r| r.is_cloud_placeholder)
+                    .filter_map(|r| r.cloud_provider.as_deref())
+                {
+                    if !providers.contains(&p) {
+                        providers.push(p);
+                    }
+                }
+                let mut note = tr(lang, "space_lens.basket_risk_cloud_note").to_string();
+                if !providers.is_empty() {
+                    note = format!("{note} ({})", providers.join(", "));
+                }
+                content = content.child(callout_banner(
+                    theme,
+                    "confirm-basket-cloud-placeholder-warning",
+                    tr(lang, "space_lens.basket_risk_cloud_title"),
+                    note,
+                    k.c.info.fg,
+                    k.c.info.bg,
+                    k.c.info.border,
                     Vec::new(),
                 ));
             }
@@ -1528,6 +1595,7 @@ fn mount_confirm_modal<S: GuiHost>(
                 || matches!(
                     &modal.action,
                     GuiConfirmAction::CleanCollectorBasket { items, .. }
+                    | GuiConfirmAction::CleanLargeFiles { items, .. }
                         if !r.is_ready_for(items) || r.all_hard_blocked(items)
                 )
         });
@@ -1543,6 +1611,8 @@ fn mount_confirm_modal<S: GuiHost>(
         tr(lang, "recovery.trash.empty_btn_danger")
     } else if update_force {
         tr(lang, "update.force_btn")
+    } else if update_modal {
+        tr(lang, "update.apply_btn")
     } else if let GuiConfirmAction::OptimizeGitRepos { dry_run, .. } = &modal.action {
         tr(
             lang,
@@ -2026,13 +2096,20 @@ fn mount_update_available_modal<S: GuiHost>(
                 tr(lang, "update.external_pkg_copied"),
                 dispatch,
             ));
-    } else if let Some(asset_name) = upd.asset_name.as_deref().filter(|a| !a.is_empty()) {
-        version_card = version_card.child(kv_row(
-            theme,
-            tr(lang, "update.asset_label"),
-            asset_name,
-            true,
-        ));
+    } else {
+        let (planned_asset, _, planned_size) = state.planned_update_asset_display(upd);
+        if let Some(asset_name) = planned_asset.as_deref().filter(|a| !a.is_empty()) {
+            let asset_val = match planned_size {
+                Some(sz) if sz > 0 => format!("{asset_name} ({})", format_bytes(sz)),
+                _ => asset_name.to_string(),
+            };
+            version_card = version_card.child(kv_row(
+                theme,
+                tr(lang, "update.asset_label"),
+                asset_val,
+                true,
+            ));
+        }
     }
     content = content.child(version_card);
 
@@ -2142,7 +2219,7 @@ fn mount_update_available_modal<S: GuiHost>(
                     .control_size(ControlSize::Small)
                     .disabled(state.update_applying)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ApplyVerifiedUpdate);
+                        dispatch(s, tx, GuiAction::ApplyVerifiedUpdateFromPopup);
                     })
                     .build(k)
                     .key("update-popup-update-btn"),
@@ -2171,6 +2248,31 @@ fn mount_update_available_modal<S: GuiHost>(
         })
         .child(body)
         .build(k, layer);
+}
+
+fn confirm_elevated_trash_breakdown(
+    state: &GuiState,
+    action: &GuiConfirmAction,
+) -> Option<broomie_core::CleanBatchModeBreakdown> {
+    if state.profile.privilege != PrivilegeLevel::User {
+        return None;
+    }
+    let (items, mode) = match action {
+        GuiConfirmAction::CleanItems { items, mode, .. }
+        | GuiConfirmAction::CleanGitWorktrees { items, mode, .. }
+        | GuiConfirmAction::CleanMediaDuplicates { items, mode }
+        | GuiConfirmAction::CleanExactDuplicates { items, mode }
+        | GuiConfirmAction::CleanHygiene { items, mode }
+        | GuiConfirmAction::CleanBrokenFiles { items, mode }
+        | GuiConfirmAction::CleanOrphans { items, mode }
+        | GuiConfirmAction::CleanExternalVolume { items, mode } => (items.as_slice(), *mode),
+        _ => return None,
+    };
+    if mode != DeletionMode::Trash {
+        return None;
+    }
+    let breakdown = broomie_core::classify_clean_batch_modes(items, state.profile.privilege);
+    (breakdown.elevated_permanent_count > 0).then_some(breakdown)
 }
 
 fn mount_elevation_modal<S: GuiHost>(
@@ -2268,6 +2370,47 @@ fn mount_elevation_modal<S: GuiHost>(
         target_summary,
         false,
     ));
+
+    if matches!(
+        prompt.target,
+        crate::state::ElevationTarget::CleanBatch {
+            mode: DeletionMode::Trash,
+            allow_permanent_for_elevated: true,
+            ..
+        }
+    ) && !prompt.elevated_items.is_empty()
+    {
+        let breakdown =
+            broomie_core::classify_clean_batch_modes(&prompt.items, state.profile.privilege);
+        let elev_s = breakdown
+            .elevated_permanent_count
+            .max(prompt.elevated_items.len())
+            .to_string();
+        let detail = if breakdown.trash_user_count > 0 {
+            let trash_s = breakdown.trash_user_count.to_string();
+            tr_fmt(
+                lang,
+                "clean.confirm.elevated_trash_mixed_warning",
+                &[("elev_count", &elev_s), ("trash_count", &trash_s)],
+            )
+        } else {
+            tr_fmt(
+                lang,
+                "clean.confirm.elevated_trash_only_warning",
+                &[("elev_count", &elev_s)],
+            )
+        };
+        content = content.child(callout_banner(
+            theme,
+            "elevation-permanent-warning",
+            tr(lang, "clean.confirm.elevated_permanent_title"),
+            detail,
+            k.c.warning.fg,
+            k.c.warning.bg,
+            k.c.warning.border,
+            Vec::new(),
+        ));
+    }
 
     if !cmd_preview.is_empty() {
         content = content.child(copyable_command_box_localized(
@@ -4296,6 +4439,7 @@ mod tests {
                 finished_at: None,
                 event_count: 12,
                 error: None,
+                dedup_key: None,
             });
         });
         rt.frame(0.0);

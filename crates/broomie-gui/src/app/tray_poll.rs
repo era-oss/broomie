@@ -3,10 +3,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use broomie_core::{
-    BackendMode, BroomieError, CoreBackend, CoreCommand, DiagnosticLevel, Language,
-    RealCoreBackend, ScanProfile, write_clean_report_ledger,
+    BackendMode, BroomieError, CoreBackend, CoreCommand, DEFAULT_UPDATE_REPO, DiagnosticLevel,
+    Language, RealCoreBackend, ScanProfile, UpdatePackage, write_clean_report_ledger,
 };
-use broomie_i18n::tr;
+use broomie_i18n::{tr, tr_fmt};
 use rune::{
     AppHandle, Chord, FieldMenuRequest, FileDialogOptions, KeyEvent, PopupMenuRequest, Tray,
     TrayEvent, TrayIcon, TrayItem, TraySpec, Tx,
@@ -14,7 +14,10 @@ use rune::{
 use tokio::sync::mpsc;
 
 use super::dispatch::dispatch_live;
-use super::tasks::{GuiTaskManager, TaskSlot, on_slot_cancelled, sync_task_state};
+use super::tasks::{
+    GuiTaskManager, SpawnOutcome, SpawnPolicy, TaskSlot, on_slot_cancelled,
+    record_completed_job_notice_if_last, sync_task_state,
+};
 use crate::state::{
     AppsSubView, DevCachesSubView, DiskSubView, DupesMode, FilePickTarget, FolderPickTarget,
     GUI_LIST_PAGE_SIZE, GuiAction, GuiHub, GuiListKind, GuiSection, GuiState, GuiToastLevel,
@@ -28,6 +31,7 @@ pub(super) const LIVE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 pub(super) const TRAY_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const JOBS_DRAWER_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const JOBS_DRAWER_TICK_INTERVAL: Duration = Duration::from_secs(1);
+const AUTO_UPDATE_RECHECK_INTERVAL: Duration = Duration::from_secs(12 * 3600);
 
 /// Returns `true` when `err` indicates the shared daemon IPC connection closed or broke.
 pub(crate) fn is_daemon_ipc_disconnect_error(err: &BroomieError) -> bool {
@@ -113,7 +117,7 @@ pub(super) fn schedule_toast_prune(gui: &GuiState, tx: &mut Tx) {
 }
 
 /// Compact fingerprint of tray-visible state used to skip redundant OS tray IPC calls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TrayFingerprint {
     pub lang: Language,
     pub health_score: Option<u8>,
@@ -121,12 +125,25 @@ pub(crate) struct TrayFingerprint {
     pub sentinel_installed: bool,
     pub window_visible: bool,
     pub update_available: bool,
+    pub update_ready_version: Option<String>,
+    pub update_latest_version: Option<String>,
     pub reclaimed_30d_bytes: Option<u64>,
     pub low_disk_alert_count: usize,
 }
 
 impl TrayFingerprint {
     pub(crate) fn from_gui(gui: &GuiState, window_visible: bool) -> Self {
+        let update_ready_version = gui
+            .last_update_apply
+            .as_ref()
+            .map(|a| a.new_version.clone());
+        let update_latest_version = gui
+            .update_check
+            .as_ref()
+            .filter(|u| {
+                u.update_available && !gui.config.is_update_version_skipped(&u.latest_version)
+            })
+            .map(|u| u.latest_version.clone());
         Self {
             lang: gui.active_lang(),
             health_score: gui.health_score().map(|h| h.score),
@@ -140,6 +157,8 @@ impl TrayFingerprint {
                 .update_check
                 .as_ref()
                 .is_some_and(|u| u.update_available),
+            update_ready_version,
+            update_latest_version,
             reclaimed_30d_bytes: gui
                 .space_reclaimed_analytics
                 .as_ref()
@@ -156,7 +175,7 @@ pub(crate) fn should_sync_tray(
     last_fingerprint: &mut Option<TrayFingerprint>,
     next: TrayFingerprint,
 ) -> bool {
-    if *last_fingerprint == Some(next) {
+    if last_fingerprint.as_ref() == Some(&next) {
         return false;
     }
     *last_fingerprint = Some(next);
@@ -179,6 +198,7 @@ pub struct RuneAppState {
     pub(super) field_menu: Option<FieldMenuRequest>,
     pub(super) last_live_poll: Instant,
     pub(super) last_tray_poll: Instant,
+    pub(super) last_auto_update_check: Instant,
     pub(super) last_auto_fetched_snapshot: Option<String>,
     pub(super) last_auto_fetched_source: Option<PathBuf>,
     pub(super) force_update_detaching_gen: Option<u64>,
@@ -214,10 +234,52 @@ impl RuneAppState {
         if slot == TaskSlot::Update {
             self.force_update_prep_gen = self.force_update_prep_gen.wrapping_add(1);
         }
-        self.tasks.cancel_slot(slot);
+        let cancelled_info = self.tasks.cancel_slot_returning_info(slot);
         on_slot_cancelled(&mut self.gui, slot);
         self.sync_task_state();
         self.gui.busy = !self.gui.running_tasks.is_empty();
+        if let Some(info) = cancelled_info {
+            record_completed_job_notice_if_last(&mut self.gui, &info, true, false, None);
+        }
+    }
+
+    pub(super) fn try_spawn_scan(
+        &mut self,
+        slot: TaskSlot,
+        cmds: Vec<CoreCommand>,
+        notify_if_busy: bool,
+    ) -> SpawnOutcome {
+        let running_jobs = self.gui.background_jobs.clone();
+        let outcome = self.tasks.try_spawn_commands(
+            slot,
+            cmds.clone(),
+            SpawnPolicy::IgnoreIfRunning,
+            &running_jobs,
+        );
+        if outcome == SpawnOutcome::AlreadyRunning {
+            if notify_if_busy {
+                let lang = self.gui.active_lang();
+                let label = self.tasks.active_label_for_cmds(&cmds, slot, lang);
+                self.gui.status_message =
+                    tr_fmt(lang, "tasks.already_running", &[("label", &label)]);
+            }
+            self.sync_task_state();
+            self.gui.busy = !self.gui.running_tasks.is_empty();
+            return outcome;
+        }
+        self.gui.last_completed_job = None;
+        self.sync_task_state();
+        self.gui.busy = !self.gui.running_tasks.is_empty();
+        outcome
+    }
+
+    pub(super) fn try_spawn_scan_cmd(
+        &mut self,
+        slot: TaskSlot,
+        cmd: CoreCommand,
+        notify_if_busy: bool,
+    ) -> SpawnOutcome {
+        self.try_spawn_scan(slot, vec![cmd], notify_if_busy)
     }
 
     pub(super) fn spawn_command(&mut self, slot: TaskSlot, cmd: CoreCommand) {
@@ -225,10 +287,21 @@ impl RuneAppState {
     }
 
     pub(super) fn spawn_commands(&mut self, slot: TaskSlot, cmds: Vec<CoreCommand>) {
+        if slot.is_scan_slot()
+            && cmds
+                .iter()
+                .any(|c| broomie_core::scan_dedup_key(c).is_some())
+        {
+            let _ = self.try_spawn_scan(slot, cmds, false);
+            return;
+        }
         if self.tasks.cancel_slot(slot) {
             on_slot_cancelled(&mut self.gui, slot);
         }
-        self.tasks.spawn_commands(slot, cmds);
+        self.gui.last_completed_job = None;
+        let _ = self
+            .tasks
+            .try_spawn_commands(slot, cmds, SpawnPolicy::AlwaysRun, &[]);
         self.sync_task_state();
     }
 
@@ -238,6 +311,7 @@ impl RuneAppState {
         if self.tasks.cancel_slot(slot) {
             on_slot_cancelled(&mut self.gui, slot);
         }
+        self.gui.last_completed_job = None;
         self.tasks.spawn_local_command(slot, cmd);
         self.sync_task_state();
     }
@@ -294,6 +368,9 @@ impl RuneAppState {
     }
 
     pub(super) fn maybe_auto_fetch_recovery_details(&mut self) {
+        if self.tasks.is_slot_active(TaskSlot::RecoveryMeta) {
+            return;
+        }
         let mut cmds = Vec::new();
         if let Some(sid) = self.gui.recovery.selected_snapshot_id.clone()
             && self.gui.recovery.snapshot_entries.is_empty()
@@ -347,7 +424,7 @@ impl RuneAppState {
     pub(super) fn refresh_dev_subview_after_clean(&mut self, subview: DevCachesSubView) {
         match subview {
             DevCachesSubView::DevCaches => {
-                self.spawn_command(
+                let _ = self.try_spawn_scan_cmd(
                     TaskSlot::DevScan,
                     CoreCommand::ScanCleaners {
                         profile: ScanProfile::Dev,
@@ -356,30 +433,39 @@ impl RuneAppState {
                         include_recent_projects: self.gui.dev_include_recent,
                         sweep_days: self.gui.dev_sweep_days.days(),
                     },
+                    false,
                 );
             }
             DevCachesSubView::AiModels => {
-                self.spawn_command(TaskSlot::DevAiModels, CoreCommand::ScanAiModels);
+                let _ = self.try_spawn_scan_cmd(
+                    TaskSlot::DevAiModels,
+                    CoreCommand::ScanAiModels,
+                    false,
+                );
             }
             DevCachesSubView::AgentStorage => {
-                self.spawn_command(TaskSlot::DevAgentStorage, CoreCommand::ScanAgentStorage);
+                let _ = self.try_spawn_scan_cmd(
+                    TaskSlot::DevAgentStorage,
+                    CoreCommand::ScanAgentStorage,
+                    false,
+                );
             }
             DevCachesSubView::GitHygiene => {
-                self.spawn_command(
+                let _ = self.try_spawn_scan_cmd(
                     TaskSlot::DevGitHygiene,
                     CoreCommand::ScanGitHygiene { roots: Vec::new() },
+                    false,
                 );
             }
             DevCachesSubView::DevInfra => {
-                self.spawn_command(TaskSlot::DevInfra, CoreCommand::ScanDevInfra);
+                let _ =
+                    self.try_spawn_scan_cmd(TaskSlot::DevInfra, CoreCommand::ScanDevInfra, false);
             }
         }
-        self.sync_task_state();
-        self.gui.busy = !self.gui.running_tasks.is_empty();
     }
 
     pub(super) fn refresh_apps_after_cleanup(&mut self) {
-        self.spawn_commands(
+        let _ = self.try_spawn_scan(
             TaskSlot::Apps,
             vec![
                 CoreCommand::ListInstalledApps,
@@ -387,9 +473,8 @@ impl RuneAppState {
                 CoreCommand::ScanOrphanedAppData,
                 CoreCommand::ListInstallTraces { limit: 50 },
             ],
+            false,
         );
-        self.sync_task_state();
-        self.gui.busy = !self.gui.running_tasks.is_empty();
     }
 
     pub(super) fn refresh_disk_insights_and_usage(&mut self) {
@@ -398,7 +483,7 @@ impl RuneAppState {
         } else {
             self.gui.disk_root.clone()
         };
-        self.spawn_commands(
+        let _ = self.try_spawn_scan(
             TaskSlot::DiskTree,
             vec![
                 CoreCommand::ListHiddenSpaceInsights,
@@ -407,9 +492,8 @@ impl RuneAppState {
                     max_depth: Some(3),
                 },
             ],
+            false,
         );
-        self.sync_task_state();
-        self.gui.busy = !self.gui.running_tasks.is_empty();
     }
 
     pub(super) fn ensure_tray(&mut self) {
@@ -481,7 +565,13 @@ impl RuneAppState {
                             .ensure_prewarmed(&self.app_handle, &self.gui);
                         self.tray_overlays.toggle_popover(&mut self.gui);
                         if self.gui.tray_popover_open {
-                            self.spawn_command(TaskSlot::MonitorTick, CoreCommand::SampleResources);
+                            let _ = self.tasks.try_spawn_commands(
+                                TaskSlot::MonitorTick,
+                                vec![CoreCommand::SampleResources],
+                                SpawnPolicy::IgnoreIfRunning,
+                                &[],
+                            );
+                            self.sync_task_state();
                         }
                     } else {
                         self.app_handle.open();
@@ -495,7 +585,13 @@ impl RuneAppState {
                             .ensure_prewarmed(&self.app_handle, &self.gui);
                         self.tray_overlays.toggle_popover(&mut self.gui);
                         if self.gui.tray_popover_open {
-                            self.spawn_command(TaskSlot::MonitorTick, CoreCommand::SampleResources);
+                            let _ = self.tasks.try_spawn_commands(
+                                TaskSlot::MonitorTick,
+                                vec![CoreCommand::SampleResources],
+                                SpawnPolicy::IgnoreIfRunning,
+                                &[],
+                            );
+                            self.sync_task_state();
                         }
                     }
                     "screen_clean" => {
@@ -515,6 +611,21 @@ impl RuneAppState {
                         self.app_handle.focus();
                         self.window_visible = true;
                         dispatch_live(self, tx, GuiAction::SmartCareScan);
+                    }
+                    "restart_update" => {
+                        self.tray_overlays.hide_popover(&mut self.gui);
+                        dispatch_live(self, tx, GuiAction::RestartAfterUpdate);
+                    }
+                    "open_update" => {
+                        self.tray_overlays.hide_popover(&mut self.gui);
+                        self.app_handle.open();
+                        self.app_handle.focus();
+                        self.window_visible = true;
+                        dispatch_live(
+                            self,
+                            tx,
+                            GuiAction::OpenSettingsTab(crate::state::SettingsTab::UpdatesAbout),
+                        );
                     }
                     "quit" => {
                         self.gui.clear_session_elevation_password();
@@ -585,10 +696,35 @@ fn build_tray_tooltip(gui: &GuiState) -> String {
 fn build_tray_menu(gui: &GuiState) -> Vec<TrayItem> {
     let summary = format_tray_menu_summary(gui);
     let lang = gui.active_lang();
-    let mut items = vec![
+    let mut items = Vec::new();
+    if let Some(applied) = &gui.last_update_apply {
+        items.push(TrayItem::action(
+            "restart_update",
+            tr_fmt(
+                lang,
+                "tray.restart_to_update",
+                &[("version", &applied.new_version)],
+            ),
+        ));
+        items.push(TrayItem::Separator);
+    } else if let Some(upd) = &gui.update_check
+        && upd.update_available
+        && !gui.config.is_update_version_skipped(&upd.latest_version)
+    {
+        items.push(TrayItem::action(
+            "open_update",
+            tr_fmt(
+                lang,
+                "tray.update_available",
+                &[("version", &upd.latest_version)],
+            ),
+        ));
+        items.push(TrayItem::Separator);
+    }
+    items.extend([
         TrayItem::action("status_health", summary.health_text).enabled(false),
         TrayItem::action("status_reclaimed_30d", summary.reclaimed_30d_text).enabled(false),
-    ];
+    ]);
     if let Some(low_disk) = summary.low_disk_text {
         items.push(TrayItem::action("status_low_disk", low_disk).enabled(false));
     }
@@ -774,6 +910,10 @@ pub(crate) fn handle_key_capture<S: GuiHost>(
             dispatch(host, tx, GuiAction::ToggleEvacuationWizard(false));
             return true;
         }
+        if g.active_filter_menu.is_some() {
+            dispatch(host, tx, GuiAction::CloseFilterMenu);
+            return true;
+        }
         if g.dev_settings_popover_open {
             dispatch(host, tx, GuiAction::CloseDevSettingsPopover);
             return true;
@@ -941,22 +1081,31 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
                 GuiSection::Agents => vec![CoreCommand::ScanAgents],
                 _ => vec![CoreCommand::SampleResources],
             };
-            s.tasks.spawn_commands(TaskSlot::MonitorTick, cmds);
+            let _ = s.tasks.try_spawn_commands(
+                TaskSlot::MonitorTick,
+                cmds,
+                SpawnPolicy::IgnoreIfRunning,
+                &[],
+            );
             s.sync_task_state();
         }
         tx.wake_after(LIVE_POLL_INTERVAL);
     } else if s.gui.tray_popover_open || s.gui.config.tray_floating_widget_enabled {
         if now.duration_since(s.last_live_poll) >= LIVE_POLL_INTERVAL {
             s.last_live_poll = now;
-            s.tasks
-                .spawn_commands(TaskSlot::MonitorTick, vec![CoreCommand::SampleResources]);
+            let _ = s.tasks.try_spawn_commands(
+                TaskSlot::MonitorTick,
+                vec![CoreCommand::SampleResources],
+                SpawnPolicy::IgnoreIfRunning,
+                &[],
+            );
             s.sync_task_state();
         }
         tx.wake_after(LIVE_POLL_INTERVAL);
     } else if !s.window_visible && s.tray.is_some() {
         if now.duration_since(s.last_tray_poll) >= TRAY_POLL_INTERVAL {
             s.last_tray_poll = now;
-            s.tasks.spawn_commands(
+            let _ = s.tasks.try_spawn_commands(
                 TaskSlot::MonitorTick,
                 vec![
                     CoreCommand::SampleResources,
@@ -965,10 +1114,31 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
                         policy_override: None,
                     },
                 ],
+                SpawnPolicy::IgnoreIfRunning,
+                &[],
             );
             s.sync_task_state();
         }
         tx.wake_after(TRAY_POLL_INTERVAL);
+    }
+
+    if s.gui.config.auto_check_updates
+        && !s.gui.update_checking
+        && !s.gui.update_applying
+        && s.gui.last_update_apply.is_none()
+        && now.duration_since(s.last_auto_update_check) >= AUTO_UPDATE_RECHECK_INTERVAL
+    {
+        s.last_auto_update_check = now;
+        let cmd = CoreCommand::CheckUpdate {
+            repo: DEFAULT_UPDATE_REPO.to_string(),
+            target_package: UpdatePackage::Gui,
+            force: false,
+            current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        };
+        if s.try_spawn_scan_cmd(TaskSlot::Update, cmd, false) == SpawnOutcome::Spawned {
+            s.gui.update_silent_auto_check = true;
+            s.gui.update_checking = true;
+        }
     }
 
     s.tray_overlays.sync_from_gui(&s.gui);
@@ -989,16 +1159,34 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
         changed = true;
     }
 
-    if s.window_visible && s.gui.jobs_drawer_open {
-        if now.duration_since(s.tasks.last_jobs_poll) >= JOBS_DRAWER_POLL_INTERVAL {
-            s.tasks.last_jobs_poll = now;
-            s.refresh_daemon_jobs_async();
+    let now_ms = now_epoch_ms();
+    if s.gui.prune_expired_completed_job(now_ms) {
+        changed = true;
+    }
+
+    if s.window_visible {
+        let has_active_work = s.gui.active_jobs_and_tasks_count() > 0 || s.gui.update_applying;
+        if s.gui.jobs_drawer_open || has_active_work {
+            if now.duration_since(s.tasks.last_jobs_poll) >= JOBS_DRAWER_POLL_INTERVAL {
+                s.tasks.last_jobs_poll = now;
+                s.refresh_daemon_jobs_async();
+            }
+            if has_active_work {
+                let elapsed_sec = now_ms / 1000;
+                if elapsed_sec != s.gui.last_progress_elapsed_sec {
+                    s.gui.last_progress_elapsed_sec = elapsed_sec;
+                    changed = true;
+                }
+                tx.wake_after(JOBS_DRAWER_TICK_INTERVAL);
+            } else if s.gui.jobs_drawer_open {
+                tx.wake_after(JOBS_DRAWER_POLL_INTERVAL);
+            }
         }
-        if s.gui.active_jobs_and_tasks_count() > 0 {
-            changed = true;
-            tx.wake_after(JOBS_DRAWER_TICK_INTERVAL);
-        } else {
-            tx.wake_after(JOBS_DRAWER_POLL_INTERVAL);
+        if let Some(notice) = &s.gui.last_completed_job {
+            let remaining_ms = notice.expires_at_ms.saturating_sub(now_ms);
+            if remaining_ms > 0 {
+                tx.wake_after(Duration::from_millis(remaining_ms));
+            }
         }
     }
 

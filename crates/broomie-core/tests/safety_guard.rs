@@ -718,12 +718,27 @@ fn helper_converters_populate_allowed_root_and_fields() {
     let large_item = clean_item_from_large_file(&LargeFileEntry {
         path: PathBuf::from("/tmp/u/big.iso"),
         size_bytes: 2048,
+        allocated_bytes: 2048,
+        is_cloud_placeholder: false,
+        cloud_provider: None,
         age_days: 90,
         modified_at: Utc::now(),
     });
     assert_eq!(large_item.category, CleanerCategory::Disk);
     assert_eq!(large_item.risk, RiskLevel::Caution);
     assert_eq!(large_item.allowed_root, Some(PathBuf::from("/tmp/u")));
+    assert_eq!(large_item.size_bytes, 2048);
+
+    let cloud_large_item = clean_item_from_large_file(&LargeFileEntry {
+        path: PathBuf::from("/tmp/u/OneDrive/huge.zip"),
+        size_bytes: 50_000_000,
+        allocated_bytes: 0,
+        is_cloud_placeholder: true,
+        cloud_provider: Some("OneDrive".to_string()),
+        age_days: 10,
+        modified_at: Utc::now(),
+    });
+    assert_eq!(cloud_large_item.size_bytes, 0);
 }
 
 #[test]

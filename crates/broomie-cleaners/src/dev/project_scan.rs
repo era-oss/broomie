@@ -588,14 +588,31 @@ fn collect_project_artifacts(
     excludes: &[String],
     cancel: &CancellationToken,
 ) -> Result<Vec<DetectedArtifact>, CleanerError> {
+    // Never spin up a parallel jwalk pool if already executing inside a Rayon worker thread.
+    if rayon::current_thread_index().is_some() {
+        return collect_project_artifacts_with_parallelism(
+            root,
+            home,
+            excludes,
+            cancel,
+            jwalk::Parallelism::Serial,
+        );
+    }
+
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
-    match collect_project_artifacts_with_parallelism(
-        root,
-        home,
-        excludes,
-        cancel,
-        jwalk::Parallelism::RayonNewPool(threads),
-    ) {
+    let parallelism = match rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|idx| format!("broomie-projscan-{idx}"))
+        .build()
+    {
+        Ok(pool) => jwalk::Parallelism::RayonExistingPool {
+            pool: Arc::new(pool),
+            busy_timeout: Some(std::time::Duration::from_secs(5)),
+        },
+        Err(_) => jwalk::Parallelism::Serial,
+    };
+
+    match collect_project_artifacts_with_parallelism(root, home, excludes, cancel, parallelism) {
         Ok(items) => Ok(items),
         Err(CleanerError::Io(err)) if err.kind() == std::io::ErrorKind::TimedOut => {
             tracing::debug!(
@@ -1042,10 +1059,10 @@ fn collect_project_artifacts_with_parallelism(
         }
         if let Err(err) = entry {
             if err.is_busy() {
-                tracing::warn!(
+                tracing::debug!(
                     path = %root.display(),
                     error = %err,
-                    "jwalk busy timeout during project artifact scan"
+                    "jwalk busy timeout during project artifact scan; retrying serially"
                 );
                 return Err(CleanerError::Io(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,

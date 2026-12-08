@@ -111,16 +111,54 @@ EOF
 
 plutil -lint "$APP_DIR/Contents/Info.plist"
 
-SIGNING_MODE="adhoc"
+REQUESTED_MODE="${MACOS_SIGNING_MODE:-}"
 NOTARY_API_KEY_B64="${APPLE_API_KEY_BASE64:-${APPLE_NOTARY_KEY:-}}"
 
-if [[ -n "${APPLE_CERTIFICATE_BASE64:-}" && -n "${APPLE_CERTIFICATE_PASSWORD:-}" && -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
-  SIGNING_MODE="developer-id"
-  CERT_PATH="$WORK_DIR/signing-cert.p12"
-  KEYCHAIN_PATH="$WORK_DIR/broomie-build.keychain-db"
-  KEYCHAIN_PASS="$(openssl rand -hex 24)"
+SIGNING_MODE="adhoc"
+CERT_B64=""
+CERT_PASS=""
+SIGNING_IDENTITY=""
+CERT_SHA1=""
 
-  printf '%s' "$APPLE_CERTIFICATE_BASE64" | base64 --decode > "$CERT_PATH"
+if [[ "$REQUESTED_MODE" == "adhoc" ]]; then
+  SIGNING_MODE="adhoc"
+elif [[ -n "${APPLE_CERTIFICATE_BASE64:-}" && -n "${APPLE_CERTIFICATE_PASSWORD:-}" && -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+  CERT_B64="$APPLE_CERTIFICATE_BASE64"
+  CERT_PASS="$APPLE_CERTIFICATE_PASSWORD"
+  SIGNING_IDENTITY="$APPLE_SIGNING_IDENTITY"
+  if [[ "$REQUESTED_MODE" == "self-signed" ]]; then
+    SIGNING_MODE="self-signed"
+  elif [[ -z "$REQUESTED_MODE" || "$REQUESTED_MODE" == "auto" || "$REQUESTED_MODE" == "developer-id" ]]; then
+    SIGNING_MODE="developer-id"
+  else
+    echo "error: unsupported MACOS_SIGNING_MODE '$REQUESTED_MODE'" >&2
+    exit 2
+  fi
+elif [[ -n "${MACOS_SELF_SIGNED_CERT_BASE64:-}" && -n "${MACOS_SELF_SIGNED_CERT_PASSWORD:-}" && -n "${MACOS_SELF_SIGNED_IDENTITY:-}" ]]; then
+  if [[ "$REQUESTED_MODE" == "developer-id" ]]; then
+    echo "error: MACOS_SIGNING_MODE=developer-id requested but APPLE_CERTIFICATE_* secrets are unset" >&2
+    exit 1
+  fi
+  SIGNING_MODE="self-signed"
+  CERT_B64="$MACOS_SELF_SIGNED_CERT_BASE64"
+  CERT_PASS="$MACOS_SELF_SIGNED_CERT_PASSWORD"
+  SIGNING_IDENTITY="$MACOS_SELF_SIGNED_IDENTITY"
+else
+  if [[ "$REQUESTED_MODE" == "developer-id" || "$REQUESTED_MODE" == "self-signed" ]]; then
+    echo "error: MACOS_SIGNING_MODE='$REQUESTED_MODE' requested but signing secrets are unset" >&2
+    exit 1
+  fi
+  SIGNING_MODE="adhoc"
+fi
+
+setup_ephemeral_keychain() {
+  local cert_path="$WORK_DIR/signing-cert.p12"
+  local keychain_pass
+  KEYCHAIN_PATH="$WORK_DIR/broomie-build.keychain-db"
+  keychain_pass="$(openssl rand -hex 24)"
+
+  printf '%s' "$CERT_B64" | base64 --decode > "$cert_path"
+  chmod 600 "$cert_path"
 
   while IFS= read -r line; do
     cleaned="${line//\"/}"
@@ -131,32 +169,149 @@ if [[ -n "${APPLE_CERTIFICATE_BASE64:-}" && -n "${APPLE_CERTIFICATE_PASSWORD:-}"
     fi
   done < <(security list-keychains -d user)
 
-  security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+  security create-keychain -p "$keychain_pass" "$KEYCHAIN_PATH"
   security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-  security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-  security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+  security unlock-keychain -p "$keychain_pass" "$KEYCHAIN_PATH"
+  security import "$cert_path" -P "$CERT_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_pass" "$KEYCHAIN_PATH"
   if [[ ${#PREV_KEYCHAINS[@]} -gt 0 ]]; then
     security list-keychains -d user -s "$KEYCHAIN_PATH" "${PREV_KEYCHAINS[@]}"
   else
     security list-keychains -d user -s "$KEYCHAIN_PATH"
   fi
+}
 
-  if [[ -f "$LAUNCH_SERVICES_DIR/dev.broomie.helper" ]]; then
-    codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$LAUNCH_SERVICES_DIR/dev.broomie.helper"
+resolve_self_signed_sha1() {
+  if [[ "$SIGNING_IDENTITY" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+    CERT_SHA1="$(printf '%s' "$SIGNING_IDENTITY" | tr '[:upper:]' '[:lower:]')"
+    return
   fi
-  if [[ -f "$MACOS_DIR/broomie-helper" ]]; then
-    codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$MACOS_DIR/broomie-helper"
-  fi
-  codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$MACOS_DIR/broomie"
-  codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$MACOS_DIR/broomie-gui"
-  codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP_DIR"
-  codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 
+  local ident_out
+  ident_out="$(security find-identity -p codesigning "$KEYCHAIN_PATH" 2>/dev/null || true)"
+  CERT_SHA1="$(printf '%s\n' "$ident_out" | awk -v target="$SIGNING_IDENTITY" '
+    $0 ~ /^[[:space:]]*[0-9]+\)[[:space:]]+[0-9A-Fa-f]{40}[[:space:]]+/ {
+      sha = tolower($2)
+      if (index($0, "\"" target "\"") > 0) {
+        found = 1
+        print sha
+        exit
+      }
+      if (first == "") first = sha
+    }
+    END {
+      if (!found && first != "") print first
+    }
+  ')"
+
+  if [[ -z "$CERT_SHA1" ]]; then
+    CERT_SHA1="$(security find-certificate -Z "$KEYCHAIN_PATH" 2>/dev/null | awk '/^SHA-1 hash:/ { print tolower($3); exit }')"
+  fi
+
+  if [[ ! "$CERT_SHA1" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "error: failed to resolve 40-char SHA-1 fingerprint for self-signed identity '$SIGNING_IDENTITY'" >&2
+    exit 1
+  fi
+}
+
+sign_target() {
+  local target_path="$1"
+  local identifier="$2"
+  case "$SIGNING_MODE" in
+    developer-id)
+      codesign --force --options runtime --timestamp \
+        --sign "$SIGNING_IDENTITY" \
+        --identifier "$identifier" \
+        "$target_path"
+      ;;
+    self-signed)
+      local dr_expr="=designated => identifier \"${identifier}\" and certificate root = H\"${CERT_SHA1}\""
+      local runtime_flags=()
+      if [[ "${MACOS_SELF_SIGNED_HARDENED_RUNTIME:-0}" == "1" ]]; then
+        runtime_flags=(--options runtime)
+      fi
+      codesign --force --timestamp=none "${runtime_flags[@]}" \
+        --keychain "$KEYCHAIN_PATH" \
+        --sign "$CERT_SHA1" \
+        --identifier "$identifier" \
+        --requirements "$dr_expr" \
+        "$target_path"
+      ;;
+    adhoc)
+      codesign --force --sign - --identifier "$identifier" "$target_path"
+      ;;
+    *)
+      echo "error: internal invalid signing mode '$SIGNING_MODE'" >&2
+      exit 1
+      ;;
+  esac
+}
+
+verify_designated_requirement() {
+  local target_path="$1"
+  local expected_id="$2"
+  local dr_out
+  dr_out="$(codesign -d -r- "$target_path" 2>&1)"
+  echo "$dr_out"
+
+  if [[ "$SIGNING_MODE" == "developer-id" ]]; then
+    if ! grep -q "identifier \"${expected_id}\"" <<<"$dr_out"; then
+      echo "error: missing expected identifier '${expected_id}' in Designated Requirement for ${target_path}" >&2
+      exit 1
+    fi
+    if ! grep -q 'anchor apple generic' <<<"$dr_out" || ! grep -q 'subject\.OU' <<<"$dr_out"; then
+      echo "error: Developer ID Designated Requirement missing anchor/subject.OU for ${target_path}" >&2
+      exit 1
+    fi
+    if grep -q 'cdhash' <<<"$dr_out"; then
+      echo "error: Developer ID build unexpectedly produced cdhash Designated Requirement for ${target_path}" >&2
+      exit 1
+    fi
+  elif [[ "$SIGNING_MODE" == "self-signed" ]]; then
+    if ! grep -q "identifier \"${expected_id}\"" <<<"$dr_out"; then
+      echo "error: missing expected identifier '${expected_id}' in Designated Requirement for ${target_path}" >&2
+      exit 1
+    fi
+    if ! grep -q 'certificate root = H"' <<<"$dr_out"; then
+      echo "error: self-signed Designated Requirement missing certificate root hash for ${target_path}" >&2
+      exit 1
+    fi
+    if grep -q 'cdhash' <<<"$dr_out"; then
+      echo "error: self-signed build unexpectedly produced cdhash Designated Requirement for ${target_path}" >&2
+      exit 1
+    fi
+  fi
+}
+
+if [[ "$SIGNING_MODE" != "adhoc" ]]; then
+  setup_ephemeral_keychain
+  if [[ "$SIGNING_MODE" == "self-signed" ]]; then
+    resolve_self_signed_sha1
+  fi
+else
+  echo "warning: Apple signing secrets unset; applying ad-hoc codesign to Broomie.app. Ad-hoc builds reset macOS TCC grants across updates unless users run 'broomie permissions stabilize-signing'." >&2
+fi
+
+# Strictly inside-out signing: nested binaries first with explicit stable reverse-DNS identifiers,
+# then the outer .app bundle last (without deprecated --deep during signing).
+if [[ -f "$LAUNCH_SERVICES_DIR/dev.broomie.helper" ]]; then
+  sign_target "$LAUNCH_SERVICES_DIR/dev.broomie.helper" "dev.broomie.helper"
+fi
+if [[ -f "$MACOS_DIR/broomie-helper" ]]; then
+  sign_target "$MACOS_DIR/broomie-helper" "dev.broomie.helper"
+fi
+sign_target "$MACOS_DIR/broomie" "dev.broomie.cli"
+sign_target "$APP_DIR" "dev.broomie.app"
+
+codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+verify_designated_requirement "$APP_DIR" "dev.broomie.app"
+
+if [[ "$SIGNING_MODE" == "developer-id" ]]; then
   if [[ -n "$NOTARY_API_KEY_B64" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER_ID:-}" ]]; then
     NOTARY_KEY_PATH="$WORK_DIR/AuthKey.p8"
     NOTARY_ZIP="$WORK_DIR/Broomie-notary.zip"
     printf '%s' "$NOTARY_API_KEY_B64" | base64 --decode > "$NOTARY_KEY_PATH"
+    chmod 600 "$NOTARY_KEY_PATH"
     ditto -c -k --keepParent "$APP_DIR" "$NOTARY_ZIP"
     xcrun notarytool submit "$NOTARY_ZIP" \
       --key "$NOTARY_KEY_PATH" \
@@ -176,18 +331,6 @@ if [[ -n "${APPLE_CERTIFICATE_BASE64:-}" && -n "${APPLE_CERTIFICATE_PASSWORD:-}"
   else
     echo "info: Developer ID signed Broomie.app; skipping notarization because notary credentials are unset."
   fi
-else
-  echo "info: Apple signing secrets unset; applying ad-hoc codesign to Broomie.app."
-  if [[ -f "$LAUNCH_SERVICES_DIR/dev.broomie.helper" ]]; then
-    codesign --force --sign - "$LAUNCH_SERVICES_DIR/dev.broomie.helper"
-  fi
-  if [[ -f "$MACOS_DIR/broomie-helper" ]]; then
-    codesign --force --sign - "$MACOS_DIR/broomie-helper"
-  fi
-  codesign --force --sign - "$MACOS_DIR/broomie"
-  codesign --force --sign - "$MACOS_DIR/broomie-gui"
-  codesign --force --deep --sign - "$APP_DIR"
-  codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 fi
 
 DMG_STAGE="$WORK_DIR/dmg-stage"
@@ -202,7 +345,7 @@ rm -f "$DMG_PATH" "${DMG_PATH}.sha256"
 hdiutil create -volname "Broomie" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH"
 
 if [[ "$SIGNING_MODE" == "developer-id" ]]; then
-  codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG_PATH"
+  codesign --force --timestamp --sign "$SIGNING_IDENTITY" "$DMG_PATH"
   if [[ -n "$NOTARY_API_KEY_B64" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER_ID:-}" ]]; then
     xcrun notarytool submit "$DMG_PATH" \
       --key "$WORK_DIR/AuthKey.p8" \
@@ -218,6 +361,8 @@ if [[ "$SIGNING_MODE" == "developer-id" ]]; then
       --wait
     xcrun stapler staple "$DMG_PATH"
   fi
+elif [[ "$SIGNING_MODE" == "self-signed" ]]; then
+  codesign --force --timestamp=none --keychain "$KEYCHAIN_PATH" --sign "$CERT_SHA1" "$DMG_PATH"
 fi
 
 (

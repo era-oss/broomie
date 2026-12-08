@@ -14,8 +14,8 @@ use crate::dev::resolve_env_override_paths;
 use crate::dev::{DevTargetSpec, scan_dev_targets};
 use crate::error::CleanerError;
 use crate::fs_util::{
-    is_protected_cleaner_target, is_real_dir, make_item_id, measure_path, normalize_lexical_path,
-    run_walk_with_serial_fallback,
+    is_protected_cleaner_target, is_real_dir, jwalk_busy_to_timed_out, make_item_id, measure_path,
+    normalize_lexical_path, run_walk_with_serial_fallback,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, ProjectActivityStatus,
@@ -1027,10 +1027,11 @@ pub(crate) fn measure_target_and_sweep_items(
                     Ok(e) => e,
                     Err(err) => {
                         if err.is_busy() {
-                            return Err(CleanerError::Io(std::io::Error::new(
-                                std::io::ErrorKind::TimedOut,
-                                err.to_string(),
-                            )));
+                            return Err(jwalk_busy_to_timed_out(
+                                target_dir,
+                                "cargo-sweep bucket traversal",
+                                &err,
+                            ));
                         }
                         continue;
                     }
@@ -1202,15 +1203,11 @@ fn measure_entry_stats_serial(
                 Ok(e) => e,
                 Err(err) => {
                     if err.is_busy() {
-                        tracing::warn!(
-                            path = %path.display(),
-                            error = %err,
-                            "jwalk busy timeout during cargo-sweep directory traversal"
-                        );
-                        return Err(CleanerError::Io(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            err.to_string(),
-                        )));
+                        return Err(jwalk_busy_to_timed_out(
+                            path,
+                            "cargo-sweep directory traversal",
+                            &err,
+                        ));
                     }
                     tracing::debug!(
                         path = %path.display(),

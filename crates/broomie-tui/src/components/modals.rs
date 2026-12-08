@@ -8,6 +8,7 @@ use ratatui::widgets::{
 
 use crate::app::{
     AppState, ConfirmAction, LogsJobsOverlayTab, StatusLevel, TabId, ToolsSubView, clamp_index,
+    format_elapsed_compact,
 };
 use crate::components::widgets::{
     compute_viewport_window, format_bytes, format_elevation_tool_label, glyphs,
@@ -31,6 +32,10 @@ pub fn render_active_overlays(frame: &mut Frame<'_>, area: Rect, state: &mut App
     }
     if state.prompt_modal.is_some() {
         render_prompt_modal(frame, area, state);
+        return;
+    }
+    if state.running_apps_modal.is_some() {
+        render_running_apps_blocker_modal(frame, area, state);
         return;
     }
     if state.elevation_modal.is_some() {
@@ -75,6 +80,88 @@ fn adaptive_modal_rect(area: Rect, percent_x: u16, percent_y: u16, min_w: u16, m
     let x = area.x + area.width.saturating_sub(width) / 2;
     let y = area.y + area.height.saturating_sub(height) / 2;
     Rect::new(x, y, width, height)
+}
+
+fn render_running_apps_blocker_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let Some(modal) = &state.running_apps_modal else {
+        return;
+    };
+    let palette = state.palette();
+    apply_backdrop_scrim(frame, area, &palette);
+
+    let popup = adaptive_modal_rect(area, 76, 62, 56, 12);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(palette.warning))
+        .style(palette.elevated_surface_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(state.language, "tui.blocker.modal_title")),
+            Style::default()
+                .fg(palette.warning)
+                .add_modifier(Modifier::BOLD),
+        )));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(2)])
+        .split(inner);
+
+    let selected = clamp_index(modal.selected_group, modal.report.groups.len());
+    let items: Vec<ListItem<'_>> = modal
+        .report
+        .groups
+        .iter()
+        .enumerate()
+        .map(|(i, group)| {
+            let pid_count = group.processes.len();
+            let bytes = format_bytes(group.total_affected_bytes);
+            let status_note = group
+                .non_terminable_reason
+                .as_deref()
+                .map(|r| format!(" [{r}]"))
+                .unwrap_or_default();
+            let line = format!(
+                "{} ({} PIDs · {bytes}){status_note}",
+                group.display_name, pid_count
+            );
+            let style = if i == selected {
+                palette.highlight_style()
+            } else if !group.terminable {
+                Style::default().fg(palette.warning)
+            } else {
+                palette.elevated_surface_style()
+            };
+            ListItem::new(truncate_display(
+                &line,
+                chunks[0].width.saturating_sub(2) as usize,
+            ))
+            .style(style)
+        })
+        .collect();
+    frame.render_widget(
+        List::new(items).style(palette.elevated_surface_style()),
+        chunks[0],
+    );
+
+    let hint_bar = tr(state.language, "tui.blocker.hint_bar");
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            truncate_display(hint_bar, chunks[1].width as usize),
+            palette.pill_secondary_style(),
+        )))
+        .wrap(Wrap { trim: false })
+        .style(palette.elevated_surface_style()),
+        chunks[1],
+    );
 }
 
 fn render_prompt_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
@@ -177,7 +264,10 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
     );
     let has_bg_warning = matches!(modal.action, ConfirmAction::ApplyUpdate)
         && state.has_active_background_for_update();
-    let is_basket_modal = matches!(modal.action, ConfirmAction::CleanCollectorBasket { .. });
+    let is_basket_modal = matches!(
+        modal.action,
+        ConfirmAction::CleanCollectorBasket { .. } | ConfirmAction::CleanLargeFiles { .. }
+    );
     let basket_has_danger = is_basket_modal
         && state
             .basket_risk_review
@@ -420,8 +510,10 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
         .split(inner);
 
     let mut body_text = ratatui::text::Text::from(modal.message.clone());
-    if let (ConfirmAction::CleanCollectorBasket { .. }, Some(review)) =
-        (&modal.action, &state.basket_risk_review)
+    if let (
+        ConfirmAction::CleanCollectorBasket { .. } | ConfirmAction::CleanLargeFiles { .. },
+        Some(review),
+    ) = (&modal.action, &state.basket_risk_review)
     {
         body_text.lines.push(Line::from(""));
         if review.scanning {
@@ -500,12 +592,42 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
                     .add_modifier(Modifier::BOLD),
             )));
         }
+        if review.any_cloud_placeholder() {
+            body_text.lines.push(Line::from(Span::styled(
+                format!(
+                    "ℹ {}",
+                    tr(state.language, "space_lens.basket_risk_cloud_title")
+                ),
+                Style::default()
+                    .fg(palette.info)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            body_text.lines.push(Line::from(Span::styled(
+                format!(
+                    "  {}",
+                    tr(state.language, "space_lens.basket_risk_cloud_note")
+                ),
+                Style::default().fg(palette.info),
+            )));
+        }
         if let Some(err) = &review.error {
             body_text.lines.push(Line::from(Span::styled(
                 err.clone(),
                 Style::default().fg(palette.warning),
             )));
         }
+    }
+    if state.pending_confirm_elevated_permanent {
+        body_text.lines.push(Line::from(""));
+        body_text.lines.push(Line::from(Span::styled(
+            format!(
+                "! {}",
+                tr(state.language, "clean.confirm.elevated_permanent_title")
+            ),
+            Style::default()
+                .fg(palette.warning)
+                .add_modifier(Modifier::BOLD),
+        )));
     }
     if let Some((level, badge)) = state.confirm_modal_elevation_badge() {
         let badge_style = match level {
@@ -591,7 +713,8 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
                 ),
             ]
         }
-        ConfirmAction::CleanCollectorBasket { ref items } => {
+        ConfirmAction::CleanCollectorBasket { ref items }
+        | ConfirmAction::CleanLargeFiles { ref items } => {
             let blocked_or_pending = state.basket_risk_review.as_ref().is_some_and(|r| {
                 r.scanning
                     || !r.is_ready_for(items)
@@ -718,22 +841,72 @@ fn render_elevation_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         return;
     }
 
+    let warn_line = if modal.mode == broomie_core::DeletionMode::Trash
+        && modal.allow_permanent_for_elevated
+        && !modal.elevated_items.is_empty()
+    {
+        let elev_s = modal.elevated_items.len().to_string();
+        let trash_count = modal
+            .items
+            .iter()
+            .filter(|i| {
+                i.requires_elevation.is_none()
+                    && !matches!(
+                        i.method,
+                        broomie_core::cleaners::CleanMethod::CloudDehydrate
+                    )
+            })
+            .count();
+        let msg = if trash_count > 0 {
+            let trash_s = trash_count.to_string();
+            crate::i18n::tr_fmt(
+                state.language,
+                "clean.confirm.elevated_trash_mixed_warning",
+                &[("elev_count", &elev_s), ("trash_count", &trash_s)],
+            )
+        } else {
+            crate::i18n::tr_fmt(
+                state.language,
+                "clean.confirm.elevated_trash_only_warning",
+                &[("elev_count", &elev_s)],
+            )
+        };
+        Some(Line::from(Span::styled(
+            format!("! {msg}"),
+            Style::default()
+                .fg(palette.warning)
+                .add_modifier(Modifier::BOLD),
+        )))
+    } else {
+        None
+    };
+
+    let warn_h: u16 = if let Some(ref line) = warn_line {
+        let needed = wrapped_line_count(std::slice::from_ref(line), inner.width) as u16;
+        let max_warn = inner.height.saturating_sub(4).max(1);
+        needed.max(1).min(max_warn)
+    } else {
+        0
+    };
+
+    let remaining_h = inner.height.saturating_sub(warn_h);
     let pwd_h: u16 = if modal.password_supported {
-        if inner.height >= 9 { 3 } else { 1 }
+        if remaining_h >= 9 { 3 } else { 1 }
     } else {
         0
     };
     let err_h: u16 = if modal.error_message.is_some() {
-        if inner.height >= 12 { 2 } else { 1 }
+        if remaining_h >= 11 { 2 } else { 1 }
     } else {
         0
     };
-    let footer_h: u16 = if inner.height >= 11 { 2 } else { 1 };
+    let footer_h: u16 = if remaining_h >= 10 { 2 } else { 1 };
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Min(3),
+            Constraint::Min(2),
+            Constraint::Length(warn_h),
             Constraint::Length(pwd_h),
             Constraint::Length(err_h),
             Constraint::Length(footer_h),
@@ -884,7 +1057,18 @@ fn render_elevation_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         .style(palette.elevated_surface_style());
     frame.render_widget(body, chunks[0]);
 
-    if modal.password_supported && chunks[1].height > 0 {
+    if let Some(line) = warn_line
+        && chunks[1].height > 0
+    {
+        frame.render_widget(
+            Paragraph::new(line)
+                .wrap(Wrap { trim: false })
+                .style(palette.elevated_surface_style()),
+            chunks[1],
+        );
+    }
+
+    if modal.password_supported && chunks[2].height > 0 {
         let pwd_line = if modal.submitting {
             Line::from(Span::styled(
                 tr(state.language, "modal.elevate_authenticating"),
@@ -916,7 +1100,7 @@ fn render_elevation_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             ))
         };
 
-        if chunks[1].height >= 3 {
+        if chunks[2].height >= 3 {
             let pwd_border = if modal.entering_password && !modal.submitting {
                 palette.focused_border_style()
             } else {
@@ -938,7 +1122,7 @@ fn render_elevation_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             let pwd_widget = Paragraph::new(pwd_line)
                 .block(pwd_block)
                 .style(palette.elevated_surface_style());
-            frame.render_widget(pwd_widget, chunks[1]);
+            frame.render_widget(pwd_widget, chunks[2]);
         } else {
             let inline_pwd = Line::from(
                 [
@@ -952,13 +1136,13 @@ fn render_elevation_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             );
             frame.render_widget(
                 Paragraph::new(inline_pwd).style(palette.elevated_surface_style()),
-                chunks[1],
+                chunks[2],
             );
         }
     }
 
     if let Some(err) = &modal.error_message
-        && chunks[2].height > 0
+        && chunks[3].height > 0
     {
         let attempt_num = modal.attempts.max(1);
         let err_text = format!(
@@ -975,7 +1159,7 @@ fn render_elevation_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         )))
         .wrap(Wrap { trim: false })
         .style(palette.elevated_surface_style());
-        frame.render_widget(err_para, chunks[2]);
+        frame.render_widget(err_para, chunks[3]);
     }
 
     let footer_line = if modal.submitting {
@@ -1044,7 +1228,7 @@ fn render_elevation_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         Paragraph::new(footer_line)
             .wrap(Wrap { trim: false })
             .style(palette.elevated_surface_style()),
-        chunks[3],
+        chunks[4],
     );
 }
 
@@ -1383,7 +1567,7 @@ fn render_logs_jobs_overlay(frame: &mut Frame<'_>, area: Rect, state: &mut AppSt
     let jobs_lbl = format!(
         " {} ({}) ",
         tr(state.language, "hud.jobs"),
-        state.daemon_background_jobs.len()
+        state.overlay_jobs_count()
     );
     let logs_w = Span::raw(logs_lbl.as_str()).width() as u16;
     let jobs_w = Span::raw(jobs_lbl.as_str()).width() as u16;
@@ -1473,7 +1657,8 @@ fn render_overlay_jobs_tab(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
         .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
         .split(area);
 
-    let total = state.daemon_background_jobs.len();
+    let local_len = state.active_tasks.len();
+    let total = state.overlay_jobs_count();
     let selected = if total == 0 {
         None
     } else {
@@ -1515,7 +1700,7 @@ fn render_overlay_jobs_tab(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
                 [
                     Constraint::Length(12),
                     Constraint::Min(14),
-                    Constraint::Length(12),
+                    Constraint::Length(14),
                     Constraint::Length(10),
                 ],
             )
@@ -1530,32 +1715,76 @@ fn render_overlay_jobs_tab(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
             total,
         );
         let rows: Vec<Row<'_>> = (start..end)
-            .filter_map(|i| state.daemon_background_jobs.get(i).map(|j| (i, j)))
-            .map(|(i, job)| {
-                let state_str = format!("{:?}", job.state);
-                let style = if Some(i) == selected {
-                    palette.highlight_style()
+            .filter_map(|i| {
+                if i < local_len {
+                    let task = &state.active_tasks[i];
+                    let kind_lbl = if let Some(frac) = task.progress_fraction {
+                        format!("{} ({:.0}%)", task.label, frac.clamp(0.0, 1.0) * 100.0)
+                    } else {
+                        task.label.clone()
+                    };
+                    let state_str = if task.cancellable {
+                        format!("{} [x]", tr(state.language, "jobs.status_running"))
+                    } else {
+                        tr(state.language, "jobs.status_running").to_string()
+                    };
+                    let style = if Some(i) == selected {
+                        palette.highlight_style()
+                    } else {
+                        Style::default().fg(palette.info)
+                    };
+                    let local_badge = if task.started_order > 0 {
+                        format!(
+                            "{} #{}",
+                            tr(state.language, "running_apps.badge_gui_app"),
+                            task.started_order
+                        )
+                    } else {
+                        tr(state.language, "running_apps.badge_gui_app").to_string()
+                    };
+                    Some(
+                        Row::new(vec![
+                            Cell::from(truncate_display(&local_badge, 12)),
+                            Cell::from(truncate_display(&kind_lbl, 28)),
+                            Cell::from(truncate_display(&state_str, 14)),
+                            Cell::from(format_elapsed_compact(task.started_at.elapsed().as_secs())),
+                        ])
+                        .style(style),
+                    )
                 } else {
-                    match job.state {
-                        broomie_core::BackgroundJobState::Running => {
-                            Style::default().fg(palette.info)
+                    let job = state.daemon_background_jobs.get(i - local_len)?;
+                    let state_key = daemon_job_state_key(job.state);
+                    let state_str = if job.state == broomie_core::BackgroundJobState::Running {
+                        format!("{} [x]", tr(state.language, state_key))
+                    } else {
+                        tr(state.language, state_key).to_string()
+                    };
+                    let style = if Some(i) == selected {
+                        palette.highlight_style()
+                    } else {
+                        match job.state {
+                            broomie_core::BackgroundJobState::Running => {
+                                Style::default().fg(palette.info)
+                            }
+                            broomie_core::BackgroundJobState::Failed => {
+                                Style::default().fg(palette.danger)
+                            }
+                            broomie_core::BackgroundJobState::Completed => {
+                                Style::default().fg(palette.success)
+                            }
+                            broomie_core::BackgroundJobState::Cancelled => palette.surface_style(),
                         }
-                        broomie_core::BackgroundJobState::Failed => {
-                            Style::default().fg(palette.danger)
-                        }
-                        broomie_core::BackgroundJobState::Completed => {
-                            Style::default().fg(palette.success)
-                        }
-                        _ => palette.surface_style(),
-                    }
-                };
-                Row::new(vec![
-                    Cell::from(truncate_display(&job.job_id, 12)),
-                    Cell::from(truncate_display(&job.label, 24)),
-                    Cell::from(state_str),
-                    Cell::from(job.started_at.format("%H:%M:%S").to_string()),
-                ])
-                .style(style)
+                    };
+                    Some(
+                        Row::new(vec![
+                            Cell::from(truncate_display(&job.job_id, 12)),
+                            Cell::from(truncate_display(&job.label, 28)),
+                            Cell::from(truncate_display(&state_str, 14)),
+                            Cell::from(job.started_at.format("%H:%M:%S").to_string()),
+                        ])
+                        .style(style),
+                    )
+                }
             })
             .collect();
         let row_count = rows.len();
@@ -1564,7 +1793,7 @@ fn render_overlay_jobs_tab(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
             [
                 Constraint::Length(12),
                 Constraint::Min(14),
-                Constraint::Length(12),
+                Constraint::Length(14),
                 Constraint::Length(10),
             ],
         )
@@ -1598,53 +1827,105 @@ fn render_overlay_jobs_tab(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
     let detail_inner = detail_block.inner(cols[1]);
     frame.render_widget(detail_block, cols[1]);
 
-    let detail_lines = if let Some(job) = selected.and_then(|i| state.daemon_background_jobs.get(i))
-    {
-        vec![
-            Line::from(Span::styled(
-                format!("ID: {}", job.job_id),
-                Style::default().add_modifier(Modifier::BOLD),
-            )),
-            Line::from(format!(
-                "{}: {}",
-                tr_pick(state.language, "Label", "Nhãn"),
-                job.label
-            )),
-            Line::from(format!(
-                "{}: {:?}",
-                tr_pick(state.language, "State", "Trạng thái"),
-                job.state
-            )),
-            Line::from(format!(
-                "{}: {}",
-                tr_pick(state.language, "Events", "Sự kiện"),
-                job.event_count
-            )),
-            Line::from(format!(
-                "{}: {}",
-                tr_pick(state.language, "Error", "Lỗi"),
-                job.error.as_deref().unwrap_or("-")
-            )),
-            Line::from(format!(
-                "{}: {}",
-                tr_pick(state.language, "Started", "Bắt đầu"),
-                job.started_at.format("%Y-%m-%d %H:%M:%S")
-            )),
-            Line::from(format!(
-                "{}: {}",
-                tr_pick(state.language, "Finished", "Kết thúc"),
-                job.finished_at
-                    .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
-                    .unwrap_or_else(|| "-".to_string())
-            )),
-        ]
+    let detail_lines = if let Some(idx) = selected {
+        if idx < local_len {
+            let task = &state.active_tasks[idx];
+            let progress_str = task
+                .progress_fraction
+                .map(|f| format!("{:.0}%", f.clamp(0.0, 1.0) * 100.0))
+                .unwrap_or_else(|| tr(state.language, "status.scanning").to_string());
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    format!(
+                        "{}: {}",
+                        tr(state.language, "jobs.active_tasks_title"),
+                        task.op.display_title(state.language)
+                    ),
+                    Style::default().add_modifier(Modifier::BOLD),
+                )),
+                Line::from(format!(
+                    "{}: {}",
+                    tr_pick(state.language, "Label", "Nhãn"),
+                    task.label
+                )),
+                Line::from(format!(
+                    "{}: {}",
+                    tr_pick(state.language, "State", "Trạng thái"),
+                    tr(state.language, "jobs.status_running")
+                )),
+                Line::from(format!(
+                    "{}: {}",
+                    tr_pick(state.language, "Progress", "Tiến độ"),
+                    progress_str
+                )),
+                Line::from(format!(
+                    "{}: {}",
+                    tr_pick(state.language, "Elapsed", "Thời gian"),
+                    format_elapsed_compact(task.started_at.elapsed().as_secs())
+                )),
+            ];
+            if !task.detail.is_empty() {
+                lines.push(Line::from(format!(
+                    "{}: {}",
+                    tr_pick(state.language, "Detail", "Chi tiết"),
+                    task.detail
+                )));
+            }
+            if task.cancellable {
+                lines.push(Line::from(Span::styled(
+                    format!("[x] {}", tr(state.language, "jobs.cancel_task")),
+                    Style::default().fg(palette.warning),
+                )));
+            }
+            lines
+        } else if let Some(job) = state.daemon_background_jobs.get(idx - local_len) {
+            vec![
+                Line::from(Span::styled(
+                    format!("ID: {}", job.job_id),
+                    Style::default().add_modifier(Modifier::BOLD),
+                )),
+                Line::from(format!(
+                    "{}: {}",
+                    tr_pick(state.language, "Label", "Nhãn"),
+                    job.label
+                )),
+                Line::from(format!(
+                    "{}: {}",
+                    tr_pick(state.language, "State", "Trạng thái"),
+                    tr(state.language, daemon_job_state_key(job.state))
+                )),
+                Line::from(format!(
+                    "{}: {}",
+                    tr_pick(state.language, "Events", "Sự kiện"),
+                    job.event_count
+                )),
+                Line::from(format!(
+                    "{}: {}",
+                    tr_pick(state.language, "Error", "Lỗi"),
+                    job.error.as_deref().unwrap_or("-")
+                )),
+                Line::from(format!(
+                    "{}: {}",
+                    tr_pick(state.language, "Started", "Bắt đầu"),
+                    job.started_at.format("%Y-%m-%d %H:%M:%S")
+                )),
+                Line::from(format!(
+                    "{}: {}",
+                    tr_pick(state.language, "Finished", "Kết thúc"),
+                    job.finished_at
+                        .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
+                        .unwrap_or_else(|| "-".to_string())
+                )),
+            ]
+        } else {
+            vec![Line::from(Span::styled(
+                tr(state.language, "jobs.empty"),
+                palette.muted_style(),
+            ))]
+        }
     } else {
         vec![Line::from(Span::styled(
-            tr_pick(
-                state.language,
-                "No background daemon jobs queued or running.",
-                "Chưa có tác vụ nền daemon nào đang chạy hoặc chờ.",
-            ),
+            tr(state.language, "jobs.empty"),
             palette.muted_style(),
         ))]
     };
@@ -1654,4 +1935,13 @@ fn render_overlay_jobs_tab(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
             .style(palette.surface_style()),
         detail_inner,
     );
+}
+
+fn daemon_job_state_key(state: broomie_core::BackgroundJobState) -> &'static str {
+    match state {
+        broomie_core::BackgroundJobState::Running => "jobs.status_running",
+        broomie_core::BackgroundJobState::Completed => "jobs.status_completed",
+        broomie_core::BackgroundJobState::Failed => "jobs.status_failed",
+        broomie_core::BackgroundJobState::Cancelled => "jobs.status_cancelled",
+    }
 }

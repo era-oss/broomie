@@ -9,9 +9,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
 use crate::fs_util::{
-    adaptive_walk_dir, emit_progress, expand_glob_path_with_cancel, is_excluded,
-    is_protected_cleaner_target, list_processes_blocking_safe, make_item_id, matching_process_pids,
-    run_blocking_scan,
+    emit_progress, expand_glob_path_with_cancel, is_excluded, is_protected_cleaner_target,
+    jwalk_busy_to_timed_out, list_processes_blocking_safe, make_item_id, matching_process_pids,
+    run_blocking_scan, run_walk_with_serial_fallback,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
@@ -252,72 +252,89 @@ pub fn scan_heavy_attachments_in(
 
     let now = SystemTime::now();
     let min_age = Duration::from_secs(min_age_days.saturating_mul(86_400));
-    let mut items = Vec::new();
     let allowed_root: PathBuf = dir.to_path_buf();
 
-    for entry in adaptive_walk_dir(dir).into_iter().flatten() {
-        if cancel.is_cancelled() {
-            break;
+    let mut items = run_walk_with_serial_fallback(dir, |walker| {
+        let mut items = Vec::new();
+        for entry_res in walker {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(err) => {
+                    if err.is_busy() {
+                        return Err(jwalk_busy_to_timed_out(
+                            dir,
+                            "mail attachment scan",
+                            &err,
+                        ));
+                    }
+                    continue;
+                }
+            };
+
+            let ft = entry.file_type();
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
+            }
+
+            let path = entry.path();
+            if is_protected_cleaner_target(&path) || is_forbidden_mail_file(&path) {
+                continue;
+            }
+
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+
+            let size_bytes = meta.len();
+            if size_bytes < min_bytes {
+                continue;
+            }
+
+            let Ok(mtime) = meta.modified() else {
+                continue;
+            };
+            let is_old_enough = now.duration_since(mtime).is_ok_and(|age| age >= min_age);
+            if !is_old_enough {
+                continue;
+            }
+
+            let file_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "attachment".to_string());
+            let size_mib = size_bytes as f64 / (1024.0 * 1024.0);
+
+            items.push(CleanItem {
+                id: make_item_id("system.mail_attachments", &path.to_string_lossy()),
+                cleaner_id: "system.mail_attachments".to_string(),
+                label: format!("Mail attachment: {file_name}"),
+                path,
+                allowed_root: Some(allowed_root.clone()),
+                size_bytes,
+                file_count: 1,
+                category: CleanerCategory::App,
+                risk: RiskLevel::Moderate,
+                method: CleanMethod::FileDelete,
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
+                notes: Some(format!(
+                    "Cached mail attachment ({size_mib:.1} MiB, >= {min_age_days}d old); mail databases preserved"
+                )),
+            });
         }
-
-        let ft = entry.file_type();
-        if ft.is_symlink() || !ft.is_file() {
-            continue;
-        }
-
-        let path = entry.path();
-        if is_protected_cleaner_target(&path) || is_forbidden_mail_file(&path) {
-            continue;
-        }
-
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            continue;
-        }
-
-        let size_bytes = meta.len();
-        if size_bytes < min_bytes {
-            continue;
-        }
-
-        let Ok(mtime) = meta.modified() else {
-            continue;
-        };
-        let is_old_enough = now.duration_since(mtime).is_ok_and(|age| age >= min_age);
-        if !is_old_enough {
-            continue;
-        }
-
-        let file_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "attachment".to_string());
-        let size_mib = size_bytes as f64 / (1024.0 * 1024.0);
-
-        items.push(CleanItem {
-            id: make_item_id("system.mail_attachments", &path.to_string_lossy()),
-            cleaner_id: "system.mail_attachments".to_string(),
-            label: format!("Mail attachment: {file_name}"),
-            path,
-            allowed_root: Some(allowed_root.clone()),
-            size_bytes,
-            file_count: 1,
-            category: CleanerCategory::App,
-            risk: RiskLevel::Moderate,
-            method: CleanMethod::FileDelete,
-            selected_by_default: false,
-            requires_elevation: None,
-            active_pids: Vec::new(),
-            activity: None,
-            guard_process_names: Vec::new(),
-            guard_app_label: None,
-            notes: Some(format!(
-                "Cached mail attachment ({size_mib:.1} MiB, >= {min_age_days}d old); mail databases preserved"
-            )),
-        });
-    }
+        Ok(items)
+    })
+    .unwrap_or_default();
 
     items.sort_by(|a, b| a.path.cmp(&b.path));
     items

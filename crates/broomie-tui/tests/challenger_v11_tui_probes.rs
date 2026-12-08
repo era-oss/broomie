@@ -180,7 +180,8 @@ fn tui_disk_bar_mode_parent_row_color_legend_and_exited_child_rehighlight() {
     assert!(state.disk_breadcrumb.is_empty());
     assert_eq!(state.disk_selected, 1, "Backspace must re-highlight `vms`");
 
-    // 3. Cycle SpaceLensViewMode (`m`) and DiskSizeBasis (`u`) in EN and VI cleanly.
+    // 3. Cycle SpaceLensViewMode (`m`) and DiskSizeBasis (`u`) in EN and VI cleanly (Power mode).
+    state.config.ui_mode = broomie_core::UiMode::Power;
     for lang in [Language::En, Language::Vi] {
         state.language = lang;
         for _ in 0..3 {

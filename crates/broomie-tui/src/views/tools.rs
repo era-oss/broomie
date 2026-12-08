@@ -6,8 +6,8 @@ use broomie_core::cleaners::privacy::MetadataFormat;
 use broomie_core::daemon::BackgroundJobState;
 use broomie_core::platform::{OsKind, PrivilegeLevel, TrustStatus};
 use broomie_core::{
-    AutoStartMode, BackendMode, Language, OptimizationAction, OptimizationSeverity,
-    parse_semver_triple,
+    AutoStartMode, BackendMode, Language, MacosSigningKind, OptimizationAction,
+    OptimizationSeverity, parse_semver_triple,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -19,7 +19,8 @@ use crate::action::Action;
 use crate::app::permissions::{PermissionRequirement, PermissionStatus};
 use crate::app::{
     APPS_UPGRADES_SUBVIEWS, AppSortBy, AppState, FocusPane, OrphanConfidenceFilter,
-    SYSTEM_SETTINGS_SUBVIEWS, SettingsRow, TabId, ToolsSubView, UpgradeManagerFilter, clamp_index,
+    SYSTEM_SETTINGS_SUBVIEWS, SettingsGroup, SettingsRow, TabId, ToolsSubView,
+    UpgradeManagerFilter, clamp_index,
 };
 use crate::components::widgets::{
     FilterPillSpec, SortBarSpec, compute_viewport_window, display_width, format_app_source_label,
@@ -30,7 +31,7 @@ use crate::components::widgets::{
     render_filter_and_sort_strip, render_inline_search_bar, render_scrollable_paragraph,
     render_subview_strip, render_windowed_list, render_windowed_table, truncate_display,
 };
-use crate::i18n::{language_name, tr, tr_pick};
+use crate::i18n::{language_name, tr, tr_fmt, tr_pick};
 use crate::theme::theme_name;
 
 fn tools_subview_label(
@@ -97,10 +98,19 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         tr_pick(state.language, "Upgrades", "Nâng cấp")
     };
     let wide = area.width >= 135;
-    let active_order: &[ToolsSubView] = if state.active_tab == TabId::AppsUpgrades {
-        &APPS_UPGRADES_SUBVIEWS
+    let mode = state.ui_mode();
+    let active_order: Vec<ToolsSubView> = if state.active_tab == TabId::AppsUpgrades {
+        APPS_UPGRADES_SUBVIEWS
+            .iter()
+            .copied()
+            .filter(|s| s.visible_in(mode))
+            .collect()
     } else {
-        &SYSTEM_SETTINGS_SUBVIEWS
+        SYSTEM_SETTINGS_SUBVIEWS
+            .iter()
+            .copied()
+            .filter(|s| s.visible_in(mode))
+            .collect()
     };
     let label_strings: Vec<String> = active_order
         .iter()
@@ -1481,7 +1491,12 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             SettingsRow::GroupHeader(group) => {
                 let expanded = state.settings_expanded_groups[group.index()];
                 let arrow = if expanded { "▾" } else { "▸" };
-                let count = group.setting_ids().len();
+                let mode = state.ui_mode();
+                let count = group
+                    .setting_ids()
+                    .iter()
+                    .filter(|&&id| SettingsGroup::is_setting_visible_in(id, mode))
+                    .count();
                 let header_style = Style::default()
                     .fg(palette.accent_secondary)
                     .add_modifier(Modifier::BOLD);
@@ -1650,6 +1665,32 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             Span::styled(format!(" {pref_label} "), palette.pill_accent_style()),
             Span::styled(format!(" · {pref_desc}"), palette.muted_style()),
         ])];
+        if state.is_power_mode() && !state.dataset_statuses.is_empty() {
+            detail_lines.push(Line::from(Span::styled(
+                tr(state.language, "datasets.title"),
+                palette.title_style(),
+            )));
+            for ds in &state.dataset_statuses {
+                let status_str = if ds.installed {
+                    tr(state.language, "datasets.status_installed")
+                } else {
+                    tr(state.language, "datasets.status_not_installed")
+                };
+                let sz = ds
+                    .size_bytes
+                    .map(|b| format!(" ({})", format_bytes(b)))
+                    .unwrap_or_default();
+                let p_str = ds
+                    .path
+                    .as_ref()
+                    .map(|p| format!(" · {}", p.display()))
+                    .unwrap_or_default();
+                detail_lines.push(Line::from(format!(
+                    "  • {}: [{status_str}]{sz}{p_str}",
+                    ds.name
+                )));
+            }
+        }
         if state.profile.supports_password_elevation() {
             let (sudo_text, sudo_style) = if state.passwordless_elevation_active {
                 (
@@ -2774,6 +2815,13 @@ fn render_secrets_inspector(
         tr(state.language, "privacy.secret_redacted_note"),
         Style::default().fg(palette.info),
     )));
+    lines.push(Line::from(Span::styled(
+        format!(
+            "[V] {} (CEL / Entropy)",
+            tr(state.language, "privacy.secret_audit")
+        ),
+        Style::default().fg(palette.accent),
+    )));
     lines.push(Line::from(""));
 
     let findings = state.filtered_secret_findings();
@@ -3114,6 +3162,64 @@ fn render_privacy_inspector(
                 Style::default().fg(palette.success),
             )));
         }
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!(
+            "{} ([F] {} · [A] {})",
+            tr(state.language, "hygiene.sanitizer_title"),
+            tr(state.language, "hygiene.sanitizer_preview_btn"),
+            tr(state.language, "hygiene.sanitizer_apply_btn"),
+        ),
+        palette.title_style(),
+    )));
+    if let Some(san) = &state.filename_sanitize_report {
+        lines.push(Line::from(format!(
+            "  {} (collisions: {})",
+            tr_fmt(
+                state.language,
+                "hygiene.sanitizer_candidates",
+                &[("count", &san.candidates.len().to_string())],
+            ),
+            san.collision_count,
+        )));
+        for c in san.candidates.iter().take(4) {
+            lines.push(Line::from(format!(
+                "  • {} -> {}",
+                c.original_name, c.sanitized_name
+            )));
+        }
+    } else if let Some(res) = &state.last_filename_sanitize_apply {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  {}: {}",
+                tr(state.language, "hygiene.sanitizer_apply_btn"),
+                res.renamed_count
+            ),
+            Style::default().fg(palette.success),
+        )));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "[V] Corrupted Video & ELF Strip Probe",
+        palette.title_style(),
+    )));
+    if let Some(hyg) = &state.media_elf_hygiene {
+        lines.push(Line::from(format!(
+            "  Videos: {} corrupted / {} scanned · {}",
+            hyg.videos.corrupted_videos.len(),
+            hyg.videos.scanned_videos,
+            tr_fmt(
+                state.language,
+                "hygiene.elf_savings_fmt",
+                &[
+                    ("count", &hyg.elf.non_stripped_binaries.len().to_string()),
+                    ("bytes", &format_bytes(hyg.elf.total_strippable_bytes)),
+                ],
+            ),
+        )));
     }
 
     let max_scroll =
@@ -3617,10 +3723,11 @@ fn render_upgrades_inspector(
                 )));
             }
         }
-        lines.push(Line::from(tr_pick(
-            lang,
-            "[p] Pin/Unpin · [D] Dry-Run · [f] Filter Mgr · [b] Diff Bundle",
-            "[p] Ghim/Bỏ ghim · [D] Chạy thử · [f] Lọc · [b] So sánh gói",
+        lines.push(Line::from(format!(
+            "[p] {} · [D] {} · [b] {} · [V] Verify Bundle",
+            tr(lang, "upgrade.status_pinned"),
+            tr(lang, "key.dry_run"),
+            tr(lang, "upgrade.bundle_diff"),
         )));
         lines.push(Line::from(""));
     } else {
@@ -3733,6 +3840,30 @@ fn render_upgrades_inspector(
                 Style::default().fg(palette.warning),
             )));
         }
+    }
+    if let Some((_, vdiff)) = &state.last_bundle_verify {
+        let verdict =
+            if vdiff.added.is_empty() && vdiff.removed.is_empty() && vdiff.changed.is_empty() {
+                Style::default().fg(palette.success)
+            } else {
+                Style::default().fg(palette.warning)
+            };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Verify: {}",
+                tr_fmt(
+                    lang,
+                    "upgrade.bundle_diff_summary",
+                    &[
+                        ("added", &vdiff.added.len().to_string()),
+                        ("removed", &vdiff.removed.len().to_string()),
+                        ("changed", &vdiff.changed.len().to_string()),
+                        ("unchanged", &vdiff.unchanged_count.to_string()),
+                    ],
+                )
+            ),
+            verdict,
+        )));
     }
 
     let max_scroll =
@@ -4938,6 +5069,65 @@ fn render_permissions_inspector(
             Style::default().fg(palette.warning),
         )));
     }
+    if matches!(state.profile.os, OsKind::MacOs { .. }) {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            tr(lang, "permissions.signing_title"),
+            palette.title_style(),
+        )));
+        if let Some(sig) = &state.system_permissions.macos_signature {
+            match &sig.kind {
+                MacosSigningKind::AppleDeveloperId { .. } => {
+                    lines.push(Line::from(Span::styled(
+                        tr(lang, "permissions.signing_stable_dev_id"),
+                        Style::default().fg(palette.success),
+                    )));
+                }
+                MacosSigningKind::LocalCertificate { authority, .. } => {
+                    lines.push(Line::from(Span::styled(
+                        tr_fmt(
+                            lang,
+                            "permissions.signing_stable_local",
+                            &[("authority", authority)],
+                        ),
+                        Style::default().fg(palette.success),
+                    )));
+                }
+                MacosSigningKind::AdHoc { .. } | MacosSigningKind::Unsigned => {
+                    lines.push(Line::from(Span::styled(
+                        tr(lang, "permissions.signing_adhoc_warn"),
+                        Style::default().fg(palette.warning),
+                    )));
+                    lines.push(Line::from(Span::styled(
+                        format!("[b] {}", tr(lang, "permissions.signing_stabilize_btn")),
+                        Style::default()
+                            .fg(palette.accent)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                    lines.push(Line::from(Span::styled(
+                        tr(lang, "permissions.stale_tcc_hint"),
+                        palette.muted_style(),
+                    )));
+                }
+            }
+        } else {
+            lines.push(Line::from(Span::styled(
+                format!("[b] {}", tr(lang, "permissions.signing_stabilize_btn")),
+                Style::default().fg(palette.accent),
+            )));
+        }
+        if state.signing_stabilizing {
+            lines.push(Line::from(Span::styled(
+                tr(lang, "permissions.signing_stabilizing"),
+                Style::default().fg(palette.info),
+            )));
+        } else if state.last_signing_report.is_some() {
+            lines.push(Line::from(Span::styled(
+                tr(lang, "permissions.signing_stabilized_ok"),
+                Style::default().fg(palette.success),
+            )));
+        }
+    }
 
     let max_scroll =
         render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
@@ -5270,6 +5460,66 @@ fn render_setting_item_by_id(
                 format!(
                     "{} · {status_txt}",
                     on_off(state.config.helper_opt_in_enabled)
+                ),
+            )
+        }
+        38 => simple_row(
+            tr(lang, "ui_mode.label"),
+            tr(
+                lang,
+                if state.is_power_mode() {
+                    "ui_mode.settings_summary_power"
+                } else {
+                    "ui_mode.settings_summary_standard"
+                },
+            )
+            .to_string(),
+        ),
+        39 => simple_row(
+            tr(lang, "tui.settings.custom_hooks"),
+            format!("{} hook(s)", state.config.custom_disk_hooks.len()),
+        ),
+        40 => simple_row(
+            tr(lang, "tui.settings.ddrescue_thermal"),
+            state
+                .config
+                .ddrescue_thermal_pause_celsius
+                .map(|c| format!("{c}°C"))
+                .unwrap_or_else(|| tr(lang, "tui.agents.off").to_string()),
+        ),
+        41 => simple_row(
+            tr(lang, "tui.settings.flight_recorder"),
+            on_off(state.config.agent_flight_recorder_enabled),
+        ),
+        42 => simple_row(
+            tr(lang, "tui.settings.mcp_firewall"),
+            on_off(state.config.mcp_firewall_enabled),
+        ),
+        43 => simple_row(
+            tr(lang, "tui.settings.explainer_ai"),
+            on_off(state.config.explainer_ai_opt_in),
+        ),
+        44 => simple_row(
+            tr(lang, "tui.settings.prometheus_bind"),
+            state
+                .config
+                .prometheus_bind
+                .as_deref()
+                .map(str::to_string)
+                .unwrap_or_else(|| tr(lang, "tui.agents.off").to_string()),
+        ),
+        45 => {
+            let installed = state
+                .dataset_statuses
+                .iter()
+                .filter(|d| d.installed)
+                .count();
+            let total = state.dataset_statuses.len().max(4);
+            simple_row(
+                tr(lang, "tui.settings.datasets"),
+                format!(
+                    "{installed}/{total} {}",
+                    tr(lang, "datasets.status_installed")
                 ),
             )
         }

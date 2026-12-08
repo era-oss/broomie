@@ -901,3 +901,92 @@ fn linux_usrmerge_multi_distro_pkg_owners_windows_dacl_and_appx() {
     assert_eq!(apps.len(), 1);
     assert_eq!(apps[0].name, "Microsoft.WindowsTerminal");
 }
+
+#[test]
+fn i128_delta_fields_roundtrip_through_tagged_and_flattened_serde_json() {
+    use broomie_analyzer::{DiskPathDelta, DiskSnapshotDiff, HiddenSpaceReconciliation};
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum TaggedEnvelope {
+        Reconcile { inner: HiddenSpaceReconciliation },
+        Diff { diff: DiskSnapshotDiff },
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct FlattenedEnvelope {
+        label: String,
+        #[serde(flatten)]
+        diff: DiskSnapshotDiff,
+    }
+
+    let extreme_deltas: [i128; 7] = [
+        i128::MIN,
+        i128::from(i64::MIN) - 1,
+        -4096,
+        0,
+        i128::from(22 * GIB),
+        i128::from(u64::MAX) + 1,
+        i128::MAX,
+    ];
+
+    for delta in extreme_deltas {
+        let rec = HiddenSpaceReconciliation {
+            volume_used_bytes: 500 * GIB,
+            scanned_allocated_bytes: 300 * GIB,
+            scanned_apparent_bytes: 322 * GIB,
+            sparse_clone_hardlink_delta_bytes: delta,
+            ..HiddenSpaceReconciliation::default()
+        };
+        let tagged_rec = TaggedEnvelope::Reconcile { inner: rec.clone() };
+        let rec_json = serde_json::to_string(&tagged_rec).expect("serialize tagged reconcile");
+        let rec_parsed: TaggedEnvelope =
+            serde_json::from_str(&rec_json).expect("deserialize tagged reconcile");
+        assert_eq!(rec_parsed, tagged_rec);
+
+        let rec_val = serde_json::to_value(&rec).expect("reconcile to Value");
+        let rec_from_val: HiddenSpaceReconciliation =
+            serde_json::from_value(rec_val).expect("reconcile from Value");
+        assert_eq!(rec_from_val, rec);
+
+        let diff = DiskSnapshotDiff {
+            before_total_bytes: 1000,
+            after_total_bytes: 2000,
+            net_delta_bytes: delta,
+            top_grew: vec![DiskPathDelta {
+                relative_path: "a/big.bin".to_string(),
+                path: PathBuf::from("/tmp/a/big.bin"),
+                before_bytes: 10,
+                after_bytes: 20,
+                delta_bytes: delta,
+                is_dir: false,
+            }],
+            top_shrunk: vec![DiskPathDelta {
+                relative_path: "a/old.bin".to_string(),
+                path: PathBuf::from("/tmp/a/old.bin"),
+                before_bytes: 500,
+                after_bytes: 100,
+                delta_bytes: -delta.saturating_abs(),
+                is_dir: false,
+            }],
+            added_paths: Vec::new(),
+            removed_paths: Vec::new(),
+        };
+
+        let tagged_diff = TaggedEnvelope::Diff { diff: diff.clone() };
+        let diff_json = serde_json::to_string(&tagged_diff).expect("serialize tagged diff");
+        let diff_parsed: TaggedEnvelope =
+            serde_json::from_str(&diff_json).expect("deserialize tagged diff");
+        assert_eq!(diff_parsed, tagged_diff);
+
+        let flat = FlattenedEnvelope {
+            label: "mcp-diff".to_string(),
+            diff: diff.clone(),
+        };
+        let flat_json = serde_json::to_string(&flat).expect("serialize flattened diff");
+        let flat_parsed: FlattenedEnvelope =
+            serde_json::from_str(&flat_json).expect("deserialize flattened diff");
+        assert_eq!(flat_parsed, flat);
+    }
+}

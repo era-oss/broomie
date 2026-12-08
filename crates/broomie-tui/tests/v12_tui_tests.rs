@@ -322,7 +322,7 @@ fn agents_command_center_v2_subviews_and_catalog_overlay_render_and_dispatch() {
 
 #[test]
 fn settings_includes_system_helper_row_37_and_handles_helper_actions() {
-    assert_eq!(SETTINGS_COUNT, 38);
+    assert_eq!(SETTINGS_COUNT, 46);
     assert!(
         SettingsGroup::DaemonElevationUpdates
             .setting_ids()
@@ -330,6 +330,7 @@ fn settings_includes_system_helper_row_37_and_handles_helper_actions() {
     );
 
     let mut state = new_state(TabId::SystemSettings);
+    state.config.ui_mode = broomie_core::UiMode::Power;
     state.tools_subview = ToolsSubView::Settings;
     state.expand_and_select_setting(37);
     assert!(!state.config.helper_opt_in_enabled);
@@ -432,6 +433,7 @@ fn space_lens_renders_reflink_reclaimable_badge_and_triggers_dedupe() {
 #[test]
 fn junk_radar_renders_causal_forensics_summary_and_remediations() {
     let mut state = new_state(TabId::Agents);
+    state.config.ui_mode = broomie_core::UiMode::Power;
     state.agents_subview = AgentsSubView::JunkRadar;
     state.radar_subview = RadarSubView::Writers;
 
@@ -500,11 +502,18 @@ fn junk_radar_renders_causal_forensics_summary_and_remediations() {
     let confirm_cache_eff = state.apply_action(Action::Confirm);
     assert!(confirm_cache_eff.iter().any(|e| matches!(
         e,
-        TuiEffect::DispatchCore(CoreCommand::CleanItems {
+        TuiEffect::DispatchCore(CoreCommand::InspectActiveCleanBlockers { .. })
+    )));
+    state.apply_event(CoreEvent::ActiveCleanBlockers(
+        broomie_core::ActiveCleanBlockersReport::default(),
+    ));
+    assert!(matches!(
+        state.locksmith_retry_command.take(),
+        Some(CoreCommand::CleanItems {
             mode: DeletionMode::Trash,
             ..
         })
-    )));
+    ));
 
     // PruneWorktree remediation MUST trash/remove worktree via CleanItems { mode: Trash } (never DeduplicateWorktreeReflinks)
     state.apply_event(CoreEvent::CausalForensicsReady(Box::new(
@@ -546,10 +555,18 @@ fn junk_radar_renders_causal_forensics_summary_and_remediations() {
     let confirm_wt_eff = state.apply_action(Action::Confirm);
     assert!(confirm_wt_eff.iter().any(|e| matches!(
         e,
-        TuiEffect::DispatchCore(CoreCommand::CleanItems {
+        TuiEffect::DispatchCore(CoreCommand::InspectActiveCleanBlockers { items })
+            if items.len() == 1 && items[0].path.as_path() == std::path::Path::new("/tmp/repo-wt-stale")
+    )));
+    state.apply_event(CoreEvent::ActiveCleanBlockers(
+        broomie_core::ActiveCleanBlockersReport::default(),
+    ));
+    assert!(matches!(
+        state.locksmith_retry_command.take(),
+        Some(CoreCommand::CleanItems {
             mode: DeletionMode::Trash,
             items,
             ..
         }) if items.len() == 1 && items[0].path.as_path() == std::path::Path::new("/tmp/repo-wt-stale")
-    )));
+    ));
 }

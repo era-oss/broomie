@@ -167,7 +167,7 @@ fn v100_tui_10_tab_plus_overlay_and_settings_invariants() {
     }
 
     // Settings count & group coverage invariants.
-    assert_eq!(SETTINGS_COUNT, 38);
+    assert_eq!(SETTINGS_COUNT, 46);
     assert_eq!(SettingsGroup::ALL.len(), 4);
     let mut covered_ids = BTreeSet::new();
     for group in SettingsGroup::ALL {
@@ -194,6 +194,8 @@ fn v100_tui_10_tab_plus_overlay_and_settings_invariants() {
     );
 
     state.settings_expanded_groups = [true; 4];
+    assert!(state.visible_settings_rows().len() < 4 + SETTINGS_COUNT);
+    state.config.ui_mode = broomie_core::UiMode::Power;
     let rows = state.visible_settings_rows();
     assert_eq!(rows.len(), 4 + SETTINGS_COUNT);
     assert!(matches!(rows.first(), Some(SettingsRow::GroupHeader(_))));
@@ -208,19 +210,21 @@ fn v100_tui_update_about_renders_1_0_0_and_all_10_tabs_plus_overlay_en_vi() {
         state.update_check = None;
         assert!(state.showing_update_view());
 
+        let expected_version = env!("CARGO_PKG_VERSION");
+        let expected_tag = format!("v{expected_version}");
         let rendered = draw_to_string(&mut state, 120, 36);
         assert!(
-            rendered.contains("v1.0.0"),
-            "[{lang:?}] Update/About view must render `v1.0.0`, got:\n{rendered}"
+            rendered.contains(&expected_tag),
+            "[{lang:?}] Update/About view must render `{expected_tag}`, got:\n{rendered}"
         );
         assert!(
-            rendered.contains("1.0.0"),
-            "[{lang:?}] Update/About view must render `1.0.0`"
+            rendered.contains(expected_version),
+            "[{lang:?}] Update/About view must render `{expected_version}`"
         );
 
         // Render narrow terminal width as well without panic.
         let narrow = draw_to_string(&mut state, 90, 28);
-        assert!(narrow.contains("v1.0.0"));
+        assert!(narrow.contains(&expected_tag));
 
         // Verify key top-level tabs + Logs/Jobs overlay render cleanly in both EN and VI.
         for tab in [TabId::Dashboard, TabId::Cleaner, TabId::Recovery] {

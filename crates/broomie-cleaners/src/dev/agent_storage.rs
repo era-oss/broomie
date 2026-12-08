@@ -33,12 +33,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
 use crate::fs_util::{
-    ProtectedTargetException, adaptive_walk_dir, emit_progress, expand_glob_path_with_cancel,
+    ProtectedTargetException, emit_progress, expand_glob_path_with_cancel,
     is_antigravity_cli_scratch_path, is_claude_unreferenced_plugin_cache_path,
     is_devin_cli_old_version_path, is_excluded, is_protected_cleaner_target,
     is_protected_cleaner_target_with_exception, is_protected_credential_or_env_component_name,
-    is_real_dir, list_processes_blocking_safe, make_item_id, matching_process_pids, measure_path,
-    run_blocking_scan,
+    is_real_dir, jwalk_busy_to_timed_out, list_processes_blocking_safe, make_item_id,
+    matching_process_pids, measure_path, run_blocking_scan, run_walk_with_serial_fallback,
+    serial_walk_dir,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
@@ -927,38 +928,65 @@ fn scan_claude_storage(
             if !is_real_dir(&proj_dir) {
                 continue;
             }
-            for entry_res in adaptive_walk_dir(&proj_dir) {
+            let Ok((proj_found_any, local_entries)) =
+                run_walk_with_serial_fallback(&proj_dir, |walker| {
+                    let mut proj_found_any = false;
+                    let mut local_entries = Vec::new();
+                    for entry_res in walker {
+                        if cancel.is_cancelled() {
+                            return Err(CleanerError::Cancelled);
+                        }
+                        let entry = match entry_res {
+                            Ok(e) => e,
+                            Err(err) => {
+                                if err.is_busy() {
+                                    return Err(jwalk_busy_to_timed_out(
+                                        &proj_dir,
+                                        "Claude transcript scan",
+                                        &err,
+                                    ));
+                                }
+                                continue;
+                            }
+                        };
+                        if entry.file_type().is_symlink() || !entry.file_type().is_file() {
+                            continue;
+                        }
+                        let p = entry.path();
+                        if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                            continue;
+                        }
+                        proj_found_any = true;
+                        let Ok(meta) = entry.metadata() else {
+                            continue;
+                        };
+                        let age_days = modified_age_days(now, meta.modified().ok());
+                        if age_days <= CLAUDE_TRANSCRIPT_STALE_DAYS || meta.len() == 0 {
+                            continue;
+                        }
+                        local_entries.push((p, meta.len(), age_days));
+                    }
+                    Ok((proj_found_any, local_entries))
+                })
+            else {
                 if cancel.is_cancelled() {
                     return;
                 }
-                let Ok(entry) = entry_res else {
-                    continue;
-                };
-                if entry.file_type().is_symlink() || !entry.file_type().is_file() {
-                    continue;
-                }
-                let p = entry.path();
-                if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                    continue;
-                }
+                continue;
+            };
+            if proj_found_any {
                 found_any_transcript = true;
-                let Ok(meta) = entry.metadata() else {
-                    continue;
-                };
-                let age_days = modified_age_days(now, meta.modified().ok());
-                if age_days <= CLAUDE_TRANSCRIPT_STALE_DAYS || meta.len() == 0 {
-                    continue;
-                }
+            }
+            for (p, size_bytes, age_days) in local_entries {
                 if !seen_paths.insert(p.clone()) {
                     continue;
                 }
-
                 entries.push(AgentStorageEntry {
                     id: make_item_id("agent.storage", &p.to_string_lossy()),
                     agent_name: "Claude Code".to_string(),
                     kind: AgentStorageKind::ClaudeTranscripts,
                     path: p,
-                    size_bytes: meta.len(),
+                    size_bytes,
                     item_count: 1,
                     age_days,
                     safe_action_hint: format!(
@@ -1614,49 +1642,74 @@ fn inspect_stale_scratch_dir(
         return None;
     }
     let root_mtime = root_meta.modified().ok()?;
-    let mut min_entry_age = now.duration_since(root_mtime).ok()?;
+    let min_entry_age = now.duration_since(root_mtime).ok()?;
     if min_entry_age <= min_age {
         return None;
     }
 
-    let mut total_bytes = 0u64;
-    let mut item_count = 0u64;
+    let Ok(res) = run_walk_with_serial_fallback(scratch_dir, |walker| {
+        let mut total_bytes = 0u64;
+        let mut item_count = 0u64;
+        let mut local_min_age = min_entry_age;
 
-    for entry_res in adaptive_walk_dir(scratch_dir) {
-        if cancel.is_cancelled() {
-            return None;
+        for entry_res in walker {
+            if cancel.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(err) => {
+                    if err.is_busy() {
+                        return Err(jwalk_busy_to_timed_out(
+                            scratch_dir,
+                            "agent scratch inspection",
+                            &err,
+                        ));
+                    }
+                    return Ok(None);
+                }
+            };
+            if entry.depth() == 0 {
+                continue;
+            }
+            let ft = entry.file_type();
+            // Fail closed on symlinks or protected files/dirs (`.git`, `.env`, `.ssh`, etc.).
+            if ft.is_symlink() {
+                return Ok(None);
+            }
+            let name = entry.file_name().to_string_lossy();
+            if name.eq_ignore_ascii_case(".git")
+                || is_protected_credential_or_env_component_name(&name)
+            {
+                return Ok(None);
+            }
+            let Ok(meta) = entry.metadata() else {
+                return Ok(None);
+            };
+            let Ok(mtime) = meta.modified() else {
+                return Ok(None);
+            };
+            let Ok(age) = now.duration_since(mtime) else {
+                return Ok(None);
+            };
+            if age <= min_age {
+                return Ok(None);
+            }
+            local_min_age = local_min_age.min(age);
+            if ft.is_file() {
+                item_count += 1;
+                total_bytes = total_bytes.saturating_add(meta.len());
+            }
         }
-        let entry = entry_res.ok()?;
-        if entry.depth() == 0 {
-            continue;
-        }
-        let ft = entry.file_type();
-        // Fail closed on symlinks or protected files/dirs (`.git`, `.env`, `.ssh`, etc.).
-        if ft.is_symlink() {
-            return None;
-        }
-        let name = entry.file_name().to_string_lossy();
-        if name.eq_ignore_ascii_case(".git") || is_protected_credential_or_env_component_name(&name)
-        {
-            return None;
-        }
-        let meta = entry.metadata().ok()?;
-        let mtime = meta.modified().ok()?;
-        let age = now.duration_since(mtime).ok()?;
-        if age <= min_age {
-            return None;
-        }
-        min_entry_age = min_entry_age.min(age);
-        if ft.is_file() {
-            item_count += 1;
-            total_bytes = total_bytes.saturating_add(meta.len());
-        }
-    }
 
-    if total_bytes == 0 && item_count == 0 {
+        if total_bytes == 0 && item_count == 0 {
+            return Ok(None);
+        }
+        Ok(Some((total_bytes, item_count, local_min_age.as_secs())))
+    }) else {
         return None;
-    }
-    Some((total_bytes, item_count, min_entry_age.as_secs()))
+    };
+    res
 }
 
 fn scan_devin_cli_versions(
@@ -2467,7 +2520,7 @@ fn latest_dir_age_days(dir: &Path, now: SystemTime) -> u64 {
         .ok()
         .and_then(|m| m.modified().ok());
     let mut count = 0usize;
-    for entry_res in adaptive_walk_dir(dir) {
+    for entry_res in serial_walk_dir(dir) {
         count += 1;
         if count > 256 {
             return 0;

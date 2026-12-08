@@ -498,6 +498,7 @@ fn challenger_gui_confirm_modal_gating_on_all_v13_destructive_flows() {
     assert!(rt.state.confirm_modal.as_ref().unwrap().requires_checkbox);
 
     // 5. Winapp2 Import (`winapp2-apply-btn`) MUST gate mutating import behind ConfirmModal!
+    state.ui_mode = broomie_gui::state::GuiUiMode::Power;
     state.section = GuiSection::Cleaner;
     state.winapp2_panel_open = true;
     state.winapp2_ini_draft = "[TestApp *]\nFileKey1=%LocalAppData%\\Test\\Cache|*.tmp".into();

@@ -1,14 +1,15 @@
 use std::collections::HashMap;
 
 use broomie_core::analyzer::{
-    DiskColorMode, DiskSizeBasis, FileAgeBucket, FileVisualCategory, MediaKind,
+    AgeMatrixCell, DiskColorMode, DiskSizeBasis, FileAgeBucket, FileVisualCategory, MediaKind,
     NodeProvenanceFlags, classify_file_age_bucket, classify_file_visual_category,
     compute_group_media_diff_badges, is_sparse_file_entry,
 };
+use broomie_core::platform::OsKind;
 use broomie_core::{
-    DeletionMode, HiddenSpaceInsightGuidance, Language, classify_hidden_space_insight,
+    DeletionMode, HiddenSpaceInsightGuidance, Language, SafetyGuard, classify_hidden_space_insight,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Utc};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -16,15 +17,15 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Cell, ListItem, Paragraph, Row, Table, Wrap};
 
 use crate::app::{
-    AppState, BasketPathStatus, DiskSubView, DupeListRow, FocusPane, MediaDupeListRow,
-    SpaceLensViewMode, TabId,
+    AppState, BasketPathStatus, DiskSubView, DupeListRow, FocusPane, LargeFileCategory,
+    LargeSortBy, MediaDupeListRow, SpaceLensViewMode, TabId,
 };
 use crate::components::widgets::{
     checkbox_span_with, compute_viewport_window, display_width, format_bytes, fractional_bar,
     glyphs, render_inline_search_bar, render_scrollable_paragraph, render_subview_strip,
     render_windowed_list, render_windowed_table, truncate_display,
 };
-use crate::i18n::{tr, tr_pick};
+use crate::i18n::{tr, tr_fmt, tr_pick};
 use crate::theme::ThemePalette;
 
 /// Renders `[4] Disk` (Tree, Large/Old, Basket, Insights) and `[5] Dupes` (Duplicates & Hygiene).
@@ -94,6 +95,30 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         DiskSubView::LargeOld => {
             let threshold_str = format_threshold_label(state.large_threshold_mb());
             let age_lbl = state.large_age_filter.label(state.language);
+            let cat_lbl = match state.large_category_filter {
+                None => tr(state.language, "upgrade.filter_all"),
+                Some(LargeFileCategory::Archives) => tr(state.language, "gui.disk.cat_archives"),
+                Some(LargeFileCategory::Videos) => tr(state.language, "gui.disk.cat_videos"),
+                Some(LargeFileCategory::DiskImages) => {
+                    tr(state.language, "gui.disk.cat_disk_images")
+                }
+                Some(LargeFileCategory::VirtualMachines) => tr(state.language, "gui.disk.cat_vms"),
+                Some(LargeFileCategory::ModelsData) => {
+                    tr(state.language, "gui.disk.cat_models_data")
+                }
+                Some(LargeFileCategory::Other) => tr(state.language, "gui.disk.cat_other"),
+            };
+            let sort_lbl = match state.large_sort_by {
+                LargeSortBy::Size => tr(state.language, "radar.col_size"),
+                LargeSortBy::Age => tr(state.language, "disk.age_days"),
+                LargeSortBy::Name => tr(state.language, "disk.col_entry"),
+                LargeSortBy::Category => tr(state.language, "cleaner.category"),
+            };
+            let cloud_flag = if state.large_include_cloud_placeholders {
+                "ON"
+            } else {
+                "OFF"
+            };
             let mode_suffix = if state.cleaner_deletion_mode == DeletionMode::Trash {
                 String::new()
             } else {
@@ -103,7 +128,9 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 )
             };
             Some(Span::styled(
-                format!(" >= {threshold_str} [m] │ {age_lbl} [A]{mode_suffix} "),
+                format!(
+                    " >= {threshold_str} [m] │ {age_lbl} [A] │ {cat_lbl} [f] │ {sort_lbl} [O] │ Cloud:{cloud_flag} [C]{mode_suffix} "
+                ),
                 palette.pill_accent_style(),
             ))
         }
@@ -160,27 +187,50 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| state.disk_root.display().to_string());
             let root_hint = format!("[o] {}", truncate_display(&root_name, 14));
+            let vols = state.filtered_mounted_volumes();
+            let vol_hint = if !vols.is_empty() {
+                format!(
+                    " │ [K] {} ({}/{})",
+                    tr(state.language, "tui.disk.volume_label"),
+                    state.disk_volume_idx.min(vols.len().saturating_sub(1)) + 1,
+                    vols.len()
+                )
+            } else {
+                String::new()
+            };
             if !state.collector_basket.is_empty() {
                 Some(Span::styled(
                     format!(
-                        " {root_hint} │ [c] {color_lbl} │ {}: {} • {} ",
-                        tr_pick(state.language, "Basket", "Giỏ"),
+                        " {root_hint}{vol_hint} │ [c] {color_lbl} │ {}: {} • {} ",
+                        tr(state.language, "gui.disk.tab_basket"),
                         state.collector_basket.len(),
                         format_bytes(state.collector_basket.total_bytes())
                     ),
                     palette.pill_accent_style(),
                 ))
+            } else if !state.is_power_mode() {
+                Some(Span::styled(
+                    format!(" {root_hint}{vol_hint} │ [c] {color_lbl} "),
+                    palette.pill_secondary_style(),
+                ))
             } else if state.disk_bar_mode {
                 Some(Span::styled(
                     format!(
-                        " {root_hint} │ [b] {} │ [u] {basis_lbl} │ [c] {color_lbl} ",
+                        " {root_hint}{vol_hint} │ [b] {} │ [u] {basis_lbl} │ [c] {color_lbl} ",
                         tr(state.language, "disk.tree_bars_badge")
                     ),
                     palette.pill_accent_style(),
                 ))
             } else {
+                let ro_hint = if state.disk_include_readonly_mounts {
+                    " │ [Y] RO"
+                } else {
+                    ""
+                };
                 Some(Span::styled(
-                    format!(" {root_hint} │ [m] {view_lbl} │ [u] {basis_lbl} │ [c] {color_lbl} "),
+                    format!(
+                        " {root_hint}{vol_hint}{ro_hint} │ [m] {view_lbl} │ [u] {basis_lbl} │ [c] {color_lbl} "
+                    ),
                     palette.pill_secondary_style(),
                 ))
             }
@@ -283,40 +333,62 @@ fn disk_children_sorted_desc(
 
 fn format_provenance_badges(
     flags: NodeProvenanceFlags,
+    power_mode: bool,
     palette: &ThemePalette,
 ) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
-    let specs: [(NodeProvenanceFlags, &str, Color); 7] = [
-        (NodeProvenanceFlags::SKIPPED_MOUNT, "[Mnt]", palette.info),
-        (NodeProvenanceFlags::FIRMLINK_TWIN, "[Firm]", palette.info),
+    let specs: [(NodeProvenanceFlags, &str, Color, bool); 8] = [
+        (
+            NodeProvenanceFlags::SKIPPED_MOUNT,
+            "[Mnt]",
+            palette.info,
+            true,
+        ),
+        (
+            NodeProvenanceFlags::FIRMLINK_TWIN,
+            "[Firm]",
+            palette.info,
+            true,
+        ),
+        (
+            NodeProvenanceFlags::CLOUD_PLACEHOLDER,
+            "[Cloud]",
+            palette.info,
+            false,
+        ),
         (
             NodeProvenanceFlags::HARDLINK_DUPLICATE,
             "[HL]",
             palette.accent_secondary,
+            true,
         ),
         (
             NodeProvenanceFlags::APFS_CLONE,
             "[Clone]",
             palette.accent_secondary,
+            true,
         ),
         (
             NodeProvenanceFlags::REFLINK_RECLAIMABLE,
             "[Reflink]",
             palette.success,
+            false,
         ),
         (
             NodeProvenanceFlags::SPARSE_FILE,
             "[Sparse]",
             palette.warning,
+            true,
         ),
         (
             NodeProvenanceFlags::PERMISSION_DENIED,
             "[Perm]",
             palette.danger,
+            false,
         ),
     ];
-    for (flag, label, color) in specs {
-        if flags.contains(flag) {
+    for (flag, label, color, power_only) in specs {
+        if (!power_only || power_mode) && flags.contains(flag) {
             spans.push(Span::raw(" "));
             spans.push(Span::styled(
                 label.to_string(),
@@ -536,7 +608,7 @@ fn render_tree_master(
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(2)])
             .split(body_area);
-        let perm_line = Line::from(vec![
+        let mut perm_spans = vec![
             Span::styled(
                 "[Perm] ",
                 Style::default()
@@ -550,7 +622,15 @@ fn render_tree_master(
                 ),
                 palette.muted_style(),
             ),
-        ]);
+        ];
+        if matches!(state.profile.os, OsKind::MacOs { .. }) {
+            perm_spans.push(Span::raw(" · "));
+            perm_spans.push(Span::styled(
+                tr(state.language, "tui.disk.open_fda_hint"),
+                Style::default().fg(palette.accent),
+            ));
+        }
+        let perm_line = Line::from(perm_spans);
         frame.render_widget(
             Paragraph::new(perm_line).style(palette.surface_style()),
             chunks[0],
@@ -690,7 +770,11 @@ fn render_tree_master(
                 Span::styled(label, name_style),
                 Span::styled(format!(" {color_tag}"), Style::default().fg(bar_color)),
             ];
-            spans.extend(format_provenance_badges(prov_flags, &palette));
+            spans.extend(format_provenance_badges(
+                prov_flags,
+                state.is_power_mode(),
+                &palette,
+            ));
             if let Some((badge, style)) = basket_status_badge(basket_status, &palette) {
                 spans.push(Span::raw(" "));
                 spans.push(Span::styled(badge, style));
@@ -805,7 +889,11 @@ fn render_tree_master(
             Span::raw(format!("{icon} {}{kind} ", child.name)),
             Span::styled(color_tag, Style::default().fg(bar_color)),
         ];
-        entry_spans.extend(format_provenance_badges(prov_flags, &palette));
+        entry_spans.extend(format_provenance_badges(
+            prov_flags,
+            state.is_power_mode(),
+            &palette,
+        ));
         if let Some((badge, style)) = basket_status_badge(basket_status, &palette) {
             entry_spans.push(Span::raw(" "));
             entry_spans.push(Span::styled(badge, style));
@@ -892,18 +980,35 @@ fn render_flat_files_table(
         list_body_rect.height as usize,
         row_count,
     );
+    let power_mode = state.is_power_mode();
     let g = glyphs(state.icon_set);
     let table_rows: Vec<Row<'_>> = files[start..end]
         .iter()
         .map(|entry| {
             let mut spans = vec![Span::raw(format!("{} {} ", g.file, entry.name))];
-            if is_sparse_file_entry(
-                &entry.name,
-                false,
-                false,
-                entry.size_bytes,
-                entry.apparent_bytes,
-            ) {
+            let prov_flags = state
+                .disk_scan_extras
+                .as_ref()
+                .and_then(|e| e.provenance_by_path.get(&entry.path).copied())
+                .unwrap_or(NodeProvenanceFlags::NONE);
+            let is_cloud = prov_flags.contains(NodeProvenanceFlags::CLOUD_PLACEHOLDER);
+            if is_cloud {
+                spans.push(Span::styled(
+                    "[Cloud]",
+                    Style::default()
+                        .fg(palette.info)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else if power_mode
+                && (prov_flags.contains(NodeProvenanceFlags::SPARSE_FILE)
+                    || is_sparse_file_entry(
+                        &entry.name,
+                        false,
+                        false,
+                        entry.size_bytes,
+                        entry.apparent_bytes,
+                    ))
+            {
                 spans.push(Span::styled(
                     "[Sparse]",
                     Style::default()
@@ -1079,6 +1184,7 @@ fn render_miller_columns(
             ];
             spans.extend(format_provenance_badges(
                 state.provenance_flags_for_node(child),
+                state.is_power_mode(),
                 palette,
             ));
             items.push(ListItem::new(Line::from(spans)));
@@ -1242,17 +1348,34 @@ fn render_tree_inspector(
     if state.disk_view_mode == SpaceLensViewMode::FlatFiles {
         let files = state.filtered_flat_files();
         if let Some(entry) = files.get(state.disk_selected.min(files.len().saturating_sub(1))) {
+            let is_cloud = state
+                .disk_scan_extras
+                .as_ref()
+                .and_then(|e| e.provenance_by_path.get(&entry.path).copied())
+                .is_some_and(|f| f.contains(NodeProvenanceFlags::CLOUD_PLACEHOLDER));
+            let mut name_spans = vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "disk.name_label")),
+                    palette.muted_style(),
+                ),
+                Span::styled(
+                    entry.name.clone(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+            ];
+            if is_cloud {
+                name_spans.push(Span::styled(
+                    format!(
+                        " [Cloud · {}]",
+                        tr(state.language, "gui.disk.cloud_only_local_zero")
+                    ),
+                    Style::default()
+                        .fg(palette.info)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
             lines.extend([
-                Line::from(vec![
-                    Span::styled(
-                        format!("{}: ", tr(state.language, "disk.name_label")),
-                        palette.muted_style(),
-                    ),
-                    Span::styled(
-                        entry.name.clone(),
-                        Style::default().add_modifier(Modifier::BOLD),
-                    ),
-                ]),
+                Line::from(name_spans),
                 Line::from(vec![
                     Span::styled(
                         format!("{}: ", tr(state.language, "cleaner.path")),
@@ -1266,7 +1389,11 @@ fn render_tree_inspector(
                         palette.muted_style(),
                     ),
                     Span::styled(
-                        format_bytes(entry.size_bytes),
+                        if is_cloud {
+                            tr(state.language, "gui.disk.cloud_only_local_zero").to_string()
+                        } else {
+                            format_bytes(entry.size_bytes)
+                        },
                         Style::default().fg(palette.warning),
                     ),
                     Span::raw(" · "),
@@ -1300,7 +1427,8 @@ fn render_tree_inspector(
                 )));
             }
         }
-        let (_age, mime) = state.disk_age_and_mime();
+        let (age, mime) = state.disk_age_and_mime();
+        append_age_matrix_lines(&mut lines, &age, state.language, &palette);
         if !mime.is_empty() {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
@@ -1461,7 +1589,8 @@ fn render_tree_inspector(
                         tr(state.language, "disk.kind_file")
                     };
                     let prov_flags = state.provenance_flags_for_node(child);
-                    let prov_spans = format_provenance_badges(prov_flags, &palette);
+                    let prov_spans =
+                        format_provenance_badges(prov_flags, state.is_power_mode(), &palette);
                     let mut name_line = vec![
                         Span::styled(
                             format!("{}: ", tr(state.language, "disk.name_label")),
@@ -1541,8 +1670,76 @@ fn render_tree_inspector(
         )));
     }
 
-    append_hidden_space_insights_lines(&mut lines, state, &palette);
+    if let Some(extras) = &state.disk_scan_extras
+        && extras.permission_denied_count > 0
+    {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "[Perm] {}: {}",
+                tr(state.language, "space_lens.perm_denied_dirs"),
+                extras.permission_denied_count
+            ),
+            Style::default()
+                .fg(palette.danger)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for unreadable in extras.unreadable_paths.iter().take(5) {
+            lines.push(Line::from(Span::styled(
+                format!("  • {}", unreadable.display()),
+                palette.muted_style(),
+            )));
+        }
+        if matches!(state.profile.os, OsKind::MacOs { .. }) {
+            lines.push(Line::from(Span::styled(
+                tr(state.language, "tui.disk.open_fda_hint"),
+                Style::default().fg(palette.accent),
+            )));
+        }
+    }
+
     append_cloud_storage_lines(&mut lines, state, &palette);
+    append_collector_basket_lines(&mut lines, state, &palette);
+    if state.is_power_mode() {
+        let (age, mime) = state.disk_age_and_mime();
+        append_age_matrix_lines(&mut lines, &age, state.language, &palette);
+        if !mime.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                tr(state.language, "space_lens.mime_histogram_title"),
+                Style::default()
+                    .fg(palette.accent_secondary)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for m in mime.iter().take(4) {
+                lines.push(Line::from(format!(
+                    "  [{:<10}] {} ({} · {:.1}%)",
+                    m.mime_group,
+                    format_bytes(m.bytes),
+                    m.file_count,
+                    m.ratio * 100.0
+                )));
+            }
+        }
+        if !state.config.custom_disk_hooks.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!("[H] {}", tr(state.language, "tui.settings.custom_hooks")),
+                Style::default()
+                    .fg(palette.accent_secondary)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for hook in state.config.custom_disk_hooks.iter().take(3) {
+                lines.push(Line::from(format!(
+                    "  • {}: {}",
+                    hook.label, hook.command_template
+                )));
+            }
+        }
+        append_btrfs_compsize_lines(&mut lines, state, &palette);
+        append_remote_ssh_lines(&mut lines, state, &palette);
+    }
+    append_hidden_space_insights_lines(&mut lines, state, &palette);
     append_disk_snapshots_lines(&mut lines, state, &palette);
     append_volume_space_breakdown_lines(&mut lines, state, &palette);
     append_package_ownership_lines(&mut lines, state, &palette);
@@ -1576,8 +1773,6 @@ fn render_tree_inspector(
             )));
         }
     }
-    append_collector_basket_lines(&mut lines, state, &palette);
-    append_remote_ssh_lines(&mut lines, state, &palette);
 
     let max_scroll =
         render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
@@ -2256,22 +2451,13 @@ fn append_disk_snapshots_lines(
             .add_modifier(Modifier::BOLD),
     )));
     lines.push(Line::from(Span::styled(
-        tr_pick(
-            state.language,
-            &format!(
-                "[n] {} · [N] Label · [D] {} · [g] Diff Pair · [x] Del · [E] {}",
-                tr(state.language, "snapshot.save"),
-                tr(state.language, "snapshot.diff"),
-                tr(state.language, "snapshot.export_ncdu"),
-            ),
-            &format!(
-                "[n] {} · [N] Nhãn · [D] {} · [g] So 2 bản · [x] Xóa · [E] {}",
-                tr(state.language, "snapshot.save"),
-                tr(state.language, "snapshot.diff"),
-                tr(state.language, "snapshot.export_ncdu"),
-            ),
-        )
-        .to_string(),
+        format!(
+            "[n] {} · [N] Label · [D] {} · [g] Diff Pair · [x] Del · [E]{} {}",
+            tr(state.language, "snapshot.save"),
+            tr(state.language, "snapshot.diff"),
+            if state.is_power_mode() { "/[J]" } else { "" },
+            tr(state.language, "snapshot.export_ncdu"),
+        ),
         palette.muted_style(),
     )));
 
@@ -2522,23 +2708,27 @@ fn render_large_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
     let searching = state.search_active || !state.search_input.value().is_empty();
     let total_count = state.large_files.len();
 
-    let (sel_count, sel_bytes) = {
+    let (sel_count, sel_bytes, cloud_sel_count) = {
         let mut c = 0usize;
         let mut b = 0u64;
+        let mut cloud_c = 0usize;
         for entry in &state.large_files {
             if state.selected_large_paths.contains(&entry.path) {
                 c += 1;
-                b = b.saturating_add(entry.size_bytes);
+                b = b.saturating_add(entry.local_bytes());
+                if entry.is_cloud_placeholder {
+                    cloud_c += 1;
+                }
             }
         }
-        (c, b)
+        (c, b, cloud_c)
     };
 
     let filtered = state.filtered_large_files();
     let row_count = filtered.len();
     let max_size = filtered
         .iter()
-        .map(|e| e.size_bytes)
+        .map(|e| e.local_bytes())
         .max()
         .unwrap_or(1)
         .max(1);
@@ -2546,8 +2736,20 @@ fn render_large_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
 
     let bar_w = if area.width >= 76 { 8 } else { 5 };
 
+    let cloud_pill = if cloud_sel_count > 0 {
+        format!(
+            " ({})",
+            tr_fmt(
+                state.language,
+                "gui.disk.cloud_selected_pill",
+                &[("count", &cloud_sel_count.to_string())],
+            )
+        )
+    } else {
+        String::new()
+    };
     let title = format!(
-        " {} (>= {threshold_str}) ({row_count}) · {}: {sel_count} ({}) ",
+        " {} (>= {threshold_str}) ({row_count}) · {}: {sel_count} ({}){cloud_pill} ",
         tr(state.language, "disk.large_old"),
         tr(state.language, "cleaner.selected"),
         format_bytes(sel_bytes),
@@ -2617,11 +2819,13 @@ fn render_large_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
         state.list_body_area.height as usize,
         row_count,
     );
+    let guard = SafetyGuard::new(&state.paths, state.profile.privilege);
     let filtered = state.filtered_large_files();
     let rows: Vec<Row<'_>> = (start..end)
         .filter_map(|i| filtered.get(i))
         .map(|entry| {
             let is_sel = state.selected_large_paths.contains(&entry.path);
+            let is_protected = guard.is_protected_path(&entry.path);
             let check_cell = Cell::from(Line::from(checkbox_span_with(
                 is_sel,
                 false,
@@ -2641,17 +2845,55 @@ fn render_large_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
             };
             let (cat_tag, cat_color) =
                 format_large_file_badge(&entry.path, state.language, &palette);
-            let bucket_tag = format_size_bucket_tag(entry.size_bytes);
-            let ratio = (entry.size_bytes as f64 / max_size as f64).clamp(0.0, 1.0);
+            let local = entry.local_bytes();
+            let bucket_tag = format_size_bucket_tag(if entry.is_cloud_placeholder {
+                entry.size_bytes
+            } else {
+                local
+            });
+            let ratio = (local as f64 / max_size as f64).clamp(0.0, 1.0);
             let bar = fractional_bar(ratio, bar_w, state.icon_set);
-            let path_line = Line::from(vec![
+            let mut path_spans = vec![
                 Span::styled(format!("[{cat_tag}] "), Style::default().fg(cat_color)),
                 Span::styled(format!("[{bucket_tag}] "), palette.muted_style()),
-                Span::raw(entry.path.display().to_string()),
-            ]);
+            ];
+            if entry.is_cloud_placeholder {
+                let cloud_sz = tr_fmt(
+                    state.language,
+                    "gui.disk.cloud_size_suffix",
+                    &[("size", &format_bytes(entry.size_bytes))],
+                );
+                path_spans.push(Span::styled(
+                    format!("[Cloud · {cloud_sz}] "),
+                    Style::default()
+                        .fg(palette.info)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            if is_protected {
+                path_spans.push(Span::styled(
+                    format!("[{}] ", tr(state.language, "gui.disk.protected_badge")),
+                    Style::default()
+                        .fg(palette.danger)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            path_spans.push(Span::raw(entry.path.display().to_string()));
+            let path_line = Line::from(path_spans);
+            let size_cell = if entry.is_cloud_placeholder {
+                Cell::from(Span::styled(
+                    format!(
+                        "{:>9}",
+                        tr(state.language, "gui.disk.cloud_only_local_zero")
+                    ),
+                    Style::default().fg(palette.info),
+                ))
+            } else {
+                Cell::from(format!("{:>9}", format_bytes(local)))
+            };
             Row::new(vec![
                 check_cell,
-                Cell::from(format!("{:>9}", format_bytes(entry.size_bytes))),
+                size_cell,
                 Cell::from(Span::styled(bar, Style::default().fg(palette.accent))),
                 Cell::from(Span::styled(format!("{:>4}d", entry.age_days), age_style)),
                 Cell::from(path_line),
@@ -2755,7 +2997,7 @@ fn render_large_inspector(
     let bucket_tag = format_size_bucket_tag(entry.size_bytes);
     let type_lbl = tr_pick(state.language, "Category", "Phân loại");
 
-    let lines = vec![
+    let mut lines = vec![
         Line::from(vec![
             Span::styled(
                 format!("{}: ", tr(state.language, "cleaner.path")),
@@ -2777,13 +3019,29 @@ fn render_large_inspector(
                 palette.muted_style(),
             ),
             Span::styled(
-                format!(
-                    "{} ({} B)",
-                    format_bytes(entry.size_bytes),
-                    entry.size_bytes
-                ),
+                if entry.is_cloud_placeholder {
+                    let cloud_sz = tr_fmt(
+                        state.language,
+                        "gui.disk.cloud_size_suffix",
+                        &[("size", &format_bytes(entry.size_bytes))],
+                    );
+                    format!(
+                        "{} · {cloud_sz}",
+                        tr(state.language, "gui.disk.cloud_only_local_zero")
+                    )
+                } else {
+                    format!(
+                        "{} ({} B)",
+                        format_bytes(entry.local_bytes()),
+                        entry.local_bytes()
+                    )
+                },
                 Style::default()
-                    .fg(palette.warning)
+                    .fg(if entry.is_cloud_placeholder {
+                        palette.info
+                    } else {
+                        palette.warning
+                    })
                     .add_modifier(Modifier::BOLD),
             ),
         ]),
@@ -2804,12 +3062,20 @@ fn render_large_inspector(
             ),
             Span::raw(entry.modified_at.format("%Y-%m-%d %H:%M").to_string()),
         ]),
+    ];
+    if let Some(provider) = &entry.cloud_provider {
+        lines.push(Line::from(vec![
+            Span::styled("Cloud: ", palette.muted_style()),
+            Span::styled(provider.clone(), Style::default().fg(palette.info)),
+        ]));
+    }
+    lines.extend([
         Line::from(""),
         Line::from(Span::styled(
             tr(state.language, "disk.trash_safety_note"),
             Style::default().fg(palette.success),
         )),
-    ];
+    ]);
 
     let max_scroll =
         render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
@@ -2973,8 +3239,13 @@ fn render_basket_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
             } else {
                 tr(lang, "disk.kind_file")
             };
+            let cloud_tag = if state.is_basket_item_cloud_placeholder(item) {
+                format!(" · {}", tr(lang, "space_lens.basket_badge_cloud_only"))
+            } else {
+                String::new()
+            };
             let right = format!("{:>9}", format_bytes(item.size_bytes));
-            let badge = format!("[{cat_lbl} · {kind_lbl}] ");
+            let badge = format!("[{cat_lbl} · {kind_lbl}{cloud_tag}] ");
             let fixed = display_width(&badge) + display_width(&right) + 2;
             let path_s = truncate_display(
                 &item.path.display().to_string(),
@@ -3059,6 +3330,12 @@ fn render_basket_inspector(
             tr(lang, "disk.exact_size"),
             format_bytes(item.size_bytes)
         )));
+        if state.is_basket_item_cloud_placeholder(item) {
+            lines.push(Line::from(Span::styled(
+                format!("[{}]", tr(lang, "space_lens.basket_badge_cloud_only")),
+                Style::default().fg(palette.info),
+            )));
+        }
     }
     let max_scroll =
         render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
@@ -3224,6 +3501,7 @@ fn render_insights_inspector(
     append_volume_space_breakdown_lines(&mut lines, state, &palette);
     append_package_ownership_lines(&mut lines, state, &palette);
     append_disk_snapshots_lines(&mut lines, state, &palette);
+    append_btrfs_compsize_lines(&mut lines, state, &palette);
     append_cloud_storage_lines(&mut lines, state, &palette);
     append_remote_ssh_lines(&mut lines, state, &palette);
     let max_scroll =
@@ -3509,8 +3787,11 @@ fn render_dupes_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     );
 }
 
-fn format_media_item_meta(item: &broomie_core::analyzer::MediaItem) -> String {
+fn format_media_item_meta(item: &broomie_core::analyzer::MediaItem, lang: Language) -> String {
     let mut parts = Vec::new();
+    if item.acoustic_fp.is_some() {
+        parts.push(format!("[{}]", tr(lang, "tui.media.acoustic_badge")));
+    }
     if let (Some(w), Some(h)) = (item.width, item.height) {
         parts.push(format!("{w}x{h}"));
     }
@@ -3525,6 +3806,81 @@ fn format_media_item_meta(item: &broomie_core::analyzer::MediaItem) -> String {
     }
     parts.push(format_bytes(item.size_bytes));
     parts.join(" · ")
+}
+
+fn append_age_matrix_lines(
+    lines: &mut Vec<Line<'static>>,
+    age: &[AgeMatrixCell],
+    lang: Language,
+    palette: &ThemePalette,
+) {
+    if age.is_empty() {
+        return;
+    }
+    let now = Utc::now();
+    let now_months = now.year() * 12 + now.month() as i32;
+    let mut b_lt_30d = (0u64, 0u64);
+    let mut b_30_90d = (0u64, 0u64);
+    let mut b_90_1y = (0u64, 0u64);
+    let mut b_gt_1y = (0u64, 0u64);
+    for cell in age {
+        let cell_months = cell.year * 12 + cell.month as i32;
+        let diff_months = now_months.saturating_sub(cell_months);
+        let slot = if diff_months <= 1 {
+            &mut b_lt_30d
+        } else if diff_months <= 3 {
+            &mut b_30_90d
+        } else if diff_months <= 12 {
+            &mut b_90_1y
+        } else {
+            &mut b_gt_1y
+        };
+        slot.0 = slot.0.saturating_add(cell.file_count);
+        slot.1 = slot.1.saturating_add(cell.bytes);
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        tr(lang, "tui.disk.age_matrix_title"),
+        Style::default()
+            .fg(palette.accent_secondary)
+            .add_modifier(Modifier::BOLD),
+    )));
+    for (label, (count, bytes)) in [
+        ("<30d", b_lt_30d),
+        ("30–90d", b_30_90d),
+        ("90d–1y", b_90_1y),
+        (">1y", b_gt_1y),
+    ] {
+        lines.push(Line::from(format!(
+            "  [{:<6}] {} ({})",
+            label,
+            format_bytes(bytes),
+            count
+        )));
+    }
+}
+
+fn append_btrfs_compsize_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    let Some(rep) = &state.btrfs_compsize_report else {
+        return;
+    };
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!("Btrfs compsize ({:.1}%)", rep.compression_ratio * 100.0),
+        Style::default()
+            .fg(palette.accent_secondary)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(format!(
+        "  {} -> {} ({})",
+        format_bytes(rep.uncompressed_bytes),
+        format_bytes(rep.disk_compressed_bytes),
+        rep.target_path.display()
+    )));
 }
 
 fn render_media_dupes_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -3749,7 +4105,7 @@ fn render_media_dupes_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
                 let is_sel = state.media_selected.contains(&item.path);
                 let unsel_left = unselected_counts.get(&group_key).copied().unwrap_or(1);
                 let is_protected_keep = !is_sel && (item.is_recommended_keep || unsel_left <= 1);
-                let meta_summary = format_media_item_meta(&item);
+                let meta_summary = format_media_item_meta(&item, state.language);
                 let mut spans = vec![
                     Span::raw("  "),
                     checkbox_span_with(is_sel, false, state.icon_set, &palette),

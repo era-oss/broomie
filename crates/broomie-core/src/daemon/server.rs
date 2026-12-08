@@ -11,6 +11,7 @@ use chrono::Utc;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, RwLock, Semaphore, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 
 use crate::daemon::build_id;
 use crate::daemon::protocol::{
@@ -123,9 +124,9 @@ impl JobManager {
         out
     }
 
-    async fn submit(
+    async fn submit<B: CoreBackend + 'static>(
         self: &Arc<Self>,
-        backend: Arc<RealCoreBackend>,
+        backend: Arc<B>,
         label: String,
         cmd: CoreCommand,
         daemon_shutdown: CancellationToken,
@@ -137,19 +138,30 @@ impl JobManager {
             ));
         }
 
-        let permit = self.job_semaphore.clone().try_acquire_owned().map_err(|_| {
-            BroomieError::Other(format!(
-                "too many active background jobs ({}/{}); wait for a job to finish or cancel one",
-                self.active_jobs(),
-                self.max_active_jobs,
-            ))
-        })?;
+        let dedup_key = crate::scan_dedup_key(&cmd);
 
-        let job_cancel = daemon_shutdown.child_token();
-        let (tx, _rx) = broadcast::channel::<JobBroadcast>(256);
-
-        let info = {
+        let (permit, info, job_cancel) = {
             let mut guard = self.inner.lock().await;
+            if let Some(key) = dedup_key
+                && let Some(existing) = guard.jobs.values().find(|entry| {
+                    entry.info.state == BackgroundJobState::Running
+                        && entry.info.dedup_key.as_deref() == Some(key)
+                })
+            {
+                return Ok(existing.info.clone());
+            }
+
+            let permit = self.job_semaphore.clone().try_acquire_owned().map_err(|_| {
+                BroomieError::Other(format!(
+                    "too many active background jobs ({}/{}); wait for a job to finish or cancel one",
+                    self.active_jobs(),
+                    self.max_active_jobs,
+                ))
+            })?;
+
+            let job_cancel = daemon_shutdown.child_token();
+            let (tx, _rx) = broadcast::channel::<JobBroadcast>(256);
+
             guard.next_seq = guard.next_seq.saturating_add(1);
             let job_id = format!("job-{}", guard.next_seq);
             let info = BackgroundJobInfo {
@@ -160,20 +172,21 @@ impl JobManager {
                 finished_at: None,
                 event_count: 0,
                 error: None,
+                dedup_key: dedup_key.map(str::to_string),
             };
             guard.jobs.insert(
                 job_id.clone(),
                 JobEntry {
                     info: info.clone(),
                     events: VecDeque::new(),
-                    tx: Some(tx.clone()),
+                    tx: Some(tx),
                     cancel: job_cancel.clone(),
                 },
             );
             guard.order.push_back(job_id);
             self.active_count.fetch_add(1, Ordering::SeqCst);
             self.state_notify.notify_waiters();
-            info
+            (permit, info, job_cancel)
         };
 
         let manager = Arc::clone(self);
@@ -1361,7 +1374,23 @@ async fn handle_client_connection(
             res = read_frame::<_, ClientFrame>(&mut reader) => match res {
                 Ok(opt) => opt,
                 Err(err) => {
-                    tracing::warn!(%err, "daemon client read error; closing session");
+                    let os_errno = if let BroomieError::Io(ref io_err) = err {
+                        io_err.raw_os_error()
+                    } else {
+                        None
+                    };
+                    let transport = if cfg!(windows) {
+                        "named_pipe"
+                    } else {
+                        "unix_socket"
+                    };
+                    tracing::warn!(
+                        transport,
+                        os_errno,
+                        error_code = "IPC_READ",
+                        %err,
+                        "daemon client read error; closing session"
+                    );
                     loop_err = Some(err);
                     break;
                 }
@@ -1421,58 +1450,63 @@ async fn handle_client_connection(
                 let req_state = Arc::clone(&state);
                 let req_out = out_tx.clone();
                 let req_map = Arc::clone(&in_flight);
+                let cmd_feature = cmd.feature_context().1;
+                let req_span = tracing::info_span!("daemon_req", req_id, cmd = cmd_feature);
 
-                tokio::spawn(async move {
-                    let _req_permit = req_permit;
-                    let mutating = is_mutating_command(&cmd);
-                    req_state.active_commands.fetch_add(1, Ordering::SeqCst);
-                    if mutating {
-                        req_state
-                            .active_mutating_tasks
-                            .fetch_add(1, Ordering::SeqCst);
-                    }
-                    req_state.state_notify.notify_waiters();
+                tokio::spawn(
+                    async move {
+                        let _req_permit = req_permit;
+                        let mutating = is_mutating_command(&cmd);
+                        req_state.active_commands.fetch_add(1, Ordering::SeqCst);
+                        if mutating {
+                            req_state
+                                .active_mutating_tasks
+                                .fetch_add(1, Ordering::SeqCst);
+                        }
+                        req_state.state_notify.notify_waiters();
 
-                    let cancel_check = req_cancel.clone();
-                    let res = execute_command_on_server(
-                        &req_state,
-                        req_id,
-                        *cmd,
-                        req_out.clone(),
-                        req_cancel,
-                    )
-                    .await;
-
-                    req_map.lock().await.remove(&req_id);
-                    if mutating {
-                        req_state
-                            .active_mutating_tasks
-                            .fetch_sub(1, Ordering::SeqCst);
-                    }
-                    req_state.active_commands.fetch_sub(1, Ordering::SeqCst);
-                    req_state.state_notify.notify_waiters();
-
-                    let done = match res {
-                        Ok(()) => ServerFrame::CommandDone {
+                        let cancel_check = req_cancel.clone();
+                        let res = execute_command_on_server(
+                            &req_state,
                             req_id,
-                            ok: true,
-                            error: None,
-                        },
-                        Err(err) if is_cancelled_error(&err) || cancel_check.is_cancelled() => {
-                            ServerFrame::CommandDone {
+                            *cmd,
+                            req_out.clone(),
+                            req_cancel,
+                        )
+                        .await;
+
+                        req_map.lock().await.remove(&req_id);
+                        if mutating {
+                            req_state
+                                .active_mutating_tasks
+                                .fetch_sub(1, Ordering::SeqCst);
+                        }
+                        req_state.active_commands.fetch_sub(1, Ordering::SeqCst);
+                        req_state.state_notify.notify_waiters();
+
+                        let done = match res {
+                            Ok(()) => ServerFrame::CommandDone {
+                                req_id,
+                                ok: true,
+                                error: None,
+                            },
+                            Err(err) if is_cancelled_error(&err) || cancel_check.is_cancelled() => {
+                                ServerFrame::CommandDone {
+                                    req_id,
+                                    ok: false,
+                                    error: Some("operation cancelled".to_string()),
+                                }
+                            }
+                            Err(err) => ServerFrame::CommandDone {
                                 req_id,
                                 ok: false,
-                                error: Some("operation cancelled".to_string()),
-                            }
-                        }
-                        Err(err) => ServerFrame::CommandDone {
-                            req_id,
-                            ok: false,
-                            error: Some(err.to_string()),
-                        },
-                    };
-                    drop(req_out.send(done).await);
-                });
+                                error: Some(err.to_string()),
+                            },
+                        };
+                        drop(req_out.send(done).await);
+                    }
+                    .instrument(req_span),
+                );
             }
             ClientFrame::Cancel { req_id } => {
                 if let Some(tok) = in_flight.lock().await.get(&req_id) {
@@ -2177,6 +2211,7 @@ mod tests {
                     finished_at: None,
                     event_count: 0,
                     error: None,
+                    dedup_key: None,
                 },
                 events: VecDeque::new(),
                 tx: Some(tx.clone()),
@@ -2528,5 +2563,162 @@ mod tests {
         attach_task_b.await.expect("attach task b");
         assert!(saw_lag_notice, "expected eviction lag notice on >4096 lag");
         assert!(saw_done_b);
+    }
+
+    #[tokio::test]
+    async fn daemon_submit_job_deduplicates_running_same_scanner_and_allows_rerun_after_finish() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct BarrierBackend {
+            profile: broomie_platform::PlatformProfile,
+            paths: broomie_platform::StandardPaths,
+            exec_count: AtomicUsize,
+            started_notify: Arc<Notify>,
+            release_notify: Arc<Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl CoreBackend for BarrierBackend {
+            async fn execute(
+                &self,
+                _cmd: CoreCommand,
+                _events: mpsc::Sender<CoreEvent>,
+                cancel: CancellationToken,
+            ) -> Result<(), BroomieError> {
+                self.exec_count.fetch_add(1, Ordering::SeqCst);
+                self.started_notify.notify_waiters();
+                tokio::select! {
+                    () = self.release_notify.notified() => Ok(()),
+                    () = cancel.cancelled() => Err(BroomieError::Cancelled),
+                }
+            }
+
+            fn profile(&self) -> broomie_platform::PlatformProfile {
+                self.profile.clone()
+            }
+
+            fn config(&self) -> crate::config::BroomieConfig {
+                crate::config::BroomieConfig::default()
+            }
+
+            fn paths(&self) -> broomie_platform::StandardPaths {
+                self.paths.clone()
+            }
+        }
+
+        let tmp = TempDir::new().expect("tempdir");
+        let base_state = test_server_state(&tmp, 8, 8, 2);
+        let started_notify = Arc::new(Notify::new());
+        let release_notify = Arc::new(Notify::new());
+        let backend = Arc::new(BarrierBackend {
+            profile: base_state.backend.profile(),
+            paths: base_state.backend.paths(),
+            exec_count: AtomicUsize::new(0),
+            started_notify: Arc::clone(&started_notify),
+            release_notify: Arc::clone(&release_notify),
+        });
+        let state_notify = Arc::new(Notify::new());
+        let jobs = Arc::new(JobManager::with_limit(Arc::clone(&state_notify), 1));
+        let shutdown = CancellationToken::new();
+
+        let disk_cmd = || CoreCommand::ScanDisk {
+            root: tmp.path().to_path_buf(),
+            max_depth: Some(1),
+        };
+
+        // 1. Submit ScanDisk -> allocates job-1 and runs in-flight.
+        let started_wait = started_notify.notified();
+        let job1 = jobs
+            .submit(
+                Arc::clone(&backend),
+                "Disk Scan".to_string(),
+                disk_cmd(),
+                shutdown.clone(),
+            )
+            .await
+            .expect("first submit");
+        assert_eq!(job1.job_id, "job-1");
+        assert_eq!(job1.state, BackgroundJobState::Running);
+        assert_eq!(job1.dedup_key.as_deref(), Some("scan.disk_tree"));
+        assert_eq!(jobs.active_jobs(), 1);
+        tokio::time::timeout(Duration::from_secs(2), started_wait)
+            .await
+            .expect("job-1 must start executing");
+        assert_eq!(backend.exec_count.load(Ordering::SeqCst), 1);
+
+        // 2. Re-submit ScanDisk while job-1 is Running (even with max_active_jobs == 1):
+        // must return the exact same job-1 without consuming a permit, incrementing next_seq,
+        // cancelling job-1, or spawning a duplicate execution.
+        let dup = jobs
+            .submit(
+                Arc::clone(&backend),
+                "Disk Scan Duplicate".to_string(),
+                disk_cmd(),
+                shutdown.clone(),
+            )
+            .await
+            .expect("duplicate submit returns running job");
+        assert_eq!(dup.job_id, job1.job_id);
+        assert_eq!(dup.dedup_key.as_deref(), Some("scan.disk_tree"));
+        assert_eq!(jobs.active_jobs(), 1);
+        assert_eq!(jobs.list_jobs().await.len(), 1);
+        assert_eq!(backend.exec_count.load(Ordering::SeqCst), 1);
+
+        // 3. Release job-1 and wait until it completes cleanly.
+        let done_wait = state_notify.notified();
+        release_notify.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(2), done_wait)
+            .await
+            .expect("job-1 completion notification");
+        let job1_after = jobs.get_info("job-1").await.expect("job-1 retained");
+        assert_eq!(job1_after.state, BackgroundJobState::Completed);
+        assert_eq!(jobs.active_jobs(), 0);
+
+        // 4. After completion, submitting ScanDisk again creates a fresh job-2.
+        let started_wait_2 = started_notify.notified();
+        let job2 = jobs
+            .submit(
+                Arc::clone(&backend),
+                "Disk Scan Rerun".to_string(),
+                disk_cmd(),
+                shutdown.clone(),
+            )
+            .await
+            .expect("rerun after completion");
+        assert_eq!(job2.job_id, "job-2");
+        assert_eq!(job2.state, BackgroundJobState::Running);
+        assert_eq!(job2.dedup_key.as_deref(), Some("scan.disk_tree"));
+        assert_eq!(jobs.active_jobs(), 1);
+        assert_eq!(jobs.list_jobs().await.len(), 2);
+        tokio::time::timeout(Duration::from_secs(2), started_wait_2)
+            .await
+            .expect("job-2 must start executing");
+        assert_eq!(backend.exec_count.load(Ordering::SeqCst), 2);
+
+        // 5. Cancel job-2, wait for completion, then verify ScanDisk can be submitted once more (job-3).
+        let cancel_wait = state_notify.notified();
+        assert!(jobs.cancel_job("job-2").await);
+        tokio::time::timeout(Duration::from_secs(2), cancel_wait)
+            .await
+            .expect("job-2 cancel notification");
+        let job2_after = jobs.get_info("job-2").await.expect("job-2 retained");
+        assert_eq!(job2_after.state, BackgroundJobState::Cancelled);
+        assert_eq!(jobs.active_jobs(), 0);
+
+        let started_wait_3 = started_notify.notified();
+        let job3 = jobs
+            .submit(
+                Arc::clone(&backend),
+                "Disk Scan After Cancel".to_string(),
+                disk_cmd(),
+                shutdown,
+            )
+            .await
+            .expect("rerun after cancel");
+        assert_eq!(job3.job_id, "job-3");
+        tokio::time::timeout(Duration::from_secs(2), started_wait_3)
+            .await
+            .expect("job-3 must start executing");
+        release_notify.notify_waiters();
     }
 }

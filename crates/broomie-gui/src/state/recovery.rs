@@ -107,6 +107,16 @@ impl RecoverySubTab {
             Self::Imaging => "recovery.tab.imaging",
         }
     }
+
+    #[must_use]
+    pub const fn is_power_only(self) -> bool {
+        matches!(self, Self::QuarantineVault | Self::DeepScan | Self::Imaging)
+    }
+
+    #[must_use]
+    pub const fn visible_in(self, mode: super::GuiUiMode) -> bool {
+        !self.is_power_only() || mode.is_power()
+    }
 }
 
 /// Toggle between reconstructed virtual directory hierarchy and flat type-grouped list.

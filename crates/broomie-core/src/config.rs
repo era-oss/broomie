@@ -241,6 +241,35 @@ impl ElevationPreference {
     }
 }
 
+/// Progressive disclosure mode controlling UI depth and advanced tooling visibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UiMode {
+    /// Clean, approachable default focused on core cleaning, storage, and safe recovery.
+    #[default]
+    #[serde(alias = "standard")]
+    Standard,
+    /// Full expert mode unlocking deep forensics, shred, scripting, network/daemon tuning.
+    #[serde(alias = "power")]
+    Power,
+}
+
+impl UiMode {
+    /// Returns `true` when Power mode is active.
+    #[must_use]
+    pub const fn is_power(self) -> bool {
+        matches!(self, Self::Power)
+    }
+
+    /// Toggles between [`UiMode::Standard`] and [`UiMode::Power`].
+    #[must_use]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Standard => Self::Power,
+            Self::Power => Self::Standard,
+        }
+    }
+}
+
 /// Persistent user configuration loaded from `~/.config/broomie/config.toml`.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -255,6 +284,9 @@ pub struct BroomieConfig {
     pub theme: ThemeKind,
     /// UI language.
     pub lang: Language,
+    /// Progressive disclosure mode (`Standard` or `Power`).
+    #[serde(default)]
+    pub ui_mode: UiMode,
     /// TUI icon rendering set (`NerdFont`, `UnicodeSafe`, or `Ascii`).
     #[serde(default)]
     pub icon_set: IconSet,
@@ -418,6 +450,7 @@ impl std::fmt::Debug for BroomieConfig {
             .field("whitelist_domains", &self.whitelist_domains)
             .field("theme", &self.theme)
             .field("lang", &self.lang)
+            .field("ui_mode", &self.ui_mode)
             .field("icon_set", &self.icon_set)
             .field("default_profile", &self.default_profile)
             .field("runaway_cpu_percent", &self.runaway_cpu_percent)
@@ -487,6 +520,7 @@ impl Default for BroomieConfig {
             whitelist_domains: Vec::new(),
             theme: ThemeKind::Adaptive,
             lang: Language::En,
+            ui_mode: UiMode::default(),
             icon_set: IconSet::NerdFont,
             default_profile: ScanProfile::Quick,
             runaway_cpu_percent: 90.0,
@@ -615,5 +649,37 @@ impl BroomieConfig {
                 .skipped_update_version
                 .as_deref()
                 .is_some_and(|s| crate::update::strip_v_prefix(s).eq_ignore_ascii_case(norm))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_mode_defaults_to_standard_for_legacy_toml_and_roundtrips_power() {
+        let legacy: BroomieConfig =
+            toml::from_str("idle_days = 21\ntheme = \"Nord\"\n").expect("parse legacy config");
+        assert_eq!(legacy.ui_mode, UiMode::Standard);
+        assert!(!legacy.ui_mode.is_power());
+        assert_eq!(legacy.ui_mode.toggle(), UiMode::Power);
+        assert_eq!(legacy.ui_mode.toggle().toggle(), UiMode::Standard);
+
+        let alias_power: BroomieConfig =
+            toml::from_str("ui_mode = \"power\"\n").expect("parse lowercase power alias");
+        assert_eq!(alias_power.ui_mode, UiMode::Power);
+        assert!(alias_power.ui_mode.is_power());
+
+        let mut cfg = BroomieConfig {
+            ui_mode: UiMode::Power,
+            ..BroomieConfig::default()
+        };
+        let serialized = toml::to_string_pretty(&cfg).expect("serialize config");
+        assert!(serialized.contains("ui_mode = \"Power\""));
+        let decoded: BroomieConfig = toml::from_str(&serialized).expect("roundtrip config");
+        assert_eq!(decoded.ui_mode, UiMode::Power);
+
+        cfg.ui_mode = cfg.ui_mode.toggle();
+        assert_eq!(cfg.ui_mode, UiMode::Standard);
     }
 }

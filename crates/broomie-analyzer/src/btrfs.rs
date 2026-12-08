@@ -1907,7 +1907,12 @@ mod linux_btrfs_ioctl {
         if meta.is_file() {
             files.push(path.to_path_buf());
         } else if meta.is_dir() {
-            for entry in jwalk::WalkDir::new(path).max_depth(8).into_iter().flatten() {
+            for entry in jwalk::WalkDir::new(path)
+                .parallelism(jwalk::Parallelism::Serial)
+                .max_depth(8)
+                .into_iter()
+                .flatten()
+            {
                 if entry.file_type().is_file() {
                     files.push(entry.path());
                     if files.len() >= 4096 {

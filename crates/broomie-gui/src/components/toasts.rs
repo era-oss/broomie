@@ -188,13 +188,18 @@ pub fn render_toast_stack<S: GuiHost>(
         Curve::tween(toast_stack::CONTENT_FADE_SECS, Easing::EASE_OUT).into()
     };
 
+    let bottom_inset = if state.has_visible_bottom_progress() {
+        64.0
+    } else {
+        32.0
+    };
     let mut stack_container = el()
         .key("toast-stack")
         .role("region")
         .label(tr(lang, "toast.notifications_label"))
         .w(TOAST_WIDTH)
         .h(stack_height.ceil())
-        .pin(None, None, Some(24.0), Some(32.0))
+        .pin(None, None, Some(24.0), Some(bottom_inset))
         .on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| {
             let act = if inside {
                 GuiAction::ToastStackPointerOver

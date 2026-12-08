@@ -13,7 +13,7 @@ use crate::app::{AppState, FocusPane};
 use crate::components::widgets::{
     format_install_packaging_label, glyphs, render_scrollable_paragraph, wrapped_line_count,
 };
-use crate::i18n::{tr, tr_pick};
+use crate::i18n::tr;
 
 /// Renders `[0] Update`: version banner with 12h cache status, packaging & SHA-256 card,
 /// and scrollable Release Notes box.
@@ -73,7 +73,7 @@ fn format_next_check_duration(
 ) -> String {
     let secs = next_check_at.signed_duration_since(now).num_seconds();
     if secs <= 0 {
-        return tr_pick(lang, "now", "ngay bây giờ").to_string();
+        return tr(lang, "tui.update.now").to_string();
     }
     let total_mins = secs / 60;
     let hours = total_mins / 60;
@@ -248,6 +248,11 @@ fn build_version_banner_lines(state: &AppState) -> Vec<Line<'static>> {
             ));
             action_spans.push(Span::raw("  "));
         }
+        action_spans.push(Span::styled(
+            format!(" [x] {} ", tr(lang, "update.skip_version_btn")),
+            palette.pill_secondary_style(),
+        ));
+        action_spans.push(Span::raw("  "));
     }
     action_spans.push(Span::styled(
         format!(" [r] {} ", tr(lang, "update.check_btn")),
@@ -255,11 +260,19 @@ fn build_version_banner_lines(state: &AppState) -> Vec<Line<'static>> {
     ));
     action_spans.push(Span::raw("  "));
     action_spans.push(Span::styled(
-        tr_pick(lang, " [y] Copy Release URL ", " [y] Chép URL phát hành "),
+        tr(lang, "tui.update.y_copy_release_url"),
         palette.elevated_surface_style(),
     ));
 
     let mut lines = vec![Line::from(line1_spans), line2, line3];
+    if let Some(applied) = &state.last_update_apply
+        && let Some(tcc_note) = applied.tcc_regrant_hint.as_deref()
+    {
+        lines.push(Line::from(Span::styled(
+            format!("{} {}", g.warn, tcc_note),
+            Style::default().fg(palette.warning),
+        )));
+    }
     if has_bg {
         lines.push(Line::from(vec![
             Span::styled(
@@ -312,11 +325,7 @@ fn render_packaging_card(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let g = glyphs(state.icon_set);
     let lang = state.language;
 
-    let card_title = tr_pick(
-        lang,
-        " Packaging & SHA-256 Verification ",
-        " Đóng gói & Xác minh SHA-256 ",
-    );
+    let card_title = tr(lang, "tui.update.packaging_sha_256_verification");
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -342,8 +351,8 @@ fn render_packaging_card(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let asset_name = state
         .update_check
         .as_ref()
-        .and_then(|c| c.asset_name.as_deref())
-        .unwrap_or("—");
+        .and_then(|c| state.planned_update_asset_name(c))
+        .unwrap_or_else(|| "—".to_string());
     let release_url = state
         .update_check
         .as_ref()
@@ -352,10 +361,10 @@ fn render_packaging_card(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         .unwrap_or("https://github.com/era-oss/broomie/releases");
 
     let (pkg_lbl, asset_lbl, url_lbl, repo_lbl) = (
-        tr_pick(lang, "Packaging", "Đóng gói"),
-        tr_pick(lang, "Target Asset", "Gói mục tiêu"),
-        tr_pick(lang, "Release URL", "URL phát hành"),
-        tr_pick(lang, "Repository", "Kho lưu trữ"),
+        tr(lang, "tui.update.packaging_label"),
+        tr(lang, "tui.update.target_asset"),
+        tr(lang, "tui.update.release_url"),
+        tr(lang, "tui.update.repository"),
     );
 
     let mut lines = vec![
@@ -365,23 +374,29 @@ fn render_packaging_card(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         ]),
         Line::from(vec![
             Span::styled(format!("{asset_lbl}: "), palette.muted_style()),
-            Span::styled(asset_name.to_string(), Style::default().fg(palette.info)),
+            Span::styled(asset_name, Style::default().fg(palette.info)),
         ]),
-        Line::from(vec![
+    ];
+    if state
+        .update_install_target
+        .external_manager_info()
+        .is_none()
+    {
+        lines.push(Line::from(vec![
             Span::styled(format!("{} ", g.lock), Style::default().fg(palette.success)),
             Span::styled(
                 tr(lang, "update.sha256_verified_note"),
                 Style::default().fg(palette.fg),
             ),
-        ]),
-        Line::from(vec![
-            Span::styled(format!("{url_lbl}: "), palette.muted_style()),
-            Span::styled(
-                release_url.to_string(),
-                Style::default().fg(palette.accent_secondary),
-            ),
-        ]),
-    ];
+        ]));
+    }
+    lines.push(Line::from(vec![
+        Span::styled(format!("{url_lbl}: "), palette.muted_style()),
+        Span::styled(
+            release_url.to_string(),
+            Style::default().fg(palette.accent_secondary),
+        ),
+    ]));
 
     if inner.height >= 6 {
         lines.push(Line::from(vec![
@@ -390,8 +405,10 @@ fn render_packaging_card(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         ]));
     }
 
-    if let Some(applied) = &state.last_update_apply {
-        let sha_lbl = tr_pick(lang, "Verified SHA-256", "SHA-256 đã xác thực");
+    if let Some(applied) = &state.last_update_apply
+        && !applied.sha256_verified.is_empty()
+    {
+        let sha_lbl = tr(lang, "tui.update.verified_sha_256");
         lines.push(Line::from(vec![
             Span::styled(format!("{sha_lbl}: "), palette.muted_style()),
             Span::styled(
@@ -443,11 +460,7 @@ fn render_release_notes_box(frame: &mut Frame<'_>, area: Rect, state: &mut AppSt
             .map(|l| Line::from(Span::styled(l.to_string(), Style::default().fg(palette.fg))))
             .collect(),
         None => {
-            let empty_msg = tr_pick(
-                lang,
-                "No release notes excerpt available yet. Press [r] to check GitHub Releases.",
-                "Chưa có ghi chú phát hành. Nhấn [r] để kiểm tra GitHub Releases.",
-            );
+            let empty_msg = tr(lang, "tui.update.no_release_notes_excerpt_available");
             vec![Line::from(Span::styled(empty_msg, palette.muted_style()))]
         }
     };

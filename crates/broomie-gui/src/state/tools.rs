@@ -51,6 +51,16 @@ impl AppsSubView {
             Self::Persistence => "persistence.title",
         }
     }
+
+    #[must_use]
+    pub const fn is_power_only(self) -> bool {
+        matches!(self, Self::Extensions | Self::Persistence)
+    }
+
+    #[must_use]
+    pub const fn visible_in(self, mode: super::GuiUiMode) -> bool {
+        !self.is_power_only() || mode.is_power()
+    }
 }
 
 /// Sub-tabs within the Optimize & Utilities view.
@@ -180,6 +190,20 @@ impl GuiState {
             return Some(found);
         }
         report.recommendations.first()
+    }
+
+    /// Returns the number of active popover filters in Optimize -> Rules.
+    #[must_use]
+    pub fn opt_filter_active_count(&self) -> usize {
+        usize::from(self.opt_category_filter.is_some()) + usize::from(self.opt_actionable_only)
+    }
+
+    /// Resets Optimize -> Rules popover filter facets and closes any open filter menu.
+    pub fn reset_optimize_filters(&mut self) {
+        self.opt_category_filter = None;
+        self.opt_actionable_only = false;
+        self.active_filter_menu = None;
+        self.keyboard_list_cursor = None;
     }
 
     /// Returns optimization recommendations matching active Optimize filters and search query.

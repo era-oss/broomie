@@ -17,18 +17,23 @@ use broomie_core::{DeletionMode, Language};
 use broomie_i18n::{tr, tr_args, tr_fmt, tr_pick};
 use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, Popover,
-    RollingText, ScrollBar, SegmentedControl, Switch, glyphs,
+    Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, MenuEntry,
+    MenuItem, Placement, Popover, RollingText, ScrollBar, SegmentedControl, Switch, glyphs,
 };
 
 use crate::components::celebration::{
     PostCleanImpact, render_post_clean_impact_card, should_show_post_clean_impact,
 };
+use crate::components::filter_bar::{
+    ActiveFilterChip, FilterMenuOption, FilterSegmentOption, FilterToolbar, SortMenuOption,
+    active_filter_chips_bar, filter_count_label, filter_dropdown_menu, filter_segment_track,
+    is_filter_menu_open, list_selection_header, sort_menu_control, tools_overflow_menu,
+};
 use crate::components::inspector::{
-    HubTabItem, InteractiveRow, MetricTileSize, SortPillItem, StickyActionDock, active_pids_badge,
+    HubTabItem, InteractiveRow, MetricTileSize, StickyActionDock, active_pids_badge,
     apply_card_surface, bento_card_hero, callout_banner, copyable_command_box_localized,
-    dev_deletion_mode_bar, hub_tabs_bar_with_badges, kv_row, metric_tile_v2, neutral_badge,
-    risk_badge, section_card, sort_controls_bar, status_pill,
+    deletion_mode_pills_compact_keyed, hub_tabs_bar_with_badges, kv_row, metric_tile_v2,
+    neutral_badge, risk_badge, section_card, status_pill,
 };
 use crate::components::skeleton::skeleton_table_rows;
 use crate::state::cleaner::format_selection_summary;
@@ -124,7 +129,9 @@ pub fn render<S: GuiHost>(
 
     let tab_specs: Vec<HubTabItem<'_>> = DevCachesSubView::ALL
         .iter()
-        .map(|&sv| {
+        .copied()
+        .filter(|sv| sv.visible_in(state.ui_mode))
+        .map(|sv| {
             let count = match sv {
                 DevCachesSubView::DevCaches => dev_count,
                 DevCachesSubView::AiModels => ai_count,
@@ -161,12 +168,14 @@ pub fn render<S: GuiHost>(
         DevCachesSubView::DevCaches => {
             render_dev_caches_tab(state, theme, reduced_motion, layer, dispatch)
         }
-        DevCachesSubView::AiModels => render_ai_models_tab(state, theme, reduced_motion, dispatch),
+        DevCachesSubView::AiModels => {
+            render_ai_models_tab(state, theme, reduced_motion, layer, dispatch)
+        }
         DevCachesSubView::AgentStorage => {
-            render_agent_storage_tab(state, theme, reduced_motion, dispatch)
+            render_agent_storage_tab(state, theme, reduced_motion, layer, dispatch)
         }
         DevCachesSubView::GitHygiene => {
-            render_git_hygiene_tab(state, theme, reduced_motion, dispatch)
+            render_git_hygiene_tab(state, theme, reduced_motion, layer, dispatch)
         }
         DevCachesSubView::DevInfra => render_dev_infra_tab(state, theme, reduced_motion, dispatch),
     };
@@ -422,7 +431,9 @@ fn render_dev_post_clean_impact<S: GuiHost>(
     let health_delta = state
         .last_health_score_before_clean
         .zip(state.health_score().map(|h| h.score));
-    let can_undo_trash = summary.mode == DeletionMode::Trash && !summary.session_id.is_empty();
+    let can_undo_trash = summary.mode == DeletionMode::Trash
+        && !summary.session_id.is_empty()
+        && summary.trashed_totals().0 > 0;
 
     render_post_clean_impact_card(
         theme,
@@ -690,10 +701,6 @@ fn render_dev_hero_strip<S: GuiHost>(
         );
     }
 
-    body = body.child(render_dev_ecosystem_filter_bar(
-        state, theme, eco_stats, dispatch,
-    ));
-
     bento_card_hero(
         theme,
         "dev-hero-bento",
@@ -706,85 +713,11 @@ fn render_dev_hero_strip<S: GuiHost>(
     )
 }
 
-fn render_dev_ecosystem_filter_bar<S: GuiHost>(
-    state: &GuiState,
-    theme: &BroomieTheme,
-    eco_stats: &[DevEcosystemStat],
-    dispatch: fn(&mut S, &mut Tx, GuiAction),
-) -> El {
-    let k = &theme.kit;
-    let lang = state.active_lang();
-    let total_count: usize = eco_stats.iter().map(|s| s.count).sum();
-    let total_bytes: u64 = eco_stats
-        .iter()
-        .fold(0u64, |acc, s| acc.saturating_add(s.total_bytes));
-
-    let all_label = if total_count > 0 {
-        format!(
-            "{} ({} • {})",
-            tr(lang, "dev.filter.all"),
-            total_count,
-            format_bytes(total_bytes)
-        )
-    } else {
-        tr(lang, "dev.filter.all").to_string()
-    };
-
-    let mut chips = row()
-        .key("dev-ecosystem-chips")
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .flex_wrap()
-        .center_y()
-        .child(
-            Button::new(all_label)
-                .variant(if state.dev_ecosystem_filter == DevEcosystem::All {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetDevEcosystemFilter(DevEcosystem::All));
-                })
-                .build(k)
-                .key("dev-eco-chip-all"),
-        );
-
-    for stat in eco_stats {
-        let eco = stat.ecosystem;
-        let active = state.dev_ecosystem_filter == eco;
-        let label = format!(
-            "{} ({} • {})",
-            tr(lang, eco.i18n_key()),
-            stat.count,
-            format_bytes(stat.total_bytes)
-        );
-        chips = chips.child(
-            Button::new(label)
-                .variant(if active {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetDevEcosystemFilter(eco));
-                })
-                .build(k)
-                .key(format!("dev-eco-chip-{}", eco.slug())),
-        );
-    }
-
-    chips
-}
-
 fn render_dev_schedule_banner<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
-) -> El {
+) -> Option<El> {
     let k = &theme.kit;
     let lang = state.active_lang();
     let prof = state
@@ -795,20 +728,19 @@ fn render_dev_schedule_banner<S: GuiHost>(
     let timer = state.hygiene_timers.get(&prof.name);
     let installed = timer.is_some_and(|t| t.installed);
     let active = installed || prof.enabled;
+    if !active {
+        return None;
+    }
     let cadence = match prof.interval_hours {
         24 => tr(lang, "hygiene.cadence_daily").to_string(),
         72 => tr(lang, "hygiene.cadence_every_3d").to_string(),
         168 => tr(lang, "hygiene.cadence_weekly").to_string(),
         other => format!("{other}h"),
     };
-    let status_role = if active { k.c.success } else { k.c.info };
-    let status_text = if active {
-        format!("{cadence} • {}", tr(lang, "hygiene.schedule_active"))
-    } else {
-        format!("{cadence} • {}", tr(lang, "hygiene.schedule_inactive"))
-    };
+    let status_role = k.c.success;
+    let status_text = format!("{cadence} • {}", tr(lang, "hygiene.schedule_active"));
 
-    apply_card_surface(
+    Some(apply_card_surface(
         row()
             .key("dev-cache-schedule-banner")
             .w_full()
@@ -853,7 +785,7 @@ fn render_dev_schedule_banner<S: GuiHost>(
             ),
         theme,
         k.radius.md,
-    )
+    ))
 }
 
 fn render_dev_caches_tab<S: GuiHost>(
@@ -874,25 +806,204 @@ fn render_dev_caches_tab<S: GuiHost>(
     let dev_stats = state.dev_cache_selection_stats();
     let dev_summary_text = format_selection_summary(lang, state.scan_summary.is_some(), dev_stats);
 
-    let dev_sort_items: Vec<SortPillItem<'_>> = DevSortBy::ALL
+    let total_eco_count: usize = eco_stats.iter().map(|s| s.count).sum();
+    let total_eco_bytes: u64 = eco_stats
         .iter()
-        .map(|&sort_by| SortPillItem {
-            label: tr(lang, sort_by.i18n_key()),
+        .fold(0u64, |acc, s| acc.saturating_add(s.total_bytes));
+    let mut eco_menu_opts = vec![FilterMenuOption {
+        key: "dev-eco-chip-all".to_string(),
+        label: tr(lang, "dev.filter.all").to_string(),
+        badge: (total_eco_count > 0).then(|| format_bytes(total_eco_bytes)),
+        active: state.dev_ecosystem_filter == DevEcosystem::All,
+        action: GuiAction::SetDevEcosystemFilter(DevEcosystem::All),
+    }];
+    for stat in &eco_stats {
+        let eco = stat.ecosystem;
+        eco_menu_opts.push(FilterMenuOption {
+            key: format!("dev-eco-chip-{}", eco.slug()),
+            label: tr(lang, eco.i18n_key()).to_string(),
+            badge: Some(format!(
+                "{} · {}",
+                stat.count,
+                format_bytes(stat.total_bytes)
+            )),
+            active: state.dev_ecosystem_filter == eco,
+            action: GuiAction::SetDevEcosystemFilter(eco),
+        });
+    }
+    let eco_trigger_lbl = if state.dev_ecosystem_filter == DevEcosystem::All {
+        format!(
+            "{}: {}",
+            tr(lang, "gui.filter.ecosystem"),
+            tr(lang, "dev.filter.all")
+        )
+    } else {
+        format!(
+            "{}: {}",
+            tr(lang, "gui.filter.ecosystem"),
+            tr(lang, state.dev_ecosystem_filter.i18n_key())
+        )
+    };
+    let eco_dropdown = filter_dropdown_menu(
+        theme,
+        "dev-ecosystem-menu",
+        "dev-ecosystem-trigger",
+        &eco_trigger_lbl,
+        tr(lang, "gui.filter.ecosystem"),
+        None,
+        usize::from(state.dev_ecosystem_filter != DevEcosystem::All),
+        eco_menu_opts,
+        is_filter_menu_open(state, "dev-ecosystem-menu"),
+        Placement::BottomStart,
+        layer,
+        dispatch,
+    );
+
+    let group_opts: Vec<FilterMenuOption> = DevGroupBy::ALL
+        .iter()
+        .map(|&group_by| FilterMenuOption {
+            key: format!("dev-group-by-{}", group_by.key_slug()),
+            label: tr(lang, group_by.i18n_key()).to_string(),
+            badge: None,
+            active: state.dev_group_by == group_by,
+            action: GuiAction::SetDevGroupBy(group_by),
+        })
+        .collect();
+    let group_trigger_lbl = format!(
+        "{}: {}",
+        tr(lang, "gui.filter.group_by"),
+        tr(lang, state.dev_group_by.i18n_key())
+    );
+    let dev_group_menu =
+        el().key("dev-group-by-bar")
+            .shrink()
+            .min_w(0.0)
+            .child(filter_dropdown_menu(
+                theme,
+                "dev-group-by-menu",
+                "dev-group-by-bar-trigger",
+                &group_trigger_lbl,
+                tr(lang, "dev.group_by.label"),
+                None,
+                usize::from(state.dev_group_by != DevGroupBy::default()),
+                group_opts,
+                is_filter_menu_open(state, "dev-group-by-menu"),
+                Placement::BottomStart,
+                layer,
+                dispatch,
+            ));
+
+    let dev_sort_opts: Vec<SortMenuOption> = DevSortBy::ALL
+        .iter()
+        .map(|&sort_by| SortMenuOption {
             key: format!("dev-sort-{}", sort_by.key_slug()),
+            label: tr(lang, sort_by.i18n_key()).to_string(),
             active: state.dev_sort_by == sort_by,
             action: GuiAction::SetDevSortBy(sort_by),
         })
         .collect();
-    let dev_sort_bar = sort_controls_bar(
-        theme,
+    let dev_dir_a11y = tr(
         lang,
+        if state.dev_sort_desc {
+            "gui.filter.sort_direction_desc"
+        } else {
+            "gui.filter.sort_direction_asc"
+        },
+    );
+    let dev_sort_ctrl = sort_menu_control(
+        theme,
+        "dev-sort-menu",
         "dev-sort-bar",
-        &dev_sort_items,
-        state.dev_sort_desc,
         "dev-sort-dir-btn",
+        tr(lang, state.dev_sort_by.i18n_key()),
+        state.dev_sort_desc,
+        dev_dir_a11y,
+        dev_sort_opts,
+        is_filter_menu_open(state, "dev-sort-menu"),
         GuiAction::ToggleDevSortDir,
+        layer,
         dispatch,
     );
+
+    let dev_tools_entries = vec![
+        MenuEntry::item(
+            MenuItem::new(tr(lang, "gui.dev.sweep_staleness_settings"))
+                .key("dev-menu-settings-btn")
+                .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::CloseFilterMenu);
+                    dispatch(s, tx, GuiAction::ToggleDevSettingsPopover);
+                }),
+        ),
+        MenuEntry::item(
+            MenuItem::new(tr(lang, "hygiene.dev_banner_manage"))
+                .key("dev-menu-schedule-btn")
+                .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::CloseFilterMenu);
+                    dispatch(s, tx, GuiAction::OpenDevCacheSweepSchedule);
+                }),
+        ),
+        MenuEntry::item(
+            MenuItem::new(tr(lang, "report.export"))
+                .key("dev-export-report-btn")
+                .disabled(state.clean_summary.is_none())
+                .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::CloseFilterMenu);
+                    dispatch(s, tx, GuiAction::PickExportReportPath);
+                }),
+        ),
+    ];
+    let dev_tools_menu = tools_overflow_menu(
+        theme,
+        "dev-tools-menu",
+        "dev-tools-trigger",
+        tr(lang, "gui.filter.more_tools"),
+        dev_tools_entries,
+        is_filter_menu_open(state, "dev-tools-menu"),
+        layer,
+        dispatch,
+    );
+
+    let mut active_chips = Vec::new();
+    if state.dev_ecosystem_filter != DevEcosystem::All {
+        active_chips.push(ActiveFilterChip {
+            key: "dev-chip-ecosystem".to_string(),
+            facet: tr(lang, "gui.filter.ecosystem").to_string(),
+            value: tr(lang, state.dev_ecosystem_filter.i18n_key()).to_string(),
+            dot_color: Some(ecosystem_accent_color(theme, state.dev_ecosystem_filter)),
+            remove_action: GuiAction::SetDevEcosystemFilter(DevEcosystem::All),
+        });
+    }
+    if state.dev_group_by != DevGroupBy::default() {
+        active_chips.push(ActiveFilterChip {
+            key: "dev-chip-group".to_string(),
+            facet: tr(lang, "gui.filter.group_by").to_string(),
+            value: tr(lang, state.dev_group_by.i18n_key()).to_string(),
+            dot_color: None,
+            remove_action: GuiAction::SetDevGroupBy(DevGroupBy::default()),
+        });
+    }
+    let active_chips_el = active_filter_chips_bar(
+        theme,
+        "dev-active-chips",
+        active_chips,
+        tr(lang, "gui.filter.reset_all"),
+        Some(GuiAction::ResetDevCacheFilters),
+        dispatch,
+    );
+
+    let filter_toolbar = FilterToolbar::new("dev-filter-toolbar", tr(lang, "gui.filter.title"))
+        .leading(eco_dropdown)
+        .leading(dev_group_menu)
+        .trailing(dev_sort_ctrl)
+        .trailing(dev_tools_menu)
+        .trailing(filter_count_label(
+            theme,
+            lang,
+            all_filtered_items.len(),
+            dev_stats.section_count.max(all_filtered_items.len()),
+        ))
+        .active_chips(active_chips_el)
+        .build(theme);
 
     let any_collapsed = groups
         .iter()
@@ -901,145 +1012,61 @@ fn render_dev_caches_tab<S: GuiHost>(
         && groups
             .iter()
             .all(|g| state.collapsed_dev_groups.contains(&g.group_key));
-    let mut dev_group_bar = row()
-        .key("dev-group-by-bar")
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .center_y()
-        .flex_wrap()
-        .child(
-            text(format!("{}:", tr(lang, "dev.group_by.label")))
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
-        );
-    for &group_by in &DevGroupBy::ALL {
-        let active = state.dev_group_by == group_by;
-        dev_group_bar = dev_group_bar.child(
-            Button::new(tr(lang, group_by.i18n_key()))
-                .variant(if active {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetDevGroupBy(group_by));
-                })
-                .build(k)
-                .key(format!("dev-group-by-{}", group_by.key_slug())),
-        );
+    let mut quick_helpers = vec![(
+        "dev-select-safe-btn".to_string(),
+        tr(lang, "gui.filter.select_safe_stale_short").to_string(),
+        GuiAction::SelectSafeStaleDevItems,
+    )];
+    if dev_stats.section_selected_count > 0 {
+        quick_helpers.push((
+            "dev-clear-sel-btn".to_string(),
+            tr(lang, "gui.filter.clear_short").to_string(),
+            GuiAction::ClearDevCacheSelection,
+        ));
     }
     if state.dev_group_by != DevGroupBy::Flat && !groups.is_empty() {
-        dev_group_bar = dev_group_bar.child(spacer());
         if any_collapsed {
-            dev_group_bar = dev_group_bar.child(
-                Button::new(tr(lang, "dev.group.expand_all"))
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::SetAllDevGroupsExpanded(true));
-                    })
-                    .build(k)
-                    .key("dev-groups-expand-all-btn"),
-            );
+            quick_helpers.push((
+                "dev-groups-expand-all-btn".to_string(),
+                tr(lang, "dev.group.expand_all").to_string(),
+                GuiAction::SetAllDevGroupsExpanded(true),
+            ));
         }
         if !all_collapsed {
-            dev_group_bar = dev_group_bar.child(
-                Button::new(tr(lang, "dev.group.collapse_all"))
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::SetAllDevGroupsExpanded(false));
-                    })
-                    .build(k)
-                    .key("dev-groups-collapse-all-btn"),
-            );
+            quick_helpers.push((
+                "dev-groups-collapse-all-btn".to_string(),
+                tr(lang, "dev.group.collapse_all").to_string(),
+                GuiAction::SetAllDevGroupsExpanded(false),
+            ));
         }
     }
-
-    let controls_strip = apply_card_surface(
-        col()
-            .w_full()
+    let selection_strip = apply_card_surface(
+        el().w_full()
             .min_w(0.0)
-            .px(10.0)
-            .py(8.0)
-            .gap(6.0)
-            .child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(8.0)
-                    .flex_wrap()
-                    .center_y()
-                    .child(dev_deletion_mode_bar(
-                        theme,
-                        lang,
-                        state.dev_deletion_mode,
-                        dispatch,
-                    ))
-                    .child(
-                        Button::new(tr(
-                            lang,
-                            if all_dev_selected {
-                                "gui.cleaner.deselect_all"
-                            } else {
-                                "gui.cleaner.select_all"
-                            },
-                        ))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Mini)
-                        .disabled(all_filtered_items.is_empty())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::ToggleSelectAllDevCacheItems);
-                        })
-                        .build(k)
-                        .key("dev-select-all-btn"),
-                    )
-                    .child(
-                        Button::new(tr(lang, "dev.select_safe_stale"))
-                            .variant(ButtonVariant::Outline)
-                            .control_size(ControlSize::Mini)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::SelectSafeStaleDevItems);
-                            })
-                            .build(k)
-                            .key("dev-select-safe-btn"),
-                    )
-                    .child(
-                        Button::new(tr(lang, "gui.cleaner.clear_sel"))
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Mini)
-                            .disabled(dev_stats.section_selected_count == 0)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::ClearDevCacheSelection);
-                            })
-                            .build(k)
-                            .key("dev-clear-sel-btn"),
-                    )
-                    .child(neutral_badge(theme, dev_summary_text).key("dev-selection-summary"))
-                    .child(spacer())
-                    .child(
-                        Button::new(tr(lang, "report.export"))
-                            .variant(ButtonVariant::Outline)
-                            .control_size(ControlSize::Mini)
-                            .disabled(state.clean_summary.is_none())
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::PickExportReportPath);
-                            })
-                            .build(k)
-                            .key("dev-export-report-btn"),
-                    ),
-            )
-            .child(dev_sort_bar)
-            .child(dev_group_bar),
+            .clip_rounded(k.radius.md)
+            .child(list_selection_header(
+                theme,
+                "dev-selection-bar",
+                all_dev_selected,
+                tr(
+                    lang,
+                    if all_dev_selected {
+                        "gui.cleaner.deselect_all"
+                    } else {
+                        "gui.cleaner.select_all"
+                    },
+                ),
+                "dev-select-all-btn",
+                GuiAction::ToggleSelectAllDevCacheItems,
+                quick_helpers,
+                dev_summary_text,
+                dispatch,
+            )),
         theme,
         k.radius.md,
     );
 
-    let schedule_banner = render_dev_schedule_banner(state, theme, dispatch);
-
-    let toolbar = col()
+    let mut toolbar = col()
         .key("dev-caches-summary")
         .w_full()
         .min_w(0.0)
@@ -1051,9 +1078,11 @@ fn render_dev_caches_tab<S: GuiHost>(
             reduced_motion,
             layer,
             dispatch,
-        ))
-        .child(schedule_banner)
-        .child(controls_strip);
+        ));
+    if let Some(schedule_banner) = render_dev_schedule_banner(state, theme, dispatch) {
+        toolbar = toolbar.child(schedule_banner);
+    }
+    toolbar = toolbar.child(filter_toolbar).child(selection_strip);
 
     let is_scanning = state
         .visible_running_tasks()
@@ -1180,16 +1209,6 @@ fn render_dev_caches_tab<S: GuiHost>(
         "gui.cleaner.selected",
         &[&dev_stats.section_selected_count.to_string()],
     );
-    let mode_role = if is_danger_mode {
-        k.c.danger
-    } else if matches!(
-        state.dev_deletion_mode,
-        DeletionMode::DryRun | DeletionMode::Permanent
-    ) {
-        k.c.info
-    } else {
-        k.c.success
-    };
 
     let sticky_dock = StickyActionDock::new("dev-action-dock")
         .danger(is_danger_mode)
@@ -1209,12 +1228,14 @@ fn render_dev_caches_tab<S: GuiHost>(
             .reduced_motion(reduced_motion)
             .build(k),
         )
-        .center(status_pill(
+        .center(deletion_mode_pills_compact_keyed(
             theme,
-            localized_deletion_mode(lang, state.dev_deletion_mode),
-            mode_role.fg,
-            mode_role.bg,
-            mode_role.border,
+            lang,
+            "dev-deletion-mode-bar",
+            state.dev_deletion_mode,
+            false,
+            state.ui_mode.is_power(),
+            dispatch,
         ))
         .trailing(
             Button::new(tr(lang, "dev.dry_run"))
@@ -1260,50 +1281,62 @@ fn render_ai_models_tab<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     reduced_motion: bool,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
     let lang = state.active_lang();
     let orphan_items = state.ai_model_orphan_clean_items();
+    let orphan_bytes: u64 = orphan_items
+        .iter()
+        .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
 
-    let mut toolbar = row()
-        .key("ai-models-toolbar")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .flex_wrap()
-        .center_y()
-        .child(dev_deletion_mode_bar(
-            theme,
-            lang,
-            state.dev_deletion_mode,
-            dispatch,
-        ))
-        .child(
-            Button::new(tr(lang, "jobs.refresh"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ScanAiModels);
-                })
-                .build(k)
-                .key("ai-models-scan-btn"),
-        )
-        .child(
-            Button::new(tr(lang, "ai_models.orphans"))
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Small)
-                .disabled(orphan_items.is_empty())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::RequestCleanAiOrphans);
-                })
-                .build(k)
-                .key("ai-models-clean-orphans-btn"),
-        );
+    let ai_sort_opts: Vec<SortMenuOption> = AiModelSortBy::ALL
+        .iter()
+        .map(|&sort_by| SortMenuOption {
+            key: format!("ai-models-sort-{}", sort_by.key_slug()),
+            label: tr(lang, sort_by.i18n_key()).to_string(),
+            active: state.ai_model_sort_by == sort_by,
+            action: GuiAction::SetAiModelSortBy(sort_by),
+        })
+        .collect();
+    let ai_dir_a11y = tr(
+        lang,
+        if state.ai_model_sort_desc {
+            "gui.filter.sort_direction_desc"
+        } else {
+            "gui.filter.sort_direction_asc"
+        },
+    );
+    let ai_sort_ctrl = sort_menu_control(
+        theme,
+        "ai-models-sort-menu",
+        "ai-models-sort-bar",
+        "ai-models-sort-dir-btn",
+        tr(lang, state.ai_model_sort_by.i18n_key()),
+        state.ai_model_sort_desc,
+        ai_dir_a11y,
+        ai_sort_opts,
+        is_filter_menu_open(state, "ai-models-sort-menu"),
+        GuiAction::ToggleAiModelSortDir,
+        layer,
+        dispatch,
+    );
+
+    let mut ft = FilterToolbar::new("ai-models-toolbar", tr(lang, "gui.filter.title")).leading(
+        Button::new(tr(lang, "jobs.refresh"))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ScanAiModels);
+            })
+            .build(k)
+            .key("ai-models-scan-btn"),
+    );
 
     if let Some(inv) = &state.ai_models {
-        toolbar = toolbar
-            .child(neutral_badge(
+        ft = ft
+            .leading(neutral_badge(
                 theme,
                 tr_args(
                     lang,
@@ -1314,7 +1347,7 @@ fn render_ai_models_tab<S: GuiHost>(
                     ],
                 ),
             ))
-            .child(neutral_badge(
+            .leading(neutral_badge(
                 theme,
                 tr_args(
                     lang,
@@ -1325,7 +1358,7 @@ fn render_ai_models_tab<S: GuiHost>(
                     ],
                 ),
             ))
-            .child(neutral_badge(
+            .leading(neutral_badge(
                 theme,
                 tr_args(
                     lang,
@@ -1335,8 +1368,55 @@ fn render_ai_models_tab<S: GuiHost>(
                         &format_bytes(inv.duplicate_reclaimable_bytes),
                     ],
                 ),
+            ))
+            .trailing(ai_sort_ctrl)
+            .trailing(filter_count_label(
+                theme,
+                lang,
+                inv.models.len(),
+                inv.models.len(),
             ));
+    } else {
+        ft = ft.trailing(ai_sort_ctrl);
     }
+
+    let is_danger_mode = state.dev_deletion_mode == DeletionMode::Shred;
+    let ai_dock = StickyActionDock::new("ai-models-action-dock")
+        .danger(is_danger_mode)
+        .leading(neutral_badge(
+            theme,
+            tr_args(
+                lang,
+                "gui.dev.orphans",
+                &[&orphan_items.len().to_string(), &format_bytes(orphan_bytes)],
+            ),
+        ))
+        .center(deletion_mode_pills_compact_keyed(
+            theme,
+            lang,
+            "dev-deletion-mode-bar",
+            state.dev_deletion_mode,
+            false,
+            state.ui_mode.is_power(),
+            dispatch,
+        ))
+        .trailing(
+            Button::new(tr(lang, "ai_models.orphans"))
+                .variant(if is_danger_mode {
+                    ButtonVariant::Danger
+                } else {
+                    ButtonVariant::Submit
+                })
+                .control_size(ControlSize::Regular)
+                .disabled(orphan_items.is_empty())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RequestCleanAiOrphans);
+                })
+                .build(k)
+                .key("ai-models-clean-orphans-btn"),
+        )
+        .build(theme)
+        .role("region");
 
     let mut out = col()
         .key("view-ai-models")
@@ -1344,7 +1424,7 @@ fn render_ai_models_tab<S: GuiHost>(
         .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
-        .child(toolbar);
+        .child(ft.build(theme));
 
     if let Some(report_card) = render_dev_clean_report_card(state, theme, dispatch) {
         out = out.child(report_card);
@@ -1359,15 +1439,18 @@ fn render_ai_models_tab<S: GuiHost>(
                 dispatch(s, tx, GuiAction::ScanAiModels);
             })
             .build(k);
-        return out.child(empty_state_card(
-            theme,
-            "ai-models-empty",
-            &glyphs::SPARKLE,
-            Some(theme.ecosystem_color_by_key("ai")),
-            tr(lang, "ai_models.title"),
-            tr(lang, "ai_models.empty"),
-            Some(scan_cta),
-        ));
+        return out
+            .child(empty_state_card(
+                theme,
+                "ai-models-empty",
+                &glyphs::SPARKLE,
+                Some(theme.ecosystem_color_by_key("ai")),
+                tr(lang, "ai_models.title"),
+                tr(lang, "ai_models.empty"),
+                Some(scan_cta),
+            ))
+            .child(el().w_full().h(76.0).a11y_hidden())
+            .child(ai_dock);
     };
 
     if inv.models.is_empty() && inv.orphan_blobs.is_empty() && inv.duplicate_clusters.is_empty() {
@@ -1540,28 +1623,8 @@ fn render_ai_models_tab<S: GuiHost>(
         ));
     }
 
-    let ai_sort_items: Vec<SortPillItem<'_>> = AiModelSortBy::ALL
-        .iter()
-        .map(|&sort_by| SortPillItem {
-            label: tr(lang, sort_by.i18n_key()),
-            key: format!("ai-models-sort-{}", sort_by.key_slug()),
-            active: state.ai_model_sort_by == sort_by,
-            action: GuiAction::SetAiModelSortBy(sort_by),
-        })
-        .collect();
-    let ai_sort_bar = sort_controls_bar(
-        theme,
-        lang,
-        "ai-models-sort-bar",
-        &ai_sort_items,
-        state.ai_model_sort_desc,
-        "ai-models-sort-dir-btn",
-        GuiAction::ToggleAiModelSortDir,
-        dispatch,
-    );
-
     let sorted_models = state.sorted_ai_models();
-    let mut models_col = col().w_full().min_w(0.0).gap(6.0).child(ai_sort_bar);
+    let mut models_col = col().w_full().min_w(0.0).gap(6.0);
     for (idx, m) in sorted_models.iter().enumerate() {
         let rt_name = m.runtime.display_name();
         let rt_color = theme.ecosystem_color_by_key(rt_name);
@@ -1744,7 +1807,8 @@ fn render_ai_models_tab<S: GuiHost>(
         ));
     }
 
-    out
+    out.child(el().w_full().h(76.0).a11y_hidden())
+        .child(ai_dock)
 }
 
 fn format_agent_storage_kind(lang: Language, kind: AgentStorageKind) -> &'static str {
@@ -1780,6 +1844,7 @@ fn render_agent_storage_tab<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     reduced_motion: bool,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -1789,77 +1854,103 @@ fn render_agent_storage_tab<S: GuiHost>(
         state.agent_storage_selection_stats();
     let all_agent_selected = state.are_all_agent_storage_selected();
 
-    let mut toolbar = row()
-        .key("agent-storage-toolbar")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .flex_wrap()
-        .center_y()
-        .child(dev_deletion_mode_bar(
-            theme,
-            lang,
-            state.dev_deletion_mode,
-            dispatch,
-        ))
-        .child(
-            Button::new(tr(
-                lang,
-                if all_agent_selected {
-                    "gui.cleaner.deselect_all"
-                } else {
-                    "gui.cleaner.select_all"
-                },
-            ))
+    let agent_sort_opts: Vec<SortMenuOption> = AgentStorageSortBy::ALL
+        .iter()
+        .map(|&sort_by| SortMenuOption {
+            key: format!("agent-storage-sort-{}", sort_by.key_slug()),
+            label: tr(lang, sort_by.i18n_key()).to_string(),
+            active: state.agent_storage_sort_by == sort_by,
+            action: GuiAction::SetAgentStorageSortBy(sort_by),
+        })
+        .collect();
+    let agent_dir_a11y = tr(
+        lang,
+        if state.agent_storage_sort_desc {
+            "gui.filter.sort_direction_desc"
+        } else {
+            "gui.filter.sort_direction_asc"
+        },
+    );
+    let agent_sort_ctrl = sort_menu_control(
+        theme,
+        "agent-storage-sort-menu",
+        "agent-storage-sort-bar",
+        "agent-storage-sort-dir-btn",
+        tr(lang, state.agent_storage_sort_by.i18n_key()),
+        state.agent_storage_sort_desc,
+        agent_dir_a11y,
+        agent_sort_opts,
+        is_filter_menu_open(state, "agent-storage-sort-menu"),
+        GuiAction::ToggleAgentStorageSortDir,
+        layer,
+        dispatch,
+    );
+
+    let mut ft = FilterToolbar::new("agent-storage-toolbar", tr(lang, "gui.filter.title")).leading(
+        Button::new(tr(lang, "jobs.refresh"))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .disabled(ag_total_count == 0)
             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::ToggleSelectAllAgentStorage);
+                dispatch(s, tx, GuiAction::ScanAgentStorage);
             })
             .build(k)
-            .key("agent-storage-select-all-btn"),
-        )
-        .child(
-            Button::new(tr(lang, "jobs.refresh"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ScanAgentStorage);
+            .key("agent-storage-scan-btn"),
+    );
+    ft = ft.trailing(agent_sort_ctrl);
+    if state.agent_storage.is_some() {
+        ft = ft.trailing(filter_count_label(
+            theme,
+            lang,
+            ag_total_count,
+            ag_total_count,
+        ));
+    }
+
+    let is_danger_mode = state.dev_deletion_mode == DeletionMode::Shred;
+    let agent_dock = StickyActionDock::new("agent-storage-action-dock")
+        .danger(is_danger_mode)
+        .leading(neutral_badge(
+            theme,
+            tr_args(lang, "gui.cleaner.selected", &[&ag_sel_count.to_string()]),
+        ))
+        .leading(
+            RollingText::new("agent-storage-dock-bytes", format_bytes(ag_sel_bytes))
+                .font(theme.ty_kpi)
+                .color(if is_danger_mode {
+                    k.c.danger.fg
+                } else {
+                    k.c.text_accent
                 })
-                .build(k)
-                .key("agent-storage-scan-btn"),
+                .duration(0.38)
+                .reduced_motion(reduced_motion)
+                .build(k),
         )
-        .child(
+        .center(deletion_mode_pills_compact_keyed(
+            theme,
+            lang,
+            "dev-deletion-mode-bar",
+            state.dev_deletion_mode,
+            false,
+            state.ui_mode.is_power(),
+            dispatch,
+        ))
+        .trailing(
             Button::new(tr(lang, "agent_storage.clean_stale"))
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Small)
+                .variant(if is_danger_mode {
+                    ButtonVariant::Danger
+                } else {
+                    ButtonVariant::Submit
+                })
+                .control_size(ControlSize::Regular)
                 .disabled(clean_items.is_empty())
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RequestCleanAgentStorage);
                 })
                 .build(k)
                 .key("agent-storage-clean-btn"),
-        );
-
-    if state.agent_storage.is_some() {
-        toolbar = toolbar.child(
-            neutral_badge(
-                theme,
-                tr_fmt(
-                    lang,
-                    "gui.dev.selected",
-                    &[
-                        ("ag_sel_count", &ag_sel_count.to_string()),
-                        ("ag_total_count", &ag_total_count.to_string()),
-                        ("0", &format_bytes(ag_sel_bytes)),
-                        ("1", &format_bytes(ag_total_bytes)),
-                    ],
-                ),
-            )
-            .key("agent-storage-selection-summary"),
-        );
-    }
+        )
+        .build(theme)
+        .role("region");
 
     let mut out = col()
         .key("view-agent-storage")
@@ -1867,7 +1958,7 @@ fn render_agent_storage_tab<S: GuiHost>(
         .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
-        .child(toolbar);
+        .child(ft.build(theme));
 
     if let Some(impact) = render_dev_post_clean_impact(state, theme, lang, reduced_motion, dispatch)
     {
@@ -1885,15 +1976,18 @@ fn render_agent_storage_tab<S: GuiHost>(
                 dispatch(s, tx, GuiAction::ScanAgentStorage);
             })
             .build(k);
-        return out.child(empty_state_card(
-            theme,
-            "agent-storage-empty",
-            &glyphs::SPARKLE,
-            Some(theme.ecosystem_color_by_key("ai")),
-            tr(lang, "agent_storage.title"),
-            tr(lang, "agent_storage.empty"),
-            Some(scan_cta),
-        ));
+        return out
+            .child(empty_state_card(
+                theme,
+                "agent-storage-empty",
+                &glyphs::SPARKLE,
+                Some(theme.ecosystem_color_by_key("ai")),
+                tr(lang, "agent_storage.title"),
+                tr(lang, "agent_storage.empty"),
+                Some(scan_cta),
+            ))
+            .child(el().w_full().h(76.0).a11y_hidden())
+            .child(agent_dock);
     };
 
     if report.entries.is_empty() {
@@ -1904,15 +1998,18 @@ fn render_agent_storage_tab<S: GuiHost>(
                 dispatch(s, tx, GuiAction::ScanAgentStorage);
             })
             .build(k);
-        return out.child(empty_state_card(
-            theme,
-            "agent-storage-empty",
-            &glyphs::SPARKLE,
-            Some(theme.ecosystem_color_by_key("ai")),
-            tr(lang, "agent_storage.title"),
-            tr(lang, "agent_storage.empty"),
-            Some(scan_cta),
-        ));
+        return out
+            .child(empty_state_card(
+                theme,
+                "agent-storage-empty",
+                &glyphs::SPARKLE,
+                Some(theme.ecosystem_color_by_key("ai")),
+                tr(lang, "agent_storage.title"),
+                tr(lang, "agent_storage.empty"),
+                Some(scan_cta),
+            ))
+            .child(el().w_full().h(76.0).a11y_hidden())
+            .child(agent_dock);
     }
 
     for (idx, adv) in report.advisories.iter().enumerate() {
@@ -1929,28 +2026,41 @@ fn render_agent_storage_tab<S: GuiHost>(
         );
     }
 
-    let agent_sort_items: Vec<SortPillItem<'_>> = AgentStorageSortBy::ALL
-        .iter()
-        .map(|&sort_by| SortPillItem {
-            label: tr(lang, sort_by.i18n_key()),
-            key: format!("agent-storage-sort-{}", sort_by.key_slug()),
-            active: state.agent_storage_sort_by == sort_by,
-            action: GuiAction::SetAgentStorageSortBy(sort_by),
-        })
-        .collect();
-    let agent_sort_bar = sort_controls_bar(
-        theme,
+    let ag_sel_summary = tr_fmt(
         lang,
-        "agent-storage-sort-bar",
-        &agent_sort_items,
-        state.agent_storage_sort_desc,
-        "agent-storage-sort-dir-btn",
-        GuiAction::ToggleAgentStorageSortDir,
+        "gui.dev.selected",
+        &[
+            ("ag_sel_count", &ag_sel_count.to_string()),
+            ("ag_total_count", &ag_total_count.to_string()),
+            ("0", &format_bytes(ag_sel_bytes)),
+            ("1", &format_bytes(ag_total_bytes)),
+        ],
+    );
+    let ag_selection_header = list_selection_header(
+        theme,
+        "agent-storage-selection-bar",
+        all_agent_selected,
+        tr(
+            lang,
+            if all_agent_selected {
+                "gui.cleaner.deselect_all"
+            } else {
+                "gui.cleaner.select_all"
+            },
+        ),
+        "agent-storage-select-all-btn",
+        GuiAction::ToggleSelectAllAgentStorage,
+        Vec::new(),
+        ag_sel_summary,
         dispatch,
     );
 
     let sorted_entries = state.sorted_agent_storage_entries();
-    let mut entries_col = col().w_full().min_w(0.0).gap(6.0).child(agent_sort_bar);
+    let mut entries_col = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(ag_selection_header);
     for (idx, entry) in sorted_entries.iter().enumerate() {
         let id = entry.id.clone();
         let id_inspect = entry.id.clone();
@@ -2123,12 +2233,15 @@ fn render_agent_storage_tab<S: GuiHost>(
         vec![],
         entries_col,
     ))
+    .child(el().w_full().h(76.0).a11y_hidden())
+    .child(agent_dock)
 }
 
 fn render_git_hygiene_tab<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     reduced_motion: bool,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -2150,48 +2263,50 @@ fn render_git_hygiene_tab<S: GuiHost>(
         tr(lang, "git_hygiene.remove_selected").to_string()
     };
 
-    let mode_toggle = row()
-        .key("git-hygiene-mode-bar")
-        .gap(4.0)
-        .center_y()
-        .child(
-            Button::new(tr(lang, "git_hygiene.dry_run_mode"))
-                .variant(if is_dry_run {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetGitHygieneDryRun(true));
-                })
-                .build(k)
-                .key("git-hygiene-mode-dry-run"),
-        )
-        .child(
-            Button::new(tr(lang, "git_hygiene.live_mode"))
-                .variant(if !is_dry_run {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetGitHygieneDryRun(false));
-                })
-                .build(k)
-                .key("git-hygiene-mode-live"),
-        );
+    let git_sort_opts: Vec<SortMenuOption> = GitHygieneSortBy::ALL
+        .iter()
+        .map(|&sort_by| SortMenuOption {
+            key: format!("git-hygiene-sort-{}", sort_by.key_slug()),
+            label: tr(lang, sort_by.i18n_key()).to_string(),
+            active: state.git_hygiene_sort_by == sort_by,
+            action: GuiAction::SetGitHygieneSortBy(sort_by),
+        })
+        .collect();
+    let git_dir_a11y = tr(
+        lang,
+        if state.git_hygiene_sort_desc {
+            "gui.filter.sort_direction_desc"
+        } else {
+            "gui.filter.sort_direction_asc"
+        },
+    );
+    let git_sort_ctrl = sort_menu_control(
+        theme,
+        "git-hygiene-sort-menu",
+        "git-hygiene-sort-bar",
+        "git-hygiene-sort-dir-btn",
+        tr(lang, state.git_hygiene_sort_by.i18n_key()),
+        state.git_hygiene_sort_desc,
+        git_dir_a11y,
+        git_sort_opts,
+        is_filter_menu_open(state, "git-hygiene-sort-menu"),
+        GuiAction::ToggleGitHygieneSortDir,
+        layer,
+        dispatch,
+    );
 
-    let mut toolbar = row()
-        .key("git-hygiene-toolbar")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .flex_wrap()
-        .center_y()
-        .child(mode_toggle)
-        .child(
+    let mut ft = FilterToolbar::new("git-hygiene-toolbar", tr(lang, "gui.filter.title"))
+        .leading(
+            Button::new(tr(lang, "jobs.refresh"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ScanGitHygiene);
+                })
+                .build(k)
+                .key("git-hygiene-scan-btn"),
+        )
+        .leading(
             Button::new(tr(
                 lang,
                 if all_safe_wt {
@@ -2208,32 +2323,11 @@ fn render_git_hygiene_tab<S: GuiHost>(
             })
             .build(k)
             .key("git-hygiene-select-all-btn"),
-        )
-        .child(
-            Button::new(tr(lang, "jobs.refresh"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ScanGitHygiene);
-                })
-                .build(k)
-                .key("git-hygiene-scan-btn"),
-        )
-        .child(
-            Button::new(clean_wt_label.clone())
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Small)
-                .disabled(wt_sel_count == 0)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::RequestCleanSelectedWorktrees);
-                })
-                .build(k)
-                .key("git-hygiene-clean-wt-btn"),
         );
 
     if let Some(report) = &state.git_hygiene {
-        toolbar = toolbar
-            .child(neutral_badge(
+        ft = ft
+            .leading(neutral_badge(
                 theme,
                 tr_args(
                     lang,
@@ -2244,7 +2338,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
                     ],
                 ),
             ))
-            .child(
+            .leading(
                 neutral_badge(
                     theme,
                     tr_fmt(
@@ -2260,7 +2354,16 @@ fn render_git_hygiene_tab<S: GuiHost>(
                     ),
                 )
                 .key("git-hygiene-selection-summary"),
-            );
+            )
+            .trailing(git_sort_ctrl)
+            .trailing(filter_count_label(
+                theme,
+                lang,
+                report.worktrees.len() + report.repos.len(),
+                report.worktrees.len() + report.repos.len(),
+            ));
+    } else {
+        ft = ft.trailing(git_sort_ctrl);
     }
 
     let mut out = col()
@@ -2269,7 +2372,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
         .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
-        .child(toolbar);
+        .child(ft.build(theme));
 
     if let Some(impact) = render_dev_post_clean_impact(state, theme, lang, reduced_motion, dispatch)
     {
@@ -2404,40 +2507,8 @@ fn render_git_hygiene_tab<S: GuiHost>(
         ));
     }
 
-    let git_sort_items: Vec<SortPillItem<'_>> = GitHygieneSortBy::ALL
-        .iter()
-        .map(|&sort_by| SortPillItem {
-            label: tr(lang, sort_by.i18n_key()),
-            key: format!("git-hygiene-sort-{}", sort_by.key_slug()),
-            active: state.git_hygiene_sort_by == sort_by,
-            action: GuiAction::SetGitHygieneSortBy(sort_by),
-        })
-        .collect();
-    let git_sort_bar = sort_controls_bar(
-        theme,
-        lang,
-        "git-hygiene-sort-bar",
-        &git_sort_items,
-        state.git_hygiene_sort_desc,
-        "git-hygiene-sort-dir-btn",
-        GuiAction::ToggleGitHygieneSortDir,
-        dispatch,
-    );
-    out = out.child(apply_card_surface(
-        row()
-            .w_full()
-            .min_w(0.0)
-            .px(10.0)
-            .py(7.0)
-            .center_y()
-            .child(git_sort_bar),
-        theme,
-        k.radius.md,
-    ));
-
     let reveal_lbl = tr(lang, "gui.charts.reveal_in_file_manager");
     let copy_lbl = tr(lang, "gui.cleaner.copy_path");
-
     let sorted_worktrees = state.sorted_git_worktrees();
     let wt_card_body = if sorted_worktrees.is_empty() {
         let refresh_cta = Button::new(tr(lang, "jobs.refresh"))
@@ -3081,7 +3152,30 @@ fn render_git_hygiene_tab<S: GuiHost>(
             ],
         )
     };
-    let mode_role = if is_dry_run { k.c.info } else { k.c.success };
+    let mode_track = filter_segment_track(
+        theme,
+        "git-hygiene-mode-bar",
+        tr(lang, "delete_mode.label"),
+        vec![
+            FilterSegmentOption {
+                key: "git-hygiene-mode-dry-run".to_string(),
+                label: tr(lang, "git_hygiene.dry_run_mode").to_string(),
+                count: None,
+                dot_color: Some(k.c.info.fg),
+                active: is_dry_run,
+                action: GuiAction::SetGitHygieneDryRun(true),
+            },
+            FilterSegmentOption {
+                key: "git-hygiene-mode-live".to_string(),
+                label: tr(lang, "git_hygiene.live_mode").to_string(),
+                count: None,
+                dot_color: Some(k.c.success.fg),
+                active: !is_dry_run,
+                action: GuiAction::SetGitHygieneDryRun(false),
+            },
+        ],
+        dispatch,
+    );
     let dock = StickyActionDock::new("git-hygiene-action-dock")
         .leading(neutral_badge(theme, dock_summary))
         .leading(
@@ -3095,20 +3189,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
             .reduced_motion(reduced_motion)
             .build(k),
         )
-        .center(status_pill(
-            theme,
-            tr(
-                lang,
-                if is_dry_run {
-                    "git_hygiene.dry_run_mode"
-                } else {
-                    "git_hygiene.live_mode"
-                },
-            ),
-            mode_role.fg,
-            mode_role.bg,
-            mode_role.border,
-        ))
+        .center(mode_track)
         .trailing(
             Button::new(clean_wt_label)
                 .variant(ButtonVariant::Outline)
@@ -3118,7 +3199,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
                     dispatch(s, tx, GuiAction::RequestCleanSelectedWorktrees);
                 })
                 .build(k)
-                .key("git-hygiene-dock-clean-wt-btn"),
+                .key("git-hygiene-clean-wt-btn"),
         )
         .trailing(
             Button::new(tr(lang, "git_hygiene.repo.optimize_selected_btn"))

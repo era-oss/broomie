@@ -3,20 +3,24 @@ use std::path::PathBuf;
 
 use broomie_core::analyzer::{
     BasketAddOutcome, DedupeAction, DiskColorMode, DiskSizeBasis, LargeOldFilter,
-    SecretFindingKind, SmartSelectStrategy, UpgradeDecision, select_media_similars,
+    NodeProvenanceFlags, SecretFindingKind, SmartSelectStrategy, UpgradeDecision,
+    select_media_similars,
 };
 use broomie_core::cleaners::dev::docker::conflicting_prune_item_ids;
 use broomie_core::cleaners::privacy::os_traces_to_clean_items;
 use broomie_core::cleaners::{
-    CleanItem, CleanMethod, CleanerCategory, ProjectActivityStatus, RiskLevel, ScanFilter,
-    agent_storage_to_clean_items, git_worktrees_to_selected_clean_items,
+    CleanItem, CleanMethod, CleanerCategory, GitRepoOptimizePreset, GitRepoOptimizeRequest,
+    ProjectActivityStatus, RiskLevel, ScanFilter, VmDiskRuntime, agent_storage_to_clean_items,
+    git_worktrees_to_selected_clean_items,
 };
 use broomie_core::monitor::{
     AgentState, EcmpProbeConfig, ForensicsRemediationAction, ReapAction, SmartHealthGrade,
 };
 use broomie_core::platform::{
     ElevationCredential, ElevationPassword, ElevationPlan, OsKind, PrivilegeLevel,
+    list_mounted_volumes,
 };
+use broomie_core::process_quit::{BlockingProcessKind, QuitProcessTarget};
 use broomie_core::recovery::{
     AcrStitchOptions, ConflictPolicy, DdrescueOptions, KeywordSearchRequest, MdatStrategy,
     MediaCategory, RecoveryScanConfig, RecoverySourceKind, ScanCategories, ScanMode,
@@ -24,11 +28,11 @@ use broomie_core::recovery::{
     VirtualRaidMemberSpec,
 };
 use broomie_core::{
-    AutoStartMode, CoreCommand, DEFAULT_UPDATE_REPO, DeletionMode, HiddenSpaceInsightGuidance,
-    OptimizationAction, OptimizationRecommendation, ScanProfile, UpdatePackage,
-    build_slim_execution_plan, build_touchid_elevation_plan, classify_hidden_space_insight,
-    clean_item_from_duplicate_path, clean_item_from_hygiene_path, default_hygiene_profiles,
-    render_sudo_local_with_tid,
+    AutoStartMode, CoreCommand, CustomDiskActionHook, DEFAULT_UPDATE_REPO, DatasetPackKind,
+    DeletionMode, HiddenSpaceInsightGuidance, OptimizationAction, OptimizationRecommendation,
+    SafetyGuard, ScanProfile, UiMode, UpdatePackage, build_slim_execution_plan,
+    build_touchid_elevation_plan, classify_hidden_space_insight, clean_item_from_duplicate_path,
+    clean_item_from_hygiene_path, default_hygiene_profiles, render_sudo_local_with_tid,
 };
 use chrono::Utc;
 use crossterm::event::{Event as CrosstermEvent, KeyCode, KeyEvent, KeyModifiers};
@@ -44,19 +48,21 @@ use crate::theme::{next_theme, theme_name};
 
 use super::clipboard::ClipboardWriter;
 use super::diagnostics_report::{
-    diagnostic_reports_dir, format_filtered_diagnostic_report, format_selected_diagnostic_report,
-    parse_diagnostic_report_count, save_diagnostic_report_to_dir,
+    diagnostic_reports_dir, format_filtered_diagnostic_report_with_env,
+    format_selected_diagnostic_report_with_env, parse_diagnostic_report_count,
+    save_diagnostic_report_to_dir,
 };
 
 use super::state::{
     APPS_UPGRADES_SUBVIEWS, AgentsSubView, AiModelListRow, AppSortBy, AppState,
     BasketRiskReviewState, BusyOp, CleanerCategoryFilter, CleanerSubView, CleanupSortBy,
     CloudSortBy, CommandPaletteState, ConfirmAction, ConfirmModal, DASHBOARD_ACTIONS_COUNT,
-    DevEcosystem, DevSortBy, DevSubView, DiskSubView, DomainFilterMode, DomainSortBy, DupeListRow,
-    ElevationModal, ElevationTarget, FocusPane, GitHygieneRow, LARGE_FILE_THRESHOLDS_MB, LogFilter,
-    LogSessionFilter, LogsJobsOverlayTab, MediaDupeListRow, MonitorSubView, OrphanConfidenceFilter,
-    OrphanSortBy, ProcessSort, PromptAction, PromptModal, RadarSubView, RecoverySubView,
-    SYSTEM_SETTINGS_SUBVIEWS, SettingsRow, SpaceLensViewMode, StatusLevel, TabId, ToolsSubView,
+    DevEcosystem, DevInfraRow, DevSortBy, DevSubView, DiskSubView, DomainFilterMode, DomainSortBy,
+    DupeListRow, ElevationModal, ElevationTarget, FocusPane, GitHygieneRow,
+    LARGE_FILE_THRESHOLDS_MB, LargeFileCategory, LogFilter, LogSessionFilter, LogsJobsOverlayTab,
+    MediaDupeListRow, MonitorSubView, OrphanConfidenceFilter, OrphanSortBy, ProcessSort,
+    PromptAction, PromptModal, RadarSubView, RecoverySubView, SYSTEM_SETTINGS_SUBVIEWS,
+    SettingsRow, SpaceLensViewMode, StatusLevel, TabId, ToolsSubView, TuiBottomJobSource,
     TuiEffect, UpgradeManagerFilter, clamp_index, find_relative_breadcrumb, rect_contains,
     sanitize_drive_image_stem, shift_index, shift_wrap,
 };
@@ -89,15 +95,18 @@ impl AppState {
             Action::NextTab => {
                 let next = self.active_tab.next();
                 self.switch_to_tab(next);
+                self.record_nav_breadcrumb();
                 effects.extend(self.effects_for_tab_entry());
             }
             Action::PrevTab => {
                 let prev = self.active_tab.prev();
                 self.switch_to_tab(prev);
+                self.record_nav_breadcrumb();
                 effects.extend(self.effects_for_tab_entry());
             }
             Action::SelectTab(tab) => {
                 self.switch_to_tab(tab);
+                self.record_nav_breadcrumb();
                 if self.showing_update_view()
                     && matches!(
                         self.confirm_modal.as_ref().map(|m| &m.action),
@@ -107,6 +116,13 @@ impl AppState {
                     self.remind_later_update_popup();
                 }
                 effects.extend(self.effects_for_tab_entry());
+            }
+            Action::ToggleUiMode => {
+                let next = self.ui_mode().toggle();
+                effects.extend(self.apply_ui_mode_change(next, None));
+            }
+            Action::SetUiMode(mode) => {
+                effects.extend(self.apply_ui_mode_change(mode, None));
             }
             Action::CycleTheme => {
                 self.theme_kind = next_theme(self.theme_kind);
@@ -161,6 +177,7 @@ impl AppState {
                     && matches!(self.active_tab, TabId::Disk | TabId::Dupes)
                     && self.disk_subview == DiskSubView::Duplicates
                     && self.broken_files.is_none()
+                    && !self.is_scan_active(BusyOp::DiskBrokenFiles, Some("scan.broken_files"))
                 {
                     self.start_busy(BusyOp::DiskBrokenFiles, None);
                     effects.push(TuiEffect::DispatchCore(CoreCommand::ScanBrokenFiles {
@@ -250,27 +267,32 @@ impl AppState {
             }
             Action::InspectVolumeSpaceBreakdown => {
                 self.switch_to_tab(TabId::Disk);
-                let root = self
-                    .disk_tree
-                    .as_ref()
-                    .map(|n| n.path.clone())
-                    .unwrap_or_else(|| self.paths.home.clone());
-                let scanned_bytes = self.disk_tree.as_ref().map_or(0, |n| n.size_bytes);
-                let cloud_apparent_bytes = self
-                    .cloud_storage
-                    .as_ref()
-                    .map_or(0, |c| c.total_hydrated_bytes);
-                self.start_busy(
+                if self.guard_scan_not_active(
                     BusyOp::VolumeSpaceBreakdown,
-                    Some(tr(self.language, "space_lens.breakdown_title").to_string()),
-                );
-                effects.push(TuiEffect::DispatchCore(
-                    CoreCommand::InspectVolumeSpaceBreakdown {
-                        root,
-                        scanned_bytes,
-                        cloud_apparent_bytes,
-                    },
-                ));
+                    Some("scan.volume_breakdown"),
+                ) {
+                    let root = self
+                        .disk_tree
+                        .as_ref()
+                        .map(|n| n.path.clone())
+                        .unwrap_or_else(|| self.paths.home.clone());
+                    let scanned_bytes = self.disk_tree.as_ref().map_or(0, |n| n.size_bytes);
+                    let cloud_apparent_bytes = self
+                        .cloud_storage
+                        .as_ref()
+                        .map_or(0, |c| c.total_hydrated_bytes);
+                    self.start_busy(
+                        BusyOp::VolumeSpaceBreakdown,
+                        Some(tr(self.language, "space_lens.breakdown_title").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(
+                        CoreCommand::InspectVolumeSpaceBreakdown {
+                            root,
+                            scanned_bytes,
+                            cloud_apparent_bytes,
+                        },
+                    ));
+                }
             }
             Action::CycleDiskColorMode => {
                 self.disk_color_mode = match self.disk_color_mode {
@@ -304,7 +326,9 @@ impl AppState {
                 self.last_apps_subview = ToolsSubView::Upgrades;
                 self.focus_pane = FocusPane::Master;
                 self.tools_selected = 0;
-                if self.universal_upgrade_plan.is_none() {
+                if self.universal_upgrade_plan.is_none()
+                    && !self.is_scan_active(BusyOp::UniversalUpgradePlan, Some("scan.upgrade_plan"))
+                {
                     self.start_busy(
                         BusyOp::UniversalUpgradePlan,
                         Some(tr(self.language, "upgrade.preview_plan").to_string()),
@@ -313,7 +337,9 @@ impl AppState {
                         policy_override: None,
                     }));
                 }
-                if self.outdated_report.is_none() {
+                if self.outdated_report.is_none()
+                    && !self.is_scan_active(BusyOp::ToolsOutdated, Some("scan.outdated"))
+                {
                     self.start_busy(
                         BusyOp::ToolsOutdated,
                         Some(tr(self.language, "status.scanning").to_string()),
@@ -326,19 +352,25 @@ impl AppState {
                 self.tools_subview = ToolsSubView::Upgrades;
                 self.last_apps_subview = ToolsSubView::Upgrades;
                 self.focus_pane = FocusPane::Master;
-                self.start_busy(
-                    BusyOp::UniversalUpgradePlan,
-                    Some(tr(self.language, "upgrade.preview_plan").to_string()),
-                );
-                effects.push(TuiEffect::DispatchCore(CoreCommand::PlanUniversalUpgrade {
-                    policy_override: None,
-                }));
-                if self.outdated_report.is_none() {
+                if self
+                    .guard_scan_not_active(BusyOp::UniversalUpgradePlan, Some("scan.upgrade_plan"))
+                {
                     self.start_busy(
-                        BusyOp::ToolsOutdated,
-                        Some(tr(self.language, "status.scanning").to_string()),
+                        BusyOp::UniversalUpgradePlan,
+                        Some(tr(self.language, "upgrade.preview_plan").to_string()),
                     );
-                    effects.push(TuiEffect::DispatchCore(CoreCommand::ScanOutdatedPackages));
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::PlanUniversalUpgrade {
+                        policy_override: None,
+                    }));
+                    if self.outdated_report.is_none()
+                        && !self.is_scan_active(BusyOp::ToolsOutdated, Some("scan.outdated"))
+                    {
+                        self.start_busy(
+                            BusyOp::ToolsOutdated,
+                            Some(tr(self.language, "status.scanning").to_string()),
+                        );
+                        effects.push(TuiEffect::DispatchCore(CoreCommand::ScanOutdatedPackages));
+                    }
                 }
             }
             Action::ApplyUniversalUpgrade => {
@@ -348,13 +380,15 @@ impl AppState {
                 effects.extend(self.request_apply_universal_upgrade());
             }
             Action::ExportMachineBundle => {
-                self.start_busy(
-                    BusyOp::MachineBundleExport,
-                    Some(tr(self.language, "upgrade.bundle_export").to_string()),
-                );
-                effects.push(TuiEffect::DispatchCore(CoreCommand::ExportMachineBundle {
-                    out_path: None,
-                }));
+                if self.guard_scan_not_active(BusyOp::MachineBundleExport, None) {
+                    self.start_busy(
+                        BusyOp::MachineBundleExport,
+                        Some(tr(self.language, "upgrade.bundle_export").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::ExportMachineBundle {
+                        out_path: None,
+                    }));
+                }
             }
             Action::RecoveryCreateDdrescueImage => {
                 effects.extend(self.request_create_ddrescue_image());
@@ -369,22 +403,36 @@ impl AppState {
                 effects.extend(self.request_scan_selected_lost_partition());
             }
             Action::SelectMonitorSubView(sub) => {
+                if !sub.visible_in(self.ui_mode()) && !self.is_power_mode() {
+                    let sub_label = format!("{sub:?}");
+                    effects.extend(self.apply_ui_mode_change(UiMode::Power, Some(&sub_label)));
+                }
                 self.active_tab = TabId::Monitor;
                 self.monitor_subview = sub;
                 self.focus_pane = FocusPane::Master;
                 self.inspector_scroll = 0;
                 self.inspector_max_scroll = None;
+                self.record_nav_breadcrumb();
                 effects.extend(self.effects_for_monitor_subview());
             }
             Action::SelectAgentsSubView(sub) => {
+                if !sub.visible_in(self.ui_mode()) && !self.is_power_mode() {
+                    let sub_label = format!("{sub:?}");
+                    effects.extend(self.apply_ui_mode_change(UiMode::Power, Some(&sub_label)));
+                }
                 self.active_tab = TabId::Agents;
                 self.agents_subview = sub;
                 self.focus_pane = FocusPane::Master;
                 self.inspector_scroll = 0;
                 self.inspector_max_scroll = None;
+                self.record_nav_breadcrumb();
                 effects.extend(self.effects_for_agents_subview());
             }
             Action::SelectToolsSubView(sub) => {
+                if !sub.visible_in(self.ui_mode()) && !self.is_power_mode() {
+                    let sub_label = format!("{sub:?}");
+                    effects.extend(self.apply_ui_mode_change(UiMode::Power, Some(&sub_label)));
+                }
                 if APPS_UPGRADES_SUBVIEWS.contains(&sub) {
                     self.active_tab = TabId::AppsUpgrades;
                     self.last_apps_subview = sub;
@@ -397,6 +445,7 @@ impl AppState {
                 self.inspector_scroll = 0;
                 self.inspector_max_scroll = None;
                 self.clamp_selections();
+                self.record_nav_breadcrumb();
                 if self.showing_update_view()
                     && matches!(
                         self.confirm_modal.as_ref().map(|m| &m.action),
@@ -416,7 +465,7 @@ impl AppState {
                     if self.logs_jobs_tab == LogsJobsOverlayTab::Logs {
                         self.unread_error_count = 0;
                     }
-                    if !self.logs_loaded {
+                    if !self.logs_loaded && !self.is_scan_active(BusyOp::DiagnosticLogs, None) {
                         self.start_busy(BusyOp::DiagnosticLogs, None);
                         effects.push(TuiEffect::DispatchCore(CoreCommand::ListDiagnosticLogs {
                             limit: 200,
@@ -424,6 +473,14 @@ impl AppState {
                     }
                     effects.push(TuiEffect::RefreshDaemonJobs);
                 }
+            }
+            Action::OpenJobsOverlay => {
+                self.show_logs_jobs_overlay = true;
+                self.logs_jobs_tab = LogsJobsOverlayTab::Jobs;
+                self.focus_pane = FocusPane::Master;
+                self.inspector_scroll = 0;
+                self.inspector_max_scroll = None;
+                effects.push(TuiEffect::SilentRefreshDaemonJobs);
             }
             Action::SwitchLogsJobsOverlayTab => {
                 self.logs_jobs_tab = match self.logs_jobs_tab {
@@ -485,6 +542,9 @@ impl AppState {
                     self.command_palette = None;
                 } else if let Some(mut prompt) = self.prompt_modal.take() {
                     prompt.zeroize_masked_input();
+                } else if self.running_apps_modal.is_some() {
+                    self.running_apps_modal = None;
+                    self.pending_blocker_clean = None;
                 } else if self.elevation_modal.is_some() {
                     if self.elevation_modal.as_ref().is_some_and(|m| !m.submitting)
                         && let Some(mut modal) = self.elevation_modal.take()
@@ -500,6 +560,7 @@ impl AppState {
                         self.remind_later_update_popup();
                     } else {
                         self.confirm_modal = None;
+                        self.pending_confirm_elevated_permanent = false;
                         self.uninstall_review = None;
                         self.basket_risk_review = None;
                     }
@@ -519,6 +580,21 @@ impl AppState {
                     self.focus_pane = FocusPane::Master;
                     self.inspector_scroll = 0;
                     self.inspector_max_scroll = None;
+                } else if let Some(snap) = self.bottom_progress_snapshot() {
+                    match snap.source {
+                        TuiBottomJobSource::LocalTuiOp(_, kind) if snap.cancellable => {
+                            effects.push(TuiEffect::CancelActiveTask(kind));
+                        }
+                        TuiBottomJobSource::DaemonJob(job_id) if snap.cancellable => {
+                            effects.push(TuiEffect::CancelDaemonJob(job_id));
+                        }
+                        TuiBottomJobSource::CompletedNotice => {
+                            self.last_completed_job = None;
+                        }
+                        TuiBottomJobSource::LocalTuiOp(..)
+                        | TuiBottomJobSource::DaemonJob(_)
+                        | TuiBottomJobSource::SyntheticBusy => {}
+                    }
                 }
             }
             Action::InputEvent(key) => {
@@ -543,6 +619,11 @@ impl AppState {
                     if let Some(cmd) =
                         matches.get(palette.selected.min(matches.len().saturating_sub(1)))
                     {
+                        if !self.is_power_mode() && command_requires_power_mode(cmd.id, &cmd.action)
+                        {
+                            effects
+                                .extend(self.apply_ui_mode_change(UiMode::Power, Some(cmd.label)));
+                        }
                         effects.extend(self.apply_action(cmd.action.clone()));
                     }
                 } else if self
@@ -556,6 +637,8 @@ impl AppState {
                         tr(self.language, "update.bg_pause_hint"),
                     );
                 } else if let Some(modal) = self.confirm_modal.take() {
+                    let allow_permanent_for_elevated =
+                        std::mem::take(&mut self.pending_confirm_elevated_permanent);
                     match modal.action {
                         ConfirmAction::CleanSelected => {
                             let items = self.selected_items_for_active_clean_tab();
@@ -568,8 +651,18 @@ impl AppState {
                                     let password_supported =
                                         self.can_password_elevate_items(&items);
                                     let modal =
-                                        ElevationModal::for_batch(items, mode, password_supported);
+                                        ElevationModal::for_batch(items, mode, password_supported)
+                                            .with_allow_permanent_for_elevated(
+                                                allow_permanent_for_elevated,
+                                            );
                                     effects.extend(self.resolve_elevated_confirm(modal));
+                                } else if mode != DeletionMode::DryRun {
+                                    self.pending_blocker_clean = Some((items.clone(), mode));
+                                    let label = tr(self.language, "status.scanning").to_string();
+                                    self.start_busy(BusyOp::Clean, Some(label));
+                                    effects.push(TuiEffect::DispatchCore(
+                                        CoreCommand::InspectActiveCleanBlockers { items },
+                                    ));
                                 } else {
                                     let label = tr(self.language, "status.cleaning").to_string();
                                     self.start_busy(BusyOp::Clean, Some(label));
@@ -592,8 +685,18 @@ impl AppState {
                                     let password_supported =
                                         self.can_password_elevate_items(&items);
                                     let modal =
-                                        ElevationModal::for_batch(items, mode, password_supported);
+                                        ElevationModal::for_batch(items, mode, password_supported)
+                                            .with_allow_permanent_for_elevated(
+                                                allow_permanent_for_elevated,
+                                            );
                                     effects.extend(self.resolve_elevated_confirm(modal));
+                                } else if mode != DeletionMode::DryRun {
+                                    self.pending_blocker_clean = Some((items.clone(), mode));
+                                    let label = tr(self.language, "status.scanning").to_string();
+                                    self.start_busy(BusyOp::Clean, Some(label));
+                                    effects.push(TuiEffect::DispatchCore(
+                                        CoreCommand::InspectActiveCleanBlockers { items },
+                                    ));
                                 } else {
                                     let label = tr(self.language, "status.cleaning").to_string();
                                     self.start_busy(BusyOp::Clean, Some(label));
@@ -607,17 +710,13 @@ impl AppState {
                                 }
                             }
                         }
-                        ConfirmAction::CleanLargeFiles => {
-                            let items = self.selected_large_file_clean_items();
-                            if !items.is_empty() {
-                                let label = tr(self.language, "status.cleaning").to_string();
-                                self.start_busy(BusyOp::Clean, Some(label));
-                                effects.push(TuiEffect::DispatchCore(CoreCommand::CleanItems {
-                                    items,
-                                    mode: self.cleaner_deletion_mode,
-                                    allow_active: false,
-                                }));
-                            }
+                        ConfirmAction::CleanLargeFiles { items } => {
+                            effects.extend(self.confirm_risk_reviewed_basket_clean(
+                                modal.title,
+                                modal.message,
+                                items,
+                                true,
+                            ));
                         }
                         ConfirmAction::CleanDuplicatesAndHygiene => {
                             let items = self.selected_dupes_and_hygiene_clean_items();
@@ -634,12 +733,14 @@ impl AppState {
                         ConfirmAction::ReapAgent(reap_action) => {
                             let label = tr(self.language, "status.reaping").to_string();
                             self.start_busy(BusyOp::Reap, Some(label));
-                            self.start_busy(BusyOp::AgentsScan, None);
                             effects.push(TuiEffect::DispatchCore(CoreCommand::ReapAgents {
                                 action: reap_action,
                                 dry_run: false,
                             }));
-                            effects.push(TuiEffect::DispatchCore(CoreCommand::ScanAgents));
+                            if !self.is_scan_active(BusyOp::AgentsScan, Some("scan.agents")) {
+                                self.start_busy(BusyOp::AgentsScan, None);
+                                effects.push(TuiEffect::DispatchCore(CoreCommand::ScanAgents));
+                            }
                         }
                         ConfirmAction::UninstallApp {
                             identifier,
@@ -724,8 +825,22 @@ impl AppState {
                                 if let Some(check) = self.update_check.clone()
                                     && check.update_available
                                 {
-                                    self.confirm_modal =
-                                        Some(self.build_update_confirm_modal(&check, false, None));
+                                    if self.active_background_work_for_update().is_empty() {
+                                        let label =
+                                            tr(self.language, "update.applying").to_string();
+                                        self.start_busy(BusyOp::UpdateApply, Some(label));
+                                        effects.push(TuiEffect::DispatchCore(
+                                            CoreCommand::ApplyUpdate {
+                                                repo: DEFAULT_UPDATE_REPO.to_string(),
+                                                target_package: UpdatePackage::Cli,
+                                                force: false,
+                                            },
+                                        ));
+                                    } else {
+                                        self.confirm_modal = Some(
+                                            self.build_update_confirm_modal(&check, false, None),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -844,25 +959,34 @@ impl AppState {
                             }));
                         }
                         ConfirmAction::RecoveryOverrideFailingDrive { source_path } => {
-                            self.recovery_allow_failing_drive = true;
-                            self.recovery_blocked_drive_reason = None;
-                            self.recovery_scan_source_path = Some(source_path.clone());
-                            self.clear_recovery_candidates();
-                            self.recovery_virtual_tree.clear();
-                            self.recovery_preview = None;
-                            self.start_busy(
+                            if self.guard_scan_not_active(
                                 BusyOp::RecoveryScan,
-                                Some(tr(self.language, "recovery.status.scanning").to_string()),
-                            );
-                            effects.push(TuiEffect::DispatchCore(CoreCommand::StartRecoveryScan {
-                                source_path,
-                                mode: self.recovery_scan_mode,
-                                categories: Vec::new(),
-                                resume_session_id: None,
-                                allow_failing_drive: true,
-                                unlocked_session_id: self.unlocked_volume_session_id.clone(),
-                                nsrl_skip_known_good: Some(self.nsrl_skip_known_good),
-                            }));
+                                Some("scan.recovery_deep"),
+                            ) {
+                                self.recovery_allow_failing_drive = true;
+                                self.recovery_blocked_drive_reason = None;
+                                self.recovery_scan_source_path = Some(source_path.clone());
+                                self.clear_recovery_candidates();
+                                self.recovery_virtual_tree.clear();
+                                self.recovery_preview = None;
+                                self.start_busy(
+                                    BusyOp::RecoveryScan,
+                                    Some(tr(self.language, "recovery.status.scanning").to_string()),
+                                );
+                                effects.push(TuiEffect::DispatchCore(
+                                    CoreCommand::StartRecoveryScan {
+                                        source_path,
+                                        mode: self.recovery_scan_mode,
+                                        categories: Vec::new(),
+                                        resume_session_id: None,
+                                        allow_failing_drive: true,
+                                        unlocked_session_id: self
+                                            .unlocked_volume_session_id
+                                            .clone(),
+                                        nsrl_skip_known_good: Some(self.nsrl_skip_known_good),
+                                    },
+                                ));
+                            }
                         }
                         ConfirmAction::DeduplicateZeroLoss {
                             keep,
@@ -961,68 +1085,12 @@ impl AppState {
                             }));
                         }
                         ConfirmAction::CleanCollectorBasket { items } => {
-                            let risk_state = self.basket_risk_review.as_ref();
-                            if risk_state.is_some_and(|r| r.scanning) {
-                                self.confirm_modal = Some(ConfirmModal {
-                                    title: modal.title,
-                                    message: modal.message,
-                                    action: ConfirmAction::CleanCollectorBasket { items },
-                                });
-                                self.set_banner(
-                                    StatusLevel::Warning,
-                                    tr(self.language, "space_lens.basket_risk_error_wait"),
-                                );
-                            } else if let Some(review) = risk_state
-                                && !review.is_ready_for(&items)
-                            {
-                                let err_banner = review.error.clone().unwrap_or_else(|| {
-                                    tr(self.language, "space_lens.basket_risk_error_wait")
-                                        .to_string()
-                                });
-                                self.confirm_modal = Some(ConfirmModal {
-                                    title: modal.title,
-                                    message: modal.message,
-                                    action: ConfirmAction::CleanCollectorBasket { items },
-                                });
-                                self.set_banner(StatusLevel::Error, err_banner);
-                            } else if risk_state.is_some_and(|r| r.all_hard_blocked(&items)) {
-                                self.confirm_modal = Some(ConfirmModal {
-                                    title: modal.title,
-                                    message: modal.message,
-                                    action: ConfirmAction::CleanCollectorBasket { items },
-                                });
-                                self.set_banner(
-                                    StatusLevel::Error,
-                                    tr(self.language, "space_lens.basket_risk_error_all_blocked"),
-                                );
-                            } else if risk_state
-                                .is_some_and(|r| r.requires_acknowledgment() && !r.acknowledged)
-                            {
-                                self.confirm_modal = Some(ConfirmModal {
-                                    title: modal.title,
-                                    message: modal.message,
-                                    action: ConfirmAction::CleanCollectorBasket { items },
-                                });
-                                self.set_banner(
-                                    StatusLevel::Warning,
-                                    tr(self.language, "space_lens.basket_risk_error_ack"),
-                                );
-                            } else {
-                                let allow_nested_project_markers = self
-                                    .basket_risk_review
-                                    .take()
-                                    .is_some_and(|r| r.requires_acknowledgment() && r.acknowledged);
-                                let label = tr(self.language, "status.cleaning").to_string();
-                                self.pending_basket_clean_refresh = true;
-                                self.start_busy(BusyOp::Clean, Some(label));
-                                let cmd = CoreCommand::CleanCollectorBasket {
-                                    items,
-                                    mode: self.cleaner_deletion_mode,
-                                    allow_nested_project_markers,
-                                };
-                                self.pending_locksmith_command = Some(cmd.clone());
-                                effects.push(TuiEffect::DispatchCore(cmd));
-                            }
+                            effects.extend(self.confirm_risk_reviewed_basket_clean(
+                                modal.title,
+                                modal.message,
+                                items,
+                                false,
+                            ));
                         }
                         ConfirmAction::CleanHiddenSpaceInsight { insight_id, action } => {
                             let label = tr(self.language, "status.cleaning").to_string();
@@ -1542,6 +1610,50 @@ impl AppState {
                                 },
                             ));
                         }
+                        ConfirmAction::ApplyWinapp2Import { path } => {
+                            self.pending_winapp2_import_path = Some(path.clone());
+                            effects.push(TuiEffect::ImportWinapp2File {
+                                path,
+                                expected_sha256: None,
+                                dry_run: false,
+                            });
+                        }
+                        ConfirmAction::OptimizeGitRepos { targets } => {
+                            if !targets.is_empty() {
+                                self.start_busy(
+                                    BusyOp::GitHygiene,
+                                    Some(tr(self.language, "status.cleaning").to_string()),
+                                );
+                                effects.push(TuiEffect::DispatchCore(
+                                    CoreCommand::OptimizeGitRepos {
+                                        targets,
+                                        dry_run: false,
+                                    },
+                                ));
+                            }
+                        }
+                        ConfirmAction::CompactWslVhdx { distros } => {
+                            self.start_busy(
+                                BusyOp::DevInfra,
+                                Some(tr(self.language, "status.cleaning").to_string()),
+                            );
+                            effects.push(TuiEffect::DispatchCore(CoreCommand::CompactWslVhdx {
+                                prune_docker: false,
+                                distros,
+                            }));
+                        }
+                        ConfirmAction::ApplyFilenameSanitize { report } => {
+                            self.start_busy(
+                                BusyOp::FilenameSanitize,
+                                Some(tr(self.language, "hygiene.sanitizer_apply_btn").to_string()),
+                            );
+                            effects.push(TuiEffect::DispatchCore(
+                                CoreCommand::ApplyFilenameSanitize {
+                                    report,
+                                    dry_run: false,
+                                },
+                            ));
+                        }
                     }
                 }
             }
@@ -1575,11 +1687,13 @@ impl AppState {
                         .map(PathBuf::from)
                         .filter(|_| !self.recovery_snapshot_rel_path.as_os_str().is_empty())
                     {
-                        self.start_busy(BusyOp::RecoverySnapshotBrowse, None);
-                        effects.push(TuiEffect::DispatchCore(CoreCommand::BrowseSnapshotDir {
-                            snapshot_id: snap_id,
-                            rel_path: parent,
-                        }));
+                        if self.guard_scan_not_active(BusyOp::RecoverySnapshotBrowse, None) {
+                            self.start_busy(BusyOp::RecoverySnapshotBrowse, None);
+                            effects.push(TuiEffect::DispatchCore(CoreCommand::BrowseSnapshotDir {
+                                snapshot_id: snap_id,
+                                rel_path: parent,
+                            }));
+                        }
                     } else {
                         self.recovery_snapshot_browsing = None;
                         self.recovery_snapshot_entries.clear();
@@ -1606,7 +1720,7 @@ impl AppState {
                 if matches!(self.active_tab, TabId::Disk | TabId::Dupes)
                     && self.disk_subview == DiskSubView::LargeOld
                 {
-                    let items = self.selected_large_file_clean_items();
+                    let items = self.selected_large_file_basket_items();
                     if items.is_empty() {
                         self.set_banner(
                             StatusLevel::Warning,
@@ -1616,19 +1730,59 @@ impl AppState {
                         let total_bytes: u64 = items
                             .iter()
                             .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
+                        let cloud_count = self
+                            .large_files
+                            .iter()
+                            .filter(|e| {
+                                self.selected_large_paths.contains(&e.path)
+                                    && e.is_cloud_placeholder
+                            })
+                            .count();
+                        let mut preview: Vec<String> = items
+                            .iter()
+                            .take(5)
+                            .map(|i| {
+                                format!("  • {} ({})", i.path.display(), format_bytes(i.size_bytes))
+                            })
+                            .collect();
+                        if items.len() > 5 {
+                            preview.push(format!("  ... +{}", items.len() - 5));
+                        }
+                        if cloud_count > 0 {
+                            preview.push(format!(
+                                "  ☁ {}",
+                                tr_fmt(
+                                    self.language,
+                                    "gui.disk.cloud_selected_pill",
+                                    &[("count", &cloud_count.to_string())],
+                                )
+                            ));
+                        }
+                        let preview_block = preview.join("\n");
                         let message = self.format_deletion_confirm_message(
                             "selected large file(s)",
                             "tệp lớn đã chọn",
                             items.len(),
                             total_bytes,
                             0,
-                            None,
+                            Some(&preview_block),
                         );
-                        self.confirm_modal = Some(ConfirmModal {
-                            title: tr(self.language, "modal.confirm_title").to_string(),
-                            message,
-                            action: ConfirmAction::CleanLargeFiles,
+                        self.basket_risk_review = Some(BasketRiskReviewState {
+                            scanning: true,
+                            reports: Vec::new(),
+                            acknowledged: false,
+                            error: None,
                         });
+                        self.confirm_modal = Some(ConfirmModal {
+                            title: tr(self.language, "gui.disk.large_confirm_title").to_string(),
+                            message,
+                            action: ConfirmAction::CleanLargeFiles {
+                                items: items.clone(),
+                            },
+                        });
+                        effects.push(TuiEffect::DispatchCore(
+                            CoreCommand::InspectCollectorBasketRisks { items },
+                        ));
                     }
                 } else if matches!(self.active_tab, TabId::Disk | TabId::Dupes)
                     && self.disk_subview == DiskSubView::Duplicates
@@ -1826,30 +1980,45 @@ impl AppState {
                             tr(self.language, "status.nothing_selected"),
                         );
                     } else {
-                        let elevated_count = if self.profile.privilege == PrivilegeLevel::User {
-                            items
-                                .iter()
-                                .filter(|i| i.requires_elevation.is_some())
-                                .count()
-                        } else {
-                            0
-                        };
-                        let dehydrate_count = items
-                            .iter()
-                            .filter(|i| matches!(i.method, CleanMethod::CloudDehydrate))
-                            .count();
+                        let breakdown = broomie_core::classify_clean_batch_modes(
+                            &items,
+                            self.profile.privilege,
+                        );
+                        let elevated_count = breakdown.elevated_permanent_count;
+                        let dehydrate_count = breakdown.cloud_dehydrate_count;
+                        let trash_user_count = breakdown.trash_user_count;
+                        let mode = self.active_deletion_mode();
                         let total_bytes: u64 = items
                             .iter()
                             .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
                         let size_str = crate::components::widgets::format_bytes(total_bytes);
                         let all_dehydrate = dehydrate_count == items.len();
+                        let elev_trash_warn = if mode == DeletionMode::Trash && elevated_count > 0 {
+                            let elev_s = elevated_count.to_string();
+                            if trash_user_count > 0 {
+                                let trash_s = trash_user_count.to_string();
+                                Some(tr_fmt(
+                                    self.language,
+                                    "clean.confirm.elevated_trash_mixed_warning",
+                                    &[("elev_count", &elev_s), ("trash_count", &trash_s)],
+                                ))
+                            } else {
+                                Some(tr_fmt(
+                                    self.language,
+                                    "clean.confirm.elevated_trash_only_warning",
+                                    &[("elev_count", &elev_s)],
+                                ))
+                            }
+                        } else {
+                            None
+                        };
                         let title = if all_dehydrate {
                             tr(self.language, "cloud.dehydrate").to_string()
                         } else {
                             tr(self.language, "modal.confirm_title").to_string()
                         };
                         let message = if all_dehydrate {
-                            match self.cleaner_deletion_mode {
+                            match mode {
                                 DeletionMode::DryRun => tr_pick(
                                     self.language,
                                     &format!(
@@ -1874,31 +2043,38 @@ impl AppState {
                         } else if dehydrate_count > 0 {
                             let non_cloud_count = items.len() - dehydrate_count;
                             let elev_note = if elevated_count > 0 {
-                                tr_pick(
-                                    self.language,
-                                    &format!(
-                                        "\n({elevated_count} item(s) require admin elevation)"
-                                    ),
-                                    &format!("\n({elevated_count} mục cần quyền quản trị)"),
+                                format!(
+                                    "\n{}",
+                                    tr_fmt(
+                                        self.language,
+                                        "clean.confirm.elevated_require_admin_note",
+                                        &[("count", &elevated_count.to_string())],
+                                    )
                                 )
-                                .to_string()
                             } else {
                                 String::new()
                             };
+                            let warn_suffix = elev_trash_warn
+                                .as_deref()
+                                .map(|w| format!("\n\n{w}"))
+                                .unwrap_or_default();
                             let danger_warn = tr(self.language, "delete_mode.danger_warning");
                             let shred_warn = self.format_shred_warning_block();
                             let count = items.len();
-                            match self.cleaner_deletion_mode {
-                                DeletionMode::Trash => tr_pick(
-                                    self.language,
-                                    &format!(
-                                        "Process {count} selected item(s) ({size_str}): {non_cloud_count} to Trash, {dehydrate_count} Cloud Dehydrate?{elev_note}"
-                                    ),
-                                    &format!(
-                                        "Xử lý {count} mục đã chọn ({size_str}): {non_cloud_count} vào Thùng rác, {dehydrate_count} giải phóng đám mây?{elev_note}"
-                                    ),
-                                )
-                                .to_string(),
+                            match mode {
+                                DeletionMode::Trash => {
+                                    let base = tr_pick(
+                                        self.language,
+                                        &format!(
+                                            "Process {count} selected item(s) ({size_str}): {trash_user_count} to Trash, {dehydrate_count} Cloud Dehydrate?{elev_note}"
+                                        ),
+                                        &format!(
+                                            "Xử lý {count} mục đã chọn ({size_str}): {trash_user_count} vào Thùng rác, {dehydrate_count} giải phóng đám mây?{elev_note}"
+                                        ),
+                                    )
+                                    .to_string();
+                                    format!("{base}{warn_suffix}")
+                                }
                                 DeletionMode::Permanent => tr_pick(
                                     self.language,
                                     &format!(
@@ -1930,6 +2106,34 @@ impl AppState {
                                 )
                                 .to_string(),
                             }
+                        } else if let Some(warn) = elev_trash_warn {
+                            let count_s = items.len().to_string();
+                            let elev_s = elevated_count.to_string();
+                            let prompt = if trash_user_count > 0 {
+                                let trash_s = trash_user_count.to_string();
+                                tr_fmt(
+                                    self.language,
+                                    "clean.confirm.elevated_trash_mixed_prompt",
+                                    &[
+                                        ("count", &count_s),
+                                        ("size", &size_str),
+                                        ("trash_count", &trash_s),
+                                        ("elev_count", &elev_s),
+                                    ],
+                                )
+                            } else {
+                                tr_fmt(
+                                    self.language,
+                                    "clean.confirm.elevated_trash_only_prompt",
+                                    &[("count", &count_s), ("size", &size_str)],
+                                )
+                            };
+                            let elev_note = tr_fmt(
+                                self.language,
+                                "clean.confirm.elevated_require_admin_note",
+                                &[("count", &elev_s)],
+                            );
+                            format!("{prompt}\n{elev_note}\n\n{warn}")
                         } else {
                             self.format_deletion_confirm_message(
                                 "selected item(s)",
@@ -1951,10 +2155,16 @@ impl AppState {
             Action::OpenElevationModal => {
                 if let Some(item) = self.focused_clean_item().cloned() {
                     if let Some(plan) = item.requires_elevation.clone() {
+                        let mode = self.active_deletion_mode();
                         let password_supported = self.profile.supports_password_elevation()
                             && plan.sudo_stdin_command().is_some();
-                        self.elevation_modal =
-                            Some(ElevationModal::for_single(item, plan, password_supported));
+                        self.elevation_modal = Some(ElevationModal::for_single_with_mode(
+                            item,
+                            plan,
+                            mode,
+                            password_supported,
+                            mode == DeletionMode::Trash,
+                        ));
                     } else {
                         self.set_banner(
                             StatusLevel::Info,
@@ -2075,6 +2285,8 @@ impl AppState {
                                 modal.error_message = None;
                                 let items = modal.items.clone();
                                 let mode = modal.mode;
+                                let allow_permanent_for_elevated =
+                                    modal.allow_permanent_for_elevated;
                                 let label = tr(self.language, "status.cleaning").to_string();
                                 self.start_busy(BusyOp::Clean, Some(label));
                                 let cmd = CoreCommand::CleanItemsElevated {
@@ -2082,6 +2294,7 @@ impl AppState {
                                     mode,
                                     allow_active: false,
                                     credential: ElevationCredential::NativePrompt,
+                                    allow_permanent_for_elevated,
                                 };
                                 if requires_tty {
                                     effects.push(TuiEffect::RunElevatedCore(cmd));
@@ -2300,11 +2513,13 @@ impl AppState {
             }
             Action::TakeSnapshot => {
                 self.start_busy(BusyOp::Snapshot, None);
-                self.start_busy(BusyOp::JunkReport, None);
                 effects.push(TuiEffect::DispatchCore(CoreCommand::TakeJunkSnapshot));
-                effects.push(TuiEffect::DispatchCore(CoreCommand::GenerateJunkReport {
-                    since_hours: 168,
-                }));
+                if !self.is_scan_active(BusyOp::JunkReport, Some("scan.junk_radar")) {
+                    self.start_busy(BusyOp::JunkReport, None);
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::GenerateJunkReport {
+                        since_hours: 168,
+                    }));
+                }
             }
             Action::InstallRadarTimer => {
                 self.start_busy(BusyOp::RadarTimer, None);
@@ -2433,18 +2648,63 @@ impl AppState {
                 self.large_threshold_idx =
                     (self.large_threshold_idx + 1) % LARGE_FILE_THRESHOLDS_MB.len();
                 self.disk_selected = 0;
-                let root = self.paths.home.clone();
-                self.pending_large_files_root = Some(root.clone());
-                let scan_label = tr(self.language, "status.scanning").to_string();
-                self.start_busy(BusyOp::DiskLargeOld, Some(scan_label));
-                effects.push(TuiEffect::DispatchCore(CoreCommand::FindLargeOld {
-                    root,
-                    filter: LargeOldFilter {
-                        min_size_bytes: self.large_threshold_bytes(),
-                        min_age_days: None,
-                        top: 50,
-                    },
-                }));
+                if self.is_scan_active(BusyOp::DiskLargeOld, Some("scan.large_old")) {
+                    let lbl = BusyOp::DiskLargeOld.display_title(self.language);
+                    self.set_banner_only(
+                        StatusLevel::Info,
+                        tr_fmt(self.language, "tasks.already_running", &[("label", &lbl)]),
+                    );
+                } else {
+                    let root = self.disk_root.clone();
+                    self.pending_large_files_root = Some(root.clone());
+                    let scan_label = tr(self.language, "status.scanning").to_string();
+                    self.start_busy(BusyOp::DiskLargeOld, Some(scan_label));
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::FindLargeOld {
+                        root,
+                        filter: LargeOldFilter {
+                            min_size_bytes: self.large_threshold_bytes(),
+                            min_age_days: self.large_age_filter.min_days(),
+                            top: 500,
+                            include_cloud_placeholders: self.large_include_cloud_placeholders,
+                        },
+                    }));
+                }
+            }
+            Action::ToggleLargeIncludeCloud => {
+                self.large_include_cloud_placeholders = !self.large_include_cloud_placeholders;
+                self.disk_selected = 0;
+                if self.is_scan_active(BusyOp::DiskLargeOld, Some("scan.large_old")) {
+                    let lbl = BusyOp::DiskLargeOld.display_title(self.language);
+                    self.set_banner_only(
+                        StatusLevel::Info,
+                        tr_fmt(self.language, "tasks.already_running", &[("label", &lbl)]),
+                    );
+                } else {
+                    let root = self.disk_root.clone();
+                    self.pending_large_files_root = Some(root.clone());
+                    let scan_label = tr(self.language, "status.scanning").to_string();
+                    self.start_busy(BusyOp::DiskLargeOld, Some(scan_label));
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::FindLargeOld {
+                        root,
+                        filter: LargeOldFilter {
+                            min_size_bytes: self.large_threshold_bytes(),
+                            min_age_days: self.large_age_filter.min_days(),
+                            top: 500,
+                            include_cloud_placeholders: self.large_include_cloud_placeholders,
+                        },
+                    }));
+                }
+            }
+            Action::CycleLargeCategoryFilter => {
+                self.large_category_filter =
+                    LargeFileCategory::next_opt(self.large_category_filter);
+                self.disk_selected = 0;
+                self.mark_dirty_and_clamp_selections();
+            }
+            Action::CycleLargeSort => {
+                self.large_sort_by = self.large_sort_by.next();
+                self.disk_selected = 0;
+                self.mark_dirty_and_clamp_selections();
             }
             Action::ToggleDiskBarMode => {
                 if self.active_tab == TabId::Disk && self.disk_subview == DiskSubView::Tree {
@@ -2458,37 +2718,46 @@ impl AppState {
             }
             Action::ToggleDiskSizeBasis => {
                 if self.active_tab == TabId::Disk && self.disk_subview == DiskSubView::Tree {
-                    self.disk_size_basis = match self.disk_size_basis {
-                        DiskSizeBasis::Allocated => DiskSizeBasis::Apparent,
-                        DiskSizeBasis::Apparent => DiskSizeBasis::Allocated,
-                    };
-                    let key = match self.disk_size_basis {
-                        DiskSizeBasis::Allocated => "space_lens.basis_allocated",
-                        DiskSizeBasis::Apparent => "space_lens.basis_apparent",
-                    };
-                    self.set_banner(StatusLevel::Info, tr(self.language, key));
-                    self.disk_selected = 0;
-                    self.mark_dirty_and_clamp_selections();
+                    if !self.is_power_mode() {
+                        self.set_banner(StatusLevel::Info, tr(self.language, "ui_mode.power_desc"));
+                    } else {
+                        self.disk_size_basis = match self.disk_size_basis {
+                            DiskSizeBasis::Allocated => DiskSizeBasis::Apparent,
+                            DiskSizeBasis::Apparent => DiskSizeBasis::Allocated,
+                        };
+                        let key = match self.disk_size_basis {
+                            DiskSizeBasis::Allocated => "space_lens.basis_allocated",
+                            DiskSizeBasis::Apparent => "space_lens.basis_apparent",
+                        };
+                        self.set_banner(StatusLevel::Info, tr(self.language, key));
+                        self.disk_selected = 0;
+                        self.mark_dirty_and_clamp_selections();
+                    }
                 }
             }
             Action::CycleSpaceLensViewMode => {
                 if self.active_tab == TabId::Disk && self.disk_subview == DiskSubView::Tree {
-                    self.disk_view_mode = match self.disk_view_mode {
-                        SpaceLensViewMode::Tree => SpaceLensViewMode::MillerColumns,
-                        SpaceLensViewMode::MillerColumns => SpaceLensViewMode::FlatFiles,
-                        SpaceLensViewMode::FlatFiles => SpaceLensViewMode::Tree,
-                    };
-                    if self.disk_view_mode != SpaceLensViewMode::Tree {
-                        self.disk_bar_mode = false;
+                    if !self.is_power_mode() {
+                        self.disk_view_mode = SpaceLensViewMode::Tree;
+                        self.set_banner(StatusLevel::Info, tr(self.language, "ui_mode.power_desc"));
+                    } else {
+                        self.disk_view_mode = match self.disk_view_mode {
+                            SpaceLensViewMode::Tree => SpaceLensViewMode::MillerColumns,
+                            SpaceLensViewMode::MillerColumns => SpaceLensViewMode::FlatFiles,
+                            SpaceLensViewMode::FlatFiles => SpaceLensViewMode::Tree,
+                        };
+                        if self.disk_view_mode != SpaceLensViewMode::Tree {
+                            self.disk_bar_mode = false;
+                        }
+                        let key = match self.disk_view_mode {
+                            SpaceLensViewMode::Tree => "space_lens.view_tree",
+                            SpaceLensViewMode::MillerColumns => "space_lens.view_miller",
+                            SpaceLensViewMode::FlatFiles => "space_lens.view_flat",
+                        };
+                        self.set_banner(StatusLevel::Info, tr(self.language, key));
+                        self.disk_selected = 0;
+                        self.mark_dirty_and_clamp_selections();
                     }
-                    let key = match self.disk_view_mode {
-                        SpaceLensViewMode::Tree => "space_lens.view_tree",
-                        SpaceLensViewMode::MillerColumns => "space_lens.view_miller",
-                        SpaceLensViewMode::FlatFiles => "space_lens.view_flat",
-                    };
-                    self.set_banner(StatusLevel::Info, tr(self.language, key));
-                    self.disk_selected = 0;
-                    self.mark_dirty_and_clamp_selections();
                 }
             }
             Action::ToggleMediaDupeMode => {
@@ -2498,7 +2767,13 @@ impl AppState {
                     self.media_dupe_mode = !self.media_dupe_mode;
                     self.media_cursor = 0;
                     self.media_page = 0;
-                    if self.media_dupe_mode && self.media_duplicates.is_none() {
+                    if self.media_dupe_mode
+                        && self.media_duplicates.is_none()
+                        && !self.is_scan_active(
+                            BusyOp::DiskMediaDuplicates,
+                            Some("scan.media_duplicates"),
+                        )
+                    {
                         let scan_label = tr(self.language, "status.scanning").to_string();
                         self.start_busy(BusyOp::DiskMediaDuplicates, Some(scan_label));
                         effects.push(TuiEffect::DispatchCore(CoreCommand::FindMediaDuplicates {
@@ -2668,22 +2943,19 @@ impl AppState {
             }
             Action::RecoveryToggleTreeView => {
                 self.recovery_view_tree_mode = !self.recovery_view_tree_mode;
+                self.mark_dirty_and_clamp_selections();
             }
             Action::RecoveryPreview => {
-                if let Some(session_id) = self.recovery_scan_session_id.clone() {
-                    let filtered = self.filtered_recovery_candidates();
-                    if let Some(cand) = filtered.get(clamp_index(
-                        self.recovery_candidate_selected,
-                        filtered.len(),
-                    )) {
-                        effects.push(TuiEffect::DispatchCore(
-                            CoreCommand::PreviewRecoveryCandidate {
-                                session_id,
-                                candidate_id: cand.id,
-                                unlocked_session_id: self.unlocked_volume_session_id.clone(),
-                            },
-                        ));
-                    }
+                if let Some(session_id) = self.recovery_scan_session_id.clone()
+                    && let Some(cand) = self.selected_deep_scan_candidate()
+                {
+                    effects.push(TuiEffect::DispatchCore(
+                        CoreCommand::PreviewRecoveryCandidate {
+                            session_id,
+                            candidate_id: cand.id,
+                            unlocked_session_id: self.unlocked_volume_session_id.clone(),
+                        },
+                    ));
                 }
             }
             Action::RecoveryCreateImage => {
@@ -2718,7 +2990,9 @@ impl AppState {
                             dest_img_path,
                         },
                     });
-                } else {
+                } else if self
+                    .guard_scan_not_active(BusyOp::RecoveryDrives, Some("scan.recovery_drives"))
+                {
                     self.start_busy(BusyOp::RecoveryDrives, None);
                     effects.push(TuiEffect::DispatchCore(CoreCommand::ListRecoveryDrives));
                 }
@@ -2780,7 +3054,9 @@ impl AppState {
                             ),
                             action: ConfirmAction::RecoveryOverrideFailingDrive { source_path },
                         });
-                    } else {
+                    } else if self
+                        .guard_scan_not_active(BusyOp::RecoveryDrives, Some("scan.recovery_drives"))
+                    {
                         self.start_busy(BusyOp::RecoveryDrives, None);
                         effects.push(TuiEffect::DispatchCore(CoreCommand::ListRecoveryDrives));
                     }
@@ -2891,13 +3167,18 @@ impl AppState {
             }
             Action::AppFactoryReset => {
                 if let Some(app) = self.selected_installed_app().cloned() {
-                    self.start_busy(
+                    if self.guard_scan_not_active(
                         BusyOp::AppFactoryReset,
-                        Some(tr(self.language, "status.scanning").to_string()),
-                    );
-                    effects.push(TuiEffect::DispatchCore(CoreCommand::ScanAppFactoryReset {
-                        app: Box::new(app),
-                    }));
+                        Some("scan.app_factory_reset"),
+                    ) {
+                        self.start_busy(
+                            BusyOp::AppFactoryReset,
+                            Some(tr(self.language, "status.scanning").to_string()),
+                        );
+                        effects.push(TuiEffect::DispatchCore(CoreCommand::ScanAppFactoryReset {
+                            app: Box::new(app),
+                        }));
+                    }
                 } else {
                     self.set_banner(StatusLevel::Info, tr(self.language, "tools.apps_empty"));
                 }
@@ -2909,13 +3190,18 @@ impl AppState {
                         matched.first().map(|r| r.path.clone())
                     });
                     if let Some(target) = target {
-                        self.start_busy(
+                        if self.guard_scan_not_active(
                             BusyOp::ForcedUninstall,
-                            Some(tr(self.language, "status.scanning").to_string()),
-                        );
-                        effects.push(TuiEffect::DispatchCore(CoreCommand::ScanForcedUninstall {
-                            target,
-                        }));
+                            Some("scan.forced_uninstall"),
+                        ) {
+                            self.start_busy(
+                                BusyOp::ForcedUninstall,
+                                Some(tr(self.language, "status.scanning").to_string()),
+                            );
+                            effects.push(TuiEffect::DispatchCore(
+                                CoreCommand::ScanForcedUninstall { target },
+                            ));
+                        }
                     } else {
                         self.set_banner(
                             StatusLevel::Info,
@@ -2930,79 +3216,89 @@ impl AppState {
                 effects.extend(self.request_clean_sentinel_leftovers());
             }
             Action::GenerateCleanupPlan => {
-                let profile = if self.active_tab == TabId::DevCaches {
-                    ScanProfile::Dev
-                } else {
-                    ScanProfile::Deep
-                };
-                let deletion_mode = if matches!(self.active_tab, TabId::Cleaner | TabId::DevCaches)
-                {
-                    self.active_deletion_mode()
-                } else {
-                    DeletionMode::Trash
-                };
-                self.start_busy(
-                    BusyOp::CleanupPlan,
-                    Some(tr(self.language, "plan.title").to_string()),
-                );
-                effects.push(TuiEffect::DispatchCore(CoreCommand::GenerateCleanupPlan {
-                    profile,
-                    deletion_mode,
-                    filter: None,
-                }));
+                if self.guard_scan_not_active(BusyOp::CleanupPlan, None) {
+                    let profile = if self.active_tab == TabId::DevCaches {
+                        ScanProfile::Dev
+                    } else {
+                        ScanProfile::Deep
+                    };
+                    let deletion_mode =
+                        if matches!(self.active_tab, TabId::Cleaner | TabId::DevCaches) {
+                            self.active_deletion_mode()
+                        } else {
+                            DeletionMode::Trash
+                        };
+                    self.start_busy(
+                        BusyOp::CleanupPlan,
+                        Some(tr(self.language, "plan.title").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::GenerateCleanupPlan {
+                        profile,
+                        deletion_mode,
+                        filter: None,
+                    }));
+                }
             }
             Action::ToggleShredMode => {
-                let fallback = if self.active_tab == TabId::DevCaches
-                    && self.dev_subview != DevSubView::GitHygiene
-                {
-                    DeletionMode::Permanent
+                if !self.is_power_mode() {
+                    self.set_banner(StatusLevel::Info, tr(self.language, "ui_mode.power_desc"));
                 } else {
-                    DeletionMode::Trash
-                };
-                let target_mode = self.active_deletion_mode_mut();
-                *target_mode = match *target_mode {
-                    DeletionMode::Shred => fallback,
-                    _ => DeletionMode::Shred,
-                };
-                let active_mode = self.active_deletion_mode();
-                if active_mode == DeletionMode::Shred {
-                    self.set_banner(
-                        StatusLevel::Warning,
-                        tr(self.language, "privacy.nist_ssd_note"),
-                    );
-                    effects.push(TuiEffect::DispatchCore(
-                        CoreCommand::ProbeVolumeSanitization {
-                            path: self.paths.home.clone(),
-                        },
-                    ));
-                } else {
-                    let lbl = self.deletion_mode_label(active_mode);
-                    let msg = tr_pick(
-                        self.language,
-                        &format!("Deletion Mode: {lbl}"),
-                        &format!("Chế độ xóa: {lbl}"),
-                    )
-                    .to_string();
-                    self.set_banner(StatusLevel::Info, msg);
+                    let fallback = if self.active_tab == TabId::DevCaches
+                        && self.dev_subview != DevSubView::GitHygiene
+                    {
+                        DeletionMode::Permanent
+                    } else {
+                        DeletionMode::Trash
+                    };
+                    let target_mode = self.active_deletion_mode_mut();
+                    *target_mode = match *target_mode {
+                        DeletionMode::Shred => fallback,
+                        _ => DeletionMode::Shred,
+                    };
+                    let active_mode = self.active_deletion_mode();
+                    if active_mode == DeletionMode::Shred {
+                        self.set_banner(
+                            StatusLevel::Warning,
+                            tr(self.language, "privacy.nist_ssd_note"),
+                        );
+                        effects.push(TuiEffect::DispatchCore(
+                            CoreCommand::ProbeVolumeSanitization {
+                                path: self.paths.home.clone(),
+                            },
+                        ));
+                    } else {
+                        let lbl = self.deletion_mode_label(active_mode);
+                        let msg = tr_pick(
+                            self.language,
+                            &format!("Deletion Mode: {lbl}"),
+                            &format!("Chế độ xóa: {lbl}"),
+                        )
+                        .to_string();
+                        self.set_banner(StatusLevel::Info, msg);
+                    }
                 }
             }
             Action::ScanOsTraces => {
                 self.active_tab = TabId::Cleaner;
                 self.cleaner_subview = CleanerSubView::OsTraces;
-                self.start_busy(
-                    BusyOp::OsTraces,
-                    Some(tr(self.language, "status.scanning").to_string()),
-                );
-                effects.push(TuiEffect::DispatchCore(CoreCommand::ScanOsTraces));
+                if self.guard_scan_not_active(BusyOp::OsTraces, Some("scan.os_traces")) {
+                    self.start_busy(
+                        BusyOp::OsTraces,
+                        Some(tr(self.language, "status.scanning").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::ScanOsTraces));
+                }
             }
             Action::ScanAiModels => {
                 self.active_tab = TabId::DevCaches;
                 self.dev_subview = DevSubView::AiModels;
-                self.start_busy(
-                    BusyOp::AiModels,
-                    Some(tr(self.language, "status.scanning").to_string()),
-                );
-                effects.push(TuiEffect::DispatchCore(CoreCommand::ScanAiModels));
+                if self.guard_scan_not_active(BusyOp::AiModels, Some("scan.ai_models")) {
+                    self.start_busy(
+                        BusyOp::AiModels,
+                        Some(tr(self.language, "status.scanning").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::ScanAiModels));
+                }
             }
             Action::DedupeAiModelsReflink => {
                 effects.extend(self.request_dedupe_ai_models_reflink());
@@ -3010,54 +3306,64 @@ impl AppState {
             Action::ScanAgentStorage => {
                 self.active_tab = TabId::DevCaches;
                 self.dev_subview = DevSubView::AgentStorage;
-                self.start_busy(
-                    BusyOp::AgentStorage,
-                    Some(tr(self.language, "status.scanning").to_string()),
-                );
-                effects.push(TuiEffect::DispatchCore(CoreCommand::ScanAgentStorage));
+                if self.guard_scan_not_active(BusyOp::AgentStorage, Some("scan.agent_storage")) {
+                    self.start_busy(
+                        BusyOp::AgentStorage,
+                        Some(tr(self.language, "status.scanning").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::ScanAgentStorage));
+                }
             }
             Action::ScanGitHygiene => {
                 self.active_tab = TabId::DevCaches;
                 self.dev_subview = DevSubView::GitHygiene;
-                self.start_busy(
-                    BusyOp::GitHygiene,
-                    Some(tr(self.language, "status.scanning").to_string()),
-                );
-                effects.push(TuiEffect::DispatchCore(CoreCommand::ScanGitHygiene {
-                    roots: vec![self.paths.home.clone()],
-                }));
+                if self.guard_scan_not_active(BusyOp::GitHygiene, Some("scan.git_hygiene")) {
+                    self.start_busy(
+                        BusyOp::GitHygiene,
+                        Some(tr(self.language, "status.scanning").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::ScanGitHygiene {
+                        roots: vec![self.paths.home.clone()],
+                    }));
+                }
             }
             Action::ScanDevInfra => {
                 self.active_tab = TabId::DevCaches;
                 self.dev_subview = DevSubView::DevInfra;
-                self.start_busy(
-                    BusyOp::DevInfra,
-                    Some(tr(self.language, "status.scanning").to_string()),
-                );
-                effects.push(TuiEffect::DispatchCore(CoreCommand::ScanDevInfra));
+                if self.guard_scan_not_active(BusyOp::DevInfra, Some("scan.dev_infra")) {
+                    self.start_busy(
+                        BusyOp::DevInfra,
+                        Some(tr(self.language, "status.scanning").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::ScanDevInfra));
+                }
             }
             Action::AuditPersistence => {
                 self.active_tab = TabId::SystemSettings;
                 self.tools_subview = ToolsSubView::Persistence;
                 self.last_system_subview = ToolsSubView::Persistence;
-                self.start_busy(
-                    BusyOp::PersistenceAudit,
-                    Some(tr(self.language, "status.scanning").to_string()),
-                );
-                effects.push(TuiEffect::DispatchCore(CoreCommand::AuditPersistence {
-                    hide_verified_os: self.persistence_hide_verified_os,
-                }));
+                if self.guard_scan_not_active(BusyOp::PersistenceAudit, Some("scan.persistence")) {
+                    self.start_busy(
+                        BusyOp::PersistenceAudit,
+                        Some(tr(self.language, "status.scanning").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::AuditPersistence {
+                        hide_verified_os: self.persistence_hide_verified_os,
+                    }));
+                }
             }
             Action::TogglePersistenceHideVerifiedOs => {
                 self.persistence_hide_verified_os = !self.persistence_hide_verified_os;
                 self.persistence_selected = 0;
-                self.start_busy(
-                    BusyOp::PersistenceAudit,
-                    Some(tr(self.language, "status.scanning").to_string()),
-                );
-                effects.push(TuiEffect::DispatchCore(CoreCommand::AuditPersistence {
-                    hide_verified_os: self.persistence_hide_verified_os,
-                }));
+                if self.guard_scan_not_active(BusyOp::PersistenceAudit, Some("scan.persistence")) {
+                    self.start_busy(
+                        BusyOp::PersistenceAudit,
+                        Some(tr(self.language, "status.scanning").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::AuditPersistence {
+                        hide_verified_os: self.persistence_hide_verified_os,
+                    }));
+                }
             }
             Action::LookupVirusTotalHash => {
                 effects.extend(self.request_virustotal_lookup());
@@ -3066,13 +3372,15 @@ impl AppState {
                 self.active_tab = TabId::SystemSettings;
                 self.tools_subview = ToolsSubView::Secrets;
                 self.last_system_subview = ToolsSubView::Secrets;
-                self.start_busy(
-                    BusyOp::SecretHygiene,
-                    Some(tr(self.language, "status.scanning").to_string()),
-                );
-                effects.push(TuiEffect::DispatchCore(CoreCommand::AuditSecretHygiene {
-                    max_files: 500,
-                }));
+                if self.guard_scan_not_active(BusyOp::SecretHygiene, Some("scan.secret_hygiene")) {
+                    self.start_busy(
+                        BusyOp::SecretHygiene,
+                        Some(tr(self.language, "status.scanning").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::AuditSecretHygiene {
+                        max_files: 500,
+                    }));
+                }
             }
             Action::FixSshKeyPermissions => {
                 self.request_fix_ssh_key_permissions();
@@ -3081,13 +3389,18 @@ impl AppState {
                 self.active_tab = TabId::SystemSettings;
                 self.tools_subview = ToolsSubView::Privacy;
                 self.last_system_subview = ToolsSubView::Privacy;
-                self.start_busy(
+                if self.guard_scan_not_active(
                     BusyOp::PrivacyPermissions,
-                    Some(tr(self.language, "status.scanning").to_string()),
-                );
-                effects.push(TuiEffect::DispatchCore(
-                    CoreCommand::AuditPrivacyPermissions,
-                ));
+                    Some("scan.privacy_permissions"),
+                ) {
+                    self.start_busy(
+                        BusyOp::PrivacyPermissions,
+                        Some(tr(self.language, "status.scanning").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(
+                        CoreCommand::AuditPrivacyPermissions,
+                    ));
+                }
             }
             Action::InspectFileMetadata => {
                 let target_path = if matches!(self.active_tab, TabId::Disk | TabId::Dupes)
@@ -3101,13 +3414,15 @@ impl AppState {
                     self.last_metadata_report.as_ref().map(|r| r.path.clone())
                 };
                 if let Some(path) = target_path {
-                    self.start_busy(
-                        BusyOp::FileMetadataInspect,
-                        Some(tr(self.language, "status.scanning").to_string()),
-                    );
-                    effects.push(TuiEffect::DispatchCore(CoreCommand::InspectFileMetadata {
-                        path,
-                    }));
+                    if self.guard_scan_not_active(BusyOp::FileMetadataInspect, None) {
+                        self.start_busy(
+                            BusyOp::FileMetadataInspect,
+                            Some(tr(self.language, "status.scanning").to_string()),
+                        );
+                        effects.push(TuiEffect::DispatchCore(CoreCommand::InspectFileMetadata {
+                            path,
+                        }));
+                    }
                 } else {
                     let msg = tr_pick(
                         self.language,
@@ -3165,13 +3480,15 @@ impl AppState {
                 self.tools_subview = ToolsSubView::Apps;
                 self.last_apps_subview = ToolsSubView::Apps;
                 self.focus_pane = FocusPane::Inspector;
-                self.start_busy(
-                    BusyOp::InstallTraces,
-                    Some(tr(self.language, "install_trace.title").to_string()),
-                );
-                effects.push(TuiEffect::DispatchCore(CoreCommand::ListInstallTraces {
-                    limit: 50,
-                }));
+                if self.guard_scan_not_active(BusyOp::InstallTraces, None) {
+                    self.start_busy(
+                        BusyOp::InstallTraces,
+                        Some(tr(self.language, "install_trace.title").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::ListInstallTraces {
+                        limit: 50,
+                    }));
+                }
             }
             Action::OpenRecoveryVault => {
                 self.active_tab = TabId::Recovery;
@@ -3194,47 +3511,61 @@ impl AppState {
             Action::RefreshSpaceAnalytics => {
                 self.active_tab = TabId::Dashboard;
                 self.focus_pane = FocusPane::Master;
-                self.start_busy(
-                    BusyOp::SpaceReclaimedAnalytics,
-                    Some(tr(self.language, "analytics.title").to_string()),
-                );
-                effects.push(TuiEffect::DispatchCore(
-                    CoreCommand::GetSpaceReclaimedAnalytics { days: 30 },
-                ));
+                if self.guard_scan_not_active(BusyOp::SpaceReclaimedAnalytics, None) {
+                    self.start_busy(
+                        BusyOp::SpaceReclaimedAnalytics,
+                        Some(tr(self.language, "analytics.title").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(
+                        CoreCommand::GetSpaceReclaimedAnalytics { days: 30 },
+                    ));
+                }
             }
             Action::EvaluateSmartCareContext => {
                 self.active_tab = TabId::Dashboard;
                 self.focus_pane = FocusPane::Master;
-                self.start_busy(BusyOp::SmartCareContext, None);
-                effects.push(TuiEffect::DispatchCore(
-                    CoreCommand::EvaluateSmartCareContext {
-                        policy_override: None,
-                    },
-                ));
+                if self.guard_scan_not_active(BusyOp::SmartCareContext, None) {
+                    self.start_busy(BusyOp::SmartCareContext, None);
+                    effects.push(TuiEffect::DispatchCore(
+                        CoreCommand::EvaluateSmartCareContext {
+                            policy_override: None,
+                        },
+                    ));
+                }
             }
             Action::InspectPackageDiskOwnership => {
                 self.switch_to_tab(TabId::Disk);
-                let root = self
-                    .current_disk_node()
-                    .map(|n| n.path.clone())
-                    .unwrap_or_else(|| self.paths.home.clone());
-                self.start_busy(
-                    BusyOp::PackageOwnership,
-                    Some(tr(self.language, "pkg_lens.title").to_string()),
-                );
-                effects.push(TuiEffect::DispatchCore(
-                    CoreCommand::InspectPackageDiskOwnership {
-                        root,
-                        max_files: 5000,
-                    },
-                ));
+                if self.guard_scan_not_active(BusyOp::PackageOwnership, Some("scan.pkg_ownership"))
+                {
+                    let root = self
+                        .current_disk_node()
+                        .map(|n| n.path.clone())
+                        .unwrap_or_else(|| self.paths.home.clone());
+                    self.start_busy(
+                        BusyOp::PackageOwnership,
+                        Some(tr(self.language, "pkg_lens.title").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(
+                        CoreCommand::InspectPackageDiskOwnership {
+                            root,
+                            max_files: 5000,
+                        },
+                    ));
+                }
             }
             Action::CycleDeletionMode => {
+                let allow_shred = self.is_power_mode();
                 let target_mode = self.active_deletion_mode_mut();
                 *target_mode = match *target_mode {
                     DeletionMode::DryRun => DeletionMode::Trash,
                     DeletionMode::Trash => DeletionMode::Permanent,
-                    DeletionMode::Permanent => DeletionMode::Shred,
+                    DeletionMode::Permanent => {
+                        if allow_shred {
+                            DeletionMode::Shred
+                        } else {
+                            DeletionMode::DryRun
+                        }
+                    }
                     DeletionMode::Shred => DeletionMode::DryRun,
                 };
                 let active_mode = self.active_deletion_mode();
@@ -3695,36 +4026,42 @@ impl AppState {
                 self.mark_dirty_and_clamp_selections();
             }
             Action::ScanAgentUsage => {
-                self.start_busy(
-                    BusyOp::AgentUsage,
-                    Some(tr(self.language, "agent_usage.scan_btn").to_string()),
-                );
-                effects.push(TuiEffect::DispatchCore(CoreCommand::ScanAgentUsage {
-                    persist_offsets: true,
-                }));
+                if self.guard_scan_not_active(BusyOp::AgentUsage, Some("scan.agent_usage")) {
+                    self.start_busy(
+                        BusyOp::AgentUsage,
+                        Some(tr(self.language, "agent_usage.scan_btn").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::ScanAgentUsage {
+                        persist_offsets: true,
+                    }));
+                }
             }
             Action::AuditMcpSecurity => {
-                let roots = vec![self.disk_root.clone()];
-                self.start_busy(
-                    BusyOp::McpSecurity,
-                    Some(tr(self.language, "mcp_sec.audit_btn").to_string()),
-                );
-                effects.push(TuiEffect::DispatchCore(CoreCommand::AuditMcpSecurity {
-                    probe_live_schemas: self.mcp_probe_live_schemas,
-                    project_roots: roots,
-                }));
+                if self.guard_scan_not_active(BusyOp::McpSecurity, Some("scan.mcp_security")) {
+                    let roots = vec![self.disk_root.clone()];
+                    self.start_busy(
+                        BusyOp::McpSecurity,
+                        Some(tr(self.language, "mcp_sec.audit_btn").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::AuditMcpSecurity {
+                        probe_live_schemas: self.mcp_probe_live_schemas,
+                        project_roots: roots,
+                    }));
+                }
             }
             Action::ToggleMcpProbeLive => {
                 self.mcp_probe_live_schemas = !self.mcp_probe_live_schemas;
-                let roots = vec![self.disk_root.clone()];
-                self.start_busy(
-                    BusyOp::McpSecurity,
-                    Some(tr(self.language, "mcp_sec.audit_btn").to_string()),
-                );
-                effects.push(TuiEffect::DispatchCore(CoreCommand::AuditMcpSecurity {
-                    probe_live_schemas: self.mcp_probe_live_schemas,
-                    project_roots: roots,
-                }));
+                if self.guard_scan_not_active(BusyOp::McpSecurity, Some("scan.mcp_security")) {
+                    let roots = vec![self.disk_root.clone()];
+                    self.start_busy(
+                        BusyOp::McpSecurity,
+                        Some(tr(self.language, "mcp_sec.audit_btn").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::AuditMcpSecurity {
+                        probe_live_schemas: self.mcp_probe_live_schemas,
+                        project_roots: roots,
+                    }));
+                }
             }
             Action::PinMcpBaseline => {
                 let server_id = self.selected_mcp_server_id();
@@ -3764,11 +4101,13 @@ impl AppState {
                 }
             }
             Action::SampleMcpFirewall => {
-                self.start_busy(
-                    BusyOp::McpFirewall,
-                    Some(tr(self.language, "firewall.sample_btn").to_string()),
-                );
-                effects.push(TuiEffect::DispatchCore(CoreCommand::SampleMcpFirewall));
+                if self.guard_scan_not_active(BusyOp::McpFirewall, Some("scan.mcp_firewall")) {
+                    self.start_busy(
+                        BusyOp::McpFirewall,
+                        Some(tr(self.language, "firewall.sample_btn").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::SampleMcpFirewall));
+                }
             }
             Action::IsolateMcpSubtree => {
                 if let Some(alert) = self.mcp_firewall.as_ref().and_then(|r| {
@@ -3965,25 +4304,31 @@ impl AppState {
                 ));
             }
             Action::BuildCausalForensics => {
-                self.start_busy(
-                    BusyOp::CausalForensics,
-                    Some(tr(self.language, "forensics.build_btn").to_string()),
-                );
-                effects.push(TuiEffect::DispatchCore(
-                    CoreCommand::BuildCausalForensicsGraph {
-                        since_hours: self.causal_window_hours,
-                    },
-                ));
+                if self
+                    .guard_scan_not_active(BusyOp::CausalForensics, Some("scan.causal_forensics"))
+                {
+                    self.start_busy(
+                        BusyOp::CausalForensics,
+                        Some(tr(self.language, "forensics.build_btn").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(
+                        CoreCommand::BuildCausalForensicsGraph {
+                            since_hours: self.causal_window_hours,
+                        },
+                    ));
+                }
             }
             Action::RemediateCausalSpike => {
                 effects.extend(self.request_remediate_selected_causal_spike());
             }
             Action::RefreshHelperStatus => {
-                self.start_busy(
-                    BusyOp::HelperStatus,
-                    Some(tr(self.language, "helper.refresh_btn").to_string()),
-                );
-                effects.push(TuiEffect::DispatchCore(CoreCommand::GetHelperStatus));
+                if self.guard_scan_not_active(BusyOp::HelperStatus, None) {
+                    self.start_busy(
+                        BusyOp::HelperStatus,
+                        Some(tr(self.language, "helper.refresh_btn").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::GetHelperStatus));
+                }
             }
             Action::InstallHelperService => {
                 self.confirm_modal = Some(ConfirmModal {
@@ -4254,9 +4599,12 @@ impl AppState {
                     effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(
                         self.config.clone(),
                     )));
-                    effects.push(TuiEffect::DispatchCore(CoreCommand::PlanUniversalUpgrade {
-                        policy_override: None,
-                    }));
+                    if !self.is_scan_active(BusyOp::UniversalUpgradePlan, Some("scan.upgrade_plan"))
+                    {
+                        effects.push(TuiEffect::DispatchCore(CoreCommand::PlanUniversalUpgrade {
+                            policy_override: None,
+                        }));
+                    }
                 }
             }
             Action::PromptDiffMachineBundles => {
@@ -4417,7 +4765,9 @@ impl AppState {
                             "Thu gọn Universal App chỉ hỗ trợ macOS Apple Silicon.",
                         ),
                     );
-                } else {
+                } else if self
+                    .guard_scan_not_active(BusyOp::UniversalApps, Some("scan.universal_apps"))
+                {
                     self.start_busy(BusyOp::UniversalApps, None);
                     effects.push(TuiEffect::DispatchCore(CoreCommand::ScanUniversalApps {
                         root: self.slim_root.clone(),
@@ -4501,7 +4851,26 @@ impl AppState {
                 ));
             }
             Action::CancelSelectedDaemonJob => {
-                if let Some(job) = self.daemon_background_jobs.get(clamp_index(
+                if self.show_logs_jobs_overlay && self.logs_jobs_tab == LogsJobsOverlayTab::Jobs {
+                    let total = self.overlay_jobs_count();
+                    if total == 0 {
+                        effects.push(TuiEffect::RefreshDaemonJobs);
+                    } else {
+                        let idx = clamp_index(self.daemon_job_selected, total);
+                        if idx < self.active_tasks.len() {
+                            if let Some(task) = self.active_tasks.get(idx)
+                                && task.cancellable
+                            {
+                                effects.push(TuiEffect::CancelActiveTask(task.kind));
+                            }
+                        } else if let Some(job) = self
+                            .daemon_background_jobs
+                            .get(idx.saturating_sub(self.active_tasks.len()))
+                        {
+                            effects.push(TuiEffect::CancelDaemonJob(job.job_id.clone()));
+                        }
+                    }
+                } else if let Some(job) = self.daemon_background_jobs.get(clamp_index(
                     self.daemon_job_selected,
                     self.daemon_background_jobs.len(),
                 )) {
@@ -4935,6 +5304,9 @@ impl AppState {
                         self.set_selection_index(offset.saturating_add(rel));
                     }
                     return effects;
+                }
+                if rect_contains(self.bottom_progress_area, col, row) {
+                    return self.apply_action(Action::OpenJobsOverlay);
                 }
                 if let Some((tab, _)) = self
                     .tab_bar_areas
@@ -5394,19 +5766,23 @@ impl AppState {
                     168 => 24 * 30,
                     _ => 24,
                 };
-                self.start_busy(BusyOp::NetworkTimeline, None);
-                effects.push(TuiEffect::DispatchCore(
-                    CoreCommand::SampleNetworkTimeline {
-                        since_hours: self.network_timeline_hours,
-                        bucket_secs: if self.network_timeline_hours <= 24 {
-                            300
-                        } else {
-                            3600
+                if self
+                    .guard_scan_not_active(BusyOp::NetworkTimeline, Some("scan.network_timeline"))
+                {
+                    self.start_busy(BusyOp::NetworkTimeline, None);
+                    effects.push(TuiEffect::DispatchCore(
+                        CoreCommand::SampleNetworkTimeline {
+                            since_hours: self.network_timeline_hours,
+                            bucket_secs: if self.network_timeline_hours <= 24 {
+                                300
+                            } else {
+                                3600
+                            },
+                            process_filter: None,
+                            country_filter: None,
                         },
-                        process_filter: None,
-                        country_filter: None,
-                    },
-                ));
+                    ));
+                }
             }
             Action::ToggleNetworkSilentMode => {
                 self.config.network_silent_mode = !self.config.network_silent_mode;
@@ -5450,20 +5826,28 @@ impl AppState {
                 ));
             }
             Action::SampleNetworkIntel => {
-                self.start_busy(BusyOp::NetworkTimeline, None);
-                effects.push(TuiEffect::DispatchCore(
-                    CoreCommand::SampleNetworkTimeline {
-                        since_hours: self.network_timeline_hours,
-                        bucket_secs: if self.network_timeline_hours <= 24 {
-                            300
-                        } else {
-                            3600
+                if self
+                    .guard_scan_not_active(BusyOp::NetworkTimeline, Some("scan.network_timeline"))
+                {
+                    self.start_busy(BusyOp::NetworkTimeline, None);
+                    effects.push(TuiEffect::DispatchCore(
+                        CoreCommand::SampleNetworkTimeline {
+                            since_hours: self.network_timeline_hours,
+                            bucket_secs: if self.network_timeline_hours <= 24 {
+                                300
+                            } else {
+                                3600
+                            },
+                            process_filter: None,
+                            country_filter: None,
                         },
-                        process_filter: None,
-                        country_filter: None,
-                    },
-                ));
-                effects.push(TuiEffect::DispatchCore(CoreCommand::SampleNetworkAnomalies));
+                    ));
+                    if !self
+                        .is_scan_active(BusyOp::NetworkAnomalies, Some("scan.network_anomalies"))
+                    {
+                        effects.push(TuiEffect::DispatchCore(CoreCommand::SampleNetworkAnomalies));
+                    }
+                }
             }
             Action::EvaluateTriggersNow => {
                 self.start_busy(BusyOp::TriggersEvaluate, None);
@@ -5496,8 +5880,10 @@ impl AppState {
             Action::OpenCleanerUndo => {
                 self.active_tab = TabId::Recovery;
                 self.recovery_subview = RecoverySubView::TrashUndo;
-                self.start_busy(BusyOp::RecoveryTrash, None);
-                effects.push(TuiEffect::DispatchCore(CoreCommand::ScanTrashAndAuditUndo));
+                if self.guard_scan_not_active(BusyOp::RecoveryTrash, Some("scan.recovery_trash")) {
+                    self.start_busy(BusyOp::RecoveryTrash, None);
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::ScanTrashAndAuditUndo));
+                }
             }
             Action::PromptEmitCleanupScript => {
                 let default_path = self
@@ -5532,10 +5918,12 @@ impl AppState {
                 ));
             }
             Action::ScanPupThreats => {
-                self.start_busy(BusyOp::PupScan, None);
-                effects.push(TuiEffect::DispatchCore(CoreCommand::ScanPupThreats {
-                    custom_roots: Vec::new(),
-                }));
+                if self.guard_scan_not_active(BusyOp::PupScan, Some("scan.pup_threats")) {
+                    self.start_busy(BusyOp::PupScan, None);
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::ScanPupThreats {
+                        custom_roots: Vec::new(),
+                    }));
+                }
             }
             Action::BatchQueueAddFocused => {
                 if let Some(app) = self.selected_installed_app().cloned() {
@@ -5589,11 +5977,13 @@ impl AppState {
                 self.last_batch_uninstall = None;
             }
             Action::PickWindowTarget => {
-                self.start_busy(
-                    BusyOp::PickWindowTarget,
-                    Some(tr(self.language, "uninstaller.hunter_btn").to_string()),
-                );
-                effects.push(TuiEffect::DispatchCore(CoreCommand::PickWindowTarget));
+                if self.guard_scan_not_active(BusyOp::PickWindowTarget, None) {
+                    self.start_busy(
+                        BusyOp::PickWindowTarget,
+                        Some(tr(self.language, "uninstaller.hunter_btn").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::PickWindowTarget));
+                }
             }
             Action::OpenQuarantineVault => {
                 self.active_tab = TabId::Recovery;
@@ -5617,19 +6007,27 @@ impl AppState {
                 self.request_purge_quarantined_file();
             }
             Action::ScanFilenameSanitize => {
-                self.start_busy(BusyOp::FilenameSanitize, None);
-                effects.push(TuiEffect::DispatchCore(CoreCommand::ScanFilenameSanitize {
-                    root: self.disk_root.clone(),
-                }));
+                if self
+                    .guard_scan_not_active(BusyOp::FilenameSanitize, Some("scan.filename_sanitize"))
+                {
+                    self.start_busy(BusyOp::FilenameSanitize, None);
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::ScanFilenameSanitize {
+                        root: self.disk_root.clone(),
+                    }));
+                }
             }
             Action::ScanCorruptedVideosAndElf => {
-                self.start_busy(BusyOp::MediaElfHygiene, None);
-                effects.push(TuiEffect::DispatchCore(
-                    CoreCommand::ScanCorruptedVideosAndElf {
-                        root: self.disk_root.clone(),
-                        min_elf_bytes: 5 * 1024 * 1024,
-                    },
-                ));
+                if self
+                    .guard_scan_not_active(BusyOp::MediaElfHygiene, Some("scan.media_elf_hygiene"))
+                {
+                    self.start_busy(BusyOp::MediaElfHygiene, None);
+                    effects.push(TuiEffect::DispatchCore(
+                        CoreCommand::ScanCorruptedVideosAndElf {
+                            root: self.disk_root.clone(),
+                            min_elf_bytes: 5 * 1024 * 1024,
+                        },
+                    ));
+                }
             }
             Action::RecoveryPromptUnlockVolume => {
                 let source_path = self.active_recovery_source_path().unwrap_or_default();
@@ -5934,21 +6332,24 @@ impl AppState {
                 }
             }
             Action::ProbeSmartStoryAndBenchmark => {
-                let device_id = self
-                    .predictive_smart_reports
-                    .first()
-                    .map(|r| r.device_id.clone());
-                self.start_busy(
-                    BusyOp::SmartStoryBenchmark,
-                    Some(tr(self.language, "smart_story.title").to_string()),
-                );
-                effects.push(TuiEffect::DispatchCore(
-                    CoreCommand::ProbeSmartStoryAndBenchmark {
-                        device_id,
-                        run_benchmark: false,
-                        benchmark_dir: None,
-                    },
-                ));
+                if self.guard_scan_not_active(BusyOp::SmartStoryBenchmark, Some("scan.smart_story"))
+                {
+                    let device_id = self
+                        .predictive_smart_reports
+                        .first()
+                        .map(|r| r.device_id.clone());
+                    self.start_busy(
+                        BusyOp::SmartStoryBenchmark,
+                        Some(tr(self.language, "smart_story.title").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(
+                        CoreCommand::ProbeSmartStoryAndBenchmark {
+                            device_id,
+                            run_benchmark: false,
+                            benchmark_dir: None,
+                        },
+                    ));
+                }
             }
             Action::PromptExportRmaBundle => {
                 let seed = self
@@ -5974,13 +6375,15 @@ impl AppState {
                 ));
             }
             Action::PreviewPrometheusMetrics => {
-                self.start_busy(
-                    BusyOp::PrometheusMetrics,
-                    Some(tr(self.language, "prometheus.title").to_string()),
-                );
-                effects.push(TuiEffect::DispatchCore(
-                    CoreCommand::RenderPrometheusMetrics,
-                ));
+                if self.guard_scan_not_active(BusyOp::PrometheusMetrics, None) {
+                    self.start_busy(
+                        BusyOp::PrometheusMetrics,
+                        Some(tr(self.language, "prometheus.title").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(
+                        CoreCommand::RenderPrometheusMetrics,
+                    ));
+                }
             }
             Action::PromptRemoteUpgrade => {
                 self.prompt_modal = Some(PromptModal::new(
@@ -6021,6 +6424,412 @@ impl AppState {
                     "",
                     false,
                     PromptAction::DiskRemoteSshUri,
+                ));
+            }
+            Action::StabilizeMacosSigning => {
+                if matches!(self.profile.os, OsKind::MacOs { .. }) && !self.signing_stabilizing {
+                    self.signing_stabilizing = true;
+                    self.set_banner(
+                        StatusLevel::Info,
+                        tr(self.language, "permissions.signing_stabilizing"),
+                    );
+                    effects.push(TuiEffect::StabilizeMacosSigning);
+                }
+            }
+            Action::BlockerQuitAndClean => {
+                if let Some(modal) = self.running_apps_modal.take() {
+                    let targets: Vec<QuitProcessTarget> = modal
+                        .report
+                        .groups
+                        .iter()
+                        .filter(|g| {
+                            g.terminable && g.kind != BlockingProcessKind::ProtectedAncestor
+                        })
+                        .flat_map(|g| {
+                            g.processes.iter().map(|p| QuitProcessTarget {
+                                pid: p.pid,
+                                name: p.name.clone(),
+                                start_time_secs: p.start_time_secs,
+                            })
+                        })
+                        .collect();
+                    if targets.is_empty() {
+                        let cmd = CoreCommand::CleanItems {
+                            items: modal.pending_items,
+                            mode: modal.mode,
+                            allow_active: false,
+                        };
+                        let label = tr(self.language, "status.cleaning").to_string();
+                        self.start_busy(BusyOp::Clean, Some(label));
+                        effects.push(TuiEffect::DispatchCore(cmd));
+                    } else {
+                        let cmd = CoreCommand::CleanItems {
+                            items: modal.pending_items,
+                            mode: modal.mode,
+                            allow_active: false,
+                        };
+                        self.pending_locksmith_command = Some(cmd);
+                        self.locksmith_retry_in_progress = true;
+                        self.start_busy(
+                            BusyOp::Clean,
+                            Some(tr(self.language, "status.cleaning").to_string()),
+                        );
+                        effects.push(TuiEffect::DispatchCore(
+                            CoreCommand::QuitBlockingProcesses {
+                                targets,
+                                force: false,
+                            },
+                        ));
+                    }
+                }
+            }
+            Action::BlockerSkipRunning => {
+                if let Some(modal) = self.running_apps_modal.take() {
+                    let blocked: BTreeSet<&str> = modal
+                        .report
+                        .affected_item_ids
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
+                    let remaining: Vec<CleanItem> = modal
+                        .pending_items
+                        .into_iter()
+                        .filter(|item| !blocked.contains(item.id.as_str()))
+                        .collect();
+                    if remaining.is_empty() {
+                        self.set_banner(
+                            StatusLevel::Info,
+                            tr(self.language, "status.nothing_selected"),
+                        );
+                    } else {
+                        self.start_busy(
+                            BusyOp::Clean,
+                            Some(tr(self.language, "status.cleaning").to_string()),
+                        );
+                        effects.push(TuiEffect::DispatchCore(CoreCommand::CleanItems {
+                            items: remaining,
+                            mode: modal.mode,
+                            allow_active: false,
+                        }));
+                    }
+                }
+            }
+            Action::BlockerForceClean => {
+                if let Some(modal) = self.running_apps_modal.take() {
+                    self.start_busy(
+                        BusyOp::Clean,
+                        Some(tr(self.language, "status.cleaning").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::CleanItems {
+                        items: modal.pending_items,
+                        mode: modal.mode,
+                        allow_active: true,
+                    }));
+                }
+            }
+            Action::QuickUndoLastTrash => {
+                if let Some(banner) = self.active_undo_banner.take() {
+                    if !banner.item_ids.is_empty() {
+                        self.pending_quick_undo = false;
+                        self.pending_quick_undo_restore_ids = None;
+                        let label = tr(self.language, "recovery.status.restored").to_string();
+                        self.start_busy(BusyOp::RecoveryExport, Some(label));
+                        effects.push(TuiEffect::DispatchCore(CoreCommand::RestoreTrashItems {
+                            item_ids: banner.item_ids,
+                            dest_dir: None,
+                            conflict_policy: ConflictPolicy::Rename,
+                            dry_run: false,
+                        }));
+                    } else {
+                        self.active_undo_banner = Some(banner);
+                        self.pending_quick_undo = true;
+                        let label = tr(self.language, "recovery.status.restored").to_string();
+                        self.set_banner(StatusLevel::Info, label);
+                        if !self.is_scan_active(BusyOp::RecoveryTrash, Some("scan.recovery_trash"))
+                        {
+                            self.trash_reload_needed = false;
+                            let scan_label = tr(self.language, "status.scanning").to_string();
+                            self.start_busy(BusyOp::RecoveryTrash, Some(scan_label));
+                            effects
+                                .push(TuiEffect::DispatchCore(CoreCommand::ScanTrashAndAuditUndo));
+                        }
+                    }
+                }
+            }
+            Action::CycleMountedVolume => {
+                if self.is_scan_active(BusyOp::DiskTree, Some("scan.disk_tree")) {
+                    let lbl = BusyOp::DiskTree.display_title(self.language);
+                    self.set_banner_only(
+                        StatusLevel::Info,
+                        tr_fmt(self.language, "tasks.already_running", &[("label", &lbl)]),
+                    );
+                    return effects;
+                }
+                if self.mounted_volumes.is_empty() {
+                    self.mounted_volumes = list_mounted_volumes();
+                }
+                let vols = self.filtered_mounted_volumes();
+                if !vols.is_empty() {
+                    let next_idx = (self.disk_volume_idx + 1) % vols.len();
+                    let new_root = vols[next_idx].mount_point.clone();
+                    self.disk_volume_idx = next_idx;
+                    self.disk_root = new_root.clone();
+                    self.disk_breadcrumb.clear();
+                    self.disk_selected = 0;
+                    self.disk_rescan_needed = true;
+                    let label = tr(self.language, "status.scanning").to_string();
+                    self.start_busy(BusyOp::DiskTree, Some(label));
+                    let scanned_bytes = self.disk_tree.as_ref().map_or(0, |n| n.size_bytes);
+                    let cloud_apparent_bytes = self
+                        .cloud_storage
+                        .as_ref()
+                        .map_or(0, |c| c.total_hydrated_bytes);
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::ScanDisk {
+                        root: new_root.clone(),
+                        max_depth: Some(3),
+                    }));
+                    effects.push(TuiEffect::DispatchCore(
+                        CoreCommand::InspectVolumeSpaceBreakdown {
+                            root: new_root,
+                            scanned_bytes,
+                            cloud_apparent_bytes,
+                        },
+                    ));
+                }
+            }
+            Action::ToggleDiskReadonlyMounts => {
+                if self.is_power_mode() {
+                    self.disk_include_readonly_mounts = !self.disk_include_readonly_mounts;
+                    if self.mounted_volumes.is_empty() {
+                        self.mounted_volumes = list_mounted_volumes();
+                    }
+                    let vols = self.filtered_mounted_volumes();
+                    self.disk_volume_idx = clamp_index(self.disk_volume_idx, vols.len());
+                    self.mark_dirty_and_clamp_selections();
+                }
+            }
+            Action::OpenPermissionsFromDisk => {
+                if !self.is_power_mode() {
+                    effects.extend(self.apply_ui_mode_change(UiMode::Power, Some("Permissions")));
+                }
+                effects.extend(
+                    self.apply_action(Action::SelectToolsSubView(ToolsSubView::Permissions)),
+                );
+            }
+            Action::RunCustomDiskHook => {
+                if self.is_power_mode() {
+                    if let Some(hook) = self.config.custom_disk_hooks.first().cloned() {
+                        let target_path = self
+                            .current_disk_node()
+                            .map(|n| n.path.clone())
+                            .unwrap_or_else(|| self.disk_root.clone());
+                        effects.push(TuiEffect::DispatchCore(CoreCommand::RunCustomDiskHook {
+                            hook_id: hook.id,
+                            command_template: hook.command_template,
+                            target_path,
+                        }));
+                    } else {
+                        self.set_banner(
+                            StatusLevel::Info,
+                            tr(self.language, "tui.disk.hooks_empty_hint"),
+                        );
+                    }
+                }
+            }
+            Action::InspectBtrfsCompsize => {
+                if self.is_power_mode() {
+                    let path = self
+                        .current_disk_node()
+                        .map(|n| n.path.clone())
+                        .unwrap_or_else(|| self.disk_root.clone());
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::InspectBtrfsCompsize {
+                        path,
+                    }));
+                }
+            }
+            Action::ExportDiskSnapshotNcdu2 => {
+                if self.is_power_mode() {
+                    let root = self.disk_root.clone();
+                    let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+                    let out_path = self
+                        .paths
+                        .data_dir
+                        .join(format!("broomie-disk-{stamp}.ncdu2.zst"));
+                    self.start_busy(
+                        BusyOp::DiskSnapshotSave,
+                        Some(tr(self.language, "snapshot.export_ncdu").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(
+                        CoreCommand::ExportDiskSnapshotNcdu2 { root, out_path },
+                    ));
+                }
+            }
+            Action::SelectAllMediaNonKeep => {
+                if let Some(report) = &self.media_duplicates {
+                    let mut added = 0usize;
+                    for group in &report.groups {
+                        let has_recommended_keep =
+                            group.items.iter().any(|it| it.is_recommended_keep);
+                        for (idx, item) in group.items.iter().enumerate() {
+                            let is_keep = if has_recommended_keep {
+                                item.is_recommended_keep
+                            } else {
+                                idx == 0
+                            };
+                            if !is_keep && self.media_selected.insert(item.path.clone()) {
+                                added += 1;
+                            }
+                        }
+                    }
+                    let msg = format!(
+                        "{}: {added}",
+                        tr(self.language, "tui.media.select_non_keep")
+                    );
+                    self.set_banner(StatusLevel::Success, msg);
+                } else {
+                    self.set_banner(
+                        StatusLevel::Info,
+                        tr(self.language, "disk.media_dupes_empty"),
+                    );
+                }
+            }
+            Action::OptimizeGitRepos => {
+                if let Some(report) = &self.git_hygiene {
+                    let rows = self.git_hygiene_rows();
+                    let mut seen = BTreeSet::new();
+                    let mut targets = Vec::new();
+                    let focused = rows
+                        .get(clamp_index(self.git_hygiene_selected, rows.len()))
+                        .copied()
+                        .and_then(|r| match r {
+                            GitHygieneRow::Worktree(idx) => {
+                                report.worktrees.get(idx).map(|w| w.repo_root.clone())
+                            }
+                            GitHygieneRow::Repo(idx) => {
+                                report.repos.get(idx).map(|repo| repo.repo_root.clone())
+                            }
+                        });
+                    if let Some(root) = focused
+                        && seen.insert(root.clone())
+                    {
+                        targets.push(GitRepoOptimizeRequest {
+                            repo_root: root,
+                            preset: GitRepoOptimizePreset::default(),
+                        });
+                    } else {
+                        for repo in &report.repos {
+                            if seen.insert(repo.repo_root.clone()) {
+                                targets.push(GitRepoOptimizeRequest {
+                                    repo_root: repo.repo_root.clone(),
+                                    preset: GitRepoOptimizePreset::default(),
+                                });
+                            }
+                        }
+                    }
+                    if targets.is_empty() {
+                        self.set_banner(StatusLevel::Info, tr(self.language, "git_hygiene.empty"));
+                    } else {
+                        let msg = format!(
+                            "{} ({})",
+                            tr(self.language, "git_hygiene.repo.optimize_selected_btn"),
+                            targets.len()
+                        );
+                        self.confirm_modal = Some(ConfirmModal {
+                            title: tr(self.language, "git_hygiene.repo.confirm_title").to_string(),
+                            message: msg,
+                            action: ConfirmAction::OptimizeGitRepos { targets },
+                        });
+                    }
+                } else {
+                    self.set_banner(StatusLevel::Info, tr(self.language, "git_hygiene.empty"));
+                }
+            }
+            Action::CompactWslVhdx => {
+                let rows = self.dev_infra_rows();
+                let distros: Vec<String> = match (
+                    &self.dev_infra,
+                    rows.get(clamp_index(self.dev_infra_selected, rows.len()))
+                        .copied(),
+                ) {
+                    (Some(inv), Some(DevInfraRow::VmDisk(idx))) => inv
+                        .vm_disks
+                        .disks
+                        .get(idx)
+                        .filter(|d| d.runtime == VmDiskRuntime::Wsl2)
+                        .map(|d| vec![d.label.clone()])
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                self.confirm_modal = Some(ConfirmModal {
+                    title: tr(self.language, "wsl_compact.confirm_title").to_string(),
+                    message: tr(self.language, "wsl_compact.confirm_msg").to_string(),
+                    action: ConfirmAction::CompactWslVhdx { distros },
+                });
+            }
+            Action::ApplyFilenameSanitize => {
+                if let Some(report) = self.filename_sanitize_report.clone() {
+                    if report.candidates.is_empty() {
+                        self.set_banner(
+                            StatusLevel::Info,
+                            tr(self.language, "hygiene.sanitizer_empty"),
+                        );
+                    } else {
+                        let msg = format!(
+                            "{}: {}",
+                            tr(self.language, "hygiene.sanitizer_apply_btn"),
+                            tr_fmt(
+                                self.language,
+                                "hygiene.sanitizer_candidates",
+                                &[("count", &report.candidates.len().to_string())],
+                            )
+                        );
+                        self.confirm_modal = Some(ConfirmModal {
+                            title: tr(self.language, "tui.privacy.sanitize_confirm_title")
+                                .to_string(),
+                            message: msg,
+                            action: ConfirmAction::ApplyFilenameSanitize {
+                                report: Box::new(report),
+                            },
+                        });
+                    }
+                } else {
+                    self.set_banner(
+                        StatusLevel::Info,
+                        tr(self.language, "hygiene.sanitizer_empty"),
+                    );
+                }
+            }
+            Action::AuditSecretHygieneAdvanced => {
+                self.active_tab = TabId::SystemSettings;
+                self.tools_subview = ToolsSubView::Secrets;
+                self.last_system_subview = ToolsSubView::Secrets;
+                if self.guard_scan_not_active(BusyOp::SecretHygiene, Some("scan.secret_hygiene")) {
+                    self.start_busy(
+                        BusyOp::SecretHygiene,
+                        Some(tr(self.language, "status.scanning").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(
+                        CoreCommand::AuditSecretHygieneAdvanced {
+                            max_files: 500,
+                            cel_filter: None,
+                            verify_live: false,
+                        },
+                    ));
+                }
+            }
+            Action::PromptVerifyMachineBundle => {
+                let default_path = self
+                    .paths
+                    .data_dir
+                    .join("machine-bundle.json")
+                    .display()
+                    .to_string();
+                self.prompt_modal = Some(PromptModal::new(
+                    tr(self.language, "upgrade.bundle_diff"),
+                    tr(self.language, "upgrade.bundle_export"),
+                    default_path,
+                    false,
+                    PromptAction::VerifyMachineBundlePath,
                 ));
             }
         }
@@ -6093,11 +6902,35 @@ impl AppState {
         }
     }
 
+    fn is_scan_active(&self, op: BusyOp, dedup_key: Option<&str>) -> bool {
+        self.is_busy_op_active(op)
+            || dedup_key.is_some_and(|key| self.has_running_daemon_job_for_key(key))
+    }
+
+    fn notify_scan_already_running(&mut self) {
+        self.set_banner_only(
+            StatusLevel::Info,
+            tr(self.language, "tasks.already_running_short"),
+        );
+    }
+
+    fn guard_scan_not_active(&mut self, op: BusyOp, dedup_key: Option<&str>) -> bool {
+        if self.is_scan_active(op, dedup_key) {
+            self.notify_scan_already_running();
+            false
+        } else {
+            true
+        }
+    }
+
     fn effects_for_recovery_subview(&mut self) -> Vec<TuiEffect> {
         let label = tr(self.language, "status.scanning").to_string();
         match self.recovery_subview {
             RecoverySubView::TrashUndo => {
-                if self.recovery_trash_items.is_empty() && self.recovery_undo_sessions.is_empty() {
+                if self.recovery_trash_items.is_empty()
+                    && self.recovery_undo_sessions.is_empty()
+                    && !self.is_scan_active(BusyOp::RecoveryTrash, Some("scan.recovery_trash"))
+                {
                     self.start_busy(BusyOp::RecoveryTrash, Some(label));
                     vec![TuiEffect::DispatchCore(CoreCommand::ScanTrashAndAuditUndo)]
                 } else {
@@ -6105,7 +6938,10 @@ impl AppState {
                 }
             }
             RecoverySubView::Snapshots => {
-                if self.recovery_snapshots.is_empty() {
+                if self.recovery_snapshots.is_empty()
+                    && !self
+                        .is_scan_active(BusyOp::RecoverySnapshots, Some("scan.recovery_snapshots"))
+                {
                     self.start_busy(BusyOp::RecoverySnapshots, Some(label));
                     vec![TuiEffect::DispatchCore(CoreCommand::ListSnapshots)]
                 } else {
@@ -6113,7 +6949,9 @@ impl AppState {
                 }
             }
             RecoverySubView::DeepScan => {
-                if self.recovery_drives.is_empty() {
+                if self.recovery_drives.is_empty()
+                    && !self.is_scan_active(BusyOp::RecoveryDrives, Some("scan.recovery_drives"))
+                {
                     self.start_busy(BusyOp::RecoveryDrives, Some(label));
                     vec![TuiEffect::DispatchCore(CoreCommand::ListRecoveryDrives)]
                 } else {
@@ -6121,17 +6959,24 @@ impl AppState {
                 }
             }
             RecoverySubView::SessionsImaging => {
+                if self.is_scan_active(BusyOp::RecoverySessions, None) {
+                    return Vec::new();
+                }
                 self.start_busy(BusyOp::RecoverySessions, Some(label));
                 let mut eff = vec![TuiEffect::DispatchCore(CoreCommand::ListRecoverySessions {
                     limit: 50,
                 })];
-                if self.recovery_drives.is_empty() {
+                if self.recovery_drives.is_empty()
+                    && !self.is_scan_active(BusyOp::RecoveryDrives, Some("scan.recovery_drives"))
+                {
                     eff.push(TuiEffect::DispatchCore(CoreCommand::ListRecoveryDrives));
                 }
                 eff
             }
             RecoverySubView::Partitions => {
-                if self.recovery_drives.is_empty() {
+                if self.recovery_drives.is_empty()
+                    && !self.is_scan_active(BusyOp::RecoveryDrives, Some("scan.recovery_drives"))
+                {
                     self.start_busy(BusyOp::RecoveryDrives, Some(label));
                     vec![TuiEffect::DispatchCore(CoreCommand::ListRecoveryDrives)]
                 } else {
@@ -6139,12 +6984,18 @@ impl AppState {
                 }
             }
             RecoverySubView::Vault => {
+                if self.is_scan_active(BusyOp::VaultList, None) {
+                    return Vec::new();
+                }
                 self.start_busy(BusyOp::VaultList, Some(label));
                 vec![TuiEffect::DispatchCore(CoreCommand::ListVaultEntries {
                     limit: 100,
                 })]
             }
             RecoverySubView::Quarantine => {
+                if self.is_scan_active(BusyOp::Quarantine, None) {
+                    return Vec::new();
+                }
                 self.start_busy(BusyOp::Quarantine, Some(label));
                 vec![TuiEffect::DispatchCore(
                     CoreCommand::ListQuarantineEntries {
@@ -6160,7 +7011,9 @@ impl AppState {
         match self.active_tab {
             TabId::Dashboard => {
                 let mut eff = vec![TuiEffect::DispatchCore(CoreCommand::SampleResources)];
-                if self.optimizations.is_none() {
+                if self.optimizations.is_none()
+                    && !self.is_scan_active(BusyOp::Optimizations, Some("scan.optimizations"))
+                {
                     self.start_busy(BusyOp::Optimizations, None);
                     eff.push(TuiEffect::DispatchCore(CoreCommand::ScanOptimizations));
                 }
@@ -6191,11 +7044,12 @@ impl AppState {
             ],
             TabId::Cleaner => {
                 let mut eff = if !self.cleaner_scanned {
-                    self.trigger_tab_scan()
+                    self.trigger_tab_scan_inner(false)
                 } else {
                     Vec::new()
                 };
                 if self.cloud_storage.is_none()
+                    && !self.is_scan_active(BusyOp::CleanerScan, Some("scan.cloud_storage"))
                     && !eff.iter().any(|e| {
                         matches!(e, TuiEffect::DispatchCore(CoreCommand::ScanCloudStorage))
                     })
@@ -6203,6 +7057,7 @@ impl AppState {
                     eff.push(TuiEffect::DispatchCore(CoreCommand::ScanCloudStorage));
                 }
                 if self.browser_domains.is_empty()
+                    && !self.is_scan_active(BusyOp::CleanerScan, Some("scan.browser_domains"))
                     && !eff.iter().any(|e| {
                         matches!(
                             e,
@@ -6218,12 +7073,15 @@ impl AppState {
             }
             TabId::DevCaches => {
                 if !self.dev_scanned {
-                    self.trigger_tab_scan()
+                    self.trigger_tab_scan_inner(false)
                 } else {
                     Vec::new()
                 }
             }
             TabId::Disk | TabId::Dupes => {
+                if self.mounted_volumes.is_empty() {
+                    self.mounted_volumes = list_mounted_volumes();
+                }
                 if self.active_tab == TabId::Dupes {
                     self.disk_subview = DiskSubView::Duplicates;
                 }
@@ -6245,7 +7103,10 @@ impl AppState {
                             }
                         }
                         DiskSubView::LargeOld => {
-                            if !large_is_fresh {
+                            if !large_is_fresh
+                                && !self
+                                    .is_scan_active(BusyOp::DiskLargeOld, Some("scan.large_old"))
+                            {
                                 self.pending_large_files_root = Some(root.clone());
                                 let scan_label = tr(self.language, "status.scanning").to_string();
                                 self.start_busy(BusyOp::DiskLargeOld, Some(scan_label));
@@ -6253,8 +7114,10 @@ impl AppState {
                                     root,
                                     filter: LargeOldFilter {
                                         min_size_bytes: self.large_threshold_bytes(),
-                                        min_age_days: None,
-                                        top: 50,
+                                        min_age_days: self.large_age_filter.min_days(),
+                                        top: 500,
+                                        include_cloud_placeholders: self
+                                            .large_include_cloud_placeholders,
                                     },
                                 }));
                             }
@@ -6266,9 +7129,14 @@ impl AppState {
                                 self.duplicates.is_none()
                             };
                             if dupes_missing {
-                                return self.trigger_tab_scan();
+                                return self.trigger_tab_scan_inner(false);
                             }
-                            if self.broken_files.is_none() {
+                            if self.broken_files.is_none()
+                                && !self.is_scan_active(
+                                    BusyOp::DiskBrokenFiles,
+                                    Some("scan.broken_files"),
+                                )
+                            {
                                 self.start_busy(BusyOp::DiskBrokenFiles, None);
                                 effects.push(TuiEffect::DispatchCore(
                                     CoreCommand::ScanBrokenFiles {
@@ -6316,11 +7184,14 @@ impl AppState {
                     }
                     effects
                 } else {
-                    self.trigger_tab_scan()
+                    self.trigger_tab_scan_inner(false)
                 }
             }
             TabId::Agents => self.effects_for_agents_subview(),
             TabId::AppsUpgrades => {
+                if self.is_scan_active(BusyOp::ToolsApps, Some("scan.app_remnants")) {
+                    return Vec::new();
+                }
                 self.start_busy(BusyOp::ToolsApps, None);
                 self.start_busy(BusyOp::ToolsOrphans, None);
                 self.start_busy(BusyOp::ToolsOutdated, None);
@@ -6337,6 +7208,11 @@ impl AppState {
             }
             TabId::SystemSettings => {
                 if self.tools_subview == ToolsSubView::Update {
+                    if self.is_scan_active(BusyOp::UpdateCheck, Some("scan.update_check"))
+                        || self.is_busy_op_active(BusyOp::UpdateApply)
+                    {
+                        return Vec::new();
+                    }
                     self.update_silent_auto_check = false;
                     self.update_manual_recheck = false;
                     let label = tr(self.language, "update.checking").to_string();
@@ -6351,16 +7227,19 @@ impl AppState {
                         }),
                     ]
                 } else {
-                    self.start_busy(BusyOp::SentinelStatus, None);
-                    self.start_busy(BusyOp::SentinelEvents, None);
-                    self.start_busy(BusyOp::AutoStartStatus, None);
-                    self.start_busy(BusyOp::Optimizations, None);
-                    let mut eff = vec![
-                        TuiEffect::DispatchCore(CoreCommand::SentinelStatus),
-                        TuiEffect::DispatchCore(CoreCommand::ListSentinelEvents { limit: 20 }),
-                        TuiEffect::DispatchCore(CoreCommand::GetAutoStartStatus),
-                        TuiEffect::DispatchCore(CoreCommand::ScanOptimizations),
-                    ];
+                    let mut eff = Vec::new();
+                    if !self.is_scan_active(BusyOp::Optimizations, Some("scan.optimizations")) {
+                        self.start_busy(BusyOp::SentinelStatus, None);
+                        self.start_busy(BusyOp::SentinelEvents, None);
+                        self.start_busy(BusyOp::AutoStartStatus, None);
+                        self.start_busy(BusyOp::Optimizations, None);
+                        eff.extend([
+                            TuiEffect::DispatchCore(CoreCommand::SentinelStatus),
+                            TuiEffect::DispatchCore(CoreCommand::ListSentinelEvents { limit: 20 }),
+                            TuiEffect::DispatchCore(CoreCommand::GetAutoStartStatus),
+                            TuiEffect::DispatchCore(CoreCommand::ScanOptimizations),
+                        ]);
+                    }
                     eff.extend(self.effects_for_tools_subview());
                     eff
                 }
@@ -6370,10 +7249,20 @@ impl AppState {
     }
 
     fn trigger_tab_scan(&mut self) -> Vec<TuiEffect> {
+        self.trigger_tab_scan_inner(true)
+    }
+
+    fn trigger_tab_scan_inner(&mut self, notify_if_busy: bool) -> Vec<TuiEffect> {
         let scan_label = tr(self.language, "status.scanning").to_string();
         if self.show_logs_jobs_overlay {
             return match self.logs_jobs_tab {
                 LogsJobsOverlayTab::Logs => {
+                    if self.is_scan_active(BusyOp::DiagnosticLogs, None) {
+                        if notify_if_busy {
+                            self.notify_scan_already_running();
+                        }
+                        return Vec::new();
+                    }
                     self.unread_error_count = 0;
                     self.start_busy(BusyOp::DiagnosticLogs, Some(scan_label));
                     vec![TuiEffect::DispatchCore(CoreCommand::ListDiagnosticLogs {
@@ -6388,17 +7277,37 @@ impl AppState {
                 if self.active_tab == TabId::Cleaner
                     && self.cleaner_subview == CleanerSubView::OsTraces
                 {
+                    if self.is_scan_active(BusyOp::OsTraces, Some("scan.os_traces")) {
+                        if notify_if_busy {
+                            self.notify_scan_already_running();
+                        }
+                        return Vec::new();
+                    }
                     self.start_busy(BusyOp::OsTraces, Some(scan_label));
                     vec![TuiEffect::DispatchCore(CoreCommand::ScanOsTraces)]
                 } else if self.active_tab == TabId::Cleaner
                     && self.cleaner_subview == CleanerSubView::DomainPrivacy
                 {
+                    if self.is_scan_active(BusyOp::CleanerScan, Some("scan.browser_domains")) {
+                        if notify_if_busy {
+                            self.notify_scan_already_running();
+                        }
+                        return Vec::new();
+                    }
                     vec![TuiEffect::DispatchCore(
                         CoreCommand::InspectBrowserDomainStorage,
                     )]
                 } else if self.active_tab == TabId::Cleaner
                     && self.cleaner_subview == CleanerSubView::CloudStorage
                 {
+                    if self.is_scan_active(BusyOp::CleanerScan, Some("scan.cleaners"))
+                        || self.has_running_daemon_job_for_key("scan.cloud_storage")
+                    {
+                        if notify_if_busy {
+                            self.notify_scan_already_running();
+                        }
+                        return Vec::new();
+                    }
                     self.start_busy(BusyOp::CleanerScan, Some(scan_label));
                     vec![
                         TuiEffect::DispatchCore(CoreCommand::ScanCloudStorage),
@@ -6413,6 +7322,13 @@ impl AppState {
                 } else if self.active_tab == TabId::Cleaner
                     && self.cleaner_subview == CleanerSubView::External
                 {
+                    if self.is_scan_active(BusyOp::ExternalVolumeScan, Some("scan.external_volume"))
+                    {
+                        if notify_if_busy {
+                            self.notify_scan_already_running();
+                        }
+                        return Vec::new();
+                    }
                     if let Some(root) = self.external_volume_root.clone() {
                         self.start_busy(BusyOp::ExternalVolumeScan, Some(scan_label));
                         vec![TuiEffect::DispatchCore(CoreCommand::ScanExternalVolume {
@@ -6422,6 +7338,12 @@ impl AppState {
                         Vec::new()
                     }
                 } else {
+                    if self.is_scan_active(BusyOp::CleanerScan, Some("scan.cleaners")) {
+                        if notify_if_busy {
+                            self.notify_scan_already_running();
+                        }
+                        return Vec::new();
+                    }
                     self.start_busy(BusyOp::CleanerScan, Some(scan_label));
                     let mut eff = vec![
                         TuiEffect::DispatchCore(CoreCommand::ScanCleaners {
@@ -6449,6 +7371,12 @@ impl AppState {
             }
             TabId::DevCaches => match self.dev_subview {
                 DevSubView::Caches => {
+                    if self.is_scan_active(BusyOp::CleanerScan, Some("scan.dev_caches")) {
+                        if notify_if_busy {
+                            self.notify_scan_already_running();
+                        }
+                        return Vec::new();
+                    }
                     self.start_busy(BusyOp::CleanerScan, Some(scan_label));
                     vec![TuiEffect::DispatchCore(CoreCommand::ScanCleaners {
                         profile: ScanProfile::Dev,
@@ -6467,20 +7395,44 @@ impl AppState {
                     })]
                 }
                 DevSubView::AiModels => {
+                    if self.is_scan_active(BusyOp::AiModels, Some("scan.ai_models")) {
+                        if notify_if_busy {
+                            self.notify_scan_already_running();
+                        }
+                        return Vec::new();
+                    }
                     self.start_busy(BusyOp::AiModels, Some(scan_label));
                     vec![TuiEffect::DispatchCore(CoreCommand::ScanAiModels)]
                 }
                 DevSubView::AgentStorage => {
+                    if self.is_scan_active(BusyOp::AgentStorage, Some("scan.agent_storage")) {
+                        if notify_if_busy {
+                            self.notify_scan_already_running();
+                        }
+                        return Vec::new();
+                    }
                     self.start_busy(BusyOp::AgentStorage, Some(scan_label));
                     vec![TuiEffect::DispatchCore(CoreCommand::ScanAgentStorage)]
                 }
                 DevSubView::GitHygiene => {
+                    if self.is_scan_active(BusyOp::GitHygiene, Some("scan.git_hygiene")) {
+                        if notify_if_busy {
+                            self.notify_scan_already_running();
+                        }
+                        return Vec::new();
+                    }
                     self.start_busy(BusyOp::GitHygiene, Some(scan_label));
                     vec![TuiEffect::DispatchCore(CoreCommand::ScanGitHygiene {
                         roots: vec![self.paths.home.clone()],
                     })]
                 }
                 DevSubView::DevInfra => {
+                    if self.is_scan_active(BusyOp::DevInfra, Some("scan.dev_infra")) {
+                        if notify_if_busy {
+                            self.notify_scan_already_running();
+                        }
+                        return Vec::new();
+                    }
                     self.start_busy(BusyOp::DevInfra, Some(scan_label));
                     vec![TuiEffect::DispatchCore(CoreCommand::ScanDevInfra)]
                 }
@@ -6491,6 +7443,34 @@ impl AppState {
                 } else {
                     self.disk_subview
                 };
+                let already_running = match effective_subview {
+                    DiskSubView::Tree | DiskSubView::Basket => {
+                        self.is_scan_active(BusyOp::DiskTree, Some("scan.disk_tree"))
+                    }
+                    DiskSubView::LargeOld => {
+                        self.is_scan_active(BusyOp::DiskLargeOld, Some("scan.large_old"))
+                    }
+                    DiskSubView::Duplicates => {
+                        if self.media_dupe_mode {
+                            self.is_scan_active(
+                                BusyOp::DiskMediaDuplicates,
+                                Some("scan.media_duplicates"),
+                            )
+                        } else {
+                            self.is_scan_active(BusyOp::DiskDuplicates, Some("scan.duplicates"))
+                        }
+                    }
+                    DiskSubView::Insights => {
+                        self.is_scan_active(BusyOp::PackageOwnership, Some("scan.pkg_ownership"))
+                    }
+                };
+                if already_running {
+                    if notify_if_busy {
+                        self.notify_scan_already_running();
+                    }
+                    return Vec::new();
+                }
+
                 let root = self.disk_root.clone();
                 self.disk_rescan_needed = true;
                 self.preserve_disk_breadcrumb_on_next_scan = false;
@@ -6514,7 +7494,8 @@ impl AppState {
                             filter: LargeOldFilter {
                                 min_size_bytes: self.large_threshold_bytes(),
                                 min_age_days: self.large_age_filter.min_days(),
-                                top: 50,
+                                top: 500,
+                                include_cloud_placeholders: self.large_include_cloud_placeholders,
                             },
                         })]
                     }
@@ -6584,7 +7565,7 @@ impl AppState {
             }
             TabId::Monitor => {
                 if self.monitor_subview == MonitorSubView::JunkRadar {
-                    self.trigger_junk_radar_scan(Some(scan_label))
+                    self.trigger_junk_radar_scan(Some(scan_label), notify_if_busy)
                 } else {
                     vec![
                         TuiEffect::DispatchCore(CoreCommand::SampleResources),
@@ -6601,21 +7582,45 @@ impl AppState {
             }
             TabId::Agents => {
                 if self.agents_catalog_open {
+                    if self.is_scan_active(BusyOp::AgentsScan, Some("scan.agents")) {
+                        if notify_if_busy {
+                            self.notify_scan_already_running();
+                        }
+                        return Vec::new();
+                    }
                     self.start_busy(BusyOp::AgentsScan, Some(scan_label));
                     vec![TuiEffect::DispatchCore(CoreCommand::ScanAgents)]
                 } else {
                     match self.agents_subview {
                         AgentsSubView::Agents => {
+                            if self.is_scan_active(BusyOp::AgentsScan, Some("scan.agents")) {
+                                if notify_if_busy {
+                                    self.notify_scan_already_running();
+                                }
+                                return Vec::new();
+                            }
                             self.start_busy(BusyOp::AgentsScan, Some(scan_label));
                             vec![TuiEffect::DispatchCore(CoreCommand::ScanAgents)]
                         }
                         AgentsSubView::UsageCost => {
+                            if self.is_scan_active(BusyOp::AgentUsage, Some("scan.agent_usage")) {
+                                if notify_if_busy {
+                                    self.notify_scan_already_running();
+                                }
+                                return Vec::new();
+                            }
                             self.start_busy(BusyOp::AgentUsage, Some(scan_label));
                             vec![TuiEffect::DispatchCore(CoreCommand::ScanAgentUsage {
                                 persist_offsets: true,
                             })]
                         }
                         AgentsSubView::McpSecurity => {
+                            if self.is_scan_active(BusyOp::McpSecurity, Some("scan.mcp_security")) {
+                                if notify_if_busy {
+                                    self.notify_scan_already_running();
+                                }
+                                return Vec::new();
+                            }
                             let roots = vec![self.disk_root.clone()];
                             self.start_busy(BusyOp::McpSecurity, Some(scan_label));
                             vec![TuiEffect::DispatchCore(CoreCommand::AuditMcpSecurity {
@@ -6624,6 +7629,12 @@ impl AppState {
                             })]
                         }
                         AgentsSubView::FlightRecorder => {
+                            if self.is_scan_active(BusyOp::FlightSessions, None) {
+                                if notify_if_busy {
+                                    self.notify_scan_already_running();
+                                }
+                                return Vec::new();
+                            }
                             self.start_busy(BusyOp::FlightSessions, Some(scan_label.clone()));
                             self.start_busy(BusyOp::McpFirewall, Some(scan_label));
                             vec![
@@ -6666,12 +7677,22 @@ impl AppState {
                                 )]
                             }
                         }
-                        AgentsSubView::JunkRadar => self.trigger_junk_radar_scan(Some(scan_label)),
+                        AgentsSubView::JunkRadar => {
+                            self.trigger_junk_radar_scan(Some(scan_label), notify_if_busy)
+                        }
                     }
                 }
             }
             TabId::AppsUpgrades | TabId::SystemSettings => match self.tools_subview {
                 ToolsSubView::Update => {
+                    if self.is_scan_active(BusyOp::UpdateCheck, Some("scan.update_check"))
+                        || self.is_busy_op_active(BusyOp::UpdateApply)
+                    {
+                        if notify_if_busy {
+                            self.notify_scan_already_running();
+                        }
+                        return Vec::new();
+                    }
                     self.update_manual_recheck = true;
                     let label = tr(self.language, "update.checking").to_string();
                     self.start_busy(BusyOp::UpdateCheck, Some(label));
@@ -6689,6 +7710,26 @@ impl AppState {
                 | ToolsSubView::Persistence
                 | ToolsSubView::Secrets
                 | ToolsSubView::Privacy => {
+                    let busy_check =
+                        match self.tools_subview {
+                            ToolsSubView::Optimize => self
+                                .is_scan_active(BusyOp::Optimizations, Some("scan.optimizations")),
+                            ToolsSubView::Persistence => self
+                                .is_scan_active(BusyOp::PersistenceAudit, Some("scan.persistence")),
+                            ToolsSubView::Secrets => self
+                                .is_scan_active(BusyOp::SecretHygiene, Some("scan.secret_hygiene")),
+                            ToolsSubView::Privacy => self.is_scan_active(
+                                BusyOp::PrivacyPermissions,
+                                Some("scan.privacy_permissions"),
+                            ),
+                            _ => false,
+                        };
+                    if busy_check {
+                        if notify_if_busy {
+                            self.notify_scan_already_running();
+                        }
+                        return Vec::new();
+                    }
                     let mut eff = Vec::new();
                     if self.active_tab == TabId::SystemSettings {
                         self.start_busy(BusyOp::SentinelStatus, Some(scan_label.clone()));
@@ -6728,6 +7769,14 @@ impl AppState {
                     eff
                 }
                 ToolsSubView::Upgrades => {
+                    if self.is_scan_active(BusyOp::UniversalUpgradePlan, Some("scan.upgrade_plan"))
+                        || self.is_scan_active(BusyOp::ToolsOutdated, Some("scan.outdated"))
+                    {
+                        if notify_if_busy {
+                            self.notify_scan_already_running();
+                        }
+                        return Vec::new();
+                    }
                     self.start_busy(
                         BusyOp::UniversalUpgradePlan,
                         Some(tr(self.language, "upgrade.preview_plan").to_string()),
@@ -6742,6 +7791,12 @@ impl AppState {
                 }
                 _ => {
                     if self.active_tab == TabId::AppsUpgrades {
+                        if self.is_scan_active(BusyOp::ToolsApps, Some("scan.app_remnants")) {
+                            if notify_if_busy {
+                                self.notify_scan_already_running();
+                            }
+                            return Vec::new();
+                        }
                         self.start_busy(BusyOp::ToolsApps, Some(scan_label.clone()));
                         self.start_busy(BusyOp::ToolsOrphans, Some(scan_label.clone()));
                         self.start_busy(BusyOp::ToolsOutdated, Some(scan_label.clone()));
@@ -6758,6 +7813,12 @@ impl AppState {
                             TuiEffect::DispatchCore(CoreCommand::ListInstallTraces { limit: 50 }),
                         ]
                     } else {
+                        if self.is_scan_active(BusyOp::Optimizations, Some("scan.optimizations")) {
+                            if notify_if_busy {
+                                self.notify_scan_already_running();
+                            }
+                            return Vec::new();
+                        }
                         self.start_busy(BusyOp::SentinelStatus, Some(scan_label.clone()));
                         self.start_busy(BusyOp::SentinelEvents, Some(scan_label.clone()));
                         self.start_busy(BusyOp::AutoStartStatus, Some(scan_label.clone()));
@@ -6773,10 +7834,24 @@ impl AppState {
             },
             TabId::Recovery => match self.recovery_subview {
                 RecoverySubView::TrashUndo => {
+                    if self.is_scan_active(BusyOp::RecoveryTrash, Some("scan.recovery_trash")) {
+                        if notify_if_busy {
+                            self.notify_scan_already_running();
+                        }
+                        return Vec::new();
+                    }
                     self.start_busy(BusyOp::RecoveryTrash, Some(scan_label));
                     vec![TuiEffect::DispatchCore(CoreCommand::ScanTrashAndAuditUndo)]
                 }
                 RecoverySubView::Snapshots => {
+                    if self
+                        .is_scan_active(BusyOp::RecoverySnapshots, Some("scan.recovery_snapshots"))
+                    {
+                        if notify_if_busy {
+                            self.notify_scan_already_running();
+                        }
+                        return Vec::new();
+                    }
                     self.start_busy(BusyOp::RecoverySnapshots, Some(scan_label));
                     vec![TuiEffect::DispatchCore(CoreCommand::ListSnapshots)]
                 }
@@ -6785,6 +7860,12 @@ impl AppState {
                         self.recovery_drive_selected,
                         self.recovery_drives.len(),
                     )) {
+                        if self.is_scan_active(BusyOp::RecoveryScan, Some("scan.recovery_deep")) {
+                            if notify_if_busy {
+                                self.notify_scan_already_running();
+                            }
+                            return Vec::new();
+                        }
                         let source_path = drive.device_path.clone();
                         self.recovery_blocked_drive_reason = None;
                         self.recovery_scan_source_path = Some(source_path.clone());
@@ -6805,25 +7886,52 @@ impl AppState {
                             nsrl_skip_known_good: Some(self.nsrl_skip_known_good),
                         })]
                     } else {
+                        if self.is_scan_active(BusyOp::RecoveryDrives, Some("scan.recovery_drives"))
+                        {
+                            if notify_if_busy {
+                                self.notify_scan_already_running();
+                            }
+                            return Vec::new();
+                        }
                         self.start_busy(BusyOp::RecoveryDrives, Some(scan_label));
                         vec![TuiEffect::DispatchCore(CoreCommand::ListRecoveryDrives)]
                     }
                 }
                 RecoverySubView::SessionsImaging => {
+                    if self.is_scan_active(BusyOp::RecoverySessions, None) {
+                        if notify_if_busy {
+                            self.notify_scan_already_running();
+                        }
+                        return Vec::new();
+                    }
                     self.start_busy(BusyOp::RecoverySessions, Some(scan_label));
                     vec![
                         TuiEffect::DispatchCore(CoreCommand::ListRecoverySessions { limit: 50 }),
                         TuiEffect::DispatchCore(CoreCommand::ListRecoveryDrives),
                     ]
                 }
-                RecoverySubView::Partitions => self.request_search_lost_partitions(),
+                RecoverySubView::Partitions => {
+                    self.request_search_lost_partitions_inner(notify_if_busy)
+                }
                 RecoverySubView::Vault => {
+                    if self.is_scan_active(BusyOp::VaultList, None) {
+                        if notify_if_busy {
+                            self.notify_scan_already_running();
+                        }
+                        return Vec::new();
+                    }
                     self.start_busy(BusyOp::VaultList, Some(scan_label));
                     vec![TuiEffect::DispatchCore(CoreCommand::ListVaultEntries {
                         limit: 100,
                     })]
                 }
                 RecoverySubView::Quarantine => {
+                    if self.is_scan_active(BusyOp::Quarantine, None) {
+                        if notify_if_busy {
+                            self.notify_scan_already_running();
+                        }
+                        return Vec::new();
+                    }
                     self.start_busy(BusyOp::Quarantine, Some(scan_label));
                     vec![TuiEffect::DispatchCore(
                         CoreCommand::ListQuarantineEntries {
@@ -6901,7 +8009,7 @@ impl AppState {
                     self.logs_selected = shift_index(self.logs_selected, delta, len);
                 }
                 LogsJobsOverlayTab::Jobs => {
-                    let len = self.daemon_background_jobs.len();
+                    let len = self.overlay_jobs_count();
                     self.daemon_job_selected = shift_index(self.daemon_job_selected, delta, len);
                 }
             }
@@ -7155,7 +8263,12 @@ impl AppState {
                     }
                 }
                 RecoverySubView::DeepScan => {
-                    let cand_len = self.filtered_recovery_candidates().len();
+                    let cand_len =
+                        if self.recovery_view_tree_mode && !self.recovery_virtual_tree.is_empty() {
+                            self.recovery_virtual_tree_rows().len()
+                        } else {
+                            self.filtered_recovery_candidates().len()
+                        };
                     if cand_len > 0 {
                         self.recovery_candidate_selected =
                             shift_index(self.recovery_candidate_selected, delta, cand_len);
@@ -7308,13 +8421,7 @@ impl AppState {
                 }
             }
             TabId::DevCaches => {
-                let order = [
-                    DevSubView::Caches,
-                    DevSubView::AiModels,
-                    DevSubView::AgentStorage,
-                    DevSubView::GitHygiene,
-                    DevSubView::DevInfra,
-                ];
+                let order = DevSubView::visible_list(self.ui_mode());
                 if let Some(&sub) = order.get(idx) {
                     self.dev_subview = sub;
                     effects.extend(self.effects_for_dev_subview());
@@ -7335,36 +8442,27 @@ impl AppState {
                 }
             }
             TabId::Agents => {
-                let order = [
-                    AgentsSubView::Agents,
-                    AgentsSubView::UsageCost,
-                    AgentsSubView::McpSecurity,
-                    AgentsSubView::FlightRecorder,
-                    AgentsSubView::Proposals,
-                    AgentsSubView::JunkRadar,
-                ];
+                let order = AgentsSubView::visible_list(self.ui_mode());
                 if let Some(&sub) = order.get(idx) {
                     self.agents_subview = sub;
                     effects.extend(self.effects_for_agents_subview());
                 }
             }
             TabId::Monitor => {
-                let order = [
-                    MonitorSubView::Overview,
-                    MonitorSubView::Bandwidth,
-                    MonitorSubView::Sensors,
-                    MonitorSubView::Boot,
-                    MonitorSubView::NetworkIntel,
-                    MonitorSubView::TriggersLocks,
-                    MonitorSubView::JunkRadar,
-                ];
+                let order = MonitorSubView::visible_list(self.ui_mode());
                 if let Some(&sub) = order.get(idx) {
                     self.monitor_subview = sub;
                     effects.extend(self.effects_for_monitor_subview());
                 }
             }
             TabId::AppsUpgrades => {
-                if let Some(&sub) = APPS_UPGRADES_SUBVIEWS.get(idx) {
+                let mode = self.ui_mode();
+                let order: Vec<_> = APPS_UPGRADES_SUBVIEWS
+                    .iter()
+                    .copied()
+                    .filter(|s| s.visible_in(mode))
+                    .collect();
+                if let Some(&sub) = order.get(idx) {
                     self.tools_subview = sub;
                     self.last_apps_subview = sub;
                     self.tools_selected = 0;
@@ -7372,7 +8470,13 @@ impl AppState {
                 }
             }
             TabId::SystemSettings => {
-                if let Some(&sub) = SYSTEM_SETTINGS_SUBVIEWS.get(idx) {
+                let mode = self.ui_mode();
+                let order: Vec<_> = SYSTEM_SETTINGS_SUBVIEWS
+                    .iter()
+                    .copied()
+                    .filter(|s| s.visible_in(mode))
+                    .collect();
+                if let Some(&sub) = order.get(idx) {
                     self.tools_subview = sub;
                     self.last_system_subview = sub;
                     self.tools_selected = 0;
@@ -7380,15 +8484,7 @@ impl AppState {
                 }
             }
             TabId::Recovery => {
-                let order = [
-                    RecoverySubView::TrashUndo,
-                    RecoverySubView::Snapshots,
-                    RecoverySubView::DeepScan,
-                    RecoverySubView::SessionsImaging,
-                    RecoverySubView::Partitions,
-                    RecoverySubView::Vault,
-                    RecoverySubView::Quarantine,
-                ];
+                let order = RecoverySubView::visible_list(self.ui_mode());
                 if let Some(&sub) = order.get(idx) {
                     self.recovery_subview = sub;
                     effects.extend(self.effects_for_recovery_subview());
@@ -7411,7 +8507,7 @@ impl AppState {
                     }
                 }
                 LogsJobsOverlayTab::Jobs => {
-                    let len = self.daemon_background_jobs.len();
+                    let len = self.overlay_jobs_count();
                     if len > 0 {
                         self.daemon_job_selected = index.min(len - 1);
                     }
@@ -7687,7 +8783,12 @@ impl AppState {
                     }
                 }
                 RecoverySubView::DeepScan => {
-                    let cand_len = self.filtered_recovery_candidates().len();
+                    let cand_len =
+                        if self.recovery_view_tree_mode && !self.recovery_virtual_tree.is_empty() {
+                            self.recovery_virtual_tree_rows().len()
+                        } else {
+                            self.filtered_recovery_candidates().len()
+                        };
                     if cand_len > 0 {
                         self.recovery_candidate_selected = index.min(cand_len - 1);
                     } else {
@@ -7760,13 +8861,7 @@ impl AppState {
                 effects.extend(self.effects_for_cleaner_subview());
             }
             TabId::DevCaches => {
-                let order = [
-                    DevSubView::Caches,
-                    DevSubView::AiModels,
-                    DevSubView::AgentStorage,
-                    DevSubView::GitHygiene,
-                    DevSubView::DevInfra,
-                ];
+                let order = DevSubView::visible_list(self.ui_mode());
                 let idx = order
                     .iter()
                     .position(|&v| v == self.dev_subview)
@@ -7791,15 +8886,7 @@ impl AppState {
                 effects.extend(self.effects_for_disk_subview());
             }
             TabId::Monitor => {
-                let order = [
-                    MonitorSubView::Overview,
-                    MonitorSubView::Bandwidth,
-                    MonitorSubView::Sensors,
-                    MonitorSubView::Boot,
-                    MonitorSubView::NetworkIntel,
-                    MonitorSubView::TriggersLocks,
-                    MonitorSubView::JunkRadar,
-                ];
+                let order = MonitorSubView::visible_list(self.ui_mode());
                 let idx = order
                     .iter()
                     .position(|&v| v == self.monitor_subview)
@@ -7808,7 +8895,12 @@ impl AppState {
                 effects.extend(self.effects_for_monitor_subview());
             }
             TabId::AppsUpgrades => {
-                let order = &APPS_UPGRADES_SUBVIEWS;
+                let mode = self.ui_mode();
+                let order: Vec<_> = APPS_UPGRADES_SUBVIEWS
+                    .iter()
+                    .copied()
+                    .filter(|s| s.visible_in(mode))
+                    .collect();
                 let idx = order
                     .iter()
                     .position(|&v| v == self.tools_subview)
@@ -7820,7 +8912,12 @@ impl AppState {
                 effects.extend(self.effects_for_tools_subview());
             }
             TabId::SystemSettings => {
-                let order = &SYSTEM_SETTINGS_SUBVIEWS;
+                let mode = self.ui_mode();
+                let order: Vec<_> = SYSTEM_SETTINGS_SUBVIEWS
+                    .iter()
+                    .copied()
+                    .filter(|s| s.visible_in(mode))
+                    .collect();
                 let idx = order
                     .iter()
                     .position(|&v| v == self.tools_subview)
@@ -7859,14 +8956,7 @@ impl AppState {
                     self.radar_selected = 0;
                 }
                 other => {
-                    let order = [
-                        AgentsSubView::Agents,
-                        AgentsSubView::UsageCost,
-                        AgentsSubView::McpSecurity,
-                        AgentsSubView::FlightRecorder,
-                        AgentsSubView::Proposals,
-                        AgentsSubView::JunkRadar,
-                    ];
+                    let order = AgentsSubView::visible_list(self.ui_mode());
                     let idx = order.iter().position(|&v| v == other).unwrap_or(0);
                     let next = order[shift_wrap(idx, dir, order.len())];
                     self.agents_subview = next;
@@ -7874,15 +8964,7 @@ impl AppState {
                 }
             },
             TabId::Recovery => {
-                let order = [
-                    RecoverySubView::TrashUndo,
-                    RecoverySubView::Snapshots,
-                    RecoverySubView::DeepScan,
-                    RecoverySubView::SessionsImaging,
-                    RecoverySubView::Partitions,
-                    RecoverySubView::Vault,
-                    RecoverySubView::Quarantine,
-                ];
+                let order = RecoverySubView::visible_list(self.ui_mode());
                 let idx = order
                     .iter()
                     .position(|&v| v == self.recovery_subview)
@@ -7902,24 +8984,33 @@ impl AppState {
                 match self.dashboard_action_selected {
                     0 => self.request_smart_care_run_safe_fixes(),
                     1 => {
-                        self.start_busy(BusyOp::CleanerScan, Some(scan_label));
-                        vec![TuiEffect::DispatchCore(CoreCommand::ScanCleaners {
-                            profile: ScanProfile::Quick,
-                            filter: None,
-                            idle_days_override: None,
-                            include_recent_projects: true,
-                            sweep_days: None,
-                        })]
+                        if self.guard_scan_not_active(BusyOp::CleanerScan, Some("scan.cleaners")) {
+                            self.start_busy(BusyOp::CleanerScan, Some(scan_label));
+                            vec![TuiEffect::DispatchCore(CoreCommand::ScanCleaners {
+                                profile: ScanProfile::Quick,
+                                filter: None,
+                                idle_days_override: None,
+                                include_recent_projects: true,
+                                sweep_days: None,
+                            })]
+                        } else {
+                            Vec::new()
+                        }
                     }
                     2 => {
-                        self.start_busy(BusyOp::CleanerScan, Some(scan_label));
-                        vec![TuiEffect::DispatchCore(CoreCommand::ScanCleaners {
-                            profile: ScanProfile::Dev,
-                            filter: None,
-                            idle_days_override: None,
-                            include_recent_projects: true,
-                            sweep_days: None,
-                        })]
+                        if self.guard_scan_not_active(BusyOp::CleanerScan, Some("scan.dev_caches"))
+                        {
+                            self.start_busy(BusyOp::CleanerScan, Some(scan_label));
+                            vec![TuiEffect::DispatchCore(CoreCommand::ScanCleaners {
+                                profile: ScanProfile::Dev,
+                                filter: None,
+                                idle_days_override: None,
+                                include_recent_projects: true,
+                                sweep_days: None,
+                            })]
+                        } else {
+                            Vec::new()
+                        }
                     }
                     3 => {
                         self.switch_to_tab(TabId::Disk);
@@ -7993,6 +9084,9 @@ impl AppState {
                     }
                 }
                 if drilled && let Some(scan_path) = self.active_disk_node_needs_drill_scan() {
+                    if !self.guard_scan_not_active(BusyOp::DiskTree, Some("scan.disk_tree")) {
+                        return Vec::new();
+                    }
                     self.disk_drill_scanning_path = Some(scan_path.clone());
                     self.start_busy(
                         BusyOp::DiskTree,
@@ -8149,6 +9243,9 @@ impl AppState {
                             self.recovery_snapshot_entries.len() + usize::from(has_parent),
                         );
                         if has_parent && idx == 0 {
+                            if !self.guard_scan_not_active(BusyOp::RecoverySnapshotBrowse, None) {
+                                return Vec::new();
+                            }
                             let parent = self
                                 .recovery_snapshot_rel_path
                                 .parent()
@@ -8165,6 +9262,10 @@ impl AppState {
                                 && entry.is_dir
                             {
                                 let rel_path = entry.rel_path.clone();
+                                if !self.guard_scan_not_active(BusyOp::RecoverySnapshotBrowse, None)
+                                {
+                                    return Vec::new();
+                                }
                                 self.start_busy(BusyOp::RecoverySnapshotBrowse, None);
                                 vec![TuiEffect::DispatchCore(CoreCommand::BrowseSnapshotDir {
                                     snapshot_id,
@@ -8179,6 +9280,9 @@ impl AppState {
                         self.recovery_snapshots.len(),
                     )) {
                         let snapshot_id = snap.id.clone();
+                        if !self.guard_scan_not_active(BusyOp::RecoverySnapshotBrowse, None) {
+                            return Vec::new();
+                        }
                         self.start_busy(BusyOp::RecoverySnapshotBrowse, None);
                         vec![TuiEffect::DispatchCore(CoreCommand::BrowseSnapshotDir {
                             snapshot_id,
@@ -8189,6 +9293,37 @@ impl AppState {
                     }
                 }
                 RecoverySubView::DeepScan => {
+                    if self.recovery_view_tree_mode && !self.recovery_virtual_tree.is_empty() {
+                        let rows = self.recovery_virtual_tree_rows();
+                        if let Some(row) = rows
+                            .get(clamp_index(self.recovery_candidate_selected, rows.len()))
+                            .cloned()
+                        {
+                            if row.is_dir {
+                                if !self
+                                    .recovery_virtual_tree_expanded
+                                    .remove(&row.virtual_path)
+                                {
+                                    self.recovery_virtual_tree_expanded.insert(row.virtual_path);
+                                }
+                                self.mark_dirty_and_clamp_selections();
+                                return Vec::new();
+                            } else if let (Some(session_id), Some(candidate_id)) =
+                                (self.recovery_scan_session_id.clone(), row.candidate_id)
+                            {
+                                return vec![TuiEffect::DispatchCore(
+                                    CoreCommand::PreviewRecoveryCandidate {
+                                        session_id,
+                                        candidate_id,
+                                        unlocked_session_id: self
+                                            .unlocked_volume_session_id
+                                            .clone(),
+                                    },
+                                )];
+                            }
+                        }
+                        return Vec::new();
+                    }
                     let cand_len = self.filtered_recovery_candidates().len();
                     if cand_len > 0 {
                         self.apply_action(Action::RecoveryPreview)
@@ -8197,6 +9332,9 @@ impl AppState {
                         self.recovery_drives.len(),
                     )) {
                         let source_path = drive.device_path.clone();
+                        if !self.guard_scan_not_active(BusyOp::RecoverySourceInspect, None) {
+                            return Vec::new();
+                        }
                         self.start_busy(BusyOp::RecoverySourceInspect, None);
                         vec![TuiEffect::DispatchCore(
                             CoreCommand::InspectRecoverySource {
@@ -8214,6 +9352,9 @@ impl AppState {
                         self.recovery_sessions.len(),
                     )) {
                         let session_id = session.id.clone();
+                        if !self.guard_scan_not_active(BusyOp::RecoverySessionLoad, None) {
+                            return Vec::new();
+                        }
                         self.start_busy(BusyOp::RecoverySessionLoad, None);
                         vec![TuiEffect::DispatchCore(CoreCommand::LoadRecoverySession {
                             session_id,
@@ -8242,11 +9383,12 @@ impl AppState {
     }
 
     fn toggle_current_selection(&mut self) -> Vec<TuiEffect> {
-        if self
-            .confirm_modal
-            .as_ref()
-            .is_some_and(|m| matches!(m.action, ConfirmAction::CleanCollectorBasket { .. }))
-        {
+        if self.confirm_modal.as_ref().is_some_and(|m| {
+            matches!(
+                m.action,
+                ConfirmAction::CleanCollectorBasket { .. } | ConfirmAction::CleanLargeFiles { .. }
+            )
+        }) {
             if let Some(review) = &mut self.basket_risk_review
                 && review.requires_acknowledgment()
             {
@@ -8435,6 +9577,20 @@ impl AppState {
                                 );
                             } else {
                                 self.media_selected.insert(item.path.clone());
+                                if let Some(parent) = item
+                                    .path
+                                    .parent()
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    *self
+                                        .config
+                                        .media_selection_learning
+                                        .override_counts
+                                        .entry(parent)
+                                        .or_insert(0) += 1;
+                                    self.config_dirty = true;
+                                }
                             }
                         }
                     }
@@ -8553,6 +9709,35 @@ impl AppState {
                     Vec::new()
                 }
                 RecoverySubView::DeepScan => {
+                    if self.recovery_view_tree_mode && !self.recovery_virtual_tree.is_empty() {
+                        let rows = self.recovery_virtual_tree_rows();
+                        let idx = clamp_index(self.recovery_candidate_selected, rows.len());
+                        if let Some(row) = rows.get(idx).cloned() {
+                            if let Some(id) = row.candidate_id {
+                                if !self.recovery_selected_candidate_ids.remove(&id) {
+                                    self.recovery_selected_candidate_ids.insert(id);
+                                }
+                            } else if row.is_dir {
+                                let ids = collect_virtual_tree_dir_candidate_ids(
+                                    &self.recovery_virtual_tree,
+                                    &row.virtual_path,
+                                );
+                                if !ids.is_empty() {
+                                    let all_selected = ids.iter().all(|id| {
+                                        self.recovery_selected_candidate_ids.contains(id)
+                                    });
+                                    for id in ids {
+                                        if all_selected {
+                                            self.recovery_selected_candidate_ids.remove(&id);
+                                        } else {
+                                            self.recovery_selected_candidate_ids.insert(id);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return Vec::new();
+                    }
                     let filtered = self.filtered_recovery_candidates();
                     let idx = clamp_index(self.recovery_candidate_selected, filtered.len());
                     if let Some(cand) = filtered.get(idx) {
@@ -8593,17 +9778,25 @@ impl AppState {
     ) -> ConfirmModal {
         let cur = check.current_version.trim_start_matches(['v', 'V']);
         let lat = check.latest_version.trim_start_matches(['v', 'V']);
-        let asset_line = check
-            .asset_name
+        let planned_asset = self.planned_update_asset_name(check);
+        let asset_line = planned_asset
             .as_deref()
-            .unwrap_or("(auto-detected release archive)");
-        let sha_note = tr(self.language, "update.sha256_verified_note");
-        let mut message = tr_pick(
+            .unwrap_or_else(|| tr(self.language, "tui.update.auto_detected_asset"));
+        let sha_note = if self.update_install_target.external_manager_info().is_some() {
+            ""
+        } else {
+            tr(self.language, "update.sha256_verified_note")
+        };
+        let mut message = tr_fmt(
             self.language,
-            &format!("Upgrade broomie v{cur} → v{lat}?\n\nAsset: {asset_line}\n{sha_note}"),
-            &format!("Nâng cấp broomie v{cur} → v{lat}?\n\nGói tải: {asset_line}\n{sha_note}"),
-        )
-        .to_string();
+            "tui.update.confirm_upgrade_msg",
+            &[
+                ("cur", cur),
+                ("lat", lat),
+                ("asset", asset_line),
+                ("sha_note", sha_note),
+            ],
+        );
         let bg_items = self.active_background_work_for_update();
         if let Some(note) = extra_note {
             message.push_str("\n\n");
@@ -8688,6 +9881,10 @@ impl AppState {
             return vec![TuiEffect::CopyClipboard(cmd)];
         }
         let Some(check) = self.update_check.clone() else {
+            if self.is_scan_active(BusyOp::UpdateCheck, Some("scan.update_check")) {
+                self.notify_scan_already_running();
+                return Vec::new();
+            }
             self.update_manual_recheck = false;
             let label = tr(self.language, "update.checking").to_string();
             self.start_busy(BusyOp::UpdateCheck, Some(label));
@@ -8722,6 +9919,10 @@ impl AppState {
             return vec![TuiEffect::CopyClipboard(cmd)];
         }
         let Some(check) = self.update_check.clone() else {
+            if self.is_scan_active(BusyOp::UpdateCheck, Some("scan.update_check")) {
+                self.notify_scan_already_running();
+                return Vec::new();
+            }
             self.update_force_after_check = true;
             self.update_manual_recheck = false;
             let label = tr(self.language, "update.checking").to_string();
@@ -9282,11 +10483,91 @@ impl AppState {
             37 => {
                 self.config.helper_opt_in_enabled = !self.config.helper_opt_in_enabled;
                 self.config_dirty = true;
+                if self.is_scan_active(BusyOp::HelperStatus, None) {
+                    return Vec::new();
+                }
                 self.start_busy(
                     BusyOp::HelperStatus,
                     Some(tr(self.language, "helper.refresh_btn").to_string()),
                 );
                 return vec![TuiEffect::DispatchCore(CoreCommand::GetHelperStatus)];
+            }
+            38 => {
+                let next = self.ui_mode().toggle();
+                return self.apply_ui_mode_change(next, None);
+            }
+            39 => {
+                self.prompt_modal = Some(PromptModal::new(
+                    tr(self.language, "tui.settings.custom_hooks"),
+                    tr(self.language, "tui.disk.hooks_empty_hint"),
+                    "",
+                    false,
+                    PromptAction::AddCustomDiskHookSpec,
+                ));
+            }
+            40 => {
+                self.config.ddrescue_thermal_pause_celsius =
+                    match self.config.ddrescue_thermal_pause_celsius {
+                        None => Some(50),
+                        Some(50) => Some(55),
+                        Some(55) => Some(60),
+                        Some(60) => Some(65),
+                        Some(65) => Some(70),
+                        _ => None,
+                    };
+                self.config_dirty = true;
+            }
+            41 => {
+                self.config.agent_flight_recorder_enabled =
+                    !self.config.agent_flight_recorder_enabled;
+                self.config_dirty = true;
+            }
+            42 => {
+                self.config.mcp_firewall_enabled = !self.config.mcp_firewall_enabled;
+                self.config_dirty = true;
+            }
+            43 => {
+                self.config.explainer_ai_opt_in = !self.config.explainer_ai_opt_in;
+                self.config_dirty = true;
+            }
+            44 => {
+                let cur = self
+                    .config
+                    .prometheus_bind
+                    .as_deref()
+                    .unwrap_or("127.0.0.1:9464");
+                self.prompt_modal = Some(PromptModal::new(
+                    tr(self.language, "prometheus.title"),
+                    tr(self.language, "prometheus.opt_in_note"),
+                    cur,
+                    false,
+                    PromptAction::SetPrometheusBindAddr,
+                ));
+            }
+            45 => {
+                let kinds = [
+                    DatasetPackKind::GeoIpCountryMmdb,
+                    DatasetPackKind::GeoIpAsnMmdb,
+                    DatasetPackKind::Winapp2Ini,
+                    DatasetPackKind::NsrlBloomFilter,
+                ];
+                let idx = self.dataset_selected_idx % kinds.len();
+                let kind = kinds[idx];
+                self.dataset_selected_idx = (idx + 1) % kinds.len();
+                let seed = self
+                    .dataset_statuses
+                    .iter()
+                    .find(|d| d.kind == kind)
+                    .and_then(|d| d.path.as_ref())
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                self.prompt_modal = Some(PromptModal::new(
+                    tr(self.language, "datasets.title"),
+                    tr(self.language, "datasets.download_url_label"),
+                    seed,
+                    false,
+                    PromptAction::InstallDatasetPackSource { kind },
+                ));
             }
             _ => {}
         }
@@ -9446,6 +10727,36 @@ impl AppState {
             );
             return;
         }
+        if matches!(self.active_tab, TabId::Disk | TabId::Dupes)
+            && self.disk_subview == DiskSubView::LargeOld
+        {
+            let guard = SafetyGuard::new(&self.paths, self.profile.privilege);
+            let candidates: Vec<PathBuf> = self
+                .filtered_large_files()
+                .into_iter()
+                .filter(|e| !e.is_cloud_placeholder && !guard.is_protected_path(&e.path))
+                .map(|e| e.path.clone())
+                .collect();
+            let all_selected = !candidates.is_empty()
+                && candidates
+                    .iter()
+                    .all(|p| self.selected_large_paths.contains(p));
+            for path in &candidates {
+                if all_selected {
+                    self.selected_large_paths.remove(path);
+                } else {
+                    self.selected_large_paths.insert(path.clone());
+                }
+            }
+            let count = if all_selected { 0 } else { candidates.len() };
+            let msg = tr_fmt(
+                self.language,
+                "gui.disk.select_visible",
+                &[("count", &count.to_string())],
+            );
+            self.set_banner(StatusLevel::Success, msg);
+            return;
+        }
         if self.active_tab == TabId::DevCaches && self.dev_subview == DevSubView::AgentStorage {
             let before = self.selected_agent_storage_ids.len();
             if let Some(report) = &self.agent_storage {
@@ -9598,37 +10909,197 @@ impl AppState {
         }
     }
 
-    fn selected_large_file_clean_items(&self) -> Vec<CleanItem> {
+    fn selected_large_file_basket_items(&self) -> Vec<broomie_core::analyzer::BasketItem> {
         self.large_files
             .iter()
             .filter(|e| self.selected_large_paths.contains(&e.path))
-            .map(|e| {
-                let file_name = e
-                    .path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| e.path.display().to_string());
-                CleanItem {
-                    id: format!("disk.large:{}", e.path.display()),
-                    cleaner_id: "disk.large".to_string(),
-                    label: file_name,
-                    path: e.path.clone(),
-                    allowed_root: e.path.parent().map(std::path::Path::to_path_buf),
-                    size_bytes: e.size_bytes,
-                    file_count: 1,
-                    category: CleanerCategory::System,
-                    risk: RiskLevel::Moderate,
-                    method: CleanMethod::FileDelete,
-                    selected_by_default: false,
-                    requires_elevation: None,
-                    active_pids: Vec::new(),
-                    activity: None,
-                    guard_process_names: Vec::new(),
-                    guard_app_label: None,
-                    notes: Some(format!("Modified at {}", e.modified_at.to_rfc3339())),
-                }
+            .map(|e| broomie_core::analyzer::BasketItem {
+                path: e.path.clone(),
+                size_bytes: e.local_bytes(),
+                is_dir: false,
+                category: broomie_core::analyzer::classify_file_visual_category(&e.path),
             })
             .collect()
+    }
+
+    fn confirm_risk_reviewed_basket_clean(
+        &mut self,
+        title: String,
+        message: String,
+        items: Vec<broomie_core::analyzer::BasketItem>,
+        is_large_files: bool,
+    ) -> Vec<TuiEffect> {
+        let make_action = |items: Vec<broomie_core::analyzer::BasketItem>| {
+            if is_large_files {
+                ConfirmAction::CleanLargeFiles { items }
+            } else {
+                ConfirmAction::CleanCollectorBasket { items }
+            }
+        };
+        let risk_state = self.basket_risk_review.as_ref();
+        if risk_state.is_some_and(|r| r.scanning) {
+            self.confirm_modal = Some(ConfirmModal {
+                title,
+                message,
+                action: make_action(items),
+            });
+            self.set_banner(
+                StatusLevel::Warning,
+                tr(self.language, "space_lens.basket_risk_error_wait"),
+            );
+            return Vec::new();
+        }
+        if let Some(review) = risk_state
+            && !review.is_ready_for(&items)
+        {
+            let err_banner = review.error.clone().unwrap_or_else(|| {
+                tr(self.language, "space_lens.basket_risk_error_wait").to_string()
+            });
+            self.confirm_modal = Some(ConfirmModal {
+                title,
+                message,
+                action: make_action(items),
+            });
+            self.set_banner(StatusLevel::Error, err_banner);
+            return Vec::new();
+        }
+        if risk_state.is_some_and(|r| r.all_hard_blocked(&items)) {
+            self.confirm_modal = Some(ConfirmModal {
+                title,
+                message,
+                action: make_action(items),
+            });
+            self.set_banner(
+                StatusLevel::Error,
+                tr(self.language, "space_lens.basket_risk_error_all_blocked"),
+            );
+            return Vec::new();
+        }
+        if risk_state.is_some_and(|r| r.requires_acknowledgment() && !r.acknowledged) {
+            self.confirm_modal = Some(ConfirmModal {
+                title,
+                message,
+                action: make_action(items),
+            });
+            self.set_banner(
+                StatusLevel::Warning,
+                tr(self.language, "space_lens.basket_risk_error_ack"),
+            );
+            return Vec::new();
+        }
+        let allow_nested_project_markers = self
+            .basket_risk_review
+            .take()
+            .is_some_and(|r| r.requires_acknowledgment() && r.acknowledged);
+        let label = tr(self.language, "status.cleaning").to_string();
+        if is_large_files {
+            self.pending_large_files_clean = true;
+        } else {
+            self.pending_basket_clean_refresh = true;
+        }
+        self.start_busy(BusyOp::Clean, Some(label));
+        let cmd = CoreCommand::CleanCollectorBasket {
+            items,
+            mode: self.cleaner_deletion_mode,
+            allow_nested_project_markers,
+        };
+        self.pending_locksmith_command = Some(cmd.clone());
+        vec![TuiEffect::DispatchCore(cmd)]
+    }
+
+    fn apply_ui_mode_change(
+        &mut self,
+        mode: UiMode,
+        promoted_target: Option<&str>,
+    ) -> Vec<TuiEffect> {
+        let prev = self.config.ui_mode;
+        self.config.ui_mode = mode;
+        self.config_dirty = true;
+        let mut bounced: Vec<&'static str> = Vec::new();
+
+        if !mode.is_power() {
+            if !self.dev_subview.visible_in(mode) {
+                self.dev_subview = DevSubView::Caches;
+                bounced.push("Dev");
+            }
+            if !self.recovery_subview.visible_in(mode) {
+                self.recovery_subview = RecoverySubView::TrashUndo;
+                bounced.push("Recovery");
+            }
+            if !self.monitor_subview.visible_in(mode) {
+                self.monitor_subview = MonitorSubView::Overview;
+                bounced.push("Monitor");
+            }
+            if !self.agents_subview.visible_in(mode) {
+                self.agents_subview = AgentsSubView::Agents;
+                bounced.push("Agents");
+            }
+            if !self.disk_view_mode.visible_in(mode) {
+                self.disk_view_mode = SpaceLensViewMode::Tree;
+                bounced.push("Space Lens");
+            }
+            if self.disk_size_basis != DiskSizeBasis::Allocated {
+                self.disk_size_basis = DiskSizeBasis::Allocated;
+            }
+            self.disk_include_readonly_mounts = false;
+            if !self.tools_subview.visible_in(mode) {
+                if self.active_tab == TabId::AppsUpgrades {
+                    self.tools_subview = ToolsSubView::Apps;
+                    self.last_apps_subview = ToolsSubView::Apps;
+                } else {
+                    self.tools_subview = ToolsSubView::Update;
+                    self.last_system_subview = ToolsSubView::Update;
+                }
+                bounced.push("Tools");
+            }
+            if self.cleaner_deletion_mode == DeletionMode::Shred {
+                self.cleaner_deletion_mode = DeletionMode::Trash;
+                bounced.push("Shred");
+            }
+            if self.dev_deletion_mode == DeletionMode::Shred {
+                self.dev_deletion_mode = DeletionMode::Permanent;
+            }
+        }
+        self.mark_dirty_and_clamp_selections();
+
+        if prev != mode {
+            if mode.is_power() {
+                let title = tr(self.language, "ui_mode.toast_power_title").to_string();
+                let detail = if let Some(target) = promoted_target {
+                    tr_fmt(
+                        self.language,
+                        "ui_mode.toast_auto_promoted_detail",
+                        &[("target", target)],
+                    )
+                } else {
+                    tr(self.language, "ui_mode.toast_power_detail").to_string()
+                };
+                self.set_banner_only(StatusLevel::Info, format!("{title} — {detail}"));
+                self.push_toast(StatusLevel::Info, title, detail);
+            } else {
+                let title = tr(self.language, "ui_mode.toast_standard_title").to_string();
+                let detail = if bounced.is_empty() {
+                    tr(self.language, "ui_mode.toast_standard_detail").to_string()
+                } else {
+                    let from = bounced.join(", ");
+                    tr_fmt(
+                        self.language,
+                        "ui_mode.toast_standard_bounced_detail",
+                        &[("from", &from)],
+                    )
+                };
+                self.set_banner_only(StatusLevel::Info, format!("{title} — {detail}"));
+                self.push_toast(StatusLevel::Info, title, detail);
+            }
+        }
+
+        let mut effects = vec![TuiEffect::DispatchCore(CoreCommand::SaveConfig(
+            self.config.clone(),
+        ))];
+        if mode.is_power() && self.tools_subview == ToolsSubView::Settings {
+            effects.push(TuiEffect::DispatchCore(CoreCommand::ListDatasetStatuses));
+        }
+        effects
     }
 
     fn selected_dupes_and_hygiene_clean_items(&self) -> Vec<CleanItem> {
@@ -9849,10 +11320,13 @@ impl AppState {
     /// Formats the currently selected diagnostic entry (if any) as a redacted Markdown Diagnostic Report.
     pub fn selected_diagnostic_report(&self) -> Option<String> {
         let filtered = self.filtered_diagnostic_logs();
+        let env = self.build_diagnostic_environment();
         filtered
             .get(clamp_index(self.logs_selected, filtered.len()))
             .copied()
-            .map(|entry| format_selected_diagnostic_report(entry, &self.profile))
+            .map(|entry| {
+                format_selected_diagnostic_report_with_env(entry, &self.profile, Some(&env))
+            })
     }
 
     /// Formats all currently visible/filtered diagnostic entries as a redacted Markdown Diagnostic Report.
@@ -9861,9 +11335,11 @@ impl AppState {
         if filtered.is_empty() {
             return None;
         }
-        let report = format_filtered_diagnostic_report(
+        let env = self.build_diagnostic_environment();
+        let report = format_filtered_diagnostic_report_with_env(
             &filtered,
             &self.profile,
+            Some(&env),
             self.log_filter,
             self.log_session_filter,
             self.search_input.value(),
@@ -10144,26 +11620,38 @@ impl AppState {
         match self.dev_subview {
             DevSubView::Caches => {
                 if !self.dev_scanned {
-                    self.trigger_tab_scan()
+                    self.trigger_tab_scan_inner(false)
                 } else {
                     Vec::new()
                 }
             }
-            DevSubView::AiModels if self.ai_models.is_none() => {
+            DevSubView::AiModels
+                if self.ai_models.is_none()
+                    && !self.is_scan_active(BusyOp::AiModels, Some("scan.ai_models")) =>
+            {
                 self.start_busy(BusyOp::AiModels, Some(scan_label));
                 vec![TuiEffect::DispatchCore(CoreCommand::ScanAiModels)]
             }
-            DevSubView::AgentStorage if self.agent_storage.is_none() => {
+            DevSubView::AgentStorage
+                if self.agent_storage.is_none()
+                    && !self.is_scan_active(BusyOp::AgentStorage, Some("scan.agent_storage")) =>
+            {
                 self.start_busy(BusyOp::AgentStorage, Some(scan_label));
                 vec![TuiEffect::DispatchCore(CoreCommand::ScanAgentStorage)]
             }
-            DevSubView::GitHygiene if self.git_hygiene.is_none() => {
+            DevSubView::GitHygiene
+                if self.git_hygiene.is_none()
+                    && !self.is_scan_active(BusyOp::GitHygiene, Some("scan.git_hygiene")) =>
+            {
                 self.start_busy(BusyOp::GitHygiene, Some(scan_label));
                 vec![TuiEffect::DispatchCore(CoreCommand::ScanGitHygiene {
                     roots: vec![self.paths.home.clone()],
                 })]
             }
-            DevSubView::DevInfra if self.dev_infra.is_none() => {
+            DevSubView::DevInfra
+                if self.dev_infra.is_none()
+                    && !self.is_scan_active(BusyOp::DevInfra, Some("scan.dev_infra")) =>
+            {
                 self.start_busy(BusyOp::DevInfra, Some(scan_label));
                 vec![TuiEffect::DispatchCore(CoreCommand::ScanDevInfra)]
             }
@@ -10174,25 +11662,40 @@ impl AppState {
     fn effects_for_tools_subview(&mut self) -> Vec<TuiEffect> {
         let scan_label = tr(self.language, "status.scanning").to_string();
         match self.tools_subview {
-            ToolsSubView::Persistence if self.persistence_audit.is_none() => {
+            ToolsSubView::Persistence
+                if self.persistence_audit.is_none()
+                    && !self.is_scan_active(BusyOp::PersistenceAudit, Some("scan.persistence")) =>
+            {
                 self.start_busy(BusyOp::PersistenceAudit, Some(scan_label));
                 vec![TuiEffect::DispatchCore(CoreCommand::AuditPersistence {
                     hide_verified_os: self.persistence_hide_verified_os,
                 })]
             }
-            ToolsSubView::Secrets if self.secret_hygiene.is_none() => {
+            ToolsSubView::Secrets
+                if self.secret_hygiene.is_none()
+                    && !self.is_scan_active(BusyOp::SecretHygiene, Some("scan.secret_hygiene")) =>
+            {
                 self.start_busy(BusyOp::SecretHygiene, Some(scan_label));
                 vec![TuiEffect::DispatchCore(CoreCommand::AuditSecretHygiene {
                     max_files: 500,
                 })]
             }
-            ToolsSubView::Privacy if self.privacy_permissions.is_none() => {
+            ToolsSubView::Privacy
+                if self.privacy_permissions.is_none()
+                    && !self.is_scan_active(
+                        BusyOp::PrivacyPermissions,
+                        Some("scan.privacy_permissions"),
+                    ) =>
+            {
                 self.start_busy(BusyOp::PrivacyPermissions, Some(scan_label));
                 vec![TuiEffect::DispatchCore(
                     CoreCommand::AuditPrivacyPermissions,
                 )]
             }
             ToolsSubView::Upgrades if self.universal_upgrade_plan.is_none() => {
+                if self.is_scan_active(BusyOp::UniversalUpgradePlan, Some("scan.upgrade_plan")) {
+                    return Vec::new();
+                }
                 self.start_busy(
                     BusyOp::UniversalUpgradePlan,
                     Some(tr(self.language, "upgrade.preview_plan").to_string()),
@@ -10201,7 +11704,9 @@ impl AppState {
                     vec![TuiEffect::DispatchCore(CoreCommand::PlanUniversalUpgrade {
                         policy_override: None,
                     })];
-                if self.outdated_report.is_none() {
+                if self.outdated_report.is_none()
+                    && !self.is_scan_active(BusyOp::ToolsOutdated, Some("scan.outdated"))
+                {
                     self.start_busy(BusyOp::ToolsOutdated, Some(scan_label));
                     effects.push(TuiEffect::DispatchCore(CoreCommand::ScanOutdatedPackages));
                 }
@@ -10230,7 +11735,11 @@ impl AppState {
             }],
             ToolsSubView::Settings => {
                 let mut effects = vec![TuiEffect::RefreshDaemonJobs];
-                if self.helper_status.is_none() {
+                if self.is_power_mode() && self.dataset_statuses.is_empty() {
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::ListDatasetStatuses));
+                }
+                if self.helper_status.is_none() && !self.is_scan_active(BusyOp::HelperStatus, None)
+                {
                     self.start_busy(BusyOp::HelperStatus, None);
                     effects.push(TuiEffect::DispatchCore(CoreCommand::GetHelperStatus));
                 }
@@ -10245,6 +11754,7 @@ impl AppState {
 
     fn switch_to_tab(&mut self, tab: TabId) {
         self.active_tab = tab;
+        let mode = self.ui_mode();
         match tab {
             TabId::Disk => {
                 if self.disk_subview == DiskSubView::Duplicates {
@@ -10254,13 +11764,39 @@ impl AppState {
             TabId::Dupes => {
                 self.disk_subview = DiskSubView::Duplicates;
             }
-            TabId::AppsUpgrades => {
-                if !APPS_UPGRADES_SUBVIEWS.contains(&self.tools_subview) {
-                    self.tools_subview = self.last_apps_subview;
-                }
+            TabId::DevCaches if !self.dev_subview.visible_in(mode) => {
+                self.dev_subview = DevSubView::Caches;
             }
-            TabId::SystemSettings if !SYSTEM_SETTINGS_SUBVIEWS.contains(&self.tools_subview) => {
-                self.tools_subview = self.last_system_subview;
+            TabId::Monitor if !self.monitor_subview.visible_in(mode) => {
+                self.monitor_subview = MonitorSubView::Overview;
+            }
+            TabId::Agents if !self.agents_subview.visible_in(mode) => {
+                self.agents_subview = AgentsSubView::Agents;
+            }
+            TabId::Recovery if !self.recovery_subview.visible_in(mode) => {
+                self.recovery_subview = RecoverySubView::TrashUndo;
+            }
+            TabId::AppsUpgrades
+                if !APPS_UPGRADES_SUBVIEWS.contains(&self.tools_subview)
+                    || !self.tools_subview.visible_in(mode) =>
+            {
+                let target = if self.last_apps_subview.visible_in(mode) {
+                    self.last_apps_subview
+                } else {
+                    ToolsSubView::Apps
+                };
+                self.tools_subview = target;
+            }
+            TabId::SystemSettings
+                if !SYSTEM_SETTINGS_SUBVIEWS.contains(&self.tools_subview)
+                    || !self.tools_subview.visible_in(mode) =>
+            {
+                let target = if self.last_system_subview.visible_in(mode) {
+                    self.last_system_subview
+                } else {
+                    ToolsSubView::Update
+                };
+                self.tools_subview = target;
             }
             _ => {}
         }
@@ -10288,7 +11824,17 @@ impl AppState {
         }
     }
 
-    fn trigger_junk_radar_scan(&mut self, scan_label: Option<String>) -> Vec<TuiEffect> {
+    fn trigger_junk_radar_scan(
+        &mut self,
+        scan_label: Option<String>,
+        notify_if_busy: bool,
+    ) -> Vec<TuiEffect> {
+        if self.is_scan_active(BusyOp::JunkReport, Some("scan.junk_radar")) {
+            if notify_if_busy {
+                self.notify_scan_already_running();
+            }
+            return Vec::new();
+        }
         self.start_busy(BusyOp::JunkReport, scan_label.clone());
         self.start_busy(BusyOp::AuditLogs, scan_label);
         self.start_busy(BusyOp::RadarTimer, None);
@@ -10308,11 +11854,16 @@ impl AppState {
     fn effects_for_agents_subview(&mut self) -> Vec<TuiEffect> {
         match self.agents_subview {
             AgentsSubView::Agents => {
+                if self.is_scan_active(BusyOp::AgentsScan, Some("scan.agents")) {
+                    return Vec::new();
+                }
                 self.start_busy(BusyOp::AgentsScan, None);
                 vec![TuiEffect::DispatchCore(CoreCommand::ScanAgents)]
             }
             AgentsSubView::UsageCost => {
-                if self.agent_usage.is_none() {
+                if self.agent_usage.is_none()
+                    && !self.is_scan_active(BusyOp::AgentUsage, Some("scan.agent_usage"))
+                {
                     self.start_busy(BusyOp::AgentUsage, None);
                     vec![TuiEffect::DispatchCore(CoreCommand::ScanAgentUsage {
                         persist_offsets: true,
@@ -10322,7 +11873,9 @@ impl AppState {
                 }
             }
             AgentsSubView::McpSecurity => {
-                if self.mcp_security.is_none() {
+                if self.mcp_security.is_none()
+                    && !self.is_scan_active(BusyOp::McpSecurity, Some("scan.mcp_security"))
+                {
                     let roots = vec![self.disk_root.clone()];
                     self.start_busy(BusyOp::McpSecurity, None);
                     vec![TuiEffect::DispatchCore(CoreCommand::AuditMcpSecurity {
@@ -10335,20 +11888,24 @@ impl AppState {
             }
             AgentsSubView::FlightRecorder => {
                 let mut effects = Vec::new();
-                if self.flight_sessions.is_empty() {
+                if self.flight_sessions.is_empty()
+                    && !self.is_scan_active(BusyOp::FlightSessions, None)
+                {
                     self.start_busy(BusyOp::FlightSessions, None);
                     effects.push(TuiEffect::DispatchCore(
                         CoreCommand::ListAgentFlightSessions { limit: 50 },
                     ));
                 }
-                if self.mcp_firewall.is_none() {
+                if self.mcp_firewall.is_none()
+                    && !self.is_scan_active(BusyOp::McpFirewall, Some("scan.mcp_firewall"))
+                {
                     self.start_busy(BusyOp::McpFirewall, None);
                     effects.push(TuiEffect::DispatchCore(CoreCommand::SampleMcpFirewall));
                 }
                 effects
             }
             AgentsSubView::Proposals => Vec::new(),
-            AgentsSubView::JunkRadar => self.trigger_junk_radar_scan(None),
+            AgentsSubView::JunkRadar => self.trigger_junk_radar_scan(None, false),
         }
     }
 
@@ -10556,7 +12113,7 @@ impl AppState {
                     TuiEffect::DispatchCore(CoreCommand::ListAppSleepStates),
                 ]
             }
-            MonitorSubView::JunkRadar => self.trigger_junk_radar_scan(None),
+            MonitorSubView::JunkRadar => self.trigger_junk_radar_scan(None, false),
             _ => Vec::new(),
         }
     }
@@ -10602,20 +12159,24 @@ impl AppState {
                     }
                 }
             }
-            DiskSubView::LargeOld => {
-                let files = self.filtered_large_files();
-                let idx = clamp_index(self.disk_selected, files.len());
-                files
-                    .get(idx)
-                    .map(|f| (f.path.clone(), f.size_bytes, false))
-            }
-            DiskSubView::Duplicates | DiskSubView::Basket | DiskSubView::Insights => None,
+            DiskSubView::LargeOld
+            | DiskSubView::Duplicates
+            | DiskSubView::Basket
+            | DiskSubView::Insights => None,
         };
         let Some((path, size_bytes, is_dir)) = target else {
             self.set_banner(StatusLevel::Info, tr(self.language, "cleaner.no_selection"));
             return;
         };
-        let outcome = self.collector_basket.add(&path, size_bytes, is_dir);
+        let is_cloud_placeholder = self
+            .disk_scan_extras
+            .as_ref()
+            .and_then(|e| e.provenance_by_path.get(&path))
+            .is_some_and(|f| f.contains(NodeProvenanceFlags::CLOUD_PLACEHOLDER));
+        let effective_size_bytes = if is_cloud_placeholder { 0 } else { size_bytes };
+        let outcome = self
+            .collector_basket
+            .add(&path, effective_size_bytes, is_dir);
         let msg = match outcome {
             BasketAddOutcome::Added => format!(
                 "{}: {} ({} · {})",
@@ -10700,7 +12261,9 @@ impl AppState {
             DiskSubView::LargeOld => {
                 let large_is_fresh = !self.disk_rescan_needed
                     && self.large_files_scanned_root.as_deref() == Some(root.as_path());
-                if !large_is_fresh {
+                if !large_is_fresh
+                    && !self.is_scan_active(BusyOp::DiskLargeOld, Some("scan.large_old"))
+                {
                     self.pending_large_files_root = Some(root.clone());
                     let scan_label = tr(self.language, "status.scanning").to_string();
                     self.start_busy(BusyOp::DiskLargeOld, Some(scan_label));
@@ -10709,13 +12272,16 @@ impl AppState {
                         filter: LargeOldFilter {
                             min_size_bytes: self.large_threshold_bytes(),
                             min_age_days: self.large_age_filter.min_days(),
-                            top: 50,
+                            top: 500,
+                            include_cloud_placeholders: self.large_include_cloud_placeholders,
                         },
                     }));
                 }
             }
             DiskSubView::Duplicates => {
-                if self.broken_files.is_none() {
+                if self.broken_files.is_none()
+                    && !self.is_scan_active(BusyOp::DiskBrokenFiles, Some("scan.broken_files"))
+                {
                     self.start_busy(BusyOp::DiskBrokenFiles, None);
                     effects.push(TuiEffect::DispatchCore(CoreCommand::ScanBrokenFiles {
                         root,
@@ -10797,6 +12363,9 @@ impl AppState {
             HiddenSpaceInsightGuidance::ReviewInLargeOld { path, min_age_days } => {
                 self.disk_subview = DiskSubView::LargeOld;
                 self.disk_selected = 0;
+                if !self.guard_scan_not_active(BusyOp::DiskLargeOld, Some("scan.large_old")) {
+                    return Vec::new();
+                }
                 self.pending_large_files_root = Some(path.clone());
                 let scan_label = tr(self.language, "status.scanning").to_string();
                 self.start_busy(BusyOp::DiskLargeOld, Some(scan_label));
@@ -10805,7 +12374,8 @@ impl AppState {
                     filter: LargeOldFilter {
                         min_size_bytes: self.large_threshold_bytes(),
                         min_age_days: Some(min_age_days),
-                        top: 50,
+                        top: 500,
+                        include_cloud_placeholders: self.large_include_cloud_placeholders,
                     },
                 })]
             }
@@ -10820,6 +12390,10 @@ impl AppState {
 
     fn request_apply_universal_upgrade(&mut self) -> Vec<TuiEffect> {
         let Some(plan) = &self.universal_upgrade_plan else {
+            if !self.guard_scan_not_active(BusyOp::UniversalUpgradePlan, Some("scan.upgrade_plan"))
+            {
+                return Vec::new();
+            }
             self.start_busy(
                 BusyOp::UniversalUpgradePlan,
                 Some(tr(self.language, "upgrade.preview_plan").to_string()),
@@ -10950,6 +12524,19 @@ impl AppState {
     }
 
     fn request_search_lost_partitions(&mut self) -> Vec<TuiEffect> {
+        self.request_search_lost_partitions_inner(true)
+    }
+
+    fn request_search_lost_partitions_inner(&mut self, notify_if_busy: bool) -> Vec<TuiEffect> {
+        if self.is_scan_active(
+            BusyOp::RecoveryLostPartitions,
+            Some("scan.recovery_partitions"),
+        ) {
+            if notify_if_busy {
+                self.notify_scan_already_running();
+            }
+            return Vec::new();
+        }
         let source_path = self
             .recovery_drives
             .get(clamp_index(
@@ -10960,6 +12547,12 @@ impl AppState {
             .or_else(|| self.recovery_scan_source_path.clone())
             .or_else(|| self.ddrescue_summary.as_ref().map(|s| s.image_path.clone()));
         let Some(source_path) = source_path else {
+            if self.is_scan_active(BusyOp::RecoveryDrives, Some("scan.recovery_drives")) {
+                if notify_if_busy {
+                    self.notify_scan_already_running();
+                }
+                return Vec::new();
+            }
             self.start_busy(BusyOp::RecoveryDrives, None);
             return vec![TuiEffect::DispatchCore(CoreCommand::ListRecoveryDrives)];
         };
@@ -10976,6 +12569,10 @@ impl AppState {
         if self.active_tab != TabId::Recovery
             || self.recovery_subview != RecoverySubView::Partitions
         {
+            return Vec::new();
+        }
+        if self.is_scan_active(BusyOp::RecoveryScan, Some("scan.recovery_deep")) {
+            self.notify_scan_already_running();
             return Vec::new();
         }
         let Some(report) = &self.lost_partitions else {
@@ -11330,7 +12927,9 @@ impl AppState {
         match self.cleaner_subview {
             CleanerSubView::Items => {}
             CleanerSubView::OsTraces => {
-                if self.os_traces.is_empty() {
+                if self.os_traces.is_empty()
+                    && !self.is_scan_active(BusyOp::OsTraces, Some("scan.os_traces"))
+                {
                     self.start_busy(
                         BusyOp::OsTraces,
                         Some(tr(self.language, "status.scanning").to_string()),
@@ -11339,14 +12938,18 @@ impl AppState {
                 }
             }
             CleanerSubView::DomainPrivacy => {
-                if self.browser_domains.is_empty() {
+                if self.browser_domains.is_empty()
+                    && !self.is_scan_active(BusyOp::CleanerScan, Some("scan.browser_domains"))
+                {
                     effects.push(TuiEffect::DispatchCore(
                         CoreCommand::InspectBrowserDomainStorage,
                     ));
                 }
             }
             CleanerSubView::CloudStorage => {
-                if self.cloud_storage.is_none() {
+                if self.cloud_storage.is_none()
+                    && !self.is_scan_active(BusyOp::CleanerScan, Some("scan.cloud_storage"))
+                {
                     effects.push(TuiEffect::DispatchCore(CoreCommand::ScanCloudStorage));
                 }
             }
@@ -11552,17 +13155,22 @@ impl AppState {
         match action {
             PromptAction::ExternalVolumeScanPath => {
                 if !raw.is_empty() {
-                    let root = PathBuf::from(&raw);
-                    self.external_volume_root = Some(root.clone());
                     self.active_tab = TabId::Cleaner;
                     self.cleaner_subview = CleanerSubView::External;
-                    self.start_busy(
+                    if self.guard_scan_not_active(
                         BusyOp::ExternalVolumeScan,
-                        Some(tr(self.language, "status.scanning").to_string()),
-                    );
-                    effects.push(TuiEffect::DispatchCore(CoreCommand::ScanExternalVolume {
-                        root,
-                    }));
+                        Some("scan.external_volume"),
+                    ) {
+                        let root = PathBuf::from(&raw);
+                        self.external_volume_root = Some(root.clone());
+                        self.start_busy(
+                            BusyOp::ExternalVolumeScan,
+                            Some(tr(self.language, "status.scanning").to_string()),
+                        );
+                        effects.push(TuiEffect::DispatchCore(CoreCommand::ScanExternalVolume {
+                            root,
+                        }));
+                    }
                 }
             }
             PromptAction::CustomDiskRoot => {
@@ -11857,12 +13465,14 @@ impl AppState {
                 }
             }
             PromptAction::SlimUniversalAppsRoot => {
-                let root = (!raw.is_empty()).then(|| PathBuf::from(&raw));
-                self.slim_root = root.clone();
-                self.start_busy(BusyOp::UniversalApps, None);
-                effects.push(TuiEffect::DispatchCore(CoreCommand::ScanUniversalApps {
-                    root,
-                }));
+                if self.guard_scan_not_active(BusyOp::UniversalApps, Some("scan.universal_apps")) {
+                    let root = (!raw.is_empty()).then(|| PathBuf::from(&raw));
+                    self.slim_root = root.clone();
+                    self.start_busy(BusyOp::UniversalApps, None);
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::ScanUniversalApps {
+                        root,
+                    }));
+                }
             }
             PromptAction::InstallBaselineLabel => {
                 if !raw.is_empty() {
@@ -11980,8 +13590,10 @@ impl AppState {
             }
             PromptAction::ImportWinapp2Path => {
                 if !raw.is_empty() {
+                    let path = PathBuf::from(&raw);
+                    self.pending_winapp2_import_path = Some(path.clone());
                     effects.push(TuiEffect::ImportWinapp2File {
-                        path: PathBuf::from(&raw),
+                        path,
                         expected_sha256: None,
                         dry_run: true,
                     });
@@ -12193,7 +13805,12 @@ impl AppState {
                 }
             }
             PromptAction::RecoveryKeywordSearchSpec => {
-                if !raw.is_empty() {
+                if !raw.is_empty()
+                    && self.guard_scan_not_active(
+                        BusyOp::RecoveryKeywordSearch,
+                        Some("scan.recovery_keywords"),
+                    )
+                {
                     let source_path = self
                         .active_recovery_source_path()
                         .unwrap_or_else(|| self.disk_root.clone());
@@ -12219,33 +13836,35 @@ impl AppState {
                 }
             }
             PromptAction::RecoverySnapperDiffSpec => {
-                let parts: Vec<&str> = raw.split('|').map(str::trim).collect();
-                let config_name = parts
-                    .first()
-                    .copied()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&self.snapper_config_name)
-                    .to_string();
-                let pre_id = parts
-                    .get(1)
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(self.snapper_pre_id);
-                let post_id = parts
-                    .get(2)
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(self.snapper_post_id);
-                self.snapper_config_name = config_name.clone();
-                self.snapper_pre_id = pre_id;
-                self.snapper_post_id = post_id;
-                self.start_busy(
-                    BusyOp::RecoverySnapperDiff,
-                    Some(tr(self.language, "snapper.diff_btn").to_string()),
-                );
-                effects.push(TuiEffect::DispatchCore(CoreCommand::DiffSnapperSnapshots {
-                    config_name,
-                    pre_id,
-                    post_id,
-                }));
+                if self.guard_scan_not_active(BusyOp::RecoverySnapperDiff, None) {
+                    let parts: Vec<&str> = raw.split('|').map(str::trim).collect();
+                    let config_name = parts
+                        .first()
+                        .copied()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&self.snapper_config_name)
+                        .to_string();
+                    let pre_id = parts
+                        .get(1)
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(self.snapper_pre_id);
+                    let post_id = parts
+                        .get(2)
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(self.snapper_post_id);
+                    self.snapper_config_name = config_name.clone();
+                    self.snapper_pre_id = pre_id;
+                    self.snapper_post_id = post_id;
+                    self.start_busy(
+                        BusyOp::RecoverySnapperDiff,
+                        Some(tr(self.language, "snapper.diff_btn").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::DiffSnapperSnapshots {
+                        config_name,
+                        pre_id,
+                        post_id,
+                    }));
+                }
             }
             PromptAction::RecoverySnapperRollbackId => {
                 if let Ok(id) = raw.trim().parse::<u64>() {
@@ -12314,7 +13933,10 @@ impl AppState {
                         }
                     })
                     .collect();
-                if !members.is_empty() {
+                if !members.is_empty()
+                    && self
+                        .guard_scan_not_active(BusyOp::VirtualRaidScan, Some("scan.recovery_raid"))
+                {
                     let level = if members.len() >= 4 {
                         VirtualRaidLevel::Raid6
                     } else if members.len() == 3 {
@@ -12347,7 +13969,9 @@ impl AppState {
                 }
             }
             PromptAction::RecoveryEvacuateMount => {
-                if !raw.is_empty() {
+                if !raw.is_empty()
+                    && self.guard_scan_not_active(BusyOp::EmergencyEvacuationPlan, None)
+                {
                     let source_mount = PathBuf::from(&raw);
                     let device_id = self
                         .smart_transition_alerts
@@ -12384,7 +14008,10 @@ impl AppState {
                 }
             }
             PromptAction::MonitorEcmpTarget => {
-                if !raw.is_empty() {
+                if !raw.is_empty()
+                    && self
+                        .guard_scan_not_active(BusyOp::EcmpTraceroute, Some("scan.ecmp_traceroute"))
+                {
                     self.start_busy(
                         BusyOp::EcmpTraceroute,
                         Some(tr(self.language, "ecmp.run_btn").to_string()),
@@ -12423,7 +14050,12 @@ impl AppState {
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string)
                     .collect();
-                if !hosts.is_empty() {
+                if !hosts.is_empty()
+                    && self.guard_scan_not_active(
+                        BusyOp::RemoteUpgradePlan,
+                        Some("scan.remote_upgrade_plan"),
+                    )
+                {
                     self.start_busy(
                         BusyOp::RemoteUpgradePlan,
                         Some(tr(self.language, "homelab.remote_upgrade_dry").to_string()),
@@ -12436,7 +14068,10 @@ impl AppState {
                 }
             }
             PromptAction::DiskRemoteSshUri => {
-                if !raw.is_empty() {
+                if !raw.is_empty()
+                    && self
+                        .guard_scan_not_active(BusyOp::RemoteDiskSsh, Some("scan.remote_disk_ssh"))
+                {
                     self.start_busy(
                         BusyOp::RemoteDiskSsh,
                         Some(tr(self.language, "homelab.ssh_scan_btn").to_string()),
@@ -12445,6 +14080,89 @@ impl AppState {
                         target_uri: raw.trim().to_string(),
                     }));
                 }
+            }
+            PromptAction::VerifyMachineBundlePath => {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() && self.guard_scan_not_active(BusyOp::BundleVerify, None) {
+                    let baseline_path = PathBuf::from(trimmed);
+                    self.pending_verify_bundle_path = Some(baseline_path.clone());
+                    self.start_busy(
+                        BusyOp::BundleVerify,
+                        Some(tr(self.language, "upgrade.bundle_diff").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::VerifyMachineBundle {
+                        baseline_path,
+                    }));
+                }
+            }
+            PromptAction::InstallDatasetPackSource { kind } => {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let (src, sha) = if let Some((s, h)) = trimmed.split_once('|') {
+                        let s = s.trim();
+                        let h = h.trim();
+                        (s, (!h.is_empty()).then(|| h.to_string()))
+                    } else {
+                        (trimmed, None)
+                    };
+                    let (local_path, url) =
+                        if src.starts_with("https://") || src.starts_with("http://") {
+                            (None, Some(src.to_string()))
+                        } else {
+                            (Some(PathBuf::from(src)), None)
+                        };
+                    self.start_busy(
+                        BusyOp::DatasetStatus,
+                        Some(tr(self.language, "datasets.install_btn").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::InstallDatasetPack {
+                        kind,
+                        local_path,
+                        url,
+                        expected_sha256: sha,
+                    }));
+                }
+            }
+            PromptAction::AddCustomDiskHookSpec => {
+                let trimmed = raw.trim();
+                if trimmed.eq_ignore_ascii_case("CLEAR") {
+                    self.config.custom_disk_hooks.clear();
+                    self.config_dirty = true;
+                } else if let Some((label, cmd)) = trimmed.split_once('=') {
+                    let label = label.trim();
+                    let cmd = cmd.trim();
+                    if !label.is_empty() && !cmd.is_empty() {
+                        let id = format!(
+                            "hook_{}",
+                            label
+                                .chars()
+                                .map(|c| {
+                                    if c.is_ascii_alphanumeric() {
+                                        c.to_ascii_lowercase()
+                                    } else {
+                                        '_'
+                                    }
+                                })
+                                .collect::<String>()
+                        );
+                        self.config.custom_disk_hooks.push(CustomDiskActionHook {
+                            id,
+                            label: label.to_string(),
+                            command_template: cmd.to_string(),
+                            dry_run_supported: false,
+                        });
+                        self.config_dirty = true;
+                    }
+                }
+            }
+            PromptAction::SetPrometheusBindAddr => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("OFF") {
+                    self.config.prometheus_bind = None;
+                } else {
+                    self.config.prometheus_bind = Some(trimmed.to_string());
+                }
+                self.config_dirty = true;
             }
         }
         effects
@@ -12494,10 +14212,15 @@ impl AppState {
         if self.backend_read_only {
             Vec::new()
         } else {
-            vec![
-                TuiEffect::DispatchCore(CoreCommand::SaveConfig(self.config.clone())),
-                TuiEffect::DispatchCore(CoreCommand::InspectBrowserDomainStorage),
-            ]
+            let mut eff = vec![TuiEffect::DispatchCore(CoreCommand::SaveConfig(
+                self.config.clone(),
+            ))];
+            if !self.is_scan_active(BusyOp::CleanerScan, Some("scan.browser_domains")) {
+                eff.push(TuiEffect::DispatchCore(
+                    CoreCommand::InspectBrowserDomainStorage,
+                ));
+            }
+            eff
         }
     }
 
@@ -12654,6 +14377,10 @@ impl AppState {
             self.push_toast(StatusLevel::Info, "smart_care", msg);
             return Vec::new();
         }
+        if self.has_running_daemon_job_for_key("scan.smart_care") {
+            self.notify_scan_already_running();
+            return Vec::new();
+        }
         self.pending_smart_care_after_scan = true;
         let msg = tr(lang, "gui.dash.smart_care_scanning_to_fix").to_string();
         self.start_busy(BusyOp::SmartCareScan, Some(msg.clone()));
@@ -12679,6 +14406,10 @@ impl AppState {
             let msg = tr(lang, "gui.cleaner.clean_safe_scan_queued").to_string();
             self.set_banner_only(StatusLevel::Info, msg.clone());
             self.push_toast(StatusLevel::Info, "cleaner", msg);
+            return Vec::new();
+        }
+        if self.has_running_daemon_job_for_key("scan.cleaners") {
+            self.notify_scan_already_running();
             return Vec::new();
         }
         self.pending_clean_safe_after_scan = true;
@@ -12993,12 +14724,14 @@ impl AppState {
     ) -> String {
         let size_str = format_bytes(total_bytes);
         let elev_note = if elevated_count > 0 {
-            tr_pick(
-                self.language,
-                &format!("\n({elevated_count} item(s) require admin elevation)"),
-                &format!("\n({elevated_count} mục cần quyền quản trị)"),
+            format!(
+                "\n{}",
+                tr_fmt(
+                    self.language,
+                    "clean.confirm.elevated_require_admin_note",
+                    &[("count", &elevated_count.to_string())],
+                )
             )
-            .to_string()
         } else {
             String::new()
         };
@@ -13431,7 +15164,19 @@ impl AppState {
             );
             return;
         };
-        let candidates = select_media_similars(&report.groups, self.media_select_strategy, None);
+        let priority = (!self
+            .config
+            .media_selection_learning
+            .path_priority
+            .is_empty())
+        .then_some(
+            self.config
+                .media_selection_learning
+                .path_priority
+                .as_slice(),
+        );
+        let candidates =
+            select_media_similars(&report.groups, self.media_select_strategy, priority);
         let mut added = 0usize;
         for path in candidates {
             if self.media_selected.insert(path) {
@@ -13547,6 +15292,85 @@ impl AppState {
             action: ConfirmAction::PurgeQuarantinedFile { entry_id: entry.id },
         });
     }
+}
+
+fn command_requires_power_mode(id: &str, action: &Action) -> bool {
+    if matches!(action, Action::SelectToolsSubView(sub) if !sub.visible_in(UiMode::Standard))
+        || matches!(action, Action::SelectMonitorSubView(sub) if !sub.visible_in(UiMode::Standard))
+        || matches!(action, Action::SelectAgentsSubView(sub) if !sub.visible_in(UiMode::Standard))
+    {
+        return true;
+    }
+    matches!(
+        action,
+        Action::ToggleShredMode
+            | Action::CycleSpaceLensViewMode
+            | Action::ToggleDiskSizeBasis
+            | Action::ToggleDiskReadonlyMounts
+            | Action::RunCustomDiskHook
+            | Action::InspectBtrfsCompsize
+            | Action::ExportDiskSnapshotNcdu2
+            | Action::ScanGitHygiene
+            | Action::ScanDevInfra
+            | Action::OptimizeGitRepos
+            | Action::CompactWslVhdx
+            | Action::AuditPersistence
+            | Action::AuditSecretHygiene
+            | Action::AuditSecretHygieneAdvanced
+            | Action::AuditPrivacyPermissions
+            | Action::ScanFilenameSanitize
+            | Action::ApplyFilenameSanitize
+            | Action::ScanCorruptedVideosAndElf
+            | Action::OpenQuarantineVault
+            | Action::RecoveryCreateDdrescueImage
+            | Action::RecoverySearchLostPartitions
+            | Action::PromptEmitCleanupScript
+            | Action::PromptImportWinapp2Ini
+            | Action::PromptWipeFreeSpace
+            | Action::ScanPupThreats
+            | Action::PickWindowTarget
+            | Action::PromptVerifyMachineBundle
+    ) || matches!(
+        id,
+        "disk.snapshot_export_ncdu2"
+            | "settings.datasets"
+            | "recovery.quarantine"
+            | "cleaner.wipe_free"
+            | "security.pup_scan"
+    )
+}
+
+fn collect_virtual_tree_dir_candidate_ids(
+    nodes: &[broomie_core::recovery::VirtualTreeNode],
+    target_path: &str,
+) -> Vec<u64> {
+    fn gather_all(node: &broomie_core::recovery::VirtualTreeNode, out: &mut Vec<u64>) {
+        if let Some(id) = node.candidate_id {
+            out.push(id);
+        }
+        for child in &node.children {
+            gather_all(child, out);
+        }
+    }
+    fn find_and_gather(
+        nodes: &[broomie_core::recovery::VirtualTreeNode],
+        target_path: &str,
+        out: &mut Vec<u64>,
+    ) -> bool {
+        for node in nodes {
+            if node.virtual_path == target_path {
+                gather_all(node, out);
+                return true;
+            }
+            if find_and_gather(&node.children, target_path, out) {
+                return true;
+            }
+        }
+        false
+    }
+    let mut out = Vec::new();
+    find_and_gather(nodes, target_path, &mut out);
+    out
 }
 
 pub(crate) fn media_strategy_i18n_key(strategy: SmartSelectStrategy) -> &'static str {

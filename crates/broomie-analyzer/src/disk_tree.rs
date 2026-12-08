@@ -52,7 +52,7 @@ pub struct DiskTreeNode {
 }
 
 /// Filter parameters for finding large and/or old files.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LargeOldFilter {
     /// Minimum apparent file size in bytes.
     pub min_size_bytes: u64,
@@ -60,6 +60,9 @@ pub struct LargeOldFilter {
     pub min_age_days: Option<u64>,
     /// Maximum number of entries to return.
     pub top: usize,
+    /// Whether to include `0 B local` cloud-only dataless placeholders (OneDrive/iCloud).
+    #[serde(default)]
+    pub include_cloud_placeholders: bool,
 }
 
 /// A file matching [`LargeOldFilter`].
@@ -69,10 +72,33 @@ pub struct LargeFileEntry {
     pub path: PathBuf,
     /// Apparent file size in bytes.
     pub size_bytes: u64,
+    /// Actual allocated local SSD bytes (`0` for cloud-only placeholders).
+    #[serde(default)]
+    pub allocated_bytes: u64,
+    /// Whether this entry is a cloud-only dataless placeholder (`0` local bytes).
+    #[serde(default)]
+    pub is_cloud_placeholder: bool,
+    /// Detected cloud provider name when `is_cloud_placeholder` is `true` (e.g. `"OneDrive"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_provider: Option<String>,
     /// Age in whole days since `modified_at`.
     pub age_days: u64,
     /// Last modification timestamp.
     pub modified_at: DateTime<Utc>,
+}
+
+impl LargeFileEntry {
+    /// Returns actual local SSD bytes occupied by this file (`0` for cloud-only placeholders).
+    #[must_use]
+    pub const fn local_bytes(&self) -> u64 {
+        if self.is_cloud_placeholder {
+            0
+        } else if self.allocated_bytes > 0 {
+            self.allocated_bytes
+        } else {
+            self.size_bytes
+        }
+    }
 }
 
 /// Summary of cloud-only placeholder files (`SF_DATALESS` / Cloud Filter) encountered during
@@ -110,6 +136,8 @@ impl NodeProvenanceFlags {
     pub const PERMISSION_DENIED: Self = Self(1 << 5);
     /// Directory or file resides in a sibling Git worktree dependency cache eligible for CoW reflink dedup.
     pub const REFLINK_RECLAIMABLE: Self = Self(1 << 6);
+    /// File is a cloud-only dataless placeholder (`SF_DATALESS` / Cloud Filter) occupying `0 B` locally.
+    pub const CLOUD_PLACEHOLDER: Self = Self(1 << 7);
 
     /// Returns the raw bitmask value.
     #[must_use]
@@ -164,7 +192,7 @@ pub struct DiskTreeScanExtras {
     pub permission_denied_count: u64,
     /// Sample of unreadable directory paths (capped at [`MAX_UNREADABLE_PATHS`]).
     pub unreadable_paths: Vec<PathBuf>,
-    /// Special provenance flags keyed by path (`SKIPPED_MOUNT`, `FIRMLINK_TWIN`, `SPARSE_FILE`, etc.).
+    /// Special provenance flags keyed by path (`SKIPPED_MOUNT`, `FIRMLINK_TWIN`, `SPARSE_FILE`, `CLOUD_PLACEHOLDER`, etc.).
     pub provenance_by_path: BTreeMap<PathBuf, NodeProvenanceFlags>,
     /// Pre-compacted top files ordered by allocated bytes (computed before IPC tree compaction).
     #[serde(default)]
@@ -912,6 +940,10 @@ fn finalize_shared_candidates_into_tree(
             continue;
         }
         if cand.is_placeholder {
+            extras.record_provenance(
+                cand.full_path.clone(),
+                NodeProvenanceFlags::CLOUD_PLACEHOLDER,
+            );
             extras.cloud_stats.placeholder_files =
                 extras.cloud_stats.placeholder_files.saturating_add(1);
             extras.cloud_stats.placeholder_apparent_bytes = extras
@@ -1014,9 +1046,24 @@ pub(crate) fn configure_walk(
     let firmlink_policy = firmlink_policy.clone();
     #[cfg(not(unix))]
     let _ = &firmlink_policy;
-    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+    let parallelism = if rayon::current_thread_index().is_some() {
+        jwalk::Parallelism::Serial
+    } else {
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+        match rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|idx| format!("broomie-diskwalk-{idx}"))
+            .build()
+        {
+            Ok(pool) => jwalk::Parallelism::RayonExistingPool {
+                pool: std::sync::Arc::new(pool),
+                busy_timeout: None,
+            },
+            Err(_) => jwalk::Parallelism::Serial,
+        }
+    };
     WalkDir::new(root)
-        .parallelism(jwalk::Parallelism::RayonNewPool(threads))
+        .parallelism(parallelism)
         .skip_hidden(false)
         .follow_links(false)
         .process_read_dir(move |_depth, _path, _state, children| {
@@ -2273,6 +2320,10 @@ pub fn build_disk_tree_from_extended_mft_records(
 
                 if !rec.is_dir {
                     if rec.is_cloud_placeholder {
+                        extras.record_provenance(
+                            path.clone(),
+                            NodeProvenanceFlags::CLOUD_PLACEHOLDER,
+                        );
                         extras.cloud_stats.placeholder_files =
                             extras.cloud_stats.placeholder_files.saturating_add(1);
                         extras.cloud_stats.placeholder_apparent_bytes = extras
@@ -2320,6 +2371,10 @@ pub fn build_disk_tree_from_extended_mft_records(
                             }
                         } else {
                             if desc_rec.is_cloud_placeholder {
+                                extras.record_provenance(
+                                    desc_path,
+                                    NodeProvenanceFlags::CLOUD_PLACEHOLDER,
+                                );
                                 extras.cloud_stats.placeholder_files =
                                     extras.cloud_stats.placeholder_files.saturating_add(1);
                                 extras.cloud_stats.placeholder_apparent_bytes = extras
@@ -2906,6 +2961,19 @@ mod macos_bulk {
         }
     }
 
+    fn is_bulk_file_cloud_placeholder(item: &BulkEntry, dir_path: &Path) -> bool {
+        broomie_platform::cloud::is_macos_dataless_flags(item.flags)
+            || (item.is_reg
+                && item.alloc_size == 0
+                && item.data_length > 0
+                && broomie_platform::is_macos_cloud_placeholder_raw(
+                    &dir_path.join(&item.name),
+                    item.flags,
+                    item.alloc_size,
+                    item.data_length,
+                ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn scan_dir_rollup_bulk(
         start_dir: PathBuf,
@@ -2970,7 +3038,7 @@ mod macos_bulk {
                     continue;
                 }
 
-                let is_placeholder = broomie_platform::cloud::is_macos_dataless_flags(item.flags);
+                let is_placeholder = is_bulk_file_cloud_placeholder(&item, &dir_path);
                 let raw_phys = if is_placeholder { 0 } else { item.alloc_size };
                 let raw_apparent = item.data_length;
                 let clone_id = if !is_placeholder && raw_phys > 0 && item.is_reg {
@@ -3009,6 +3077,10 @@ mod macos_bulk {
                 }
 
                 if is_placeholder {
+                    acc.extras.record_provenance(
+                        dir_path.join(&item.name),
+                        NodeProvenanceFlags::CLOUD_PLACEHOLDER,
+                    );
                     acc.extras.cloud_stats.placeholder_files =
                         acc.extras.cloud_stats.placeholder_files.saturating_add(1);
                     acc.extras.cloud_stats.placeholder_apparent_bytes = acc
@@ -3165,7 +3237,7 @@ mod macos_bulk {
                     continue;
                 }
 
-                let is_placeholder = broomie_platform::cloud::is_macos_dataless_flags(item.flags);
+                let is_placeholder = is_bulk_file_cloud_placeholder(&item, &fs_dir);
                 let raw_phys = if is_placeholder { 0 } else { item.alloc_size };
                 let raw_apparent = item.data_length;
                 let clone_id = if !is_placeholder && raw_phys > 0 && item.is_reg {
@@ -3204,6 +3276,10 @@ mod macos_bulk {
                 }
 
                 if is_placeholder {
+                    acc.extras.record_provenance(
+                        fs_dir.join(&item.name),
+                        NodeProvenanceFlags::CLOUD_PLACEHOLDER,
+                    );
                     acc.extras.cloud_stats.placeholder_files =
                         acc.extras.cloud_stats.placeholder_files.saturating_add(1);
                     acc.extras.cloud_stats.placeholder_apparent_bytes = acc
@@ -3339,7 +3415,14 @@ mod macos_bulk {
                 continue;
             }
 
-            let is_placeholder = broomie_platform::cloud::is_macos_dataless_flags(item.flags);
+            let is_placeholder = broomie_platform::cloud::is_macos_dataless_flags(item.flags)
+                || (item.is_reg
+                    && broomie_platform::is_macos_cloud_placeholder_raw(
+                        &child_path,
+                        item.flags,
+                        item.alloc_size,
+                        item.data_length,
+                    ));
             let raw_phys = if is_placeholder { 0 } else { item.alloc_size };
             let raw_apparent = item.data_length;
             let clone_id = if !is_placeholder && raw_phys > 0 && item.is_reg {
@@ -3373,6 +3456,8 @@ mod macos_bulk {
             }
 
             if is_placeholder {
+                extras
+                    .record_provenance(child_path.clone(), NodeProvenanceFlags::CLOUD_PLACEHOLDER);
                 extras.cloud_stats.placeholder_files =
                     extras.cloud_stats.placeholder_files.saturating_add(1);
                 extras.cloud_stats.placeholder_apparent_bytes = extras
@@ -3532,7 +3617,7 @@ mod macos_bulk {
                 | ATTR_CMN_FLAGS,
             volattr: 0,
             dirattr: ATTR_DIR_MOUNTSTATUS,
-            fileattr: ATTR_FILE_DATALENGTH,
+            fileattr: ATTR_FILE_ALLOCSIZE | ATTR_FILE_DATALENGTH,
             forkattr: 0,
         }
     }
@@ -3595,7 +3680,11 @@ mod macos_bulk {
                     }
                     continue;
                 }
-                if !item.is_reg || broomie_platform::cloud::is_macos_dataless_flags(item.flags) {
+                if !item.is_reg {
+                    continue;
+                }
+                let is_cloud_placeholder = is_bulk_file_cloud_placeholder(&item, &dir_path);
+                if is_cloud_placeholder && !filter.include_cloud_placeholders {
                     continue;
                 }
                 let size_bytes = item.data_length;
@@ -3621,9 +3710,24 @@ mod macos_bulk {
                 {
                     continue;
                 }
+                let entry_path = dir_path.join(&item.name);
+                let allocated_bytes = if is_cloud_placeholder {
+                    0
+                } else {
+                    item.alloc_size
+                };
+                let cloud_provider = if is_cloud_placeholder {
+                    broomie_platform::detect_cloud_provider_for_path(&entry_path)
+                        .map(|p| p.display_name().to_string())
+                } else {
+                    None
+                };
                 let cand = BoundedLargeFile(LargeFileEntry {
-                    path: dir_path.join(&item.name),
+                    path: entry_path,
                     size_bytes,
+                    allocated_bytes,
+                    is_cloud_placeholder,
+                    cloud_provider,
                     age_days,
                     modified_at,
                 });
@@ -3695,7 +3799,11 @@ mod macos_bulk {
                 }
                 continue;
             }
-            if !item.is_reg || broomie_platform::cloud::is_macos_dataless_flags(item.flags) {
+            if !item.is_reg {
+                continue;
+            }
+            let is_cloud_placeholder = is_bulk_file_cloud_placeholder(&item, walk_root);
+            if is_cloud_placeholder && !filter.include_cloud_placeholders {
                 continue;
             }
             let size_bytes = item.data_length;
@@ -3715,12 +3823,27 @@ mod macos_bulk {
             {
                 continue;
             }
+            let entry_path = walk_root.join(&item.name);
+            let allocated_bytes = if is_cloud_placeholder {
+                0
+            } else {
+                item.alloc_size
+            };
+            let cloud_provider = if is_cloud_placeholder {
+                broomie_platform::detect_cloud_provider_for_path(&entry_path)
+                    .map(|p| p.display_name().to_string())
+            } else {
+                None
+            };
             push_large_candidate(
                 &mut heap,
                 filter.top,
                 BoundedLargeFile(LargeFileEntry {
-                    path: walk_root.join(&item.name),
+                    path: entry_path,
                     size_bytes,
+                    allocated_bytes,
+                    is_cloud_placeholder,
+                    cloud_provider,
                     age_days,
                     modified_at,
                 }),
@@ -5604,12 +5727,18 @@ fn scan_disk_tree_full_inner(
     if !root_meta.is_dir() {
         let is_file = root_meta.is_file();
         let mut extras = DiskTreeScanExtras::default();
-        let is_placeholder = is_file && broomie_platform::is_cloud_placeholder_metadata(&root_meta);
+        let is_placeholder =
+            is_file && broomie_platform::is_cloud_placeholder_metadata_at(root, &root_meta);
         if is_placeholder {
+            extras.record_provenance(root.to_path_buf(), NodeProvenanceFlags::CLOUD_PLACEHOLDER);
             extras.cloud_stats.placeholder_files = 1;
             extras.cloud_stats.placeholder_apparent_bytes = root_meta.len();
         }
-        let phys = physical_size(&root_meta, || root.to_path_buf());
+        let phys = if is_placeholder {
+            0
+        } else {
+            physical_size(&root_meta, || root.to_path_buf())
+        };
         let apparent = root_meta.len();
         let name = node_name(root);
         if is_sparse_file_entry(&name, false, is_placeholder, phys, apparent) {
@@ -5947,11 +6076,13 @@ fn scan_dir_rollup_parallel(
                 continue;
             }
 
-            let is_placeholder = broomie_platform::is_cloud_placeholder_metadata(&meta);
+            let child_path = entry.path();
+            let is_placeholder =
+                broomie_platform::is_cloud_placeholder_metadata_at(&child_path, &meta);
             let raw_phys = if is_placeholder {
                 0
             } else {
-                physical_size(&meta, || entry.path())
+                physical_size(&meta, || child_path.clone())
             };
             let raw_apparent = meta.len();
 
@@ -5969,7 +6100,6 @@ fn scan_dir_rollup_parallel(
                 && meta.is_file()
                 && apfs_state.load(AtomicOrdering::Relaxed) != 2
             {
-                let child_path = entry.path();
                 if let Some(info) = query_apfs_clone_info(&child_path) {
                     apfs_state
                         .compare_exchange(0, 1, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed)
@@ -5991,7 +6121,7 @@ fn scan_dir_rollup_parallel(
             if is_hardlink || clone_id.is_some() {
                 dir_files = dir_files.saturating_add(1);
                 acc.shared_candidates.push(SharedFileCandidate {
-                    full_path: entry.path(),
+                    full_path: child_path,
                     parent_kept_path: kept_ancestor_path.to_path_buf(),
                     name: entry.file_name().to_string_lossy().into_owned(),
                     modified_at: modified_utc(&meta),
@@ -6010,10 +6140,12 @@ fn scan_dir_rollup_parallel(
             let child_name = entry.file_name().to_string_lossy().into_owned();
             if is_sparse_file_entry(&child_name, false, is_placeholder, raw_phys, raw_apparent) {
                 acc.extras
-                    .record_provenance(entry.path(), NodeProvenanceFlags::SPARSE_FILE);
+                    .record_provenance(child_path.clone(), NodeProvenanceFlags::SPARSE_FILE);
             }
 
             if is_placeholder {
+                acc.extras
+                    .record_provenance(child_path, NodeProvenanceFlags::CLOUD_PLACEHOLDER);
                 acc.extras.cloud_stats.placeholder_files =
                     acc.extras.cloud_stats.placeholder_files.saturating_add(1);
                 acc.extras.cloud_stats.placeholder_apparent_bytes = acc
@@ -6212,7 +6344,7 @@ fn scan_dir_kept_parallel(
             continue;
         }
 
-        let is_placeholder = broomie_platform::is_cloud_placeholder_metadata(&meta);
+        let is_placeholder = broomie_platform::is_cloud_placeholder_metadata_at(&child_path, &meta);
         let raw_phys = if is_placeholder {
             0
         } else {
@@ -6278,6 +6410,7 @@ fn scan_dir_kept_parallel(
         }
 
         if is_placeholder {
+            extras.record_provenance(child_path.clone(), NodeProvenanceFlags::CLOUD_PLACEHOLDER);
             extras.cloud_stats.placeholder_files =
                 extras.cloud_stats.placeholder_files.saturating_add(1);
             extras.cloud_stats.placeholder_apparent_bytes = extras
@@ -6419,6 +6552,17 @@ fn push_large_bounded(heap: &mut BinaryHeap<BoundedLargeFile>, top: usize, cand:
     }
 }
 
+#[cfg(unix)]
+fn large_file_allocated_bytes(meta: &Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.blocks().saturating_mul(512)
+}
+
+#[cfg(not(unix))]
+fn large_file_allocated_bytes(meta: &Metadata) -> u64 {
+    meta.len()
+}
+
 fn find_large_old_dir_parallel(
     start_dir: PathBuf,
     expected_dev: u64,
@@ -6474,7 +6618,12 @@ fn find_large_old_dir_parallel(
                 subdirs.push((child_path, next_dev));
                 continue;
             }
-            if !meta.is_file() || broomie_platform::is_cloud_placeholder_metadata(&meta) {
+            if !meta.is_file() {
+                continue;
+            }
+            let is_cloud_placeholder =
+                broomie_platform::is_cloud_placeholder_metadata_at(&child_path, &meta);
+            if is_cloud_placeholder && !filter.include_cloud_placeholders {
                 continue;
             }
             let size_bytes = meta.len();
@@ -6500,12 +6649,26 @@ fn find_large_old_dir_parallel(
             {
                 continue;
             }
+            let allocated_bytes = if is_cloud_placeholder {
+                0
+            } else {
+                large_file_allocated_bytes(&meta)
+            };
+            let cloud_provider = if is_cloud_placeholder {
+                broomie_platform::detect_cloud_provider_for_path(&child_path)
+                    .map(|p| p.display_name().to_string())
+            } else {
+                None
+            };
             push_large_bounded(
                 &mut heap,
                 filter.top,
                 BoundedLargeFile(LargeFileEntry {
                     path: child_path,
                     size_bytes,
+                    allocated_bytes,
+                    is_cloud_placeholder,
+                    cloud_provider,
                     age_days,
                     modified_at,
                 }),
@@ -7365,5 +7528,130 @@ mod tests {
             .expect("unnamed base record with extension $FILE_NAME must survive merge");
         assert_eq!(child.size_bytes, 32_768);
         assert_eq!(child.apparent_bytes, 0);
+    }
+
+    #[test]
+    fn cloud_placeholder_sets_provenance_bit_and_excludes_sparse_flag() {
+        let root = Path::new(r"C:\Users\Work");
+        let r5 = build_test_mft_rec(5, 0, 3, [1, 0], &[mk_filename(5, 3, ".", 0)]);
+        let r10 = build_test_mft_rec(10, 0, 3, [2, 0], &[mk_filename(5, 3, "Users", 0)]);
+        let r11 = build_test_mft_rec(11, 0, 3, [3, 0], &[mk_filename(10, 3, "Work", 0)]);
+        let r12 = build_test_mft_rec(12, 0, 3, [4, 0], &[mk_filename(11, 3, "OneDrive", 0)]);
+        // Cloud-only placeholder with `.vhdx` extension (would falsely trigger sparse container if
+        // placeholder guard failed).
+        let r13 = build_test_mft_rec(
+            13,
+            0,
+            1,
+            [5, 0],
+            &[
+                mk_std_info(WIN_FILE_ATTR_RECALL_ON_DATA_ACCESS),
+                mk_filename(11, 1, "invoice.zip", 0),
+                mk_nonres_data(0, 50_000, 50_000, &[0x11, 0x0A, 0x10, 0x00]),
+            ],
+        );
+        let r14 = build_test_mft_rec(
+            14,
+            0,
+            1,
+            [6, 0],
+            &[
+                mk_std_info(WIN_FILE_ATTR_RECALL_ON_DATA_ACCESS),
+                mk_filename(12, 1, "archive.vhdx", 0),
+                mk_nonres_data(0, 81_920, 81_920, &[0x11, 0x0A, 0x10, 0x00]),
+            ],
+        );
+
+        let mut raw_mft = Vec::new();
+        for rec in [&r5, &r10, &r11, &r12, &r13, &r14] {
+            raw_mft.extend_from_slice(rec);
+        }
+
+        // Kept path
+        let (_tree, extras) =
+            build_disk_tree_from_extended_mft_slice(&raw_mft, 1024, 4096, root, None)
+                .expect("kept tree");
+        for p in [
+            root.join("invoice.zip"),
+            root.join("OneDrive").join("archive.vhdx"),
+        ] {
+            let flags = extras
+                .provenance_by_path
+                .get(&p)
+                .copied()
+                .expect("placeholder provenance recorded");
+            assert!(flags.contains(NodeProvenanceFlags::CLOUD_PLACEHOLDER));
+            assert!(!flags.contains(NodeProvenanceFlags::SPARSE_FILE));
+        }
+
+        // Rollup path (`max_depth: Some(0)`)
+        let (_rollup_tree, rollup_extras) =
+            build_disk_tree_from_extended_mft_slice(&raw_mft, 1024, 4096, root, Some(0))
+                .expect("rollup tree");
+        let rollup_flags = rollup_extras
+            .provenance_by_path
+            .get(&root.join("OneDrive").join("archive.vhdx"))
+            .copied()
+            .expect("rollup placeholder provenance recorded");
+        assert!(rollup_flags.contains(NodeProvenanceFlags::CLOUD_PLACEHOLDER));
+        assert!(!rollup_flags.contains(NodeProvenanceFlags::SPARSE_FILE));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_scan_and_large_old_handle_zero_block_cloud_placeholders() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let onedrive = tmp.path().join("OneDrive");
+        std::fs::create_dir_all(&onedrive).expect("mkdir onedrive");
+        let placeholder = onedrive.join("invoice.zip");
+        let f = std::fs::File::create(&placeholder).expect("create placeholder");
+        f.set_len(50 * 1024 * 1024).expect("set apparent len");
+
+        let cancel = CancellationToken::new();
+        let (_tree, extras) =
+            scan_disk_tree_full(tmp.path(), None, &cancel, None).expect("scan succeeds");
+        let flags = extras
+            .provenance_by_path
+            .get(&placeholder)
+            .copied()
+            .expect("cloud placeholder provenance recorded on macOS");
+        assert!(flags.contains(NodeProvenanceFlags::CLOUD_PLACEHOLDER));
+        assert!(!flags.contains(NodeProvenanceFlags::SPARSE_FILE));
+
+        let large = find_large_old_files(
+            tmp.path(),
+            &LargeOldFilter {
+                min_size_bytes: 1024,
+                min_age_days: None,
+                top: 10,
+                include_cloud_placeholders: false,
+            },
+            &cancel,
+        )
+        .expect("find_large_old_files succeeds");
+        assert!(
+            large.iter().all(|entry| entry.path != placeholder),
+            "cloud placeholder must not appear in Large & Old Files by default"
+        );
+
+        let large_with_cloud = find_large_old_files(
+            tmp.path(),
+            &LargeOldFilter {
+                min_size_bytes: 1024,
+                min_age_days: None,
+                top: 10,
+                include_cloud_placeholders: true,
+            },
+            &cancel,
+        )
+        .expect("find_large_old_files with cloud placeholders succeeds");
+        let found = large_with_cloud
+            .iter()
+            .find(|entry| entry.path == placeholder)
+            .expect("cloud placeholder included when opted in");
+        assert!(found.is_cloud_placeholder);
+        assert_eq!(found.allocated_bytes, 0);
+        assert_eq!(found.local_bytes(), 0);
+        assert_eq!(found.cloud_provider.as_deref(), Some("OneDrive"));
     }
 }

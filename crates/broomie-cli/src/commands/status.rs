@@ -15,9 +15,9 @@ use broomie_core::{
     BROOMIE_NO_DAEMON_ENV, BROOMIE_NO_UPDATE_CHECK_ENV, BackendMode, BroomieError, CoreBackend,
     CoreCommand, CoreEvent, DEFAULT_UPDATE_REPO, SelfUpdateRequest, UpdateApplyResult,
     UpdateCheckInfo, UpdateCheckResult, UpdatePackage, UpdateProgress, UpdateStage,
-    check_github_release_cached, detect_update_install_target, ensure_daemon_pid_stopped,
-    host_dist_target_triple, prepare_daemon_for_self_update, resolve_daemon_endpoint,
-    run_self_update,
+    check_daemon_busy_for_self_update, check_github_release_cached, detect_update_install_target,
+    ensure_daemon_pid_stopped, host_dist_target_triple, prepare_daemon_for_self_update,
+    resolve_daemon_endpoint, run_self_update_with_pre_swap,
 };
 use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
@@ -688,19 +688,16 @@ pub async fn run_update(
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     let paths = backend.paths();
-    let daemon_paths = paths.clone();
-    let apply_standalone_daemon_force = args.apply && backend.daemon_control().is_none();
-    let apply_force_flag = args.force;
-    let rt_handle = tokio::runtime::Handle::current();
     let staging_root = paths.cache_dir.join("updates");
     let apply_profile = backend.profile();
     // Explicit `--apply` must never be blocked by a stale 12h "up to date" cache.
     let force_check = args.force || args.apply;
-    run_update_with_handlers(
+    run_update_with_pre_swap_handlers(
         args,
         backend,
         confirm,
         None,
+        true,
         move |repo, current_version, profile| {
             check_github_release_cached(
                 &paths,
@@ -711,27 +708,8 @@ pub async fn run_update(
                 force_check,
             )
         },
-        move |info, exe| {
-            if apply_standalone_daemon_force
-                && std::env::var_os(BROOMIE_NO_DAEMON_ENV).is_none()
-                && let Ok(ep) = resolve_daemon_endpoint(&daemon_paths)
-            {
-                let proc_backend = SysProcessBackend::new();
-                rt_handle
-                    .block_on(prepare_daemon_for_self_update(
-                        &ep,
-                        apply_force_flag,
-                        Some(&proc_backend),
-                        Some(&proc_backend),
-                    ))
-                    .map_err(|err| match err {
-                        BroomieError::DaemonBusy { .. } => BroomieError::Other(format!(
-                            "{err} (re-run `broomie update --apply --force` to stop background daemon work)"
-                        )),
-                        other => other,
-                    })?;
-            }
-            cli_self_update(info, exe, &apply_profile, &staging_root)
+        move |info, exe, pre_swap| {
+            cli_self_update_with_pre_swap(info, exe, &apply_profile, &staging_root, pre_swap)
         },
         out,
     )
@@ -739,13 +717,18 @@ pub async fn run_update(
 }
 
 /// Self-updates the running CLI (standalone binary, Homebrew, or the enclosing `Broomie.app` /
-/// AppImage when the CLI ships inside a desktop bundle), printing coarse progress to stderr.
-fn cli_self_update(
+/// AppImage when the CLI ships inside a desktop bundle), printing coarse progress to stderr
+/// and invoking `pre_swap` only after download, SHA-256 verification, and staging succeed.
+fn cli_self_update_with_pre_swap<F>(
     info: &UpdateCheckInfo,
     exe: &Path,
     profile: &PlatformProfile,
     staging_root: &Path,
-) -> Result<UpdateApplyResult, BroomieError> {
+    pre_swap: F,
+) -> Result<UpdateApplyResult, BroomieError>
+where
+    F: FnMut() -> Result<(), BroomieError>,
+{
     let target = detect_update_install_target(exe, profile);
     let triple = host_dist_target_triple(profile).ok_or_else(|| {
         BroomieError::Other(format!(
@@ -759,10 +742,10 @@ fn cli_self_update(
         let bucket = pct / 10;
         if last != Some((p.stage, bucket)) {
             last = Some((p.stage, bucket));
-            eprintln!("[self-update] {:?} {pct:>3}% {}", p.stage, p.detail);
+            eprintln!("[update] {:?} {pct:>3}% {}", p.stage, p.detail);
         }
     };
-    run_self_update(
+    run_self_update_with_pre_swap(
         &SelfUpdateRequest {
             info,
             target: &target,
@@ -772,9 +755,121 @@ fn cli_self_update(
         },
         &mut on_progress,
         &CancellationToken::new(),
+        pre_swap,
     )
 }
 
+fn format_daemon_busy_hint(err: BroomieError) -> BroomieError {
+    match err {
+        BroomieError::DaemonBusy { .. } => BroomieError::Other(format!(
+            "{err} (re-run `broomie update --apply --force` to stop background daemon jobs and apply update)"
+        )),
+        other => other,
+    }
+}
+
+async fn pre_check_daemon_busy_before_update(
+    backend: &Arc<dyn CoreBackend>,
+    probe_standalone_daemon: bool,
+    force: bool,
+) -> Result<(), BroomieError> {
+    if force {
+        return Ok(());
+    }
+    if let Some(ctrl) = backend.daemon_control() {
+        if let Some(ep) = ctrl.daemon_endpoint() {
+            check_daemon_busy_for_self_update(&ep)
+                .await
+                .map_err(format_daemon_busy_hint)?;
+        } else {
+            match ctrl.daemon_status().await {
+                Ok(status) if status.active_jobs > 0 => {
+                    return Err(format_daemon_busy_hint(BroomieError::DaemonBusy {
+                        active_jobs: status.active_jobs,
+                        active_mutating_tasks: 0,
+                    }));
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    let (accepted, reason) = ctrl.request_shutdown(true, false).await?;
+                    if !accepted {
+                        return Err(BroomieError::Other(format!(
+                            "{reason} (re-run `broomie update --apply --force` to stop background daemon jobs and apply update)"
+                        )));
+                    }
+                }
+            }
+        }
+    } else if probe_standalone_daemon
+        && std::env::var_os(BROOMIE_NO_DAEMON_ENV).is_none()
+        && let Ok(ep) = resolve_daemon_endpoint(&backend.paths())
+    {
+        check_daemon_busy_for_self_update(&ep)
+            .await
+            .map_err(format_daemon_busy_hint)?;
+    }
+    Ok(())
+}
+
+async fn stop_daemon_for_update_pre_swap(
+    backend: &Arc<dyn CoreBackend>,
+    probe_standalone_daemon: bool,
+    force: bool,
+) -> Result<(), BroomieError> {
+    if let Some(ctrl) = backend.daemon_control() {
+        let proc_backend = SysProcessBackend::new();
+        let ep_opt = ctrl.daemon_endpoint();
+        let pid_opt = ctrl
+            .daemon_pid()
+            .or_else(|| match backend.runtime_info().mode {
+                BackendMode::Daemon { pid, .. } => Some(pid),
+                BackendMode::Standalone => None,
+            });
+        if let Some(ep) = ep_opt {
+            prepare_daemon_for_self_update(&ep, force, Some(&proc_backend), Some(&proc_backend))
+                .await
+                .map_err(format_daemon_busy_hint)?;
+            if let Some(pid) = pid_opt {
+                ensure_daemon_pid_stopped(
+                    Some(&ep),
+                    pid,
+                    force,
+                    Some(&proc_backend),
+                    Some(&proc_backend),
+                )
+                .await?;
+            }
+        } else {
+            let (accepted, reason) = ctrl.request_shutdown(true, force).await?;
+            if !accepted {
+                return Err(BroomieError::Other(format!(
+                    "{reason} (re-run `broomie update --apply --force` to stop background daemon jobs and apply update)"
+                )));
+            }
+            if let Some(pid) = pid_opt {
+                ensure_daemon_pid_stopped(
+                    None,
+                    pid,
+                    force,
+                    Some(&proc_backend),
+                    Some(&proc_backend),
+                )
+                .await?;
+            }
+        }
+    } else if probe_standalone_daemon
+        && std::env::var_os(BROOMIE_NO_DAEMON_ENV).is_none()
+        && let Ok(ep) = resolve_daemon_endpoint(&backend.paths())
+    {
+        let proc_backend = SysProcessBackend::new();
+        prepare_daemon_for_self_update(&ep, force, Some(&proc_backend), Some(&proc_backend))
+            .await
+            .map_err(format_daemon_busy_hint)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) async fn run_update_with_handlers<C, A>(
     args: UpdateArgs,
     backend: &Arc<dyn CoreBackend>,
@@ -789,6 +884,45 @@ where
         + Send
         + 'static,
     A: FnOnce(&UpdateCheckInfo, &Path) -> Result<UpdateApplyResult, BroomieError> + Send + 'static,
+{
+    run_update_with_pre_swap_handlers(
+        args,
+        backend,
+        confirm,
+        exe_override,
+        false,
+        check_fn,
+        move |info, exe, mut pre_swap| {
+            pre_swap()?;
+            apply_fn(info, exe)
+        },
+        out,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_update_with_pre_swap_handlers<C, A>(
+    args: UpdateArgs,
+    backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    exe_override: Option<PathBuf>,
+    probe_standalone_daemon: bool,
+    check_fn: C,
+    apply_fn: A,
+    out: &mut dyn Write,
+) -> miette::Result<()>
+where
+    C: FnOnce(&str, &str, &PlatformProfile) -> Result<UpdateCheckInfo, BroomieError>
+        + Send
+        + 'static,
+    A: FnOnce(
+            &UpdateCheckInfo,
+            &Path,
+            Box<dyn FnMut() -> Result<(), BroomieError> + Send>,
+        ) -> Result<UpdateApplyResult, BroomieError>
+        + Send
+        + 'static,
 {
     if args.check && args.apply {
         return Err(miette!("--check and --apply cannot be used together"));
@@ -833,70 +967,28 @@ where
         }
     }
 
-    if let Some(ctrl) = backend.daemon_control() {
-        let proc_backend = SysProcessBackend::new();
-        let ep_opt = ctrl.daemon_endpoint();
-        let pid_opt = ctrl
-            .daemon_pid()
-            .or_else(|| match backend.runtime_info().mode {
-                BackendMode::Daemon { pid, .. } => Some(pid),
-                BackendMode::Standalone => None,
-            });
-        if let Some(ep) = ep_opt {
-            prepare_daemon_for_self_update(
-                &ep,
-                args.force,
-                Some(&proc_backend),
-                Some(&proc_backend),
-            )
-            .await
-            .map_err(|err| match err {
-                BroomieError::DaemonBusy { .. } => miette!(
-                    "{err} (re-run `broomie update --apply --force` to stop background daemon jobs and apply update)"
-                ),
-                other => miette::Report::new(other),
-            })?;
-            if let Some(pid) = pid_opt {
-                ensure_daemon_pid_stopped(
-                    Some(&ep),
-                    pid,
-                    args.force,
-                    Some(&proc_backend),
-                    Some(&proc_backend),
-                )
-                .await
-                .map_err(miette::Report::new)?;
-            }
-        } else {
-            let (accepted, reason) = ctrl
-                .request_shutdown(true, args.force)
-                .await
-                .map_err(miette::Report::new)?;
-            if !accepted {
-                return Err(miette!(
-                    "{reason} (re-run `broomie update --apply --force` to stop background daemon jobs and apply update)"
-                ));
-            }
-            if let Some(pid) = pid_opt {
-                ensure_daemon_pid_stopped(
-                    None,
-                    pid,
-                    args.force,
-                    Some(&proc_backend),
-                    Some(&proc_backend),
-                )
-                .await
-                .map_err(miette::Report::new)?;
-            }
-        }
-    }
+    pre_check_daemon_busy_before_update(backend, probe_standalone_daemon, args.force)
+        .await
+        .map_err(miette::Report::new)?;
+
+    let backend_for_pre_swap = Arc::clone(backend);
+    let rt_handle = tokio::runtime::Handle::current();
+    let force_for_pre_swap = args.force;
+    let pre_swap: Box<dyn FnMut() -> Result<(), BroomieError> + Send> = Box::new(move || {
+        rt_handle.block_on(stop_daemon_for_update_pre_swap(
+            &backend_for_pre_swap,
+            probe_standalone_daemon,
+            force_for_pre_swap,
+        ))
+    });
 
     let info_for_apply = info.clone();
     let exe_for_apply = current_exe.clone();
-    let applied = tokio::task::spawn_blocking(move || apply_fn(&info_for_apply, &exe_for_apply))
-        .await
-        .map_err(|e| miette!("update apply task failed: {e}"))?
-        .map_err(miette::Report::new)?;
+    let applied =
+        tokio::task::spawn_blocking(move || apply_fn(&info_for_apply, &exe_for_apply, pre_swap))
+            .await
+            .map_err(|e| miette!("update apply task failed: {e}"))?
+            .map_err(miette::Report::new)?;
 
     write_update_apply_result(out, &applied, args.json)
 }
@@ -1216,4 +1308,401 @@ fn write_outdated_human(out: &mut dyn Write, report: &OutdatedReport) -> miette:
     }
 
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::expect_used)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use broomie_core::daemon::protocol::{read_frame, write_frame};
+    use broomie_core::daemon::transport::DaemonListener;
+    use broomie_core::storage::LATEST_SCHEMA_VERSION;
+    use broomie_core::{
+        BroomieConfig, ClientFrame, ClientKind, DAEMON_PROTOCOL_VERSION, DaemonEndpoint,
+        DaemonStatusInfo, ServerFrame, build_id, connect_existing, ensure_secure_socket_dir,
+    };
+    use clap::Parser;
+    use tokio::io::BufReader;
+
+    use super::*;
+    use crate::cli::{Cli, Commands};
+
+    async fn spawn_test_daemon(
+        ep: DaemonEndpoint,
+        home: PathBuf,
+        active_jobs: usize,
+        pid: u32,
+        shutdown_child: Option<Arc<std::sync::Mutex<Option<std::process::Child>>>>,
+        shutdown_count: Arc<AtomicUsize>,
+    ) -> (CancellationToken, tokio::task::JoinHandle<()>) {
+        let mut listener = DaemonListener::bind(&ep).await.expect("bind");
+        let sd = CancellationToken::new();
+        let sd_loop = sd.clone();
+        let handle = tokio::spawn(async move {
+            let mut conns = Vec::new();
+            loop {
+                let stream = tokio::select! {
+                    _ = sd_loop.cancelled() => break,
+                    res = listener.accept() => match res {
+                        Ok(s) => s,
+                        Err(_) => break,
+                    },
+                };
+                let ep_conn = ep.clone();
+                let home_conn = home.clone();
+                let sd_conn = sd_loop.clone();
+                let shutdown_cnt = Arc::clone(&shutdown_count);
+                let shutdown_child_conn = shutdown_child.clone();
+                conns.push(tokio::spawn(async move {
+                    let (read_half, mut write_half) = tokio::io::split(stream);
+                    let mut reader = BufReader::new(read_half);
+                    let Ok(Some(_)) = read_frame::<_, ClientFrame>(&mut reader).await else {
+                        return;
+                    };
+                    if write_frame(
+                        &mut write_half,
+                        &ServerFrame::Welcome {
+                            protocol_version: DAEMON_PROTOCOL_VERSION,
+                            binary_version: env!("CARGO_PKG_VERSION").to_string(),
+                            build_id: build_id().to_string(),
+                            storage_schema_version: Some(LATEST_SCHEMA_VERSION),
+                            pid,
+                            uptime_secs: 5,
+                            persistent: true,
+                            idle_timeout_secs: None,
+                            active_jobs,
+                            active_mutating_tasks: 0,
+                            socket_path: ep_conn.socket_path.display().to_string(),
+                            profile: Box::new(PlatformProfile::detect()),
+                            config: Box::new(BroomieConfig::default()),
+                            paths: Box::new(StandardPaths::for_home(home_conn)),
+                            passwordless_elevation: false,
+                        },
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return;
+                    }
+                    loop {
+                        let frame = tokio::select! {
+                            _ = sd_conn.cancelled() => break,
+                            res = read_frame::<_, ClientFrame>(&mut reader) => match res {
+                                Ok(Some(f)) => f,
+                                _ => break,
+                            },
+                        };
+                        match frame {
+                            ClientFrame::DaemonStatus { req_id } => {
+                                drop(
+                                    write_frame(
+                                        &mut write_half,
+                                        &ServerFrame::Status {
+                                            req_id,
+                                            status: DaemonStatusInfo {
+                                                pid,
+                                                binary_version: env!("CARGO_PKG_VERSION")
+                                                    .to_string(),
+                                                build_id: build_id().to_string(),
+                                                protocol_version: DAEMON_PROTOCOL_VERSION,
+                                                uptime_secs: 5,
+                                                persistent: true,
+                                                idle_timeout_secs: None,
+                                                connected_clients: 1,
+                                                active_commands: 0,
+                                                active_jobs,
+                                                total_jobs: active_jobs,
+                                                sentinel_embedded: false,
+                                                socket_path: ep_conn
+                                                    .socket_path
+                                                    .display()
+                                                    .to_string(),
+                                                warm_telemetry_ready: true,
+                                            },
+                                        },
+                                    )
+                                    .await,
+                                );
+                            }
+                            ClientFrame::DaemonShutdown { req_id, .. } => {
+                                shutdown_cnt.fetch_add(1, Ordering::SeqCst);
+                                if let Some(ref child_lock) = shutdown_child_conn
+                                    && let Some(mut c) =
+                                        child_lock.lock().unwrap_or_else(|e| e.into_inner()).take()
+                                {
+                                    drop(c.kill());
+                                    drop(c.wait());
+                                }
+                                drop(
+                                    write_frame(
+                                        &mut write_half,
+                                        &ServerFrame::ShutdownAck {
+                                            req_id,
+                                            accepted: true,
+                                            reason: "stopping".to_string(),
+                                        },
+                                    )
+                                    .await,
+                                );
+                                sd_conn.cancel();
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }));
+            }
+            listener.cleanup();
+            drop(listener);
+            for h in conns {
+                drop(h.await);
+            }
+        });
+        (sd, handle)
+    }
+
+    #[tokio::test]
+    async fn cli_update_apply_does_not_stop_daemon_when_download_or_verify_fails() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        let sock_dir = tmp.path().join("sock");
+        ensure_secure_socket_dir(&sock_dir).expect("mkdir sock");
+        let ep = DaemonEndpoint {
+            socket_path: sock_dir.join("daemon.sock"),
+            lock_path: sock_dir.join("daemon.lock"),
+        };
+        let shutdown_count = Arc::new(AtomicUsize::new(0));
+        let (sd, srv_task) = spawn_test_daemon(
+            ep.clone(),
+            home.clone(),
+            0,
+            std::process::id(),
+            None,
+            Arc::clone(&shutdown_count),
+        )
+        .await;
+
+        let backend_conn = connect_existing(&ep, ClientKind::Cli)
+            .await
+            .expect("connect")
+            .expect("running");
+        let backend: Arc<dyn CoreBackend> = Arc::new(backend_conn);
+
+        let check_info = UpdateCheckInfo {
+            current_version: "0.8.0".to_string(),
+            latest_version: "0.9.0".to_string(),
+            update_available: true,
+            release_url: "https://github.com/era-oss/broomie/releases/tag/v0.9.0".to_string(),
+            asset_name: Some("broomie-cli-x86_64-unknown-linux-gnu.tar.xz".to_string()),
+            asset_url: Some("https://evil.example/untrusted.tar.xz".to_string()),
+            sha256_url: Some("https://evil.example/untrusted.tar.xz.sha256".to_string()),
+            ..Default::default()
+        };
+
+        let cli = Cli::try_parse_from(["broomie", "update", "--apply", "-y"]).expect("parse");
+        let Commands::Update(args) = cli.command.expect("cmd") else {
+            panic!("expected Update");
+        };
+
+        let staging_root = tmp.path().join("staging");
+        let profile = backend.profile();
+        let mut out = Vec::new();
+        let err = run_update_with_pre_swap_handlers(
+            args,
+            &backend,
+            &ConfirmPolicy::RefuseNonInteractive,
+            Some(tmp.path().join("bin/broomie")),
+            false,
+            move |_, _, _| Ok(check_info),
+            move |info, exe, pre_swap| {
+                cli_self_update_with_pre_swap(info, exe, &profile, &staging_root, pre_swap)
+            },
+            &mut out,
+        )
+        .await
+        .expect_err("non-allowlisted URL must fail before swap");
+        assert!(
+            !err.to_string().is_empty(),
+            "error message should describe failure"
+        );
+        assert_eq!(
+            shutdown_count.load(Ordering::SeqCst),
+            0,
+            "idle daemon must NOT be stopped before download/verification succeeds"
+        );
+        assert!(
+            connect_existing(&ep, ClientKind::Cli)
+                .await
+                .expect("reconnect")
+                .is_some(),
+            "healthy daemon must remain alive after failed self-update"
+        );
+
+        sd.cancel();
+        srv_task.await.expect("server join");
+    }
+
+    #[tokio::test]
+    async fn cli_update_apply_prechecks_busy_daemon_before_download_without_stopping_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        let sock_dir = tmp.path().join("sock");
+        ensure_secure_socket_dir(&sock_dir).expect("mkdir sock");
+        let ep = DaemonEndpoint {
+            socket_path: sock_dir.join("daemon.sock"),
+            lock_path: sock_dir.join("daemon.lock"),
+        };
+        let shutdown_count = Arc::new(AtomicUsize::new(0));
+        let (sd, srv_task) = spawn_test_daemon(
+            ep.clone(),
+            home.clone(),
+            2,
+            std::process::id(),
+            None,
+            Arc::clone(&shutdown_count),
+        )
+        .await;
+
+        let backend_conn = connect_existing(&ep, ClientKind::Cli)
+            .await
+            .expect("connect")
+            .expect("running");
+        let backend: Arc<dyn CoreBackend> = Arc::new(backend_conn);
+
+        let check_info = UpdateCheckInfo {
+            current_version: "0.8.0".to_string(),
+            latest_version: "0.9.0".to_string(),
+            update_available: true,
+            release_url: "https://github.com/era-oss/broomie/releases/tag/v0.9.0".to_string(),
+            ..Default::default()
+        };
+
+        let cli = Cli::try_parse_from(["broomie", "update", "--apply", "-y"]).expect("parse");
+        let Commands::Update(args) = cli.command.expect("cmd") else {
+            panic!("expected Update");
+        };
+
+        let apply_ran = Arc::new(AtomicBool::new(false));
+        let apply_ran_flag = Arc::clone(&apply_ran);
+        let mut out = Vec::new();
+        let err = run_update_with_pre_swap_handlers(
+            args,
+            &backend,
+            &ConfirmPolicy::RefuseNonInteractive,
+            Some(tmp.path().join("bin/broomie")),
+            false,
+            move |_, _, _| Ok(check_info),
+            move |_, _, _| {
+                apply_ran_flag.store(true, Ordering::SeqCst);
+                unreachable!("download/apply must not start when daemon pre-check reports busy")
+            },
+            &mut out,
+        )
+        .await
+        .expect_err("busy daemon must fail fast before download");
+        assert!(
+            err.to_string().contains("--force"),
+            "expected --force hint, got: {err}"
+        );
+        assert!(!apply_ran.load(Ordering::SeqCst));
+        assert_eq!(shutdown_count.load(Ordering::SeqCst), 0);
+        assert!(
+            connect_existing(&ep, ClientKind::Cli)
+                .await
+                .expect("reconnect")
+                .is_some()
+        );
+
+        sd.cancel();
+        srv_task.await.expect("server join");
+    }
+
+    #[tokio::test]
+    async fn cli_update_apply_stops_daemon_in_pre_swap_only_when_ready_to_swap() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        let sock_dir = tmp.path().join("sock");
+        ensure_secure_socket_dir(&sock_dir).expect("mkdir sock");
+        let ep = DaemonEndpoint {
+            socket_path: sock_dir.join("daemon.sock"),
+            lock_path: sock_dir.join("daemon.lock"),
+        };
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let child_pid = child.id();
+        let child_slot = Arc::new(std::sync::Mutex::new(Some(child)));
+        let shutdown_count = Arc::new(AtomicUsize::new(0));
+        let (_sd, srv_task) = spawn_test_daemon(
+            ep.clone(),
+            home,
+            0,
+            child_pid,
+            Some(Arc::clone(&child_slot)),
+            Arc::clone(&shutdown_count),
+        )
+        .await;
+
+        let backend_conn = connect_existing(&ep, ClientKind::Cli)
+            .await
+            .expect("connect")
+            .expect("running");
+        let backend: Arc<dyn CoreBackend> = Arc::new(backend_conn);
+
+        let check_info = UpdateCheckInfo {
+            current_version: "0.8.0".to_string(),
+            latest_version: "0.9.0".to_string(),
+            update_available: true,
+            release_url: "https://github.com/era-oss/broomie/releases/tag/v0.9.0".to_string(),
+            ..Default::default()
+        };
+
+        let cli = Cli::try_parse_from(["broomie", "update", "--apply", "-y"]).expect("parse");
+        let Commands::Update(args) = cli.command.expect("cmd") else {
+            panic!("expected Update");
+        };
+
+        let ep_in_apply = ep.clone();
+        let shutdown_in_apply = Arc::clone(&shutdown_count);
+        let mut out = Vec::new();
+        run_update_with_pre_swap_handlers(
+            args,
+            &backend,
+            &ConfirmPolicy::RefuseNonInteractive,
+            Some(tmp.path().join("bin/broomie")),
+            false,
+            move |_, _, _| Ok(check_info),
+            move |info, exe, mut pre_swap| {
+                // Before pre_swap runs (during simulated download/verify), daemon must still be alive.
+                assert_eq!(shutdown_in_apply.load(Ordering::SeqCst), 0);
+                assert!(ep_in_apply.socket_path.exists());
+                pre_swap()?;
+                assert_eq!(shutdown_in_apply.load(Ordering::SeqCst), 1);
+                assert!(!ep_in_apply.socket_path.exists());
+                Ok(UpdateApplyResult {
+                    previous_version: info.current_version.clone(),
+                    new_version: info.latest_version.clone(),
+                    binary_path: exe.to_path_buf(),
+                    sha256_verified: "abcd".repeat(16),
+                    backup_path: None,
+                    method: broomie_core::UpdateMethod::BinarySwap,
+                    restart_required: true,
+                    relaunch_path: None,
+                    pending_installer: None,
+                    ..Default::default()
+                })
+            },
+            &mut out,
+        )
+        .await
+        .expect("update with pre_swap must succeed");
+
+        srv_task.await.expect("server join");
+        assert_eq!(shutdown_count.load(Ordering::SeqCst), 1);
+    }
 }

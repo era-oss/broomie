@@ -1,5 +1,7 @@
 use broomie_core::{
-    DiagnosticCounts, DiagnosticEntry, DiagnosticLevel, DiagnosticOrigin, global_diagnostics,
+    BackendMode, DiagnosticCounts, DiagnosticEntry, DiagnosticEnvironment, DiagnosticLevel,
+    DiagnosticOrigin, current_build_target, current_git_sha, current_session_id,
+    global_breadcrumbs, global_diagnostics, infer_diagnostic_category,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -35,6 +37,9 @@ impl GuiState {
     /// tracking unread errors when away from [`GuiSection::Logs`], and optionally emitting a
     /// toast for warnings and errors. Guarantees every retained entry has a unique non-zero `id`.
     pub fn push_diagnostic(&mut self, mut entry: DiagnosticEntry, emit_toast: bool) {
+        if broomie_core::is_benign_upstream_diagnostic(entry.level, &entry.source, &entry.message) {
+            return;
+        }
         if self.prepare_or_dedup_diagnostic(&mut entry, 20, Some(5)) {
             return;
         }
@@ -71,6 +76,16 @@ impl GuiState {
     /// can be individually selected in Error Logs.
     pub fn merge_diagnostic_logs(&mut self, entries: Vec<DiagnosticEntry>) {
         for mut entry in entries {
+            if broomie_core::is_benign_upstream_diagnostic(
+                entry.level,
+                &entry.source,
+                &entry.message,
+            ) || broomie_core::is_resolved_historical_schema_warning(
+                &entry,
+                broomie_core::storage::LATEST_SCHEMA_VERSION,
+            ) {
+                continue;
+            }
             if let Some(cleared_at) = self.logs_cleared_after
                 && entry.timestamp <= cleared_at
             {
@@ -147,13 +162,43 @@ impl GuiState {
             }
             self.diagnostic_logs[existing_idx].id = fresh_id;
         }
-        if self.diagnostic_logs[existing_idx].detail.is_none() && entry.detail.is_some() {
-            self.diagnostic_logs[existing_idx].detail = entry.detail.take();
+        let existing = &mut self.diagnostic_logs[existing_idx];
+        let added_count = entry.occurrence_count.max(1);
+        let new_count = existing.occurrence_count.saturating_add(added_count);
+        let prev_first = existing.first_seen_at.unwrap_or(existing.timestamp);
+        let entry_first = entry.first_seen_at.unwrap_or(entry.timestamp);
+        let prev_last = existing.last_seen_at.unwrap_or(existing.timestamp);
+        let entry_last = entry.last_seen_at.unwrap_or(entry.timestamp);
+        if new_count > 1 {
+            existing.first_seen_at = Some(prev_first.min(entry_first));
+            existing.last_seen_at = Some(prev_last.max(entry_last));
         }
-        if self.diagnostic_logs[existing_idx].origin == DiagnosticOrigin::PersistedFile
+        existing.occurrence_count = new_count;
+        if entry.timestamp > existing.timestamp {
+            existing.timestamp = entry.timestamp;
+        }
+        if existing.detail.is_none() && entry.detail.is_some() {
+            existing.detail = entry.detail.take();
+        }
+        if existing.error_code.is_none() && entry.error_code.is_some() {
+            existing.error_code = entry.error_code.take();
+        }
+        if existing.os_errno.is_none() && entry.os_errno.is_some() {
+            existing.os_errno = entry.os_errno.take();
+        }
+        if existing.callsite.is_none() && entry.callsite.is_some() {
+            existing.callsite = entry.callsite.take();
+        }
+        if existing.thread_name.is_none() && entry.thread_name.is_some() {
+            existing.thread_name = entry.thread_name.take();
+        }
+        if existing.span_trace.is_empty() && !entry.span_trace.is_empty() {
+            existing.span_trace = std::mem::take(&mut entry.span_trace);
+        }
+        if existing.origin == DiagnosticOrigin::PersistedFile
             && entry.origin == DiagnosticOrigin::Live
         {
-            self.diagnostic_logs[existing_idx].origin = DiagnosticOrigin::Live;
+            existing.origin = DiagnosticOrigin::Live;
         }
     }
 
@@ -265,6 +310,58 @@ impl GuiState {
         (live, history)
     }
 
+    /// Builds a [`DiagnosticEnvironment`] snapshot strictly from cached in-memory GUI state
+    /// (zero blocking syscalls or filesystem probes) for attaching to bug reports.
+    #[must_use]
+    pub fn build_diagnostic_environment(&self) -> DiagnosticEnvironment {
+        let mut breadcrumbs = global_breadcrumbs().snapshot();
+        if breadcrumbs.len() > 15 {
+            let keep_from = breadcrumbs.len() - 15;
+            breadcrumbs = breadcrumbs.split_off(keep_from);
+        }
+        let runtime_mode = match &self.runtime_info.mode {
+            BackendMode::Standalone => "Standalone".to_string(),
+            BackendMode::Daemon {
+                pid,
+                uptime_secs,
+                active_jobs,
+                ..
+            } => format!("Daemon (pid={pid}, up={uptime_secs}s, jobs={active_jobs})"),
+        };
+        let macos_signing_mode = self
+            .permissions_snapshot
+            .macos_signing
+            .as_ref()
+            .map(|s| format!("{:?}", s.kind));
+        let tcc_fda_status = self
+            .permissions_snapshot
+            .entries
+            .iter()
+            .find(|e| e.id == super::permissions::PermissionId::FullDiskAccess)
+            .map(|e| format!("{:?}", e.status));
+        let locale = format!("{:?}", self.active_lang()).to_ascii_lowercase();
+        DiagnosticEnvironment {
+            ui_frontend: "GUI".to_string(),
+            build_id: broomie_core::daemon::build_id().to_string(),
+            git_sha: current_git_sha(),
+            build_target: current_build_target().to_string(),
+            session_id: current_session_id().to_string(),
+            schema_version: broomie_core::storage::LATEST_SCHEMA_VERSION,
+            runtime_mode,
+            install_source: format!("{:?}", self.update_install_target),
+            macos_signing_mode,
+            tcc_fda_status,
+            ui_mode: if self.ui_mode.is_power() {
+                "Power".to_string()
+            } else {
+                "Standard".to_string()
+            },
+            active_view: format!("{:?}", self.section),
+            locale,
+            breadcrumbs,
+        }
+    }
+
     /// Computes severity counts across [`Self::diagnostic_logs`].
     pub fn diagnostic_counts(&self) -> DiagnosticCounts {
         let mut counts = DiagnosticCounts::default();
@@ -317,22 +414,24 @@ impl GuiState {
             self.section, self.runtime_info.mode
         );
         if broomie_core::is_daemon_busy_error_message(&msg) {
-            let entry = self.make_diagnostic(
+            let mut entry = self.make_diagnostic(
                 DiagnosticLevel::Warn,
                 "broomie_gui::core",
                 formatted_msg,
                 Some(detail),
             );
+            entry.error_code = Some("DAEMON_BUSY".to_string());
             self.push_diagnostic(entry, true);
             self.open_daemon_busy_force_update_modal(&msg);
             return;
         }
-        let entry = self.make_diagnostic(
+        let mut entry = self.make_diagnostic(
             DiagnosticLevel::Error,
             "broomie_gui::core",
             formatted_msg.clone(),
             Some(detail),
         );
+        entry.error_code = Some(format!("CMD_{cmd_feature}"));
         self.push_diagnostic(entry, true);
         self.status_message = format!("Error: {formatted_msg}");
         self.busy = false;
@@ -386,14 +485,24 @@ impl GuiState {
         message: impl Into<String>,
         detail: Option<String>,
     ) -> DiagnosticEntry {
+        let source = source.into();
+        let message = message.into();
+        let category = infer_diagnostic_category(&source, &message, detail.as_deref(), None);
+        let thread_name = std::thread::current().name().map(str::to_string);
         DiagnosticEntry {
             id: self.alloc_unique_diag_id(),
             timestamp: Utc::now(),
             level,
-            source: source.into(),
-            message: message.into(),
+            source,
+            message,
             detail,
             origin: DiagnosticOrigin::Live,
+            category,
+            thread_name,
+            session_id: Some(current_session_id().to_string()),
+            app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            schema_version: Some(broomie_core::storage::LATEST_SCHEMA_VERSION),
+            ..Default::default()
         }
     }
 }
@@ -442,6 +551,7 @@ mod tests {
                 message: "first persisted error".to_string(),
                 detail: None,
                 origin: DiagnosticOrigin::PersistedFile,
+                ..Default::default()
             },
             DiagnosticEntry {
                 id: 0,
@@ -451,6 +561,7 @@ mod tests {
                 message: "second persisted error".to_string(),
                 detail: None,
                 origin: DiagnosticOrigin::PersistedFile,
+                ..Default::default()
             },
             DiagnosticEntry {
                 id: 0,
@@ -460,6 +571,7 @@ mod tests {
                 message: "third persisted warn".to_string(),
                 detail: None,
                 origin: DiagnosticOrigin::PersistedFile,
+                ..Default::default()
             },
         ];
 
@@ -493,6 +605,7 @@ mod tests {
             message: "newest persisted error".to_string(),
             detail: None,
             origin: DiagnosticOrigin::PersistedFile,
+            ..Default::default()
         });
         state.merge_diagnostic_logs(reloaded);
         assert_eq!(state.diagnostic_logs.len(), 4);
@@ -520,6 +633,7 @@ mod tests {
                 message: "repeated failure".to_string(),
                 detail: Some("occurrence=1".to_string()),
                 origin: DiagnosticOrigin::Live,
+                ..Default::default()
             },
             false,
         );
@@ -532,6 +646,7 @@ mod tests {
                 message: "repeated failure".to_string(),
                 detail: Some("occurrence=2".to_string()),
                 origin: DiagnosticOrigin::Live,
+                ..Default::default()
             },
             false,
         );
@@ -559,6 +674,7 @@ mod tests {
                 message: "local gui warning".to_string(),
                 detail: None,
                 origin: DiagnosticOrigin::Live,
+                ..Default::default()
             },
             false,
         );
@@ -570,6 +686,7 @@ mod tests {
             message: "daemon error with same id".to_string(),
             detail: None,
             origin: DiagnosticOrigin::Live,
+            ..Default::default()
         }]);
         assert_eq!(state.diagnostic_logs.len(), 4);
         let ids: HashSet<u64> = state.diagnostic_logs.iter().map(|e| e.id).collect();
@@ -605,6 +722,7 @@ mod tests {
                 message: "failed to connect to daemon; falling back".to_string(),
                 detail: Some("warn-detail-1".to_string()),
                 origin: DiagnosticOrigin::PersistedFile,
+                ..Default::default()
             },
             DiagnosticEntry {
                 id: 0,
@@ -614,6 +732,7 @@ mod tests {
                 message: "github rate limit approaching".to_string(),
                 detail: Some("warn-detail-2".to_string()),
                 origin: DiagnosticOrigin::PersistedFile,
+                ..Default::default()
             },
             DiagnosticEntry {
                 id: 0,
@@ -623,6 +742,7 @@ mod tests {
                 message: "stale socket cleanup warning".to_string(),
                 detail: Some("warn-detail-3".to_string()),
                 origin: DiagnosticOrigin::PersistedFile,
+                ..Default::default()
             },
         ]);
         state.set_log_filter(GuiLogFilter::Warnings);
@@ -661,6 +781,7 @@ mod tests {
             message: "yesterday error".to_string(),
             detail: None,
             origin: DiagnosticOrigin::PersistedFile,
+            ..Default::default()
         }]);
         state.push_diagnostic(
             DiagnosticEntry {
@@ -671,6 +792,7 @@ mod tests {
                 message: "current session warning".to_string(),
                 detail: None,
                 origin: DiagnosticOrigin::Live,
+                ..Default::default()
             },
             false,
         );
@@ -700,6 +822,7 @@ mod tests {
             message: "yesterday error".to_string(),
             detail: None,
             origin: DiagnosticOrigin::Live,
+            ..Default::default()
         }]);
         assert_eq!(state.diagnostic_session_counts(), (2, 0));
     }
@@ -779,6 +902,101 @@ mod tests {
         assert_eq!(
             state.diagnostic_logs.first().map(|e| e.level),
             Some(DiagnosticLevel::Error)
+        );
+    }
+
+    #[test]
+    fn gui_logs_suppresses_benign_winit_and_resolved_persisted_schema_warnings() {
+        let mut state = test_state();
+        let now = Utc::now();
+
+        // Benign winit WARN is dropped in `push_diagnostic` with zero toasts.
+        state.push_diagnostic(
+            DiagnosticEntry {
+                id: 10,
+                timestamp: now,
+                level: DiagnosticLevel::Warn,
+                source: "winit::platform_impl::macos::window_delegate".to_string(),
+                message: "got screen with invalid display ID display_id=12".to_string(),
+                detail: None,
+                origin: DiagnosticOrigin::Live,
+                ..Default::default()
+            },
+            true,
+        );
+        assert!(state.diagnostic_logs.is_empty());
+        assert!(state.toasts.is_empty());
+
+        // Real winit ERROR is preserved.
+        state.push_diagnostic(
+            DiagnosticEntry {
+                id: 11,
+                timestamp: now,
+                level: DiagnosticLevel::Error,
+                source: "winit::platform_impl::macos::window_delegate".to_string(),
+                message: "got screen with invalid display ID display_id=12".to_string(),
+                detail: None,
+                origin: DiagnosticOrigin::Live,
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(state.diagnostic_logs.len(), 1);
+        assert_eq!(state.toasts.len(), 1);
+
+        // `merge_diagnostic_logs` drops benign winit WARN & resolved persisted schema v7/v1,
+        // while keeping unresolved future schema v99/v11 and live warnings.
+        state.merge_diagnostic_logs(vec![
+            DiagnosticEntry {
+                id: 0,
+                timestamp: now,
+                level: DiagnosticLevel::Warn,
+                source: "winit::platform_impl::macos::window_delegate".to_string(),
+                message: "got screen with invalid display ID display_id=1".to_string(),
+                detail: None,
+                origin: DiagnosticOrigin::PersistedFile,
+                ..Default::default()
+            },
+            DiagnosticEntry {
+                id: 0,
+                timestamp: now,
+                level: DiagnosticLevel::Warn,
+                source: "broomie_core::engine".to_string(),
+                message: "database schema version 7 is newer than supported version 1".to_string(),
+                detail: None,
+                origin: DiagnosticOrigin::PersistedFile,
+                ..Default::default()
+            },
+            DiagnosticEntry {
+                id: 0,
+                timestamp: now,
+                level: DiagnosticLevel::Warn,
+                source: "broomie_core::engine".to_string(),
+                message: "database schema version 99 is newer than supported version 11"
+                    .to_string(),
+                detail: None,
+                origin: DiagnosticOrigin::PersistedFile,
+                ..Default::default()
+            },
+            DiagnosticEntry {
+                id: 12,
+                timestamp: now,
+                level: DiagnosticLevel::Warn,
+                source: "broomie_core::engine".to_string(),
+                message: "database schema version 7 is newer than supported version 1".to_string(),
+                detail: None,
+                origin: DiagnosticOrigin::Live,
+                ..Default::default()
+            },
+        ]);
+
+        assert_eq!(state.diagnostic_logs.len(), 3);
+        assert!(state.diagnostic_logs.iter().any(|e| e.id == 12));
+        assert!(
+            state
+                .diagnostic_logs
+                .iter()
+                .any(|e| e.message.contains("version 99"))
         );
     }
 }

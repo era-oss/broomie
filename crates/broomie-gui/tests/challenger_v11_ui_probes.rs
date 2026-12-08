@@ -501,9 +501,11 @@ fn probe_2_sticky_action_dock_all_hubs_and_disk_subviews() {
         1
     );
 
-    // 2. LargeOld hidden when empty, shown when populated.
+    // 2. LargeOld never bleeds Collector Basket card (even when basket is populated);
+    //    instead it renders its own single-model `disk-large-action-dock`.
     dispatch_sync(&mut rt, GuiAction::SetDiskSubView(DiskSubView::LargeOld));
     assert!(rt.find("disk-collector-basket-card").is_none());
+    assert!(rt.find("disk-large-action-dock").is_some());
 
     dispatch_sync(
         &mut rt,
@@ -513,13 +515,11 @@ fn probe_2_sticky_action_dock_all_hubs_and_disk_subviews() {
             is_dir: true,
         },
     );
-    assert_eq!(
-        rt.elements()
-            .iter()
-            .filter(|e| e.key.as_deref() == Some("disk-collector-basket-card"))
-            .count(),
-        1
+    assert!(
+        rt.find("disk-collector-basket-card").is_none(),
+        "LargeOld must not bleed Collector Basket dock"
     );
+    assert!(rt.find("disk-large-action-dock").is_some());
 
     // 3. Basket renders exactly 1 card (zero duplicate).
     dispatch_sync(&mut rt, GuiAction::SetDiskSubView(DiskSubView::Basket));
@@ -716,6 +716,7 @@ fn probe_4_precompacted_extras_survive_ipc_compaction_and_fallback_when_absent()
 
     // 2. Direct disk_tree injection WITHOUT extras falls back cleanly without panics.
     let mut direct_state = GuiState::from_backend(&backend);
+    direct_state.ui_mode = broomie_gui::state::GuiUiMode::Power;
     direct_state.section = GuiSection::Disk;
     direct_state.disk_subview = DiskSubView::SpaceLens;
     direct_state.disk_view_mode = SpaceLensViewMode::FlatFiles;

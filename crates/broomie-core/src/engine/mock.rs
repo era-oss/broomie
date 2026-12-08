@@ -1322,12 +1322,15 @@ impl CoreBackend for MockCoreBackend {
                 mode,
                 allow_active,
                 credential,
+                allow_permanent_for_elevated,
             } => {
                 let has_elevated = self.profile.privilege == PrivilegeLevel::User
                     && items.iter().any(|item| item.requires_elevation.is_some());
+                let will_execute_elevated = mode != DeletionMode::DryRun
+                    && (mode != DeletionMode::Trash || allow_permanent_for_elevated)
+                    && has_elevated;
 
-                if mode != DeletionMode::DryRun
-                    && has_elevated
+                if will_execute_elevated
                     && let ElevationCredential::Password(pwd) = &credential
                     && let Some(msg) = self.validate_mock_elevation_password(pwd)
                 {
@@ -1346,6 +1349,7 @@ impl CoreBackend for MockCoreBackend {
                 let total = items.len();
                 let mut freed_bytes = 0u64;
                 let mut succeeded_count = 0usize;
+                let mut failed_count = 0usize;
                 let mut skipped_count = 0usize;
                 let mut outcomes = Vec::with_capacity(total);
 
@@ -1418,40 +1422,74 @@ impl CoreBackend for MockCoreBackend {
                     } else {
                         let is_elevated = item.requires_elevation.is_some()
                             && self.profile.privilege == PrivilegeLevel::User;
-                        let (outcome_label, deletion_mode_label) = if mode == DeletionMode::DryRun {
-                            ("DryRun", format!("{mode:?}"))
-                        } else if is_elevated {
-                            ("Deleted", "Elevated".to_string())
+                        if is_elevated
+                            && mode == DeletionMode::Trash
+                            && !allow_permanent_for_elevated
+                        {
+                            let err_msg = "Refused elevated destructive command in Trash mode; elevated system items cannot move to OS Trash — re-run with Permanent or Shred deletion mode (or confirm permanent elevated removal)".to_string();
+                            failed_count += 1;
+                            outcomes.push(CleanItemOutcome {
+                                item_id: item.id.clone(),
+                                path: item.path.clone(),
+                                size_bytes: item.size_bytes,
+                                outcome: "Failed".to_string(),
+                                error: Some(err_msg.clone()),
+                            });
+                            if let Ok(mut logs) = self.audit_logs.write() {
+                                let next_id = (logs.len() + 1) as i64;
+                                logs.insert(
+                                    0,
+                                    AuditRecord {
+                                        id: Some(next_id),
+                                        session_id: session_id.clone(),
+                                        timestamp: Utc::now(),
+                                        cleaner_id: item.cleaner_id.clone(),
+                                        path: item.path.to_string_lossy().into_owned(),
+                                        size_bytes: item.size_bytes,
+                                        deletion_mode: "Elevated".to_string(),
+                                        risk_level: format!("{:?}", item.risk),
+                                        outcome: "Failed".to_string(),
+                                        error_msg: Some(err_msg),
+                                    },
+                                );
+                            }
                         } else {
-                            (normal_outcome_label, format!("{mode:?}"))
-                        };
+                            let (outcome_label, deletion_mode_label) =
+                                if mode == DeletionMode::DryRun {
+                                    ("DryRun", format!("{mode:?}"))
+                                } else if is_elevated {
+                                    ("Deleted", "Elevated".to_string())
+                                } else {
+                                    (normal_outcome_label, format!("{mode:?}"))
+                                };
 
-                        succeeded_count += 1;
-                        freed_bytes = freed_bytes.saturating_add(item.size_bytes);
-                        outcomes.push(CleanItemOutcome {
-                            item_id: item.id.clone(),
-                            path: item.path.clone(),
-                            size_bytes: item.size_bytes,
-                            outcome: outcome_label.to_string(),
-                            error: None,
-                        });
-                        if let Ok(mut logs) = self.audit_logs.write() {
-                            let next_id = (logs.len() + 1) as i64;
-                            logs.insert(
-                                0,
-                                AuditRecord {
-                                    id: Some(next_id),
-                                    session_id: session_id.clone(),
-                                    timestamp: Utc::now(),
-                                    cleaner_id: item.cleaner_id.clone(),
-                                    path: item.path.to_string_lossy().into_owned(),
-                                    size_bytes: item.size_bytes,
-                                    deletion_mode: deletion_mode_label,
-                                    risk_level: format!("{:?}", item.risk),
-                                    outcome: outcome_label.to_string(),
-                                    error_msg: None,
-                                },
-                            );
+                            succeeded_count += 1;
+                            freed_bytes = freed_bytes.saturating_add(item.size_bytes);
+                            outcomes.push(CleanItemOutcome {
+                                item_id: item.id.clone(),
+                                path: item.path.clone(),
+                                size_bytes: item.size_bytes,
+                                outcome: outcome_label.to_string(),
+                                error: None,
+                            });
+                            if let Ok(mut logs) = self.audit_logs.write() {
+                                let next_id = (logs.len() + 1) as i64;
+                                logs.insert(
+                                    0,
+                                    AuditRecord {
+                                        id: Some(next_id),
+                                        session_id: session_id.clone(),
+                                        timestamp: Utc::now(),
+                                        cleaner_id: item.cleaner_id.clone(),
+                                        path: item.path.to_string_lossy().into_owned(),
+                                        size_bytes: item.size_bytes,
+                                        deletion_mode: deletion_mode_label,
+                                        risk_level: format!("{:?}", item.risk),
+                                        outcome: outcome_label.to_string(),
+                                        error_msg: None,
+                                    },
+                                );
+                            }
                         }
                     }
 
@@ -1473,7 +1511,7 @@ impl CoreBackend for MockCoreBackend {
                         mode,
                         freed_bytes,
                         succeeded_count,
-                        failed_count: 0,
+                        failed_count,
                         skipped_count,
                         outcomes,
                     }),
@@ -1600,11 +1638,15 @@ impl CoreBackend for MockCoreBackend {
                 let mut entries = vec![LargeFileEntry {
                     path: root.join("iso/archlinux.iso"),
                     size_bytes: 1_200 * 1024 * 1024,
+                    allocated_bytes: 1_200 * 1024 * 1024,
+                    is_cloud_placeholder: false,
+                    cloud_provider: None,
                     age_days: 92,
                     modified_at: Utc::now() - ChronoDuration::days(92),
                 }];
                 entries.retain(|e| {
-                    e.size_bytes >= filter.min_size_bytes
+                    (!e.is_cloud_placeholder || filter.include_cloud_placeholders)
+                        && e.size_bytes >= filter.min_size_bytes
                         && filter
                             .min_age_days
                             .is_none_or(|min_age| e.age_days >= min_age)
@@ -2791,6 +2833,7 @@ impl CoreBackend for MockCoreBackend {
                     from_cache: false,
                     next_check_at: Some(next),
                     assets: Vec::new(),
+                    etag: None,
                 };
                 RealCoreBackend::emit(&events, CoreEvent::UpdateCheckReady(Box::new(result))).await;
                 Ok(())
@@ -2831,6 +2874,8 @@ impl CoreBackend for MockCoreBackend {
                             .join(target_package.binary_name()),
                     ),
                     pending_installer: None,
+                    macos_signing_outcome: None,
+                    tcc_regrant_hint: None,
                 };
                 for (stage, downloaded) in [
                     (crate::update_install::UpdateStage::Downloading, 512u64),

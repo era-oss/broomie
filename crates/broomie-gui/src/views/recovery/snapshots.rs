@@ -318,9 +318,7 @@ pub(super) fn render_snapshots<S: GuiHost>(
         insp_col,
     );
 
-    let snapper_card = render_snapper_diff_rollback_card(state, theme, lang, dispatch);
-
-    col()
+    let mut root_col = col()
         .key("recovery-tab-snapshots")
         .w_full()
         .gap(12.0)
@@ -334,8 +332,13 @@ pub(super) fn render_snapshots<S: GuiHost>(
                 })
                 .child(left_col),
         )
-        .child(insp_card)
-        .child(snapper_card)
+        .child(insp_card);
+    if state.ui_mode.is_power() {
+        root_col = root_col.child(render_snapper_diff_rollback_card(
+            state, theme, lang, dispatch,
+        ));
+    }
+    root_col
 }
 
 fn render_snapper_diff_rollback_card<S: GuiHost>(

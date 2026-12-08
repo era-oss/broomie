@@ -158,7 +158,7 @@ fn logs_and_jobs_overlay_toggles_switches_tabs_and_renders_cleanly() {
 
 #[test]
 fn four_settings_groups_partition_all_38_settings_and_render_in_en_and_vi() {
-    assert_eq!(SETTINGS_COUNT, 38);
+    assert_eq!(SETTINGS_COUNT, 46);
     assert_eq!(SettingsGroup::ALL.len(), 4);
 
     let mut seen = Vec::new();
@@ -178,9 +178,10 @@ fn four_settings_groups_partition_all_38_settings_and_render_in_en_and_vi() {
         mock.paths(),
         Some(TabId::SystemSettings),
     );
+    state.config.ui_mode = broomie_core::UiMode::Power;
     state.tools_subview = ToolsSubView::Settings;
 
-    // Expand all 4 groups and verify visible row count is 4 headers + 38 settings = 42.
+    // Expand all 4 groups in Power mode and verify visible row count is 4 headers + 46 settings = 50.
     state.settings_expanded_groups = [true, true, true, true];
     let rows = state.visible_settings_rows();
     assert_eq!(rows.len(), 4 + SETTINGS_COUNT);

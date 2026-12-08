@@ -5,10 +5,10 @@
 
 use broomie_core::Language;
 use broomie_i18n::tr;
-use rune::{Tx, row, text};
+use rune::{Tx, el, row, text};
 use rune_kit::shell::{self, Toolbar};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Spinner, TextInput, glyphs,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, TextInput, glyphs,
 };
 
 use crate::state::{GuiAction, GuiHub, GuiSection, GuiState};
@@ -84,10 +84,42 @@ pub fn build_toolbar<S: GuiHost>(
                     .shrink(),
             );
     }
+    if state.ui_mode.is_power() {
+        let badge_label = tr(lang, "ui_mode.header_badge_power");
+        title_el = title_el.child(
+            row()
+                .key("header-power-mode-badge")
+                .role("button")
+                .label(badge_label)
+                .shrink()
+                .center_y()
+                .gap(4.0)
+                .px(7.0)
+                .py(2.0)
+                .radius(999.0)
+                .fill(k.c.warning.bg)
+                .border(1.0, k.c.warning.border)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleUiMode);
+                })
+                .child(
+                    el().size(5.0, 5.0)
+                        .radius(2.5)
+                        .fill(k.c.warning.fg)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(badge_label)
+                        .font(k.ty.small_medium)
+                        .color(k.c.warning.fg)
+                        .a11y_hidden(),
+                ),
+        );
+    }
 
     let active_jobs = state.active_jobs_and_tasks_count();
     let jobs_label = if active_jobs > 0 {
-        format!("{} ({active_jobs})", tr(lang, "nav.open_jobs_drawer"))
+        format!("{} ({active_jobs})", tr(lang, "gui.header.jobs"))
     } else {
         tr(lang, "gui.header.jobs").to_string()
     };
@@ -142,54 +174,7 @@ pub fn build_toolbar<S: GuiHost>(
         trailing = trailing.child(search_group);
     }
 
-    if state.busy || state.active_slot_count > 0 || !state.running_tasks.is_empty() {
-        let pill_text = state
-            .running_tasks
-            .first()
-            .map(|t| t.label.clone())
-            .unwrap_or_else(|| {
-                format!(
-                    "{} {}",
-                    state.active_slot_count.max(1),
-                    tr(lang, "gui.header.activity_busy")
-                )
-            });
-        trailing = trailing.child(
-            row()
-                .key("header-activity-pill")
-                .max_w(124.0)
-                .px(7.0)
-                .py(3.0)
-                .gap(5.0)
-                .center_y()
-                .radius(999.0)
-                .fill(k.c.info.bg)
-                .border(1.0, k.c.info.border)
-                .child(Spinner::new().size(12.0).build(k))
-                .child(
-                    text(pill_text)
-                        .font(k.ty.small_medium)
-                        .color(k.c.info.fg)
-                        .truncate()
-                        .shrink(),
-                ),
-        );
-    }
-
     trailing = trailing.child(jobs_btn);
-
-    if state.busy || state.active_slot_count > 0 {
-        trailing = trailing.child(
-            Button::new(tr(lang, "modal.btn_cancel"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::CancelActiveSlot);
-                })
-                .build(k)
-                .key("action-cancel"),
-        );
-    }
 
     trailing = trailing.child(
         Button::new(tr(lang, "jobs.refresh"))

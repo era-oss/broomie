@@ -104,7 +104,9 @@ pub fn render<S: GuiHost>(
 
     let sub_tabs: Vec<HubTabItem<'_>> = MonitorSubView::ALL
         .iter()
-        .map(|&sv| {
+        .copied()
+        .filter(|sv| sv.visible_in(state.ui_mode))
+        .map(|sv| {
             let mut item = HubTabItem::new(
                 sv.label(lang),
                 state.monitor_subview == sv,
@@ -194,7 +196,9 @@ pub fn render<S: GuiHost>(
         }
         MonitorSubView::Processes => {
             root_col = root_col.child(render_processes_mode_bar(state, theme, lang, dispatch));
-            if state.triggers_modal_open || !state.trigger_alerts.is_empty() {
+            if state.ui_mode.is_power()
+                && (state.triggers_modal_open || !state.trigger_alerts.is_empty())
+            {
                 root_col = root_col.child(render_triggers_panel(state, theme, lang, dispatch));
             }
             if let Some(exp) = &state.last_explanation {
@@ -232,8 +236,11 @@ pub fn render<S: GuiHost>(
                     Some(cta),
                 ));
             }
+            if state.ui_mode.is_power() {
+                root_col =
+                    root_col.child(render_file_locksmith_section(state, theme, lang, dispatch));
+            }
             root_col = root_col
-                .child(render_file_locksmith_section(state, theme, lang, dispatch))
                 .child(render_app_sleep_section(state, theme, lang, dispatch))
                 .child(render_bandwidth_section(
                     theme,
@@ -254,21 +261,23 @@ pub fn render<S: GuiHost>(
                     reduced_motion,
                 ));
             }
-            if !state.predictive_smart_reports.is_empty() {
-                root_col = root_col.child(render_predictive_smart_section(
+            if state.ui_mode.is_power() {
+                if !state.predictive_smart_reports.is_empty() {
+                    root_col = root_col.child(render_predictive_smart_section(
+                        theme,
+                        lang,
+                        &state.predictive_smart_reports,
+                        &state.predictive_smart_trends,
+                        dispatch,
+                    ));
+                }
+                root_col = root_col.child(render_deep_sensors_section(
                     theme,
                     lang,
-                    &state.predictive_smart_reports,
-                    &state.predictive_smart_trends,
+                    state.deep_sensors.as_ref(),
                     dispatch,
                 ));
             }
-            root_col = root_col.child(render_deep_sensors_section(
-                theme,
-                lang,
-                state.deep_sensors.as_ref(),
-                dispatch,
-            ));
         }
         MonitorSubView::NetworkBoot => {
             root_col = root_col
@@ -2277,7 +2286,7 @@ fn render_processes_mode_bar<S: GuiHost>(
         tr(lang, "app_group.view_apps"),
     ];
     let mode_idx = Some(usize::from(state.monitor_apps_view));
-    let bar = row()
+    let mut bar = row()
         .key("monitor-processes-mode-bar")
         .w_full()
         .min_w(0.0)
@@ -2319,9 +2328,9 @@ fn render_processes_mode_bar<S: GuiHost>(
                     .build(k)
                     .key("monitor-port-filter-input"),
             ),
-        )
-        .child(spacer())
-        .child(
+        );
+    if state.ui_mode.is_power() {
+        bar = bar.child(spacer()).child(
             Button::new(tr(lang, "triggers.title"))
                 .variant(if state.triggers_modal_open {
                     ButtonVariant::Submit
@@ -2336,6 +2345,7 @@ fn render_processes_mode_bar<S: GuiHost>(
                 .build(k)
                 .key("monitor-triggers-toggle-btn"),
         );
+    }
     apply_card_surface(bar, theme, k.radius.md)
 }
 

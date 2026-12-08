@@ -31,22 +31,22 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(3)])
             .split(area);
-        let sub_labels = [
-            tr(state.language, "agents.tab_live_tree"),
-            tr(state.language, "agents.tab_usage_cost"),
-            tr(state.language, "agents.tab_mcp_security"),
-            tr(state.language, "agents.tab_flight_recorder"),
-            tr(state.language, "agents.tab_proposals"),
-            tr(state.language, "tab.junk_radar"),
-        ];
-        let active_idx = match state.agents_subview {
-            AgentsSubView::Agents => 0,
-            AgentsSubView::UsageCost => 1,
-            AgentsSubView::McpSecurity => 2,
-            AgentsSubView::FlightRecorder => 3,
-            AgentsSubView::Proposals => 4,
-            AgentsSubView::JunkRadar => 5,
-        };
+        let visible = AgentsSubView::visible_list(state.ui_mode());
+        let sub_labels: Vec<&str> = visible
+            .iter()
+            .map(|s| match s {
+                AgentsSubView::Agents => tr(state.language, "agents.tab_live_tree"),
+                AgentsSubView::UsageCost => tr(state.language, "agents.tab_usage_cost"),
+                AgentsSubView::McpSecurity => tr(state.language, "agents.tab_mcp_security"),
+                AgentsSubView::FlightRecorder => tr(state.language, "agents.tab_flight_recorder"),
+                AgentsSubView::Proposals => tr(state.language, "agents.tab_proposals"),
+                AgentsSubView::JunkRadar => tr(state.language, "tab.junk_radar"),
+            })
+            .collect();
+        let active_idx = visible
+            .iter()
+            .position(|&s| s == state.agents_subview)
+            .unwrap_or(0);
         let right_badge = if state.agents_subview != AgentsSubView::JunkRadar {
             let lbl = if state.agents_catalog_open {
                 format!(

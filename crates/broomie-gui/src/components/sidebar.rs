@@ -301,14 +301,16 @@ pub fn render_sidebar<S: GuiHost>(
         .radius(8.0)
         .fill(k.c.layer_02)
         .border(1.0, k.c.border_weak)
-        .child(
-            row()
+        .child({
+            let mut std_pill = row()
                 .key("sidebar-ui-mode-standard")
                 .role("button")
                 .label(tr(lang, "ui_mode.standard"))
                 .grow(1.0)
                 .min_w(0.0)
                 .justify_center()
+                .center_y()
+                .gap(4.0)
                 .py(3.0)
                 .px(6.0)
                 .radius(6.0)
@@ -331,58 +333,73 @@ pub fn render_sidebar<S: GuiHost>(
                         tx,
                         GuiAction::SetUiMode(crate::state::GuiUiMode::Standard),
                     );
-                })
-                .child(
-                    text(tr(lang, "ui_mode.standard"))
-                        .font(k.ty.small_medium)
-                        .color(if !is_power_mode {
-                            k.c.info.fg
-                        } else {
-                            k.c.text_muted
-                        })
-                        .truncate()
-                        .a11y_hidden(),
-                ),
-        )
-        .child(
-            row()
+                });
+            if is_power_mode {
+                std_pill = std_pill.hover_fill(k.c.layer_03);
+            }
+            std_pill.child(
+                text(tr(lang, "ui_mode.standard"))
+                    .font(k.ty.small_medium)
+                    .color(if !is_power_mode {
+                        k.c.info.fg
+                    } else {
+                        k.c.text_muted
+                    })
+                    .truncate()
+                    .a11y_hidden(),
+            )
+        })
+        .child({
+            let mut pwr_pill = row()
                 .key("sidebar-ui-mode-power")
                 .role("button")
                 .label(tr(lang, "ui_mode.power"))
                 .grow(1.0)
                 .min_w(0.0)
                 .justify_center()
+                .center_y()
+                .gap(4.0)
                 .py(3.0)
                 .px(6.0)
                 .radius(6.0)
                 .fill(if is_power_mode {
-                    k.c.info.bg
+                    k.c.warning.bg
                 } else {
                     k.c.layer_02
                 })
                 .border(
                     1.0,
                     if is_power_mode {
-                        k.c.info.border
+                        k.c.warning.border
                     } else {
                         k.c.layer_02
                     },
                 )
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetUiMode(crate::state::GuiUiMode::Power));
-                })
-                .child(
-                    text(tr(lang, "ui_mode.power"))
-                        .font(k.ty.small_medium)
-                        .color(if is_power_mode {
-                            k.c.info.fg
-                        } else {
-                            k.c.text_muted
-                        })
-                        .truncate()
+                });
+            if !is_power_mode {
+                pwr_pill = pwr_pill.hover_fill(k.c.layer_03);
+            } else {
+                pwr_pill = pwr_pill.child(
+                    el().size(5.0, 5.0)
+                        .radius(2.5)
+                        .fill(k.c.warning.fg)
                         .a11y_hidden(),
-                ),
-        );
+                );
+            }
+            pwr_pill.child(
+                text(tr(lang, "ui_mode.power"))
+                    .font(k.ty.small_medium)
+                    .color(if is_power_mode {
+                        k.c.warning.fg
+                    } else {
+                        k.c.text_muted
+                    })
+                    .truncate()
+                    .a11y_hidden(),
+            )
+        });
     let footer = col()
         .key("sidebar-status-footer")
         .w_full()

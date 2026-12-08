@@ -13,7 +13,8 @@ use crate::components::widgets::{
     format_profile_label, format_rate, fractional_bar, glyphs, health_grade_style,
     render_sparkline_card, truncate_display,
 };
-use crate::i18n::{tr, tr_pick};
+use crate::i18n::{tr, tr_fmt, tr_pick};
+use crate::theme::ThemePalette;
 
 /// Renders `[1] Dashboard`: responsive multi-tier overview with multi-disk bars,
 /// reclaimable category breakdown, live telemetry, agent health, and interactive Quick Actions.
@@ -36,8 +37,9 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             )
         })
         .unwrap_or((false, false));
+    let is_power = state.is_power_mode();
     let banner_h: u16 = if area.height >= 18 {
-        u16::from(has_low_disk) + u16::from(has_defer)
+        u16::from(has_low_disk) + u16::from(has_defer) + u16::from(is_power)
     } else {
         0
     };
@@ -46,8 +48,8 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(banner_h), Constraint::Min(12)])
             .split(area);
+        let mut banner_lines = Vec::new();
         if let Some(ctx) = &state.smart_care_context {
-            let mut banner_lines = Vec::new();
             if let Some(alert) = ctx.low_disk_alerts.first() {
                 let extra = if ctx.low_disk_alerts.len() > 1 {
                     format!(" +{}", ctx.low_disk_alerts.len() - 1)
@@ -116,6 +118,13 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                     ),
                 ]));
             }
+        }
+        if is_power {
+            banner_lines.push(build_power_workbench_banner_line(
+                state, area.width, &palette,
+            ));
+        }
+        if !banner_lines.is_empty() {
             frame.render_widget(Paragraph::new(banner_lines), banner_split[0]);
         }
         banner_split[1]
@@ -755,6 +764,14 @@ fn render_agent_health_card(frame: &mut Frame<'_>, area: Rect, state: &AppState)
         )));
     }
 
+    if state.is_power_mode() && lines.len() < inner.height as usize {
+        let cost_line = format_agent_cost_summary_line(state, false);
+        lines.push(Line::from(Span::styled(
+            truncate_display(&cost_line, inner.width as usize),
+            Style::default().fg(palette.warning),
+        )));
+    }
+
     if state.last_layout_tier == LayoutTier::Compact
         && lines.len() < inner.height as usize
         && let Some(analytics) = &state.space_analytics
@@ -785,6 +802,71 @@ fn render_agent_health_card(frame: &mut Frame<'_>, area: Rect, state: &AppState)
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn format_agent_cost_summary_line(state: &AppState, include_workbench_links: bool) -> String {
+    if let Some(rep) = &state.agent_usage {
+        let bloat = if rep.mcp_bloat_alerts.is_empty() {
+            tr(state.language, "agent_usage.widget_bloat_none").to_string()
+        } else {
+            tr_fmt(
+                state.language,
+                "agent_usage.widget_bloat_alert",
+                &[("count", &rep.mcp_bloat_alerts.len().to_string())],
+            )
+        };
+        let core = format!(
+            "{}: ${:.2} · {:.1}% · ${:.2}/h · {bloat}",
+            tr(state.language, "agent_usage.widget_title"),
+            rep.rolling_window.window_usd,
+            rep.totals.prompt_cache_hit_ratio_pct,
+            rep.rolling_window.burn_rate_usd_per_hour,
+        );
+        if include_workbench_links {
+            format!(
+                "{core}  |  {} · {} · {}",
+                tr(state.language, "recovery.tab.deep_scan"),
+                tr(state.language, "probalance.title"),
+                tr(state.language, "datasets.tab_label"),
+            )
+        } else {
+            core
+        }
+    } else if include_workbench_links {
+        format!(
+            "{}: {}  |  {} · {} · {}",
+            tr(state.language, "agent_usage.widget_title"),
+            tr(state.language, "agent_usage.widget_empty"),
+            tr(state.language, "recovery.tab.deep_scan"),
+            tr(state.language, "probalance.title"),
+            tr(state.language, "datasets.tab_label"),
+        )
+    } else {
+        format!(
+            "{}: {}",
+            tr(state.language, "agent_usage.widget_title"),
+            tr(state.language, "agent_usage.widget_empty"),
+        )
+    }
+}
+
+fn build_power_workbench_banner_line(
+    state: &AppState,
+    width: u16,
+    palette: &ThemePalette,
+) -> Line<'static> {
+    let badge = format!(" {} ", tr(state.language, "ui_mode.power_workbench_title"));
+    let badge_w = display_width(&badge);
+    let summary = format_agent_cost_summary_line(state, true);
+    let avail = (width as usize).saturating_sub(badge_w + 1);
+    Line::from(vec![
+        Span::styled(badge, palette.pill_warning_style()),
+        Span::raw(" "),
+        Span::styled(
+            truncate_display(&summary, avail),
+            Style::default().fg(palette.warning),
+        ),
+    ])
 }
 
 fn format_smart_care_defer_reason(

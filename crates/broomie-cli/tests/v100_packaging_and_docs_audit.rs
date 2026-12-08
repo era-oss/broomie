@@ -69,10 +69,12 @@ fn v100_manpage_file_matches_cli_stdout_byte_for_byte() {
         "packaging/man/broomie.1 drifted from `broomie manpage` stdout"
     );
 
+    let expected_ver = env!("CARGO_PKG_VERSION");
+    let expected_th = format!(r#".TH BROOMIE 1 "" "broomie {expected_ver}""#);
     let roff = String::from_utf8(committed_bytes).expect("manpage must be UTF-8");
     assert!(
-        roff.contains(r#".TH BROOMIE 1 "" "broomie 1.0.0""#),
-        "manpage missing 1.0.0 .TH header"
+        roff.contains(&expected_th),
+        "manpage missing {expected_ver} .TH header"
     );
     assert!(
         roff.contains("GPL\\-3.0\\-only"),
@@ -83,6 +85,8 @@ fn v100_manpage_file_matches_cli_stdout_byte_for_byte() {
 #[test]
 fn v100_packaging_manifests_exist_parse_and_match_metadata() {
     let root = repo_root();
+    let expected_ver = env!("CARGO_PKG_VERSION");
+    let expected_tag = format!("v{expected_ver}");
 
     // Verify desktop ID source of truth in assets/linux/broomie.desktop
     let desktop = read_non_empty(&root, "assets/linux/broomie.desktop");
@@ -103,16 +107,16 @@ fn v100_packaging_manifests_exist_parse_and_match_metadata() {
     assert!(metainfo.contains("<id>dev.broomie.app</id>"));
     assert!(metainfo.contains("<project_license>GPL-3.0-only</project_license>"));
     assert!(metainfo.contains("<launchable type=\"desktop-id\">broomie.desktop</launchable>"));
-    assert!(metainfo.contains("<release version=\"1.0.0\""));
+    assert!(metainfo.contains(&format!("<release version=\"{expected_ver}\"")));
 
     let service = read_non_empty(&root, "packaging/linux/broomie.service");
     assert!(service.contains("broomie daemon run --no-idle-exit"));
     assert!(service.contains("NoNewPrivileges=yes"));
-    assert!(service.contains("1.0.0"));
+    assert!(service.contains(&format!("(v{expected_ver})")));
 
     let pkgbuild = read_non_empty(&root, "packaging/linux/aur/PKGBUILD");
     assert!(pkgbuild.contains("pkgname=('broomie' 'broomie-gui')"));
-    assert!(pkgbuild.contains("pkgver=1.0.0"));
+    assert!(pkgbuild.contains(&format!("pkgver={expected_ver}")));
     assert!(pkgbuild.contains("GPL-3.0-only"));
     assert!(pkgbuild.contains("broomie.1"));
     assert!(pkgbuild.contains("broomie.desktop"));
@@ -120,14 +124,15 @@ fn v100_packaging_manifests_exist_parse_and_match_metadata() {
     assert!(pkgbuild.contains("completions"));
 
     let srcinfo = read_non_empty(&root, "packaging/linux/aur/.SRCINFO");
-    assert!(srcinfo.contains("pkgver = 1.0.0"));
+    assert!(srcinfo.contains(&format!("pkgver = {expected_ver}")));
     assert!(srcinfo.contains("license = GPL-3.0-only"));
     assert!(srcinfo.contains("pkgname = broomie"));
     assert!(srcinfo.contains("pkgname = broomie-gui"));
 
     let flatpak = read_non_empty(&root, "packaging/linux/flatpak/dev.broomie.app.yml");
     assert!(flatpak.contains("id: dev.broomie.app"));
-    assert!(flatpak.contains("1.0.0"));
+    assert!(flatpak.contains(&format!("tags/{expected_tag}.tar.gz")));
+    assert!(flatpak.contains(&format!("broomie-{expected_tag}-vendor.tar.xz")));
     assert!(flatpak.contains("GPL-3.0-only"));
     assert!(flatpak.contains("command: broomie-gui"));
 
@@ -139,24 +144,24 @@ fn v100_packaging_manifests_exist_parse_and_match_metadata() {
     assert!(deb_control.contains("Package: broomie"));
     assert!(deb_control.contains("Package: broomie-gui"));
     let deb_changelog = read_non_empty(&root, "packaging/linux/deb/changelog");
-    assert!(deb_changelog.contains("broomie (1.0.0-1)"));
+    assert!(deb_changelog.contains(&format!("broomie ({expected_ver}-1)")));
     let deb_copyright = read_non_empty(&root, "packaging/linux/deb/copyright");
     assert!(deb_copyright.contains("GPL-3.0-only"));
 
     let rpm_spec = read_non_empty(&root, "packaging/linux/rpm/broomie.spec");
-    assert!(rpm_spec.contains("Version:        1.0.0"));
+    assert!(rpm_spec.contains(&format!("Version:        {expected_ver}")));
     assert!(rpm_spec.contains("License:        GPL-3.0-only"));
     assert!(rpm_spec.contains("dev.broomie.app.metainfo.xml"));
 
     // 2. macOS packaging
     let formula = read_non_empty(&root, "packaging/macos/Formula/broomie.rb");
-    assert!(formula.contains("1.0.0"));
+    assert!(formula.contains(&format!("version \"{expected_ver}\"")));
     assert!(formula.contains("GPL-3.0-only"));
     assert!(formula.contains("broomie.1"));
     assert!(formula.contains("completions"));
 
     let cask = read_non_empty(&root, "packaging/macos/Casks/broomie.rb");
-    assert!(cask.contains("version \"1.0.0\""));
+    assert!(cask.contains(&format!("version \"{expected_ver}\"")));
     assert!(cask.contains("GPL-3.0-only"));
     assert!(cask.contains("Broomie.app"));
 
@@ -165,8 +170,29 @@ fn v100_packaging_manifests_exist_parse_and_match_metadata() {
     assert!(helper_plist.contains("<plist"));
     assert!(helper_plist.contains("</plist>"));
     assert!(helper_plist.contains("<string>dev.broomie.helper</string>"));
-    assert!(helper_plist.contains("1.0.0"));
+    assert!(helper_plist.contains("<key>AssociatedBundleIdentifiers</key>"));
+    assert!(helper_plist.contains("<string>dev.broomie.app</string>"));
+    assert!(helper_plist.contains(&format!("v{expected_ver}")));
     assert!(helper_plist.contains("GPL-3.0-only"));
+
+    let macos_dmg_script = read_non_empty(&root, "scripts/release/package-macos-dmg.sh");
+    assert!(
+        !macos_dmg_script.contains("codesign --force --deep"),
+        "package-macos-dmg.sh must use inside-out signing without deprecated --deep on codesign --sign"
+    );
+    assert!(
+        macos_dmg_script.contains("codesign -d -r-"),
+        "package-macos-dmg.sh must verify the embedded Designated Requirement via codesign -d -r-"
+    );
+    assert!(
+        macos_dmg_script.contains("codesign --verify --deep --strict"),
+        "package-macos-dmg.sh must verify bundle structure strictly"
+    );
+    let macos_standalone_script = read_non_empty(&root, "scripts/release/sign-macos-standalone.sh");
+    assert!(
+        macos_standalone_script.contains("codesign -d -r-"),
+        "sign-macos-standalone.sh must verify Designated Requirement"
+    );
 
     // Cross-check MACOS_HELPER_LABEL in crates/broomie-helper
     let helper_templates = read_non_empty(&root, "crates/broomie-helper/src/templates.rs");
@@ -178,14 +204,14 @@ fn v100_packaging_manifests_exist_parse_and_match_metadata() {
     // 3. Windows packaging
     let winget_ver = read_non_empty(&root, "packaging/windows/winget/EraOss.Broomie.yaml");
     assert!(winget_ver.contains("PackageIdentifier: EraOss.Broomie"));
-    assert!(winget_ver.contains("PackageVersion: 1.0.0"));
+    assert!(winget_ver.contains(&format!("PackageVersion: {expected_ver}")));
 
     let winget_inst = read_non_empty(
         &root,
         "packaging/windows/winget/EraOss.Broomie.installer.yaml",
     );
     assert!(winget_inst.contains("PackageIdentifier: EraOss.Broomie"));
-    assert!(winget_inst.contains("PackageVersion: 1.0.0"));
+    assert!(winget_inst.contains(&format!("PackageVersion: {expected_ver}")));
     assert!(winget_inst.contains("broomie-gui-x86_64-pc-windows-msvc.msi"));
 
     let winget_locale = read_non_empty(
@@ -193,13 +219,13 @@ fn v100_packaging_manifests_exist_parse_and_match_metadata() {
         "packaging/windows/winget/EraOss.Broomie.locale.en-US.yaml",
     );
     assert!(winget_locale.contains("PackageIdentifier: EraOss.Broomie"));
-    assert!(winget_locale.contains("PackageVersion: 1.0.0"));
+    assert!(winget_locale.contains(&format!("PackageVersion: {expected_ver}")));
     assert!(winget_locale.contains("License: GPL-3.0-only"));
 
     let scoop_raw = read_non_empty(&root, "packaging/windows/scoop/broomie.json");
     let scoop: serde_json::Value =
         serde_json::from_str(&scoop_raw).expect("scoop/broomie.json must be valid JSON");
-    assert_eq!(scoop["version"].as_str(), Some("1.0.0"));
+    assert_eq!(scoop["version"].as_str(), Some(expected_ver));
     assert_eq!(scoop["license"].as_str(), Some("GPL-3.0-only"));
     assert!(
         scoop["bin"]
@@ -268,5 +294,10 @@ fn v100_en_and_vi_documentation_completeness_and_accuracy() {
     assert!(
         changelog.contains("1.0.0"),
         "CHANGELOG.md must include the 1.0.0 release entry"
+    );
+    let expected_ver = env!("CARGO_PKG_VERSION");
+    assert!(
+        changelog.contains(expected_ver),
+        "CHANGELOG.md must include the {expected_ver} release entry"
     );
 }

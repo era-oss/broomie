@@ -264,6 +264,7 @@ fn dry_run_diff_preview_and_auto_locksmith_modal_and_quarantine_vault() {
             items: vec![item],
             mode: broomie_core::DeletionMode::DryRun,
         },
+        state.profile.privilege,
     ));
     let mut rt = Runtime::new(
         state.clone(),
@@ -400,7 +401,8 @@ fn monitor_npu_app_groups_net_tm_and_cleaner_explainer_render_en_and_vi() {
                 .any(|el| el.key.as_deref() == Some("monitor-app-groups-card"))
         );
 
-        // Hardware NPU telemetry
+        // Hardware NPU telemetry (Power mode)
+        state.ui_mode = broomie_gui::state::GuiUiMode::Power;
         state.monitor_subview = MonitorSubView::Hardware;
         state.deep_sensors = Some(DeepSensorsSnapshot {
             captured_at: Utc::now(),
@@ -512,6 +514,35 @@ fn monitor_npu_app_groups_net_tm_and_cleaner_explainer_render_en_and_vi() {
             duration_ms: 5,
         });
         state.rebuild_cleaner_cache();
+        let mut rt_cln_empty = Runtime::new(
+            state.clone(),
+            view_gui,
+            (1280.0, 900.0),
+            Env::new(true, 1.0),
+        );
+        rt_cln_empty.frame(0.0);
+        // Empty undo state keeps cleaner-undo-bar hidden to avoid permanent dead chrome
+        assert!(
+            !rt_cln_empty
+                .elements()
+                .iter()
+                .any(|el| el.key.as_deref() == Some("cleaner-undo-bar"))
+        );
+        assert!(
+            rt_cln_empty
+                .elements()
+                .iter()
+                .any(|el| el.key.as_deref() == Some("cleaner-item-explainer-0"))
+        );
+        // With 1 undo session present, cleaner-undo-bar appears visibly
+        state.recovery.audit_undo_sessions = vec![broomie_core::recovery::AuditUndoSession {
+            session_id: "sess-v13-undo".to_string(),
+            cleaner_ids: vec!["browser_caches".to_string()],
+            timestamp: chrono::Utc::now(),
+            matched_items: Vec::new(),
+            unmatched_paths: vec!["/tmp/ff-cache".to_string()],
+            total_bytes: 4096,
+        }];
         let mut rt_cln = Runtime::new(state, view_gui, (1280.0, 900.0), Env::new(true, 1.0));
         rt_cln.frame(0.0);
         assert!(

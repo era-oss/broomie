@@ -87,6 +87,7 @@ async fn populated_mock_state() -> (Arc<dyn CoreBackend>, AppState) {
                 min_size_bytes: 1024,
                 min_age_days: Some(30),
                 top: 10,
+                include_cloud_placeholders: false,
             },
         },
         CoreCommand::FindDuplicates {
@@ -646,16 +647,22 @@ async fn disk_drilldown_clean_confirm_and_tools_settings_effects() {
     state.apply_action(Action::GoBack);
     assert!(state.disk_breadcrumb.is_empty());
 
-    // Cleaner confirm -> CleanItems effect
+    // Cleaner confirm -> pre-clean blocker inspection -> CleanItems effect
     state.apply_action(Action::SelectTab(TabId::Cleaner));
     state.apply_action(Action::TriggerClean);
     assert!(state.confirm_modal.is_some());
     let effects = state.apply_action(Action::Confirm);
-    assert!(
-        effects
-            .iter()
-            .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::CleanItems { .. })))
-    );
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::InspectActiveCleanBlockers { .. })
+    )));
+    state.apply_event(CoreEvent::ActiveCleanBlockers(
+        broomie_core::ActiveCleanBlockersReport::default(),
+    ));
+    assert!(matches!(
+        state.locksmith_retry_command.take(),
+        Some(CoreCommand::CleanItems { .. })
+    ));
 
     // SystemSettings Settings cycle + SaveConfig
     state.apply_action(Action::SelectTab(TabId::SystemSettings));
@@ -1389,11 +1396,14 @@ async fn elevation_options_mode_tab_copy_native_and_windows_uac() {
     let mut second_locked = locked_item.clone();
     second_locked.id = "sys.second_locked".to_string();
     second_locked.label = "Second Locked".to_string();
-    state.elevation_modal = Some(ElevationModal::for_batch(
-        vec![locked_item.clone(), second_locked],
-        broomie_core::DeletionMode::Trash,
-        true,
-    ));
+    state.elevation_modal = Some(
+        ElevationModal::for_batch(
+            vec![locked_item.clone(), second_locked],
+            broomie_core::DeletionMode::Trash,
+            true,
+        )
+        .with_allow_permanent_for_elevated(true),
+    );
 
     // Switch Password -> Options via Tab
     let tab_act = map_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &state);
@@ -1599,6 +1609,7 @@ async fn logs_tab_navigation_badge_filtering_search_copy_and_clear() {
             message: "startup info".to_string(),
             detail: None,
             origin: broomie_core::DiagnosticOrigin::Live,
+            ..DiagnosticEntry::default()
         },
         true,
     );
@@ -1611,6 +1622,7 @@ async fn logs_tab_navigation_badge_filtering_search_copy_and_clear() {
             message: "brew not found".to_string(),
             detail: None,
             origin: broomie_core::DiagnosticOrigin::Live,
+            ..DiagnosticEntry::default()
         },
         true,
     );
@@ -1623,6 +1635,7 @@ async fn logs_tab_navigation_badge_filtering_search_copy_and_clear() {
             message: "permission denied on /var/log/test".to_string(),
             detail: Some("errno=EACCES".to_string()),
             origin: DiagnosticOrigin::Live,
+            ..DiagnosticEntry::default()
         },
         true,
     );
@@ -1905,10 +1918,9 @@ async fn floating_toasts_dedup_ttl_dismiss_modal_isolation_and_auto_capture() {
 #[tokio::test]
 async fn disk_large_old_thresholds_selection_and_trash_deletion() {
     use broomie_core::analyzer::LargeFileEntry;
-    use broomie_core::cleaners::{CleanMethod, CleanerCategory, RiskLevel};
     use broomie_core::{CleanItemOutcome, CleanSummary, CoreEvent, DeletionMode};
 
-    let (_backend, mut state) = populated_mock_state().await;
+    let (backend, mut state) = populated_mock_state().await;
     state.apply_action(Action::SelectTab(TabId::Disk));
     state.disk_subview = DiskSubView::LargeOld;
 
@@ -1918,12 +1930,18 @@ async fn disk_large_old_thresholds_selection_and_trash_deletion() {
         LargeFileEntry {
             path: iso_path.clone(),
             size_bytes: 1_200 * 1024 * 1024,
+            allocated_bytes: 1_200 * 1024 * 1024,
+            is_cloud_placeholder: false,
+            cloud_provider: None,
             age_days: 92,
             modified_at: Utc::now(),
         },
         LargeFileEntry {
             path: vm_path.clone(),
             size_bytes: 600 * 1024 * 1024,
+            allocated_bytes: 600 * 1024 * 1024,
+            is_cloud_placeholder: false,
+            cloud_provider: None,
             age_days: 40,
             modified_at: Utc::now(),
         },
@@ -1950,7 +1968,8 @@ async fn disk_large_old_thresholds_selection_and_trash_deletion() {
         match effects.as_slice() {
             [TuiEffect::DispatchCore(CoreCommand::FindLargeOld { filter, .. })] => {
                 assert_eq!(filter.min_size_bytes, expected_mb * 1024 * 1024);
-                assert_eq!(filter.top, 50);
+                assert_eq!(filter.top, 500);
+                state.finish_busy_with_outcome(broomie_tui::BusyOp::DiskLargeOld, false, false);
             }
             other => panic!("expected FindLargeOld, got {other:?}"),
         }
@@ -1972,38 +1991,41 @@ async fn disk_large_old_thresholds_selection_and_trash_deletion() {
     let (_buf, checked_txt) = draw_to_string(&mut state, 120, 36);
     assert!(checked_txt.contains("[✓]"));
 
-    // 4. `c` opens ConfirmModal, Confirm dispatches CleanItems with DeletionMode::Trash
-    state.apply_action(Action::TriggerClean);
-    let modal = state.confirm_modal.as_ref().unwrap();
-    assert_eq!(modal.action, ConfirmAction::CleanLargeFiles);
-    assert!(modal.message.contains("1 selected large file(s)"));
+    // 4. `c` opens ConfirmModal with risk preflight, Confirm dispatches CleanCollectorBasket with DeletionMode::Trash
+    let trigger_effects = state.apply_action(Action::TriggerClean);
+    assert!(matches!(
+        trigger_effects.as_slice(),
+        [TuiEffect::DispatchCore(CoreCommand::InspectCollectorBasketRisks { items })] if items.len() == 1 && items[0].path == iso_path
+    ));
+    {
+        let modal = state.confirm_modal.as_ref().unwrap();
+        assert!(matches!(
+            modal.action,
+            ConfirmAction::CleanLargeFiles { .. }
+        ));
+        assert!(modal.message.contains("1 selected large file(s)"));
+    }
+    for eff in trigger_effects {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
 
     let effects = state.apply_action(Action::Confirm);
     match effects.as_slice() {
         [
-            TuiEffect::DispatchCore(CoreCommand::CleanItems {
+            TuiEffect::DispatchCore(CoreCommand::CleanCollectorBasket {
                 items,
                 mode: DeletionMode::Trash,
-                allow_active: false,
+                ..
             }),
         ] => {
             assert_eq!(items.len(), 1);
-            let item = &items[0];
-            assert_eq!(item.id, format!("disk.large:{}", iso_path.display()));
-            assert_eq!(item.cleaner_id, "disk.large");
-            assert_eq!(item.label, "archlinux.iso");
-            assert_eq!(item.path, iso_path);
-            assert_eq!(
-                item.allowed_root,
-                iso_path.parent().map(|p| p.to_path_buf())
-            );
-            assert_eq!(item.category, CleanerCategory::System);
-            assert_eq!(item.risk, RiskLevel::Moderate);
-            assert_eq!(item.method, CleanMethod::FileDelete);
-            assert!(!item.selected_by_default);
-            assert!(item.requires_elevation.is_none());
+            assert_eq!(items[0].path, iso_path);
+            assert_eq!(items[0].size_bytes, 1_200 * 1024 * 1024);
+            assert!(!items[0].is_dir);
         }
-        other => panic!("expected CleanItems Trash, got {other:?}"),
+        other => panic!("expected CleanCollectorBasket Trash, got {other:?}"),
     }
 
     // 5. CleanCompleted prunes trashed file from large_files & selected_large_paths
@@ -2136,6 +2158,7 @@ async fn phase_a_hybrid_rail_keycap_bar_icon_set_focus_and_keybinding_fixes() {
             message: "err".to_string(),
             detail: None,
             origin: broomie_core::DiagnosticOrigin::Live,
+            ..DiagnosticEntry::default()
         },
         false,
     );
@@ -2244,6 +2267,7 @@ async fn phase_b_dashboard_interactive_quick_actions_and_no_debug_leaks() {
             ..
         })]
     ));
+    state.finish_busy_with_outcome(broomie_tui::BusyOp::CleanerScan, false, false);
 
     // j moves to 2 (Enter) -> Dev Scan
     state.apply_action(Action::MoveDown);
@@ -2833,6 +2857,7 @@ async fn phase_c_logs_detail_scroll_and_zero_debug_leaks() {
                     .join("\n"),
             ),
             origin: broomie_core::DiagnosticOrigin::Live,
+            ..broomie_core::DiagnosticEntry::default()
         },
         false,
     );
@@ -2846,10 +2871,10 @@ async fn phase_c_logs_detail_scroll_and_zero_debug_leaks() {
     // Focus Detail pane with `w` and scroll down with `j`
     state.apply_action(Action::ToggleFocusPane);
     assert_eq!(state.focus_pane, broomie_tui::FocusPane::Inspector);
-    for _ in 0..8 {
+    for _ in 0..16 {
         state.apply_action(Action::MoveDown);
     }
-    assert_eq!(state.inspector_scroll, 8);
+    assert_eq!(state.inspector_scroll, 16);
     let (_buf_scrolled, txt_scrolled) = draw_to_string(&mut state, 120, 24);
     assert!(txt_scrolled.contains("detail-line-12"));
 }
@@ -3460,6 +3485,15 @@ async fn m2_monitor_hardware_network_and_tools_orphans_outdated_wiring() {
         e,
         TuiEffect::DispatchCore(CoreCommand::ScanOutdatedPackages)
     )));
+    for eff in enter_tools {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(!state.is_busy);
+    assert_eq!(state.orphaned_app_data.len(), 2);
+    assert_eq!(state.outdated_report.as_ref().unwrap().packages.len(), 2);
+
     let refresh_tools = state.apply_action(Action::TriggerScan);
     assert!(
         refresh_tools
@@ -3470,15 +3504,11 @@ async fn m2_monitor_hardware_network_and_tools_orphans_outdated_wiring() {
         e,
         TuiEffect::DispatchCore(CoreCommand::ScanOutdatedPackages)
     )));
-
-    for eff in enter_tools {
+    for eff in refresh_tools {
         if let TuiEffect::DispatchCore(cmd) = eff {
             dispatch_into_state(&backend, &mut state, cmd).await;
         }
     }
-    assert!(!state.is_busy);
-    assert_eq!(state.orphaned_app_data.len(), 2);
-    assert_eq!(state.outdated_report.as_ref().unwrap().packages.len(), 2);
 
     // Ensure [Low] confidence is also covered cleanly alongside [High] and [Med]
     state.apply_event(CoreEvent::OrphanedAppDataReady(vec![
@@ -3969,6 +3999,13 @@ async fn m3_tools_sentinel_status_and_events_wiring() {
         TuiEffect::DispatchCore(CoreCommand::ListSentinelEvents { limit: 20 })
     )));
 
+    for eff in enter_eff {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(state.sentinel_status.is_some());
+
     let refresh_eff = state.apply_action(Action::TriggerScan);
     assert!(
         refresh_eff
@@ -3979,13 +4016,11 @@ async fn m3_tools_sentinel_status_and_events_wiring() {
         e,
         TuiEffect::DispatchCore(CoreCommand::ListSentinelEvents { limit: 20 })
     )));
-
-    for eff in enter_eff {
+    for eff in refresh_eff {
         if let TuiEffect::DispatchCore(cmd) = eff {
             dispatch_into_state(&backend, &mut state, cmd).await;
         }
     }
-    assert!(state.sentinel_status.is_some());
 
     // Populate Sentinel status and recent uninstalled-app events
     state.apply_event(CoreEvent::SentinelStatusReady(SentinelStatus {
@@ -4371,6 +4406,7 @@ async fn clean_completed_prunes_smart_care_and_sentinel_toggle_and_scroll_clamp(
                 .join("\n"),
         ),
         origin: broomie_core::DiagnosticOrigin::Live,
+        ..broomie_core::DiagnosticEntry::default()
     }];
     state.apply_action(Action::ToggleFocusPane);
     draw_to_string(&mut state, 120, 24);
@@ -4400,14 +4436,18 @@ async fn tools_settings_start_with_system_render_and_toggle() {
             .iter()
             .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::GetAutoStartStatus)))
     );
+    for eff in enter_eff {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
     let refresh_eff = state.apply_action(Action::TriggerScan);
     assert!(
         refresh_eff
             .iter()
             .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::GetAutoStartStatus)))
     );
-
-    for eff in enter_eff {
+    for eff in refresh_eff {
         if let TuiEffect::DispatchCore(cmd) = eff {
             dispatch_into_state(&backend, &mut state, cmd).await;
         }
@@ -4771,6 +4811,7 @@ async fn update_tab_navigation_cache_toast_minihud_badge_and_apply_confirm() {
         from_cache: false,
         next_check_at: Some(now + ChronoDuration::hours(12)),
         assets: Vec::new(),
+        ..Default::default()
     };
     state.dismiss_toasts();
     assert!(!state.update_notified);
@@ -4811,6 +4852,7 @@ async fn update_tab_navigation_cache_toast_minihud_badge_and_apply_confirm() {
             ..
         }) if repo == DEFAULT_UPDATE_REPO
     )));
+    state.finish_busy_with_outcome(broomie_tui::BusyOp::UpdateCheck, false, false);
 
     // Manual re-check with [r] forces a live GitHub check (bypasses 12h cache)
     let recheck_act = map_key_event(
@@ -4878,6 +4920,7 @@ async fn update_tab_navigation_cache_toast_minihud_badge_and_apply_confirm() {
         restart_required: true,
         relaunch_path: None,
         pending_installer: None,
+        ..Default::default()
     }));
     assert!(state.last_update_apply.is_some());
     assert!(
@@ -5082,7 +5125,8 @@ async fn recovery_tab_subviews_events_rendering_and_safety_modals() {
     let (_buf, txt_snap) = draw_to_string(&mut state, 140, 40);
     assert!(txt_snap.contains("notes.txt"));
 
-    // Switch to Deep Scan via ']'
+    // Switch to Deep Scan via ']' (requires Power Mode)
+    state.config.ui_mode = broomie_core::UiMode::Power;
     let ds_eff = state.apply_action(Action::MoveRight);
     assert_eq!(state.recovery_subview, RecoverySubView::DeepScan);
     for eff in ds_eff {
@@ -5940,9 +5984,17 @@ async fn v0_3_0_cloud_storage_summary_and_dehydrate_flow() {
     let eff = state.apply_action(Action::Confirm);
     assert!(eff.iter().any(|e| matches!(
         e,
-        TuiEffect::DispatchCore(CoreCommand::CleanItems { items, .. })
+        TuiEffect::DispatchCore(CoreCommand::InspectActiveCleanBlockers { items })
             if items.len() == 1 && matches!(items[0].method, CleanMethod::CloudDehydrate)
     )));
+    state.apply_event(CoreEvent::ActiveCleanBlockers(
+        broomie_core::ActiveCleanBlockersReport::default(),
+    ));
+    assert!(matches!(
+        state.locksmith_retry_command.take(),
+        Some(CoreCommand::CleanItems { items, .. })
+            if items.len() == 1 && matches!(items[0].method, CleanMethod::CloudDehydrate)
+    ));
     state.apply_event(CoreEvent::CleanCompleted(broomie_core::CleanSummary {
         session_id: "s-cloud".to_string(),
         mode: broomie_core::DeletionMode::Trash,
@@ -6321,6 +6373,7 @@ async fn v0_3_0_browser_domain_storage_and_extensions_rendering() {
 #[tokio::test]
 async fn v0_4_0_dev_caches_ai_models_agent_storage_git_hygiene_and_dev_infra() {
     let (backend, mut state) = populated_mock_state().await;
+    state.config.ui_mode = broomie_core::UiMode::Power;
     state.dismiss_toasts();
     state.apply_action(Action::SelectTab(TabId::DevCaches));
     assert_eq!(state.dev_subview, DevSubView::Caches);
@@ -6455,6 +6508,7 @@ async fn v0_4_0_tools_persistence_toggle_vt_secrets_and_privacy() {
         backend_no_vt.paths(),
         Some(TabId::SystemSettings),
     );
+    state.config.ui_mode = broomie_core::UiMode::Power;
     assert!(state.persistence_hide_verified_os);
 
     // Enter Persistence subview -> dispatches AuditPersistence { hide_verified_os: true }
@@ -6511,6 +6565,7 @@ async fn v0_4_0_tools_persistence_toggle_vt_secrets_and_privacy() {
         CoreCommand::SaveConfig(cfg.clone()),
     )
     .await;
+    cfg.ui_mode = broomie_core::UiMode::Power;
     state.config = cfg;
     let eff_vt = state.apply_action(vt_action);
     for e in eff_vt {
@@ -6595,6 +6650,7 @@ async fn v0_4_0_tools_persistence_toggle_vt_secrets_and_privacy() {
 #[tokio::test]
 async fn v0_4_0_cleaner_os_traces_cleanup_plan_and_shred_nist_note() {
     let (backend, mut state) = populated_mock_state().await;
+    state.config.ui_mode = broomie_core::UiMode::Power;
     state.dismiss_toasts();
     state.apply_action(Action::SelectTab(TabId::Cleaner));
     assert_eq!(state.cleaner_subview, CleanerSubView::Items);
@@ -6889,6 +6945,8 @@ async fn v0_5_0_f03_space_lens_breakdown_color_mode_and_collector_basket() {
             nested_env_samples: Vec::new(),
             nested_env_count: 0,
             scan_truncated: false,
+            is_cloud_placeholder: false,
+            cloud_provider: None,
         },
     ]));
     assert!(
@@ -6907,6 +6965,8 @@ async fn v0_5_0_f03_space_lens_breakdown_color_mode_and_collector_basket() {
             nested_env_samples: Vec::new(),
             nested_env_count: 0,
             scan_truncated: false,
+            is_cloud_placeholder: false,
+            cloud_provider: None,
         },
     ]));
     let fx_confirm = state.apply_action(Action::Confirm);
@@ -6950,6 +7010,8 @@ async fn v0_5_0_f03_space_lens_breakdown_color_mode_and_collector_basket() {
             nested_env_samples: vec![marker_path.join(".env")],
             nested_env_count: 1,
             scan_truncated: false,
+            is_cloud_placeholder: false,
+            cloud_provider: None,
         },
     ]));
     let (_b_risk, risk_txt) = draw_to_string(&mut state, 140, 56);
@@ -8229,12 +8291,18 @@ async fn batch3_disk_badges_basket_insights_logs_upgrades_recovery_agents() {
         LargeFileEntry {
             path: PathBuf::from("/tmp/demo.mp4"),
             size_bytes: 600 * 1024 * 1024,
+            allocated_bytes: 600 * 1024 * 1024,
+            is_cloud_placeholder: false,
+            cloud_provider: None,
             age_days: 90,
             modified_at: Utc::now(),
         },
         LargeFileEntry {
             path: PathBuf::from("/tmp/weights.safetensors"),
             size_bytes: 1_500 * 1024 * 1024,
+            allocated_bytes: 1_500 * 1024 * 1024,
+            is_cloud_placeholder: false,
+            cloud_provider: None,
             age_days: 120,
             modified_at: Utc::now(),
         },
@@ -8293,6 +8361,7 @@ async fn batch3_disk_badges_basket_insights_logs_upgrades_recovery_agents() {
             message: "Live boom".to_string(),
             detail: None,
             origin: DiagnosticOrigin::Live,
+            ..DiagnosticEntry::default()
         },
         DiagnosticEntry {
             id: 2,
@@ -8302,6 +8371,7 @@ async fn batch3_disk_badges_basket_insights_logs_upgrades_recovery_agents() {
             message: "Old boom".to_string(),
             detail: None,
             origin: DiagnosticOrigin::PersistedFile,
+            ..DiagnosticEntry::default()
         },
     ]));
     let (_b_log, txt_log) = draw_to_string(&mut state, 145, 36);
@@ -8571,6 +8641,7 @@ async fn logs_copy_single_and_all_filtered_with_mock_clipboard_en_and_vi() {
             message: "Failed cleaning /Users/alice/.cache/demo".to_string(),
             detail: Some("Authorization: Bearer tok_secret\nerrno=EPERM".to_string()),
             origin: DiagnosticOrigin::Live,
+            ..DiagnosticEntry::default()
         },
         DiagnosticEntry {
             id: 102,
@@ -8580,6 +8651,7 @@ async fn logs_copy_single_and_all_filtered_with_mock_clipboard_en_and_vi() {
             message: "Brew cache locked in /home/bob/Library".to_string(),
             detail: Some("ghp_1234567890abcdef".to_string()),
             origin: DiagnosticOrigin::PersistedFile,
+            ..DiagnosticEntry::default()
         },
         DiagnosticEntry {
             id: 103,
@@ -8589,6 +8661,7 @@ async fn logs_copy_single_and_all_filtered_with_mock_clipboard_en_and_vi() {
             message: "Skipped unreadable folder".to_string(),
             detail: None,
             origin: DiagnosticOrigin::PersistedFile,
+            ..DiagnosticEntry::default()
         },
     ];
 
@@ -8749,6 +8822,7 @@ async fn logs_action_bar_footer_and_help_overlay_render_cleanly_without_overflow
         message: "Sample diagnostic failure".to_string(),
         detail: Some("detail=ok".to_string()),
         origin: DiagnosticOrigin::Live,
+        ..DiagnosticEntry::default()
     }];
 
     let synthetic_saved =
@@ -8863,6 +8937,7 @@ fn tui_update_detects_background_work_and_offers_force_update_en_vi() {
         next_check_at: Some(Utc::now() + chrono::Duration::hours(12)),
         from_cache: false,
         assets: Vec::new(),
+        ..Default::default()
     };
 
     for lang in [Language::En, Language::Vi] {
@@ -8901,6 +8976,7 @@ fn tui_update_detects_background_work_and_offers_force_update_en_vi() {
             finished_at: None,
             event_count: 2,
             error: None,
+            dedup_key: None,
         }];
         state.runtime_info.mode = BackendMode::Daemon {
             pid: 4242,
@@ -9087,6 +9163,7 @@ fn tui_force_update_checks_first_when_update_check_missing() {
         next_check_at: Some(Utc::now() + chrono::Duration::hours(12)),
         from_cache: false,
         assets: Vec::new(),
+        ..Default::default()
     })));
     assert!(matches!(
         state.confirm_modal.as_ref().map(|m| &m.action),
@@ -9733,11 +9810,18 @@ async fn dev_deletion_mode_defaults_permanent_while_git_worktrees_stay_trash() {
     let eff = state.apply_action(Action::Confirm);
     assert!(eff.iter().any(|e| matches!(
         e,
-        TuiEffect::DispatchCore(CoreCommand::CleanItems {
+        TuiEffect::DispatchCore(CoreCommand::InspectActiveCleanBlockers { .. })
+    )));
+    state.apply_event(CoreEvent::ActiveCleanBlockers(
+        broomie_core::ActiveCleanBlockersReport::default(),
+    ));
+    assert!(matches!(
+        state.locksmith_retry_command.take(),
+        Some(CoreCommand::CleanItems {
             mode: DeletionMode::Permanent,
             ..
         })
-    )));
+    ));
 }
 
 #[tokio::test]
@@ -10704,6 +10788,7 @@ async fn tui_v11_space_lens_bar_legend_basis_provenance_and_up_rehighlight() {
     use broomie_core::cleaners::CleanMethod;
 
     let (_backend, mut state) = populated_mock_state().await;
+    state.config.ui_mode = broomie_core::UiMode::Power;
     let root_path = PathBuf::from("/tmp/v11_root");
     let dir_a = DiskTreeNode {
         name: "alpha".to_string(),
@@ -11022,6 +11107,7 @@ async fn tui_v11_media_dupes_badges_pagination_select_similars_and_extent_dedupe
 #[tokio::test]
 async fn tui_v13_monitor_preset_mode_and_recovery_quarantine_subview_order() {
     let (_backend, mut state) = populated_mock_state().await;
+    state.config.ui_mode = broomie_core::UiMode::Power;
 
     // Monitor preset mode toggles via 'p', applies 0-9 preset, and leaves global tab keys intact.
     state.apply_action(Action::SelectTab(TabId::Monitor));
@@ -11055,4 +11141,1427 @@ async fn tui_v13_monitor_preset_mode_and_recovery_quarantine_subview_order() {
     );
     state.apply_action(next_act);
     assert_eq!(state.recovery_subview, RecoverySubView::Quarantine);
+}
+
+#[tokio::test]
+async fn flat_files_cloud_placeholder_badges_cloud_not_sparse() {
+    use broomie_core::analyzer::{FileVisualCategory, FlatFileEntry, NodeProvenanceFlags};
+
+    let (_backend, mut state) = populated_mock_state().await;
+    state.config.ui_mode = broomie_core::UiMode::Power;
+    state.apply_action(Action::SelectTab(TabId::Disk));
+    state.disk_subview = DiskSubView::Tree;
+    state.disk_view_mode = broomie_tui::SpaceLensViewMode::FlatFiles;
+
+    let cloud_path = state.paths.home.join("CloudStorage/iCloud/movie.mov");
+    let mut extras = broomie_core::analyzer::DiskTreeScanExtras {
+        precompacted_allocated_flat: vec![FlatFileEntry {
+            name: "movie.mov".to_string(),
+            path: cloud_path.clone(),
+            size_bytes: 0,
+            apparent_bytes: 4_294_967_296,
+            extension: "mov".to_string(),
+            category: FileVisualCategory::Media,
+            modified_at: None,
+        }],
+        ..Default::default()
+    };
+    extras
+        .provenance_by_path
+        .insert(cloud_path, NodeProvenanceFlags::CLOUD_PLACEHOLDER);
+    state.apply_event(CoreEvent::DiskTreeExtrasReady(extras));
+    state.disk_selected = 0;
+
+    let (_buf, txt) = draw_to_string(&mut state, 145, 38);
+    assert!(
+        txt.contains("[Cloud]"),
+        "Flat Files cloud placeholder must render [Cloud]:\n{txt}"
+    );
+    assert!(
+        !txt.contains("[Sparse]"),
+        "Flat Files cloud placeholder must NEVER render [Sparse]:\n{txt}"
+    );
+    assert!(
+        txt.contains("0 B local") || txt.contains("0 B cục bộ"),
+        "Inspector must indicate Cloud-only 0 B local:\n{txt}"
+    );
+}
+
+#[tokio::test]
+async fn large_old_single_model_no_basket_staging_and_explicit_cloud_clean() {
+    use broomie_core::analyzer::LargeFileEntry;
+    use broomie_core::{CleanItemOutcome, CleanSummary, DiagnosticOrigin};
+
+    let (backend, mut state) = populated_mock_state().await;
+    state.apply_action(Action::SelectTab(TabId::Disk));
+    state.disk_subview = DiskSubView::LargeOld;
+
+    let iso_path = state.paths.home.join("Downloads/ubuntu.iso");
+    let cloud_path = state.paths.home.join("iCloud/film.mov");
+    state.large_files = vec![
+        LargeFileEntry {
+            path: iso_path.clone(),
+            size_bytes: 900 * 1024 * 1024,
+            allocated_bytes: 900 * 1024 * 1024,
+            is_cloud_placeholder: false,
+            cloud_provider: None,
+            age_days: 45,
+            modified_at: Utc::now(),
+        },
+        LargeFileEntry {
+            path: cloud_path.clone(),
+            size_bytes: 2_000 * 1024 * 1024,
+            allocated_bytes: 0,
+            is_cloud_placeholder: true,
+            cloud_provider: Some("iCloud".to_string()),
+            age_days: 90,
+            modified_at: Utc::now(),
+        },
+    ];
+
+    // 1. Toggle `C` includes/excludes cloud placeholders and dispatches FindLargeOld.
+    assert!(!state.large_include_cloud_placeholders);
+    assert_eq!(state.filtered_large_files().len(), 1);
+    let c_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('C'), KeyModifiers::SHIFT),
+        &state,
+    );
+    assert_eq!(c_act, Action::ToggleLargeIncludeCloud);
+    let c_eff = state.apply_action(c_act);
+    assert!(state.large_include_cloud_placeholders);
+    assert!(c_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::FindLargeOld { filter, .. })
+            if filter.include_cloud_placeholders && filter.top == 500
+    )));
+    assert_eq!(state.filtered_large_files().len(), 2);
+
+    // 2. `a` in LargeOld selects visible safe files directly (NEVER BasketAddFocused).
+    let a_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(a_act, Action::SelectSafe);
+    state.apply_action(a_act);
+    assert!(state.collector_basket.items().is_empty());
+    assert!(state.selected_large_paths.contains(&iso_path));
+
+    // 3. `f` cycles LargeFileCategory filter and `O` cycles sort.
+    let f_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(f_act, Action::CycleLargeCategoryFilter);
+    state.apply_action(f_act);
+    assert!(state.large_category_filter.is_some());
+    while state.large_category_filter.is_some() {
+        state.apply_action(Action::CycleLargeCategoryFilter);
+    }
+    let o_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('O'), KeyModifiers::SHIFT),
+        &state,
+    );
+    assert_eq!(o_act, Action::CycleLargeSort);
+    state.apply_action(o_act);
+
+    // 4. Select cloud file too, Confirm opens cloud callout and cleans via CleanCollectorBasket
+    //    without mutating Disk Tree's collector_basket!
+    state.selected_large_paths.insert(cloud_path.clone());
+    let preflight = state.apply_action(Action::TriggerClean);
+    let modal_msg = state.confirm_modal.as_ref().unwrap().message.clone();
+    assert!(modal_msg.contains("1 cloud-only") || modal_msg.contains("900"));
+    for eff in preflight {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    let clean_eff = state.apply_action(Action::Confirm);
+    assert!(clean_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::CleanCollectorBasket { items, .. })
+            if items.len() == 2
+    )));
+    assert!(state.collector_basket.items().is_empty());
+
+    // 5. Benign skipped cloud outcome records at DiagnosticLevel::Info (never Error badge/toast).
+    state.diagnostic_logs.clear();
+    state.unread_error_count = 0;
+    state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+        session_id: "cloud-skip".to_string(),
+        mode: DeletionMode::Trash,
+        freed_bytes: 0,
+        succeeded_count: 1,
+        failed_count: 0,
+        skipped_count: 1,
+        outcomes: vec![CleanItemOutcome {
+            item_id: "basket:1".to_string(),
+            path: cloud_path.clone(),
+            size_bytes: 0,
+            outcome: "Skipped".to_string(),
+            error: Some("Cloud-only dataless placeholder skipped (0 local bytes)".to_string()),
+        }],
+    }));
+    assert!(state.diagnostic_logs.iter().any(|e| {
+        e.origin == DiagnosticOrigin::Live
+            && e.level == DiagnosticLevel::Info
+            && e.message
+                .contains("Cloud-only dataless placeholder skipped")
+    }));
+    assert_eq!(state.unread_error_count, 0);
+}
+
+#[tokio::test]
+async fn ui_mode_toggle_persists_expands_subviews_and_bounces_on_standard() {
+    let (_backend, mut state) = populated_mock_state().await;
+    assert_eq!(state.config.ui_mode, broomie_core::UiMode::Standard);
+    assert_eq!(broomie_tui::TabId::ALL.len(), 10);
+
+    // 1. Standard mode hides Power subviews (`Recovery 3`, `Monitor 3`, `Agents 2`, `DevCaches 3`).
+    assert_eq!(
+        RecoverySubView::ALL
+            .iter()
+            .filter(|v| v.visible_in(state.config.ui_mode))
+            .count(),
+        3
+    );
+    assert_eq!(
+        MonitorSubView::ALL
+            .iter()
+            .filter(|v| v.visible_in(state.config.ui_mode))
+            .count(),
+        3
+    );
+    assert_eq!(
+        AgentsSubView::ALL
+            .iter()
+            .filter(|v| v.visible_in(state.config.ui_mode))
+            .count(),
+        2
+    );
+    assert_eq!(
+        DevSubView::ALL
+            .iter()
+            .filter(|v| v.visible_in(state.config.ui_mode))
+            .count(),
+        3
+    );
+
+    let (_b_std, txt_std_wide) = draw_to_string(&mut state, 140, 36);
+    assert!(txt_std_wide.contains("[STD]"));
+
+    // 2. Press F8 (or Alt+M) -> Power Mode, persists SaveConfig, shows `[PWR]` at 80x24 & 140x36.
+    let f8_act = map_key_event(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE), &state);
+    assert_eq!(f8_act, Action::ToggleUiMode);
+    let eff_pwr = state.apply_action(f8_act);
+    assert_eq!(state.config.ui_mode, broomie_core::UiMode::Power);
+    assert!(eff_pwr.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::SaveConfig(cfg))
+            if cfg.ui_mode == broomie_core::UiMode::Power
+    )));
+    assert_eq!(
+        RecoverySubView::ALL
+            .iter()
+            .filter(|v| v.visible_in(state.config.ui_mode))
+            .count(),
+        7
+    );
+    let (_b80, txt80) = draw_to_string(&mut state, 80, 24);
+    assert!(txt80.contains("PWR"));
+    let (_b140, txt140) = draw_to_string(&mut state, 140, 36);
+    assert!(txt140.contains("[PWR]"));
+
+    // 3. Move to Power-only subview (`DeepScan`) and `Shred` mode, then Alt+M -> Standard bounces cleanly.
+    state.active_tab = TabId::Recovery;
+    state.recovery_subview = RecoverySubView::DeepScan;
+    state.cleaner_deletion_mode = DeletionMode::Shred;
+    let alt_m = map_key_event(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT), &state);
+    assert_eq!(alt_m, Action::ToggleUiMode);
+    state.apply_action(alt_m);
+    assert_eq!(state.config.ui_mode, broomie_core::UiMode::Standard);
+    assert_eq!(state.recovery_subview, RecoverySubView::TrashUndo);
+    assert_eq!(state.cleaner_deletion_mode, DeletionMode::Trash);
+
+    // 4. Command Palette jumping to a Power target auto-promotes Standard -> Power.
+    state.apply_action(Action::SelectAgentsSubView(AgentsSubView::FlightRecorder));
+    assert_eq!(state.config.ui_mode, broomie_core::UiMode::Power);
+    assert_eq!(state.agents_subview, AgentsSubView::FlightRecorder);
+}
+
+#[tokio::test]
+async fn update_direct_apply_no_double_modal_skip_key_and_restart_pill() {
+    use broomie_core::{UpdateApplyResult, UpdateCheckResult, UpdateInstallTarget};
+
+    let (_backend, mut state) = populated_mock_state().await;
+    state.active_tab = TabId::SystemSettings;
+    state.tools_subview = ToolsSubView::Update;
+
+    // 1. UpdateAvailablePrompt with 0 background tasks applies directly (no double modal).
+    state.update_check = Some(UpdateCheckResult {
+        current_version: "1.0.0".to_string(),
+        latest_version: "1.2.3".to_string(),
+        update_available: true,
+        release_url: "https://github.com/example/broomie/releases/tag/v1.2.3".to_string(),
+        asset_name: Some("broomie-linux-x86_64.tar.gz".to_string()),
+        ..Default::default()
+    });
+    state.confirm_modal = Some(ConfirmModal {
+        title: "Update Available".to_string(),
+        message: "v1.2.3".to_string(),
+        action: ConfirmAction::UpdateAvailablePrompt,
+    });
+    let confirm_eff = state.apply_action(Action::Confirm);
+    assert!(
+        state.confirm_modal.is_none(),
+        "0 background jobs must NOT open second confirmation modal"
+    );
+    assert!(confirm_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ApplyUpdate { force: false, .. })
+    )));
+
+    // 2. External package manager suppresses SHA-256 verification line; `x` skips version.
+    state.update_install_target = UpdateInstallTarget::ExternalPackageManager {
+        manager: "Homebrew".to_string(),
+        package: "broomie".to_string(),
+        upgrade_command: "brew upgrade broomie".to_string(),
+    };
+    let (_b_ext, txt_ext) = draw_to_string(&mut state, 140, 38);
+    assert!(!txt_ext.contains("Self-Update"));
+    assert!(!txt_ext.contains("Tự cập nhật"));
+
+    let skip_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(skip_act, Action::SkipUpdateVersion);
+    let skip_eff = state.apply_action(skip_act);
+    assert_eq!(
+        state.config.skipped_update_version.as_deref(),
+        Some("1.2.3")
+    );
+    assert!(skip_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::SaveConfig(cfg))
+            if cfg.skipped_update_version.as_deref() == Some("1.2.3")
+    )));
+
+    // 3. Applied update renders persistent Restart pill across tabs + TCC re-grant hint on Update view.
+    state.apply_event(CoreEvent::UpdateApplied(UpdateApplyResult {
+        previous_version: "1.0.0".to_string(),
+        new_version: "1.2.3".to_string(),
+        binary_path: PathBuf::from("/usr/local/bin/broomie"),
+        sha256_verified: "abc123".to_string(),
+        backup_path: None,
+        restart_required: true,
+        tcc_regrant_hint: Some("Re-add /Applications/Broomie.app in Full Disk Access".to_string()),
+        ..Default::default()
+    }));
+    let (_b_upd, txt_upd) = draw_to_string(&mut state, 140, 38);
+    assert!(txt_upd.contains("Restart v1.2.3"));
+    assert!(txt_upd.contains("Re-add /Applications/Broomie.app"));
+
+    state.apply_action(Action::SelectTab(TabId::Dashboard));
+    let (_b_dash_80, txt_dash_80) = draw_to_string(&mut state, 80, 24);
+    assert!(txt_dash_80.contains("Restart v1.2.3"));
+}
+
+#[tokio::test]
+async fn running_apps_blocker_modal_and_5s_trash_undo_shortcut() {
+    use broomie_core::process_quit::{
+        ActiveCleanBlockersReport, BlockingProcessGroup, BlockingProcessInstance,
+        BlockingProcessKind,
+    };
+    use broomie_core::recovery::AuditUndoSession;
+
+    let (_backend, mut state) = populated_mock_state().await;
+    state.apply_action(Action::SelectTab(TabId::Cleaner));
+
+    // 1. Trigger Clean + Confirm -> InspectActiveCleanBlockers -> ActiveCleanBlockers opens modal
+    state.apply_action(Action::TriggerClean);
+    let _ = state.apply_action(Action::Confirm);
+    let group = BlockingProcessGroup {
+        group_key: "chrome".to_string(),
+        display_name: "Google Chrome".to_string(),
+        kind: BlockingProcessKind::GuiApp,
+        terminable: true,
+        non_terminable_reason: None,
+        processes: vec![BlockingProcessInstance {
+            pid: 9912,
+            name: "chrome".to_string(),
+            start_time_secs: 100,
+            bundle_name: Some("Google Chrome".to_string()),
+            exe_path: None,
+        }],
+        affected_item_ids: vec![state.scan_summary.as_ref().unwrap().items[0].id.clone()],
+        affected_item_labels: vec!["Chrome Cache".to_string()],
+        total_affected_bytes: 64 * 1024 * 1024,
+    };
+    state.apply_event(CoreEvent::ActiveCleanBlockers(ActiveCleanBlockersReport {
+        groups: vec![group],
+        affected_item_ids: vec![state.scan_summary.as_ref().unwrap().items[0].id.clone()],
+        probe_error: None,
+    }));
+    assert!(state.running_apps_modal.is_some());
+    let (_b_mod, txt_mod) = draw_to_string(&mut state, 120, 36);
+    assert!(txt_mod.contains("Google Chrome"));
+
+    // Skip running (`s`), Force (`f`), Quit & Clean (`q`), Cancel (`Esc`)
+    let q_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(q_act, Action::BlockerQuitAndClean);
+    let quit_eff = state.apply_action(q_act);
+    assert!(state.running_apps_modal.is_none());
+    assert!(quit_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::QuitBlockingProcesses { targets, .. })
+            if targets.len() == 1 && targets[0].pid == 9912
+    )));
+
+    // 2. CleanCompleted(Trash) starts 5s live Trash Undo footer bar & `Ctrl+Z` / `Alt+U` restores!
+    let item_path = state.paths.home.join(".cache/demo.tmp");
+    state.apply_event(CoreEvent::CleanCompleted(broomie_core::CleanSummary {
+        session_id: "sess-undo-1".to_string(),
+        mode: DeletionMode::Trash,
+        freed_bytes: 12 * 1024 * 1024,
+        succeeded_count: 1,
+        failed_count: 0,
+        skipped_count: 0,
+        outcomes: vec![broomie_core::CleanItemOutcome {
+            item_id: "browser.chrome:cache".to_string(),
+            path: item_path.clone(),
+            size_bytes: 12 * 1024 * 1024,
+            outcome: "Trashed".to_string(),
+            error: None,
+        }],
+    }));
+    state.apply_event(CoreEvent::TrashUndoReady {
+        items: Vec::new(),
+        sessions: vec![AuditUndoSession {
+            session_id: "sess-undo-1".to_string(),
+            cleaner_ids: vec!["browser.chrome".to_string()],
+            timestamp: Utc::now(),
+            matched_items: vec![broomie_core::recovery::TrashItem {
+                id: "trash-id-1".to_string(),
+                name: "demo.tmp".to_string(),
+                trash_path: state.paths.home.join(".Trash/demo.tmp"),
+                metadata_path: None,
+                original_path: Some(item_path),
+                deleted_at: Some(Utc::now()),
+                size_bytes: 12 * 1024 * 1024,
+                is_dir: false,
+                source_trash_dir: state.paths.home.join(".Trash"),
+            }],
+            unmatched_paths: Vec::new(),
+            total_bytes: 12 * 1024 * 1024,
+        }],
+        permission_notices: Vec::new(),
+    });
+    assert!(state.active_undo_banner.is_some());
+    let (_b_undo, txt_undo) = draw_to_string(&mut state, 140, 36);
+    assert!(txt_undo.contains("Ctrl+Z"));
+
+    let cz = map_key_event(
+        KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL),
+        &state,
+    );
+    assert_eq!(cz, Action::QuickUndoLastTrash);
+    let undo_eff = state.apply_action(cz);
+    assert!(state.active_undo_banner.is_none());
+    assert!(undo_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::RestoreTrashItems { item_ids, .. })
+            if item_ids == &vec!["trash-id-1".to_string()]
+    )));
+}
+
+#[tokio::test]
+async fn space_lens_volume_switcher_age_mime_hooks_btrfs_ncdu2_and_recovery_virtual_tree() {
+    use broomie_core::CustomDiskActionHook;
+    use broomie_core::recovery::VirtualTreeNode;
+
+    let (backend, mut state) = populated_mock_state().await;
+    state.config.ui_mode = broomie_core::UiMode::Power;
+    state.config.custom_disk_hooks.push(CustomDiskActionHook {
+        id: "hook-1".to_string(),
+        label: "du-summary".to_string(),
+        command_template: "du -sh {path}".to_string(),
+        dry_run_supported: false,
+    });
+
+    // 1. Disk Tree: `[K]` volume switcher, `[Y]` RO mounts, `[H]` custom hook, `[Z]` Btrfs compsize, `[G]` FDA jump.
+    state.apply_action(Action::SelectTab(TabId::Disk));
+    state.disk_subview = DiskSubView::Tree;
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT),
+            &state
+        ),
+        Action::CycleMountedVolume
+    );
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT),
+            &state
+        ),
+        Action::ToggleDiskReadonlyMounts
+    );
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT),
+            &state
+        ),
+        Action::RunCustomDiskHook
+    );
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::SHIFT),
+            &state
+        ),
+        Action::InspectBtrfsCompsize
+    );
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT),
+            &state
+        ),
+        Action::OpenPermissionsFromDisk
+    );
+
+    let z_eff = state.apply_action(Action::InspectBtrfsCompsize);
+    assert!(z_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::InspectBtrfsCompsize { .. })
+    )));
+    let h_eff = state.apply_action(Action::RunCustomDiskHook);
+    assert!(h_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::RunCustomDiskHook { .. })
+    )));
+
+    // Insights `[J]` ncdu2 export
+    state.disk_subview = DiskSubView::Insights;
+    let j_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT),
+        &state,
+    );
+    assert_eq!(j_act, Action::ExportDiskSnapshotNcdu2);
+    let j_eff = state.apply_action(j_act);
+    assert!(j_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ExportDiskSnapshotNcdu2 { .. })
+    )));
+
+    // 2. Recovery Deep Scan `[v]` Virtual Tree toggle + Enter expand/collapse + Space select.
+    state.apply_action(Action::SelectTab(TabId::Recovery));
+    state.recovery_subview = RecoverySubView::DeepScan;
+    let rec_cand = RecoveryCandidate {
+        id: 42,
+        tier: RecoveryTier::FilesystemMetadata,
+        kind: "txt".to_string(),
+        category: broomie_core::recovery::MediaCategory::Document,
+        extension: "txt".to_string(),
+        original_name: Some("notes.txt".to_string()),
+        virtual_path: Some("Documents/notes.txt".to_string()),
+        offset: 0,
+        extents: Vec::new(),
+        size_bytes: 4096,
+        validation: ValidationLevel::Validated,
+        recoverability: Recoverability::High,
+        timestamps: broomie_core::recovery::RecoveryTimestamps {
+            created: None,
+            modified: None,
+            accessed: None,
+            mft_changed: None,
+        },
+        resident_data: None,
+    };
+    state.apply_event(CoreEvent::RecoveryScanCompleted {
+        session_id: "rec-tree-1".to_string(),
+        summary: Box::new(broomie_core::recovery::RecoveryScanSummary {
+            source_path: state.paths.home.clone(),
+            source_kind: broomie_core::recovery::RecoverySourceKind::Volume,
+            filesystem: "ext4".to_string(),
+            mode: ScanMode::UnusedOnly,
+            total_bytes: 1_000_000,
+            bytes_scanned: 1_000_000,
+            candidates: vec![rec_cand],
+            virtual_tree: None,
+            bad_ranges: Vec::new(),
+            warnings: Vec::new(),
+            cancelled: false,
+        }),
+        virtual_tree: vec![VirtualTreeNode {
+            name: "Documents".to_string(),
+            virtual_path: "/Documents".to_string(),
+            is_dir: true,
+            candidate_id: None,
+            size_bytes: 4096,
+            children: vec![VirtualTreeNode {
+                name: "notes.txt".to_string(),
+                virtual_path: "/Documents/notes.txt".to_string(),
+                is_dir: false,
+                candidate_id: Some(42),
+                size_bytes: 4096,
+                children: Vec::new(),
+            }],
+        }],
+    });
+    let v_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(v_act, Action::RecoveryToggleTreeView);
+    state.apply_action(v_act);
+    assert!(state.recovery_view_tree_mode);
+    let (_b_rtree, txt_rtree) = draw_to_string(&mut state, 140, 38);
+    assert!(txt_rtree.contains("Documents"));
+    assert!(txt_rtree.contains("notes.txt"));
+
+    // Select child candidate (`Space`) and collapse/expand root (`Enter`)
+    state.recovery_candidate_selected = 1;
+    state.apply_action(Action::ToggleSelect);
+    assert!(state.recovery_selected_candidate_ids.contains(&42));
+    state.recovery_candidate_selected = 0;
+    state.apply_action(Action::EnterItem);
+    assert_eq!(state.recovery_virtual_tree_rows().len(), 1);
+    state.apply_action(Action::EnterItem);
+    assert_eq!(state.recovery_virtual_tree_rows().len(), 2);
+
+    // 3. Winapp2 dry-run -> Confirm -> `dry_run: false` apply.
+    state.apply_action(Action::SelectTab(TabId::Cleaner));
+    let w2_tmp = tempfile::NamedTempFile::new().unwrap();
+    let w2_path = w2_tmp.path().to_path_buf();
+    state.pending_winapp2_import_path = Some(w2_path.clone());
+    state.apply_event(CoreEvent::Winapp2ImportReady(Box::new(
+        broomie_core::cleaners::Winapp2ImportReport {
+            source_label: "winapp2.ini".to_string(),
+            sha256: "deadbeef1234".to_string(),
+            imported_rules: vec![broomie_core::cleaners::RuleDefinition {
+                id: "w2.demo".to_string(),
+                name: "Demo".to_string(),
+                description: "Demo rule".to_string(),
+                category: broomie_core::cleaners::CleanerCategory::Browser,
+                risk: broomie_core::cleaners::RiskLevel::Safe,
+                os: Vec::new(),
+                process_names: Vec::new(),
+                disabled: false,
+                targets: Vec::new(),
+                detect_files: Vec::new(),
+                detect_os: None,
+                detect_registry: Vec::new(),
+            }],
+            skipped_regkeys_count: 0,
+            warnings: Vec::new(),
+            rejected_entries: Vec::new(),
+        },
+    )));
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::ApplyWinapp2Import { .. })
+    ));
+    let apply_w2 = state.apply_action(Action::Confirm);
+    assert!(apply_w2.iter().any(|e| matches!(
+        e,
+        TuiEffect::ImportWinapp2File {
+            path,
+            dry_run: false,
+            ..
+        } if path == &w2_path
+    )));
+    drop(backend);
+}
+
+#[tokio::test]
+async fn wave3_datasets_git_opt_wsl_sanitize_media_elf_secret_adv_bundle_verify_and_triggers() {
+    use broomie_core::analyzer::{MediaDuplicateGroup, MediaDuplicateReport, MediaItem, MediaKind};
+    use broomie_core::monitor::{
+        TriggerActionKind, TriggerAlertEvent, TriggerComparator, TriggerMetric,
+    };
+
+    let (_backend, mut state) = populated_mock_state().await;
+    state.config.ui_mode = broomie_core::UiMode::Power;
+
+    // 1. Settings 46 coverage + DatasetPacks auto-dispatch
+    assert_eq!(broomie_tui::app::SETTINGS_COUNT, 46);
+    state.apply_action(Action::SelectTab(TabId::SystemSettings));
+    let set_eff = state.apply_action(Action::SelectToolsSubView(ToolsSubView::Settings));
+    assert!(
+        set_eff
+            .iter()
+            .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::ListDatasetStatuses)))
+    );
+
+    // 2. macOS Permissions `[b]` signing stabilization + update TCC hint
+    state.tools_subview = ToolsSubView::Permissions;
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE),
+            &state
+        ),
+        Action::StabilizeMacosSigning
+    );
+
+    // 3. Privacy `[F]`/`[V]` + Secrets `[V]` + Upgrades `[V]`
+    state.apply_action(Action::SelectToolsSubView(ToolsSubView::Privacy));
+    let fs_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT),
+        &state,
+    );
+    assert_eq!(fs_act, Action::ScanFilenameSanitize);
+    assert!(state.apply_action(fs_act).iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ScanFilenameSanitize { .. })
+    )));
+    let elf_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT),
+        &state,
+    );
+    assert_eq!(elf_act, Action::ScanCorruptedVideosAndElf);
+    assert!(state.apply_action(elf_act).iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ScanCorruptedVideosAndElf { .. })
+    )));
+
+    state.apply_action(Action::SelectToolsSubView(ToolsSubView::Secrets));
+    state.finish_busy_with_outcome(broomie_tui::BusyOp::SecretHygiene, false, false);
+    let sec_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT),
+        &state,
+    );
+    assert_eq!(sec_act, Action::AuditSecretHygieneAdvanced);
+    assert!(state.apply_action(sec_act).iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::AuditSecretHygieneAdvanced { .. })
+    )));
+
+    state.apply_action(Action::SelectTab(TabId::AppsUpgrades));
+    state.apply_action(Action::SelectToolsSubView(ToolsSubView::Upgrades));
+    let bun_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT),
+        &state,
+    );
+    assert_eq!(bun_act, Action::PromptVerifyMachineBundle);
+    state.apply_action(bun_act);
+    assert!(state.prompt_modal.is_some());
+    state.apply_action(Action::Cancel);
+
+    // 4. DevCaches: GitHygiene `[g]` OptimizeGitRepos + DevInfra `[K]` CompactWslVhdx
+    state.apply_action(Action::SelectTab(TabId::DevCaches));
+    state.dev_subview = DevSubView::GitHygiene;
+    state.git_hygiene = Some(broomie_core::cleaners::GitHygieneReport {
+        worktrees: Vec::new(),
+        repos: vec![broomie_core::cleaners::GitRepoBloatInfo {
+            repo_root: PathBuf::from("/tmp/repo-a"),
+            git_dir_bytes: 50_000_000,
+            objects_bytes: 40_000_000,
+            lfs_bytes: 0,
+            loose_objects_estimate: 200,
+            is_dirty: false,
+            untracked_count: 0,
+            stash_count: 0,
+            branch: Some("main".to_string()),
+            recommendations: Vec::new(),
+            pack_bytes: 30_000_000,
+            pack_count: 3,
+            garbage_bytes: 10_000_000,
+            has_commit_graph: false,
+            has_active_lock: false,
+            has_orphaned_worktrees: false,
+            active_git_pids: Vec::new(),
+        }],
+        total_orphaned_worktree_bytes: 0,
+        total_bloated_git_bytes: 50_000_000,
+    });
+    let g_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(g_act, Action::OptimizeGitRepos);
+    state.apply_action(g_act);
+    let g_eff = state.apply_action(Action::Confirm);
+    assert!(g_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::OptimizeGitRepos { dry_run: false, .. })
+    )));
+
+    state.dev_subview = DevSubView::DevInfra;
+    let k_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT),
+        &state,
+    );
+    assert_eq!(k_act, Action::CompactWslVhdx);
+    state.apply_action(k_act);
+    let k_eff = state.apply_action(Action::Confirm);
+    assert!(k_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::CompactWslVhdx { .. })
+    )));
+
+    // 5. Monitor `trigger_alerts` rendering in `TriggersLocks`
+    state.apply_action(Action::SelectTab(TabId::Monitor));
+    state.monitor_subview = MonitorSubView::TriggersLocks;
+    state.trigger_alerts.push(TriggerAlertEvent {
+        id: "alert-1".to_string(),
+        rule_id: "rule-1".to_string(),
+        rule_name: "High CPU Burst".to_string(),
+        metric: TriggerMetric::CpuPercent,
+        comparator: TriggerComparator::Gt,
+        observed_value: 97.5,
+        threshold_value: 90.0,
+        action_kind: TriggerActionKind::OsNotification,
+        action_target: None,
+        triggered_at: Utc::now(),
+        title: "High CPU Burst".to_string(),
+        detail: "CPU spiked above 90%".to_string(),
+    });
+    let (_b_mon, txt_mon) = draw_to_string(&mut state, 140, 38);
+    assert!(txt_mon.contains("High CPU Burst"));
+
+    // 6. Media Dupes `[K]` SelectAllMediaNonKeep + `[Acoustic]` badge
+    state.apply_action(Action::SelectTab(TabId::Disk));
+    state.disk_subview = DiskSubView::Duplicates;
+    state.media_dupe_mode = true;
+    state.media_duplicates = Some(MediaDuplicateReport {
+        scanned_images: 0,
+        scanned_audio: 2,
+        scanned_video: 0,
+        cache_hits: 0,
+        video_skipped_no_ffmpeg: false,
+        groups: vec![MediaDuplicateGroup {
+            kind: MediaKind::Audio,
+            group_key: "grp-1".to_string(),
+            max_hamming_distance: 0,
+            wasted_bytes: 5_000_000,
+            items: vec![
+                MediaItem {
+                    path: PathBuf::from("/tmp/music/keep.flac"),
+                    size_bytes: 10_000_000,
+                    kind: MediaKind::Audio,
+                    width: None,
+                    height: None,
+                    bitrate: Some(900),
+                    duration_ms: Some(180_000),
+                    is_lossless: true,
+                    dhash: None,
+                    audio_key: Some("artist|song".to_string()),
+                    acoustic_fp: Some(123456),
+                    is_recommended_keep: true,
+                    exif_taken_at: None,
+                },
+                MediaItem {
+                    path: PathBuf::from("/tmp/music/dup.mp3"),
+                    size_bytes: 5_000_000,
+                    kind: MediaKind::Audio,
+                    width: None,
+                    height: None,
+                    bitrate: Some(192),
+                    duration_ms: Some(180_000),
+                    is_lossless: false,
+                    dhash: None,
+                    audio_key: Some("artist|song".to_string()),
+                    acoustic_fp: Some(123457),
+                    is_recommended_keep: false,
+                    exif_taken_at: None,
+                },
+            ],
+        }],
+        total_wasted_bytes: 5_000_000,
+    });
+    let (_b_med, txt_med) = draw_to_string(&mut state, 145, 38);
+    assert!(txt_med.contains("Acoustic"));
+    let k_med = map_key_event(
+        KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT),
+        &state,
+    );
+    assert_eq!(k_med, Action::SelectAllMediaNonKeep);
+    state.apply_action(k_med);
+    assert!(
+        state
+            .media_selected
+            .contains(&PathBuf::from("/tmp/music/dup.mp3"))
+    );
+    assert!(
+        !state
+            .media_selected
+            .contains(&PathBuf::from("/tmp/music/keep.flac"))
+    );
+}
+
+#[tokio::test]
+async fn tui_bottom_progress_bar_idle_zero_rows_and_active_one_row_no_overlap() {
+    use broomie_core::{CoreEvent, IconSet};
+    use ratatui::layout::Rect;
+    use unicode_width::UnicodeWidthStr;
+
+    let (_backend, mut state) = populated_mock_state().await;
+    state.active_tab = TabId::Cleaner;
+
+    for (w, h) in [(80u16, 24u16), (100, 30), (120, 35), (160, 45)] {
+        for lang in [Language::En, Language::Vi] {
+            for icon_set in [IconSet::UnicodeSafe, IconSet::Ascii] {
+                state.language = lang;
+                state.icon_set = icon_set;
+                state.active_tasks.clear();
+                state.is_busy = false;
+                state.busy_label = None;
+                state.last_completed_job = None;
+                state.dismiss_toasts();
+                state.active_undo_banner = None;
+
+                // 1. Idle: 0 rows allocated (`bottom_progress_area == Rect::default()`)
+                let (_buf_idle, _txt_idle) = draw_to_string(&mut state, w, h);
+                assert_eq!(
+                    state.bottom_progress_area,
+                    Rect::default(),
+                    "idle bottom bar must allocate 0 rows at {w}x{h}"
+                );
+                assert!(!state.has_visible_bottom_progress());
+
+                // 2. Active determinate (42%) + active_undo_banner + floating toast:
+                state.apply_event(CoreEvent::CleanProgress {
+                    completed: 42,
+                    total: 100,
+                    freed_bytes: 128 * 1024 * 1024,
+                });
+                state.active_undo_banner = Some(broomie_tui::TrashUndoBanner {
+                    session_id: "undo-1".to_string(),
+                    item_ids: vec!["a".to_string()],
+                    count: 3,
+                    freed_bytes: 4096,
+                    expires_at: std::time::Instant::now() + std::time::Duration::from_secs(10),
+                });
+                state.push_toast(StatusLevel::Info, "cleaner", "Saved cache");
+
+                let (_buf_det, txt_det) = draw_to_string(&mut state, w, h);
+                assert_eq!(state.bottom_progress_area.height, 1);
+                assert_eq!(state.bottom_progress_area.y, h - 3);
+                assert!(txt_det.contains("42%"));
+                assert!(txt_det.contains("Undo") || txt_det.contains("Hoàn tác"));
+                assert!(!state.toast_areas.is_empty());
+                for (_, toast_rect) in &state.toast_areas {
+                    assert!(
+                        toast_rect.y + toast_rect.height <= state.bottom_progress_area.y,
+                        "toast {toast_rect:?} must sit strictly above bottom bar {:?} at {w}x{h}",
+                        state.bottom_progress_area
+                    );
+                }
+                for line in txt_det.lines() {
+                    assert!(
+                        line.width() <= w as usize,
+                        "line overflow at {w}x{h}: {line:?}"
+                    );
+                }
+
+                // 3. Active indeterminate (ScanProgress):
+                state.active_tasks.clear();
+                state.apply_event(CoreEvent::ScanProgress {
+                    module_id: "browser_cache".to_string(),
+                    scanned_files: 412,
+                    found_bytes: 64 * 1024 * 1024,
+                });
+                let (_buf_indet, txt_indet) = draw_to_string(&mut state, w, h);
+                assert_eq!(state.bottom_progress_area.height, 1);
+                assert_eq!(state.bottom_progress_area.y, h - 3);
+                assert!(
+                    txt_indet.contains(if matches!(icon_set, IconSet::Ascii) {
+                        "==="
+                    } else {
+                        "═══"
+                    }),
+                    "expected pulse track for {icon_set:?} at {w}x{h}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn tui_multi_job_priority_f9_jobs_overlay_and_esc_cancel() {
+    use broomie_core::CoreEvent;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::time::Instant;
+
+    let (_backend, mut state) = populated_mock_state().await;
+    state.active_tab = TabId::Cleaner;
+    state.language = Language::En;
+
+    // Seed CleanerScan (Tier 2 on Cleaner tab) and Clean (Tier 1 critical mutation)
+    state.upsert_active_task(
+        broomie_tui::BusyOp::CleanerScan,
+        broomie_tui::TaskKind::CleanerScan,
+        Some("Cleaner Scan".to_string()),
+        Some("browser_cache".to_string()),
+        None,
+    );
+    state.apply_event(CoreEvent::CleanProgress {
+        completed: 3,
+        total: 10,
+        freed_bytes: 1024,
+    });
+
+    // Primary snapshot must select Tier 1 Clean with 30% progress and active_count == 2
+    let snap = state
+        .bottom_progress_snapshot()
+        .expect("bottom progress snapshot expected");
+    assert_eq!(snap.priority, 100);
+    assert_eq!(snap.active_count, 2);
+    assert!(matches!(
+        snap.source,
+        broomie_tui::TuiBottomJobSource::LocalTuiOp(
+            broomie_tui::BusyOp::Clean,
+            broomie_tui::TaskKind::Clean
+        )
+    ));
+
+    let (_buf, txt) = draw_to_string(&mut state, 120, 35);
+    assert!(txt.contains("30%"));
+    assert!(txt.contains("+1"));
+    assert!(txt.contains("F9"));
+
+    // Clicking bottom_progress_area opens Logs & Jobs overlay directly on Jobs tab listing both tasks
+    let area = state.bottom_progress_area;
+    assert_eq!(area.height, 1);
+    let _ = state.apply_action(Action::MouseClick(area.x + 2, area.y));
+    assert!(state.show_logs_jobs_overlay);
+    assert_eq!(state.logs_jobs_tab, LogsJobsOverlayTab::Jobs);
+
+    let (_overlay_buf, overlay_txt) = draw_to_string(&mut state, 120, 35);
+    assert!(overlay_txt.contains("Cleaner Scan"));
+    assert!(overlay_txt.contains("Jobs (2)") || overlay_txt.contains("(2)"));
+
+    // Close overlay, then Esc cancels the primary cancellable task via TuiEffect::CancelActiveTask
+    state.apply_action(Action::ToggleLogsJobsOverlay);
+    assert!(!state.show_logs_jobs_overlay);
+    let esc_act = map_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &state);
+    let eff = state.apply_action(esc_act);
+    assert!(
+        eff.iter()
+            .any(|e| matches!(e, TuiEffect::CancelActiveTask(broomie_tui::TaskKind::Clean))),
+        "expected CancelActiveTask(Clean), got {eff:?}"
+    );
+
+    // Verify F9 with active tasks maps to OpenJobsOverlay when closed
+    assert_eq!(
+        map_key_event(KeyEvent::new(KeyCode::F(9), KeyModifiers::NONE), &state),
+        Action::OpenJobsOverlay
+    );
+
+    // Verify completion notice auto-collapses once expired
+    state.finish_busy_with_outcome(broomie_tui::BusyOp::CleanerScan, false, false);
+    state.finish_busy_with_outcome(broomie_tui::BusyOp::Clean, false, false);
+    state.last_completed_job = Some(broomie_tui::CompletedTuiJobNotice {
+        label: "Clean".to_string(),
+        duration_secs: 2,
+        cancelled: false,
+        failed: false,
+        expires_at: Instant::now() + std::time::Duration::from_millis(2500),
+    });
+    assert!(state.has_visible_bottom_progress());
+    assert!(state.prune_expired_completed_job(Instant::now() + std::time::Duration::from_secs(3)));
+    assert!(!state.has_visible_bottom_progress());
+}
+
+#[tokio::test]
+async fn tui_mixed_trash_and_coredump_elevated_confirm_consent_and_diagnostics() {
+    use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+    use broomie_core::platform::{ElevationCredential, ElevationPlan, ElevationTool};
+    use broomie_core::{
+        CleanItemOutcome, CleanSummary, DiagnosticCategory, ELEVATED_TRASH_UNSUPPORTED_ERROR_CODE,
+    };
+
+    let (backend, mut state) = populated_mock_state().await;
+    state.apply_action(Action::SelectTab(TabId::Cleaner));
+    state.cleaner_deletion_mode = DeletionMode::Trash;
+    assert_eq!(state.active_deletion_mode(), DeletionMode::Trash);
+
+    // Inject a synthetic `system.linux:coredump` elevated item matching the Linux diagnostic report.
+    let coredump_id = "system.linux:coredump".to_string();
+    let coredump_size = 64 * 1024 * 1024;
+    let coredump_args = vec![
+        "/var/lib/systemd/coredump".to_string(),
+        "-mindepth".to_string(),
+        "1".to_string(),
+        "-delete".to_string(),
+    ];
+    let coredump_item = CleanItem {
+        id: coredump_id.clone(),
+        cleaner_id: "system.linux".to_string(),
+        category: CleanerCategory::System,
+        label: "systemd Coredumps".to_string(),
+        path: PathBuf::from("/var/lib/systemd/coredump"),
+        allowed_root: None,
+        size_bytes: coredump_size,
+        file_count: 4,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::CliCommand {
+            program: "find".to_string(),
+            args: coredump_args.clone(),
+        },
+        selected_by_default: false,
+        requires_elevation: Some(ElevationPlan {
+            tool: ElevationTool::Sudo,
+            command: "sudo".to_string(),
+            args: vec![
+                "find".to_string(),
+                "/var/lib/systemd/coredump".to_string(),
+                "-mindepth".to_string(),
+                "1".to_string(),
+                "-delete".to_string(),
+            ],
+            description: "Clear systemd coredump files".to_string(),
+            requires_tty: false,
+            target_program: "find".to_string(),
+            target_args: coredump_args,
+            supports_password_stdin: true,
+        }),
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+    if let Some(summary) = &mut state.scan_summary {
+        summary.items.push(coredump_item);
+    }
+
+    // `SelectSafe` must never bundle `system.linux:coredump` silently.
+    state.selected_item_ids.clear();
+    state.apply_action(Action::SelectSafe);
+    assert!(!state.selected_item_ids.contains(&coredump_id));
+
+    // Explicitly select one non-elevated user item + `system.linux:coredump`.
+    state.selected_item_ids.clear();
+    let normal_item = (*state
+        .cleaner_items()
+        .iter()
+        .find(|i| i.requires_elevation.is_none())
+        .unwrap())
+    .clone();
+    let normal_size = normal_item.size_bytes;
+    state.selected_item_ids.insert(normal_item.id.clone());
+    state.selected_item_ids.insert(coredump_id.clone());
+
+    // Confirm modal in EN & VI explains permanent elevated deletion + user Trash preservation.
+    state.language = Language::En;
+    state.apply_action(Action::TriggerClean);
+    assert!(state.pending_confirm_elevated_permanent);
+    let confirm_en = state.confirm_modal.as_ref().expect("EN confirm modal");
+    assert!(confirm_en.message.contains("cannot be moved to Trash"));
+    assert!(confirm_en.message.contains("will still move to Trash"));
+    assert!(
+        confirm_en
+            .message
+            .contains("1 item(s) require admin elevation")
+    );
+    let (_buf, confirm_render_en) = draw_to_string(&mut state, 130, 38);
+    assert!(confirm_render_en.contains("Permanent Elevated Removal"));
+
+    state.confirm_modal = None;
+    state.language = Language::Vi;
+    state.apply_action(Action::TriggerClean);
+    let confirm_vi = state.confirm_modal.as_ref().expect("VI confirm modal");
+    assert!(
+        confirm_vi
+            .message
+            .contains("không thể chuyển vào Thùng rác")
+    );
+    assert!(confirm_vi.message.contains("vẫn được chuyển vào Thùng rác"));
+    assert!(confirm_vi.message.contains("1 mục cần quyền quản trị"));
+    state.language = Language::En;
+
+    // Confirm -> resolve non-cached sudo -> ElevationModal carries explicit consent in Trash mode.
+    let effects = state.apply_action(Action::Confirm);
+    assert!(!state.pending_confirm_elevated_permanent);
+    let modal = match effects.into_iter().next().unwrap() {
+        TuiEffect::ResolveElevationAfterConfirm(modal) => *modal,
+        other => panic!("expected ResolveElevationAfterConfirm, got {other:?}"),
+    };
+    assert!(modal.allow_permanent_for_elevated);
+    assert_eq!(modal.mode, DeletionMode::Trash);
+
+    let after = state.apply_elevation_confirm_resolution(modal, false);
+    assert!(after.is_empty());
+    let elev_modal = state.elevation_modal.as_ref().expect("elevation modal");
+    assert!(elev_modal.allow_permanent_for_elevated);
+    let (_buf, elev_txt) = draw_to_string(&mut state, 130, 38);
+    assert!(elev_txt.contains("Permanent") || elev_txt.contains("cannot be moved to Trash"));
+
+    // Submit valid password -> CoreCommand::CleanItemsElevated preserves Trash mode + consent flag.
+    for ch in "secret".chars() {
+        let act = map_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &state);
+        state.apply_action(act);
+    }
+    let effects = state.apply_action(map_key_event(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &state,
+    ));
+    let cmd = match effects.into_iter().next().unwrap() {
+        TuiEffect::DispatchCore(cmd) => cmd,
+        other => panic!("expected DispatchCore, got {other:?}"),
+    };
+    assert!(matches!(
+        &cmd,
+        CoreCommand::CleanItemsElevated {
+            mode: DeletionMode::Trash,
+            allow_permanent_for_elevated: true,
+            credential: ElevationCredential::Password(_),
+            items,
+            ..
+        } if items.len() == 2
+    ));
+
+    dispatch_into_state(&backend, &mut state, cmd).await;
+    let summary = state
+        .last_clean_summary
+        .as_ref()
+        .expect("last clean summary");
+    assert_eq!(summary.succeeded_count, 2);
+    assert_eq!(summary.failed_count, 0);
+    // Trash undo banner / pending trash bytes only track the actually-trashed user item.
+    assert_eq!(state.post_clean_trash_pending_bytes, normal_size);
+    let undo_banner = state.active_undo_banner.as_ref().expect("undo banner");
+    assert_eq!(undo_banner.count, 1);
+    assert_eq!(undo_banner.freed_bytes, normal_size);
+    assert_ne!(undo_banner.freed_bytes, normal_size + coredump_size);
+
+    // Quick `[e]` elevation modal for a remaining elevated item in Trash mode also sets explicit consent.
+    let remaining_locked_idx = state
+        .cleaner_items()
+        .iter()
+        .position(|i| i.requires_elevation.is_some())
+        .expect("another elevated item remains");
+    state.cleaner_selected = remaining_locked_idx;
+    state.apply_action(Action::OpenElevationModal);
+    let single_elev = state
+        .elevation_modal
+        .as_ref()
+        .expect("single elevation modal");
+    assert_eq!(single_elev.mode, DeletionMode::Trash);
+    assert!(single_elev.allow_permanent_for_elevated);
+    state.apply_action(Action::Cancel);
+
+    // Feeding an unconsented Trash refusal failure records Elevation diagnostic with ELEVATED_TRASH_UNSUPPORTED.
+    state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+        session_id: "diag-test".to_string(),
+        mode: DeletionMode::Trash,
+        freed_bytes: 0,
+        succeeded_count: 0,
+        failed_count: 1,
+        skipped_count: 0,
+        outcomes: vec![CleanItemOutcome {
+            item_id: coredump_id.clone(),
+            path: PathBuf::from("/var/lib/systemd/coredump"),
+            size_bytes: coredump_size,
+            outcome: "Failed".to_string(),
+            error: Some(
+                "Refused elevated destructive command in Trash mode; re-run with Permanent or Shred deletion mode"
+                    .to_string(),
+            ),
+        }],
+    }));
+    let diag = state
+        .diagnostic_logs
+        .iter()
+        .find(|d| d.source == coredump_id && d.level == DiagnosticLevel::Error)
+        .expect("diagnostic entry for refused elevated trash");
+    assert_eq!(diag.category, DiagnosticCategory::Elevation);
+    assert_eq!(
+        diag.error_code.as_deref(),
+        Some(ELEVATED_TRASH_UNSUPPORTED_ERROR_CODE)
+    );
+}
+
+#[tokio::test]
+async fn tui_elevation_modal_compact_pane_always_shows_permanent_trash_warning_with_error() {
+    fn modal_inner_text(buf: &Buffer) -> String {
+        let mut out = Vec::new();
+        let mut x_range: Option<(u16, u16)> = None;
+        for y in 0..buf.area.height {
+            let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+            if let Some((lx, rx)) = x_range {
+                let slice: String = ((lx + 1)..rx).map(|x| buf[(x, y)].symbol()).collect();
+                if row.chars().nth(lx as usize) == Some('╰') {
+                    break;
+                }
+                let trimmed = slice.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            } else if let Some(byte_start) = row.find("╭ Elevation Required") {
+                let lx = row[..byte_start].chars().count() as u16;
+                let rx = (lx + 1..buf.area.width)
+                    .find(|&x| buf[(x, y)].symbol() == "╮")
+                    .expect("modal top-right corner");
+                x_range = Some((lx, rx));
+            }
+        }
+        assert!(x_range.is_some(), "Elevation Required modal not found");
+        out.join(" ")
+    }
+
+    let (_backend, mut state) = populated_mock_state().await;
+    state.apply_action(Action::SelectTab(TabId::Cleaner));
+    state.cleaner_deletion_mode = DeletionMode::Trash;
+    assert_eq!(state.active_deletion_mode(), DeletionMode::Trash);
+
+    let locked_idx = state
+        .cleaner_items()
+        .iter()
+        .position(|i| i.requires_elevation.is_some())
+        .expect("elevated item in mock scan");
+    state.cleaner_selected = locked_idx;
+    state.apply_action(Action::OpenElevationModal);
+    {
+        let modal = state
+            .elevation_modal
+            .as_mut()
+            .expect("quick [e] elevation modal");
+        assert_eq!(modal.mode, DeletionMode::Trash);
+        assert!(modal.allow_permanent_for_elevated);
+        modal.attempts = 1;
+        modal.error_message = Some("wrong sudo password".to_string());
+    }
+
+    for (w, h) in [(80, 24), (80, 22), (80, 16)] {
+        let (buf, _raw) = draw_to_string(&mut state, w, h);
+        let norm = modal_inner_text(&buf);
+        assert!(
+            norm.contains("cannot be moved to Trash and will be permanently removed"),
+            "quick [e] modal at {w}x{h} hid permanent-removal warning: {norm}"
+        );
+        assert!(
+            norm.contains("wrong sudo password"),
+            "quick [e] modal at {w}x{h} hid auth error: {norm}"
+        );
+    }
+
+    // Batch Trash ElevationModal with both user and elevated items also shows mixed warning on 80x22 / 80x24.
+    let normal_item = (*state
+        .cleaner_items()
+        .iter()
+        .find(|i| i.requires_elevation.is_none())
+        .unwrap())
+    .clone();
+    let locked_item = (*state
+        .cleaner_items()
+        .iter()
+        .find(|i| i.requires_elevation.is_some())
+        .unwrap())
+    .clone();
+    let mut batch_modal =
+        ElevationModal::for_batch(vec![normal_item, locked_item], DeletionMode::Trash, true)
+            .with_allow_permanent_for_elevated(true);
+    batch_modal.attempts = 1;
+    batch_modal.error_message = Some("wrong sudo password".to_string());
+    state.elevation_modal = Some(batch_modal);
+
+    for (w, h) in [(80, 24), (80, 22)] {
+        let (buf, _raw) = draw_to_string(&mut state, w, h);
+        let norm = modal_inner_text(&buf);
+        assert!(
+            norm.contains("cannot be moved to Trash and will be permanently removed"),
+            "batch modal at {w}x{h} hid permanent-removal warning: {norm}"
+        );
+        assert!(
+            norm.contains("will still move to Trash"),
+            "batch modal at {w}x{h} hid user-trash preservation detail: {norm}"
+        );
+        assert!(
+            norm.contains("wrong sudo password"),
+            "batch modal at {w}x{h} hid auth error: {norm}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tui_cloud_dehydrate_plus_elevated_trash_confirm_uses_user_trash_count() {
+    use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+
+    let (_backend, mut state) = populated_mock_state().await;
+    state.apply_action(Action::SelectTab(TabId::Cleaner));
+    state.cleaner_deletion_mode = DeletionMode::Trash;
+
+    let cloud_id = "cloud.onedrive:stale_doc".to_string();
+    let cloud_item = CleanItem {
+        id: cloud_id.clone(),
+        cleaner_id: "cloud.onedrive".to_string(),
+        category: CleanerCategory::System,
+        label: "Cloud Stub Candidate".to_string(),
+        path: PathBuf::from("/tmp/onedrive-stub.bin"),
+        allowed_root: None,
+        size_bytes: 4096,
+        file_count: 1,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::CloudDehydrate,
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+    if let Some(summary) = &mut state.scan_summary {
+        summary.items.push(cloud_item);
+    }
+
+    let normal_id = state
+        .cleaner_items()
+        .iter()
+        .find(|i| {
+            i.requires_elevation.is_none() && !matches!(i.method, CleanMethod::CloudDehydrate)
+        })
+        .expect("normal item")
+        .id
+        .clone();
+    let elev_id = state
+        .cleaner_items()
+        .iter()
+        .find(|i| i.requires_elevation.is_some())
+        .expect("elevated item")
+        .id
+        .clone();
+
+    state.selected_item_ids.clear();
+    state.selected_item_ids.insert(normal_id);
+    state.selected_item_ids.insert(elev_id);
+    state.selected_item_ids.insert(cloud_id);
+
+    state.language = Language::En;
+    state.apply_action(Action::TriggerClean);
+    let en_msg = state
+        .confirm_modal
+        .as_ref()
+        .expect("EN confirm modal")
+        .message
+        .clone();
+    assert!(
+        en_msg.contains("1 to Trash, 1 Cloud Dehydrate"),
+        "expected user trash count 1 (not non_cloud_count 2): {en_msg}"
+    );
+    assert!(
+        en_msg.contains("1 user item(s) will still move to Trash"),
+        "expected matching warning below: {en_msg}"
+    );
+
+    state.confirm_modal = None;
+    state.language = Language::Vi;
+    state.apply_action(Action::TriggerClean);
+    let vi_msg = state
+        .confirm_modal
+        .as_ref()
+        .expect("VI confirm modal")
+        .message
+        .clone();
+    assert!(
+        vi_msg.contains("1 vào Thùng rác, 1 giải phóng đám mây"),
+        "expected VI user trash count 1: {vi_msg}"
+    );
+    assert!(
+        vi_msg.contains("1 mục người dùng vẫn được chuyển vào Thùng rác"),
+        "expected VI matching warning below: {vi_msg}"
+    );
 }

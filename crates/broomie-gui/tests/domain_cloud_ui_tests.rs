@@ -584,14 +584,17 @@ fn domain_storage_inspector_filters_sort_selection_allowlist_and_inspector_work_
     click_key(&mut rt, "browser-domain-filter-all");
     assert_eq!(rt.state.domain_filter_mode, DomainFilterMode::All);
 
-    // 4. Browser filter pill (Firefox)
+    // 4. Browser filter pill inside Filter popover (Firefox)
+    click_key(&mut rt, "browser-domain-filter-trigger");
     click_key(&mut rt, "browser-domain-browser-firefox");
     let ff = rt.state.filtered_browser_domains();
     assert_eq!(ff.len(), 2);
     assert!(ff.iter().all(|d| d.browsers.iter().any(|b| b == "Firefox")));
     click_key(&mut rt, "browser-domain-browser-all");
+    click_key(&mut rt, "browser-domain-filter-trigger");
 
     // 5. Sort by Cookies (Desc) -> accounts.google.com (110 cookies) is first
+    click_key(&mut rt, "browser-domain-sort-pills-trigger");
     click_key(&mut rt, "browser-domain-sort-cookies");
     assert_eq!(rt.state.domain_sort_by, DomainSortBy::Cookies);
     assert!(rt.state.domain_sort_desc);
@@ -687,7 +690,8 @@ fn cloud_storage_filters_selection_inspector_and_clean_confirm_work_end_to_end()
     let mut rt = new_headless_runtime(state, (1280.0, 2400.0));
     rt.frame(0.0);
 
-    // 1. Provider filter pill filters items to iCloud only
+    // 1. Provider filter dropdown filters items to iCloud only
+    click_key(&mut rt, "cloud-provider-trigger");
     click_key(&mut rt, "cloud-filter-icloud");
     assert_eq!(rt.state.cloud_provider_filter, Some(CloudProvider::ICloud));
     assert_eq!(rt.state.filtered_cloud_clean_items().len(), 1);
@@ -722,6 +726,7 @@ fn cloud_storage_filters_selection_inspector_and_clean_confirm_work_end_to_end()
     rt.frame(0.0);
 
     // 4. Reset filter & inspect cloud item in right Inspector pane
+    click_key(&mut rt, "cloud-provider-trigger");
     click_key(&mut rt, "cloud-filter-all");
     assert_eq!(rt.state.filtered_cloud_clean_items().len(), 2);
 
@@ -1002,12 +1007,18 @@ fn pass1_disk_large_old_safety_bucket_coverage_snapshot_pair_and_live_lang_previ
         LargeFileEntry {
             path: PathBuf::from("/tmp/broomie/archive-60m.tar.gz"),
             size_bytes: 60 * 1024 * 1024,
+            allocated_bytes: 60 * 1024 * 1024,
+            is_cloud_placeholder: false,
+            cloud_provider: None,
             age_days: 15,
             modified_at: Utc::now(),
         },
         LargeFileEntry {
             path: PathBuf::from("/tmp/broomie/video-400m.mp4"),
             size_bytes: 400 * 1024 * 1024,
+            allocated_bytes: 400 * 1024 * 1024,
+            is_cloud_placeholder: false,
+            cloud_provider: None,
             age_days: 45,
             modified_at: Utc::now(),
         },

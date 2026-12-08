@@ -42,7 +42,8 @@ use tokio_util::sync::CancellationToken;
 use crate::autostart::{AutoStartMode, autostart_status, set_autostart};
 use crate::config::{BroomieConfig, DeletionMode, ScanProfile};
 use crate::daemon::{
-    DaemonUpdatePrepOutcome, prepare_daemon_for_self_update, resolve_daemon_endpoint,
+    DaemonUpdatePrepOutcome, check_daemon_busy_for_self_update, prepare_daemon_for_self_update,
+    resolve_daemon_endpoint,
 };
 use crate::engine::monitor_agents::baseline_record_to_pinned;
 use crate::engine::open_storage_or_read_only;
@@ -75,11 +76,11 @@ use crate::touchid::{
     TouchIdStatus, build_touchid_elevation_plan, inspect_touchid_status, render_sudo_local_with_tid,
 };
 use crate::update::{
-    UpdateApplyResult, UpdatePackage, check_github_release_cached,
-    check_github_release_for_package, host_dist_target_triple,
+    UpdateApplyResult, UpdatePackage, check_github_release_cached, host_dist_target_triple,
 };
 use crate::update_install::{
-    SelfUpdateRequest, UpdateProgress, UpdateStage, detect_update_install_target, run_self_update,
+    SelfUpdateRequest, UpdateProgress, UpdateStage, detect_update_install_target,
+    run_self_update_with_pre_swap,
 };
 use crate::upgrade::execute_universal_upgrade_plan;
 
@@ -710,6 +711,22 @@ impl RealCoreBackend {
         Ok(())
     }
 
+    /// Performs a read-only check of whether a running Broomie daemon has active work that
+    /// blocks a non-forced self-update (`force == false`), without shutting down the daemon.
+    pub async fn check_daemon_busy_before_apply_update(&self) -> Result<(), BroomieError> {
+        let endpoint = if let Some(ep) = &self.daemon_endpoint_override {
+            ep.clone()
+        } else if self.probe_daemon_on_update {
+            match resolve_daemon_endpoint(&self.paths) {
+                Ok(ep) => ep,
+                Err(_) => return Ok(()),
+            }
+        } else {
+            return Ok(());
+        };
+        check_daemon_busy_for_self_update(&endpoint).await
+    }
+
     /// Inspects and prepares any running Broomie daemon before applying a self-update.
     ///
     /// - `force == false`: stops an idle daemon gracefully, or fails fast with
@@ -750,9 +767,17 @@ impl RealCoreBackend {
         if self.read_only {
             return Err(BroomieError::Other("backend is read-only".to_string()));
         }
-        self.prepare_daemon_before_apply_update(force).await?;
+        if !force {
+            self.check_daemon_busy_before_apply_update().await?;
+        }
         let profile = self.profile.clone();
+        let paths = self.paths.clone();
         let staging_root = self.paths.cache_dir.join("updates");
+        let daemon_endpoint_override = self.daemon_endpoint_override.clone();
+        let probe_daemon_on_update = self.probe_daemon_on_update;
+        let signaler = self.signaler.clone();
+        let inspector = self.inspector.clone();
+        let rt_handle = tokio::runtime::Handle::current();
         let events_bg = events.clone();
         let result =
             tokio::task::spawn_blocking(move || -> Result<UpdateApplyResult, BroomieError> {
@@ -765,12 +790,24 @@ impl RealCoreBackend {
                     UpdateStage::Checking,
                     format!("Checking {repo} releases"),
                 ));
-                let check = check_github_release_for_package(
+                let mut check = check_github_release_cached(
+                    &paths,
                     &repo,
                     env!("CARGO_PKG_VERSION"),
                     &profile,
                     target_package,
+                    false,
                 )?;
+                if !check.update_available && force {
+                    check = check_github_release_cached(
+                        &paths,
+                        &repo,
+                        env!("CARGO_PKG_VERSION"),
+                        &profile,
+                        target_package,
+                        true,
+                    )?;
+                }
                 if cancel.is_cancelled() {
                     return Err(BroomieError::Cancelled);
                 }
@@ -782,7 +819,7 @@ impl RealCoreBackend {
                         profile.arch
                     ))
                 })?;
-                run_self_update(
+                run_self_update_with_pre_swap(
                     &SelfUpdateRequest {
                         info: &check,
                         target: &install_target,
@@ -792,6 +829,24 @@ impl RealCoreBackend {
                     },
                     &mut emit,
                     &cancel,
+                    || {
+                        let endpoint = if let Some(ep) = &daemon_endpoint_override {
+                            Some(ep.clone())
+                        } else if probe_daemon_on_update {
+                            resolve_daemon_endpoint(&paths).ok()
+                        } else {
+                            None
+                        };
+                        if let Some(ep) = endpoint {
+                            rt_handle.block_on(prepare_daemon_for_self_update(
+                                &ep,
+                                force,
+                                Some(signaler.as_ref()),
+                                Some(inspector.as_ref()),
+                            ))?;
+                        }
+                        Ok(())
+                    },
                 )
             })
             .await

@@ -12,10 +12,18 @@ use broomie_core::{ExplainerKind, Language};
 use broomie_i18n::{tr, tr_args, tr_fmt, tr_pick};
 use rune::{Align, Color, Cx, El, SurfaceFit, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, Cell, Checkbox, ControlSize, IconButton, IconButtonVariant, RollingText,
-    SortDir, Switch, Table, TableColumn, TableStyle, TextInput, glyphs,
+    Button, ButtonVariant, Cell, Checkbox, ControlSize, IconButton, IconButtonVariant, MenuEntry,
+    MenuItem, Placement, RollingText, SortDir, Switch, Table, TableColumn, TableStyle, TextInput,
+    glyphs,
 };
 
+use crate::components::filter_bar::{
+    ActiveFilterChip, FilterMenuOption, FilterSegmentOption, FilterToolbar, SortMenuOption,
+    active_filter_chips_bar, filter_count_label, filter_dropdown_menu, filter_popover_chip_grid,
+    filter_popover_footer, filter_popover_section, filter_popover_trigger, filter_search_input,
+    filter_segment_track, is_filter_menu_open, list_selection_header, sort_menu_control,
+    tools_overflow_menu,
+};
 use crate::components::inspector::{
     HubTabItem, InteractiveRow, MetricTileSize, StickyActionDock, apply_card_surface,
     callout_banner, empty_state, h_divider, hub_tabs_bar_with_badges, kv_row, metric_tile_v2,
@@ -49,7 +57,7 @@ pub fn render<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     cx: &mut Cx<S>,
-    _layer: &mut Vec<El>,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -70,7 +78,9 @@ pub fn render<S: GuiHost>(
 
     let tab_items: Vec<HubTabItem<'_>> = AppsSubView::ALL
         .iter()
-        .map(|&v| {
+        .copied()
+        .filter(|v| v.visible_in(state.ui_mode))
+        .map(|v| {
             let count = match v {
                 AppsSubView::Uninstaller => state.installed_apps.len(),
                 AppsSubView::Orphans => state.orphaned_app_data.len(),
@@ -120,10 +130,10 @@ pub fn render<S: GuiHost>(
 
     let body = match state.apps_subview {
         AppsSubView::Uninstaller => {
-            render_uninstaller(host, state, theme, win_h, reduced_motion, dispatch)
+            render_uninstaller(host, state, theme, win_h, reduced_motion, layer, dispatch)
         }
-        AppsSubView::Orphans => render_orphans(state, theme, reduced_motion, dispatch),
-        AppsSubView::Outdated => render_outdated(state, theme, reduced_motion, dispatch),
+        AppsSubView::Orphans => render_orphans(state, theme, reduced_motion, layer, dispatch),
+        AppsSubView::Outdated => render_outdated(state, theme, reduced_motion, layer, dispatch),
         AppsSubView::Startup => render_startup(state, theme, dispatch),
         AppsSubView::Extensions => render_extensions(state, theme, dispatch),
         AppsSubView::Persistence => render_persistence(state, theme, dispatch),
@@ -375,6 +385,7 @@ fn render_uninstaller<S: GuiHost>(
     theme: &BroomieTheme,
     win_h: f32,
     reduced_motion: bool,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -384,84 +395,56 @@ fn render_uninstaller<S: GuiHost>(
     let table_max_h = (win_h - 330.0).clamp(220.0, 560.0);
 
     let search_placeholder = tr(lang, "gui.apps.search_apps_by_name_identifier");
-    let search_input = el().w(260.0).shrink().min_w(160.0).child(
-        TextInput::new(&state.widgets.apps_search_edit)
-            .placeholder(search_placeholder)
-            .label(tr(lang, "gui.apps.search_installed_apps"))
-            .leading_icon(&glyphs::SEARCH)
-            .clear_button()
-            .width(None)
-            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.apps_search_edit)
-            .on_change(move |s: &mut S, tx: &mut Tx| {
-                let q = s.gui().widgets.apps_search_edit.text.clone();
-                dispatch(s, tx, GuiAction::SetAppsSearchQuery(q));
-            })
-            .build(k)
-            .key("apps-search-input"),
+    let search_input = filter_search_input(
+        theme,
+        "apps-search-input",
+        search_placeholder,
+        &state.widgets.apps_search_edit,
+        |s: &mut S| &mut s.gui_mut().widgets.apps_search_edit,
+        move |s: &mut S, tx: &mut Tx| {
+            let q = s.gui().widgets.apps_search_edit.text.clone();
+            dispatch(s, tx, GuiAction::SetAppsSearchQuery(q));
+        },
     );
 
-    let mut search_sort_row = row()
-        .key("apps-search-sort-bar")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .flex_wrap()
-        .center_y()
-        .child(search_input)
-        .child(
-            Button::new(tr(lang, "key.clear"))
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .disabled(state.apps_search_query.is_empty())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    s.gui_mut().widgets.apps_search_edit.clear();
-                    dispatch(s, tx, GuiAction::SetAppsSearchQuery(String::new()));
-                })
-                .build(k)
-                .key("apps-search-clear-btn"),
-        )
-        .child(
-            text(format!("{}:", tr(lang, "key.sort")))
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
-        );
-
-    for sort_by in AppSortBy::ALL {
-        let active = state.apps_sort_by == sort_by;
-        let sort_label = match sort_by {
-            AppSortBy::Name => tr(lang, "gui.sort.name"),
-            AppSortBy::Size => tr(lang, "gui.sort.size"),
-            AppSortBy::InstallDate => tr_pick(lang, sort_by.label(), "Ngày cài"),
-            AppSortBy::Source => tr(lang, "gui.apps.filter_source"),
-        };
-        search_sort_row = search_sort_row.child(
-            Button::new(sort_label)
-                .variant(if active {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetAppsSortBy(sort_by));
-                })
-                .build(k)
-                .key(format!("apps-sort-{}", sort_by.key_slug())),
-        );
-    }
-    search_sort_row = search_sort_row.child(
-        Button::new(if state.apps_sort_desc {
-            tr(lang, "gui.sort.dir_desc")
+    let app_sort_label = |sort_by: AppSortBy| -> String {
+        match sort_by {
+            AppSortBy::Name => tr(lang, "gui.sort.name").to_string(),
+            AppSortBy::Size => tr(lang, "gui.sort.size").to_string(),
+            AppSortBy::InstallDate => tr_pick(lang, sort_by.label(), "Ngày cài").to_string(),
+            AppSortBy::Source => tr(lang, "gui.apps.filter_source").to_string(),
+        }
+    };
+    let apps_sort_opts: Vec<SortMenuOption> = AppSortBy::ALL
+        .iter()
+        .map(|&sort_by| SortMenuOption {
+            key: format!("apps-sort-{}", sort_by.key_slug()),
+            label: app_sort_label(sort_by),
+            active: state.apps_sort_by == sort_by,
+            action: GuiAction::SetAppsSortBy(sort_by),
+        })
+        .collect();
+    let apps_dir_a11y = tr(
+        lang,
+        if state.apps_sort_desc {
+            "gui.filter.sort_direction_desc"
         } else {
-            tr(lang, "gui.sort.dir_asc")
-        })
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Mini)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::ToggleAppsSortDir);
-        })
-        .build(k)
-        .key("apps-sort-dir-btn"),
+            "gui.filter.sort_direction_asc"
+        },
+    );
+    let apps_sort_ctrl = sort_menu_control(
+        theme,
+        "apps-sort-menu",
+        "apps-sort-bar",
+        "apps-sort-dir-btn",
+        &app_sort_label(state.apps_sort_by),
+        state.apps_sort_desc,
+        apps_dir_a11y,
+        apps_sort_opts,
+        is_filter_menu_open(state, "apps-sort-menu"),
+        GuiAction::ToggleAppsSortDir,
+        layer,
+        dispatch,
     );
 
     let sources: BTreeSet<String> = state
@@ -469,52 +452,84 @@ fn render_uninstaller<S: GuiHost>(
         .iter()
         .map(|a| format_app_source(a.source).to_string())
         .collect();
-
-    let mut filter_row = row()
-        .key("apps-source-filters")
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .flex_wrap()
-        .center_y()
-        .child(
-            text(format!("{}:", tr(lang, "gui.apps.filter_source")))
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
-        )
-        .child(
-            Button::new(tr(lang, "upgrade.filter_all"))
-                .variant(if state.apps_source_filter.is_none() {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetAppsSourceFilter(None));
-                })
-                .build(k),
-        );
-    for src in sources {
+    let mut source_opts = vec![FilterMenuOption {
+        key: "apps-source-all".to_string(),
+        label: tr(lang, "upgrade.filter_all").to_string(),
+        badge: Some(state.installed_apps.len().to_string()),
+        active: state.apps_source_filter.is_none(),
+        action: GuiAction::SetAppsSourceFilter(None),
+    }];
+    for (idx, src) in sources.into_iter().enumerate() {
         let active = state
             .apps_source_filter
             .as_deref()
             .is_some_and(|s| s.eq_ignore_ascii_case(&src));
-        let src_val = src.clone();
-        filter_row = filter_row.child(
-            Button::new(src)
-                .variant(if active {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetAppsSourceFilter(Some(src_val.clone())));
-                })
-                .build(k),
-        );
+        source_opts.push(FilterMenuOption {
+            key: format!("apps-source-{idx}"),
+            label: src.clone(),
+            badge: None,
+            active,
+            action: GuiAction::SetAppsSourceFilter(Some(src)),
+        });
     }
+    let source_lbl = match state.apps_source_filter.as_deref() {
+        Some(s) => format!("{}: {s}", tr(lang, "gui.filter.source")),
+        None => format!(
+            "{}: {}",
+            tr(lang, "gui.filter.source"),
+            tr(lang, "upgrade.filter_all")
+        ),
+    };
+    let source_menu =
+        el().key("apps-source-filters")
+            .shrink()
+            .min_w(0.0)
+            .child(filter_dropdown_menu(
+                theme,
+                "apps-source-menu",
+                "apps-source-trigger",
+                &source_lbl,
+                tr(lang, "gui.apps.filter_source"),
+                None,
+                usize::from(state.apps_source_filter.is_some()),
+                source_opts,
+                is_filter_menu_open(state, "apps-source-menu"),
+                Placement::BottomStart,
+                layer,
+                dispatch,
+            ));
+
+    let mut active_chips = Vec::new();
+    if let Some(ref src) = state.apps_source_filter {
+        active_chips.push(ActiveFilterChip {
+            key: "apps-chip-source".to_string(),
+            facet: tr(lang, "gui.filter.source").to_string(),
+            value: src.clone(),
+            dot_color: None,
+            remove_action: GuiAction::SetAppsSourceFilter(None),
+        });
+    }
+    let active_chips_el = active_filter_chips_bar(
+        theme,
+        "apps-active-chips",
+        active_chips,
+        tr(lang, "gui.filter.reset_all"),
+        Some(GuiAction::SetAppsSourceFilter(None)),
+        dispatch,
+    );
+
+    let apps_toolbar = FilterToolbar::new("apps-search-sort-bar", tr(lang, "gui.filter.title"))
+        .leading(search_input)
+        .leading(source_menu)
+        .trailing(apps_sort_ctrl)
+        .trailing(filter_count_label(
+            theme,
+            lang,
+            apps_len,
+            state.installed_apps.len().max(apps_len),
+        ))
+        .active_chips(active_chips_el)
+        .build(theme);
 
     let table_section = if apps_len == 0 && scanning_apps {
         skeleton_table_rows(theme, lang, "apps-scanning-skeleton", 6, reduced_motion)
@@ -755,8 +770,7 @@ fn render_uninstaller<S: GuiHost>(
         .gap(12.0)
         .child(render_apps_dropzone_banner(state, theme, lang))
         .child(render_uninstaller_v13_bar(state, theme, lang, dispatch))
-        .child(search_sort_row)
-        .child(filter_row)
+        .child(apps_toolbar)
         .child(table_section)
         .child(render_install_trace_card(state, theme, dispatch))
 }
@@ -1413,6 +1427,7 @@ fn render_orphans<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     reduced_motion: bool,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -1557,73 +1572,57 @@ fn render_orphans<S: GuiHost>(
             .shrink(),
         );
 
-    // Controls Card: Row 1 = Search + Sort, Row 2 = Confidence + Kind filters, Row 3 = Bulk selection
-    let search_input = el().w(292.0).shrink().min_w(160.0).child(
-        TextInput::new(&state.widgets.orphan_search_edit)
-            .placeholder(tr(lang, "gui.apps.orphans_search_placeholder"))
-            .label(tr(lang, "gui.apps.orphans_search_placeholder"))
-            .leading_icon(&glyphs::SEARCH)
-            .clear_button()
-            .width(None)
-            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.orphan_search_edit)
-            .on_change(move |s: &mut S, tx: &mut Tx| {
-                let q = s.gui().widgets.orphan_search_edit.text.clone();
-                dispatch(s, tx, GuiAction::SetOrphanSearchQuery(q));
-            })
-            .build(k)
-            .key("orphans-search-input"),
+    // Unified FilterToolbar ("orphans-controls-card") + fused ListSelectionBar
+    let search_input = filter_search_input(
+        theme,
+        "orphans-search-input",
+        tr(lang, "gui.apps.orphans_search_placeholder"),
+        &state.widgets.orphan_search_edit,
+        |s: &mut S| &mut s.gui_mut().widgets.orphan_search_edit,
+        move |s: &mut S, tx: &mut Tx| {
+            let q = s.gui().widgets.orphan_search_edit.text.clone();
+            dispatch(s, tx, GuiAction::SetOrphanSearchQuery(q));
+        },
     );
 
-    let mut search_sort_row = row()
-        .key("orphans-search-sort-bar")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .flex_wrap()
-        .center_y()
-        .child(search_input)
-        .child(
-            text(format!("{}:", tr(lang, "key.sort")))
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
-        );
-
-    for sort_by in OrphanSortBy::ALL {
-        let active = state.orphan_sort_by == sort_by;
-        let sort_label = match sort_by {
-            OrphanSortBy::Confidence => tr(lang, "gui.apps.filter_confidence"),
-            OrphanSortBy::Size => tr(lang, "gui.sort.size"),
-            OrphanSortBy::Name => tr_pick(lang, "App", "Ứng dụng"),
-            OrphanSortBy::Kind => tr_pick(lang, "Category", "Loại"),
-        };
-        search_sort_row = search_sort_row.child(
-            Button::new(sort_label)
-                .variant(if active {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetOrphanSortBy(sort_by));
-                })
-                .build(k)
-                .key(format!("orphans-sort-{}", sort_by.key_slug())),
-        );
-    }
-    search_sort_row = search_sort_row.child(
-        Button::new(if state.orphan_sort_desc {
-            tr(lang, "gui.sort.dir_desc")
+    let orphan_sort_label = |sort_by: OrphanSortBy| -> String {
+        match sort_by {
+            OrphanSortBy::Confidence => tr(lang, "gui.apps.filter_confidence").to_string(),
+            OrphanSortBy::Size => tr(lang, "gui.sort.size").to_string(),
+            OrphanSortBy::Name => tr_pick(lang, "App", "Ứng dụng").to_string(),
+            OrphanSortBy::Kind => tr_pick(lang, "Category", "Loại").to_string(),
+        }
+    };
+    let orphan_sort_opts: Vec<SortMenuOption> = OrphanSortBy::ALL
+        .iter()
+        .map(|&sort_by| SortMenuOption {
+            key: format!("orphans-sort-{}", sort_by.key_slug()),
+            label: orphan_sort_label(sort_by),
+            active: state.orphan_sort_by == sort_by,
+            action: GuiAction::SetOrphanSortBy(sort_by),
+        })
+        .collect();
+    let orphan_dir_a11y = tr(
+        lang,
+        if state.orphan_sort_desc {
+            "gui.filter.sort_direction_desc"
         } else {
-            tr(lang, "gui.sort.dir_asc")
-        })
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Mini)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::ToggleOrphanSortDir);
-        })
-        .build(k)
-        .key("orphans-sort-dir-btn"),
+            "gui.filter.sort_direction_asc"
+        },
+    );
+    let orphan_sort_ctrl = sort_menu_control(
+        theme,
+        "orphans-sort-menu",
+        "orphans-sort-bar",
+        "orphans-sort-dir-btn",
+        &orphan_sort_label(state.orphan_sort_by),
+        state.orphan_sort_desc,
+        orphan_dir_a11y,
+        orphan_sort_opts,
+        is_filter_menu_open(state, "orphans-sort-menu"),
+        GuiAction::ToggleOrphanSortDir,
+        layer,
+        dispatch,
     );
 
     let conf_options: [(Option<RemnantConfidenceFilter>, &str, usize, &str); 5] = [
@@ -1658,40 +1657,24 @@ fn render_orphans<S: GuiHost>(
             "low",
         ),
     ];
-
-    let mut conf_row = row()
-        .key("orphans-confidence-filters")
-        .min_w(0.0)
-        .gap(6.0)
-        .flex_wrap()
-        .center_y()
-        .child(
-            text(format!("{}:", tr(lang, "gui.apps.filter_confidence")))
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
-        );
-    for (opt, label, count, slug) in conf_options {
-        let active = state.orphan_confidence_filter == opt;
-        let btn_label = if !all_entries.is_empty() {
-            format!("{label} ({count})")
-        } else {
-            label.to_string()
-        };
-        conf_row = conf_row.child(
-            Button::new(btn_label)
-                .variant(if active {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetOrphanConfidenceFilter(opt));
-                })
-                .build(k)
-                .key(format!("orphans-conf-{slug}")),
-        );
-    }
+    let conf_seg_opts: Vec<FilterSegmentOption> = conf_options
+        .into_iter()
+        .map(|(opt, label, count, slug)| FilterSegmentOption {
+            key: format!("orphans-conf-{slug}"),
+            label: label.to_string(),
+            count: (!all_entries.is_empty()).then_some(count),
+            dot_color: None,
+            active: state.orphan_confidence_filter == opt,
+            action: GuiAction::SetOrphanConfidenceFilter(opt),
+        })
+        .collect();
+    let conf_track = filter_segment_track(
+        theme,
+        "orphans-confidence-filters",
+        tr(lang, "gui.apps.filter_confidence"),
+        conf_seg_opts,
+        dispatch,
+    );
 
     let kind_defs: [(RemnantKind, usize, &str); 5] = [
         (RemnantKind::Data, kind_counts[0], "data"),
@@ -1700,160 +1683,137 @@ fn render_orphans<S: GuiHost>(
         (RemnantKind::Log, kind_counts[3], "log"),
         (RemnantKind::LaunchAgent, kind_counts[4], "launchagent"),
     ];
-    let mut kind_row = row()
-        .key("orphans-kind-filters")
-        .min_w(0.0)
-        .gap(6.0)
-        .flex_wrap()
-        .center_y()
-        .child(
-            text(format!("{}:", tr(lang, "gui.apps.orphans_filter_kind")))
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
-        )
-        .child(
-            Button::new(tr(lang, "upgrade.filter_all"))
-                .variant(if state.orphan_kind_filter.is_none() {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetOrphanKindFilter(None));
-                })
-                .build(k)
-                .key("orphans-kind-all"),
-        );
+    let mut kind_opts = vec![FilterSegmentOption {
+        key: "orphans-kind-all".to_string(),
+        label: tr(lang, "upgrade.filter_all").to_string(),
+        count: None,
+        dot_color: None,
+        active: state.orphan_kind_filter.is_none(),
+        action: GuiAction::SetOrphanKindFilter(None),
+    }];
     for (kind, count, slug) in kind_defs {
         let active = state.orphan_kind_filter == Some(kind);
         if count == 0 && !active && !all_entries.is_empty() {
             continue;
         }
-        let label = format_remnant_kind_localized(lang, kind);
-        let btn_label = if count > 0 {
-            format!("{label} ({count})")
-        } else {
-            label.to_string()
-        };
-        kind_row = kind_row.child(
-            Button::new(btn_label)
-                .variant(if active {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetOrphanKindFilter(Some(kind)));
-                })
-                .build(k)
-                .key(format!("orphans-kind-{slug}")),
-        );
+        kind_opts.push(FilterSegmentOption {
+            key: format!("orphans-kind-{slug}"),
+            label: format_remnant_kind_localized(lang, kind).to_string(),
+            count: (count > 0).then_some(count),
+            dot_color: None,
+            active,
+            action: GuiAction::SetOrphanKindFilter(Some(kind)),
+        });
     }
-
-    let filters_wrap = row()
+    let kind_pop_body = col()
         .w_full()
         .min_w(0.0)
-        .gap(14.0)
-        .flex_wrap()
-        .center_y()
-        .child(conf_row)
-        .child(kind_row);
+        .gap(12.0)
+        .child(filter_popover_section(
+            theme,
+            tr(lang, "gui.apps.orphans_filter_kind"),
+            filter_popover_chip_grid(theme, "orphans-kind-filters", kind_opts, dispatch),
+        ))
+        .child(filter_popover_footer(
+            theme,
+            lang,
+            state.has_active_orphan_filters(),
+            GuiAction::ResetOrphanFilters,
+            dispatch,
+        ));
+    let kind_filter_btn = filter_popover_trigger(
+        theme,
+        "orphans-filter-popover",
+        "orphans-filter-trigger",
+        tr(lang, "gui.filter.button"),
+        tr(lang, "gui.filter.title"),
+        usize::from(state.orphan_kind_filter.is_some()),
+        is_filter_menu_open(state, "orphans-filter-popover"),
+        kind_pop_body,
+        layer,
+        dispatch,
+    );
+
+    let mut orphan_chips = Vec::new();
+    if let Some(kind) = state.orphan_kind_filter {
+        orphan_chips.push(ActiveFilterChip {
+            key: "orphans-chip-kind".to_string(),
+            facet: tr(lang, "gui.apps.orphans_filter_kind").to_string(),
+            value: format_remnant_kind_localized(lang, kind).to_string(),
+            dot_color: None,
+            remove_action: GuiAction::SetOrphanKindFilter(None),
+        });
+    }
+    let active_chips_el = active_filter_chips_bar(
+        theme,
+        "orphans-active-chips",
+        orphan_chips,
+        tr(lang, "gui.apps.orphans_reset_filters"),
+        Some(GuiAction::ResetOrphanFilters),
+        dispatch,
+    );
+
+    let controls_card = FilterToolbar::new("orphans-controls-card", tr(lang, "gui.filter.title"))
+        .leading(search_input)
+        .leading(conf_track)
+        .leading(kind_filter_btn)
+        .trailing(orphan_sort_ctrl)
+        .trailing(filter_count_label(
+            theme,
+            lang,
+            orphans.len(),
+            all_entries.len().max(orphans.len()),
+        ))
+        .active_chips(active_chips_el)
+        .build(theme);
 
     let all_visible_selected = state.are_all_filtered_orphans_selected();
     let high_btn_label = if high_count > 0 {
         format!(
             "{} ({high_count})",
-            tr(lang, "gui.apps.orphans_select_high")
+            tr(lang, "gui.filter.select_high_conf_short")
         )
     } else {
-        tr(lang, "gui.apps.orphans_select_high").to_string()
+        tr(lang, "gui.filter.select_high_conf_short").to_string()
     };
-    let mut bulk_row = row()
-        .key("orphans-bulk-bar")
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .flex_wrap()
-        .center_y()
-        .child(
-            Button::new(high_btn_label)
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Mini)
-                .disabled(high_count == 0)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SelectHighConfidenceOrphans);
-                })
-                .build(k)
-                .key("orphans-select-high-btn"),
-        )
-        .child(
-            Button::new(tr(
-                lang,
-                if all_visible_selected {
-                    "gui.apps.orphans_deselect_visible"
-                } else {
-                    "gui.apps.orphans_select_visible"
-                },
-            ))
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Mini)
-            .disabled(orphans.is_empty())
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::ToggleSelectAllOrphans);
-            })
-            .build(k)
-            .key("orphans-select-all-btn"),
-        )
-        .child(
-            Button::new(tr(lang, "gui.apps.orphans_clear_sel"))
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Mini)
-                .disabled(state.selected_orphan_ids.is_empty())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ClearOrphanSelection);
-                })
-                .build(k)
-                .key("orphans-clear-sel-btn"),
-        );
-
-    if state.has_active_orphan_filters() {
-        bulk_row = bulk_row.child(
-            Button::new(tr(lang, "gui.apps.orphans_reset_filters"))
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ResetOrphanFilters);
-                })
-                .build(k)
-                .key("orphans-reset-filters-btn"),
-        );
+    let mut orphan_helpers = Vec::new();
+    if high_count > 0 {
+        orphan_helpers.push((
+            "orphans-select-high-btn".to_string(),
+            high_btn_label,
+            GuiAction::SelectHighConfidenceOrphans,
+        ));
     }
-
-    bulk_row = bulk_row.child(spacer()).child(
-        text(tr_args(
-            lang,
-            "gui.apps.showing_of",
-            &[&orphans.len().to_string(), &all_entries.len().to_string()],
-        ))
-        .font(k.ty.small)
-        .color(k.c.text_faint),
+    orphan_helpers.push((
+        "orphans-clear-sel-btn".to_string(),
+        tr(lang, "gui.filter.clear_short").to_string(),
+        GuiAction::ClearOrphanSelection,
+    ));
+    let orphan_sel_summary = tr_args(
+        lang,
+        "gui.apps.selected",
+        &[
+            &state.selected_orphan_ids.len().to_string(),
+            &all_entries.len().to_string(),
+        ],
     );
-
-    let controls_card = apply_card_surface(
-        col()
-            .key("orphans-controls-card")
-            .w_full()
-            .min_w(0.0)
-            .padding(12.0)
-            .gap(8.0)
-            .child(search_sort_row)
-            .child(filters_wrap)
-            .child(h_divider(theme))
-            .child(bulk_row),
+    let orphan_sel_header = list_selection_header(
         theme,
-        k.radius.md,
+        "orphans-bulk-bar",
+        all_visible_selected,
+        tr(
+            lang,
+            if all_visible_selected {
+                "gui.apps.orphans_deselect_visible"
+            } else {
+                "gui.apps.orphans_select_visible"
+            },
+        ),
+        "orphans-select-all-btn",
+        GuiAction::ToggleSelectAllOrphans,
+        orphan_helpers,
+        orphan_sel_summary,
+        dispatch,
     );
 
     // Main List / Scanning / Empty State
@@ -2096,7 +2056,16 @@ fn render_orphans<S: GuiHost>(
             rows_col = rows_col.child(row_el);
         }
 
-        let card = apply_card_surface(rows_col, theme, k.radius.lg);
+        let card = apply_card_surface(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .clip_rounded(k.radius.lg)
+                .child(orphan_sel_header)
+                .child(rows_col),
+            theme,
+            k.radius.lg,
+        );
         if let Some(bar) = page_bar {
             col().w_full().min_w(0.0).gap(8.0).child(bar).child(card)
         } else {
@@ -2404,6 +2373,7 @@ fn render_outdated<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     reduced_motion: bool,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -2491,27 +2461,37 @@ fn render_outdated<S: GuiHost>(
     .build(k)
     .key("upgrade-apply-ready-btn");
 
-    let export_bundle_btn = Button::new(tr(lang, "upgrade.bundle_export"))
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::ExportMachineBundle { out_path: None });
-        })
-        .build(k)
-        .key("upgrade-bundle-export-btn");
-
-    let diff_bundle_btn = Button::new(tr(lang, "upgrade.bundle_diff"))
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(
-                s,
-                tx,
-                GuiAction::PickFile(FilePickTarget::MachineBundleBaseline),
-            );
-        })
-        .build(k)
-        .key("upgrade-bundle-diff-btn");
+    let outdated_tools_menu = tools_overflow_menu(
+        theme,
+        "upgrade-tools-menu",
+        "upgrade-tools-trigger",
+        tr(lang, "gui.filter.more_tools"),
+        vec![
+            MenuEntry::item(
+                MenuItem::new(tr(lang, "upgrade.bundle_export"))
+                    .key("upgrade-bundle-export-btn")
+                    .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::CloseFilterMenu);
+                        dispatch(s, tx, GuiAction::ExportMachineBundle { out_path: None });
+                    }),
+            ),
+            MenuEntry::item(
+                MenuItem::new(tr(lang, "upgrade.bundle_diff"))
+                    .key("upgrade-bundle-diff-btn")
+                    .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::CloseFilterMenu);
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::PickFile(FilePickTarget::MachineBundleBaseline),
+                        );
+                    }),
+            ),
+        ],
+        is_filter_menu_open(state, "upgrade-tools-menu"),
+        layer,
+        dispatch,
+    );
 
     // Compact Policy Strip
     let policy_strip = row()
@@ -2571,77 +2551,35 @@ fn render_outdated<S: GuiHost>(
                 .wrap()
                 .grow(1.0)
                 .min_w(180.0),
-        )
-        .child(export_bundle_btn)
-        .child(diff_bundle_btn);
+        );
 
-    let mut filter_row = row()
-        .key("outdated-manager-filters")
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .flex_wrap()
-        .center_y()
-        .child(
-            text(format!("{}:", tr(lang, "gui.apps.filter_pkg_mgr")))
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
-        )
-        .child(
-            Button::new(tr(lang, "upgrade.filter_all"))
-                .variant(if state.outdated_manager_filter.is_none() {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetOutdatedManagerFilter(None));
-                })
-                .build(k)
-                .key("outdated-filter-all"),
-        );
+    let mut mgr_seg_opts = vec![FilterSegmentOption {
+        key: "outdated-filter-all".to_string(),
+        label: tr(lang, "upgrade.filter_all").to_string(),
+        count: None,
+        dot_color: None,
+        active: state.outdated_manager_filter.is_none(),
+        action: GuiAction::SetOutdatedManagerFilter(None),
+    }];
     if has_os {
-        let active = state.outdated_manager_filter.as_deref() == Some("cat:os");
-        filter_row = filter_row.child(
-            Button::new(tr(lang, "upgrade.filter_os"))
-                .variant(if active {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::SetOutdatedManagerFilter(Some("cat:os".to_string())),
-                    );
-                })
-                .build(k)
-                .key("outdated-filter-cat-os"),
-        );
+        mgr_seg_opts.push(FilterSegmentOption {
+            key: "outdated-filter-cat-os".to_string(),
+            label: tr(lang, "upgrade.filter_os").to_string(),
+            count: None,
+            dot_color: None,
+            active: state.outdated_manager_filter.as_deref() == Some("cat:os"),
+            action: GuiAction::SetOutdatedManagerFilter(Some("cat:os".to_string())),
+        });
     }
     if has_dev {
-        let active = state.outdated_manager_filter.as_deref() == Some("cat:dev");
-        filter_row = filter_row.child(
-            Button::new(tr(lang, "upgrade.filter_dev"))
-                .variant(if active {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::SetOutdatedManagerFilter(Some("cat:dev".to_string())),
-                    );
-                })
-                .build(k)
-                .key("outdated-filter-cat-dev"),
-        );
+        mgr_seg_opts.push(FilterSegmentOption {
+            key: "outdated-filter-cat-dev".to_string(),
+            label: tr(lang, "upgrade.filter_dev").to_string(),
+            count: None,
+            dot_color: None,
+            active: state.outdated_manager_filter.as_deref() == Some("cat:dev"),
+            action: GuiAction::SetOutdatedManagerFilter(Some("cat:dev".to_string())),
+        });
     }
     for (mgr, count) in manager_counts {
         let active = state
@@ -2649,28 +2587,34 @@ fn render_outdated<S: GuiHost>(
             .as_deref()
             .is_some_and(|m| m.eq_ignore_ascii_case(&mgr));
         let (label, _) = manager_display_info(&mgr);
-        let mgr_val = mgr.clone();
-        filter_row = filter_row.child(
-            Button::new(format!("{label} ({count})"))
-                .variant(if active {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::SetOutdatedManagerFilter(Some(mgr_val.clone())),
-                    );
-                })
-                .build(k)
-                .key(format!("outdated-filter-{mgr}")),
-        );
+        mgr_seg_opts.push(FilterSegmentOption {
+            key: format!("outdated-filter-{mgr}"),
+            label: label.to_string(),
+            count: Some(count),
+            dot_color: None,
+            active,
+            action: GuiAction::SetOutdatedManagerFilter(Some(mgr)),
+        });
     }
+    let mgr_track = filter_segment_track(
+        theme,
+        "outdated-manager-filters",
+        tr(lang, "gui.apps.filter_pkg_mgr"),
+        mgr_seg_opts,
+        dispatch,
+    );
 
     let unified_rows = collect_unified_upgrade_rows(state, filtered_plan.as_ref());
+    let filter_row = FilterToolbar::new("outdated-filter-toolbar", tr(lang, "gui.filter.title"))
+        .leading(mgr_track)
+        .trailing(outdated_tools_menu)
+        .trailing(filter_count_label(
+            theme,
+            lang,
+            unified_rows.len(),
+            unified_rows.len(),
+        ))
+        .build(theme);
     let all_cmds: String = unified_rows
         .iter()
         .map(|r| r.update_command.as_str())

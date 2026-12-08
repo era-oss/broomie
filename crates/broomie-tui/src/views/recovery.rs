@@ -60,24 +60,23 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         )
     };
     let quarantine_lbl = tr(state.language, "quarantine.tab_label");
-    let sub_labels = [
-        trash_lbl,
-        snap_lbl,
-        deep_lbl,
-        img_lbl,
-        part_lbl,
-        vault_lbl,
-        quarantine_lbl,
-    ];
-    let active_idx = match state.recovery_subview {
-        RecoverySubView::TrashUndo => 0,
-        RecoverySubView::Snapshots => 1,
-        RecoverySubView::DeepScan => 2,
-        RecoverySubView::SessionsImaging => 3,
-        RecoverySubView::Partitions => 4,
-        RecoverySubView::Vault => 5,
-        RecoverySubView::Quarantine => 6,
-    };
+    let visible = RecoverySubView::visible_list(state.ui_mode());
+    let sub_labels: Vec<&str> = visible
+        .iter()
+        .map(|s| match s {
+            RecoverySubView::TrashUndo => trash_lbl,
+            RecoverySubView::Snapshots => snap_lbl,
+            RecoverySubView::DeepScan => deep_lbl,
+            RecoverySubView::SessionsImaging => img_lbl,
+            RecoverySubView::Partitions => part_lbl,
+            RecoverySubView::Vault => vault_lbl,
+            RecoverySubView::Quarantine => quarantine_lbl,
+        })
+        .collect();
+    let active_idx = visible
+        .iter()
+        .position(|&s| s == state.recovery_subview)
+        .unwrap_or(0);
 
     let right_badge = match state.recovery_subview {
         RecoverySubView::TrashUndo => {
@@ -123,6 +122,14 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 ScanMode::FullRaw => tr(state.language, "recovery.scan.mode_full"),
             };
             let fmt_count = supported_carving_format_count();
+            let view_badge = tr(
+                state.language,
+                if state.recovery_view_tree_mode {
+                    "tui.recovery.virtual_tree_badge"
+                } else {
+                    "tui.recovery.flat_list_badge"
+                },
+            );
             let dry_tag = if state.recovery_dry_run {
                 " │ [N] DRY-RUN"
             } else {
@@ -130,7 +137,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             };
             Some(Span::styled(
                 format!(
-                    " {fmt_count} {} · [m] {mode_lbl} · [f] {}{dry_tag} ",
+                    " {fmt_count} {} · {view_badge} · [m] {mode_lbl} · [f] {}{dry_tag} ",
                     tr(state.language, "recovery.carver.formats_badge"),
                     state.recovery_recoverability_filter.label(state.language),
                 ),
@@ -169,14 +176,26 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     };
 
     let mut subview_areas = std::mem::take(&mut state.subview_bar_areas);
-    let (ladder_area, body_area) = if rows[1].height >= 5 {
-        let split = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Min(3)])
-            .split(rows[1]);
-        (Some(split[0]), split[1])
+    let (ladder_area, power_hint_area, body_area) = if rows[1].height >= 5 {
+        if !state.is_power_mode() && rows[1].height >= 8 {
+            let split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                    Constraint::Min(3),
+                ])
+                .split(rows[1]);
+            (Some(split[0]), Some(split[1]), split[2])
+        } else {
+            let split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Min(3)])
+                .split(rows[1]);
+            (Some(split[0]), None, split[1])
+        }
     } else {
-        (None, rows[1])
+        (None, None, rows[1])
     };
     render_subview_strip(
         frame,
@@ -191,6 +210,17 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
 
     if let Some(ladder_rect) = ladder_area {
         render_safety_ladder_strip(frame, ladder_rect, state, &palette);
+    }
+    if let Some(hint_rect) = power_hint_area {
+        let hint_text = truncate_display(
+            tr(state.language, "tui.recovery.unlock_power_hint"),
+            hint_rect.width as usize,
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(hint_text, palette.muted_style())))
+                .style(palette.surface_style()),
+            hint_rect,
+        );
     }
 
     match state.recovery_subview {
@@ -1002,7 +1032,9 @@ fn render_snapshot_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
         }
     }
 
-    append_snapper_lines(&mut lines, state, &palette);
+    if state.is_power_mode() {
+        append_snapper_lines(&mut lines, state, &palette);
+    }
 
     let max_scroll =
         render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
@@ -1146,9 +1178,17 @@ fn render_deep_scan_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
         Span::raw(" "),
         Span::styled(
             format!(
-                " {} {} · [g] {cat_lbl} · [C] {policy_lbl} · [o] Src ",
+                " {} {} · {} · [g] {cat_lbl} · [C] {policy_lbl} · [o] Src ",
                 supported_carving_format_count(),
                 tr(state.language, "recovery.carver.formats_badge"),
+                tr(
+                    state.language,
+                    if state.recovery_view_tree_mode {
+                        "tui.recovery.virtual_tree_badge"
+                    } else {
+                        "tui.recovery.flat_list_badge"
+                    }
+                ),
             ),
             palette.pill_secondary_style(),
         ),
@@ -1236,6 +1276,95 @@ fn render_deep_scan_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
             state.language,
             &palette,
         );
+    }
+
+    if state.recovery_view_tree_mode && !state.recovery_virtual_tree.is_empty() {
+        let tree_rows = state.recovery_virtual_tree_rows();
+        if !tree_rows.is_empty() {
+            let total_rows = tree_rows.len();
+            let selected = state
+                .recovery_candidate_selected
+                .min(total_rows.saturating_sub(1));
+            let body_area = Rect::new(
+                chunks[2].x,
+                chunks[2].y.saturating_add(1),
+                chunks[2].width,
+                chunks[2].height.saturating_sub(1),
+            );
+            let (start, end) = compute_viewport_window(
+                Some(selected),
+                state.recovery_table_state.offset(),
+                body_area.height as usize,
+                total_rows,
+            );
+            let rows: Vec<Row<'_>> = tree_rows[start..end]
+                .iter()
+                .map(|r| {
+                    let indent = "  ".repeat(r.depth);
+                    let marker = if let Some(cid) = r.candidate_id {
+                        if state.recovery_selected_candidate_ids.contains(&cid) {
+                            "[x]"
+                        } else {
+                            "[ ]"
+                        }
+                    } else if r.is_dir {
+                        if r.expanded { "▾" } else { "▸" }
+                    } else {
+                        " "
+                    };
+                    let icon = if r.is_dir { "📁 " } else { "└─ " };
+                    let count_or_type = if r.is_dir {
+                        format!("{} files", r.child_count)
+                    } else {
+                        "File".to_string()
+                    };
+                    Row::new(vec![
+                        Cell::from(marker.to_string()),
+                        Cell::from(format!("{indent}{icon}{}", r.name)),
+                        Cell::from(count_or_type),
+                        Cell::from(format_bytes(r.size_bytes)),
+                        Cell::from(r.virtual_path.clone()),
+                    ])
+                })
+                .collect();
+            let materialized_count = rows.len();
+            state.recovery_candidate_selected = selected;
+            state.list_body_area = body_area;
+            let header = Row::new(vec![
+                "",
+                tr(state.language, "disk.col_entry"),
+                tr(state.language, "cleaner.category"),
+                tr(state.language, "radar.col_size"),
+                tr(state.language, "cleaner.path"),
+            ])
+            .style(
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            );
+            let table = Table::new(
+                rows,
+                [
+                    Constraint::Length(4),
+                    Constraint::Min(18),
+                    Constraint::Length(12),
+                    Constraint::Length(10),
+                    Constraint::Min(12),
+                ],
+            )
+            .header(header)
+            .row_highlight_style(palette.highlight_style());
+            render_windowed_table(
+                frame,
+                chunks[2],
+                table,
+                materialized_count,
+                start,
+                Some(selected),
+                &mut state.recovery_table_state,
+            );
+            return;
+        }
     }
 
     let filtered = state.filtered_recovery_candidates();
@@ -1461,12 +1590,8 @@ fn render_deep_scan_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut App
         tr_pick(state.language, "Export Dest: ", "Đích xuất tệp: "),
         tr_pick(state.language, "Unsupported", "Không hỗ trợ"),
     );
-    let filtered = state.filtered_recovery_candidates();
-    if let Some(cand) = filtered.get(
-        state
-            .recovery_candidate_selected
-            .min(filtered.len().saturating_sub(1)),
-    ) {
+
+    if let Some(cand) = state.selected_deep_scan_candidate() {
         let (badge_txt, badge_color) =
             recoverability_badge(cand.recoverability, state.language, &palette);
         lines.push(Line::from(vec![
@@ -1945,6 +2070,24 @@ fn append_ddrescue_lines(
     lines.push(Line::from(Span::styled(
         tr(lang, "recovery.ddrescue.title"),
         palette.title_style(),
+    )));
+    let thermal_cfg = state
+        .config
+        .ddrescue_thermal_pause_celsius
+        .map(|c| format!("{c}°C"))
+        .unwrap_or_else(|| "Off".to_string());
+    lines.push(Line::from(Span::styled(
+        format!(
+            "{}: {thermal_cfg} · AllocOnly: {} · Fill: `{}`",
+            tr(lang, "ddrescue.thermal_pause_label"),
+            if state.ddrescue_allocated_only {
+                "ON"
+            } else {
+                "OFF"
+            },
+            state.ddrescue_fill_marker,
+        ),
+        palette.muted_style(),
     )));
     if let Some(prog) = &state.ddrescue_progress {
         if prog.thermal_paused {
@@ -2666,6 +2809,12 @@ fn append_virtual_raid_lines(
         ),
         palette.title_style(),
     )));
+    if let Some(sid) = &state.virtual_raid_session_id {
+        lines.push(Line::from(Span::styled(
+            format!("  Session: {sid}"),
+            Style::default().fg(palette.info),
+        )));
+    }
     if let Some(insp) = &state.virtual_raid_inspection {
         lines.push(Line::from(format!(
             "  {}: {:?} · {}: {}/{} ({})",

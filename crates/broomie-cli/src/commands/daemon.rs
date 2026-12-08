@@ -239,6 +239,16 @@ pub(crate) async fn run_daemon_command_with_io(
                 idle_timeout_secs,
                 embed_sentinel,
             };
+            let sid = broomie_core::init_process_session("daemon");
+            tracing::info!(
+                session_id = sid,
+                version = env!("CARGO_PKG_VERSION"),
+                build_id = build_id(),
+                schema = broomie_core::storage::LATEST_SCHEMA_VERSION,
+                target = std::env::consts::OS,
+                arch = std::env::consts::ARCH,
+                "broomie-daemon session started"
+            );
             DaemonServer::run(server_cfg).await.into_diagnostic()
         }
         DaemonSubcommand::Start {

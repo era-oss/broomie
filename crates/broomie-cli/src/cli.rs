@@ -60,6 +60,8 @@ pub enum Commands {
     Touchid(TouchIdArgs),
     /// Scan or slim macOS Universal (arm64 + x86_64) app bundles to Apple Silicon
     Slim(SlimArgs),
+    /// Manage macOS TCC permissions and persistent code-signing stabilization
+    Permissions(PermissionsArgs),
     /// Analyze disk usage tree and find large/old files
     Analyze(AnalyzeArgs),
     /// Find duplicate files (BLAKE3), media dupes (--media), broken files (--broken-files), bad extensions (--bad-extensions), empty dirs, and broken symlinks
@@ -561,6 +563,44 @@ pub struct SlimArgs {
     /// Output machine-readable JSON
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct PermissionsArgs {
+    #[command(subcommand)]
+    pub command: PermissionsSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PermissionsSubcommand {
+    /// Inspect current macOS code-signing identity and TCC update-persistence status
+    Status {
+        /// Optional path to a .app bundle or executable (defaults to active Broomie.app or executable)
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Re-sign an ad-hoc Broomie.app bundle or binary with a persistent local code-signing certificate
+    #[command(name = "stabilize-signing")]
+    StabilizeSigning {
+        /// Path to the .app bundle or executable to stabilize (defaults to active Broomie.app or /Applications/Broomie.app)
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
+        /// Add user-scoped code-signing-only trust for the local certificate (`security add-trusted-cert -p codeSign`)
+        #[arg(long)]
+        trust_codesign: bool,
+        /// Reset stale macOS TCC grants (`tccutil reset All <bundle-id>`) after signing for a clean one-time re-grant
+        #[arg(long)]
+        reset_tcc: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]

@@ -1346,3 +1346,105 @@ async fn user_cache_cleaners_skip_unowned_dirs_with_protected_entries_while_allo
         "MacosSystemCleaner must discover Library/Caches/com.new.tool containing nested cache .git"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_cleaner_registry_scans_with_service_worker_and_projects_never_busy_timeout() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let paths = StandardPaths::for_home(root.to_path_buf());
+
+    // Populate Vivaldi Service Worker CacheStorage (one of the exact v1.0.0 live failure paths).
+    let vivaldi_cs =
+        root.join("Library/Application Support/Vivaldi/Profile 1/Service Worker/CacheStorage");
+    for i in 0..8 {
+        let origin_dir = vivaldi_cs.join(format!("https_ads.tracker-{i}.example_0/cache_v1"));
+        write_bytes(&origin_dir.join("data_0"), b"tracker-cache-payload");
+        write_bytes(&origin_dir.join("index"), b"idx");
+    }
+    // Also populate Linux XDG path for Vivaldi so both OS profiles discover it.
+    let vivaldi_linux_cs = root.join(".config/vivaldi/Profile 1/Service Worker/CacheStorage");
+    for i in 0..4 {
+        let origin_dir = vivaldi_linux_cs.join(format!("https_ads.linux-{i}.example_0/cache_v1"));
+        write_bytes(&origin_dir.join("data_0"), b"linux-tracker-payload");
+    }
+
+    // Populate macOS ~/Library/Caches and Linux ~/.cache directories.
+    for i in 0..8 {
+        write_bytes(
+            &root.join(format!("Library/Caches/com.vendor.app{i}/shard/cache.bin")),
+            b"macos-cache",
+        );
+        write_bytes(
+            &root.join(format!(".cache/vendor-app-{i}/shard/cache.bin")),
+            b"xdg-cache",
+        );
+    }
+
+    // Populate multiple stale Rust/Node projects so HomeProjectScanner saturates Rayon concurrently.
+    for idx in 0..8 {
+        let proj = root.join(format!("workspace/proj_{idx:02}"));
+        write_bytes(&proj.join("Cargo.toml"), b"[package]\nname=\"p\"\n");
+        write_bytes(
+            &proj.join("target/debug/deps/libfoo.rlib"),
+            b"compiled-rlib",
+        );
+        set_old_dir_tree(&proj);
+        set_age_days(&proj.join("Cargo.toml"), 45);
+        set_age_days(&proj.join("target/debug/deps/libfoo.rlib"), 45);
+    }
+
+    let mac_profile = fake_profile(OsKind::MacOs {
+        version: "27.2".to_string(),
+    });
+    let inspector = MockProcessBackend::new(Vec::new(), 1);
+    let mut registry = CleanerRegistry::new();
+    registry.register(std::sync::Arc::new(
+        broomie_cleaners::system::CommonSystemCleaner,
+    ));
+    registry.register(std::sync::Arc::new(
+        broomie_cleaners::system::MacosSystemCleaner,
+    ));
+    registry.register(std::sync::Arc::new(
+        broomie_cleaners::ServiceWorkerCacheCleaner,
+    ));
+    registry.register(std::sync::Arc::new(HomeProjectScanner::with_root(
+        root.join("workspace"),
+    )));
+    registry.register(std::sync::Arc::new(broomie_cleaners::AgentStorageCleaner));
+    registry.register(std::sync::Arc::new(AiDevCleaner));
+    registry.register(std::sync::Arc::new(MailAttachmentsCleaner));
+
+    let ctx = ScanContext {
+        profile: &mac_profile,
+        paths: &paths,
+        inspector: &inspector,
+        idle_days_threshold: 14,
+        excludes: &[],
+        whitelist_domains: &[],
+        scan_home_projects: true,
+        include_recent_projects: false,
+        progress_tx: None,
+    };
+    let cancel = CancellationToken::new();
+    let filter = ScanFilter::default();
+
+    let (r1, r2, r3, r4) = tokio::join!(
+        registry.scan_all(&ctx, &filter, &cancel),
+        registry.scan_all(&ctx, &filter, &cancel),
+        registry.scan_all(&ctx, &filter, &cancel),
+        registry.scan_all(&ctx, &filter, &cancel),
+    );
+    for (idx, res) in [r1, r2, r3, r4].into_iter().enumerate() {
+        let items = res.unwrap_or_else(|e| panic!("concurrent scan {idx} failed: {e}"));
+        assert!(
+            items
+                .iter()
+                .any(|i| i.cleaner_id == "browser.service_worker"),
+            "scan {idx} must find Service Worker CacheStorage items"
+        );
+        assert!(
+            items.iter().any(|i| i.cleaner_id == "dev.projects"),
+            "scan {idx} must find HomeProjectScanner items"
+        );
+    }
+}

@@ -33,7 +33,7 @@ pub fn render<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     cx: &mut Cx<S>,
-    _layer: &mut Vec<El>,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -153,15 +153,18 @@ pub fn render<S: GuiHost>(
             dispatch,
         ));
 
-    let safety_ladder = render_safety_ladder(theme, lang, rec.sub_tab, dispatch);
+    let safety_ladder =
+        render_safety_ladder(theme, lang, rec.sub_tab, state.ui_mode.is_power(), dispatch);
 
     let body = match rec.sub_tab {
         RecoverySubTab::TrashUndo => {
-            trash_undo::render_trash_undo(host, state, theme, lang, dispatch)
+            trash_undo::render_trash_undo(host, state, theme, lang, reduced_motion, dispatch)
         }
         RecoverySubTab::Vault => trash_undo::render_cow_vault(state, theme, lang, dispatch),
         RecoverySubTab::Snapshots => snapshots::render_snapshots(state, theme, lang, dispatch),
-        RecoverySubTab::DeepScan => deep_scan::render_deep_scan(host, state, theme, lang, dispatch),
+        RecoverySubTab::DeepScan => {
+            deep_scan::render_deep_scan(host, state, theme, lang, layer, dispatch)
+        }
         RecoverySubTab::Imaging => drive_imaging::render_imaging(state, theme, lang, dispatch),
         RecoverySubTab::QuarantineVault => {
             quarantine::render_quarantine_vault(state, theme, lang, dispatch)
@@ -197,6 +200,7 @@ fn render_safety_ladder<S: GuiHost>(
     theme: &BroomieTheme,
     lang: Language,
     active_tab: RecoverySubTab,
+    is_power: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -326,6 +330,39 @@ fn render_safety_ladder<S: GuiHost>(
             ));
         }
         strip = strip.child(card);
+    }
+    if !is_power {
+        let unlock_label = tr(lang, "ui_mode.unlock_recovery_power_cta");
+        strip = strip.child(
+            row()
+                .key("recovery-unlock-power-tile")
+                .role("button")
+                .label(unlock_label)
+                .focusable(true)
+                .grow(1.0)
+                .shrink()
+                .min_w(168.0)
+                .px(10.0)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(k.radius.md)
+                .continuous_corners()
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.warning.border)
+                .hover_fill(k.c.warning.bg)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::OpenRecoveryPowerDeepScan);
+                })
+                .child(
+                    text(unlock_label)
+                        .font(k.ty.small_medium)
+                        .color(k.c.warning.fg)
+                        .wrap()
+                        .grow(1.0)
+                        .a11y_hidden(),
+                ),
+        );
     }
 
     strip

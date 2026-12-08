@@ -13,12 +13,19 @@ use broomie_core::platform::CloudProvider;
 use broomie_i18n::{tr, tr_args, tr_fmt};
 use rune::{Color, El, Tx, col, el, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, TextInput, glyphs,
+    Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, Placement,
+    RollingText, glyphs,
 };
 
+use crate::components::filter_bar::{
+    ActiveFilterChip, FilterMenuOption, FilterSegmentOption, FilterToolbar, SortMenuOption,
+    active_filter_chips_bar, filter_count_label, filter_dropdown_menu, filter_popover_chip_grid,
+    filter_popover_footer, filter_popover_section, filter_popover_trigger, filter_search_input,
+    filter_segment_track, is_filter_menu_open, list_selection_header, sort_menu_control,
+};
 use crate::components::inspector::{
-    InteractiveRow, MetricTileSize, SortPillItem, callout_banner, h_divider, metric_tile_v2,
-    neutral_badge, risk_badge, section_card, sort_controls_bar, status_pill,
+    InteractiveRow, MetricTileSize, StickyActionDock, apply_card_surface, callout_banner,
+    h_divider, metric_tile_v2, neutral_badge, risk_badge, section_card, status_pill,
 };
 use crate::state::{
     CloudSortBy, DomainFilterMode, DomainSortBy, GuiAction, GuiListKind, GuiState, format_bytes,
@@ -169,25 +176,6 @@ fn legend_chip(
     chip
 }
 
-fn filter_pill<S: GuiHost>(
-    theme: &BroomieTheme,
-    key: String,
-    label: impl Into<String>,
-    active: bool,
-    on_press: impl Fn(&mut S, &mut Tx) + 'static,
-) -> El {
-    Button::new(label.into())
-        .variant(if active {
-            ButtonVariant::Submit
-        } else {
-            ButtonVariant::Outline
-        })
-        .control_size(ControlSize::Mini)
-        .on_press_tx(on_press)
-        .build(&theme.kit)
-        .key(key)
-}
-
 /// Backward-compatible wrapper rendering **Cloud Storage & Local Cache** (`F02`).
 #[allow(dead_code)]
 pub(crate) fn render_cloud_storage_card<S: GuiHost>(
@@ -195,7 +183,8 @@ pub(crate) fn render_cloud_storage_card<S: GuiHost>(
     theme: &BroomieTheme,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
-    render_cloud_storage_card_with_motion(state, theme, false, dispatch)
+    let mut dummy_layer = Vec::new();
+    render_cloud_storage_card_with_motion(state, theme, false, &mut dummy_layer, dispatch)
 }
 
 /// Renders the upgraded **Cloud Storage & Local Cache 2.0** card honoring `reduced_motion`.
@@ -203,6 +192,7 @@ pub(crate) fn render_cloud_storage_card_with_motion<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     reduced_motion: bool,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -218,6 +208,7 @@ pub(crate) fn render_cloud_storage_card_with_motion<S: GuiHost>(
         .key("cloud-storage-refresh-btn");
 
     let cloud_items_all = state.cloud_clean_items();
+    let cloud_stats = state.cloud_selection_stats();
     let has_summary_data = state.cloud_storage.as_ref().is_some_and(|s| {
         !s.providers.is_empty()
             || s.total_hydrated_bytes > 0
@@ -245,10 +236,10 @@ pub(crate) fn render_cloud_storage_card_with_motion<S: GuiHost>(
             Some(cta),
         )
     } else {
-        render_cloud_storage_body(state, theme, lang, reduced_motion, dispatch)
+        render_cloud_storage_body(state, theme, lang, reduced_motion, layer, dispatch)
     };
 
-    section_card(
+    let card = section_card(
         theme,
         "cloud-storage-card",
         tr(lang, "cloud.title"),
@@ -257,7 +248,57 @@ pub(crate) fn render_cloud_storage_card_with_motion<S: GuiHost>(
         Some(&glyphs::SPARKLE),
         vec![scan_btn],
         body,
-    )
+    );
+
+    if !has_summary_data && cloud_items_all.is_empty() {
+        return card;
+    }
+
+    let dock = StickyActionDock::new("cloud-action-dock")
+        .leading(neutral_badge(
+            theme,
+            tr_args(
+                lang,
+                "gui.cleaner.selected",
+                &[&cloud_stats.section_selected_count.to_string()],
+            ),
+        ))
+        .leading(
+            RollingText::new(
+                "cloud-dock-bytes-rolling",
+                format_bytes(cloud_stats.section_selected_bytes),
+            )
+            .font(theme.ty_kpi)
+            .color(k.c.text_accent)
+            .duration(0.38)
+            .reduced_motion(reduced_motion)
+            .build(k),
+        )
+        .trailing(
+            Button::new(format!(
+                "{} ({})",
+                tr(lang, "cloud.clean_selected"),
+                cloud_stats.section_selected_count
+            ))
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Regular)
+            .disabled(cloud_stats.section_selected_count == 0)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::RequestCleanCloudItems);
+            })
+            .build(k)
+            .key("cloud-clean-btn"),
+        )
+        .build(theme)
+        .role("region");
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .child(card)
+        .child(el().w_full().h(76.0).a11y_hidden())
+        .child(dock)
 }
 
 fn render_cloud_storage_body<S: GuiHost>(
@@ -265,6 +306,7 @@ fn render_cloud_storage_body<S: GuiHost>(
     theme: &BroomieTheme,
     lang: Language,
     reduced_motion: bool,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -619,7 +661,9 @@ fn render_cloud_storage_body<S: GuiHost>(
     } else {
         content = content
             .child(h_divider(theme))
-            .child(render_cloud_items_section(state, theme, lang, dispatch));
+            .child(render_cloud_items_section(
+                state, theme, lang, layer, dispatch,
+            ));
     }
 
     content
@@ -629,6 +673,7 @@ fn render_cloud_items_section<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -646,125 +691,130 @@ fn render_cloud_items_section<S: GuiHost>(
         }
     }
 
-    let search_box = el().w(230.0).shrink().min_w(140.0).child(
-        TextInput::new(&state.widgets.cloud_search_edit)
-            .placeholder(tr(lang, "cloud.search_placeholder"))
-            .label(tr(lang, "cloud.search_placeholder"))
-            .leading_icon(&glyphs::SEARCH)
-            .clear_button()
-            .width(None)
-            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.cloud_search_edit)
-            .on_change(move |s: &mut S, tx: &mut Tx| {
-                let q = s.gui().widgets.cloud_search_edit.text.clone();
-                dispatch(s, tx, GuiAction::SetCloudSearchQuery(q));
-            })
-            .build(k)
-            .key("cloud-search-input"),
+    let search_box = filter_search_input(
+        theme,
+        "cloud-search-input",
+        tr(lang, "cloud.search_placeholder"),
+        &state.widgets.cloud_search_edit,
+        |s: &mut S| &mut s.gui_mut().widgets.cloud_search_edit,
+        move |s: &mut S, tx: &mut Tx| {
+            let q = s.gui().widgets.cloud_search_edit.text.clone();
+            dispatch(s, tx, GuiAction::SetCloudSearchQuery(q));
+        },
     );
 
-    let mut filter_pills = row()
-        .shrink()
-        .min_w(0.0)
-        .gap(4.0)
-        .center_y()
-        .flex_wrap()
-        .child(filter_pill(
-            theme,
-            "cloud-filter-all".to_string(),
-            format!("{} ({})", tr(lang, "cloud.all_providers"), all_cloud.len()),
-            state.cloud_provider_filter.is_none(),
-            move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::SetCloudProviderFilter(None));
-            },
-        ));
-
+    let mut provider_opts = vec![FilterMenuOption {
+        key: "cloud-filter-all".to_string(),
+        label: tr(lang, "cloud.all_providers").to_string(),
+        badge: Some(all_cloud.len().to_string()),
+        active: state.cloud_provider_filter.is_none(),
+        action: GuiAction::SetCloudProviderFilter(None),
+    }];
     for prov in providers_present {
         let count = all_cloud
             .iter()
             .filter(|i| GuiState::cloud_item_provider(i) == prov)
             .count();
-        let active = state.cloud_provider_filter == Some(prov);
-        filter_pills = filter_pills.child(filter_pill(
-            theme,
-            format!("cloud-filter-{}", provider_key_slug(prov)),
-            format!("{} ({count})", format_cloud_provider(lang, prov)),
-            active,
-            move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::SetCloudProviderFilter(Some(prov)));
-            },
-        ));
+        provider_opts.push(FilterMenuOption {
+            key: format!("cloud-filter-{}", provider_key_slug(prov)),
+            label: format_cloud_provider(lang, prov).to_string(),
+            badge: Some(count.to_string()),
+            active: state.cloud_provider_filter == Some(prov),
+            action: GuiAction::SetCloudProviderFilter(Some(prov)),
+        });
     }
+    let provider_lbl = match state.cloud_provider_filter {
+        Some(p) => format!(
+            "{}: {}",
+            tr(lang, "gui.filter.provider"),
+            format_cloud_provider(lang, p)
+        ),
+        None => format!(
+            "{}: {}",
+            tr(lang, "gui.filter.provider"),
+            tr(lang, "cloud.all_providers")
+        ),
+    };
+    let provider_menu = filter_dropdown_menu(
+        theme,
+        "cloud-provider-menu",
+        "cloud-provider-trigger",
+        &provider_lbl,
+        tr(lang, "gui.filter.provider"),
+        None,
+        usize::from(state.cloud_provider_filter.is_some()),
+        provider_opts,
+        is_filter_menu_open(state, "cloud-provider-menu"),
+        Placement::BottomStart,
+        layer,
+        dispatch,
+    );
 
-    let action_bar = row()
-        .key("cloud-items-action-bar")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .center_y()
-        .flex_wrap()
-        .child(search_box)
-        .child(filter_pills)
-        .child(spacer())
-        .child(
-            Button::new(tr(
-                lang,
-                if all_selected {
-                    "gui.cleaner.deselect_all"
-                } else {
-                    "gui.cleaner.select_all"
-                },
-            ))
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .disabled(filtered.is_empty())
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::ToggleSelectAllCloudItems);
-            })
-            .build(k)
-            .key("cloud-select-all-btn"),
-        )
-        .child(
-            Button::new(format!(
-                "{} ({})",
-                tr(lang, "cloud.clean_selected"),
-                stats.section_selected_count
-            ))
-            .variant(ButtonVariant::Submit)
-            .control_size(ControlSize::Small)
-            .disabled(stats.section_selected_count == 0)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::RequestCleanCloudItems);
-            })
-            .build(k)
-            .key("cloud-clean-btn"),
-        );
-
-    let cloud_sort_items: Vec<SortPillItem<'_>> = CloudSortBy::ALL
+    let cloud_sort_opts: Vec<SortMenuOption> = CloudSortBy::ALL
         .iter()
-        .map(|&sort_by| SortPillItem {
-            label: tr(lang, sort_by.i18n_key()),
+        .map(|&sort_by| SortMenuOption {
             key: format!("cloud-sort-{}", sort_by.key_slug()),
+            label: tr(lang, sort_by.i18n_key()).to_string(),
             active: state.cloud_sort_by == sort_by,
             action: GuiAction::SetCloudSortBy(sort_by),
         })
         .collect();
-    let cloud_sort_bar = sort_controls_bar(
-        theme,
+    let cloud_dir_a11y = tr(
         lang,
+        if state.cloud_sort_desc {
+            "gui.filter.sort_direction_desc"
+        } else {
+            "gui.filter.sort_direction_asc"
+        },
+    );
+    let cloud_sort_ctrl = sort_menu_control(
+        theme,
+        "cloud-sort-menu",
         "cloud-sort-bar",
-        &cloud_sort_items,
-        state.cloud_sort_desc,
         "cloud-sort-dir-btn",
+        tr(lang, state.cloud_sort_by.i18n_key()),
+        state.cloud_sort_desc,
+        cloud_dir_a11y,
+        cloud_sort_opts,
+        is_filter_menu_open(state, "cloud-sort-menu"),
         GuiAction::ToggleCloudSortDir,
+        layer,
         dispatch,
     );
 
-    let mut section = col()
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .child(action_bar)
-        .child(cloud_sort_bar);
+    let mut active_chips = Vec::new();
+    if let Some(prov) = state.cloud_provider_filter {
+        active_chips.push(ActiveFilterChip {
+            key: "cloud-chip-provider".to_string(),
+            facet: tr(lang, "gui.filter.provider").to_string(),
+            value: format_cloud_provider(lang, prov).to_string(),
+            dot_color: Some(provider_accent_color(theme, prov)),
+            remove_action: GuiAction::SetCloudProviderFilter(None),
+        });
+    }
+    let active_chips_el = active_filter_chips_bar(
+        theme,
+        "cloud-active-chips",
+        active_chips,
+        tr(lang, "gui.filter.reset_all"),
+        Some(GuiAction::SetCloudProviderFilter(None)),
+        dispatch,
+    );
+
+    let toolbar = FilterToolbar::new("cloud-items-action-bar", tr(lang, "gui.filter.title"))
+        .leading(search_box)
+        .leading(provider_menu)
+        .trailing(cloud_sort_ctrl)
+        .trailing(filter_count_label(
+            theme,
+            lang,
+            filtered.len(),
+            all_cloud.len(),
+        ))
+        .active_chips(active_chips_el)
+        .build(theme);
+
+    let mut section = col().w_full().min_w(0.0).gap(8.0).child(toolbar);
 
     if filtered.is_empty() {
         return section.child(empty_state_card(
@@ -777,6 +827,33 @@ fn render_cloud_items_section<S: GuiHost>(
             None,
         ));
     }
+
+    let sel_summary = tr_args(
+        lang,
+        "gui.cleaner_storage.item_s",
+        &[
+            &stats.section_selected_count.to_string(),
+            &filtered.len().to_string(),
+        ],
+    );
+    let sel_header = list_selection_header(
+        theme,
+        "cloud-selection-bar",
+        all_selected,
+        tr(
+            lang,
+            if all_selected {
+                "gui.cleaner.deselect_all"
+            } else {
+                "gui.cleaner.select_all"
+            },
+        ),
+        "cloud-select-all-btn",
+        GuiAction::ToggleSelectAllCloudItems,
+        Vec::new(),
+        sel_summary,
+        dispatch,
+    );
 
     let max_bytes = filtered
         .iter()
@@ -794,14 +871,24 @@ fn render_cloud_items_section<S: GuiHost>(
         dispatch,
     );
 
-    let mut rows_col = col().w_full().min_w(0.0).gap(4.0);
+    let mut rows_col = col().w_full().min_w(0.0).padding(6.0).gap(4.0);
     for (idx, item) in filtered[start..end].iter().enumerate() {
         rows_col = rows_col.child(render_cloud_item_row(
             state, theme, lang, idx, item, max_bytes, dispatch,
         ));
     }
 
-    section = section.child(rows_col);
+    let list_card = apply_card_surface(
+        col()
+            .w_full()
+            .min_w(0.0)
+            .clip_rounded(k.radius.md)
+            .child(sel_header)
+            .child(rows_col),
+        theme,
+        k.radius.md,
+    );
+    section = section.child(list_card);
     if let Some(p) = pager {
         section = section.child(p);
     }
@@ -992,7 +1079,8 @@ pub(crate) fn render_browser_domains_card<S: GuiHost>(
     theme: &BroomieTheme,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
-    render_browser_domains_card_with_motion(state, theme, false, dispatch)
+    let mut dummy_layer = Vec::new();
+    render_browser_domains_card_with_motion(state, theme, false, &mut dummy_layer, dispatch)
 }
 
 /// Renders the upgraded **Domain Storage Inspector 2.0** card honoring `reduced_motion`.
@@ -1000,6 +1088,7 @@ pub(crate) fn render_browser_domains_card_with_motion<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     reduced_motion: bool,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -1034,10 +1123,10 @@ pub(crate) fn render_browser_domains_card_with_motion<S: GuiHost>(
             Some(cta),
         )
     } else {
-        render_browser_domains_body(state, theme, lang, reduced_motion, dispatch)
+        render_browser_domains_body(state, theme, lang, reduced_motion, layer, dispatch)
     };
 
-    section_card(
+    let card = section_card(
         theme,
         "cleaner-browser-domains-card",
         tr(lang, "privacy.domains"),
@@ -1046,7 +1135,155 @@ pub(crate) fn render_browser_domains_card_with_motion<S: GuiHost>(
         Some(&glyphs::EYE),
         vec![refresh_btn],
         body,
-    )
+    );
+
+    if state.browser_domains.is_empty() {
+        return card;
+    }
+
+    let stats = state.domain_storage_stats();
+    let selected_vec: Vec<String> = state.selected_browser_domains.iter().cloned().collect();
+    let selected_unprotected_count = state
+        .browser_domains
+        .iter()
+        .filter(|e| {
+            state.selected_browser_domains.contains(&e.domain)
+                && !(e.is_allowlisted || state.is_domain_allowlisted(&e.domain))
+        })
+        .count();
+    let selected_protected_count = state
+        .browser_domains
+        .iter()
+        .filter(|e| {
+            state.selected_browser_domains.contains(&e.domain)
+                && (e.is_allowlisted || state.is_domain_allowlisted(&e.domain))
+        })
+        .count();
+    let suggested_unprotected: Vec<String> = state
+        .browser_domains
+        .iter()
+        .filter(|e| {
+            e.is_suggested_login && !(e.is_allowlisted || state.is_domain_allowlisted(&e.domain))
+        })
+        .map(|e| e.domain.clone())
+        .collect();
+    let privacy_clean_items = state.browser_privacy_clean_items();
+
+    let mut dock_center = row().shrink().min_w(0.0).gap(6.0).center_y().flex_wrap();
+    if selected_unprotected_count > 0 {
+        let sel_add = selected_vec.clone();
+        dock_center = dock_center.child(
+            Button::new(format!(
+                "{} ({selected_unprotected_count})",
+                tr(lang, "privacy_domains.protect_selected")
+            ))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .icon(&glyphs::LOCK)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::BatchSetDomainAllowlist {
+                        domains: sel_add.clone(),
+                        protect: true,
+                    },
+                );
+            })
+            .build(k)
+            .key("browser-domain-protect-selected-btn"),
+        );
+    }
+    if selected_protected_count > 0 {
+        let sel_rem = selected_vec;
+        dock_center = dock_center.child(
+            Button::new(format!(
+                "{} ({selected_protected_count})",
+                tr(lang, "privacy_domains.unprotect_selected")
+            ))
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::BatchSetDomainAllowlist {
+                        domains: sel_rem.clone(),
+                        protect: false,
+                    },
+                );
+            })
+            .build(k)
+            .key("browser-domain-unprotect-selected-btn"),
+        );
+    }
+    if !suggested_unprotected.is_empty() {
+        let sug_cnt = suggested_unprotected.len();
+        dock_center = dock_center.child(
+            Button::new(format!(
+                "{} ({sug_cnt})",
+                tr(lang, "privacy_domains.protect_suggested")
+            ))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .icon(&glyphs::CHECK)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::BatchSetDomainAllowlist {
+                        domains: suggested_unprotected.clone(),
+                        protect: true,
+                    },
+                );
+            })
+            .build(k)
+            .key("browser-domain-protect-suggested-btn"),
+        );
+    }
+
+    let dock = StickyActionDock::new("browser-domain-action-dock")
+        .leading(neutral_badge(
+            theme,
+            tr_args(
+                lang,
+                "gui.cleaner.selected",
+                &[&state.selected_browser_domains.len().to_string()],
+            ),
+        ))
+        .leading(
+            RollingText::new(
+                "browser-domain-dock-bytes",
+                format_bytes(stats.selected_bytes),
+            )
+            .font(theme.ty_kpi)
+            .color(k.c.text_accent)
+            .duration(0.38)
+            .reduced_motion(reduced_motion)
+            .build(k),
+        )
+        .center(dock_center)
+        .trailing(
+            Button::new(tr(lang, "privacy_domains.clean_unprotected"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Regular)
+                .disabled(privacy_clean_items.is_empty())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RequestCleanBrowserPrivacy);
+                })
+                .build(k)
+                .key("browser-domain-clean-btn"),
+        )
+        .build(theme)
+        .role("region");
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .child(card)
+        .child(el().w_full().h(76.0).a11y_hidden())
+        .child(dock)
 }
 
 fn render_browser_domains_body<S: GuiHost>(
@@ -1054,6 +1291,7 @@ fn render_browser_domains_body<S: GuiHost>(
     theme: &BroomieTheme,
     lang: Language,
     reduced_motion: bool,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -1135,276 +1373,183 @@ fn render_browser_domains_body<S: GuiHost>(
             reduced_motion,
         ));
 
-    // 2. Search + Filter Pills + Sort Controls
-    let search_input = el().w(220.0).shrink().min_w(140.0).child(
-        TextInput::new(&state.widgets.domain_search_edit)
-            .placeholder(tr(lang, "privacy_domains.search_placeholder"))
-            .label(tr(lang, "privacy_domains.search_placeholder"))
-            .leading_icon(&glyphs::SEARCH)
-            .clear_button()
-            .width(None)
-            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.domain_search_edit)
-            .on_change(move |s: &mut S, tx: &mut Tx| {
-                let q = s.gui().widgets.domain_search_edit.text.clone();
-                dispatch(s, tx, GuiAction::SetDomainSearchQuery(q));
-            })
-            .build(k)
-            .key("browser-domain-search-input"),
+    // 2. Unified FilterToolbar (Search + Mode Segment + Browser Popover + Sort Menu)
+    let search_input = filter_search_input(
+        theme,
+        "browser-domain-search-input",
+        tr(lang, "privacy_domains.search_placeholder"),
+        &state.widgets.domain_search_edit,
+        |s: &mut S| &mut s.gui_mut().widgets.domain_search_edit,
+        move |s: &mut S, tx: &mut Tx| {
+            let q = s.gui().widgets.domain_search_edit.text.clone();
+            dispatch(s, tx, GuiAction::SetDomainSearchQuery(q));
+        },
     );
 
-    let mut mode_pills = row()
-        .key("browser-domain-mode-filters")
-        .shrink()
-        .min_w(0.0)
-        .gap(4.0)
-        .center_y()
-        .flex_wrap();
-    for mode in DomainFilterMode::ALL {
-        let count = match mode {
-            DomainFilterMode::All => stats.total_domains,
-            DomainFilterMode::Protected => stats.protected_count,
-            DomainFilterMode::Unprotected => stats.unprotected_count,
-            DomainFilterMode::SuggestedLogins => state
-                .browser_domains
-                .iter()
-                .filter(|e| e.is_suggested_login)
-                .count(),
-        };
-        let key_slug = match mode {
-            DomainFilterMode::All => "all",
-            DomainFilterMode::Protected => "protected",
-            DomainFilterMode::Unprotected => "unprotected",
-            DomainFilterMode::SuggestedLogins => "suggested",
-        };
-        mode_pills = mode_pills.child(filter_pill(
-            theme,
-            format!("browser-domain-filter-{key_slug}"),
-            format!("{} ({count})", tr(lang, mode.i18n_key())),
-            state.domain_filter_mode == mode,
-            move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::SetDomainFilterMode(mode));
-            },
-        ));
-    }
-
-    let domain_sort_items: Vec<SortPillItem<'_>> = DomainSortBy::ALL
+    let mode_opts: Vec<FilterSegmentOption> = DomainFilterMode::ALL
         .iter()
-        .map(|&sort| SortPillItem {
-            label: tr(lang, sort.i18n_key()),
+        .map(|&mode| {
+            let count = match mode {
+                DomainFilterMode::All => stats.total_domains,
+                DomainFilterMode::Protected => stats.protected_count,
+                DomainFilterMode::Unprotected => stats.unprotected_count,
+                DomainFilterMode::SuggestedLogins => state
+                    .browser_domains
+                    .iter()
+                    .filter(|e| e.is_suggested_login)
+                    .count(),
+            };
+            let key_slug = match mode {
+                DomainFilterMode::All => "all",
+                DomainFilterMode::Protected => "protected",
+                DomainFilterMode::Unprotected => "unprotected",
+                DomainFilterMode::SuggestedLogins => "suggested",
+            };
+            FilterSegmentOption {
+                key: format!("browser-domain-filter-{key_slug}"),
+                label: tr(lang, mode.i18n_key()).to_string(),
+                count: Some(count),
+                dot_color: None,
+                active: state.domain_filter_mode == mode,
+                action: GuiAction::SetDomainFilterMode(mode),
+            }
+        })
+        .collect();
+    let mode_track = filter_segment_track(
+        theme,
+        "browser-domain-mode-filters",
+        tr(lang, "gui.filter.title"),
+        mode_opts,
+        dispatch,
+    );
+
+    let domain_sort_opts: Vec<SortMenuOption> = DomainSortBy::ALL
+        .iter()
+        .map(|&sort| SortMenuOption {
             key: format!("browser-domain-sort-{}", sort.key_slug()),
+            label: tr(lang, sort.i18n_key()).to_string(),
             active: state.domain_sort_by == sort,
             action: GuiAction::SetDomainSortBy(sort),
         })
         .collect();
-    let sort_pills = sort_controls_bar(
-        theme,
+    let domain_dir_a11y = tr(
         lang,
+        if state.domain_sort_desc {
+            "gui.filter.sort_direction_desc"
+        } else {
+            "gui.filter.sort_direction_asc"
+        },
+    );
+    let sort_ctrl = sort_menu_control(
+        theme,
+        "browser-domain-sort-menu",
         "browser-domain-sort-pills",
-        &domain_sort_items,
-        state.domain_sort_desc,
         "browser-domain-sort-dir-btn",
+        tr(lang, state.domain_sort_by.i18n_key()),
+        state.domain_sort_desc,
+        domain_dir_a11y,
+        domain_sort_opts,
+        is_filter_menu_open(state, "browser-domain-sort-menu"),
         GuiAction::ToggleDomainSortDir,
+        layer,
         dispatch,
     );
 
-    let mut controls_col = col().w_full().min_w(0.0).gap(8.0).child(
-        row()
-            .w_full()
-            .min_w(0.0)
-            .gap(8.0)
-            .center_y()
-            .flex_wrap()
-            .child(search_input)
-            .child(mode_pills)
-            .child(spacer())
-            .child(sort_pills),
+    let mut active_chips = Vec::new();
+    if let Some(ref b) = state.domain_browser_filter {
+        active_chips.push(ActiveFilterChip {
+            key: "browser-domain-chip-browser".to_string(),
+            facet: tr(lang, "gui.filter.browser").to_string(),
+            value: b.clone(),
+            dot_color: None,
+            remove_action: GuiAction::SetDomainBrowserFilter(None),
+        });
+    }
+    let active_chips_el = active_filter_chips_bar(
+        theme,
+        "browser-domain-active-chips",
+        active_chips,
+        tr(lang, "gui.filter.reset_all"),
+        Some(GuiAction::SetDomainBrowserFilter(None)),
+        dispatch,
     );
 
+    let mut ft = FilterToolbar::new(
+        "browser-domain-filter-toolbar",
+        tr(lang, "gui.filter.title"),
+    )
+    .leading(search_input)
+    .leading(mode_track);
+
     if browsers.len() > 1 {
-        let mut browser_row = row()
-            .key("browser-domain-browser-filters")
-            .w_full()
-            .min_w(0.0)
-            .gap(4.0)
-            .center_y()
-            .flex_wrap()
-            .child(filter_pill(
-                theme,
-                "browser-domain-browser-all".to_string(),
-                tr(lang, "privacy_domains.all_browsers"),
-                state.domain_browser_filter.is_none(),
-                move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetDomainBrowserFilter(None));
-                },
-            ));
+        let mut browser_opts = vec![FilterSegmentOption {
+            key: "browser-domain-browser-all".to_string(),
+            label: tr(lang, "privacy_domains.all_browsers").to_string(),
+            count: None,
+            dot_color: None,
+            active: state.domain_browser_filter.is_none(),
+            action: GuiAction::SetDomainBrowserFilter(None),
+        }];
         for b in &browsers {
-            let b_clone = b.clone();
+            let slug = b.to_ascii_lowercase().replace(' ', "-");
             let active = state
                 .domain_browser_filter
                 .as_deref()
-                .is_some_and(|cur| cur.eq_ignore_ascii_case(&b_clone));
-            let slug = b_clone.to_ascii_lowercase().replace(' ', "-");
-            browser_row = browser_row.child(filter_pill(
-                theme,
-                format!("browser-domain-browser-{slug}"),
-                b_clone.clone(),
+                .is_some_and(|cur| cur.eq_ignore_ascii_case(b));
+            browser_opts.push(FilterSegmentOption {
+                key: format!("browser-domain-browser-{slug}"),
+                label: b.clone(),
+                count: None,
+                dot_color: None,
                 active,
-                move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::SetDomainBrowserFilter(Some(b_clone.clone())),
-                    );
-                },
-            ));
+                action: GuiAction::SetDomainBrowserFilter(Some(b.clone())),
+            });
         }
-        controls_col = controls_col.child(browser_row);
-    }
-
-    // 3. Batch Selection & Action Bar + Legend
-    let selected_vec: Vec<String> = state.selected_browser_domains.iter().cloned().collect();
-    let selected_unprotected_count = state
-        .browser_domains
-        .iter()
-        .filter(|e| {
-            state.selected_browser_domains.contains(&e.domain)
-                && !(e.is_allowlisted || state.is_domain_allowlisted(&e.domain))
-        })
-        .count();
-    let selected_protected_count = state
-        .browser_domains
-        .iter()
-        .filter(|e| {
-            state.selected_browser_domains.contains(&e.domain)
-                && (e.is_allowlisted || state.is_domain_allowlisted(&e.domain))
-        })
-        .count();
-    let suggested_unprotected: Vec<String> = state
-        .browser_domains
-        .iter()
-        .filter(|e| {
-            e.is_suggested_login && !(e.is_allowlisted || state.is_domain_allowlisted(&e.domain))
-        })
-        .map(|e| e.domain.clone())
-        .collect();
-    let privacy_clean_items = state.browser_privacy_clean_items();
-
-    let mut action_bar = row()
-        .key("browser-domain-action-bar")
-        .w_full()
-        .min_w(0.0)
-        .padding(8.0)
-        .gap(6.0)
-        .center_y()
-        .flex_wrap()
-        .radius(k.radius.md)
-        .continuous_corners()
-        .fill(k.c.layer_02)
-        .border(1.0, k.c.border_weak)
-        .child(
-            Button::new(tr(
+        let pop_body = col()
+            .w_full()
+            .min_w(0.0)
+            .gap(12.0)
+            .child(filter_popover_section(
+                theme,
+                tr(lang, "gui.filter.browser"),
+                filter_popover_chip_grid(
+                    theme,
+                    "browser-domain-browser-filters",
+                    browser_opts,
+                    dispatch,
+                ),
+            ))
+            .child(filter_popover_footer(
+                theme,
                 lang,
-                if all_selected {
-                    "gui.cleaner.deselect_all"
-                } else {
-                    "gui.cleaner.select_all"
-                },
-            ))
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .disabled(domains.is_empty())
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::ToggleSelectAllDomains);
-            })
-            .build(k)
-            .key("browser-domain-select-all-btn"),
-        );
-
-    if selected_unprotected_count > 0 {
-        let sel_add = selected_vec.clone();
-        action_bar = action_bar.child(
-            Button::new(format!(
-                "{} ({selected_unprotected_count})",
-                tr(lang, "privacy_domains.protect_selected")
-            ))
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .icon(&glyphs::LOCK)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(
-                    s,
-                    tx,
-                    GuiAction::BatchSetDomainAllowlist {
-                        domains: sel_add.clone(),
-                        protect: true,
-                    },
-                );
-            })
-            .build(k)
-            .key("browser-domain-protect-selected-btn"),
-        );
+                state.domain_browser_filter.is_some(),
+                GuiAction::SetDomainBrowserFilter(None),
+                dispatch,
+            ));
+        ft = ft.leading(filter_popover_trigger(
+            theme,
+            "browser-domain-filter-popover",
+            "browser-domain-filter-trigger",
+            tr(lang, "gui.filter.button"),
+            tr(lang, "gui.filter.title"),
+            usize::from(state.domain_browser_filter.is_some()),
+            is_filter_menu_open(state, "browser-domain-filter-popover"),
+            pop_body,
+            layer,
+            dispatch,
+        ));
     }
 
-    if selected_protected_count > 0 {
-        let sel_rem = selected_vec;
-        action_bar = action_bar.child(
-            Button::new(format!(
-                "{} ({selected_protected_count})",
-                tr(lang, "privacy_domains.unprotect_selected")
-            ))
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(
-                    s,
-                    tx,
-                    GuiAction::BatchSetDomainAllowlist {
-                        domains: sel_rem.clone(),
-                        protect: false,
-                    },
-                );
-            })
-            .build(k)
-            .key("browser-domain-unprotect-selected-btn"),
-        );
-    }
-
-    if !suggested_unprotected.is_empty() {
-        let sug_cnt = suggested_unprotected.len();
-        action_bar = action_bar.child(
-            Button::new(format!(
-                "{} ({sug_cnt})",
-                tr(lang, "privacy_domains.protect_suggested")
-            ))
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .icon(&glyphs::CHECK)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(
-                    s,
-                    tx,
-                    GuiAction::BatchSetDomainAllowlist {
-                        domains: suggested_unprotected.clone(),
-                        protect: true,
-                    },
-                );
-            })
-            .build(k)
-            .key("browser-domain-protect-suggested-btn"),
-        );
-    }
-
-    action_bar = action_bar.child(spacer()).child(
-        Button::new(tr(lang, "privacy_domains.clean_unprotected"))
-            .variant(ButtonVariant::Submit)
-            .control_size(ControlSize::Small)
-            .disabled(privacy_clean_items.is_empty())
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::RequestCleanBrowserPrivacy);
-            })
-            .build(k)
-            .key("browser-domain-clean-btn"),
-    );
+    let filter_toolbar = ft
+        .trailing(sort_ctrl)
+        .trailing(filter_count_label(
+            theme,
+            lang,
+            domains.len(),
+            stats.total_domains,
+        ))
+        .active_chips(active_chips_el)
+        .build(theme);
 
     // Storage color legend strip
     let legend_row = row()
@@ -1438,8 +1583,7 @@ fn render_browser_domains_body<S: GuiHost>(
         .min_w(0.0)
         .gap(10.0)
         .child(kpi_strip)
-        .child(controls_col)
-        .child(action_bar)
+        .child(filter_toolbar)
         .child(legend_row);
 
     if domains.is_empty() {
@@ -1454,6 +1598,34 @@ fn render_browser_domains_body<S: GuiHost>(
         ));
     }
 
+    let dom_sel_summary = format!(
+        "{} · {}",
+        tr_args(
+            lang,
+            "gui.cleaner.selected",
+            &[&state.selected_browser_domains.len().to_string()],
+        ),
+        format_bytes(stats.selected_bytes),
+    );
+    let dom_selection_header = list_selection_header(
+        theme,
+        "browser-domain-action-bar",
+        all_selected,
+        tr(
+            lang,
+            if all_selected {
+                "gui.cleaner.deselect_all"
+            } else {
+                "gui.cleaner.select_all"
+            },
+        ),
+        "browser-domain-select-all-btn",
+        GuiAction::ToggleSelectAllDomains,
+        Vec::new(),
+        dom_sel_summary,
+        dispatch,
+    );
+
     let max_bytes = stats.max_domain_bytes.max(1);
     let (start, end, pager) = pagination_bar_with_page_size(
         theme,
@@ -1465,14 +1637,24 @@ fn render_browser_domains_body<S: GuiHost>(
         dispatch,
     );
 
-    let mut dcol = col().w_full().min_w(0.0).gap(5.0);
+    let mut dcol = col().w_full().min_w(0.0).padding(6.0).gap(5.0);
     for (idx, entry) in domains[start..end].iter().enumerate() {
         dcol = dcol.child(render_domain_row(
             state, theme, lang, idx, entry, max_bytes, dispatch,
         ));
     }
 
-    out = out.child(dcol);
+    let domain_list_card = apply_card_surface(
+        col()
+            .w_full()
+            .min_w(0.0)
+            .clip_rounded(k.radius.md)
+            .child(dom_selection_header)
+            .child(dcol),
+        theme,
+        k.radius.md,
+    );
+    out = out.child(domain_list_card);
     if let Some(p) = pager {
         out = out.child(p);
     }

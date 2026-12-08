@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use broomie_core::analyzer::{
-    AgeMatrixCell, BasketAddOutcome, DiskColorMode, DiskSizeBasis, DiskTreeNode,
+    AgeMatrixCell, BasketAddOutcome, BasketItem, DiskColorMode, DiskSizeBasis, DiskTreeNode,
     DiskTreeScanExtras, ExtensionBreakdownEntry, FileVisualCategory, FlatFileEntry, LargeFileEntry,
     MediaKind, MimeHistogramEntry, NestedTreemapRect, NodeProvenanceFlags, SmartSelectStrategy,
     SunburstArc, TreemapRect, build_age_matrix_and_mime_histogram, build_flat_file_index,
@@ -44,6 +44,9 @@ pub fn quantize_treemap_dim(px: f32) -> u32 {
         ((px / 16.0).floor() as u32) * 16
     }
 }
+
+/// Default Hamming distance threshold for Similar Media duplicate scans.
+pub const DEFAULT_MEDIA_MAX_DISTANCE: u32 = 6;
 
 /// Returns the histogram size bucket (`0..=4`) for `bytes`.
 pub const fn large_size_bucket_for_bytes(bytes: u64) -> usize {
@@ -273,6 +276,16 @@ impl SpaceLensViewMode {
             Self::MillerColumns => "space_lens.view_miller",
             Self::FlatFiles => "space_lens.view_flat",
         }
+    }
+
+    #[must_use]
+    pub const fn is_power_only(self) -> bool {
+        matches!(self, Self::MillerColumns | Self::FlatFiles)
+    }
+
+    #[must_use]
+    pub const fn visible_in(self, mode: super::GuiUiMode) -> bool {
+        !self.is_power_only() || mode.is_power()
     }
 }
 
@@ -550,15 +563,316 @@ impl AgeThresholdFilter {
     }
 }
 
+/// File category filter chips for the Large & Old Files sub-view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LargeFileCategory {
+    Archives,
+    Videos,
+    DiskImages,
+    VirtualMachines,
+    ModelsAndData,
+    Other,
+}
+
+impl LargeFileCategory {
+    pub const ALL: [Self; 6] = [
+        Self::Archives,
+        Self::Videos,
+        Self::DiskImages,
+        Self::VirtualMachines,
+        Self::ModelsAndData,
+        Self::Other,
+    ];
+
+    #[must_use]
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Archives => "gui.disk.cat_archives",
+            Self::Videos => "gui.disk.cat_videos",
+            Self::DiskImages => "gui.disk.cat_disk_images",
+            Self::VirtualMachines => "gui.disk.cat_vms",
+            Self::ModelsAndData => "gui.disk.cat_models_data",
+            Self::Other => "gui.disk.cat_other",
+        }
+    }
+
+    #[must_use]
+    pub fn from_entry(entry: &LargeFileEntry) -> Self {
+        let lower = entry
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let ext = entry
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+
+        if matches!(
+            ext.as_str(),
+            "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "7z" | "rar" | "lz4"
+        ) || lower.ends_with(".tar.gz")
+            || lower.ends_with(".tar.xz")
+            || lower.ends_with(".tar.zst")
+        {
+            Self::Archives
+        } else if matches!(
+            ext.as_str(),
+            "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" | "prores" | "mpg" | "mpeg" | "ts"
+        ) {
+            Self::Videos
+        } else if matches!(
+            ext.as_str(),
+            "dmg" | "iso" | "img" | "pkg" | "msi" | "appimage" | "deb" | "rpm" | "exe" | "cab"
+        ) {
+            Self::DiskImages
+        } else if matches!(
+            ext.as_str(),
+            "vmdk" | "vdi" | "qcow2" | "vhdx" | "vhd" | "ova" | "ovf" | "pvm" | "sparseimage"
+        ) {
+            Self::VirtualMachines
+        } else if matches!(
+            ext.as_str(),
+            "gguf"
+                | "safetensors"
+                | "bin"
+                | "pt"
+                | "pth"
+                | "onnx"
+                | "ckpt"
+                | "parquet"
+                | "sqlite"
+                | "db"
+                | "h5"
+                | "hdf5"
+                | "npz"
+                | "csv"
+                | "jsonl"
+                | "arrow"
+        ) {
+            Self::ModelsAndData
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// Sort column for the Large & Old Files table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LargeFileSortBy {
+    #[default]
+    Size,
+    Age,
+    Name,
+    Modified,
+}
+
+impl LargeFileSortBy {
+    pub const ALL: [Self; 4] = [Self::Size, Self::Age, Self::Name, Self::Modified];
+
+    #[must_use]
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Size => "space_lens.sort_size",
+            Self::Age => "gui.disk.age_col",
+            Self::Name => "space_lens.sort_name",
+            Self::Modified => "space_lens.sort_modified",
+        }
+    }
+}
+
+/// Cache invalidation key for Large & Old Files filtered/sorted index list.
+pub type LargeFilesCacheKey = (
+    usize,
+    String,
+    AgeThresholdFilter,
+    Option<usize>,
+    Option<LargeFileCategory>,
+    LargeFileSortBy,
+    bool,
+    bool,
+);
+
+/// Selection and cloud-placeholder summary for the Large & Old Files sticky action dock.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LargeSelectionStats {
+    pub selected_count: usize,
+    pub selected_local_bytes: u64,
+    pub cloud_selected_count: usize,
+    pub cloud_selected_apparent_bytes: u64,
+    pub hidden_cloud_count: usize,
+    pub visible_count: usize,
+    pub selectable_visible_count: usize,
+    pub all_visible_selected: bool,
+}
+
+/// Returns `true` when `path` appears to live inside a critical OS, credential, or core system tree.
+#[must_use]
+pub fn is_likely_protected_large_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let lower = raw.to_ascii_lowercase();
+    let protected_prefixes = [
+        "/system/",
+        "/library/apple/",
+        "/usr/",
+        "/bin/",
+        "/sbin/",
+        "/private/var/vm/",
+        "/proc/",
+        "/sys/",
+        "/dev/",
+        "c:/windows/",
+        "c:/program files/windows",
+    ];
+    if protected_prefixes
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return true;
+    }
+    path.components().any(|comp| {
+        let s = comp.as_os_str().to_string_lossy().to_ascii_lowercase();
+        matches!(s.as_str(), ".ssh" | ".gnupg" | ".aws" | ".kube")
+    })
+}
+
+/// Formats a compact parent folder label for the 2-line Name + Path cell.
+#[must_use]
+pub fn format_compact_parent_path(path: &Path) -> String {
+    let parent = path.parent().unwrap_or(path);
+    let mut display = parent.to_string_lossy().into_owned();
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+    {
+        let home_str = home.to_string_lossy();
+        if let Some(stripped) = display.strip_prefix(home_str.as_ref()) {
+            display = if stripped.is_empty() {
+                "~".to_string()
+            } else {
+                format!("~{stripped}")
+            };
+        }
+    }
+    if display.chars().count() <= 64 {
+        return display;
+    }
+    let sep = if display.contains('\\') && !display.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let parts: Vec<&str> = display.split(sep).filter(|s| !s.is_empty()).collect();
+    if parts.len() <= 3 {
+        let tail: String = display
+            .chars()
+            .rev()
+            .take(58)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        return format!("…{tail}");
+    }
+    let prefix = if display.starts_with('/') {
+        format!("/{}", parts[0])
+    } else {
+        parts[0].to_string()
+    };
+    let tail = parts[parts.len().saturating_sub(2)..].join(&sep.to_string());
+    format!("{prefix}{sep}…{sep}{tail}")
+}
+
 impl GuiState {
     /// Updates the minimum file size threshold (in MiB) used by the Disk & Large Files view.
     pub fn set_large_min_size_mb(&mut self, mb: u64) {
         self.large_min_size_mb = mb;
     }
 
-    /// Toggles selection of a large file path for cleaning.
+    /// Updates the local search query for Large & Old Files and rebuilds the filter cache.
+    pub fn set_large_search_query(&mut self, query: String) {
+        if self.large_search_query != query {
+            self.large_search_query = query;
+            self.rebuild_large_files_cache();
+        }
+    }
+
+    /// Updates the category chip filter for Large & Old Files and rebuilds the filter cache.
+    pub fn set_large_category_filter(&mut self, category: Option<LargeFileCategory>) {
+        if self.large_category_filter != category {
+            self.large_category_filter = category;
+            self.rebuild_large_files_cache();
+        }
+    }
+
+    /// Sets the sort column for Large & Old Files (toggles direction when clicking the active column).
+    pub fn set_large_sort_by(&mut self, sort_by: LargeFileSortBy) {
+        if self.large_sort_by == sort_by {
+            self.large_sort_asc = !self.large_sort_asc;
+        } else {
+            self.large_sort_by = sort_by;
+            self.large_sort_asc = matches!(sort_by, LargeFileSortBy::Name);
+        }
+        self.rebuild_large_files_cache();
+    }
+
+    /// Toggles ascending/descending sort direction in Large & Old Files.
+    pub fn toggle_large_sort_dir(&mut self) {
+        self.large_sort_asc = !self.large_sort_asc;
+        self.rebuild_large_files_cache();
+    }
+
+    /// Toggles display of cloud-only dataless placeholders (`0 B local`) in Large & Old Files.
+    pub fn toggle_large_include_cloud_placeholders(&mut self) {
+        self.large_include_cloud_placeholders = !self.large_include_cloud_placeholders;
+        self.rebuild_large_files_cache();
+    }
+
+    /// Returns the number of active popover filters in Large & Old Files.
+    #[must_use]
+    pub fn large_filter_active_count(&self) -> usize {
+        usize::from(self.large_age_filter != AgeThresholdFilter::Any)
+            + usize::from(self.large_category_filter.is_some())
+            + usize::from(self.large_include_cloud_placeholders)
+    }
+
+    /// Resets all Large & Old Files filter facets, closes any open filter menu, and rebuilds cache.
+    pub fn reset_large_file_filters(&mut self) {
+        self.large_age_filter = AgeThresholdFilter::Any;
+        self.large_category_filter = None;
+        self.large_include_cloud_placeholders = false;
+        self.large_files_size_bucket = None;
+        self.active_filter_menu = None;
+        self.keyboard_list_cursor = None;
+        self.rebuild_large_files_cache();
+    }
+
+    /// Returns the number of active Similar Media duplicate filter options differing from defaults.
+    #[must_use]
+    pub fn media_filter_active_count(&self) -> usize {
+        usize::from(self.media_max_distance != DEFAULT_MEDIA_MAX_DISTANCE)
+            + usize::from(self.media_include_video)
+    }
+
+    /// Resets Similar Media duplicate filter options to defaults and closes any open filter menu.
+    pub fn reset_media_duplicate_filters(&mut self) {
+        self.media_max_distance = DEFAULT_MEDIA_MAX_DISTANCE;
+        self.media_include_video = false;
+        self.active_filter_menu = None;
+        self.keyboard_list_cursor = None;
+    }
+
+    /// Toggles the collapsed state of the Large & Old Files size-distribution chart.
+    pub fn toggle_large_histogram_collapsed(&mut self) {
+        self.large_histogram_collapsed = !self.large_histogram_collapsed;
+    }
+
+    /// Toggles selection of a large file path for cleaning (skips protected paths).
     pub fn toggle_large_file_selection(&mut self, path: &Path) {
-        if !self.selected_large_paths.remove(path) {
+        if !self.selected_large_paths.remove(path) && !is_likely_protected_large_path(path) {
             self.selected_large_paths.insert(path.to_path_buf());
         }
     }
@@ -568,13 +882,134 @@ impl GuiState {
         self.selected_large_paths.contains(path)
     }
 
-    /// Rebuilds cached filtered large-file indices and histogram buckets on [`GuiState`].
+    /// Selects or deselects all currently visible non-protected entries in Large & Old Files.
+    pub fn toggle_select_visible_large_files(&mut self) {
+        let visible_paths: Vec<PathBuf> = self
+            .filtered_large_files_with_bucket()
+            .into_iter()
+            .filter(|e| !is_likely_protected_large_path(&e.path))
+            .map(|e| e.path.clone())
+            .collect();
+        if visible_paths.is_empty() {
+            return;
+        }
+        let all_selected = visible_paths
+            .iter()
+            .all(|p| self.selected_large_paths.contains(p));
+        if all_selected {
+            for p in visible_paths {
+                self.selected_large_paths.remove(&p);
+            }
+        } else {
+            for p in visible_paths {
+                self.selected_large_paths.insert(p);
+            }
+        }
+    }
+
+    /// Selects all visible files at least `min_age_days` old, skipping cloud-only placeholders & protected paths.
+    pub fn select_old_large_files(&mut self, min_age_days: u64) {
+        let targets: Vec<PathBuf> = self
+            .filtered_large_files_with_bucket()
+            .into_iter()
+            .filter(|e| {
+                e.age_days >= min_age_days
+                    && !e.is_cloud_placeholder
+                    && !is_likely_protected_large_path(&e.path)
+            })
+            .map(|e| e.path.clone())
+            .collect();
+        for p in targets {
+            self.selected_large_paths.insert(p);
+        }
+    }
+
+    /// Clears all checked selections in Large & Old Files.
+    pub fn clear_large_file_selection(&mut self) {
+        self.selected_large_paths.clear();
+    }
+
+    /// Converts a [`LargeFileEntry`] to a [`BasketItem`] billed strictly at `local_bytes()`.
+    #[must_use]
+    pub fn large_file_to_basket_item(entry: &LargeFileEntry) -> BasketItem {
+        BasketItem {
+            path: entry.path.clone(),
+            size_bytes: entry.local_bytes(),
+            is_dir: false,
+            category: classify_file_visual_category(&entry.path),
+        }
+    }
+
+    /// Returns selected non-protected large files converted into [`BasketItem`]s in display/scan order.
+    #[must_use]
+    pub fn selected_large_files_as_basket_items(&self) -> Vec<BasketItem> {
+        self.large_files
+            .iter()
+            .filter(|entry| {
+                self.selected_large_paths.contains(&entry.path)
+                    && !is_likely_protected_large_path(&entry.path)
+            })
+            .map(Self::large_file_to_basket_item)
+            .collect()
+    }
+
+    /// Computes live selection and cloud-placeholder totals for the Large & Old Files view.
+    #[must_use]
+    pub fn large_selection_stats(&self) -> LargeSelectionStats {
+        let mut stats = LargeSelectionStats::default();
+        for entry in &self.large_files {
+            if entry.is_cloud_placeholder && !self.large_include_cloud_placeholders {
+                stats.hidden_cloud_count += 1;
+            }
+            if self.selected_large_paths.contains(&entry.path) {
+                stats.selected_count += 1;
+                if entry.is_cloud_placeholder {
+                    stats.cloud_selected_count += 1;
+                    stats.cloud_selected_apparent_bytes = stats
+                        .cloud_selected_apparent_bytes
+                        .saturating_add(entry.size_bytes);
+                } else {
+                    stats.selected_local_bytes = stats
+                        .selected_local_bytes
+                        .saturating_add(entry.local_bytes());
+                }
+            }
+        }
+        let visible = self.filtered_large_files_with_bucket();
+        stats.visible_count = visible.len();
+        for entry in visible {
+            if !is_likely_protected_large_path(&entry.path) {
+                stats.selectable_visible_count += 1;
+            }
+        }
+        stats.all_visible_selected = stats.selectable_visible_count > 0
+            && self
+                .filtered_large_files_with_bucket()
+                .into_iter()
+                .filter(|e| !is_likely_protected_large_path(&e.path))
+                .all(|e| self.selected_large_paths.contains(&e.path));
+        stats
+    }
+
+    /// Returns count of cloud-only placeholders currently hidden when `large_include_cloud_placeholders == false`.
+    #[must_use]
+    pub fn large_files_hidden_cloud_count(&self) -> usize {
+        if self.large_include_cloud_placeholders {
+            return 0;
+        }
+        self.large_files
+            .iter()
+            .filter(|e| e.is_cloud_placeholder)
+            .count()
+    }
+
+    /// Rebuilds cached filtered/sorted large-file indices and histogram buckets on [`GuiState`].
     pub fn rebuild_large_files_cache(&mut self) {
         let base = self.compute_filtered_large_file_indices();
         let mut bucket_counts = [0u32; 5];
         let mut bucket_bytes = [0u64; 5];
         for &idx in &base {
-            let sz = self.large_files[idx].size_bytes;
+            let sz = self.large_files[idx].local_bytes();
             let b = large_size_bucket_for_bytes(sz);
             bucket_counts[b] += 1;
             bucket_bytes[b] = bucket_bytes[b].saturating_add(sz);
@@ -584,7 +1019,7 @@ impl GuiState {
                 .iter()
                 .copied()
                 .filter(|&idx| {
-                    large_size_bucket_for_bytes(self.large_files[idx].size_bytes) == bucket
+                    large_size_bucket_for_bytes(self.large_files[idx].local_bytes()) == bucket
                 })
                 .collect(),
             None => base.clone(),
@@ -593,30 +1028,51 @@ impl GuiState {
         self.cached_filtered_large_bucket_indices = bucketed;
         self.cached_large_bucket_counts = bucket_counts;
         self.cached_large_bucket_bytes = bucket_bytes;
-        self.cached_large_files_filter_key = (
+        self.cached_large_files_filter_key = self.current_large_files_cache_key();
+    }
+
+    fn current_large_files_cache_key(&self) -> LargeFilesCacheKey {
+        (
             self.large_files.len(),
-            self.search_query.clone(),
+            self.large_search_query.clone(),
             self.large_age_filter,
             self.large_files_size_bucket,
-        );
+            self.large_category_filter,
+            self.large_sort_by,
+            self.large_sort_asc,
+            self.large_include_cloud_placeholders,
+        )
     }
 
     fn is_large_files_cache_valid(&self) -> bool {
         self.cached_large_files_filter_key.0 == self.large_files.len()
-            && self.cached_large_files_filter_key.1 == self.search_query
+            && self.cached_large_files_filter_key.1 == self.large_search_query
             && self.cached_large_files_filter_key.2 == self.large_age_filter
             && self.cached_large_files_filter_key.3 == self.large_files_size_bucket
+            && self.cached_large_files_filter_key.4 == self.large_category_filter
+            && self.cached_large_files_filter_key.5 == self.large_sort_by
+            && self.cached_large_files_filter_key.6 == self.large_sort_asc
+            && self.cached_large_files_filter_key.7 == self.large_include_cloud_placeholders
     }
 
     fn compute_filtered_large_file_indices(&self) -> Vec<usize> {
-        let query = self.search_query.trim().to_ascii_lowercase();
+        let query = self.large_search_query.trim().to_ascii_lowercase();
         let min_age = self.large_age_filter.min_age_days();
-        self.large_files
+        let mut indices: Vec<usize> = self
+            .large_files
             .iter()
             .enumerate()
             .filter_map(|(idx, entry)| {
+                if !self.large_include_cloud_placeholders && entry.is_cloud_placeholder {
+                    return None;
+                }
                 if let Some(days) = min_age
                     && entry.age_days < days
+                {
+                    return None;
+                }
+                if let Some(cat) = self.large_category_filter
+                    && LargeFileCategory::from_entry(entry) != cat
                 {
                     return None;
                 }
@@ -631,7 +1087,40 @@ impl GuiState {
                 }
                 Some(idx)
             })
-            .collect()
+            .collect();
+
+        let sort_by = self.large_sort_by;
+        let asc = self.large_sort_asc;
+        indices.sort_by(|&a_idx, &b_idx| {
+            let a = &self.large_files[a_idx];
+            let b = &self.large_files[b_idx];
+            let primary = match sort_by {
+                LargeFileSortBy::Size => a
+                    .local_bytes()
+                    .cmp(&b.local_bytes())
+                    .then_with(|| a.size_bytes.cmp(&b.size_bytes)),
+                LargeFileSortBy::Age => a.age_days.cmp(&b.age_days),
+                LargeFileSortBy::Modified => a.modified_at.cmp(&b.modified_at),
+                LargeFileSortBy::Name => {
+                    let an = a
+                        .path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    let bn = b
+                        .path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    an.cmp(&bn)
+                }
+            };
+            let directed = if asc { primary } else { primary.reverse() };
+            directed.then_with(|| a.path.cmp(&b.path))
+        });
+        indices
     }
 
     /// Returns cached `(bucket_counts, bucket_bytes)` across all 5 size buckets in `O(1)` when warm.
@@ -645,7 +1134,7 @@ impl GuiState {
         let mut counts = [0u32; 5];
         let mut bytes = [0u64; 5];
         for idx in self.compute_filtered_large_file_indices() {
-            let sz = self.large_files[idx].size_bytes;
+            let sz = self.large_files[idx].local_bytes();
             let b = large_size_bucket_for_bytes(sz);
             counts[b] += 1;
             bytes[b] = bytes[b].saturating_add(sz);
@@ -682,7 +1171,7 @@ impl GuiState {
         }
     }
 
-    /// Returns large files matching active search & minimum age filters.
+    /// Returns large files matching active search, category, cloud, & minimum age filters.
     pub fn filtered_large_files(&self) -> Vec<&LargeFileEntry> {
         if self.is_large_files_cache_valid() {
             return self
@@ -697,7 +1186,7 @@ impl GuiState {
             .collect()
     }
 
-    /// Returns large files matching active search, minimum age, and size-bucket filters.
+    /// Returns large files matching active filters, sorting, and size-bucket filters.
     pub fn filtered_large_files_with_bucket(&self) -> Vec<&LargeFileEntry> {
         if self.is_large_files_cache_valid() {
             return self
@@ -711,7 +1200,7 @@ impl GuiState {
             return base;
         };
         base.into_iter()
-            .filter(|e| large_size_bucket_for_bytes(e.size_bytes) == bucket)
+            .filter(|e| large_size_bucket_for_bytes(e.local_bytes()) == bucket)
             .collect()
     }
 
@@ -1341,14 +1830,22 @@ impl GuiState {
     }
 
     /// Adds `path` to [`Self::collector_basket`] with ancestor/descendant deduplication and
-    /// localized status feedback.
+    /// localized status feedback. Cloud-only dataless placeholders always stage with `0 B` local.
     pub fn add_to_collector_basket(
         &mut self,
         path: PathBuf,
         size_bytes: u64,
         is_dir: bool,
     ) -> BasketAddOutcome {
-        let outcome = self.collector_basket.add(&path, size_bytes, is_dir);
+        let is_cloud_placeholder = self
+            .disk_tree_extras
+            .as_ref()
+            .and_then(|ex| ex.provenance_by_path.get(&path))
+            .is_some_and(|flags| flags.contains(NodeProvenanceFlags::CLOUD_PLACEHOLDER));
+        let effective_size_bytes = if is_cloud_placeholder { 0 } else { size_bytes };
+        let outcome = self
+            .collector_basket
+            .add(&path, effective_size_bytes, is_dir);
         self.basket_item_outcomes
             .retain(|p, _| self.collector_basket.items().iter().any(|i| &i.path == p));
         if matches!(
@@ -1435,6 +1932,37 @@ impl GuiState {
                     .any(|item| item.path == outcome.path)
         });
         if !is_basket_clean {
+            return;
+        }
+
+        if self.pending_large_files_clean {
+            self.pending_large_files_clean = false;
+            let mut pruned_paths = BTreeSet::new();
+            for outcome in &summary.outcomes {
+                let is_cleaned = outcome.error.is_none()
+                    && matches!(
+                        outcome.outcome.as_str(),
+                        "Deleted" | "Trashed" | "Dehydrated"
+                    );
+                if summary.mode != DeletionMode::DryRun && is_cleaned {
+                    pruned_paths.insert(outcome.path.clone());
+                }
+            }
+            if summary.mode != DeletionMode::DryRun && !pruned_paths.is_empty() {
+                self.large_files
+                    .retain(|entry| !pruned_paths.contains(&entry.path));
+                self.selected_large_paths
+                    .retain(|path| !pruned_paths.contains(path));
+                if self
+                    .large_inspect_path
+                    .as_ref()
+                    .is_some_and(|p| pruned_paths.contains(p))
+                {
+                    self.large_inspect_path = None;
+                }
+                self.rebuild_large_files_cache();
+                self.prune_cleaned_disk_tree_paths(&pruned_paths);
+            }
             return;
         }
 
@@ -1849,7 +2377,19 @@ impl GuiState {
         display_arc
     }
 
-    /// Returns provenance flags for `path` from [`Self::disk_tree_extras`] (plus sparse heuristic).
+    /// Returns `true` when a staged Collector Basket item is a cloud-only dataless placeholder.
+    pub fn is_basket_item_cloud_placeholder(&self, item: &BasketItem) -> bool {
+        self.disk_tree_extras
+            .as_ref()
+            .and_then(|ex| ex.provenance_by_path.get(&item.path))
+            .is_some_and(|f| f.contains(NodeProvenanceFlags::CLOUD_PLACEHOLDER))
+            || (!item.is_dir
+                && item.size_bytes == 0
+                && broomie_core::platform::detect_cloud_provider_for_path(&item.path).is_some())
+    }
+
+    /// Returns provenance flags for `path` from [`Self::disk_tree_extras`] (plus sparse heuristic,
+    /// excluding cloud-only placeholders).
     pub fn disk_node_provenance(&self, node: &DiskTreeNode) -> NodeProvenanceFlags {
         let mut flags = self
             .disk_tree_extras
@@ -1857,6 +2397,7 @@ impl GuiState {
             .and_then(|ex| ex.provenance_by_path.get(&node.path).copied())
             .unwrap_or(NodeProvenanceFlags::NONE);
         if !node.is_dir
+            && !flags.contains(NodeProvenanceFlags::CLOUD_PLACEHOLDER)
             && node.size_bytes > 0
             && node.apparent_bytes > node.size_bytes.saturating_mul(3) / 2
         {
@@ -2066,7 +2607,8 @@ impl GuiState {
             | GuiConfirmAction::CleanOrphans { mode, .. }
             | GuiConfirmAction::CleanExternalVolume { mode, .. }
             | GuiConfirmAction::UninstallApp { mode, .. }
-            | GuiConfirmAction::CleanCollectorBasket { mode, .. } => {
+            | GuiConfirmAction::CleanCollectorBasket { mode, .. }
+            | GuiConfirmAction::CleanLargeFiles { mode, .. } => {
                 matches!(mode, DeletionMode::Permanent | DeletionMode::Shred)
             }
             _ => false,
@@ -2101,7 +2643,8 @@ impl GuiState {
                 let bytes: u64 = items.iter().map(|i| i.size_bytes).sum();
                 (*mode, items.len(), bytes)
             }
-            GuiConfirmAction::CleanCollectorBasket { items, mode } => {
+            GuiConfirmAction::CleanCollectorBasket { items, mode }
+            | GuiConfirmAction::CleanLargeFiles { items, mode } => {
                 let bytes: u64 = items.iter().map(|i| i.size_bytes).sum();
                 (*mode, items.len(), bytes)
             }
@@ -3093,6 +3636,9 @@ mod hidden_insight_tests {
         let dummy_item = clean_item_from_large_file(&LargeFileEntry {
             path: PathBuf::from("/tmp/big"),
             size_bytes: 1024,
+            allocated_bytes: 1024,
+            is_cloud_placeholder: false,
+            cloud_provider: None,
             age_days: 40,
             modified_at: Utc::now(),
         });
@@ -3322,5 +3868,46 @@ mod hidden_insight_tests {
             st.pending_irreversible_countdown.as_ref().unwrap().label,
             "First"
         );
+    }
+
+    #[test]
+    fn cloud_placeholder_provenance_excludes_sparse_and_stages_zero_local_bytes() {
+        let mut state = test_state(Language::En);
+        let cloud_path = PathBuf::from("/Users/alice/OneDrive/invoice.zip");
+        let cloud_node = DiskTreeNode {
+            name: "invoice.zip".to_string(),
+            path: cloud_path.clone(),
+            size_bytes: 0,
+            apparent_bytes: 50_000_000,
+            file_count: 1,
+            dir_count: 0,
+            is_dir: false,
+            modified_at: None,
+            children: Vec::new(),
+        };
+        let root = mk_disk_node(
+            "OneDrive",
+            "/Users/alice/OneDrive",
+            0,
+            vec![cloud_node.clone()],
+        );
+        state.apply_event(CoreEvent::DiskTreeReady(root));
+        let mut extras = DiskTreeScanExtras::default();
+        extras
+            .provenance_by_path
+            .insert(cloud_path.clone(), NodeProvenanceFlags::CLOUD_PLACEHOLDER);
+        state.apply_event(CoreEvent::DiskTreeExtrasReady(extras));
+
+        let flags = state.disk_node_provenance(&cloud_node);
+        assert!(flags.contains(NodeProvenanceFlags::CLOUD_PLACEHOLDER));
+        assert!(!flags.contains(NodeProvenanceFlags::SPARSE_FILE));
+
+        state.disk_size_basis = DiskSizeBasis::Apparent;
+        let apparent = state.disk_size_basis.node_bytes(&cloud_node);
+        assert_eq!(apparent, 50_000_000);
+        state.toggle_collector_basket_item(cloud_path, apparent, false);
+        assert_eq!(state.collector_basket.len(), 1);
+        assert_eq!(state.collector_basket.items()[0].size_bytes, 0);
+        assert!(state.is_basket_item_cloud_placeholder(&state.collector_basket.items()[0]));
     }
 }

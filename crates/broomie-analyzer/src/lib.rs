@@ -20,6 +20,63 @@ pub mod privacy_audit;
 pub mod reflink;
 pub mod remote_ssh;
 pub mod secret_hygiene;
+pub(crate) mod serde_i128_compat {
+    //! Serde helper encoding `i128` as JSON integer (`i64`/`u64`) when in range and as a decimal
+    //! string otherwise so internally-tagged (`#[serde(tag = "...")]`) and `#[serde(flatten)]`
+    //! containers never hit `serde`'s `ContentDeserializer` `"i128 is not supported"` error.
+
+    use serde::{Deserializer, Serializer, de};
+
+    pub(crate) fn serialize<S>(value: &i128, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if let Ok(v) = i64::try_from(*value) {
+            serializer.serialize_i64(v)
+        } else if let Ok(v) = u64::try_from(*value) {
+            serializer.serialize_u64(v)
+        } else {
+            serializer.serialize_str(&value.to_string())
+        }
+    }
+
+    pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<i128, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct I128CompatVisitor;
+
+        impl<'de> de::Visitor<'de> for I128CompatVisitor {
+            type Value = i128;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a signed 128-bit integer or decimal string")
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(i128::from(v))
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(i128::from(v))
+            }
+
+            fn visit_i128<E: de::Error>(self, v: i128) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+
+            fn visit_u128<E: de::Error>(self, v: u128) -> Result<Self::Value, E> {
+                i128::try_from(v).map_err(|_| E::custom("u128 value out of i128 range"))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                v.trim().parse::<i128>().map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_any(I128CompatVisitor)
+    }
+}
 pub mod space_lens;
 pub mod startup;
 pub mod treemap;

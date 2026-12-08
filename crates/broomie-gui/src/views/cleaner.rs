@@ -26,18 +26,24 @@ use broomie_core::{
 use broomie_i18n::{tr, tr_args, tr_fmt, tr_pick};
 use rune::{Color, Cx, El, Icon, Tx, col, el, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, Progress,
-    RollingText, Switch, TextInput, glyphs,
+    Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, MenuEntry,
+    MenuItem, RollingText, Switch, TextInput, glyphs,
 };
 
 use crate::components::celebration::{
     PostCleanImpact, render_post_clean_impact_card, should_show_post_clean_impact,
 };
+use crate::components::filter_bar::{
+    ActiveFilterChip, FilterSegmentOption, FilterToolbar, SortMenuOption, active_filter_chips_bar,
+    filter_count_label, filter_popover_chip_grid, filter_popover_footer, filter_popover_section,
+    filter_popover_trigger, filter_segment_track, is_filter_menu_open, list_selection_header,
+    sort_menu_control, tools_overflow_menu,
+};
 use crate::components::inspector::{
-    HubTabItem, InteractiveRow, SortPillItem, StickyActionDock, active_pids_badge,
-    apply_card_surface, callout_banner, copyable_command_box_localized, deletion_mode_bar,
-    hub_tabs_bar_with_badges, kv_row, neutral_badge, risk_badge, section_card, sort_controls_bar,
-    status_pill, unified_empty_state,
+    HubTabItem, InteractiveRow, StickyActionDock, active_pids_badge, apply_card_surface,
+    callout_banner, copyable_command_box_localized, deletion_mode_pills_compact_keyed,
+    hub_tabs_bar_with_badges, kv_row, neutral_badge, risk_badge, section_card, status_pill,
+    unified_empty_state,
 };
 use crate::components::skeleton::skeleton_table_rows;
 use crate::state::cleaner::format_selection_summary;
@@ -228,7 +234,9 @@ fn render_cleaner_impact_card<S: GuiHost>(
     let health_delta = state
         .last_health_score_before_clean
         .zip(state.health_score().map(|h| h.score));
-    let can_undo_trash = summary.mode == DeletionMode::Trash && !summary.session_id.is_empty();
+    let can_undo_trash = summary.mode == DeletionMode::Trash
+        && !summary.session_id.is_empty()
+        && summary.trashed_totals().0 > 0;
 
     render_post_clean_impact_card(
         theme,
@@ -260,7 +268,7 @@ pub fn render<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     cx: &mut Cx<S>,
-    _layer: &mut Vec<El>,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -361,6 +369,7 @@ pub fn render<S: GuiHost>(
                     state,
                     theme,
                     reduced_motion,
+                    layer,
                     dispatch,
                 ));
         }
@@ -381,11 +390,19 @@ pub fn render<S: GuiHost>(
                     state,
                     theme,
                     reduced_motion,
+                    layer,
                     dispatch,
                 ));
         }
         CleanerSubView::ExternalVolume => {
-            return render_external_volume(state, theme, tier1_bar, reduced_motion, dispatch);
+            return render_external_volume(
+                state,
+                theme,
+                tier1_bar,
+                reduced_motion,
+                layer,
+                dispatch,
+            );
         }
         CleanerSubView::PrivacyHygiene => {
             return col()
@@ -407,175 +424,354 @@ pub fn render<S: GuiHost>(
 
     // Filtered & sorted items for Caches & Junk or User Cache
     let total_items = state.filtered_cleaner_items_len();
+    let all_cleaner_count = if effective_subview == CleanerSubView::UserCache {
+        user_cache_count
+    } else {
+        caches_count
+    };
 
     let all_visible_selected = state.are_all_filtered_cleaner_items_selected();
     let stats = state.cleaner_selection_stats();
     let summary_text = format_selection_summary(lang, state.scan_summary.is_some(), stats);
 
-    // Tier 2: Compact filter, risk, selection, deletion mode & CleanupPlan bar
-    let cat_tabs: Vec<HubTabItem<'_>> = CleanerCategoryFilter::ALL
+    // Tier 1 primary scope segment: 5 primary scopes (All, System, UserCache, Browser, App)
+    let primary_cat_opts: Vec<FilterSegmentOption> = CleanerCategoryFilter::ALL[..5]
         .iter()
-        .map(|&c| {
-            HubTabItem::new(
-                tr(lang, c.i18n_key()),
-                state.cleaner_category_filter == c,
-                GuiAction::SetCleanerCategoryFilter(c),
-            )
+        .enumerate()
+        .map(|(idx, &c)| FilterSegmentOption {
+            key: format!("cleaner-cat-tabs-tab-{idx}"),
+            label: tr(lang, c.i18n_key()).to_string(),
+            count: None,
+            dot_color: None,
+            active: state.cleaner_category_filter == c,
+            action: GuiAction::SetCleanerCategoryFilter(c),
         })
         .collect();
 
-    let risk_tabs: Vec<HubTabItem<'_>> = RiskFilter::ALL
+    // Filter popover content: extra categories + Risk Level + Privileges (Admin Only in Power mode)
+    let secondary_cat_opts: Vec<FilterSegmentOption> = CleanerCategoryFilter::ALL[5..]
         .iter()
-        .map(|&r| {
-            HubTabItem::new(
-                tr(lang, r.i18n_key()),
-                state.cleaner_risk_filter == r,
-                GuiAction::SetCleanerRiskFilter(r),
-            )
+        .enumerate()
+        .map(|(offset, &c)| {
+            let idx = 5 + offset;
+            let next = if state.cleaner_category_filter == c {
+                CleanerCategoryFilter::All
+            } else {
+                c
+            };
+            FilterSegmentOption {
+                key: format!("cleaner-cat-popover-{idx}"),
+                label: tr(lang, c.i18n_key()).to_string(),
+                count: None,
+                dot_color: None,
+                active: state.cleaner_category_filter == c,
+                action: GuiAction::SetCleanerCategoryFilter(next),
+            }
         })
         .collect();
 
-    let plan_and_admin_tools = row()
-        .gap(6.0)
-        .center_y()
-        .flex_wrap()
-        .child(
+    let risk_opts: Vec<FilterSegmentOption> = RiskFilter::ALL
+        .iter()
+        .enumerate()
+        .map(|(idx, &r)| {
+            let dot_color = match r {
+                RiskFilter::All => None,
+                RiskFilter::Safe => Some(k.c.success.fg),
+                RiskFilter::Moderate => Some(k.c.warning.fg),
+                RiskFilter::Caution => Some(k.c.danger.fg),
+            };
+            FilterSegmentOption {
+                key: format!("cleaner-risk-tabs-tab-{idx}"),
+                label: tr(lang, r.i18n_key()).to_string(),
+                count: None,
+                dot_color,
+                active: state.cleaner_risk_filter == r,
+                action: GuiAction::SetCleanerRiskFilter(r),
+            }
+        })
+        .collect();
+
+    let secondary_cat_active = effective_subview == CleanerSubView::CachesJunk
+        && CleanerCategoryFilter::ALL[5..].contains(&state.cleaner_category_filter);
+    let risk_active = state.cleaner_risk_filter != RiskFilter::All;
+    let admin_active = state.ui_mode.is_power() && state.cleaner_admin_only;
+    let filter_active_count =
+        usize::from(secondary_cat_active) + usize::from(risk_active) + usize::from(admin_active);
+
+    let mut popover_body = col().w_full().min_w(0.0).gap(12.0);
+    if effective_subview == CleanerSubView::CachesJunk {
+        popover_body = popover_body.child(filter_popover_section(
+            theme,
+            tr(lang, "gui.cleaner.cat_all"),
+            filter_popover_chip_grid(theme, "cleaner-cat-popover", secondary_cat_opts, dispatch),
+        ));
+    }
+    popover_body = popover_body.child(filter_popover_section(
+        theme,
+        tr(lang, "gui.filter.risk_level"),
+        filter_popover_chip_grid(theme, "cleaner-risk-tabs", risk_opts, dispatch),
+    ));
+    if state.ui_mode.is_power() {
+        popover_body = popover_body.child(filter_popover_section(
+            theme,
+            tr(lang, "gui.filter.privileges"),
             Checkbox::new(state.cleaner_admin_only)
                 .label(tr(lang, "gui.cleaner.admin_only"))
                 .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleCleanerAdminOnly);
                 })
-                .build(k),
-        )
-        .child(
-            Button::new(tr(lang, "plan.title"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::GenerateCleanupPlan);
-                })
                 .build(k)
-                .key("cleaner-generate-plan-btn"),
-        )
-        .child(
-            Button::new(tr(lang, "report.export"))
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Mini)
-                .disabled(state.clean_summary.is_none())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::PickExportReportPath);
-                })
-                .build(k)
-                .key("cleaner-export-report-btn"),
-        )
-        .child(
-            Button::new(tr(lang, "recovery.trash.empty_btn"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Mini)
-                .disabled(state.backend_read_only)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::RequestEmptyTrash);
-                })
-                .build(k)
-                .key("cleaner-empty-trash-btn"),
-        );
+                .key("cleaner-admin-only-chk"),
+        ));
+    }
+    popover_body = popover_body.child(filter_popover_footer(
+        theme,
+        lang,
+        filter_active_count > 0 || state.cleaner_category_filter != CleanerCategoryFilter::All,
+        GuiAction::ResetCleanerFilters,
+        dispatch,
+    ));
 
-    let selection_controls = row()
-        .key("cleaner-selection-bar")
-        .gap(6.0)
-        .center_y()
-        .flex_wrap()
-        .child(
-            Button::new(tr(
-                lang,
-                if all_visible_selected {
-                    "gui.cleaner.deselect_all"
-                } else {
-                    "gui.cleaner.select_all"
-                },
-            ))
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Mini)
-            .disabled(total_items == 0)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::ToggleSelectAllCleanerItems);
-            })
-            .build(k)
-            .key("cleaner-select-all-btn"),
-        )
-        .child(
-            Button::new(tr(lang, "gui.cleaner.select_safe"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Mini)
-                .disabled(total_items == 0)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SelectSafeCleanerItems);
-                })
-                .build(k)
-                .key("cleaner-select-safe-btn"),
-        )
-        .child(
-            Button::new(tr(lang, "gui.cleaner.clear_sel"))
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Mini)
-                .disabled(stats.section_selected_count == 0)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ClearCleanerSelection);
-                })
-                .build(k)
-                .key("cleaner-clear-sel-btn"),
-        )
-        .child(neutral_badge(theme, summary_text).key("cleaner-selection-summary"));
+    let filter_popover_btn = filter_popover_trigger(
+        theme,
+        "cleaner-filter-popover",
+        "cleaner-filter-trigger",
+        tr(lang, "gui.filter.button"),
+        tr(lang, "gui.filter.title"),
+        filter_active_count,
+        is_filter_menu_open(state, "cleaner-filter-popover"),
+        popover_body,
+        layer,
+        dispatch,
+    );
 
-    let cleaner_sort_items: Vec<SortPillItem<'_>> = CleanerSortBy::ALL
+    let sort_opts: Vec<SortMenuOption> = CleanerSortBy::ALL
         .iter()
-        .map(|&sort_by| SortPillItem {
-            label: tr(lang, sort_by.i18n_key()),
+        .map(|&sort_by| SortMenuOption {
             key: format!("cleaner-sort-{}", sort_by.key_slug()),
+            label: tr(lang, sort_by.i18n_key()).to_string(),
             active: state.cleaner_sort_by == sort_by,
             action: GuiAction::SetCleanerSortBy(sort_by),
         })
         .collect();
-    let cleaner_sort_bar = sort_controls_bar(
-        theme,
+    let dir_a11y = tr(
         lang,
+        if state.cleaner_sort_desc {
+            "gui.filter.sort_direction_desc"
+        } else {
+            "gui.filter.sort_direction_asc"
+        },
+    );
+    let cleaner_sort_ctrl = sort_menu_control(
+        theme,
+        "cleaner-sort-menu",
         "cleaner-sort-bar",
-        &cleaner_sort_items,
-        state.cleaner_sort_desc,
         "cleaner-sort-dir-btn",
+        tr(lang, state.cleaner_sort_by.i18n_key()),
+        state.cleaner_sort_desc,
+        dir_a11y,
+        sort_opts,
+        is_filter_menu_open(state, "cleaner-sort-menu"),
         GuiAction::ToggleCleanerSortDir,
+        layer,
         dispatch,
     );
 
-    let mut tier2_inner = col().w_full().min_w(0.0).px(10.0).py(8.0).gap(6.0);
+    let mut tools_entries: Vec<MenuEntry> = Vec::new();
+    if state.ui_mode.is_power() {
+        tools_entries.push(MenuEntry::item(
+            MenuItem::new(tr(lang, "plan.title"))
+                .key("cleaner-generate-plan-btn")
+                .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::CloseFilterMenu);
+                    dispatch(s, tx, GuiAction::GenerateCleanupPlan);
+                }),
+        ));
+    }
+    tools_entries.push(MenuEntry::item(
+        MenuItem::new(tr(lang, "report.export"))
+            .key("cleaner-export-report-btn")
+            .disabled(state.clean_summary.is_none())
+            .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::CloseFilterMenu);
+                dispatch(s, tx, GuiAction::PickExportReportPath);
+            }),
+    ));
+    tools_entries.push(MenuEntry::item(
+        MenuItem::new(tr(lang, "recovery.trash.empty_btn"))
+            .key("cleaner-empty-trash-btn")
+            .disabled(state.backend_read_only)
+            .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::CloseFilterMenu);
+                dispatch(s, tx, GuiAction::RequestEmptyTrash);
+            }),
+    ));
+    if !state.recovery.audit_undo_sessions.is_empty() {
+        tools_entries.push(MenuEntry::Separator);
+        tools_entries.push(MenuEntry::Label(tr_fmt(
+            lang,
+            "gui.filter.undo_sessions",
+            &[(
+                "count",
+                &state.recovery.audit_undo_sessions.len().to_string(),
+            )],
+        )));
+        for (i, sess) in state
+            .recovery
+            .audit_undo_sessions
+            .iter()
+            .take(4)
+            .enumerate()
+        {
+            let sid = sess.session_id.clone();
+            let lbl = format!(
+                "{} ({}, {})",
+                sess.session_id,
+                sess.matched_items.len(),
+                format_bytes(sess.total_bytes),
+            );
+            tools_entries.push(MenuEntry::item(
+                MenuItem::new(lbl)
+                    .key(format!("cleaner-menu-undo-session-{i}"))
+                    .disabled(state.backend_read_only)
+                    .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::CloseFilterMenu);
+                        dispatch(s, tx, GuiAction::RequestUndoAuditSession(sid.clone()));
+                    }),
+            ));
+        }
+    }
+    if state.ui_mode.is_power() {
+        tools_entries.push(MenuEntry::Separator);
+        tools_entries.push(MenuEntry::Label(
+            tr(lang, "gui.filter.power_tools").to_string(),
+        ));
+        tools_entries.push(MenuEntry::item(
+            MenuItem::new(format!("{} (.sh)", tr(lang, "cleaner.emit_script_btn")))
+                .key("cleaner-emit-sh-btn")
+                .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::CloseFilterMenu);
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::EmitCleanAuditScript {
+                            format: ScriptFormat::Sh,
+                        },
+                    );
+                }),
+        ));
+        tools_entries.push(MenuEntry::item(
+            MenuItem::new(format!("{} (.ps1)", tr(lang, "cleaner.emit_script_btn")))
+                .key("cleaner-emit-ps1-btn")
+                .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::CloseFilterMenu);
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::EmitCleanAuditScript {
+                            format: ScriptFormat::Ps1,
+                        },
+                    );
+                }),
+        ));
+        tools_entries.push(MenuEntry::item(
+            MenuItem::new(tr(lang, "winapp2.import_btn"))
+                .key("cleaner-winapp2-toggle-btn")
+                .checked(state.winapp2_panel_open)
+                .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::CloseFilterMenu);
+                    let next = !s.gui().winapp2_panel_open;
+                    dispatch(s, tx, GuiAction::ToggleWinapp2Panel(next));
+                }),
+        ));
+        tools_entries.push(MenuEntry::item(
+            MenuItem::new(tr(lang, "cleaner.wipe_free_title"))
+                .key("cleaner-wipe-free-preview-btn")
+                .danger(true)
+                .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::CloseFilterMenu);
+                    dispatch(s, tx, GuiAction::RequestWipeFreeSpace { dry_run: true });
+                }),
+        ));
+    }
+
+    let tools_menu = tools_overflow_menu(
+        theme,
+        "cleaner-tools-menu",
+        "cleaner-tools-trigger",
+        tr(lang, "gui.filter.more_tools"),
+        tools_entries,
+        is_filter_menu_open(state, "cleaner-tools-menu"),
+        layer,
+        dispatch,
+    );
+
+    let mut active_chips_vec: Vec<ActiveFilterChip> = Vec::new();
+    if secondary_cat_active {
+        active_chips_vec.push(ActiveFilterChip {
+            key: "cleaner-chip-category".to_string(),
+            facet: tr(lang, "gui.cleaner.cat_all").to_string(),
+            value: tr(lang, state.cleaner_category_filter.i18n_key()).to_string(),
+            dot_color: None,
+            remove_action: GuiAction::SetCleanerCategoryFilter(CleanerCategoryFilter::All),
+        });
+    }
+    if risk_active {
+        let dot = match state.cleaner_risk_filter {
+            RiskFilter::All => None,
+            RiskFilter::Safe => Some(k.c.success.fg),
+            RiskFilter::Moderate => Some(k.c.warning.fg),
+            RiskFilter::Caution => Some(k.c.danger.fg),
+        };
+        active_chips_vec.push(ActiveFilterChip {
+            key: "cleaner-chip-risk".to_string(),
+            facet: tr(lang, "gui.filter.risk_level").to_string(),
+            value: tr(lang, state.cleaner_risk_filter.i18n_key()).to_string(),
+            dot_color: dot,
+            remove_action: GuiAction::SetCleanerRiskFilter(RiskFilter::All),
+        });
+    }
+    if admin_active {
+        active_chips_vec.push(ActiveFilterChip {
+            key: "cleaner-chip-admin".to_string(),
+            facet: tr(lang, "gui.filter.privileges").to_string(),
+            value: tr(lang, "gui.cleaner.admin_only").to_string(),
+            dot_color: None,
+            remove_action: GuiAction::ToggleCleanerAdminOnly,
+        });
+    }
+
+    let active_chips_el = active_filter_chips_bar(
+        theme,
+        "cleaner-active-chips",
+        active_chips_vec,
+        tr(lang, "gui.filter.reset_all"),
+        Some(GuiAction::ResetCleanerFilters),
+        dispatch,
+    );
+
+    let mut filter_toolbar =
+        FilterToolbar::new("cleaner-filter-toolbar", tr(lang, "gui.filter.title"));
     if effective_subview == CleanerSubView::CachesJunk {
-        tier2_inner = tier2_inner.child(hub_tabs_bar_with_badges(
+        filter_toolbar = filter_toolbar.leading(filter_segment_track(
             theme,
             "cleaner-cat-tabs",
-            &cat_tabs,
-            Some(plan_and_admin_tools),
-            reduced_motion,
+            tr(lang, "gui.cleaner.cat_all"),
+            primary_cat_opts,
             dispatch,
         ));
     }
-    tier2_inner = tier2_inner
-        .child(hub_tabs_bar_with_badges(
-            theme,
-            "cleaner-risk-tabs",
-            &risk_tabs,
-            Some(selection_controls),
-            reduced_motion,
-            dispatch,
-        ))
-        .child(deletion_mode_bar(
+    filter_toolbar = filter_toolbar
+        .leading(filter_popover_btn)
+        .trailing(cleaner_sort_ctrl)
+        .trailing(tools_menu)
+        .trailing(filter_count_label(
             theme,
             lang,
-            state.deletion_mode,
-            dispatch,
+            total_items,
+            all_cleaner_count.max(total_items),
         ))
-        .child(cleaner_sort_bar);
-
-    let tier2_bar = apply_card_surface(tier2_inner, theme, k.radius.md);
+        .active_chips(active_chips_el);
 
     let header_stack = col()
         .key("cleaner-summary")
@@ -583,14 +779,12 @@ pub fn render<S: GuiHost>(
         .min_w(0.0)
         .gap(8.0)
         .child(tier1_bar)
-        .child(tier2_bar);
+        .child(filter_toolbar.build(theme));
 
-    let running = state.visible_running_tasks();
-    let active_cleaner_task = running
+    let is_scanning = state
+        .visible_running_tasks()
         .iter()
-        .copied()
-        .find(|t| matches!(t.slot, TaskSlot::Mutation | TaskSlot::CleanerScan));
-    let is_scanning = active_cleaner_task.is_some_and(|t| t.slot == TaskSlot::CleanerScan);
+        .any(|t| t.slot == TaskSlot::CleanerScan);
 
     let all_cleaned_empty = state.clean_banner_visible
         && state.cleaner_items_len() == 0
@@ -655,7 +849,16 @@ pub fn render<S: GuiHost>(
             )
         }
     } else {
-        render_cleaner_items_card(state, theme, lang, total_items, dispatch)
+        render_cleaner_items_card(
+            state,
+            theme,
+            lang,
+            total_items,
+            all_visible_selected,
+            stats.section_selected_count > 0,
+            summary_text,
+            dispatch,
+        )
     };
 
     let is_danger_mode = matches!(
@@ -667,25 +870,9 @@ pub fn render<S: GuiHost>(
         "gui.cleaner.selected",
         &[&stats.section_selected_count.to_string()],
     );
-    let mode_pill_label = if is_danger_mode {
-        tr_args(
-            lang,
-            "gui.cleaner.irreversible",
-            &[localized_deletion_mode(lang, state.deletion_mode)],
-        )
-    } else {
-        localized_deletion_mode(lang, state.deletion_mode).to_string()
-    };
-    let mode_role = if is_danger_mode {
-        k.c.danger
-    } else if state.deletion_mode == DeletionMode::DryRun {
-        k.c.info
-    } else {
-        k.c.success
-    };
 
-    // Floating frosted-glass StickyActionDock pinned at bottom (override role to "region"
-    // so audit_runtime_layout keeps `toolbar_count == 1`).
+    // Floating frosted-glass StickyActionDock pinned at bottom (sole home of Deletion Mode,
+    // preserving `toolbar_count == 1`).
     let sticky_dock = StickyActionDock::new("cleaner-action-bar")
         .danger(is_danger_mode)
         .leading(neutral_badge(theme, selected_count_label))
@@ -704,12 +891,14 @@ pub fn render<S: GuiHost>(
             .reduced_motion(reduced_motion)
             .build(k),
         )
-        .center(status_pill(
+        .center(deletion_mode_pills_compact_keyed(
             theme,
-            mode_pill_label,
-            mode_role.fg,
-            mode_role.bg,
-            mode_role.border,
+            lang,
+            "deletion-mode-bar",
+            state.deletion_mode,
+            true,
+            state.ui_mode.is_power(),
+            dispatch,
         ))
         .trailing(
             Button::new(tr(lang, "gui.cleaner.clean_safe"))
@@ -751,38 +940,6 @@ pub fn render<S: GuiHost>(
         root_col = root_col.child(render_nist_guidance_banner(state, theme, dispatch));
     }
 
-    if let Some(task) = active_cleaner_task {
-        let mut prog_box = col()
-            .key("cleaner-live-progress-banner")
-            .w_full()
-            .min_w(0.0)
-            .px(12.0)
-            .py(10.0)
-            .gap(6.0)
-            .radius(k.radius.md)
-            .continuous_corners()
-            .fill(k.c.info.bg)
-            .border(1.0, k.c.info.border)
-            .child(
-                text(&task.label)
-                    .font(k.ty.small_medium)
-                    .color(k.c.info.fg)
-                    .wrap()
-                    .w_full(),
-            );
-        if !task.detail.is_empty() {
-            prog_box = prog_box.child(
-                text(&task.detail)
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .truncate()
-                    .w_full(),
-            );
-        }
-        prog_box = prog_box.child(Progress::new(task.progress_fraction).build(k));
-        root_col = root_col.child(prog_box);
-    }
-
     if let Some(banner) = render_post_clean_banner(state, theme, dispatch) {
         root_col = root_col.child(banner);
     }
@@ -817,12 +974,24 @@ pub fn render<S: GuiHost>(
         root_col = root_col.child(impact);
     }
 
-    root_col = root_col
-        .child(render_cleaner_undo_bar(state, theme, lang, dispatch))
-        .child(render_cleaner_v13_tools_bar(state, theme, lang, dispatch));
-
-    if state.winapp2_panel_open {
-        root_col = root_col.child(render_winapp2_import_panel(state, theme, lang, dispatch));
+    if let Some(undo_bar) = render_cleaner_undo_bar(state, theme, lang, dispatch) {
+        root_col = root_col.child(undo_bar);
+    }
+    if state.ui_mode.is_power() {
+        if let Some((_, _, script)) = state.emitted_script_preview.as_deref() {
+            let preview: String = script.lines().take(8).collect::<Vec<_>>().join("\n");
+            root_col = root_col.child(copyable_command_box_localized(
+                theme,
+                lang,
+                "cleaner-emitted-script-preview",
+                &preview,
+                tr(lang, "key.copy"),
+                dispatch,
+            ));
+        }
+        if state.winapp2_panel_open {
+            root_col = root_col.child(render_winapp2_import_panel(state, theme, lang, dispatch));
+        }
     }
     if let Some(exp) = &state.last_explanation {
         root_col = root_col.child(callout_banner(
@@ -848,14 +1017,48 @@ pub fn render<S: GuiHost>(
         .child(sticky_dock)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_cleaner_items_card<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
     total_items: usize,
+    all_visible_selected: bool,
+    has_selection: bool,
+    summary_text: String,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
+    let mut quick_helpers = vec![(
+        "cleaner-select-safe-btn".to_string(),
+        tr(lang, "gui.filter.select_safe_short").to_string(),
+        GuiAction::SelectSafeCleanerItems,
+    )];
+    if has_selection {
+        quick_helpers.push((
+            "cleaner-clear-sel-btn".to_string(),
+            tr(lang, "gui.filter.clear_short").to_string(),
+            GuiAction::ClearCleanerSelection,
+        ));
+    }
+    let selection_header = list_selection_header(
+        theme,
+        "cleaner-selection-bar",
+        all_visible_selected,
+        tr(
+            lang,
+            if all_visible_selected {
+                "gui.cleaner.deselect_all"
+            } else {
+                "gui.cleaner.select_all"
+            },
+        ),
+        "cleaner-select-all-btn",
+        GuiAction::ToggleSelectAllCleanerItems,
+        quick_helpers,
+        summary_text,
+        dispatch,
+    );
     let max_bytes = (0..total_items)
         .filter_map(|i| state.filtered_cleaner_item_at(i).map(|it| it.size_bytes))
         .max()
@@ -1122,7 +1325,13 @@ fn render_cleaner_items_card<S: GuiHost>(
         rows_col = rows_col.child(row_el);
     }
 
-    let card = apply_card_surface(rows_col, theme, k.radius.lg);
+    let card_inner = col()
+        .w_full()
+        .min_w(0.0)
+        .clip_rounded(k.radius.lg)
+        .child(selection_header)
+        .child(rows_col);
+    let card = apply_card_surface(card_inner, theme, k.radius.lg);
     if let Some(p) = pager {
         col().w_full().min_w(0.0).gap(8.0).child(card).child(p)
     } else {
@@ -2088,17 +2297,25 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
         meta_col,
     );
 
-    col()
+    let mut col_root = col()
         .key("privacy-hygiene-section")
         .w_full()
         .gap(12.0)
-        .child(os_traces_card)
-        .child(secret_card)
-        .child(perms_card)
-        .child(scrub_card)
-        .child(render_pup_scanner_card(state, theme, lang, dispatch))
-        .child(render_deep_hygiene_tools_card(state, theme, lang, dispatch))
-        .child(render_wipe_free_space_card(state, theme, lang, dispatch))
+        .child(os_traces_card);
+    if state.ui_mode.is_power() {
+        col_root = col_root.child(secret_card);
+    }
+    col_root = col_root.child(perms_card);
+    if state.ui_mode.is_power() {
+        col_root = col_root.child(scrub_card);
+    }
+    col_root = col_root.child(render_pup_scanner_card(state, theme, lang, dispatch));
+    if state.ui_mode.is_power() {
+        col_root = col_root
+            .child(render_deep_hygiene_tools_card(state, theme, lang, dispatch))
+            .child(render_wipe_free_space_card(state, theme, lang, dispatch));
+    }
+    col_root
 }
 
 fn render_cleaner_undo_bar<S: GuiHost>(
@@ -2106,7 +2323,10 @@ fn render_cleaner_undo_bar<S: GuiHost>(
     theme: &BroomieTheme,
     lang: Language,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
-) -> El {
+) -> Option<El> {
+    if state.recovery.audit_undo_sessions.is_empty() {
+        return None;
+    }
     let k = &theme.kit;
     let mut row_bar = row()
         .key("cleaner-undo-bar")
@@ -2121,133 +2341,33 @@ fn render_cleaner_undo_bar<S: GuiHost>(
                 .font(k.ty.small_medium)
                 .color(k.c.text_base),
         );
-    if state.recovery.audit_undo_sessions.is_empty() {
-        row_bar = row_bar.child(
-            text(tr(lang, "cleaner.undo_empty"))
-                .font(k.ty.small)
-                .color(k.c.text_muted),
+    for (i, sess) in state
+        .recovery
+        .audit_undo_sessions
+        .iter()
+        .take(4)
+        .enumerate()
+    {
+        let sid = sess.session_id.clone();
+        let lbl = format!(
+            "{} ({}, {})",
+            sess.session_id,
+            sess.matched_items.len(),
+            format_bytes(sess.total_bytes),
         );
-    } else {
-        for (i, sess) in state
-            .recovery
-            .audit_undo_sessions
-            .iter()
-            .take(4)
-            .enumerate()
-        {
-            let sid = sess.session_id.clone();
-            let lbl = format!(
-                "{} ({}, {})",
-                sess.session_id,
-                sess.matched_items.len(),
-                format_bytes(sess.total_bytes),
-            );
-            row_bar = row_bar.child(neutral_badge(theme, lbl)).child(
-                Button::new(tr(lang, "cleaner.undo_restore_btn"))
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Mini)
-                    .disabled(state.backend_read_only)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::RequestUndoAuditSession(sid.clone()));
-                    })
-                    .build(k)
-                    .key(format!("cleaner-undo-session-btn-{i}")),
-            );
-        }
+        row_bar = row_bar.child(neutral_badge(theme, lbl)).child(
+            Button::new(tr(lang, "cleaner.undo_restore_btn"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Mini)
+                .disabled(state.backend_read_only)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RequestUndoAuditSession(sid.clone()));
+                })
+                .build(k)
+                .key(format!("cleaner-undo-session-btn-{i}")),
+        );
     }
-    apply_card_surface(row_bar, theme, k.radius.md)
-}
-
-fn render_cleaner_v13_tools_bar<S: GuiHost>(
-    state: &GuiState,
-    theme: &BroomieTheme,
-    lang: Language,
-    dispatch: fn(&mut S, &mut Tx, GuiAction),
-) -> El {
-    let k = &theme.kit;
-    let mut body = col().w_full().gap(6.0).child(
-        row()
-            .w_full()
-            .min_w(0.0)
-            .gap(8.0)
-            .center_y()
-            .flex_wrap()
-            .child(
-                Button::new(format!("{} (.sh)", tr(lang, "cleaner.emit_script_btn")))
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(
-                            s,
-                            tx,
-                            GuiAction::EmitCleanAuditScript {
-                                format: ScriptFormat::Sh,
-                            },
-                        );
-                    })
-                    .build(k)
-                    .key("cleaner-emit-sh-btn"),
-            )
-            .child(
-                Button::new(format!("{} (.ps1)", tr(lang, "cleaner.emit_script_btn")))
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(
-                            s,
-                            tx,
-                            GuiAction::EmitCleanAuditScript {
-                                format: ScriptFormat::Ps1,
-                            },
-                        );
-                    })
-                    .build(k)
-                    .key("cleaner-emit-ps1-btn"),
-            )
-            .child(
-                Button::new(tr(lang, "winapp2.import_btn"))
-                    .variant(if state.winapp2_panel_open {
-                        ButtonVariant::Submit
-                    } else {
-                        ButtonVariant::Outline
-                    })
-                    .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        let next = !s.gui().winapp2_panel_open;
-                        dispatch(s, tx, GuiAction::ToggleWinapp2Panel(next));
-                    })
-                    .build(k)
-                    .key("cleaner-winapp2-toggle-btn"),
-            )
-            .child(
-                Button::new(tr(lang, "cleaner.wipe_free_title"))
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::RequestWipeFreeSpace { dry_run: true });
-                    })
-                    .build(k)
-                    .key("cleaner-wipe-free-preview-btn"),
-            )
-            .child(spacer())
-            .child(
-                text(tr(lang, "cleaner.whitelist_note"))
-                    .font(k.ty.small)
-                    .color(k.c.text_faint),
-            ),
-    );
-    if let Some((_, _, script)) = state.emitted_script_preview.as_deref() {
-        let preview: String = script.lines().take(8).collect::<Vec<_>>().join("\n");
-        body = body.child(copyable_command_box_localized(
-            theme,
-            lang,
-            "cleaner-emitted-script-preview",
-            &preview,
-            tr(lang, "key.copy"),
-            dispatch,
-        ));
-    }
-    apply_card_surface(body.padding(10.0), theme, k.radius.md)
+    Some(apply_card_surface(row_bar, theme, k.radius.md))
 }
 
 fn render_winapp2_import_panel<S: GuiHost>(
@@ -2788,6 +2908,7 @@ fn render_external_volume<S: GuiHost>(
     theme: &BroomieTheme,
     tier1_bar: El,
     reduced_motion: bool,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -2815,25 +2936,9 @@ fn render_external_volume<S: GuiHost>(
             dispatch(s, tx, GuiAction::ScanExternalVolume);
         })
         .build(k);
-    let select_all_ext_btn = Button::new(tr(
-        lang,
-        if all_ext_selected {
-            "gui.cleaner.deselect_all"
-        } else {
-            "gui.cleaner.select_all"
-        },
-    ))
-    .variant(ButtonVariant::Outline)
-    .control_size(ControlSize::Small)
-    .disabled(state.external_items.is_empty())
-    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-        dispatch(s, tx, GuiAction::ToggleSelectAllExternalItems);
-    })
-    .build(k)
-    .key("external-select-all-btn");
     let clean_ext_btn = Button::new(tr(lang, "gui.cleaner.run_clean"))
         .variant(ButtonVariant::Danger)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .disabled(state.selected_external_ids.is_empty())
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RequestCleanExternalVolume);
@@ -2841,23 +2946,75 @@ fn render_external_volume<S: GuiHost>(
         .build(k)
         .key("external-clean-btn");
 
-    let ext_sort_items: Vec<SortPillItem<'_>> = ExternalSortBy::ALL
+    let ext_sort_opts: Vec<SortMenuOption> = ExternalSortBy::ALL
         .iter()
-        .map(|&sort_by| SortPillItem {
-            label: tr(lang, sort_by.i18n_key()),
+        .map(|&sort_by| SortMenuOption {
             key: format!("external-sort-{}", sort_by.key_slug()),
+            label: tr(lang, sort_by.i18n_key()).to_string(),
             active: state.external_sort_by == sort_by,
             action: GuiAction::SetExternalSortBy(sort_by),
         })
         .collect();
-    let ext_sort_bar = sort_controls_bar(
-        theme,
+    let ext_dir_a11y = tr(
         lang,
+        if state.external_sort_desc {
+            "gui.filter.sort_direction_desc"
+        } else {
+            "gui.filter.sort_direction_asc"
+        },
+    );
+    let ext_sort_ctrl = sort_menu_control(
+        theme,
+        "external-sort-menu",
         "external-sort-bar",
-        &ext_sort_items,
-        state.external_sort_desc,
         "external-sort-dir-btn",
+        tr(lang, state.external_sort_by.i18n_key()),
+        state.external_sort_desc,
+        ext_dir_a11y,
+        ext_sort_opts,
+        is_filter_menu_open(state, "external-sort-menu"),
         GuiAction::ToggleExternalSortDir,
+        layer,
+        dispatch,
+    );
+
+    let ext_filter_toolbar =
+        FilterToolbar::new("external-filter-toolbar", tr(lang, "gui.filter.title"))
+            .trailing(ext_sort_ctrl)
+            .trailing(filter_count_label(
+                theme,
+                lang,
+                ext_total_count,
+                ext_total_count,
+            ))
+            .build(theme);
+
+    let ext_sel_summary = tr_fmt(
+        lang,
+        "gui.cleaner.selected_reclaimable_2",
+        &[
+            ("ext_sel_count", &ext_sel_count.to_string()),
+            ("ext_total_count", &ext_total_count.to_string()),
+            ("0", &format_bytes(ext_sel_bytes)),
+            ("1", &format_bytes(ext_total_bytes)),
+        ],
+    );
+    let ext_selection_header = list_selection_header(
+        theme,
+        "external-selection-bar",
+        all_ext_selected,
+        tr(
+            lang,
+            if all_ext_selected {
+                "gui.cleaner.deselect_all"
+            } else {
+                "gui.cleaner.select_all"
+            },
+        ),
+        "external-select-all-btn",
+        GuiAction::ToggleSelectAllExternalItems,
+        Vec::new(),
+        ext_sel_summary,
         dispatch,
     );
 
@@ -2865,39 +3022,7 @@ fn render_external_volume<S: GuiHost>(
     if let Some(banner) = render_post_clean_banner(state, theme, dispatch) {
         ext_list = ext_list.child(banner);
     }
-    ext_list = ext_list.child(
-        row()
-            .key("external-selection-bar")
-            .w_full()
-            .min_w(0.0)
-            .px(12.0)
-            .py(8.0)
-            .gap(8.0)
-            .center_y()
-            .flex_wrap()
-            .radius(k.radius.md)
-            .continuous_corners()
-            .fill(k.c.layer_02)
-            .border(1.0, k.c.border_weak)
-            .child(select_all_ext_btn)
-            .child(ext_sort_bar)
-            .child(spacer())
-            .child(
-                text(tr_fmt(
-                    lang,
-                    "gui.cleaner.selected_reclaimable_2",
-                    &[
-                        ("ext_sel_count", &ext_sel_count.to_string()),
-                        ("ext_total_count", &ext_total_count.to_string()),
-                        ("0", &format_bytes(ext_sel_bytes)),
-                        ("1", &format_bytes(ext_total_bytes)),
-                    ],
-                ))
-                .key("external-selection-summary")
-                .font(theme.ty_mono_num)
-                .color(k.c.text_base),
-            ),
-    );
+    ext_list = ext_list.child(ext_filter_toolbar);
     let sorted_ext = state.sorted_external_items();
     if sorted_ext.is_empty() {
         let pick_cta = Button::new(tr(lang, "external.pick_volume"))
@@ -2922,6 +3047,7 @@ fn render_external_volume<S: GuiHost>(
             Some(pick_cta),
         ));
     } else {
+        let mut ext_rows = col().w_full().min_w(0.0).padding(6.0).gap(3.0);
         let max_bytes = sorted_ext
             .iter()
             .map(|i| i.size_bytes)
@@ -3021,8 +3147,18 @@ fn render_external_volume<S: GuiHost>(
                         .child(render_size_heat_bar(theme, ratio)),
                 )
                 .build(theme);
-            ext_list = ext_list.child(row_el);
+            ext_rows = ext_rows.child(row_el);
         }
+        ext_list = ext_list.child(apply_card_surface(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .clip_rounded(k.radius.lg)
+                .child(ext_selection_header)
+                .child(ext_rows),
+            theme,
+            k.radius.lg,
+        ));
     }
 
     let ext_dock = StickyActionDock::new("external-action-dock")

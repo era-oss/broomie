@@ -9,11 +9,16 @@ use broomie_core::{
 };
 use broomie_i18n::{tr, tr_args, tr_fmt};
 use rune::{Cx, El, ScrollSpec, Tx, col, el, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Switch, TextInput, glyphs};
+use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Switch, glyphs};
 
+use crate::components::filter_bar::{
+    ActiveFilterChip, FilterSegmentOption, FilterToolbar, active_filter_chips_bar,
+    filter_count_label, filter_popover_chip_grid, filter_popover_footer, filter_popover_section,
+    filter_popover_trigger, filter_search_input, filter_segment_track, is_filter_menu_open,
+};
 use crate::components::inspector::{
-    HubTabItem, apply_card_surface, bento_card, callout_banner, hub_tabs_bar_with_badges, kv_row,
-    neutral_badge, section_card, status_pill, unified_empty_state,
+    HubTabItem, bento_card, callout_banner, hub_tabs_bar_with_badges, kv_row, neutral_badge,
+    section_card, status_pill, unified_empty_state,
 };
 use crate::state::{
     FolderPickTarget, GuiAction, GuiState, OptimizeSubView, format_bytes, format_dev_toolchain,
@@ -111,7 +116,7 @@ pub fn render<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     cx: &mut Cx<S>,
-    _layer: &mut Vec<El>,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -200,11 +205,13 @@ pub fn render<S: GuiHost>(
             ));
 
     let body = match state.optimize_subview {
-        OptimizeSubView::Rules => col()
-            .w_full()
-            .gap(12.0)
-            .child(render_probalance_card(state, theme, lang, dispatch))
-            .child(render_rules(state, theme, dispatch)),
+        OptimizeSubView::Rules => {
+            let mut rules_col = col().w_full().gap(12.0);
+            if state.ui_mode.is_power() {
+                rules_col = rules_col.child(render_probalance_card(state, theme, lang, dispatch));
+            }
+            rules_col.child(render_rules(state, theme, layer, dispatch))
+        }
         OptimizeSubView::Hygiene => render_hygiene(state, theme, dispatch),
         OptimizeSubView::Utilities => render_utilities(state, theme, dispatch),
     };
@@ -222,11 +229,16 @@ pub fn render<S: GuiHost>(
 fn render_rules<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
     let lang = state.active_lang();
     let recs = state.filtered_optimizations();
+    let total_recs = state
+        .optimizations
+        .as_ref()
+        .map_or(recs.len(), |rep| rep.recommendations.len());
 
     let (crit_count, warn_count, ready_count) = state
         .optimizations
@@ -249,113 +261,79 @@ fn render_rules<S: GuiHost>(
         })
         .unwrap_or((0, 0, 0));
 
-    // Combined filter bar: Search + Category + Severity + Actionable + Live Counts
-    let search_input = el().w(220.0).shrink().min_w(140.0).child(
-        TextInput::new(&state.widgets.search_edit)
-            .placeholder(tr(lang, "gui.opt.filter_rules_or_causes"))
-            .label(tr(lang, "gui.opt.search_optimization_rules"))
-            .leading_icon(&glyphs::SEARCH)
-            .clear_button()
-            .width(None)
-            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.search_edit)
-            .on_change(move |s: &mut S, tx: &mut Tx| {
-                let q = s.gui().widgets.search_edit.text.clone();
-                dispatch(s, tx, GuiAction::SetSearchQuery(q));
-            })
-            .build(k)
-            .key("opt-search-input"),
+    // Unified FilterToolbar: Search + Severity Track + Filter ▾ (Category + Actionable Only)
+    let search_input = filter_search_input(
+        theme,
+        "opt-search-input",
+        tr(lang, "gui.opt.filter_rules_or_causes"),
+        &state.widgets.search_edit,
+        |s: &mut S| &mut s.gui_mut().widgets.search_edit,
+        move |s: &mut S, tx: &mut Tx| {
+            let q = s.gui().widgets.search_edit.text.clone();
+            dispatch(s, tx, GuiAction::SetSearchQuery(q));
+        },
     );
 
-    let mut cat_group = row()
-        .key("opt-category-filters")
-        .min_w(0.0)
-        .gap(4.0)
-        .flex_wrap()
-        .center_y()
-        .child(
-            text(format!("{}:", tr(lang, "gui.opt.filter_category")))
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
-        )
-        .child(
-            Button::new(tr(lang, "upgrade.filter_all"))
-                .variant(if state.opt_category_filter.is_none() {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetOptCategoryFilter(None));
-                })
-                .build(k),
-        );
-    for cat in ALL_OPT_CATEGORIES {
-        let active = state.opt_category_filter == Some(cat);
-        cat_group = cat_group.child(
-            Button::new(format_optimization_category(cat))
-                .variant(if active {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetOptCategoryFilter(Some(cat)));
-                })
-                .build(k),
-        );
+    let mut sev_opts = vec![FilterSegmentOption {
+        key: "opt-sev-all".to_string(),
+        label: tr(lang, "upgrade.filter_all").to_string(),
+        count: None,
+        dot_color: None,
+        active: state.opt_severity_filter.is_none(),
+        action: GuiAction::SetOptSeverityFilter(None),
+    }];
+    for (idx, sev) in ALL_OPT_SEVERITIES.into_iter().enumerate() {
+        let dot = match sev {
+            OptimizationSeverity::Critical => Some(k.c.danger.fg),
+            OptimizationSeverity::Warning => Some(k.c.warning.fg),
+            OptimizationSeverity::Info => Some(k.c.info.fg),
+        };
+        sev_opts.push(FilterSegmentOption {
+            key: format!("opt-sev-{idx}"),
+            label: format_opt_severity(sev).to_string(),
+            count: None,
+            dot_color: dot,
+            active: state.opt_severity_filter == Some(sev),
+            action: GuiAction::SetOptSeverityFilter(Some(sev)),
+        });
+    }
+    let sev_track = filter_segment_track(
+        theme,
+        "opt-severity-filters",
+        tr(lang, "gui.opt.filter_severity"),
+        sev_opts,
+        dispatch,
+    );
+
+    let mut cat_opts = vec![FilterSegmentOption {
+        key: "opt-cat-all".to_string(),
+        label: tr(lang, "upgrade.filter_all").to_string(),
+        count: None,
+        dot_color: None,
+        active: state.opt_category_filter.is_none(),
+        action: GuiAction::SetOptCategoryFilter(None),
+    }];
+    for (idx, cat) in ALL_OPT_CATEGORIES.into_iter().enumerate() {
+        cat_opts.push(FilterSegmentOption {
+            key: format!("opt-cat-{idx}"),
+            label: format_optimization_category(cat).to_string(),
+            count: None,
+            dot_color: None,
+            active: state.opt_category_filter == Some(cat),
+            action: GuiAction::SetOptCategoryFilter(Some(cat)),
+        });
     }
 
-    let mut sev_group = row()
-        .key("opt-severity-filters")
-        .min_w(0.0)
-        .gap(4.0)
-        .flex_wrap()
-        .center_y()
-        .child(
-            text(format!("{}:", tr(lang, "gui.opt.filter_severity")))
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
-        )
-        .child(
-            Button::new(tr(lang, "upgrade.filter_all"))
-                .variant(if state.opt_severity_filter.is_none() {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetOptSeverityFilter(None));
-                })
-                .build(k),
-        );
-    for sev in ALL_OPT_SEVERITIES {
-        let active = state.opt_severity_filter == Some(sev);
-        sev_group = sev_group.child(
-            Button::new(format_opt_severity(sev))
-                .variant(if active {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetOptSeverityFilter(Some(sev)));
-                })
-                .build(k),
-        );
-    }
-
-    let top_row = row()
+    let opt_active_count = state.opt_filter_active_count();
+    let pop_body = col()
         .w_full()
         .min_w(0.0)
-        .gap(8.0)
-        .flex_wrap()
-        .center_y()
-        .child(search_input)
-        .child(sev_group)
+        .gap(12.0)
+        .child(filter_popover_section(
+            theme,
+            tr(lang, "gui.opt.filter_category"),
+            filter_popover_chip_grid(theme, "opt-category-filters", cat_opts, dispatch),
+        ))
         .child(
             Checkbox::new(state.opt_actionable_only)
                 .label(tr(lang, "gui.opt.filter_actionable"))
@@ -365,35 +343,83 @@ fn render_rules<S: GuiHost>(
                 .build(k)
                 .key("opt-actionable-only"),
         )
-        .child(spacer())
-        .child(status_pill(
+        .child(filter_popover_footer(
             theme,
-            broomie_i18n::tr_fmt(
-                lang,
-                "gui.opt.critical_warning_ready",
-                &[
-                    ("crit_count", &crit_count.to_string()),
-                    ("warn_count", &warn_count.to_string()),
-                    ("ready_count", &ready_count.to_string()),
-                ],
-            ),
-            k.c.info.fg,
-            k.c.info.bg,
-            k.c.info.border,
+            lang,
+            opt_active_count > 0,
+            GuiAction::ResetOptimizeFilters,
+            dispatch,
         ));
 
-    let combined_filter_bar = apply_card_surface(
-        col()
-            .key("opt-combined-filter-bar")
-            .w_full()
-            .min_w(0.0)
-            .padding(10.0)
-            .gap(8.0)
-            .child(top_row)
-            .child(cat_group),
+    let opt_filter_btn = filter_popover_trigger(
         theme,
-        k.radius.lg,
+        "opt-filter-popover",
+        "opt-filter-trigger",
+        tr(lang, "gui.filter.button"),
+        tr(lang, "gui.filter.title"),
+        opt_active_count,
+        is_filter_menu_open(state, "opt-filter-popover"),
+        pop_body,
+        layer,
+        dispatch,
     );
+
+    let mut opt_chips = Vec::new();
+    if let Some(cat) = state.opt_category_filter {
+        opt_chips.push(ActiveFilterChip {
+            key: "opt-chip-cat".to_string(),
+            facet: tr(lang, "gui.opt.filter_category").to_string(),
+            value: format_optimization_category(cat).to_string(),
+            dot_color: None,
+            remove_action: GuiAction::SetOptCategoryFilter(None),
+        });
+    }
+    if state.opt_actionable_only {
+        opt_chips.push(ActiveFilterChip {
+            key: "opt-chip-actionable".to_string(),
+            facet: tr(lang, "gui.filter.title").to_string(),
+            value: tr(lang, "gui.opt.filter_actionable").to_string(),
+            dot_color: None,
+            remove_action: GuiAction::ToggleOptActionableOnly,
+        });
+    }
+    let active_chips_el = active_filter_chips_bar(
+        theme,
+        "opt-active-chips",
+        opt_chips,
+        tr(lang, "gui.filter.reset_all"),
+        Some(GuiAction::ResetOptimizeFilters),
+        dispatch,
+    );
+
+    let combined_filter_bar =
+        FilterToolbar::new("opt-combined-filter-bar", tr(lang, "gui.filter.title"))
+            .leading(search_input)
+            .leading(sev_track)
+            .leading(opt_filter_btn)
+            .trailing(status_pill(
+                theme,
+                broomie_i18n::tr_fmt(
+                    lang,
+                    "gui.opt.critical_warning_ready",
+                    &[
+                        ("crit_count", &crit_count.to_string()),
+                        ("warn_count", &warn_count.to_string()),
+                        ("ready_count", &ready_count.to_string()),
+                    ],
+                ),
+                k.c.info.fg,
+                k.c.info.bg,
+                k.c.info.border,
+            ))
+            .trailing(filter_count_label(
+                theme,
+                lang,
+                recs.len(),
+                total_recs.max(recs.len()),
+            ))
+            .active_chips(active_chips_el)
+            .build(theme);
 
     let mut out = col()
         .w_full()
@@ -2043,9 +2069,17 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("opt-combined-filter-bar").is_some());
         assert!(rt.find("opt-search-input").is_some());
-        assert!(rt.find("opt-category-filters").is_some());
         assert!(rt.find("opt-severity-filters").is_some());
+        assert!(rt.find("opt-filter-trigger").is_some());
+        let (ftx, fty) = rt.find("opt-filter-trigger").expect("opt-filter-trigger");
+        rt.pointer_down(ftx, fty);
+        rt.pointer_up(ftx, fty);
+        rt.frame(0.0);
+        assert!(rt.find("opt-category-filters").is_some());
         assert!(rt.find("opt-actionable-only").is_some());
+        rt.pointer_down(ftx, fty);
+        rt.pointer_up(ftx, fty);
+        rt.frame(0.0);
 
         // Auto-Hygiene Profiles 3-column bento grid
         let mut hyg_state = base.clone();

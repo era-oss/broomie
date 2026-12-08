@@ -6,9 +6,9 @@ use broomie_core::monitor::SmartHealthGrade;
 use broomie_core::recovery::DdrescuePhase;
 use broomie_core::storage::{InstallTraceRecord, VaultEntryRecord};
 use broomie_core::{
-    CoreEvent, DeletionMode, DiagnosticEntry, DiagnosticLevel, DiagnosticOrigin,
-    OptimizationOutcome, QuitProcessTarget, ScanProfile, clean_item_from_remnant,
-    verify_cleanup_plan,
+    BreadcrumbKind, CoreCommand, CoreEvent, DeletionMode, DiagnosticEntry, DiagnosticLevel,
+    DiagnosticOrigin, OptimizationOutcome, QuitProcessTarget, ScanProfile, clean_item_from_remnant,
+    record_breadcrumb, verify_cleanup_plan,
 };
 use chrono::Utc;
 use zeroize::Zeroize;
@@ -20,8 +20,9 @@ use crate::i18n::{tr, tr_fmt, tr_pick};
 
 use super::state::{
     AppState, BasketRiskReviewState, BusyOp, ConfirmAction, ConfirmModal, RecoverySubView,
-    SshPermFixSummary, StatusLevel, TabId, ToolsSubView, UninstallLeftoverChoice, clamp_index,
-    compute_dedup_scan_totals, is_personal_remnant_path, push_bounded, sync_agent_tree_open_state,
+    RunningAppsBlockerModal, SshPermFixSummary, StatusLevel, TabId, ToolsSubView, TrashUndoBanner,
+    UninstallLeftoverChoice, clamp_index, compute_dedup_scan_totals, is_personal_remnant_path,
+    push_bounded, sync_agent_tree_open_state,
 };
 
 impl AppState {
@@ -34,16 +35,27 @@ impl AppState {
             CoreEvent::ScanProgress {
                 module_id,
                 scanned_files,
-                ..
+                found_bytes,
             } => {
-                let msg = Some(format!("{module_id} ({scanned_files})"));
-                if self.busy_ops.contains(&BusyOp::SmartCareScan) {
-                    self.start_busy(BusyOp::SmartCareScan, msg);
+                let op = if self.busy_ops.contains(&BusyOp::SmartCareScan) {
+                    BusyOp::SmartCareScan
                 } else if self.busy_ops.contains(&BusyOp::ExternalVolumeScan) {
-                    self.start_busy(BusyOp::ExternalVolumeScan, msg);
+                    BusyOp::ExternalVolumeScan
                 } else {
-                    self.start_busy(BusyOp::CleanerScan, msg);
-                }
+                    BusyOp::CleanerScan
+                };
+                let files_s = scanned_files.to_string();
+                let bytes_s = format_bytes(found_bytes);
+                let detail = tr_fmt(
+                    self.language,
+                    "tasks.scan_progress",
+                    &[
+                        ("module", &module_id),
+                        ("files", &files_s),
+                        ("bytes", &bytes_s),
+                    ],
+                );
+                self.update_active_task_progress(op, detail, None);
             }
             CoreEvent::ScanCompleted(mut summary) => {
                 self.finish_busy(BusyOp::CleanerScan);
@@ -127,28 +139,38 @@ impl AppState {
                 }
             }
             CoreEvent::CleanProgress {
-                completed, total, ..
+                completed,
+                total,
+                freed_bytes,
             } => {
-                let msg = tr_pick(
-                    self.language,
-                    &format!("Clean {completed}/{total}"),
-                    &format!("Đang dọn {completed}/{total}"),
-                )
-                .to_string();
-                if self.busy_ops.contains(&BusyOp::SmartCareApply) {
-                    self.start_busy(BusyOp::SmartCareApply, Some(msg));
+                let op = if self.busy_ops.contains(&BusyOp::SmartCareApply) {
+                    BusyOp::SmartCareApply
                 } else if self.busy_ops.contains(&BusyOp::HygieneProfile) {
-                    self.start_busy(BusyOp::HygieneProfile, Some(msg));
+                    BusyOp::HygieneProfile
                 } else {
-                    self.start_busy(BusyOp::Clean, Some(msg));
-                }
+                    BusyOp::Clean
+                };
+                let completed_s = completed.to_string();
+                let total_s = total.to_string();
+                let bytes_s = format_bytes(freed_bytes);
+                let detail = tr_fmt(
+                    self.language,
+                    "tasks.clean_progress",
+                    &[
+                        ("completed", &completed_s),
+                        ("total", &total_s),
+                        ("bytes", &bytes_s),
+                    ],
+                );
+                let frac = (total > 0).then(|| (completed as f32 / total as f32).clamp(0.0, 1.0));
+                self.update_active_task_progress(op, detail, frac);
             }
             CoreEvent::CleanCompleted(summary) => {
                 self.finish_busy(BusyOp::Clean);
                 self.finish_busy(BusyOp::Uninstall);
                 self.clear_pending_passwordless_fallback();
                 self.clear_pending_cached_elevation_fallback();
-                if matches!(summary.mode, DeletionMode::Permanent | DeletionMode::Shred)
+                if summary.has_permanent_deletions()
                     && summary.failed_count == 0
                     && summary.succeeded_count > 0
                 {
@@ -172,33 +194,20 @@ impl AppState {
                             if matches!(outcome.outcome.as_str(), "Trashed" | "Deleted") {
                                 trashed_or_deleted_paths.insert(outcome.path.clone());
                             }
-                        } else if outcome.outcome == "Failed" {
-                            let err_msg = outcome
-                                .error
-                                .clone()
-                                .unwrap_or_else(|| "Failed to clean item".to_string());
-                            self.push_diagnostic(
-                                DiagnosticEntry {
-                                    id: 0,
-                                    timestamp: Utc::now(),
-                                    level: DiagnosticLevel::Error,
-                                    source: outcome.item_id.clone(),
-                                    message: err_msg,
-                                    detail: Some(outcome.path.display().to_string()),
-                                    origin: DiagnosticOrigin::Live,
-                                },
-                                false,
-                            );
+                        } else {
+                            self.push_clean_outcome_diagnostic(outcome);
                         }
                     }
+                    let was_large_files_clean = std::mem::take(&mut self.pending_large_files_clean);
                     if summary.succeeded_count > 0 {
                         self.disk_rescan_needed = true;
                         self.large_files_scanned_root = None;
-                        if std::mem::take(&mut self.pending_basket_clean_refresh)
-                            || summary
-                                .outcomes
-                                .iter()
-                                .any(|o| o.item_id.starts_with("basket:"))
+                        if !was_large_files_clean
+                            && (std::mem::take(&mut self.pending_basket_clean_refresh)
+                                || summary
+                                    .outcomes
+                                    .iter()
+                                    .any(|o| o.item_id.starts_with("basket:")))
                         {
                             self.preserve_disk_breadcrumb_on_next_scan = true;
                             self.basket_refresh_needed = true;
@@ -244,8 +253,10 @@ impl AppState {
                         }
                     }
                     if !cleaned_paths.is_empty() {
-                        for path in &cleaned_paths {
-                            self.collector_basket.remove(path);
+                        if !was_large_files_clean {
+                            for path in &cleaned_paths {
+                                self.collector_basket.remove(path);
+                            }
                         }
                         self.app_remnants
                             .retain(|r| !cleaned_paths.contains(&r.path));
@@ -346,14 +357,31 @@ impl AppState {
                     }
                 }
                 let freed_str = format_bytes(summary.freed_bytes);
-                let moved_to_trash = summary.mode == DeletionMode::Trash
-                    && summary.freed_bytes > 0
-                    && summary.succeeded_count > 0;
+                let (trashed_count, trashed_bytes) = summary.trashed_totals();
+                let moved_to_trash =
+                    summary.mode == DeletionMode::Trash && trashed_bytes > 0 && trashed_count > 0;
                 if moved_to_trash {
                     self.post_clean_trash_pending_bytes = self
                         .post_clean_trash_pending_bytes
-                        .saturating_add(summary.freed_bytes);
+                        .saturating_add(trashed_bytes);
+                    self.active_undo_banner = Some(TrashUndoBanner {
+                        session_id: summary.session_id.clone(),
+                        item_ids: Vec::new(),
+                        count: trashed_count,
+                        freed_bytes: trashed_bytes,
+                        expires_at: std::time::Instant::now() + std::time::Duration::from_secs(5),
+                    });
+                    self.pending_quick_undo = false;
+                    self.pending_quick_undo_restore_ids = None;
+                    self.trash_reload_needed = true;
                 }
+                record_breadcrumb(
+                    BreadcrumbKind::Event,
+                    format!(
+                        "clean.completed ok={} fail={} skip={}",
+                        summary.succeeded_count, summary.failed_count, summary.skipped_count
+                    ),
+                );
                 let trash_note_en = if moved_to_trash {
                     " — moved to OS Trash; empty Trash ([E]) to reclaim disk space"
                 } else {
@@ -434,6 +462,7 @@ impl AppState {
                         message: msg.clone(),
                         detail: None,
                         origin: DiagnosticOrigin::Live,
+                        ..DiagnosticEntry::default()
                     },
                     true,
                 );
@@ -503,6 +532,7 @@ impl AppState {
                             message: err.clone(),
                             detail: None,
                             origin: DiagnosticOrigin::Live,
+                            ..DiagnosticEntry::default()
                         },
                         false,
                     );
@@ -697,6 +727,7 @@ impl AppState {
                             message: warn.clone(),
                             detail: None,
                             origin: DiagnosticOrigin::Live,
+                            ..DiagnosticEntry::default()
                         },
                         false,
                     );
@@ -776,6 +807,7 @@ impl AppState {
                                 message: res.detail.clone(),
                                 detail: Some(res.title.clone()),
                                 origin: DiagnosticOrigin::Live,
+                                ..DiagnosticEntry::default()
                             },
                             false,
                         );
@@ -831,23 +863,8 @@ impl AppState {
                             && !matches!(outcome.outcome.as_str(), "Skipped" | "Failed" | "DryRun")
                         {
                             cleaned_ids.insert(outcome.item_id.clone());
-                        } else if outcome.outcome == "Failed" {
-                            let err_msg = outcome
-                                .error
-                                .clone()
-                                .unwrap_or_else(|| "Failed to clean item".to_string());
-                            self.push_diagnostic(
-                                DiagnosticEntry {
-                                    id: 0,
-                                    timestamp: Utc::now(),
-                                    level: DiagnosticLevel::Error,
-                                    source: outcome.item_id.clone(),
-                                    message: err_msg,
-                                    detail: Some(outcome.path.display().to_string()),
-                                    origin: DiagnosticOrigin::Live,
-                                },
-                                false,
-                            );
+                        } else {
+                            self.push_clean_outcome_diagnostic(outcome);
                         }
                     }
 
@@ -931,33 +948,20 @@ impl AppState {
                             && !matches!(outcome.outcome.as_str(), "Skipped" | "Failed" | "DryRun")
                         {
                             cleaned_ids.push(outcome.item_id.clone());
-                        } else if outcome.outcome == "Failed" {
-                            let err_msg = outcome
-                                .error
-                                .clone()
-                                .unwrap_or_else(|| "Failed to clean item".to_string());
-                            self.push_diagnostic(
-                                DiagnosticEntry {
-                                    id: 0,
-                                    timestamp: Utc::now(),
-                                    level: DiagnosticLevel::Error,
-                                    source: outcome.item_id.clone(),
-                                    message: err_msg,
-                                    detail: Some(outcome.path.display().to_string()),
-                                    origin: DiagnosticOrigin::Live,
-                                },
-                                false,
-                            );
+                        } else {
+                            self.push_clean_outcome_diagnostic(outcome);
                         }
                     }
+                    let was_large_files_clean = std::mem::take(&mut self.pending_large_files_clean);
                     if summary.succeeded_count > 0 {
                         self.disk_rescan_needed = true;
                         self.large_files_scanned_root = None;
-                        if std::mem::take(&mut self.pending_basket_clean_refresh)
-                            || summary
-                                .outcomes
-                                .iter()
-                                .any(|o| o.item_id.starts_with("basket:"))
+                        if !was_large_files_clean
+                            && (std::mem::take(&mut self.pending_basket_clean_refresh)
+                                || summary
+                                    .outcomes
+                                    .iter()
+                                    .any(|o| o.item_id.starts_with("basket:")))
                         {
                             self.preserve_disk_breadcrumb_on_next_scan = true;
                             self.basket_refresh_needed = true;
@@ -1210,14 +1214,23 @@ impl AppState {
                     check.update_available = false;
                 }
                 self.last_update_apply = Some(res);
+                record_breadcrumb(BreadcrumbKind::Event, "update.applied");
             }
             CoreEvent::UpdateProgress(progress) => {
-                let msg = format!(
-                    "{} ({:.0}%)",
-                    tr(self.language, progress.stage.i18n_key()),
-                    progress.overall_fraction() * 100.0
-                );
-                self.set_banner_only(StatusLevel::Info, msg);
+                let frac = progress.overall_fraction().clamp(0.0, 1.0);
+                let stage_lbl = tr(self.language, progress.stage.i18n_key());
+                let detail = if let Some(total) = progress.total_bytes.filter(|t| *t > 0) {
+                    let done_s = format_bytes(progress.downloaded_bytes);
+                    let total_s = format_bytes(total);
+                    tr_fmt(
+                        self.language,
+                        "tasks.update_downloading",
+                        &[("done", &done_s), ("total", &total_s)],
+                    )
+                } else {
+                    tr_fmt(self.language, "tasks.update_stage", &[("stage", stage_lbl)])
+                };
+                self.update_active_task_progress(BusyOp::UpdateApply, detail, Some(frac));
             }
             CoreEvent::AppLeftoversReady {
                 app_identifier,
@@ -1391,6 +1404,35 @@ impl AppState {
                 self.recovery_undo_sessions = sessions;
                 self.recovery_trash_items = items;
                 self.recovery_trash_permission_notices = permission_notices;
+                let mut take_banner_for_quick_undo = false;
+                if let Some(banner) = &mut self.active_undo_banner
+                    && let Some(matched) = self
+                        .recovery_undo_sessions
+                        .iter()
+                        .find(|s| s.session_id == banner.session_id)
+                {
+                    let ids: Vec<String> =
+                        matched.matched_items.iter().map(|i| i.id.clone()).collect();
+                    if !ids.is_empty() {
+                        banner.item_ids = ids.clone();
+                        if std::mem::take(&mut self.pending_quick_undo) {
+                            let label = tr(self.language, "recovery.status.restored").to_string();
+                            self.start_busy(BusyOp::RecoveryExport, Some(label));
+                            self.pending_quick_undo_restore_ids = Some(ids);
+                            take_banner_for_quick_undo = true;
+                        }
+                    }
+                }
+                if take_banner_for_quick_undo {
+                    self.active_undo_banner = None;
+                } else if self.pending_quick_undo && !self.trash_reload_needed {
+                    self.pending_quick_undo = false;
+                    self.active_undo_banner = None;
+                    self.set_banner(
+                        StatusLevel::Warning,
+                        tr(self.language, "recovery.trash.empty"),
+                    );
+                }
                 self.mark_dirty_and_clamp_selections();
             }
             CoreEvent::TrashEmptied(summary) => {
@@ -1405,6 +1447,9 @@ impl AppState {
                     self.disk_rescan_needed = true;
                     self.large_files_scanned_root = None;
                     self.trash_reload_needed = true;
+                    self.active_undo_banner = None;
+                    self.pending_quick_undo = false;
+                    self.pending_quick_undo_restore_ids = None;
                     if summary.failed_count == 0 {
                         self.post_clean_trash_pending_bytes = 0;
                         self.recovery_trash_items.clear();
@@ -1527,13 +1572,24 @@ impl AppState {
                 progress,
             } => {
                 self.recovery_scan_session_id = Some(session_id);
-                let label = format!(
-                    "{} ({} / {})",
-                    tr(self.language, "recovery.status.scanning"),
-                    progress.candidates_found,
-                    progress.phase
+                let done_s = format_bytes(progress.bytes_scanned);
+                let total_s = format_bytes(progress.total_bytes);
+                let found_s = progress.candidates_found.to_string();
+                let detail = tr_fmt(
+                    self.language,
+                    "tasks.recovery_scan_progress",
+                    &[
+                        ("phase", &progress.phase),
+                        ("done", &done_s),
+                        ("total", &total_s),
+                        ("found", &found_s),
+                    ],
                 );
-                self.start_busy(BusyOp::RecoveryScan, Some(label));
+                let frac = (progress.total_bytes > 0).then(|| {
+                    (progress.bytes_scanned as f64 / progress.total_bytes as f64).clamp(0.0, 1.0)
+                        as f32
+                });
+                self.update_active_task_progress(BusyOp::RecoveryScan, detail, frac);
                 self.recovery_scan_progress = Some(progress);
             }
             CoreEvent::RecoveryCandidateFound {
@@ -1555,7 +1611,14 @@ impl AppState {
                     self.set_recovery_candidates(std::mem::take(&mut summary.candidates));
                 }
                 self.recovery_virtual_tree = virtual_tree;
+                self.recovery_virtual_tree_expanded = self
+                    .recovery_virtual_tree
+                    .iter()
+                    .filter(|n| n.is_dir)
+                    .map(|n| n.virtual_path.clone())
+                    .collect();
                 self.recovery_scan_summary = Some(*summary);
+                record_breadcrumb(BreadcrumbKind::Event, "recovery.scan_completed");
                 self.recovery_scan_progress = None;
                 self.recovery_selected_candidate_ids.clear();
                 if self.recovery_subview == RecoverySubView::Partitions {
@@ -1572,10 +1635,14 @@ impl AppState {
                 self.set_banner(StatusLevel::Success, msg);
             }
             CoreEvent::DiskImageProgress(progress) => {
-                self.start_busy(
-                    BusyOp::RecoveryImage,
-                    Some(tr(self.language, "recovery.status.imaging").to_string()),
-                );
+                let done_s = format_bytes(progress.bytes_done);
+                let total_s = format_bytes(progress.total_bytes);
+                let detail = format!("{done_s} / {total_s}");
+                let frac = (progress.total_bytes > 0).then(|| {
+                    (progress.bytes_done as f64 / progress.total_bytes as f64).clamp(0.0, 1.0)
+                        as f32
+                });
+                self.update_active_task_progress(BusyOp::RecoveryImage, detail, frac);
                 self.recovery_image_progress = Some(progress);
             }
             CoreEvent::DiskImageCompleted(summary) => {
@@ -1642,6 +1709,12 @@ impl AppState {
                 self.recovery_scan_source_path = Some(PathBuf::from(&session.source_path));
                 self.set_recovery_candidates(candidates);
                 self.recovery_virtual_tree = virtual_tree;
+                self.recovery_virtual_tree_expanded = self
+                    .recovery_virtual_tree
+                    .iter()
+                    .filter(|n| n.is_dir)
+                    .map(|n| n.virtual_path.clone())
+                    .collect();
                 self.recovery_selected_candidate_ids.clear();
                 self.recovery_candidate_selected = 0;
                 self.recovery_preview = None;
@@ -2063,8 +2136,23 @@ impl AppState {
                 self.mark_dirty_and_clamp_selections();
                 self.set_banner_only(StatusLevel::Info, msg);
             }
-            CoreEvent::GitReposOptimized(_) => {
+            CoreEvent::GitReposOptimized(summary) => {
                 self.finish_busy(BusyOp::GitHygiene);
+                let reclaimed = format_bytes(summary.total_reclaimed_bytes);
+                let msg = format!(
+                    "{}: {}/{} ({reclaimed})",
+                    tr(self.language, "git_hygiene.repo.summary_title"),
+                    summary.succeeded,
+                    summary.attempted,
+                );
+                let level = if summary.failed > 0 {
+                    StatusLevel::Warning
+                } else {
+                    StatusLevel::Success
+                };
+                self.last_git_optimize = Some(summary);
+                self.mark_dirty_and_clamp_selections();
+                self.set_banner(level, msg);
             }
             CoreEvent::DevInfraReady(inventory) => {
                 self.finish_busy(BusyOp::DevInfra);
@@ -2328,7 +2416,23 @@ impl AppState {
                 {
                     self.set_banner(StatusLevel::Warning, phase_lbl.clone());
                 }
-                self.start_busy(BusyOp::RecoveryDdrescue, Some(phase_lbl));
+                let pass_s = prog.pass.to_string();
+                let rescued_s = format_bytes(prog.bytes_rescued);
+                let total_s = format_bytes(prog.total_bytes);
+                let detail = tr_fmt(
+                    self.language,
+                    "tasks.ddrescue_progress",
+                    &[
+                        ("phase", &phase_lbl),
+                        ("pass", &pass_s),
+                        ("rescued", &rescued_s),
+                        ("total", &total_s),
+                    ],
+                );
+                let frac = (prog.total_bytes > 0).then(|| {
+                    (prog.bytes_rescued as f64 / prog.total_bytes as f64).clamp(0.0, 1.0) as f32
+                });
+                self.update_active_task_progress(BusyOp::RecoveryDdrescue, detail, frac);
                 self.ddrescue_progress = Some(prog);
             }
             CoreEvent::DdrescueCompleted(summary) => {
@@ -2606,6 +2710,7 @@ impl AppState {
                     Some(modal) if matches!(
                         &modal.action,
                         ConfirmAction::CleanCollectorBasket { items }
+                            | ConfirmAction::CleanLargeFiles { items }
                             if items.len() == reports.len()
                                 && items.iter().all(|i| reports.iter().any(|r| r.path == i.path))
                     )
@@ -2627,7 +2732,33 @@ impl AppState {
                     });
                 }
             }
-            CoreEvent::ActiveCleanBlockers(_) => {}
+            CoreEvent::ActiveCleanBlockers(report) => {
+                record_breadcrumb(
+                    BreadcrumbKind::Event,
+                    format!("clean.blockers groups={}", report.groups.len()),
+                );
+                if let Some((pending_items, mode)) = self.pending_blocker_clean.take() {
+                    if report.groups.is_empty() {
+                        let cmd = CoreCommand::CleanItems {
+                            items: pending_items,
+                            mode,
+                            allow_active: false,
+                        };
+                        self.pending_locksmith_command = Some(cmd.clone());
+                        self.locksmith_retry_command = Some(cmd);
+                        let label = tr(self.language, "status.cleaning").to_string();
+                        self.start_busy(BusyOp::Clean, Some(label));
+                    } else {
+                        self.finish_busy(BusyOp::Clean);
+                        self.running_apps_modal = Some(RunningAppsBlockerModal {
+                            report,
+                            pending_items,
+                            mode,
+                            selected_group: 0,
+                        });
+                    }
+                }
+            }
             CoreEvent::QuitBlockingProcessesCompleted(_rep) => {
                 if std::mem::take(&mut self.locksmith_retry_in_progress) {
                     if let Some(cmd) = self.pending_locksmith_command.take() {
@@ -2685,6 +2816,7 @@ impl AppState {
                         ("ratio", &ratio_pct),
                     ],
                 );
+                self.btrfs_compsize_report = Some(rep);
                 self.set_banner(StatusLevel::Info, msg);
             }
             CoreEvent::AgentUsageReady(report) => {
@@ -3144,6 +3276,48 @@ impl AppState {
             }
             CoreEvent::Winapp2ImportReady(report) => {
                 self.finish_busy(BusyOp::Winapp2Import);
+                let pending_path = self.pending_winapp2_import_path.take();
+                record_breadcrumb(
+                    BreadcrumbKind::Event,
+                    format!(
+                        "winapp2.import preview={} rules={}",
+                        pending_path.is_some(),
+                        report.imported_rules.len()
+                    ),
+                );
+                if let Some(path) = pending_path
+                    && !report.imported_rules.is_empty()
+                {
+                    let count = report.imported_rules.len().to_string();
+                    let sha = report.sha256.chars().take(12).collect::<String>();
+                    let preview =
+                        tr_fmt(self.language, "winapp2.preview_title", &[("count", &count)]);
+                    let mut lines = vec![preview];
+                    if !report.warnings.is_empty() {
+                        lines.push(tr_fmt(
+                            self.language,
+                            "winapp2.warnings_label",
+                            &[("count", &report.warnings.len().to_string())],
+                        ));
+                    }
+                    if !report.rejected_entries.is_empty() {
+                        lines.push(tr_fmt(
+                            self.language,
+                            "winapp2.linter_rejected_notice",
+                            &[("count", &report.rejected_entries.len().to_string())],
+                        ));
+                    }
+                    lines.push(tr_fmt(
+                        self.language,
+                        "winapp2.sha256_verified",
+                        &[("sha256", &sha)],
+                    ));
+                    self.confirm_modal = Some(ConfirmModal {
+                        title: tr(self.language, "tui.winapp2.confirm_apply_title").to_string(),
+                        message: lines.join("\n"),
+                        action: ConfirmAction::ApplyWinapp2Import { path },
+                    });
+                }
                 let msg = tr_fmt(
                     self.language,
                     "winapp2.installed_status",
@@ -3322,8 +3496,23 @@ impl AppState {
             }
             CoreEvent::MachineBundleVerified(diff) => {
                 self.finish_busy(BusyOp::BundleVerify);
+                let baseline_path = self
+                    .pending_verify_bundle_path
+                    .take()
+                    .unwrap_or_else(|| self.paths.data_dir.join("machine-bundle.json"));
+                let summary = tr_fmt(
+                    self.language,
+                    "upgrade.bundle_diff_summary",
+                    &[
+                        ("added", &diff.added.len().to_string()),
+                        ("removed", &diff.removed.len().to_string()),
+                        ("changed", &diff.changed.len().to_string()),
+                        ("unchanged", &diff.unchanged_count.to_string()),
+                    ],
+                );
+                self.last_bundle_verify = Some((baseline_path, (*diff).clone()));
                 self.machine_bundle_diff = Some(*diff);
-                self.set_banner(StatusLevel::Info, tr(self.language, "upgrade.bundle_diff"));
+                self.set_banner(StatusLevel::Info, summary);
             }
             CoreEvent::DatasetStatusReady(statuses) => {
                 self.finish_busy(BusyOp::DatasetStatus);
@@ -3694,6 +3883,9 @@ impl AppState {
                 self.sentinel_toggle_pending = false;
                 self.auto_start_toggle_pending = false;
                 self.recovery_pending_export = false;
+                self.pending_quick_undo = false;
+                self.pending_quick_undo_restore_ids = None;
+                self.pending_verify_bundle_path = None;
                 self.recovery_scan_progress = None;
                 self.recovery_image_progress = None;
                 self.handle_elevation_submit_error(&msg);
@@ -3747,5 +3939,55 @@ impl AppState {
             }
         }
         self.maybe_flush_pending_update_popup();
+    }
+
+    fn push_clean_outcome_diagnostic(&mut self, outcome: &broomie_core::CleanItemOutcome) {
+        if outcome.outcome == "Skipped" {
+            let reason = outcome.error.as_deref().unwrap_or("").trim();
+            let is_benign = reason.contains("Cloud-only dataless placeholder skipped")
+                || reason.contains("Target already removed");
+            self.push_diagnostic(
+                DiagnosticEntry {
+                    id: 0,
+                    timestamp: Utc::now(),
+                    level: if is_benign {
+                        DiagnosticLevel::Info
+                    } else {
+                        DiagnosticLevel::Warn
+                    },
+                    source: outcome.item_id.clone(),
+                    message: if reason.is_empty() {
+                        "Skipped item".to_string()
+                    } else {
+                        reason.to_string()
+                    },
+                    detail: Some(outcome.path.display().to_string()),
+                    origin: DiagnosticOrigin::Live,
+                    ..DiagnosticEntry::default()
+                },
+                false,
+            );
+        } else if outcome.outcome == "Failed" {
+            let err_msg = outcome
+                .error
+                .clone()
+                .unwrap_or_else(|| "Failed to clean item".to_string());
+            let (category, error_code) = broomie_core::classify_clean_outcome_error(&err_msg);
+            self.push_diagnostic(
+                DiagnosticEntry {
+                    id: 0,
+                    timestamp: Utc::now(),
+                    level: DiagnosticLevel::Error,
+                    source: outcome.item_id.clone(),
+                    message: err_msg,
+                    detail: Some(outcome.path.display().to_string()),
+                    origin: DiagnosticOrigin::Live,
+                    category,
+                    error_code: Some(error_code.to_string()),
+                    ..DiagnosticEntry::default()
+                },
+                false,
+            );
+        }
     }
 }

@@ -3,13 +3,50 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use broomie_core::platform::{OsKind, PlatformProfile, StandardPaths};
-use broomie_core::{CoreBackend, CoreCommand, CoreEvent};
+use broomie_core::{
+    CoreBackend, CoreCommand, CoreEvent, MacosSignatureInfo, MacosSigningKind,
+    inspect_current_app_signature,
+};
 use miette::IntoDiagnostic;
 use serde::{Deserialize, Serialize};
 
 use crate::cli::DoctorArgs;
+use crate::commands::permissions::signing_mode_label;
 use crate::commands::run_command;
 use crate::output::write_json;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorMacosCodeSigning {
+    pub signing_mode: String,
+    pub authority: Option<String>,
+    pub team_id: Option<String>,
+    pub cert_sha1: Option<String>,
+    pub identifier: Option<String>,
+    pub designated_requirement: Option<String>,
+    pub tcc_persists_across_updates: bool,
+}
+
+pub(crate) fn doctor_macos_signing_from_info(info: &MacosSignatureInfo) -> DoctorMacosCodeSigning {
+    let (authority, team_id, cert_sha1) = match &info.kind {
+        MacosSigningKind::AppleDeveloperId { authority, team_id } => {
+            (Some(authority.clone()), team_id.clone(), None)
+        }
+        MacosSigningKind::LocalCertificate {
+            authority,
+            cert_sha1,
+        } => (Some(authority.clone()), None, cert_sha1.clone()),
+        MacosSigningKind::AdHoc { .. } | MacosSigningKind::Unsigned => (None, None, None),
+    };
+    DoctorMacosCodeSigning {
+        signing_mode: signing_mode_label(&info.kind).to_string(),
+        authority,
+        team_id,
+        cert_sha1,
+        identifier: info.identifier.clone(),
+        designated_requirement: info.designated_requirement.clone(),
+        tcc_persists_across_updates: info.preserves_tcc_across_updates,
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoctorReport {
@@ -20,6 +57,8 @@ pub struct DoctorReport {
     pub user_rules_dir: PathBuf,
     pub telemetry_db: PathBuf,
     pub log_file: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_code_signing: Option<DoctorMacosCodeSigning>,
 }
 
 pub async fn run(
@@ -36,6 +75,12 @@ pub async fn run(
         })
         .unwrap_or_else(|| backend.profile());
 
+    let macos_code_signing = if matches!(platform.os, OsKind::MacOs { .. }) {
+        inspect_current_app_signature().map(|info| doctor_macos_signing_from_info(&info))
+    } else {
+        None
+    };
+
     let paths = backend.paths();
     let config_path = paths.broomie_config_path();
     let report = DoctorReport {
@@ -46,6 +91,7 @@ pub async fn run(
         telemetry_db: paths.broomie_telemetry_db(),
         log_file: paths.broomie_log_file(),
         paths,
+        macos_code_signing,
     };
 
     if args.json {
@@ -55,7 +101,7 @@ pub async fn run(
     write_human(out, &report)
 }
 
-fn write_human(out: &mut dyn Write, report: &DoctorReport) -> miette::Result<()> {
+pub(crate) fn write_human(out: &mut dyn Write, report: &DoctorReport) -> miette::Result<()> {
     let p = &report.platform;
     let os_desc = match &p.os {
         OsKind::Linux(distro) => format!("Linux ({distro:?})"),
@@ -140,6 +186,31 @@ fn write_human(out: &mut dyn Write, report: &DoctorReport) -> miette::Result<()>
     )
     .into_diagnostic()?;
     writeln!(out, "Temp Dir:         {}", report.paths.temp_dir.display()).into_diagnostic()?;
+
+    if let Some(ref sig) = report.macos_code_signing {
+        writeln!(out).into_diagnostic()?;
+        writeln!(out, "macOS Code Signing").into_diagnostic()?;
+        writeln!(out, "------------------").into_diagnostic()?;
+        writeln!(out, "Signing Mode:     {}", sig.signing_mode).into_diagnostic()?;
+        if let Some(ref auth) = sig.authority {
+            writeln!(out, "Authority:        {auth}").into_diagnostic()?;
+        }
+        if let Some(ref team) = sig.team_id {
+            writeln!(out, "Team ID:          {team}").into_diagnostic()?;
+        }
+        if let Some(ref sha1) = sig.cert_sha1 {
+            writeln!(out, "Cert SHA-1:       {sha1}").into_diagnostic()?;
+        }
+        if let Some(ref dr) = sig.designated_requirement {
+            writeln!(out, "Designated Req:   {dr}").into_diagnostic()?;
+        }
+        writeln!(
+            out,
+            "tcc_persists_across_updates: {}",
+            sig.tcc_persists_across_updates
+        )
+        .into_diagnostic()?;
+    }
 
     Ok(())
 }

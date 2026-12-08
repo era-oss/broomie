@@ -897,6 +897,7 @@ async fn self_update_progress_applied_and_confirm_states_have_zero_overflows_en_
                 restart_required: true,
                 relaunch_path: Some(PathBuf::from("/Applications/Broomie.app")),
                 pending_installer: None,
+                ..Default::default()
             });
             assert_clean_layout(
                 &format!("self-update-applied-{lang:?}-{}", viewport.0),
@@ -1977,6 +1978,7 @@ async fn self_update_force_update_modals_and_bg_banner_have_zero_overflows_en_vi
                 finished_at: None,
                 event_count: 1,
                 error: None,
+                dedup_key: None,
             });
             let bg_items = st.active_background_work_for_update();
 
@@ -2160,6 +2162,7 @@ async fn self_update_force_update_modals_and_bg_banner_have_zero_overflows_en_vi
                 finished_at: None,
                 event_count: 1,
                 error: None,
+                dedup_key: None,
             });
             let bg_items = st.active_background_work_for_update();
             st.confirm_modal = Some(if daemon_busy {
@@ -2631,6 +2634,954 @@ async fn settings_system_helper_tab_and_v12_views_audit_cleanly() {
             st,
             viewport,
             true,
+        );
+    }
+}
+
+fn rects_overlap(a: [f32; 4], b: [f32; 4], tol: f32) -> bool {
+    let ax2 = a[0] + a[2];
+    let ay2 = a[1] + a[3];
+    let bx2 = b[0] + b[2];
+    let by2 = b[1] + b[3];
+    a[0] + tol < bx2 && ax2 - tol > b[0] && a[1] + tol < by2 && ay2 - tol > b[1]
+}
+
+fn rect_contains(outer: [f32; 4], inner: [f32; 4], tol: f32) -> bool {
+    inner[0] >= outer[0] - tol
+        && inner[1] >= outer[1] - tol
+        && inner[0] + inner[2] <= outer[0] + outer[2] + tol
+        && inner[1] + inner[3] <= outer[1] + outer[3] + tol
+}
+
+fn is_descendant_of(els: &[rune::ElementInfo], mut idx: usize, ancestor_idx: usize) -> bool {
+    while let Some(p) = els[idx].parent {
+        if p == ancestor_idx {
+            return true;
+        }
+        idx = p;
+    }
+    false
+}
+
+#[test]
+fn space_lens_treemap_and_list_never_overlap_across_long_names_nested_tiles_and_viewports() {
+    use std::path::PathBuf;
+
+    use broomie_core::analyzer::{
+        DiskColorMode, DiskTreeNode, DiskTreeScanExtras, NodeProvenanceFlags, TreemapRect,
+    };
+    use broomie_core::{CoreEvent, Language, ThemeKind};
+    use broomie_gui::components::charts::interactive_treemap_v2;
+    use broomie_gui::preview::render_runtime_png_cpu;
+    use broomie_gui::state::SpaceLensViewMode;
+    use broomie_gui::theme::BroomieTheme;
+    use broomie_gui::{GuiAction, GuiHost};
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+
+    let mk_file = |parent: &str, name: &str, bytes: u64| DiskTreeNode {
+        name: name.to_string(),
+        path: PathBuf::from(format!("{parent}/{name}")),
+        size_bytes: bytes,
+        apparent_bytes: bytes,
+        file_count: 1,
+        dir_count: 0,
+        is_dir: false,
+        modified_at: Some(chrono::Utc::now()),
+        children: Vec::new(),
+    };
+    let mk_dir = |parent: &str, name: &str, children: Vec<DiskTreeNode>| -> DiskTreeNode {
+        let size_bytes = children.iter().map(|c| c.size_bytes).sum();
+        let apparent_bytes = children.iter().map(|c| c.apparent_bytes).sum();
+        let file_count = children.iter().map(|c| c.file_count).sum();
+        let dir_count = children.len() as u64;
+        DiskTreeNode {
+            name: name.to_string(),
+            path: PathBuf::from(format!("{parent}/{name}")),
+            size_bytes,
+            apparent_bytes,
+            file_count,
+            dir_count,
+            is_dir: true,
+            modified_at: Some(chrono::Utc::now()),
+            children,
+        }
+    };
+
+    let onedrive_name = "UBF8T346G9.OneDriveSyncClientSuite.EnterpriseCloudSyncStorageVolume";
+    let app_support_name = "Application Support";
+    let vi_name = "Thư mục lưu trữ tài liệu dự án tiếng Việt cực kỳ dài không bị đè chữ";
+    let xcode_name = "XcodeDerivedDataVeryLongDirectoryNameForNarrowTileCheck";
+    let strip_name = "SmallButWideStripFolderWithVeryLongDirectoryNameAndSuffix";
+
+    let root = PathBuf::from("/Users/tester/Library");
+    let root_str = "/Users/tester/Library";
+    let onedrive_dir = mk_dir(
+        root_str,
+        onedrive_name,
+        vec![
+            mk_file(
+                &format!("{root_str}/{onedrive_name}"),
+                "SyncEngineTelemetryArtifactsVeryLongChildName.db",
+                58 * GIB,
+            ),
+            mk_file(
+                &format!("{root_str}/{onedrive_name}"),
+                "CachedOfflineSharePointLibrariesLongChildBundle.zip",
+                42 * GIB,
+            ),
+            mk_file(
+                &format!("{root_str}/{onedrive_name}"),
+                "DiagnosticTraceArchiveBundleLogsWithExtraSuffix.tar.zst",
+                20 * GIB,
+            ),
+            mk_file(
+                &format!("{root_str}/{onedrive_name}"),
+                "MetadataDeltaJournalSnapshot.bin",
+                8 * GIB,
+            ),
+        ],
+    );
+    let app_support_dir = mk_dir(
+        root_str,
+        app_support_name,
+        vec![
+            mk_dir(
+                &format!("{root_str}/{app_support_name}"),
+                "Google Chrome Canary Default Profile Cache",
+                vec![mk_file(
+                    &format!(
+                        "{root_str}/{app_support_name}/Google Chrome Canary Default Profile Cache"
+                    ),
+                    "CodeCache.bin",
+                    34 * GIB,
+                )],
+            ),
+            mk_dir(
+                &format!("{root_str}/{app_support_name}"),
+                "JetBrains IntelliJ IDEA Ultimate Indexes",
+                vec![mk_file(
+                    &format!(
+                        "{root_str}/{app_support_name}/JetBrains IntelliJ IDEA Ultimate Indexes"
+                    ),
+                    "shared-index.pak",
+                    20 * GIB,
+                )],
+            ),
+            mk_file(
+                &format!("{root_str}/{app_support_name}"),
+                "DockerDesktopRawDiskImageStore.raw",
+                10 * GIB,
+            ),
+        ],
+    );
+    let vi_dir = mk_dir(
+        root_str,
+        vi_name,
+        vec![
+            mk_file(
+                &format!("{root_str}/{vi_name}"),
+                "Báo cáo tổng kết quý IV năm 2026 bản đầy đủ.pdf",
+                18 * GIB,
+            ),
+            mk_file(
+                &format!("{root_str}/{vi_name}"),
+                "Video hướng dẫn sử dụng chi tiết phiên bản mới.mkv",
+                11 * GIB,
+            ),
+        ],
+    );
+    let tree = mk_dir(
+        "/Users/tester",
+        "Library",
+        vec![
+            onedrive_dir,
+            app_support_dir,
+            vi_dir,
+            mk_dir(
+                root_str,
+                xcode_name,
+                vec![mk_file(
+                    &format!("{root_str}/{xcode_name}"),
+                    "build.ipa",
+                    6 * GIB,
+                )],
+            ),
+            mk_dir(
+                root_str,
+                strip_name,
+                vec![mk_file(
+                    &format!("{root_str}/{strip_name}"),
+                    "cache.blob",
+                    2200 * MIB,
+                )],
+            ),
+            mk_file(root_str, "MediumTileFolderWithoutOverflow.dmg", 950 * MIB),
+            mk_file(root_str, "NarrowTileAlphaLongDirectoryLabel", 420 * MIB),
+            mk_file(root_str, "TinyTileBeta", 180 * MIB),
+        ],
+    );
+
+    let mut extras = DiskTreeScanExtras::default();
+    extras.provenance_by_path.insert(
+        root.join(onedrive_name),
+        NodeProvenanceFlags::CLOUD_PLACEHOLDER,
+    );
+    extras
+        .provenance_by_path
+        .insert(root.join(vi_name), NodeProvenanceFlags::SPARSE_FILE);
+    extras.populate_precompacted_indices(&tree, 100);
+
+    let snap_dir = std::env::var_os("BROOMIE_SPACE_LENS_SNAP_DIR").map(PathBuf::from);
+
+    run_with_large_stack(move || async move {
+        let base = build_rich_mock_state().await;
+
+        for (case_tag, viewport, scale, dark, lang) in [
+            (
+                "spacelens-960-en",
+                (960.0_f32, 620.0_f32),
+                1.0_f32,
+                true,
+                Language::En,
+            ),
+            (
+                "spacelens-1280-dark-en",
+                (1280.0, 820.0),
+                1.0,
+                true,
+                Language::En,
+            ),
+            (
+                "spacelens-1280-light-vi",
+                (1280.0, 820.0),
+                1.0,
+                false,
+                Language::Vi,
+            ),
+            (
+                "spacelens-1728-macos-2x",
+                (1728.0, 1117.0),
+                2.0,
+                true,
+                Language::Vi,
+            ),
+        ] {
+            for mode in SpaceLensViewMode::ALL {
+                let mut st = base.clone();
+                apply_scene_preset(&mut st, "disk");
+                st.config.lang = lang;
+                st.settings_draft.lang = lang;
+                st.config.theme = if dark {
+                    ThemeKind::Adaptive
+                } else {
+                    ThemeKind::StudioLight
+                };
+                st.settings_draft.theme = st.config.theme;
+                st.disk_view_mode = mode;
+                st.apply_event(CoreEvent::DiskTreeReady(tree.clone()));
+                st.apply_event(CoreEvent::DiskTreeExtrasReady(extras.clone()));
+                // Stage OneDrive parent to also exercise the `✓` badge alongside nested previews + [Cloud-only].
+                st.collector_basket.add(root.join(onedrive_name), 0, true);
+                if mode == SpaceLensViewMode::MillerColumns {
+                    st.disk_selected_path = Some(root.join(onedrive_name));
+                }
+
+                let mut rt = Runtime::new(
+                    st,
+                    view_gui,
+                    viewport,
+                    Env {
+                        system_dark: dark,
+                        scale,
+                    },
+                );
+                rt.frame(0.0);
+                rt.settle_all();
+                rt.frame(0.05);
+
+                if let Some(ref dir) = snap_dir
+                    && mode == SpaceLensViewMode::Treemap
+                    && matches!(
+                        case_tag,
+                        "spacelens-1280-dark-en" | "spacelens-1280-light-vi"
+                    )
+                {
+                    let out = dir.join(format!("{case_tag}.png"));
+                    render_runtime_png_cpu(&mut rt, &out).expect("render space lens snap");
+                }
+
+                let report = audit_runtime_layout(&rt, viewport);
+                assert!(
+                    report.overflow_elements.is_empty(),
+                    "[{case_tag}/{mode:?}] horizontal overflow: {:#?}",
+                    report.overflow_elements
+                );
+                assert!(
+                    report.debug_leak_texts.is_empty(),
+                    "[{case_tag}/{mode:?}] debug leaks: {:#?}",
+                    report.debug_leak_texts
+                );
+
+                let els = rt.elements();
+                match mode {
+                    SpaceLensViewMode::Treemap => {
+                        let tile_indices: Vec<usize> = els
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, e)| {
+                                e.key
+                                    .as_deref()
+                                    .is_some_and(|k| k.starts_with("disk-treemap-tile-"))
+                                    .then_some(i)
+                            })
+                            .collect();
+                        assert!(
+                            !tile_indices.is_empty(),
+                            "[{case_tag}] expected treemap tiles"
+                        );
+
+                        for t_idx in tile_indices {
+                            let tile = &els[t_idx];
+                            assert!(
+                                tile.clips,
+                                "[{case_tag}] tile {:?} must clip overflowing content",
+                                tile.key
+                            );
+
+                            let sub_indices: Vec<usize> = els
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, e)| {
+                                    (is_descendant_of(&els, i, t_idx)
+                                        && e.key
+                                            .as_deref()
+                                            .is_some_and(|k| k.starts_with("disk-treemap-sub-")))
+                                    .then_some(i)
+                                })
+                                .collect();
+
+                            let header_text_indices: Vec<usize> = els
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, e)| {
+                                    (e.text.is_some()
+                                        && e.rect[2] > 0.0
+                                        && e.rect[3] > 0.0
+                                        && is_descendant_of(&els, i, t_idx)
+                                        && !sub_indices
+                                            .iter()
+                                            .any(|&s| is_descendant_of(&els, i, s)))
+                                    .then_some(i)
+                                })
+                                .collect();
+
+                            for &h_i in &header_text_indices {
+                                assert!(
+                                    rect_contains(tile.rect, els[h_i].rect, 0.75),
+                                    "[{case_tag}] tile {:?} header text {:?} ({:?}) spilled outside tile {:?}",
+                                    tile.key,
+                                    els[h_i].text,
+                                    els[h_i].rect,
+                                    tile.rect
+                                );
+                            }
+                            for (a_pos, &a_i) in header_text_indices.iter().enumerate() {
+                                for &b_i in &header_text_indices[a_pos + 1..] {
+                                    assert!(
+                                        !rects_overlap(els[a_i].rect, els[b_i].rect, 0.5),
+                                        "[{case_tag}] tile {:?} header texts collided: {:?} ({:?}) vs {:?} ({:?})",
+                                        tile.key,
+                                        els[a_i].text,
+                                        els[a_i].rect,
+                                        els[b_i].text,
+                                        els[b_i].rect
+                                    );
+                                }
+                            }
+
+                            for (s_pos, &s_i) in sub_indices.iter().enumerate() {
+                                let sub_el = &els[s_i];
+                                assert!(
+                                    sub_el.clips,
+                                    "[{case_tag}] sub_badge {:?} must clip",
+                                    sub_el.key
+                                );
+                                assert!(
+                                    rect_contains(tile.rect, sub_el.rect, 0.75),
+                                    "[{case_tag}] sub_badge {:?} ({:?}) spilled outside tile {:?}",
+                                    sub_el.key,
+                                    sub_el.rect,
+                                    tile.rect
+                                );
+                                for &h_i in &header_text_indices {
+                                    assert!(
+                                        sub_el.rect[1] >= els[h_i].rect[1] + els[h_i].rect[3] + 0.5,
+                                        "[{case_tag}] sub_badge {:?} ({:?}) overlapped parent header {:?} ({:?})",
+                                        sub_el.key,
+                                        sub_el.rect,
+                                        els[h_i].text,
+                                        els[h_i].rect
+                                    );
+                                }
+                                for &other_s in &sub_indices[s_pos + 1..] {
+                                    assert!(
+                                        !rects_overlap(sub_el.rect, els[other_s].rect, 0.5),
+                                        "[{case_tag}] nested sub_badges {:?} ({:?}) and {:?} ({:?}) overlapped",
+                                        sub_el.key,
+                                        sub_el.rect,
+                                        els[other_s].key,
+                                        els[other_s].rect
+                                    );
+                                }
+                                for (i, e) in els.iter().enumerate() {
+                                    if e.text.is_some()
+                                        && e.rect[2] > 0.0
+                                        && e.rect[3] > 0.0
+                                        && is_descendant_of(&els, i, s_i)
+                                    {
+                                        assert!(
+                                            rect_contains(sub_el.rect, e.rect, 0.75),
+                                            "[{case_tag}] sub text {:?} ({:?}) spilled outside {:?}",
+                                            e.text,
+                                            e.rect,
+                                            sub_el.rect
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        // Verify side list rows (`disk-tree-dir-{idx}`) have zero overlap between name, size, meta, and Stage button.
+                        for idx in 0..8 {
+                            let row_key = format!("disk-tree-dir-{idx}");
+                            let Some(row_el) =
+                                els.iter().find(|e| e.key.as_deref() == Some(&row_key))
+                            else {
+                                break;
+                            };
+                            let name_el = els
+                                .iter()
+                                .find(|e| {
+                                    e.key.as_deref() == Some(&format!("disk-tree-name-{idx}"))
+                                })
+                                .expect("disk-tree-name");
+                            let size_el = els
+                                .iter()
+                                .find(|e| {
+                                    e.key.as_deref() == Some(&format!("disk-tree-size-{idx}"))
+                                })
+                                .expect("disk-tree-size");
+                            let stat_el = els
+                                .iter()
+                                .find(|e| {
+                                    e.key.as_deref() == Some(&format!("disk-tree-stat-{idx}"))
+                                })
+                                .expect("disk-tree-stat");
+                            let meta_el = els.iter().find(|e| {
+                                e.key.as_deref() == Some(&format!("disk-tree-meta-{idx}"))
+                            });
+                            let stage_el = els
+                                .iter()
+                                .find(|e| {
+                                    e.key.as_deref() == Some(&format!("disk-stage-basket-{idx}"))
+                                })
+                                .expect("disk-stage-basket");
+
+                            assert!(
+                                rect_contains(row_el.rect, name_el.rect, 0.75)
+                                    && rect_contains(row_el.rect, size_el.rect, 0.75)
+                                    && rect_contains(row_el.rect, stat_el.rect, 0.75),
+                                "[{case_tag}] row {idx} content spilled outside row {:?}",
+                                row_el.rect
+                            );
+                            assert!(
+                                name_el.rect[0] + name_el.rect[2] <= size_el.rect[0] - 2.0,
+                                "[{case_tag}] row {idx} folder name {:?} overlapped size {:?}",
+                                name_el.rect,
+                                size_el.rect
+                            );
+                            assert!(
+                                !rects_overlap(name_el.rect, stat_el.rect, 0.5)
+                                    && !rects_overlap(size_el.rect, stat_el.rect, 0.5),
+                                "[{case_tag}] row {idx} stat {:?} collided with name {:?} or size {:?}",
+                                stat_el.rect,
+                                name_el.rect,
+                                size_el.rect
+                            );
+                            assert!(
+                                size_el.rect[0] + size_el.rect[2] <= stage_el.rect[0] - 2.0,
+                                "[{case_tag}] row {idx} size {:?} overlapped Stage button {:?}",
+                                size_el.rect,
+                                stage_el.rect
+                            );
+                            if let Some(meta_el) = meta_el {
+                                assert!(
+                                    rect_contains(row_el.rect, meta_el.rect, 0.75)
+                                        && meta_el.rect[0] + meta_el.rect[2]
+                                            <= stage_el.rect[0] - 2.0
+                                        && meta_el.rect[1]
+                                            >= name_el.rect[1] + name_el.rect[3] - 0.5,
+                                    "[{case_tag}] row {idx} meta {:?} collided with name {:?} or Stage {:?}",
+                                    meta_el.rect,
+                                    name_el.rect,
+                                    stage_el.rect
+                                );
+                            }
+                        }
+                    }
+                    SpaceLensViewMode::Sunburst => {
+                        for idx in 0..8 {
+                            let Some(name_el) = els.iter().find(|e| {
+                                e.key.as_deref() == Some(&format!("disk-sunburst-slice-name-{idx}"))
+                            }) else {
+                                break;
+                            };
+                            let size_el = els
+                                .iter()
+                                .find(|e| {
+                                    e.key.as_deref()
+                                        == Some(&format!("disk-sunburst-slice-size-{idx}"))
+                                })
+                                .expect("disk-sunburst-slice-size");
+                            assert!(
+                                name_el.rect[0] + name_el.rect[2] <= size_el.rect[0] - 2.0,
+                                "[{case_tag}] sunburst slice {idx} name {:?} overlapped size {:?}",
+                                name_el.rect,
+                                size_el.rect
+                            );
+                        }
+                    }
+                    SpaceLensViewMode::MillerColumns => {
+                        for ridx in 0..8 {
+                            let Some(row_el) = els.iter().find(|e| {
+                                e.key.as_deref() == Some(&format!("disk-miller-row-0-{ridx}"))
+                            }) else {
+                                break;
+                            };
+                            let name_el = els
+                                .iter()
+                                .find(|e| {
+                                    e.key.as_deref() == Some(&format!("disk-miller-name-0-{ridx}"))
+                                })
+                                .expect("disk-miller-name");
+                            let size_el = els
+                                .iter()
+                                .find(|e| {
+                                    e.key.as_deref() == Some(&format!("disk-miller-size-0-{ridx}"))
+                                })
+                                .expect("disk-miller-size");
+                            assert!(
+                                rect_contains(row_el.rect, name_el.rect, 0.75)
+                                    && rect_contains(row_el.rect, size_el.rect, 0.75),
+                                "[{case_tag}] miller row {ridx} spilled outside {:?}",
+                                row_el.rect
+                            );
+                            assert!(
+                                name_el.rect[0] + name_el.rect[2] <= size_el.rect[0] - 2.0,
+                                "[{case_tag}] miller row {ridx} name {:?} overlapped size {:?}",
+                                name_el.rect,
+                                size_el.rect
+                            );
+                        }
+                    }
+                    SpaceLensViewMode::FlatFiles => {
+                        for fidx in 0..8 {
+                            let Some(row_el) = els.iter().find(|e| {
+                                e.key.as_deref() == Some(&format!("disk-flat-row-{fidx}"))
+                            }) else {
+                                break;
+                            };
+                            let path_el = els
+                                .iter()
+                                .find(|e| {
+                                    e.key.as_deref() == Some(&format!("disk-flat-path-{fidx}"))
+                                })
+                                .expect("disk-flat-path");
+                            let size_el = els
+                                .iter()
+                                .find(|e| {
+                                    e.key.as_deref() == Some(&format!("disk-flat-size-{fidx}"))
+                                })
+                                .expect("disk-flat-size");
+                            assert!(
+                                rect_contains(row_el.rect, path_el.rect, 0.75)
+                                    && rect_contains(row_el.rect, size_el.rect, 0.75),
+                                "[{case_tag}] flat row {fidx} spilled outside {:?}",
+                                row_el.rect
+                            );
+                            assert!(
+                                path_el.rect[0] + path_el.rect[2] <= size_el.rect[0] - 2.0,
+                                "[{case_tag}] flat row {fidx} path {:?} overlapped size {:?}",
+                                path_el.rect,
+                                size_el.rect
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify HoverCard open on 60+ char no-space path folder never overflows.
+        let mut hover_st = base.clone();
+        apply_scene_preset(&mut hover_st, "disk");
+        hover_st.apply_event(CoreEvent::DiskTreeReady(tree.clone()));
+        hover_st.apply_event(CoreEvent::DiskTreeExtrasReady(extras.clone()));
+        hover_st.treemap_hovered_path = Some(root.join(onedrive_name));
+        let mut hover_rt = Runtime::new(
+            hover_st,
+            view_gui,
+            (1280.0, 820.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        hover_rt.frame(0.0);
+        hover_rt.settle_all();
+        hover_rt.frame(0.05);
+        let hover_rep = audit_runtime_layout(&hover_rt, (1280.0, 820.0));
+        assert!(
+            hover_rep.overflow_elements.is_empty(),
+            "HoverCard on long path overflowed: {:#?}",
+            hover_rep.overflow_elements
+        );
+    });
+
+    // Also verify `interactive_treemap_v2` across narrow, short-wide-strip, name-only, and tiny tiles.
+    #[derive(Clone)]
+    struct DummyHost {
+        gui: broomie_gui::GuiState,
+        theme: BroomieTheme,
+        rects: Vec<TreemapRect>,
+    }
+    impl GuiHost for DummyHost {
+        fn gui(&self) -> &broomie_gui::GuiState {
+            &self.gui
+        }
+        fn gui_mut(&mut self) -> &mut broomie_gui::GuiState {
+            &mut self.gui
+        }
+        fn dispatch_action(&mut self, _: &mut rune::Tx, _: GuiAction) {}
+    }
+
+    let host = DummyHost {
+        gui: broomie_gui::preview::build_standalone_preview_state("disk"),
+        theme: BroomieTheme::resolve(ThemeKind::Adaptive, true),
+        rects: vec![
+            TreemapRect {
+                name: "TwoLineNarrowLongFolderName_0123456789_ABCDEFGHIJ".to_string(),
+                path: PathBuf::from("/root/two_line_narrow"),
+                size_bytes: 88 * GIB,
+                is_dir: true,
+                x: 0.0,
+                y: 0.0,
+                w: 88.0,
+                h: 48.0,
+                ratio: 0.55,
+                depth: 1,
+            },
+            TreemapRect {
+                name: "WideShortStripLongFolderName_0123456789_ABCDEFGHIJ".to_string(),
+                path: PathBuf::from("/root/wide_strip"),
+                size_bytes: 42 * GIB,
+                is_dir: true,
+                x: 88.0,
+                y: 0.0,
+                w: 240.0,
+                h: 28.0,
+                ratio: 0.30,
+                depth: 1,
+            },
+            TreemapRect {
+                name: "NameOnlyNarrowFolderLabel".to_string(),
+                path: PathBuf::from("/root/name_only"),
+                size_bytes: 12 * GIB,
+                is_dir: true,
+                x: 88.0,
+                y: 28.0,
+                w: 58.0,
+                h: 24.0,
+                ratio: 0.10,
+                depth: 1,
+            },
+            TreemapRect {
+                name: "TinyHidden".to_string(),
+                path: PathBuf::from("/root/tiny"),
+                size_bytes: 2 * GIB,
+                is_dir: false,
+                x: 146.0,
+                y: 28.0,
+                w: 32.0,
+                h: 18.0,
+                ratio: 0.05,
+                depth: 1,
+            },
+        ],
+    };
+    fn v2_view(s: &DummyHost, _: &mut rune::Cx<DummyHost>) -> rune::El {
+        let mut layer = Vec::new();
+        let map = interactive_treemap_v2(
+            &s.theme,
+            Language::En,
+            &s.rects,
+            None,
+            None,
+            340.0,
+            80.0,
+            None,
+            DiskColorMode::ByType,
+            None,
+            &s.gui.collector_basket,
+            &s.gui.ephemeral,
+            &mut layer,
+            <DummyHost as GuiHost>::dispatch_action,
+        );
+        rune::col().w(340.0).h(80.0).child(map)
+    }
+    let mut v2_rt = Runtime::new(host, v2_view, (340.0, 80.0), Env::new(true, 1.0));
+    v2_rt.frame(0.0);
+    let v2_els = v2_rt.elements();
+    for t_idx in 0..4 {
+        let key = format!("disk-treemap-tile-{t_idx}");
+        let (ti, tile) = v2_els
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.key.as_deref() == Some(&key))
+            .expect("v2 tile");
+        assert!(tile.clips, "v2 tile {t_idx} must clip");
+        let texts: Vec<&rune::ElementInfo> = v2_els
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                (e.text.is_some()
+                    && e.rect[2] > 0.0
+                    && e.rect[3] > 0.0
+                    && is_descendant_of(&v2_els, i, ti))
+                .then_some(e)
+            })
+            .collect();
+        for t in &texts {
+            assert!(
+                rect_contains(tile.rect, t.rect, 0.75),
+                "v2 tile {t_idx} text {:?} ({:?}) spilled outside {:?}",
+                t.text,
+                t.rect,
+                tile.rect
+            );
+        }
+        for (a_pos, a) in texts.iter().enumerate() {
+            for b in &texts[a_pos + 1..] {
+                assert!(
+                    !rects_overlap(a.rect, b.rect, 0.5),
+                    "v2 tile {t_idx} texts collided: {:?} ({:?}) vs {:?} ({:?})",
+                    a.text,
+                    a.rect,
+                    b.text,
+                    b.rect
+                );
+            }
+        }
+        if t_idx == 3 {
+            assert!(texts.is_empty(), "tiny 32x18 tile should hide text");
+        }
+    }
+}
+
+#[tokio::test]
+async fn cleaner_filter_toolbar_chrome_reduction_and_single_slot_overlay_invariants() {
+    use broomie_core::{Language, ThemeKind};
+    use broomie_gui::state::GuiUiMode;
+
+    let base_state = build_rich_mock_state().await;
+
+    for lang in [Language::En, Language::Vi] {
+        let mut st = base_state.clone();
+        st.config.lang = lang;
+        st.config.theme = ThemeKind::Adaptive;
+        st.ui_mode = GuiUiMode::Power;
+        st.section = GuiSection::Cleaner;
+        st.rebuild_cleaner_cache();
+
+        let mut rt = Runtime::new(
+            st,
+            view_gui,
+            (1280.0, 820.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        rt.frame(0.05);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let report = audit_runtime_layout(&rt, (1280.0, 820.0));
+        assert_eq!(
+            report.toolbar_count, 1,
+            "[{lang:?}] expected toolbar_count == 1"
+        );
+        assert!(
+            report.overflow_elements.is_empty(),
+            "[{lang:?}] Cleaner 1280x820 overflow: {:#?}",
+            report.overflow_elements
+        );
+
+        let els = rt.elements();
+
+        // 1. Cleaner Tier 1 filter toolbar fits cleanly in a single compact row (<= 56px)
+        let primary_bar = els
+            .iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("cleaner-filter-toolbar-primary"))
+            .unwrap_or_else(|| panic!("[{lang:?}] missing cleaner-filter-toolbar-primary"));
+        assert!(
+            primary_bar.rect[3] <= 56.0,
+            "[{lang:?}] expected cleaner-filter-toolbar-primary height <= 56px, got {:.1}",
+            primary_bar.rect[3]
+        );
+
+        // 2. Exactly ONE deletion-mode-bar exists, anchored in the bottom StickyActionDock
+        let del_bars: Vec<_> = els
+            .iter()
+            .filter(|e| !e.exiting && e.key.as_deref() == Some("deletion-mode-bar"))
+            .collect();
+        assert_eq!(
+            del_bars.len(),
+            1,
+            "[{lang:?}] expected exactly 1 deletion-mode-bar, found {}",
+            del_bars.len()
+        );
+        let action_dock = els
+            .iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("cleaner-action-bar"))
+            .unwrap_or_else(|| panic!("[{lang:?}] missing cleaner-action-bar"));
+        assert!(
+            del_bars[0].rect[1] >= action_dock.rect[1] - 1.0
+                && del_bars[0].rect[1] > primary_bar.rect[1] + primary_bar.rect[3],
+            "[{lang:?}] deletion-mode-bar ({:?}) must live inside bottom cleaner-action-bar ({:?}), not top toolbar ({:?})",
+            del_bars[0].rect,
+            action_dock.rect,
+            primary_bar.rect
+        );
+
+        // 3. Tier 2 active filter chips bar is absent at default and appears when Risk/Admin active
+        assert!(
+            rt.find("cleaner-active-chips").is_none(),
+            "[{lang:?}] expected cleaner-active-chips hidden at default filter state"
+        );
+
+        // 4. Single-slot overlay invariant: open Filter popover, activate Risk filter, then open Sort menu
+        let (fx, fy) = rt
+            .find("cleaner-filter-trigger")
+            .expect("cleaner-filter-trigger");
+        rt.pointer_down(fx, fy);
+        rt.pointer_up(fx, fy);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.active_filter_menu.as_deref(),
+            Some("cleaner-filter-popover"),
+            "[{lang:?}] opening Filter trigger must open cleaner-filter-popover"
+        );
+        assert!(rt.find("cleaner-risk-tabs-tab-1").is_some());
+
+        let (rx, ry) = rt
+            .find("cleaner-risk-tabs-tab-1")
+            .expect("cleaner-risk-tabs-tab-1");
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(
+            rt.find("cleaner-active-chips").is_some(),
+            "[{lang:?}] Tier 2 cleaner-active-chips must appear once Risk filter is active"
+        );
+        assert!(rt.find("cleaner-chip-risk").is_some());
+
+        // Outside pointer press on open Filter popover hits its modal scrim -> auto-closes cleanly
+        let (sx, sy) = rt
+            .find("cleaner-sort-bar-trigger")
+            .expect("cleaner-sort-bar-trigger");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.active_filter_menu, None,
+            "[{lang:?}] clicking outside open Filter popover must dismiss it"
+        );
+        assert!(rt.find("cleaner-risk-tabs-tab-1").is_none());
+
+        // Single-slot invariant via direct dispatch: opening Sort menu while Filter popover is open closes Filter popover
+        rt.update(|s, tx| {
+            use broomie_gui::GuiHost;
+            use broomie_gui::state::GuiAction;
+            GuiHost::dispatch_action(
+                s,
+                tx,
+                GuiAction::ToggleFilterMenu("cleaner-filter-popover".to_string()),
+            );
+        });
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.active_filter_menu.as_deref(),
+            Some("cleaner-filter-popover")
+        );
+        assert!(rt.find("cleaner-risk-tabs-tab-1").is_some());
+
+        rt.update(|s, tx| {
+            use broomie_gui::GuiHost;
+            use broomie_gui::state::GuiAction;
+            GuiHost::dispatch_action(
+                s,
+                tx,
+                GuiAction::ToggleFilterMenu("cleaner-sort-menu".to_string()),
+            );
+        });
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.active_filter_menu.as_deref(),
+            Some("cleaner-sort-menu"),
+            "[{lang:?}] opening Sort menu must atomically replace cleaner-filter-popover"
+        );
+        assert!(
+            rt.find("cleaner-risk-tabs-tab-1").is_none(),
+            "[{lang:?}] Filter popover must auto-close when Sort menu opens"
+        );
+        assert!(
+            rt.find("cleaner-sort-name").is_some(),
+            "[{lang:?}] Sort menu items must be open"
+        );
+
+        // Close Sort menu cleanly, then Reset via Tier 2 Reset chip -> hides cleaner-active-chips again
+        rt.update(|s, tx| {
+            use broomie_gui::GuiHost;
+            use broomie_gui::state::GuiAction;
+            GuiHost::dispatch_action(s, tx, GuiAction::CloseFilterMenu);
+        });
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let (res_x, res_y) = rt
+            .find("cleaner-active-chips-reset")
+            .expect("cleaner-active-chips-reset");
+        rt.pointer_down(res_x, res_y);
+        rt.pointer_up(res_x, res_y);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(
+            rt.find("cleaner-active-chips").is_none(),
+            "[{lang:?}] Reset All must restore default filter state and collapse Tier 2 bar"
         );
     }
 }

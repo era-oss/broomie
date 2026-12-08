@@ -6,6 +6,7 @@ use crate::app::{
     LogsJobsOverlayTab, MonitorSubView, OrphanConfidenceFilter, OrphanSortBy, RadarSubView,
     RecoverySubView, TabId, ToolsSubView,
 };
+use broomie_core::UiMode;
 
 /// Semantic actions driving the Elm/TEA update loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +89,7 @@ pub enum Action {
     SelectAgentsSubView(AgentsSubView),
     SelectToolsSubView(ToolsSubView),
     ToggleLogsJobsOverlay,
+    OpenJobsOverlay,
     SwitchLogsJobsOverlayTab,
     SelectLogsJobsOverlayTab(LogsJobsOverlayTab),
     NextInnerSubView,
@@ -309,6 +311,29 @@ pub enum Action {
     PromptRemoteUpgrade,
     ApplyRemoteUpgrade { dry_run: bool },
     PromptRemoteDiskSsh,
+    // Feature-parity sync Waves 1, 2, 3
+    ToggleUiMode,
+    SetUiMode(UiMode),
+    ToggleLargeIncludeCloud,
+    CycleLargeCategoryFilter,
+    CycleLargeSort,
+    StabilizeMacosSigning,
+    BlockerQuitAndClean,
+    BlockerSkipRunning,
+    BlockerForceClean,
+    QuickUndoLastTrash,
+    CycleMountedVolume,
+    ToggleDiskReadonlyMounts,
+    OpenPermissionsFromDisk,
+    RunCustomDiskHook,
+    InspectBtrfsCompsize,
+    ExportDiskSnapshotNcdu2,
+    SelectAllMediaNonKeep,
+    OptimizeGitRepos,
+    CompactWslVhdx,
+    ApplyFilenameSanitize,
+    AuditSecretHygieneAdvanced,
+    PromptVerifyMachineBundle,
     MouseClick(u16, u16),
     MouseScroll(i16),
     InputEvent(KeyEvent),
@@ -402,6 +427,17 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         };
     }
 
+    // Running-apps pre-clean blocker modal active
+    if state.running_apps_modal.is_some() {
+        return match key.code {
+            KeyCode::Char('q') | KeyCode::Enter => Action::BlockerQuitAndClean,
+            KeyCode::Char('s') => Action::BlockerSkipRunning,
+            KeyCode::Char('f') => Action::BlockerForceClean,
+            KeyCode::Esc => Action::Cancel,
+            _ => Action::Noop,
+        };
+    }
+
     // Confirm modal active
     if state.confirm_modal.is_some() {
         if state.uninstall_review.is_some() {
@@ -454,6 +490,7 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
             && matches!(
                 modal.action,
                 crate::app::ConfirmAction::CleanCollectorBasket { .. }
+                    | crate::app::ConfirmAction::CleanLargeFiles { .. }
             )
             && key.code == KeyCode::Char(' ')
         {
@@ -486,6 +523,20 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         && matches!(key.code, KeyCode::Char('l') | KeyCode::Char('L'))
     {
         return Action::CycleLanguage;
+    }
+
+    if key.code == KeyCode::F(8)
+        || (key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('m') | KeyCode::Char('M')))
+    {
+        return Action::ToggleUiMode;
+    }
+
+    if (key.code == KeyCode::Char('z') && key.modifiers.contains(KeyModifiers::CONTROL))
+        || (key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('u') | KeyCode::Char('U')))
+    {
+        return Action::QuickUndoLastTrash;
     }
 
     if state.show_logs_jobs_overlay {
@@ -587,7 +638,11 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('R') if state.active_tab != TabId::Agents => {
             Action::SelectTab(TabId::Recovery)
         }
-        KeyCode::Char('L') | KeyCode::F(9) => Action::ToggleLogsJobsOverlay,
+        KeyCode::Char('L') => Action::ToggleLogsJobsOverlay,
+        KeyCode::F(9) if !state.active_tasks.is_empty() || state.has_running_daemon_jobs() => {
+            Action::OpenJobsOverlay
+        }
+        KeyCode::F(9) => Action::ToggleLogsJobsOverlay,
 
         KeyCode::Up | KeyCode::Char('k') => Action::MoveUp,
         KeyCode::Down | KeyCode::Char('j') => Action::MoveDown,
@@ -619,12 +674,7 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('a') => {
             if is_tools && state.tools_subview == ToolsSubView::Optimize {
                 Action::EnterItem
-            } else if is_disk
-                && matches!(
-                    state.disk_subview,
-                    DiskSubView::Tree | DiskSubView::LargeOld
-                )
-            {
+            } else if is_disk && state.disk_subview == DiskSubView::Tree {
                 Action::BasketAddFocused
             } else if is_disk
                 && state.disk_subview == DiskSubView::Duplicates
@@ -913,6 +963,74 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('o') if is_disk => Action::PromptDiskRoot,
         KeyCode::Char('A') if is_disk && state.disk_subview == DiskSubView::LargeOld => {
             Action::CycleLargeAgeFilter
+        }
+        KeyCode::Char('C') if is_disk && state.disk_subview == DiskSubView::LargeOld => {
+            Action::ToggleLargeIncludeCloud
+        }
+        KeyCode::Char('f') if is_disk && state.disk_subview == DiskSubView::LargeOld => {
+            Action::CycleLargeCategoryFilter
+        }
+        KeyCode::Char('O') if is_disk && state.disk_subview == DiskSubView::LargeOld => {
+            Action::CycleLargeSort
+        }
+        KeyCode::Char('K') if is_disk && state.disk_subview == DiskSubView::Tree => {
+            Action::CycleMountedVolume
+        }
+        KeyCode::Char('Y') if is_disk && state.disk_subview == DiskSubView::Tree => {
+            Action::ToggleDiskReadonlyMounts
+        }
+        KeyCode::Char('G') if is_disk => Action::OpenPermissionsFromDisk,
+        KeyCode::Char('H') if is_disk && state.disk_subview == DiskSubView::Tree => {
+            Action::RunCustomDiskHook
+        }
+        KeyCode::Char('Z')
+            if is_disk
+                && matches!(
+                    state.disk_subview,
+                    DiskSubView::Tree | DiskSubView::Insights
+                ) =>
+        {
+            Action::InspectBtrfsCompsize
+        }
+        KeyCode::Char('J') if is_disk && state.disk_subview == DiskSubView::Insights => {
+            Action::ExportDiskSnapshotNcdu2
+        }
+        KeyCode::Char('K')
+            if is_disk
+                && state.disk_subview == DiskSubView::Duplicates
+                && state.media_dupe_mode =>
+        {
+            Action::SelectAllMediaNonKeep
+        }
+        KeyCode::Char('g')
+            if state.active_tab == TabId::DevCaches
+                && state.dev_subview == DevSubView::GitHygiene =>
+        {
+            Action::OptimizeGitRepos
+        }
+        KeyCode::Char('K')
+            if state.active_tab == TabId::DevCaches
+                && state.dev_subview == DevSubView::DevInfra =>
+        {
+            Action::CompactWslVhdx
+        }
+        KeyCode::Char('b') if is_tools && state.tools_subview == ToolsSubView::Permissions => {
+            Action::StabilizeMacosSigning
+        }
+        KeyCode::Char('V') if is_tools && state.tools_subview == ToolsSubView::Secrets => {
+            Action::AuditSecretHygieneAdvanced
+        }
+        KeyCode::Char('V') if is_tools && state.tools_subview == ToolsSubView::Upgrades => {
+            Action::PromptVerifyMachineBundle
+        }
+        KeyCode::Char('F') if is_tools && state.tools_subview == ToolsSubView::Privacy => {
+            Action::ScanFilenameSanitize
+        }
+        KeyCode::Char('A') if is_tools && state.tools_subview == ToolsSubView::Privacy => {
+            Action::ApplyFilenameSanitize
+        }
+        KeyCode::Char('V') if is_tools && state.tools_subview == ToolsSubView::Privacy => {
+            Action::ScanCorruptedVideosAndElf
         }
         KeyCode::Char('g') if is_disk && state.disk_subview == DiskSubView::Duplicates => {
             Action::CycleMediaHammingDistance
@@ -1253,6 +1371,7 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         }
         KeyCode::Char('u') if in_update => Action::ApplyUpdate,
         KeyCode::Char('F') if in_update => Action::ForceUpdate,
+        KeyCode::Char('x') if in_update => Action::SkipUpdateVersion,
 
         // Recovery-specific keys
         KeyCode::Char('u')

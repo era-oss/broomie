@@ -12,10 +12,8 @@ use std::time::{Duration, Instant};
 use broomie_platform::{OsKind, PlatformProfile, StandardPaths};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
-use tokio_util::sync::CancellationToken;
 
 use crate::error::BroomieError;
-use crate::safety::run_bounded_cli_command;
 
 /// Default GitHub repository slug used for Broomie release update checks.
 pub const DEFAULT_UPDATE_REPO: &str = "era-oss/broomie";
@@ -28,7 +26,8 @@ pub const BROOMIE_NO_UPDATE_CHECK_ENV: &str = "BROOMIE_NO_UPDATE_CHECK";
 
 const UPDATE_CHECK_CACHE_FILENAME: &str = "update_check_cache.json";
 const MAX_NOTES_EXCERPT_CHARS: usize = 4096;
-const GITHUB_API_TIMEOUT: Duration = Duration::from_secs(12);
+const GITHUB_API_TIMEOUT: Duration = Duration::from_secs(20);
+const GITHUB_API_MAX_BYTES: usize = 4 * 1024 * 1024;
 const UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_UPDATE_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
 const ALLOWED_UPDATE_HOSTS: &[&str] = &[
@@ -171,13 +170,16 @@ pub struct UpdateCheckResult {
     /// `.AppImage`, or `.msi` for packaged auto-updates).
     #[serde(default)]
     pub assets: Vec<ReleaseAsset>,
+    /// HTTP `ETag` returned by GitHub Releases API for conditional `If-None-Match` caching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
 }
 
 /// Alias for [`UpdateCheckResult`].
 pub type UpdateCheckInfo = UpdateCheckResult;
 
 /// Result returned after verifying, extracting, and atomically installing a self-update.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct UpdateApplyResult {
     pub previous_version: String,
     pub new_version: String,
@@ -196,6 +198,12 @@ pub struct UpdateApplyResult {
     /// Verified installer (e.g. Windows `.msi`) that must run after the current process exits.
     #[serde(default)]
     pub pending_installer: Option<PathBuf>,
+    /// macOS code-signing outcome recorded during bundle or standalone binary swap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_signing_outcome: Option<crate::macos_signing::UpdateSigningOutcome>,
+    /// User-facing guidance when a one-time macOS TCC permission re-confirmation is needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcc_regrant_hint: Option<String>,
 }
 
 /// Strips a single leading `v` or `V` prefix and outer whitespace from a version string.
@@ -426,8 +434,29 @@ fn is_manifest_checksum_name(name_lower: &str) -> bool {
     )
 }
 
+fn strip_release_install_boilerplate(raw: &str) -> &str {
+    let mut offset = 0usize;
+    let mut last_non_empty: Option<(usize, &str)> = None;
+    for segment in raw.split_inclusive('\n') {
+        let line_start = offset;
+        offset += segment.len();
+        let trimmed = segment.trim_end_matches(['\r', '\n']).trim();
+        if trimmed.starts_with("## Desktop GUI Installation") {
+            let cut = match last_non_empty {
+                Some((hr_start, "---" | "***" | "___")) => hr_start,
+                _ => line_start,
+            };
+            return raw[..cut].trim();
+        }
+        if !trimmed.is_empty() {
+            last_non_empty = Some((line_start, trimmed));
+        }
+    }
+    raw.trim()
+}
+
 fn excerpt_release_notes(body: Option<&str>) -> Option<String> {
-    let trimmed = body?.trim();
+    let trimmed = strip_release_install_boilerplate(body?);
     if trimmed.is_empty() {
         return None;
     }
@@ -592,6 +621,7 @@ pub fn parse_github_release_json_for_package(
         from_cache: false,
         next_check_at: None,
         assets: all_assets,
+        etag: None,
     })
 }
 
@@ -869,8 +899,333 @@ fn validate_github_repo_slug(repo: &str) -> Result<&str, BroomieError> {
     Ok(trimmed)
 }
 
-/// Strictly read-only GitHub Releases latest-version check using bounded `curl -fsSL --max-time 10`
-/// targeting [`UpdatePackage::Cli`].
+/// Outcome of an HTTP conditional GitHub Releases check (`If-None-Match`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConditionalReleaseFetch {
+    /// GitHub returned `304 Not Modified`; reuse cached payload without burning API quota.
+    NotModified { etag: Option<String> },
+    /// GitHub returned `200 OK` with a fresh release payload.
+    Fresh { result: Box<UpdateCheckResult> },
+}
+
+#[derive(Debug, Default)]
+struct HttpResponseHeaders {
+    etag: Option<String>,
+    ratelimit_remaining: Option<u64>,
+    ratelimit_reset_epoch: Option<i64>,
+    retry_after_secs: Option<u64>,
+}
+
+fn parse_last_http_headers(raw_headers: &str) -> HttpResponseHeaders {
+    let mut parsed = HttpResponseHeaders::default();
+    for line in raw_headers.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.to_ascii_uppercase().starts_with("HTTP/") {
+            parsed = HttpResponseHeaders::default();
+            continue;
+        }
+        let Some((name, value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = name.trim().to_ascii_lowercase();
+        let val = value.trim();
+        match key.as_str() {
+            "etag" if !val.is_empty() => parsed.etag = Some(val.to_string()),
+            "x-ratelimit-remaining" => {
+                parsed.ratelimit_remaining = val.parse::<u64>().ok();
+            }
+            "x-ratelimit-reset" => {
+                parsed.ratelimit_reset_epoch = val.parse::<i64>().ok();
+            }
+            "retry-after" => {
+                parsed.retry_after_secs = val.parse::<u64>().ok();
+            }
+            _ => {}
+        }
+    }
+    parsed
+}
+
+fn format_rate_limit_wait(
+    reset_epoch: Option<i64>,
+    retry_after_secs: Option<u64>,
+    now: DateTime<Utc>,
+) -> String {
+    let wait_secs = retry_after_secs
+        .filter(|s| *s > 0)
+        .or_else(|| reset_epoch.map(|ep| (ep - now.timestamp()).max(1) as u64));
+    match wait_secs {
+        Some(secs) if secs < 60 => format!("in {secs} sec"),
+        Some(secs) => format!("in {} min", secs.div_ceil(60)),
+        None => "later".to_string(),
+    }
+}
+
+fn sanitize_etag_header(etag: Option<&str>) -> Option<String> {
+    etag.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .map(ToString::to_string)
+}
+
+/// Parses HTTP status code, headers, and body returned by `curl` into [`ConditionalReleaseFetch`].
+pub fn interpret_github_http_response(
+    status_code: u16,
+    raw_headers: &str,
+    body: &str,
+    current_version: &str,
+    target_triple: &str,
+    package: UpdatePackage,
+    prior_etag: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<ConditionalReleaseFetch, BroomieError> {
+    let headers = parse_last_http_headers(raw_headers);
+    match status_code {
+        304 => Ok(ConditionalReleaseFetch::NotModified {
+            etag: headers.etag.or_else(|| sanitize_etag_header(prior_etag)),
+        }),
+        200..=299 => {
+            let mut result = parse_github_release_json_for_package(
+                body,
+                current_version,
+                target_triple,
+                package,
+            )?;
+            result.etag = headers.etag;
+            Ok(ConditionalReleaseFetch::Fresh {
+                result: Box::new(result),
+            })
+        }
+        403 | 429 => {
+            let is_rate_limited = status_code == 429
+                || headers.ratelimit_remaining == Some(0)
+                || body.to_ascii_lowercase().contains("rate limit");
+            if is_rate_limited {
+                let wait = format_rate_limit_wait(
+                    headers.ratelimit_reset_epoch,
+                    headers.retry_after_secs,
+                    now,
+                );
+                tracing::warn!(
+                    http_status = status_code,
+                    target_triple,
+                    ?package,
+                    etag_hit = false,
+                    error_code = "UPDATE_RATE_LIMIT",
+                    %wait,
+                    "GitHub release check rate-limited"
+                );
+                return Err(BroomieError::Other(format!(
+                    "GitHub release check rate-limited; try again {wait}"
+                )));
+            }
+            tracing::warn!(
+                http_status = status_code,
+                target_triple,
+                ?package,
+                etag_hit = false,
+                error_code = "UPDATE_CHECK",
+                "GitHub release check returned error HTTP status"
+            );
+            Err(BroomieError::CommandFailed {
+                program: "curl".to_string(),
+                reason: format!("GitHub release check returned HTTP {status_code}"),
+            })
+        }
+        other => {
+            tracing::warn!(
+                http_status = other,
+                target_triple,
+                ?package,
+                etag_hit = false,
+                error_code = "UPDATE_CHECK",
+                "GitHub release check returned error HTTP status"
+            );
+            Err(BroomieError::CommandFailed {
+                program: "curl".to_string(),
+                reason: format!("GitHub release check returned HTTP {other}"),
+            })
+        }
+    }
+}
+
+fn run_curl_conditional_github_api(
+    url: &str,
+    if_none_match: Option<&str>,
+    timeout: Duration,
+) -> Result<(u16, String, String), BroomieError> {
+    let hdr_file = tempfile::NamedTempFile::new()?;
+    let hdr_path = hdr_file.path().to_string_lossy().into_owned();
+    let mut args = vec![
+        "-sS".to_string(),
+        "-L".to_string(),
+        "--proto".to_string(),
+        "=https".to_string(),
+        "--proto-redir".to_string(),
+        "=https".to_string(),
+        "--connect-timeout".to_string(),
+        "10".to_string(),
+        "--retry".to_string(),
+        "2".to_string(),
+        "--retry-delay".to_string(),
+        "1".to_string(),
+        "--globoff".to_string(),
+        "--max-time".to_string(),
+        "15".to_string(),
+        "-D".to_string(),
+        hdr_path,
+        "-w".to_string(),
+        "\n%{http_code}".to_string(),
+        "-H".to_string(),
+        "Accept: application/vnd.github+json".to_string(),
+        "-H".to_string(),
+        "X-GitHub-Api-Version: 2022-11-28".to_string(),
+        "-H".to_string(),
+        "User-Agent: broomie".to_string(),
+    ];
+    if let Some(etag) = sanitize_etag_header(if_none_match) {
+        args.push("-H".to_string());
+        args.push(format!("If-None-Match: {etag}"));
+    } else {
+        args.push("-H".to_string());
+        args.push("Cache-Control: no-cache".to_string());
+    }
+    args.push("--".to_string());
+    args.push(url.to_string());
+
+    let mut child = Command::new("curl")
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| BroomieError::CommandFailed {
+            program: "curl".to_string(),
+            reason: e.to_string(),
+        })?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let started = Instant::now();
+
+    let (status, stdout_bytes, stderr_bytes, overflowed) = std::thread::scope(|scope| {
+        let out_h = scope.spawn(move || read_bounded_bytes(stdout_pipe, GITHUB_API_MAX_BYTES));
+        let err_h = scope.spawn(move || read_bounded_bytes(stderr_pipe, 64 * 1024));
+        let wait_res = loop {
+            if started.elapsed() >= timeout {
+                if let Err(err) = child.kill() {
+                    tracing::debug!(%err, "failed killing timed-out curl release check");
+                }
+                if let Err(err) = child.wait() {
+                    tracing::debug!(%err, "failed reaping timed-out curl release check");
+                }
+                break Err(BroomieError::CommandFailed {
+                    program: "curl".to_string(),
+                    reason: format!("timed out after {}s", timeout.as_secs()),
+                });
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break Ok(st),
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Err(e) => {
+                    break Err(BroomieError::CommandFailed {
+                        program: "curl".to_string(),
+                        reason: e.to_string(),
+                    });
+                }
+            }
+        };
+        let (out, over) = out_h.join().unwrap_or_default();
+        let (err, _) = err_h.join().unwrap_or_default();
+        (wait_res, out, err, over)
+    });
+
+    let status = status?;
+    if overflowed {
+        return Err(BroomieError::CommandFailed {
+            program: "curl".to_string(),
+            reason: format!("output exceeded {GITHUB_API_MAX_BYTES} byte limit"),
+        });
+    }
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        return Err(BroomieError::CommandFailed {
+            program: "curl".to_string(),
+            reason: if stderr.is_empty() {
+                format!("exited with status {status}")
+            } else {
+                stderr
+            },
+        });
+    }
+
+    let raw_out = String::from_utf8_lossy(&stdout_bytes);
+    let trimmed_out = raw_out.trim_end_matches(['\r', '\n']);
+    let (body, code_str) = match trimmed_out.rsplit_once('\n') {
+        Some((b, c)) => (b.to_string(), c.trim()),
+        None => (String::new(), trimmed_out.trim()),
+    };
+    let http_code = code_str.parse::<u16>().map_err(|_| {
+        BroomieError::Other(format!(
+            "unexpected HTTP status line from curl release check: `{code_str}`"
+        ))
+    })?;
+    let raw_headers = std::fs::read_to_string(hdr_file.path()).unwrap_or_default();
+    Ok((http_code, raw_headers, body))
+}
+
+fn fetch_github_release_conditional(
+    repo: &str,
+    current_version: &str,
+    profile: &PlatformProfile,
+    package: UpdatePackage,
+    if_none_match: Option<&str>,
+) -> Result<ConditionalReleaseFetch, BroomieError> {
+    let slug = validate_github_repo_slug(repo)?;
+    let url = format!("https://api.github.com/repos/{slug}/releases/latest");
+    validate_https_url(&url, "release API")?;
+    let triple = host_dist_target_triple(profile).ok_or_else(|| {
+        BroomieError::Other(format!(
+            "unsupported CPU architecture `{}` for self-update release artifacts",
+            profile.arch
+        ))
+    })?;
+    let (http_code, raw_headers, body) =
+        match run_curl_conditional_github_api(&url, if_none_match, GITHUB_API_TIMEOUT) {
+            Ok(res) => res,
+            Err(err) => {
+                let os_errno = if let BroomieError::Io(ref io_err) = err {
+                    io_err.raw_os_error()
+                } else {
+                    None
+                };
+                tracing::warn!(
+                    target_triple = triple,
+                    ?package,
+                    os_errno,
+                    error_code = "UPDATE_CHECK",
+                    %err,
+                    "GitHub release check transport failed"
+                );
+                return Err(err);
+            }
+        };
+    interpret_github_http_response(
+        http_code,
+        &raw_headers,
+        &body,
+        current_version,
+        triple,
+        package,
+        if_none_match,
+        Utc::now(),
+    )
+}
+
+/// Strictly read-only GitHub Releases latest-version check using bounded `curl`
+/// (`--connect-timeout 10 --retry 2 --retry-delay 1`) targeting [`UpdatePackage::Cli`].
 pub fn check_github_release(
     repo: &str,
     current_version: &str,
@@ -886,37 +1241,12 @@ pub fn check_github_release_for_package(
     profile: &PlatformProfile,
     package: UpdatePackage,
 ) -> Result<UpdateCheckResult, BroomieError> {
-    let slug = validate_github_repo_slug(repo)?;
-    let url = format!("https://api.github.com/repos/{slug}/releases/latest");
-    validate_https_url(&url, "release API")?;
-    let args = vec![
-        "-fsSL".to_string(),
-        "--proto".to_string(),
-        "=https".to_string(),
-        "--proto-redir".to_string(),
-        "=https".to_string(),
-        "--globoff".to_string(),
-        "--max-time".to_string(),
-        "10".to_string(),
-        "-H".to_string(),
-        "Accept: application/vnd.github+json".to_string(),
-        "-H".to_string(),
-        "X-GitHub-Api-Version: 2022-11-28".to_string(),
-        "-H".to_string(),
-        "Cache-Control: no-cache".to_string(),
-        "-H".to_string(),
-        "User-Agent: broomie".to_string(),
-        url,
-    ];
-    let cancel = CancellationToken::new();
-    let body = run_bounded_cli_command("curl", &args, GITHUB_API_TIMEOUT, None, &cancel)?;
-    let triple = host_dist_target_triple(profile).ok_or_else(|| {
-        BroomieError::Other(format!(
-            "unsupported CPU architecture `{}` for self-update release artifacts",
-            profile.arch
-        ))
-    })?;
-    parse_github_release_json_for_package(&body, current_version, triple, package)
+    match fetch_github_release_conditional(repo, current_version, profile, package, None)? {
+        ConditionalReleaseFetch::Fresh { result } => Ok(*result),
+        ConditionalReleaseFetch::NotModified { .. } => Err(BroomieError::Other(
+            "unexpected HTTP 304 without If-None-Match header".to_string(),
+        )),
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -947,6 +1277,18 @@ pub fn update_check_cache_path(paths: &StandardPaths) -> PathBuf {
     paths.state_dir.join(UPDATE_CHECK_CACHE_FILENAME)
 }
 
+fn load_cached_update_entry_any_age(
+    paths: &StandardPaths,
+    repo: &str,
+    package: UpdatePackage,
+) -> Option<UpdateCheckResult> {
+    let cache_path = update_check_cache_path(paths);
+    let raw = std::fs::read_to_string(&cache_path).ok()?;
+    let store: UpdateCheckCacheStore = serde_json::from_str(&raw).ok()?;
+    let key = cache_entry_key(package, repo);
+    store.entries.get(&key).cloned()
+}
+
 /// Loads a cached [`UpdateCheckResult`] for `(package, repo)` if it is fresher than
 /// [`UPDATE_CHECK_INTERVAL_SECS`] (12 hours) relative to `now` and matches `current_version`.
 pub fn load_cached_update_check(
@@ -956,11 +1298,7 @@ pub fn load_cached_update_check(
     package: UpdatePackage,
     now: DateTime<Utc>,
 ) -> Option<UpdateCheckResult> {
-    let cache_path = update_check_cache_path(paths);
-    let raw = std::fs::read_to_string(&cache_path).ok()?;
-    let store: UpdateCheckCacheStore = serde_json::from_str(&raw).ok()?;
-    let key = cache_entry_key(package, repo);
-    let mut entry = store.entries.get(&key)?.clone();
+    let mut entry = load_cached_update_entry_any_age(paths, repo, package)?;
 
     if strip_v_prefix(&entry.current_version) != strip_v_prefix(current_version) {
         return None;
@@ -1010,8 +1348,9 @@ pub fn save_cached_update_check(
     Ok(())
 }
 
-/// Checks GitHub Releases for `package` with 12-hour persistent rate-limit caching and
-/// `BROOMIE_NO_UPDATE_CHECK` opt-out support. Pass `force = true` to bypass both.
+/// Checks GitHub Releases for `package` with 12-hour persistent caching, conditional `ETag`
+/// (`If-None-Match` -> `304 Not Modified` refreshes TTL with 0 API quota burn), and
+/// `BROOMIE_NO_UPDATE_CHECK` opt-out support. Pass `force = true` to bypass the 12h TTL.
 pub fn check_github_release_cached(
     paths: &StandardPaths,
     repo: &str,
@@ -1021,7 +1360,7 @@ pub fn check_github_release_cached(
     force: bool,
 ) -> Result<UpdateCheckResult, BroomieError> {
     let no_update_check = is_env_truthy(BROOMIE_NO_UPDATE_CHECK_ENV);
-    check_github_release_cached_with(
+    check_github_release_cached_conditional_with(
         paths,
         repo,
         current_version,
@@ -1029,12 +1368,14 @@ pub fn check_github_release_cached(
         force,
         no_update_check,
         Utc::now(),
-        || check_github_release_for_package(repo, current_version, profile, package),
+        |prior_etag| {
+            fetch_github_release_conditional(repo, current_version, profile, package, prior_etag)
+        },
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn check_github_release_cached_with<F>(
+fn check_github_release_cached_conditional_with<F>(
     paths: &StandardPaths,
     repo: &str,
     current_version: &str,
@@ -1045,7 +1386,7 @@ fn check_github_release_cached_with<F>(
     fetch_fn: F,
 ) -> Result<UpdateCheckResult, BroomieError>
 where
-    F: FnOnce() -> Result<UpdateCheckResult, BroomieError>,
+    F: FnOnce(Option<&str>) -> Result<ConditionalReleaseFetch, BroomieError>,
 {
     if !force {
         if let Some(cached) = load_cached_update_check(paths, repo, current_version, package, now) {
@@ -1067,21 +1408,89 @@ where
                 from_cache: false,
                 next_check_at: None,
                 assets: Vec::new(),
+                etag: None,
             });
         }
     }
 
-    let mut result = fetch_fn()?;
+    let prior_entry = load_cached_update_entry_any_age(paths, repo, package);
+    let prior_etag = prior_entry
+        .as_ref()
+        .and_then(|e| sanitize_etag_header(e.etag.as_deref()));
+
     let interval = ChronoDuration::seconds(UPDATE_CHECK_INTERVAL_SECS as i64);
+    let mut etag_hit = false;
+    let mut result = match fetch_fn(prior_etag.as_deref())? {
+        ConditionalReleaseFetch::Fresh { result } => *result,
+        ConditionalReleaseFetch::NotModified { etag } => {
+            etag_hit = true;
+            let mut reused = prior_entry.ok_or_else(|| {
+                BroomieError::Other(
+                    "GitHub returned HTTP 304 Not Modified without a prior cached entry"
+                        .to_string(),
+                )
+            })?;
+            reused.current_version = strip_v_prefix(current_version).to_string();
+            reused.update_available = is_newer_version(current_version, &reused.latest_version);
+            if etag.is_some() {
+                reused.etag = etag;
+            }
+            reused
+        }
+    };
+
     result.checked_at = Some(now);
     result.from_cache = false;
     result.next_check_at = Some(now + interval);
 
     if let Err(err) = save_cached_update_check(paths, repo, package, &result) {
-        tracing::warn!(%err, repo, ?package, "failed to persist update check cache");
+        let os_errno = if let BroomieError::Io(ref io_err) = err {
+            io_err.raw_os_error()
+        } else {
+            None
+        };
+        tracing::warn!(
+            %err,
+            repo,
+            ?package,
+            etag_hit,
+            os_errno,
+            error_code = "UPDATE_CACHE",
+            "failed to persist update check cache"
+        );
     }
 
     Ok(result)
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
+fn check_github_release_cached_with<F>(
+    paths: &StandardPaths,
+    repo: &str,
+    current_version: &str,
+    package: UpdatePackage,
+    force: bool,
+    no_update_check: bool,
+    now: DateTime<Utc>,
+    fetch_fn: F,
+) -> Result<UpdateCheckResult, BroomieError>
+where
+    F: FnOnce() -> Result<UpdateCheckResult, BroomieError>,
+{
+    check_github_release_cached_conditional_with(
+        paths,
+        repo,
+        current_version,
+        package,
+        force,
+        no_update_check,
+        now,
+        |_prior_etag| {
+            fetch_fn().map(|result| ConditionalReleaseFetch::Fresh {
+                result: Box::new(result),
+            })
+        },
+    )
 }
 
 pub(crate) fn validate_https_url(url: &str, label: &str) -> Result<(), BroomieError> {
@@ -1731,7 +2140,13 @@ pub fn apply_github_release_update_for_package(
 
     let expected_bin = package.binary_name();
     let binary_bytes = extract_binary_from_archive_bytes(&archive_bytes, asset_name, expected_bin)?;
-    let backup_path = atomic_swap_binary_with_rollback(&binary_bytes, current_exe)?;
+    let (staged_bytes, macos_signing_outcome, tcc_regrant_hint) =
+        crate::update_install::prepare_standalone_binary_for_swap(
+            &binary_bytes,
+            current_exe,
+            expected_bin,
+        )?;
+    let backup_path = atomic_swap_binary_with_rollback(&staged_bytes, current_exe)?;
 
     Ok(UpdateApplyResult {
         previous_version: info.current_version.clone(),
@@ -1743,6 +2158,8 @@ pub fn apply_github_release_update_for_package(
         restart_required: true,
         relaunch_path: Some(current_exe.to_path_buf()),
         pending_installer: None,
+        macos_signing_outcome,
+        tcc_regrant_hint,
     })
 }
 
@@ -2977,5 +3394,167 @@ BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD *dist/broomie-x
         let before_dots = truncated.trim_end_matches("\n\n...");
         let last_line = before_dots.lines().last().unwrap_or("");
         assert_eq!(last_line, long_line);
+    }
+
+    #[test]
+    fn release_notes_excerpt_strips_desktop_gui_install_boilerplate() {
+        let with_boilerplate = "\
+## What's Changed
+
+- **feat**: Conditional ETag caching
+- **fix**: macOS TCC signing continuity
+
+---
+
+## Desktop GUI Installation & Verification Notes
+
+This release provides separate packages for the **CLI/TUI (`broomie-cli`)**...
+```sh
+xattr -dr com.apple.quarantine /Applications/Broomie.app
+```";
+        let cleaned = excerpt_release_notes(Some(with_boilerplate)).expect("cleaned");
+        assert!(cleaned.contains("Conditional ETag caching"));
+        assert!(!cleaned.contains("Desktop GUI Installation"));
+        assert!(!cleaned.contains("xattr -dr"));
+        assert!(!cleaned.ends_with("---"));
+
+        let only_boilerplate = "## Desktop GUI Installation & Verification Notes\nSome docs";
+        assert_eq!(excerpt_release_notes(Some(only_boilerplate)), None);
+    }
+
+    #[test]
+    fn conditional_etag_304_refreshes_cache_and_403_rate_limit_preserves_cache() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = test_paths(tmp.path());
+        let t0 = Utc::now();
+
+        let mut initial_live = sample_live_result("0.1.1", "0.2.0", "gui");
+        initial_live.etag = Some("W/\"etag-v020\"".to_string());
+
+        let first = check_github_release_cached_conditional_with(
+            &paths,
+            DEFAULT_UPDATE_REPO,
+            "0.1.1",
+            UpdatePackage::Gui,
+            false,
+            false,
+            t0,
+            |etag| {
+                assert_eq!(etag, None);
+                Ok(ConditionalReleaseFetch::Fresh {
+                    result: Box::new(initial_live.clone()),
+                })
+            },
+        )
+        .expect("seed cache with etag");
+        assert_eq!(first.etag.as_deref(), Some("W/\"etag-v020\""));
+        assert!(first.update_available);
+
+        // After 13 hours (TTL expired), GitHub returns 304 Not Modified -> TTL refreshed with 0 API quota burn!
+        let t1 = t0 + ChronoDuration::hours(13);
+        let refreshed = check_github_release_cached_conditional_with(
+            &paths,
+            DEFAULT_UPDATE_REPO,
+            "0.1.1",
+            UpdatePackage::Gui,
+            false,
+            false,
+            t1,
+            |etag| {
+                assert_eq!(etag, Some("W/\"etag-v020\""));
+                Ok(ConditionalReleaseFetch::NotModified {
+                    etag: Some("\"etag-v020-new\"".to_string()),
+                })
+            },
+        )
+        .expect("304 Not Modified refreshes cache");
+        assert!(!refreshed.from_cache);
+        assert_eq!(refreshed.latest_version, "0.2.0");
+        assert!(refreshed.update_available);
+        assert_eq!(refreshed.checked_at, Some(t1));
+        assert_eq!(refreshed.etag.as_deref(), Some("\"etag-v020-new\""));
+
+        // Cached entry is now fresh again at t1 + 5 minutes.
+        let hit = load_cached_update_check(
+            &paths,
+            DEFAULT_UPDATE_REPO,
+            "0.1.1",
+            UpdatePackage::Gui,
+            t1 + ChronoDuration::minutes(5),
+        )
+        .expect("304 refreshed cache TTL");
+        assert!(hit.from_cache);
+        assert_eq!(hit.etag.as_deref(), Some("\"etag-v020-new\""));
+
+        // When rate limited (403 with x-ratelimit-remaining: 0), returns friendly wait message AND preserves prior cache!
+        let reset_ts = (t1 + ChronoDuration::minutes(12)).timestamp();
+        let headers = format!(
+            "HTTP/2 403\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: {reset_ts}\r\n\r\n"
+        );
+        let rl_err = check_github_release_cached_conditional_with(
+            &paths,
+            DEFAULT_UPDATE_REPO,
+            "0.1.1",
+            UpdatePackage::Gui,
+            true,
+            false,
+            t1,
+            |_etag| {
+                interpret_github_http_response(
+                    403,
+                    &headers,
+                    "API rate limit exceeded",
+                    "0.1.1",
+                    "aarch64-apple-darwin",
+                    UpdatePackage::Gui,
+                    None,
+                    t1,
+                )
+            },
+        )
+        .expect_err("rate limit returns friendly error");
+        let rl_msg = rl_err.to_string();
+        assert!(rl_msg.contains("rate-limited"), "{rl_msg}");
+        assert!(rl_msg.contains("12 min"), "{rl_msg}");
+
+        // Prior cache entry must still be intact after rate-limit failure.
+        let still_cached = load_cached_update_check(
+            &paths,
+            DEFAULT_UPDATE_REPO,
+            "0.1.1",
+            UpdatePackage::Gui,
+            t1 + ChronoDuration::minutes(6),
+        )
+        .expect("cache preserved on rate limit");
+        assert_eq!(still_cached.latest_version, "0.2.0");
+
+        // HTTP 429 with retry-after formats seconds wait cleanly.
+        let err_429 = interpret_github_http_response(
+            429,
+            "HTTP/2 429\r\nretry-after: 45\r\n",
+            "",
+            "0.1.1",
+            "aarch64-apple-darwin",
+            UpdatePackage::Gui,
+            None,
+            t1,
+        )
+        .expect_err("429 error");
+        assert!(err_429.to_string().contains("45 sec"));
+    }
+
+    #[test]
+    fn update_apply_result_deserializes_legacy_json_without_signing_fields() {
+        let legacy_json = r#"{
+            "previous_version": "0.9.0",
+            "new_version": "1.0.0",
+            "binary_path": "/Applications/Broomie.app/Contents/MacOS/broomie-gui",
+            "sha256_verified": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "backup_path": null
+        }"#;
+        let parsed: UpdateApplyResult =
+            serde_json::from_str(legacy_json).expect("legacy UpdateApplyResult must deserialize");
+        assert_eq!(parsed.macos_signing_outcome, None);
+        assert_eq!(parsed.tcc_regrant_hint, None);
     }
 }

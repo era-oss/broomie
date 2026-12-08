@@ -5,7 +5,7 @@ use broomie_core::monitor::SmartHealthGrade;
 use broomie_core::recovery::{
     DestinationCheck, MdatStrategy, ScanMode, VirtualRaidLayout, VirtualRaidLevel,
 };
-use broomie_i18n::{tr, tr_fmt};
+use broomie_i18n::{tr, tr_args, tr_fmt};
 use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, Progress, SegmentedControl, TextInput, Tree,
@@ -14,6 +14,12 @@ use rune_kit::{
 
 use super::{
     drive_permission_banner, recoverability_badge, safe_destination_flow_strip, safety_banner,
+};
+use crate::components::filter_bar::{
+    ActiveFilterChip, FilterSegmentOption, FilterToolbar, active_filter_chips_bar,
+    filter_count_label, filter_popover_chip_grid, filter_popover_footer, filter_popover_section,
+    filter_popover_trigger, filter_search_input, filter_segment_track, is_filter_menu_open,
+    list_selection_header,
 };
 use crate::components::inspector::{empty_state, kv_row, neutral_badge, section_card, status_pill};
 use crate::state::{
@@ -30,6 +36,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -476,62 +483,43 @@ pub(super) fn render_deep_scan<S: GuiHost>(
     );
 
     // Results split pane: Tree <-> Type List on left, Preview + Export Gate on right
-    let view_labels = [
-        tr(lang, RecoveryViewMode::VirtualTree.i18n_key()),
-        tr(lang, RecoveryViewMode::TypeList.i18n_key()),
-    ];
-    let view_idx = RecoveryViewMode::ALL
-        .iter()
-        .position(|&m| m == rec.view_mode);
-
     let filtered = rec.filtered_candidates(&state.search_query);
+    let all_cands_selected = !filtered.is_empty()
+        && filtered
+            .iter()
+            .all(|c| rec.selected_candidate_ids.contains(&c.id));
 
-    let mut left_header = row()
-        .w_full()
-        .gap(8.0)
-        .flex_wrap()
-        .center_y()
-        .child(
-            SegmentedControl::new(&view_labels, view_idx)
-                .fit()
-                .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-                    if let Some(&m) = RecoveryViewMode::ALL.get(idx) {
-                        dispatch(s, tx, GuiAction::SetRecoveryViewMode(m));
-                    }
-                })
-                .build(k)
-                .key("recovery-view-mode"),
-        )
-        .child(
-            TextInput::new(&state.widgets.recovery_cand_search_edit)
-                .placeholder(tr(lang, "recovery.scan.filter_candidates"))
-                .width(Some(180.0))
-                .on_edit(|s: &mut S| &mut s.gui_mut().widgets.recovery_cand_search_edit)
-                .on_change(move |s: &mut S, tx: &mut Tx| {
-                    let val = s.gui().widgets.recovery_cand_search_edit.text.clone();
-                    dispatch(s, tx, GuiAction::SetRecoveryCandidateSearch(val));
-                })
-                .build(k)
-                .key("recovery-cand-search"),
-        )
-        .child(
-            Button::new(tr(lang, "gui.cleaner.select_all"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SelectAllRecoveryCandidates);
-                })
-                .build(k),
-        )
-        .child(
-            Button::new(tr(lang, "key.clear"))
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ClearRecoveryCandidates);
-                })
-                .build(k),
-        );
+    let view_opts: Vec<FilterSegmentOption> = RecoveryViewMode::ALL
+        .iter()
+        .enumerate()
+        .map(|(idx, &m)| FilterSegmentOption {
+            key: format!("recovery-view-mode-{idx}"),
+            label: tr(lang, m.i18n_key()).to_string(),
+            count: None,
+            dot_color: None,
+            active: rec.view_mode == m,
+            action: GuiAction::SetRecoveryViewMode(m),
+        })
+        .collect();
+    let view_track = filter_segment_track(
+        theme,
+        "recovery-view-mode",
+        tr(lang, "gui.filter.title"),
+        view_opts,
+        dispatch,
+    );
+
+    let search_input = filter_search_input(
+        theme,
+        "recovery-cand-search",
+        tr(lang, "recovery.scan.filter_candidates"),
+        &state.widgets.recovery_cand_search_edit,
+        |s: &mut S| &mut s.gui_mut().widgets.recovery_cand_search_edit,
+        move |s: &mut S, tx: &mut Tx| {
+            let val = s.gui().widgets.recovery_cand_search_edit.text.clone();
+            dispatch(s, tx, GuiAction::SetRecoveryCandidateSearch(val));
+        },
+    );
 
     let rec_filters: [(&str, Option<&str>); 6] = [
         (tr(lang, "upgrade.filter_all"), None),
@@ -541,27 +529,108 @@ pub(super) fn render_deep_scan<S: GuiHost>(
         (tr(lang, "recovery.score.trim_suspected"), Some("trim")),
         (tr(lang, "recovery.score.unverified"), Some("unverified")),
     ];
-    for (lbl, key_opt) in rec_filters {
-        let active = rec.recoverability_filter.as_deref() == key_opt;
-        let next_filter = key_opt.map(str::to_string);
-        left_header = left_header.child(
-            Button::new(lbl)
-                .variant(if active {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::SetRecoveryRecoverabilityFilter(next_filter.clone()),
-                    );
-                })
-                .build(k),
-        );
+    let rec_filter_opts: Vec<FilterSegmentOption> = rec_filters
+        .iter()
+        .enumerate()
+        .map(|(idx, &(lbl, key_opt))| FilterSegmentOption {
+            key: format!("recovery-cand-rec-{idx}"),
+            label: lbl.to_string(),
+            count: None,
+            dot_color: None,
+            active: rec.recoverability_filter.as_deref() == key_opt,
+            action: GuiAction::SetRecoveryRecoverabilityFilter(key_opt.map(str::to_string)),
+        })
+        .collect();
+    let rec_pop_body = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .child(filter_popover_section(
+            theme,
+            tr(lang, "gui.filter.title"),
+            filter_popover_chip_grid(theme, "recovery-cand-rec-grid", rec_filter_opts, dispatch),
+        ))
+        .child(filter_popover_footer(
+            theme,
+            lang,
+            rec.recoverability_filter.is_some(),
+            GuiAction::SetRecoveryRecoverabilityFilter(None),
+            dispatch,
+        ));
+    let rec_filter_btn = filter_popover_trigger(
+        theme,
+        "recovery-cand-filter-popover",
+        "recovery-cand-filter-trigger",
+        tr(lang, "gui.filter.button"),
+        tr(lang, "gui.filter.title"),
+        usize::from(rec.recoverability_filter.is_some()),
+        is_filter_menu_open(state, "recovery-cand-filter-popover"),
+        rec_pop_body,
+        layer,
+        dispatch,
+    );
+
+    let mut cand_chips = Vec::new();
+    if let Some(ref rf) = rec.recoverability_filter {
+        let lbl = rec_filters
+            .iter()
+            .find(|(_, opt)| *opt == Some(rf.as_str()))
+            .map(|(l, _)| *l)
+            .unwrap_or(rf.as_str());
+        cand_chips.push(ActiveFilterChip {
+            key: "recovery-cand-chip-rec".to_string(),
+            facet: tr(lang, "gui.filter.title").to_string(),
+            value: lbl.to_string(),
+            dot_color: None,
+            remove_action: GuiAction::SetRecoveryRecoverabilityFilter(None),
+        });
     }
+    let active_chips_el = active_filter_chips_bar(
+        theme,
+        "recovery-cand-active-chips",
+        cand_chips,
+        tr(lang, "gui.filter.reset_all"),
+        Some(GuiAction::SetRecoveryRecoverabilityFilter(None)),
+        dispatch,
+    );
+
+    let left_header = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            FilterToolbar::new("recovery-cand-filter-toolbar", tr(lang, "gui.filter.title"))
+                .leading(search_input)
+                .leading(rec_filter_btn)
+                .trailing(view_track)
+                .trailing(filter_count_label(
+                    theme,
+                    lang,
+                    filtered.len(),
+                    rec.candidates.len().max(filtered.len()),
+                ))
+                .active_chips(active_chips_el)
+                .build(theme),
+        )
+        .child(list_selection_header(
+            theme,
+            "recovery-cand-selection-bar",
+            all_cands_selected,
+            tr(lang, "gui.cleaner.select_all"),
+            "recovery-cand-select-all-btn",
+            GuiAction::SelectAllRecoveryCandidates,
+            vec![(
+                "recovery-cand-clear-sel-btn".to_string(),
+                tr(lang, "gui.filter.clear_short").to_string(),
+                GuiAction::ClearRecoveryCandidates,
+            )],
+            tr_args(
+                lang,
+                "gui.cleaner.selected",
+                &[&rec.selected_candidate_ids.len().to_string()],
+            ),
+            dispatch,
+        ));
 
     let left_body = match rec.view_mode {
         RecoveryViewMode::VirtualTree => {

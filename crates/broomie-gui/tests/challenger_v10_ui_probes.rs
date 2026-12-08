@@ -88,6 +88,7 @@ fn six_hub_ia_separation_update_routing_and_standard_power_toggle() {
         from_cache: false,
         next_check_at: None,
         assets: Vec::new(),
+        ..Default::default()
     });
     let mut rt = new_headless_runtime(state, (1280.0, 820.0));
     rt.frame(0.0);

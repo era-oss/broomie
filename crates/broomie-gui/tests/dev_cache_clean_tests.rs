@@ -827,7 +827,11 @@ fn developer_cleanup_ecosystem_badges_filter_chips_dry_run_and_labels_en_vi() {
     assert!(rt.find("dev-hero-kpi-reclaimable").is_some());
     assert!(rt.find("dev-hero-kpi-ecosystems").is_some());
     assert!(rt.find("dev-hero-kpi-selected").is_some());
-    assert!(rt.find("dev-ecosystem-chips").is_some());
+    assert!(rt.find("dev-ecosystem-trigger").is_some());
+    let (trig_x, trig_y) = rt.find("dev-ecosystem-trigger").expect("dev eco trigger");
+    rt.pointer_down(trig_x, trig_y);
+    rt.pointer_up(trig_x, trig_y);
+    rt.frame(0.0);
     assert!(rt.find("dev-eco-chip-all").is_some());
     assert!(rt.find("dev-eco-chip-rust").is_some());
     assert!(rt.find("dev-eco-chip-go").is_some());
@@ -835,13 +839,34 @@ fn developer_cleanup_ecosystem_badges_filter_chips_dry_run_and_labels_en_vi() {
     assert!(rt.find("dev-eco-chip-python").is_some());
     assert!(rt.find("dev-eco-chip-ruby").is_some());
     assert!(rt.find("dev-eco-chip-ai-agents").is_some());
+    // Select Go while menu is open
+    let (gx, gy) = rt.find("dev-eco-chip-go").expect("go chip");
+    rt.pointer_down(gx, gy);
+    rt.pointer_up(gx, gy);
+    rt.frame(0.0);
+    assert_eq!(rt.state.dev_ecosystem_filter, DevEcosystem::Go);
+    assert!(rt.find("dev-item-0").is_some());
+    assert!(rt.find("dev-item-1").is_none());
+    // Restore All filter via trigger
+    let (trig2_x, trig2_y) = rt.find("dev-ecosystem-trigger").expect("dev eco trigger 2");
+    rt.pointer_down(trig2_x, trig2_y);
+    rt.pointer_up(trig2_x, trig2_y);
+    rt.frame(0.0);
+    let (ax_init, ay_init) = rt.find("dev-eco-chip-all").expect("all chip init");
+    rt.pointer_down(ax_init, ay_init);
+    rt.pointer_up(ax_init, ay_init);
+    rt.frame(0.0);
     assert!(rt.find("dev-item-eco-0").is_some());
     assert!(
         en_labels.iter().any(|l| l.contains("$ uv cache prune")),
         "expected CLI preview `$ uv cache prune` on item row"
     );
 
-    // Click Go ecosystem filter chip -> shows ONLY Go item and scopes Select All / Deselect All
+    // Click Go ecosystem filter menu item -> shows ONLY Go item and scopes Select All / Deselect All
+    let (trig3_x, trig3_y) = rt.find("dev-ecosystem-trigger").expect("dev eco trigger 3");
+    rt.pointer_down(trig3_x, trig3_y);
+    rt.pointer_up(trig3_x, trig3_y);
+    rt.frame(0.0);
     let (gx, gy) = rt.find("dev-eco-chip-go").expect("go chip");
     rt.pointer_down(gx, gy);
     rt.pointer_up(gx, gy);
@@ -863,6 +888,10 @@ fn developer_cleanup_ecosystem_badges_filter_chips_dry_run_and_labels_en_vi() {
     );
 
     // Restore All filter
+    let (trig4_x, trig4_y) = rt.find("dev-ecosystem-trigger").expect("dev eco trigger 4");
+    rt.pointer_down(trig4_x, trig4_y);
+    rt.pointer_up(trig4_x, trig4_y);
+    rt.frame(0.0);
     let (ax, ay) = rt.find("dev-eco-chip-all").expect("all chip");
     rt.pointer_down(ax, ay);
     rt.pointer_up(ax, ay);
@@ -1557,6 +1586,12 @@ fn dev_caches_grouping_by_ecosystem_project_scope_flat_collapse_and_group_select
     assert!(rt.find("dev-item-2").is_some());
 
     // Switch to Project grouping -> alpha-app group + Global Caches group.
+    let (gtr_x, gtr_y) = rt
+        .find("dev-group-by-bar-trigger")
+        .expect("group by trigger");
+    rt.pointer_down(gtr_x, gtr_y);
+    rt.pointer_up(gtr_x, gtr_y);
+    rt.frame(0.0);
     let (px, py) = rt.find("dev-group-by-project").expect("group by project");
     rt.pointer_down(px, py);
     rt.pointer_up(px, py);
@@ -1566,6 +1601,12 @@ fn dev_caches_grouping_by_ecosystem_project_scope_flat_collapse_and_group_select
     assert!(rt.find("dev-group-project:global").is_some());
 
     // Switch to Flat List -> single flat list without collapsible group toggles.
+    let (gtr2_x, gtr2_y) = rt
+        .find("dev-group-by-bar-trigger")
+        .expect("group by trigger 2");
+    rt.pointer_down(gtr2_x, gtr2_y);
+    rt.pointer_up(gtr2_x, gtr2_y);
+    rt.frame(0.0);
     let (fx, fy) = rt.find("dev-group-by-flat").expect("group by flat");
     rt.pointer_down(fx, fy);
     rt.pointer_up(fx, fy);

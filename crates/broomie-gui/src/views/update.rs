@@ -2,7 +2,7 @@
 //! progress -> SHA-256 verify -> atomic install -> Restart Now), 12-hour cached GitHub
 //! Releases check, install-method detection, and release notes.
 
-use broomie_core::{UpdateCheckResult, UpdateMethod, UpdateStage};
+use broomie_core::{UpdateCheckResult, UpdateMethod, UpdateSigningOutcome, UpdateStage};
 use broomie_i18n::tr;
 use chrono::Utc;
 use rune::{Cx, El, Tx, col, row, text};
@@ -174,18 +174,21 @@ pub fn render<S: GuiHost>(
         } else {
             Some(k.c.success.fg)
         };
-        (
-            format!("v{}", upd.latest_version),
-            upd.asset_name
-                .as_deref()
-                .unwrap_or(if upd.update_available {
-                    tr(lang, "update.available")
+        let (planned_asset, _, planned_size) = state.planned_update_asset_display(upd);
+        let detail = match (planned_asset, planned_size) {
+            (Some(name), Some(sz)) if sz > 0 => format!("{name} ({})", format_bytes(sz)),
+            (Some(name), _) => name,
+            _ => tr(
+                lang,
+                if upd.update_available {
+                    "update.available"
                 } else {
-                    tr(lang, "update.up_to_date")
-                })
-                .to_string(),
-            acc,
-        )
+                    "update.up_to_date"
+                },
+            )
+            .to_string(),
+        };
+        (format!("v{}", upd.latest_version), detail, acc)
     } else {
         (
             "—".to_string(),
@@ -440,7 +443,7 @@ pub fn render<S: GuiHost>(
                 .build(k)
                 .key("update-restart-btn"),
         ];
-        let applied_col = col()
+        let mut applied_col = col()
             .w_full()
             .min_w(0.0)
             .gap(6.0)
@@ -461,15 +464,66 @@ pub fn render<S: GuiHost>(
                 tr(lang, "update.binary_label"),
                 applied.binary_path.display().to_string(),
                 true,
-            ))
-            .child(kv_row(theme, "SHA-256", &applied.sha256_verified, true))
-            .child(
-                text(tr(lang, "update.restart_hint"))
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .wrap()
-                    .w_full(),
-            );
+            ));
+        if !applied.sha256_verified.is_empty() {
+            applied_col =
+                applied_col.child(kv_row(theme, "SHA-256", &applied.sha256_verified, true));
+        }
+        applied_col = applied_col.child(
+            text(tr(lang, "update.restart_hint"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+        );
+        if let Some(outcome) = applied.macos_signing_outcome {
+            let (body_text, role) = match outcome {
+                UpdateSigningOutcome::PreservedDeveloperId
+                | UpdateSigningOutcome::PreservedUpstreamCertificate
+                | UpdateSigningOutcome::PreservedLocalCertificate => (
+                    tr(lang, "update.tcc_preserved_note").to_string(),
+                    k.c.success,
+                ),
+                UpdateSigningOutcome::StabilizedFromAdHoc
+                | UpdateSigningOutcome::UpgradedToDeveloperId => (
+                    tr(lang, "update.tcc_regrant_once_note").to_string(),
+                    k.c.info,
+                ),
+                UpdateSigningOutcome::RemainedAdHoc => (
+                    applied
+                        .tcc_regrant_hint
+                        .as_deref()
+                        .unwrap_or_else(|| tr(lang, "permissions.signing_adhoc_warn"))
+                        .to_string(),
+                    k.c.warning,
+                ),
+            };
+            applied_col = applied_col.child(callout_banner(
+                theme,
+                "update-tcc-signing-callout",
+                tr(lang, "permissions.signing_title"),
+                body_text,
+                role.fg,
+                role.bg,
+                role.border,
+                Vec::new(),
+            ));
+        } else if let Some(hint) = applied
+            .tcc_regrant_hint
+            .as_deref()
+            .filter(|h| !h.trim().is_empty())
+        {
+            applied_col = applied_col.child(callout_banner(
+                theme,
+                "update-tcc-signing-callout",
+                tr(lang, "permissions.signing_title"),
+                hint.to_string(),
+                k.c.info.fg,
+                k.c.info.bg,
+                k.c.info.border,
+                Vec::new(),
+            ));
+        }
         content = content.child(section_card(
             theme,
             "update-applied-card",
@@ -579,6 +633,13 @@ pub fn render<S: GuiHost>(
         ));
 
         let packaging_label = tr(lang, state.update_method.i18n_key());
+        let (planned_asset_name, planned_sha_url, planned_asset_size) =
+            state.planned_update_asset_display(upd);
+        let asset_display = match (planned_asset_name.as_deref(), planned_asset_size) {
+            (Some(name), Some(sz)) if sz > 0 => format!("{name} ({})", format_bytes(sz)),
+            (Some(name), _) => name.to_string(),
+            _ => "—".to_string(),
+        };
 
         let mut pkg_col = col()
             .w_full()
@@ -603,13 +664,13 @@ pub fn render<S: GuiHost>(
             .child(kv_row(
                 theme,
                 tr(lang, "update.asset_label"),
-                upd.asset_name.as_deref().unwrap_or("—"),
+                asset_display,
                 true,
             ))
             .child(kv_row(
                 theme,
                 tr(lang, "update.sha256_manifest_label"),
-                upd.sha256_url
+                planned_sha_url
                     .as_deref()
                     .unwrap_or(tr(lang, "update.not_published")),
                 true,

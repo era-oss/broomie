@@ -168,12 +168,26 @@ jobs:
           } finally {
             if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
           }
+      - name: Sign macOS standalone archives (if configured)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          MACOS_SIGNING_MODE: ${{ vars.MACOS_SIGNING_MODE }}
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          MACOS_SELF_SIGNED_CERT_BASE64: ${{ secrets.MACOS_SELF_SIGNED_CERT_BASE64 }}
+          MACOS_SELF_SIGNED_CERT_PASSWORD: ${{ secrets.MACOS_SELF_SIGNED_CERT_PASSWORD }}
+          MACOS_SELF_SIGNED_IDENTITY: ${{ secrets.MACOS_SELF_SIGNED_IDENTITY }}
+        run: bash scripts/release/sign-macos-standalone.sh "$TARGET" "target/distrib"
       - name: Package macOS DMG bundle
         if: runner.os == 'macOS'
         shell: bash
         env:
           TAG: ${{ needs.plan.outputs.tag }}
           TARGET: ${{ matrix.target }}
+          MACOS_SIGNING_MODE: ${{ vars.MACOS_SIGNING_MODE }}
           APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -181,6 +195,12 @@ jobs:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
           APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          MACOS_SELF_SIGNED_CERT_BASE64: ${{ secrets.MACOS_SELF_SIGNED_CERT_BASE64 }}
+          MACOS_SELF_SIGNED_CERT_PASSWORD: ${{ secrets.MACOS_SELF_SIGNED_CERT_PASSWORD }}
+          MACOS_SELF_SIGNED_IDENTITY: ${{ secrets.MACOS_SELF_SIGNED_IDENTITY }}
         run: |
           set -euo pipefail
           EXTRACT_DIR="$(mktemp -d)"
@@ -400,6 +420,10 @@ jobs:
               - Unsigned / ad-hoc builds trigger Gatekeeper on first launch; clear the quarantine attribute after copying to `/Applications`:
                 ```sh
                 xattr -dr com.apple.quarantine /Applications/Broomie.app
+                ```
+              - **macOS Permission Persistence Across Updates (TCC / Full Disk Access)**: If this release is ad-hoc signed, macOS binds Full Disk Access & Folder permissions to the build hash and resets them after updates. Run the built-in stabilization command once (or use **Settings -> Permissions -> Stabilize Signing Identity** in the GUI), and re-confirm macOS permissions once after restarting:
+                ```sh
+                /Applications/Broomie.app/Contents/MacOS/broomie permissions stabilize-signing --reset-tcc
                 ```
             - **Linux (`.AppImage`)**: Download `broomie-gui-<tag>-<target>.AppImage`, mark it executable, and run:
               ```sh

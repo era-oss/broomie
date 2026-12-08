@@ -14,7 +14,11 @@ use broomie_core::daemon::{ClientKind, connect_or_fallback, init_startup_exe};
 #[cfg(feature = "rune-ui")]
 use broomie_core::platform::StandardPaths;
 #[cfg(feature = "rune-ui")]
-use broomie_core::{CoreBackend, RealCoreBackend, TracingDiagnosticLayer};
+use broomie_core::{
+    CoreBackend, DEFAULT_LOG_ROTATE_BYTES, RealCoreBackend, SuppressBenignUpstreamLayer,
+    TracingDiagnosticLayer, current_build_target, current_git_sha, current_session_id,
+    init_process_session, rotate_log_file_if_oversized,
+};
 #[cfg(feature = "rune-ui")]
 use tracing_subscriber::EnvFilter;
 #[cfg(feature = "rune-ui")]
@@ -37,6 +41,9 @@ fn try_open_log_file(log_path: &Path) -> Option<std::fs::File> {
     {
         return None;
     }
+    if let Err(err) = rotate_log_file_if_oversized(log_path, DEFAULT_LOG_ROTATE_BYTES) {
+        eprintln!("broomie-gui log rotation warning: {err}");
+    }
     OpenOptions::new()
         .create(true)
         .append(true)
@@ -52,10 +59,14 @@ fn init_tracing(paths: Option<&StandardPaths>) {
         && let Some(file) = try_open_log_file(&p.broomie_log_file())
     {
         let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-        let fmt_layer = tracing_subscriber::fmt::layer()
-            .with_writer(Mutex::new(file))
-            .with_ansi(false)
-            .with_filter(filter);
+        let fmt_layer = SuppressBenignUpstreamLayer::new(
+            tracing_subscriber::fmt::layer()
+                .with_writer(Mutex::new(file))
+                .with_ansi(false)
+                .with_file(true)
+                .with_line_number(true),
+        )
+        .with_filter(filter);
         if tracing_subscriber::registry()
             .with(fmt_layer)
             .with(diag_layer)
@@ -68,9 +79,13 @@ fn init_tracing(paths: Option<&StandardPaths>) {
     }
 
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
-    let fmt_layer = tracing_subscriber::fmt::layer()
-        .with_writer(std::io::stderr)
-        .with_filter(filter);
+    let fmt_layer = SuppressBenignUpstreamLayer::new(
+        tracing_subscriber::fmt::layer()
+            .with_writer(std::io::stderr)
+            .with_file(true)
+            .with_line_number(true),
+    )
+    .with_filter(filter);
     if tracing_subscriber::registry()
         .with(fmt_layer)
         .with(diag_layer)
@@ -108,6 +123,7 @@ fn main() {
     }
 
     init_startup_exe();
+    init_process_session("gui");
     let paths = StandardPaths::resolve().ok();
     init_tracing(paths.as_ref());
 
@@ -117,6 +133,16 @@ fn main() {
         );
         return;
     }
+
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        schema = broomie_core::storage::LATEST_SCHEMA_VERSION,
+        session_id = %current_session_id(),
+        target = current_build_target(),
+        git_sha = current_git_sha().as_deref().unwrap_or("unknown"),
+        build_id = broomie_core::daemon::build_id(),
+        "broomie-gui session started"
+    );
 
     let standalone = is_standalone_requested(std::env::args());
 

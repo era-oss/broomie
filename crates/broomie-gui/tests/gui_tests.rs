@@ -488,7 +488,7 @@ async fn elevated_clean_password_retry_and_prune_on_success() {
     state.toggle_item_selection("system.linux:journalctl");
 
     assert!(matches!(
-        state.begin_clean_section(GuiSection::Cleaner, DeletionMode::Trash),
+        state.begin_clean_section(GuiSection::Cleaner, DeletionMode::Permanent),
         GuiCleanAction::NeedsElevation
     ));
     let items = state
@@ -507,7 +507,7 @@ async fn elevated_clean_password_retry_and_prune_on_success() {
         .clean_items_elevated(
             &mut state,
             items.clone(),
-            DeletionMode::Trash,
+            DeletionMode::Permanent,
             false,
             ElevationCredential::Password(ElevationPassword::new("wrong".to_string())),
         )
@@ -531,7 +531,7 @@ async fn elevated_clean_password_retry_and_prune_on_success() {
         .clean_items_elevated(
             &mut state,
             items,
-            DeletionMode::Trash,
+            DeletionMode::Permanent,
             false,
             ElevationCredential::Password(ElevationPassword::new("secret".to_string())),
         )
@@ -906,6 +906,7 @@ async fn logs_section_diagnostics_dedup_filters_and_toasts() {
             message: "same message".to_string(),
             detail: None,
             origin: DiagnosticOrigin::Live,
+            ..Default::default()
         },
         true,
     );
@@ -918,6 +919,7 @@ async fn logs_section_diagnostics_dedup_filters_and_toasts() {
             message: "same message".to_string(),
             detail: None,
             origin: DiagnosticOrigin::Live,
+            ..Default::default()
         },
         true,
     );
@@ -3438,6 +3440,7 @@ mod rune_headless_tests {
             finished_at: None,
             event_count: 5,
             error: None,
+            dedup_key: None,
         }];
         state.update_check = Some(UpdateCheckResult {
             current_version: "0.1.1".to_string(),
@@ -3452,6 +3455,7 @@ mod rune_headless_tests {
             from_cache: true,
             next_check_at: Some(Utc::now() + chrono::Duration::hours(10)),
             assets: Vec::new(),
+            ..Default::default()
         });
 
         let mut rt = new_headless_runtime(state, (1280.0, 960.0));
@@ -3911,6 +3915,7 @@ fn state_handles_phase0_events_confirm_modal_reset_toast_ttl_and_log_clear_fence
         from_cache: false,
         next_check_at: Some(chrono::Utc::now() + chrono::Duration::hours(12)),
         assets: Vec::new(),
+        ..Default::default()
     })));
     assert!(
         state
@@ -3929,6 +3934,7 @@ fn state_handles_phase0_events_confirm_modal_reset_toast_ttl_and_log_clear_fence
         restart_required: true,
         relaunch_path: None,
         pending_installer: None,
+        ..Default::default()
     }));
     assert!(state.last_update_apply.is_some());
 
@@ -4002,6 +4008,7 @@ fn state_handles_phase0_events_confirm_modal_reset_toast_ttl_and_log_clear_fence
             message: "stale".to_string(),
             detail: None,
             origin: DiagnosticOrigin::PersistedFile,
+            ..Default::default()
         },
         DiagnosticEntry {
             id: 1002,
@@ -4011,6 +4018,7 @@ fn state_handles_phase0_events_confirm_modal_reset_toast_ttl_and_log_clear_fence
             message: "fresh warning".to_string(),
             detail: None,
             origin: DiagnosticOrigin::PersistedFile,
+            ..Default::default()
         },
     ]);
     assert_eq!(state.diagnostic_logs.len(), 1);
@@ -4158,6 +4166,7 @@ fn update_section_registration_and_banner_dismiss_state() {
         from_cache: false,
         next_check_at: Some(chrono::Utc::now() + chrono::Duration::hours(12)),
         assets: Vec::new(),
+        ..Default::default()
     })));
     assert!(!state.update_banner_dismissed);
 
@@ -4176,6 +4185,7 @@ fn update_section_registration_and_banner_dismiss_state() {
         from_cache: true,
         next_check_at: Some(chrono::Utc::now() + chrono::Duration::hours(11)),
         assets: Vec::new(),
+        ..Default::default()
     })));
     assert!(state.update_banner_dismissed);
 
@@ -4193,6 +4203,7 @@ fn update_section_registration_and_banner_dismiss_state() {
         from_cache: false,
         next_check_at: Some(chrono::Utc::now() + chrono::Duration::hours(12)),
         assets: Vec::new(),
+        ..Default::default()
     })));
     assert!(!state.update_banner_dismissed);
 }
@@ -4263,7 +4274,7 @@ fn headless_self_update_check_confirm_cancel_progress_and_restart_flow() {
         modal.action,
         GuiConfirmAction::ApplyUpdate { force: false }
     ));
-    assert_eq!(modal.title, "Confirm Self-Update");
+    assert_eq!(modal.title, "Update Broomie");
     assert!(modal.message.contains("v0.6.0 -> v0.7.0"));
     assert!(modal.message.contains("macOS app (verified DMG"));
     assert!(modal.message.contains("SHA-256"));
@@ -4370,6 +4381,7 @@ fn headless_self_update_check_confirm_cancel_progress_and_restart_flow() {
             restart_required: true,
             relaunch_path: Some(PathBuf::from("/Applications/Broomie.app")),
             pending_installer: None,
+            ..Default::default()
         }));
     });
     rt.frame(0.0);
@@ -4460,6 +4472,7 @@ fn headless_update_tab_banner_cooldown_and_confirm_modal() {
         from_cache: true,
         next_check_at: Some(chrono::Utc::now() + chrono::Duration::hours(9)),
         assets: Vec::new(),
+        ..Default::default()
     })));
 
     let mut rt = new_headless_runtime(state, (1280.0, 900.0));
@@ -4523,6 +4536,7 @@ fn headless_update_tab_banner_cooldown_and_confirm_modal() {
             from_cache: false,
             next_check_at: Some(chrono::Utc::now() + chrono::Duration::hours(12)),
             assets: Vec::new(),
+            ..Default::default()
         })));
     });
     rt.frame(0.0);
@@ -6855,7 +6869,7 @@ async fn headless_cleanup_select_all_button_visible_above_table_and_toggles_acro
         GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::DevCaches));
     });
     rt.frame(0.0);
-    assert!(rt.find("dev-selection-summary").is_some());
+    assert!(rt.find("dev-selection-bar-summary").is_some());
     let dev_audit = broomie_gui::preview::audit_runtime_layout(&rt, (1280.0, 820.0));
     assert!(
         dev_audit.overflow_elements.is_empty(),
@@ -8326,6 +8340,8 @@ async fn headless_space_lens_staging_basket_and_collector_basket_tab_end_to_end(
                 nested_env_samples: vec![PathBuf::from("/home/user/ArchivedRepo/.env")],
                 nested_env_count: 1,
                 scan_truncated: false,
+                is_cloud_placeholder: false,
+                cloud_provider: None,
             },
         ]));
     });
@@ -8368,6 +8384,8 @@ async fn headless_space_lens_staging_basket_and_collector_basket_tab_end_to_end(
                 nested_env_samples: Vec::new(),
                 nested_env_count: 0,
                 scan_truncated: false,
+                is_cloud_placeholder: false,
+                cloud_provider: None,
             },
         ]));
     });
@@ -8380,6 +8398,46 @@ async fn headless_space_lens_staging_basket_and_collector_basket_tab_end_to_end(
     assert!(
         rt.state.confirm_modal.is_some(),
         "execute button must stay disabled when all basket items are hard-blocked"
+    );
+
+    // Cloud-only placeholder report renders non-blocking cloud warning callout and enables Execute.
+    rt.update(|s, _tx| {
+        if let Some(m) = &mut s.confirm_modal {
+            m.requires_checkbox = false;
+            m.is_danger = false;
+        }
+        s.apply_event(CoreEvent::CollectorBasketRisksReady(vec![
+            broomie_core::BasketItemRiskReport {
+                path: PathBuf::from("/home/user/ArchivedRepo"),
+                hard_blocked_reason: None,
+                nested_git_samples: Vec::new(),
+                nested_git_count: 0,
+                nested_env_samples: Vec::new(),
+                nested_env_count: 0,
+                scan_truncated: false,
+                is_cloud_placeholder: true,
+                cloud_provider: Some("OneDrive".to_string()),
+            },
+        ]));
+    });
+    rt.frame(0.0);
+    assert!(
+        rt.find("confirm-basket-cloud-placeholder-warning")
+            .is_some()
+    );
+    assert!(
+        rt.state
+            .confirm_modal
+            .as_ref()
+            .is_some_and(|m| !m.requires_checkbox)
+    );
+    let (ex_btn_x3, ex_btn_y3) = rt.find("confirm-execute-btn").expect("confirm-execute-btn");
+    rt.pointer_down(ex_btn_x3, ex_btn_y3);
+    rt.pointer_up(ex_btn_x3, ex_btn_y3);
+    rt.frame(0.0);
+    assert!(
+        rt.state.confirm_modal.is_none(),
+        "cloud-only placeholder warning must be non-blocking so Execute runs"
     );
 }
 
@@ -8882,6 +8940,7 @@ fn headless_self_update_with_background_work_surfaces_force_update_en_vi() {
             finished_at: None,
             event_count: 1,
             error: None,
+            dedup_key: None,
         });
 
         let mut rt = new_headless_runtime(state, (1280.0, 900.0));
@@ -9158,7 +9217,18 @@ async fn headless_empty_trash_recovery_cleaner_cta_and_screenshot_audit() {
     cleaner_rt.frame(0.05);
     assert!(cleaner_rt.find("cleaner-trash-pending-banner").is_some());
     assert!(cleaner_rt.find("cleaner-trash-pending-empty-btn").is_some());
+    assert!(cleaner_rt.find("cleaner-tools-trigger").is_some());
+    let (tx, ty) = cleaner_rt
+        .find("cleaner-tools-trigger")
+        .expect("cleaner-tools-trigger");
+    cleaner_rt.pointer_down(tx, ty);
+    cleaner_rt.pointer_up(tx, ty);
+    cleaner_rt.frame(0.0);
     assert!(cleaner_rt.find("cleaner-empty-trash-btn").is_some());
+    // Close overflow menu before interacting with post-clean banner
+    cleaner_rt.pointer_down(tx, ty);
+    cleaner_rt.pointer_up(tx, ty);
+    cleaner_rt.frame(0.0);
     assert!(
         cleaner_rt
             .find("cleaner-post-clean-impact-empty-trash-btn")
@@ -9993,18 +10063,26 @@ fn headless_update_available_popup_lifecycle_external_pkg_and_settings_controls(
     assert!(rt.find("update-popup-open-release-btn").is_some());
     assert!(rt.find("update-popup-update-btn").is_some());
 
-    // 2. Clicking Update Now closes update-available-modal and opens ApplyUpdate confirm modal.
+    // 2. Clicking Update Now when idle closes update-available-modal and starts update immediately
+    //    (zero double-modal friction); when background work is active it opens the Force confirm modal.
     let (ux, uy) = rt.find("update-popup-update-btn").expect("update btn");
     rt.pointer_down(ux, uy);
     rt.pointer_up(ux, uy);
     rt.frame(0.0);
     assert!(rt.state.update_available_modal.is_none());
-    assert!(rt.find("confirm-modal").is_some());
-    rt.update(|s, tx| GuiHost::dispatch_action(s, tx, GuiAction::ConfirmModalCancel));
+    assert!(rt.find("confirm-modal").is_none());
+    assert!(rt.state.update_applying);
+    assert!(rt.find("bottom-progress-bar").is_some());
+    assert!(rt.find("update-applying-strip").is_none());
+    rt.update(|s, _| {
+        s.update_applying = false;
+        s.update_progress = None;
+    });
     rt.frame(0.0);
 
-    // 3. Re-delivering the same 0.2.5 does NOT reopen after Remind Later; newer 0.2.6 DOES reopen.
+    // 3. Re-delivering 0.2.5 opens again only if not dismissed; Remind Later on 0.2.6 suppresses 0.2.6.
     rt.update(|s, _| {
+        s.dismissed_update_version = Some("0.2.5".to_string());
         s.apply_event(CoreEvent::UpdateCheckReady(mk_release(
             "0.2.5",
             "Repeat notes",
@@ -10296,4 +10374,152 @@ fn v11_space_lens_four_views_sticky_dock_gating_and_media_dupes_render_cleanly()
     assert!(rt.find("disk-media-select-similars-bar").is_some());
     assert!(rt.find("disk-media-thumb-0-0").is_some());
     assert!(rt.state.selected_media_paths.is_empty());
+}
+
+#[tokio::test]
+async fn gui_adapter_elevated_trash_guard_refuses_unconsented_and_succeeds_with_consent() {
+    use broomie_core::{DiagnosticCategory, ELEVATED_TRASH_UNSUPPORTED_ERROR_CODE};
+
+    let backend: Arc<dyn CoreBackend> =
+        Arc::new(MockCoreBackend::new().with_elevation_password("secret"));
+    let adapter = GuiAdapter::new(backend);
+    let mut state = adapter.initial_state();
+
+    adapter
+        .refresh_section(&mut state, GuiSection::Cleaner)
+        .await
+        .expect("refresh cleaner");
+    state.toggle_item_selection("system.linux:journalctl");
+    let items = state.selected_items_for_section(GuiSection::Cleaner);
+    let expected_trashed_bytes: u64 = items
+        .iter()
+        .filter(|i| i.requires_elevation.is_none())
+        .map(|i| i.size_bytes)
+        .sum();
+    assert!(items.iter().any(|i| i.id == "system.linux:journalctl"));
+    assert!(expected_trashed_bytes > 0);
+
+    // 1. Unconsented Trash call fails closed on elevated item and records ELEVATED_TRASH_UNSUPPORTED.
+    adapter
+        .clean_items_elevated(
+            &mut state,
+            items.clone(),
+            DeletionMode::Trash,
+            false,
+            ElevationCredential::Password(ElevationPassword::new("secret".to_string())),
+        )
+        .await
+        .expect("clean completes with partial failure");
+    let unconsented_sum = state.clean_summary.as_ref().expect("summary");
+    assert_eq!(unconsented_sum.failed_count, 1);
+    assert!(
+        state
+            .diagnostic_logs
+            .iter()
+            .any(|d| d.category == DiagnosticCategory::Elevation
+                && d.error_code.as_deref() == Some(ELEVATED_TRASH_UNSUPPORTED_ERROR_CODE))
+    );
+
+    // 2. Consented Trash call (`allow_permanent_for_elevated = true`) succeeds with 0 failures
+    //    and tracks ONLY the user Trash bytes in `post_clean_trash_pending_bytes`.
+    state.post_clean_trash_pending_bytes = 0;
+    adapter
+        .clean_items_elevated_with_options(
+            &mut state,
+            items,
+            DeletionMode::Trash,
+            false,
+            true,
+            ElevationCredential::Password(ElevationPassword::new("secret".to_string())),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("consented mixed clean succeeds");
+    let ok_sum = state.clean_summary.as_ref().expect("ok summary");
+    assert_eq!(ok_sum.failed_count, 0);
+    assert!(ok_sum.succeeded_count >= 2);
+    assert_eq!(state.post_clean_trash_pending_bytes, expected_trashed_bytes);
+}
+
+#[cfg(feature = "rune-ui")]
+#[test]
+fn gui_impact_card_hides_undo_for_elevated_only_trash_and_shows_for_mixed_trash() {
+    let backend = MockCoreBackend::new();
+    let elev_only_summary = CleanSummary {
+        session_id: "sess-elev-only".to_string(),
+        mode: DeletionMode::Trash,
+        freed_bytes: 32 * 1024 * 1024,
+        succeeded_count: 1,
+        failed_count: 0,
+        skipped_count: 0,
+        outcomes: vec![CleanItemOutcome {
+            item_id: "system.linux:coredump".to_string(),
+            path: PathBuf::from("/var/lib/systemd/coredump"),
+            size_bytes: 32 * 1024 * 1024,
+            outcome: "Deleted".to_string(),
+            error: None,
+        }],
+    };
+    assert_eq!(elev_only_summary.trashed_totals(), (0, 0));
+
+    let mixed_summary = CleanSummary {
+        session_id: "sess-mixed".to_string(),
+        mode: DeletionMode::Trash,
+        freed_bytes: 32 * 1024 * 1024 + 8192,
+        succeeded_count: 2,
+        failed_count: 0,
+        skipped_count: 0,
+        outcomes: vec![
+            CleanItemOutcome {
+                item_id: "system.common:thumbnails".to_string(),
+                path: PathBuf::from("/tmp/thumbs"),
+                size_bytes: 8192,
+                outcome: "Trashed".to_string(),
+                error: None,
+            },
+            CleanItemOutcome {
+                item_id: "system.linux:coredump".to_string(),
+                path: PathBuf::from("/var/lib/systemd/coredump"),
+                size_bytes: 32 * 1024 * 1024,
+                outcome: "Deleted".to_string(),
+                error: None,
+            },
+        ],
+    };
+    assert_eq!(mixed_summary.trashed_totals(), (1, 8192));
+
+    for (section, undo_key) in [
+        (GuiSection::Cleaner, "cleaner-post-clean-impact-undo-btn"),
+        (
+            GuiSection::Dashboard,
+            "dashboard-post-clean-impact-undo-btn",
+        ),
+        (GuiSection::DevCaches, "dev-post-clean-impact-undo-btn"),
+    ] {
+        let mut elev_state = GuiState::from_backend(&backend);
+        elev_state.section = section;
+        elev_state.apply_event(CoreEvent::CleanCompleted(elev_only_summary.clone()));
+        if section == GuiSection::DevCaches {
+            elev_state.dev_clean_report = Some(elev_only_summary.clone());
+        }
+        let mut elev_rt = broomie_gui::new_headless_runtime(elev_state, (1100.0, 760.0));
+        elev_rt.frame(0.0);
+        assert!(
+            elev_rt.find(undo_key).is_none(),
+            "section {section:?} must hide Undo (Trash) for elevated-only Trash batch"
+        );
+
+        let mut mixed_state = GuiState::from_backend(&backend);
+        mixed_state.section = section;
+        mixed_state.apply_event(CoreEvent::CleanCompleted(mixed_summary.clone()));
+        if section == GuiSection::DevCaches {
+            mixed_state.dev_clean_report = Some(mixed_summary.clone());
+        }
+        let mut mixed_rt = broomie_gui::new_headless_runtime(mixed_state, (1100.0, 760.0));
+        mixed_rt.frame(0.0);
+        assert!(
+            mixed_rt.find(undo_key).is_some(),
+            "section {section:?} must show Undo (Trash) for mixed Trash batch"
+        );
+    }
 }

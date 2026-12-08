@@ -46,7 +46,8 @@ fn v100_cli_version_manpage_and_completions() {
     let xdg_cache = tmp.path().join("xdg-cache");
     let xdg_state = tmp.path().join("xdg-state");
 
-    // 1. broomie --version == "broomie 1.0.0"
+    // 1. broomie --version == "broomie <CARGO_PKG_VERSION>"
+    let expected_ver = format!("broomie {}", env!("CARGO_PKG_VERSION"));
     let ver_out = Command::new(broomie_bin())
         .arg("--version")
         .env("BROOMIE_HOME", &home)
@@ -56,7 +57,7 @@ fn v100_cli_version_manpage_and_completions() {
     assert!(ver_out.status.success());
     assert_eq!(
         String::from_utf8_lossy(&ver_out.stdout).trim(),
-        "broomie 1.0.0"
+        expected_ver
     );
     assert!(ver_out.stderr.is_empty());
 
@@ -94,10 +95,11 @@ fn v100_cli_version_manpage_and_completions() {
     );
 
     let roff = String::from_utf8(man_out_1.stdout).expect("manpage must be valid UTF-8");
-    assert!(
-        roff.contains(r#".TH BROOMIE 1 "" "broomie 1.0.0""#),
-        "missing .TH BROOMIE 1 1.0.0 header"
+    let expected_th = format!(
+        r#".TH BROOMIE 1 "" "broomie {}""#,
+        env!("CARGO_PKG_VERSION")
     );
+    assert!(roff.contains(&expected_th), "missing {expected_th} header");
     for section in [
         ".SH NAME",
         ".SH SYNOPSIS",

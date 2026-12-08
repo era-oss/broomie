@@ -58,24 +58,23 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                     tr(state.language, "tab.short.junk_radar"),
                 )
             };
-        let sub_labels = [
-            lbl_overview,
-            lbl_bw,
-            lbl_sensors,
-            lbl_boot,
-            lbl_net_intel,
-            lbl_triggers,
-            lbl_radar,
-        ];
-        let active_idx = match state.monitor_subview {
-            MonitorSubView::Overview => 0,
-            MonitorSubView::Bandwidth => 1,
-            MonitorSubView::Sensors => 2,
-            MonitorSubView::Boot => 3,
-            MonitorSubView::NetworkIntel => 4,
-            MonitorSubView::TriggersLocks => 5,
-            MonitorSubView::JunkRadar => 6,
-        };
+        let visible = MonitorSubView::visible_list(state.ui_mode());
+        let sub_labels: Vec<&str> = visible
+            .iter()
+            .map(|s| match s {
+                MonitorSubView::Overview => lbl_overview,
+                MonitorSubView::Bandwidth => lbl_bw,
+                MonitorSubView::Sensors => lbl_sensors,
+                MonitorSubView::Boot => lbl_boot,
+                MonitorSubView::NetworkIntel => lbl_net_intel,
+                MonitorSubView::TriggersLocks => lbl_triggers,
+                MonitorSubView::JunkRadar => lbl_radar,
+            })
+            .collect();
+        let active_idx = visible
+            .iter()
+            .position(|&s| s == state.monitor_subview)
+            .unwrap_or(0);
         let right_badge = if state.monitor_preset_mode {
             Some(Span::styled(
                 format!(" {} ", tr(state.language, "monitor.preset_mode_banner")),
@@ -2946,6 +2945,21 @@ fn render_triggers_locks_view(frame: &mut Frame<'_>, area: Rect, state: &mut App
                 lines.push(Line::from(format!(
                     "• {} ({} {} {}) -> {}",
                     r.name, r.metric, r.comparator, r.threshold_value, r.action_kind
+                )));
+            }
+        }
+        if !state.trigger_alerts.is_empty() {
+            lines.push(Line::from(""));
+            for alert in state.trigger_alerts.iter().rev().take(3) {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "! {} ({:.1} / {:.1}) · {}",
+                        alert.rule_name,
+                        alert.observed_value,
+                        alert.threshold_value,
+                        alert.triggered_at.format("%H:%M:%S")
+                    ),
+                    Style::default().fg(palette.warning),
                 )));
             }
         }

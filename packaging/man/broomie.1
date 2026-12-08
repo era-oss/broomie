@@ -579,6 +579,42 @@ Skip interactive confirmation prompt when \-\-apply is used
 Output machine\-readable JSON
 .RE
 .TP
+\fBbroomie permissions\fR
+Manage macOS TCC permissions and persistent code\-signing stabilization
+.RS
+.TP
+\fBbroomie permissions status\fR
+Inspect current macOS code\-signing identity and TCC update\-persistence status
+.RS
+.TP
+\fB\-\-path\fR
+Optional path to a .app bundle or executable (defaults to active Broomie.app or executable)
+.TP
+\fB\-\-json\fR
+Output machine\-readable JSON
+.RE
+.TP
+\fBbroomie permissions stabilize\-signing\fR
+Re\-sign an ad\-hoc Broomie.app bundle or binary with a persistent local code\-signing certificate
+.RS
+.TP
+\fB\-\-path\fR
+Path to the .app bundle or executable to stabilize (defaults to active Broomie.app or /Applications/Broomie.app)
+.TP
+\fB\-\-trust\-codesign\fR
+Add user\-scoped code\-signing\-only trust for the local certificate (`security add\-trusted\-cert \-p codeSign`)
+.TP
+\fB\-\-reset\-tcc\fR
+Reset stale macOS TCC grants (`tccutil reset All <bundle\-id>`) after signing for a clean one\-time re\-grant
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
+.TP
+\fB\-\-json\fR
+Output machine\-readable JSON
+.RE
+.RE
+.TP
 \fBbroomie analyze\fR
 Analyze disk usage tree and find large/old files
 .RS

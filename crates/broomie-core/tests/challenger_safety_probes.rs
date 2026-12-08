@@ -1299,3 +1299,230 @@ fn sec04_elevated_clean_refuses_trash_mode_and_plan_path_mismatch() {
     assert!(tampered_runner.executed_commands().is_empty());
     assert!(safe_file.exists());
 }
+
+#[tokio::test]
+async fn sec04b_mixed_trash_batch_fails_closed_unless_explicitly_consented_and_real_backend_executes_coredump()
+ {
+    use broomie_core::{
+        CoreBackend, CoreCommand, CoreEvent, DiagnosticCategory,
+        ELEVATED_TRASH_UNSUPPORTED_ERROR_CODE, RealCoreBackend, classify_clean_outcome_error,
+        infer_diagnostic_category,
+    };
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cache_dir = home.join(".cache/mixed_elev");
+    std::fs::create_dir_all(&cache_dir).expect("mkdir");
+    let trash_dir = home.join(".local/share/Trash");
+    std::fs::create_dir_all(&trash_dir).expect("mkdir trash");
+    let user_file = cache_dir.join("user_cache.bin");
+    std::fs::write(&user_file, b"user-cache-payload").expect("write user_file");
+
+    let coredump_dir = tmp.path().join("var_lib_systemd_coredump");
+    std::fs::create_dir_all(&coredump_dir).expect("mkdir coredump");
+    let coredump_str = coredump_dir.to_string_lossy().into_owned();
+    let find_args = vec![
+        coredump_str.clone(),
+        "-mindepth".to_string(),
+        "1".to_string(),
+        "-maxdepth".to_string(),
+        "1".to_string(),
+        "-type".to_string(),
+        "f".to_string(),
+        "-name".to_string(),
+        "core.*".to_string(),
+        "-delete".to_string(),
+    ];
+    let find_arg_refs: Vec<&str> = find_args.iter().map(String::as_str).collect();
+
+    let paths = StandardPaths::for_home(home);
+    let profile = fake_user_profile();
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+
+    let user_item = make_file_item("user.cache", user_file.clone(), Some(cache_dir.clone()), 18);
+    let coredump_item = CleanItem {
+        id: "system.linux:coredump".to_string(),
+        cleaner_id: "system.linux".to_string(),
+        label: "systemd Coredump Files (core.*)".to_string(),
+        path: coredump_dir.clone(),
+        allowed_root: None,
+        size_bytes: 4096,
+        file_count: 1,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::CliCommand {
+            program: "find".to_string(),
+            args: find_args.clone(),
+        },
+        selected_by_default: false,
+        requires_elevation: ElevationPlan::for_command(
+            &profile,
+            "find",
+            &find_arg_refs,
+            "Clear systemd coredump files",
+        ),
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+
+    // 1. SafetyGuard unconsented Trash call still fails closed on coredump without calling ElevationRunner.
+    let unconsented_runner = MockElevationRunner::new().with_passwordless(true);
+    let unconsented = guard
+        .execute_clean_elevated_with_progress(
+            std::slice::from_ref(&coredump_item),
+            DeletionMode::Trash,
+            false,
+            &ElevationCredential::NativePrompt,
+            &unconsented_runner,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+            None,
+        )
+        .expect("unconsented trash refusal completes");
+    assert_eq!(unconsented.succeeded_count, 0);
+    assert_eq!(unconsented.failed_count, 1);
+    assert!(unconsented_runner.executed_commands().is_empty());
+    let refusal_msg = unconsented.outcomes[0]
+        .error
+        .as_deref()
+        .expect("refusal message");
+    assert!(refusal_msg.starts_with("Refused elevated destructive command in Trash mode"));
+    assert_eq!(
+        classify_clean_outcome_error(refusal_msg),
+        (
+            DiagnosticCategory::Elevation,
+            ELEVATED_TRASH_UNSUPPORTED_ERROR_CODE
+        )
+    );
+    assert_eq!(
+        infer_diagnostic_category(
+            "system.linux:coredump",
+            refusal_msg,
+            Some(&coredump_str),
+            None
+        ),
+        DiagnosticCategory::Elevation
+    );
+
+    // 2. RealCoreBackend with explicit consent (`allow_permanent_for_elevated: true`):
+    //    (a) Wrong password aborts upfront BEFORE trashing `user_file`!
+    let db = StorageDb::open_in_memory().expect("in-memory db");
+    let runner = Arc::new(
+        MockElevationRunner::new()
+            .with_expected_password("hunter2")
+            .with_passwordless(false),
+    );
+    let backend = RealCoreBackend::with_context(
+        profile,
+        paths,
+        broomie_core::BroomieConfig::default(),
+        Some(db),
+    )
+    .expect("real backend")
+    .with_elevation_runner(runner.clone());
+
+    let (tx_bad, _rx_bad) = mpsc::channel(16);
+    let auth_err = backend
+        .execute(
+            CoreCommand::CleanItemsElevated {
+                items: vec![user_item.clone(), coredump_item.clone()],
+                mode: DeletionMode::Trash,
+                allow_active: false,
+                credential: ElevationCredential::Password(ElevationPassword::new(
+                    "wrong".to_string(),
+                )),
+                allow_permanent_for_elevated: true,
+            },
+            tx_bad,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("wrong password must abort before mutating user item");
+    assert!(matches!(auth_err, BroomieError::ElevationAuthFailed(_)));
+    assert!(
+        user_file.exists(),
+        "user file must remain untouched on upfront auth failure"
+    );
+    assert!(runner.executed_commands().is_empty());
+
+    //    (b) Valid password moves user item to Trash AND executes coredump permanently (ok=2, fail=0).
+    let (tx_ok, mut rx_ok) = mpsc::channel(16);
+    backend
+        .execute(
+            CoreCommand::CleanItemsElevated {
+                items: vec![user_item, coredump_item],
+                mode: DeletionMode::Trash,
+                allow_active: false,
+                credential: ElevationCredential::Password(ElevationPassword::new(
+                    "hunter2".to_string(),
+                )),
+                allow_permanent_for_elevated: true,
+            },
+            tx_ok,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("consented mixed clean succeeds");
+    let mut summary = None;
+    while let Ok(ev) = rx_ok.try_recv() {
+        if let CoreEvent::CleanCompleted(s) = ev {
+            summary = Some(s);
+        }
+    }
+    let summary = summary.expect("CleanCompleted");
+    assert_eq!(summary.mode, DeletionMode::Trash);
+    assert_eq!(summary.succeeded_count, 2);
+    assert_eq!(summary.failed_count, 0);
+    assert!(!user_file.exists(), "user file should have moved to Trash");
+    assert_eq!(summary.trashed_totals(), (1, 18));
+    assert!(
+        summary
+            .outcomes
+            .iter()
+            .any(|o| o.item_id == "user.cache" && o.outcome == "Trashed")
+    );
+    assert!(
+        summary
+            .outcomes
+            .iter()
+            .any(|o| o.item_id == "system.linux:coredump" && o.outcome == "Deleted")
+    );
+    assert_eq!(runner.executed_commands().len(), 1);
+    assert!(
+        runner.executed_commands()[0]
+            .1
+            .iter()
+            .any(|arg| arg.contains(&coredump_str))
+    );
+
+    let (tx_logs, mut rx_logs) = mpsc::channel(8);
+    backend
+        .execute(
+            CoreCommand::ListAuditLogs { limit: 10 },
+            tx_logs,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("list audit logs");
+    let audits = match rx_logs.try_recv().ok() {
+        Some(CoreEvent::AuditLogsReady(logs)) => logs,
+        other => panic!("expected AuditLogsReady, got {other:?}"),
+    };
+    assert!(
+        audits
+            .iter()
+            .any(|a| a.cleaner_id == "challenger.safety" && a.deletion_mode == "Trash")
+    );
+    assert!(
+        audits
+            .iter()
+            .any(|a| a.cleaner_id == "system.linux" && a.deletion_mode == "Elevated")
+    );
+}

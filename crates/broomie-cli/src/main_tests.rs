@@ -606,8 +606,7 @@ impl CoreBackend for NativePromptMockBackend {
 async fn clean_elevate_interactive_retry_and_json_output() {
     let backend: Arc<dyn CoreBackend> =
         Arc::new(MockCoreBackend::new().with_elevation_password("hunter2"));
-    let cli =
-        Cli::try_parse_from(["broomie", "clean", "--elevate", "-y", "--json"]).expect("parse");
+    let cli = Cli::try_parse_from(["broomie", "clean", "--elevate", "--json"]).expect("parse");
     let password_policy = PasswordPolicy::scripted(["wrong-pass", "hunter2"]);
     let mut out = Vec::new();
 
@@ -661,7 +660,8 @@ async fn clean_elevate_fails_after_three_wrong_passwords_with_zero_items_cleaned
         other => panic!("unexpected event: {other:?}"),
     };
 
-    let cli = Cli::try_parse_from(["broomie", "clean", "--elevate", "-y"]).expect("parse");
+    let cli =
+        Cli::try_parse_from(["broomie", "clean", "--elevate", "--permanent", "-y"]).expect("parse");
     let password_policy = PasswordPolicy::scripted(["bad1", "bad2", "bad3"]);
     let mut out = Vec::new();
 
@@ -727,6 +727,7 @@ async fn clean_password_stdin_requires_yes_and_runs_single_attempt() {
         "broomie",
         "clean",
         "--elevate",
+        "--permanent",
         "--password-stdin",
         "-y",
         "--json",
@@ -751,8 +752,15 @@ async fn clean_password_stdin_requires_yes_and_runs_single_attempt() {
     );
 
     // Wrong password with --password-stdin fails on first attempt without retrying
-    let cli_bad = Cli::try_parse_from(["broomie", "clean", "--elevate", "--password-stdin", "-y"])
-        .expect("parse");
+    let cli_bad = Cli::try_parse_from([
+        "broomie",
+        "clean",
+        "--elevate",
+        "--permanent",
+        "--password-stdin",
+        "-y",
+    ])
+    .expect("parse");
     let mut out_bad = Vec::new();
     let bad_err = execute_cli_with_policies(
         cli_bad,
@@ -775,7 +783,8 @@ async fn clean_password_stdin_requires_yes_and_runs_single_attempt() {
 async fn clean_elevate_prompt_cancellation_stops_without_retrying() {
     let backend: Arc<dyn CoreBackend> =
         Arc::new(MockCoreBackend::new().with_elevation_password("hunter2"));
-    let cli = Cli::try_parse_from(["broomie", "clean", "--elevate", "-y"]).expect("parse");
+    let cli =
+        Cli::try_parse_from(["broomie", "clean", "--elevate", "--permanent", "-y"]).expect("parse");
     let policy = PasswordPolicy::scripted_results([
         Err("elevation authentication cancelled".to_string()),
         Ok("hunter2".to_string()),
@@ -884,8 +893,15 @@ async fn clean_elevate_native_prompt_profile_uses_native_credential_without_pass
 
     let mock = Arc::new(NativePromptMockBackend::new(win_profile));
     let backend: Arc<dyn CoreBackend> = mock.clone();
-    let cli =
-        Cli::try_parse_from(["broomie", "clean", "--elevate", "-y", "--json"]).expect("parse");
+    let cli = Cli::try_parse_from([
+        "broomie",
+        "clean",
+        "--elevate",
+        "--permanent",
+        "-y",
+        "--json",
+    ])
+    .expect("parse");
     let password_policy = PasswordPolicy::scripted(Vec::<String>::new());
     let mut out = Vec::new();
 
@@ -949,8 +965,15 @@ async fn clean_elevate_confirmation_mentions_admin_items_and_passwordless_fallba
             .with_passwordless_elevation(true)
             .with_elevation_password("fallback-pw"),
     );
-    let cli_fb =
-        Cli::try_parse_from(["broomie", "clean", "--elevate", "-y", "--json"]).expect("parse");
+    let cli_fb = Cli::try_parse_from([
+        "broomie",
+        "clean",
+        "--elevate",
+        "--permanent",
+        "-y",
+        "--json",
+    ])
+    .expect("parse");
     let mut out_fb = Vec::new();
     execute_cli_with_policies(
         cli_fb,
@@ -963,6 +986,221 @@ async fn clean_elevate_confirmation_mentions_admin_items_and_passwordless_fallba
     .expect("should fall back from failed passwordless probe to interactive prompt");
     let val_fb: serde_json::Value = serde_json::from_slice(&out_fb).expect("valid json");
     assert_eq!(val_fb["failed_count"], 0);
+}
+
+#[tokio::test]
+async fn clean_elevate_yes_fails_closed_in_trash_mode_and_interactive_confirm_allows_permanent() {
+    let linux_profile = MockCoreBackend::new().profile();
+    let spy = Arc::new(NativePromptMockBackend {
+        inner: MockCoreBackend::new().with_elevation_password("hunter2"),
+        profile: linux_profile,
+        dispatched: Mutex::new(Vec::new()),
+    });
+    let backend: Arc<dyn CoreBackend> = spy.clone();
+
+    // (a1) Non-interactive `broomie clean --elevate -y --json` in default Trash mode must fail closed
+    // on elevated items (allow_permanent_for_elevated = false) while trashing normal user items.
+    let cli_yes =
+        Cli::try_parse_from(["broomie", "clean", "--elevate", "-y", "--json"]).expect("parse");
+    let mut out_yes = Vec::new();
+    execute_cli_with_policies(
+        cli_yes,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &PasswordPolicy::scripted(["hunter2"]),
+        &mut out_yes,
+    )
+    .await
+    .expect("mixed batch finishes with refused elevated item outcome");
+
+    let val_yes: serde_json::Value = serde_json::from_slice(&out_yes).expect("valid json");
+    assert_eq!(val_yes["mode"], "Trash");
+    assert_eq!(val_yes["failed_count"], 1);
+    let outcomes_yes = val_yes["outcomes"].as_array().expect("outcomes");
+    let elev_outcome = outcomes_yes
+        .iter()
+        .find(|o| o["item_id"] == "system.linux:journalctl")
+        .expect("elevated outcome present");
+    assert_eq!(elev_outcome["outcome"], "Failed");
+    let refusal_err = elev_outcome["error"].as_str().expect("refusal error msg");
+    assert_eq!(
+        broomie_core::classify_clean_outcome_error(refusal_err),
+        (
+            broomie_core::DiagnosticCategory::Elevation,
+            broomie_core::ELEVATED_TRASH_UNSUPPORTED_ERROR_CODE
+        )
+    );
+    assert!(
+        outcomes_yes
+            .iter()
+            .any(|o| o["item_id"] == "system.common:thumbnails" && o["outcome"] == "Trashed"),
+        "user item should still move to Trash: {outcomes_yes:?}"
+    );
+    assert!(spy.take_commands().iter().any(|cmd| matches!(
+        cmd,
+        CoreCommand::CleanItemsElevated {
+            mode: broomie_core::DeletionMode::Trash,
+            allow_permanent_for_elevated: false,
+            ..
+        }
+    )));
+
+    // (a2) Elevated-only `broomie clean --only system.linux:journalctl --elevate --password-stdin -y`
+    // fails closed with non-zero error because all selected items were refused.
+    let cli_elev_only = Cli::try_parse_from([
+        "broomie",
+        "clean",
+        "--only",
+        "system.linux:journalctl",
+        "--elevate",
+        "--password-stdin",
+        "-y",
+        "--json",
+    ])
+    .expect("parse");
+    let mut out_elev_only = Vec::new();
+    let err_elev_only = execute_cli_with_policies(
+        cli_elev_only,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &PasswordPolicy::from_stdin("hunter2\n"),
+        &mut out_elev_only,
+    )
+    .await
+    .expect_err("elevated-only Trash clean with -y must fail closed");
+    assert!(
+        err_elev_only
+            .to_string()
+            .contains("clean failed for all 1 attempted item(s)"),
+        "unexpected error: {err_elev_only}"
+    );
+    let elev_only_val: serde_json::Value =
+        serde_json::from_slice(&out_elev_only).expect("valid json");
+    assert_eq!(elev_only_val["failed_count"], 1);
+    assert_eq!(elev_only_val["outcomes"][0]["outcome"], "Failed");
+    assert_eq!(
+        broomie_core::classify_clean_outcome_error(
+            elev_only_val["outcomes"][0]["error"]
+                .as_str()
+                .expect("refusal err")
+        ),
+        (
+            broomie_core::DiagnosticCategory::Elevation,
+            broomie_core::ELEVATED_TRASH_UNSUPPORTED_ERROR_CODE
+        )
+    );
+    assert!(spy.take_commands().iter().any(|cmd| matches!(
+        cmd,
+        CoreCommand::CleanItemsElevated {
+            mode: broomie_core::DeletionMode::Trash,
+            allow_permanent_for_elevated: false,
+            ..
+        }
+    )));
+
+    // (a3) `--apply-plan <trash-plan> --elevate --password-stdin -y` also fails closed on elevated items.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let plan_path = dir.path().join("trash-plan.json");
+    let cli_plan = Cli::try_parse_from([
+        "broomie",
+        "plan",
+        "--profile",
+        "quick",
+        "--mode",
+        "trash",
+        "--out",
+        &plan_path.to_string_lossy(),
+    ])
+    .expect("parse plan");
+    let mut out_plan = Vec::new();
+    execute_cli(cli_plan, backend.clone(), &mut out_plan)
+        .await
+        .expect("plan succeeds");
+    let _ = spy.take_commands();
+
+    let cli_apply_yes = Cli::try_parse_from([
+        "broomie",
+        "clean",
+        "--apply-plan",
+        &plan_path.to_string_lossy(),
+        "--elevate",
+        "--password-stdin",
+        "-y",
+        "--json",
+    ])
+    .expect("parse apply-plan");
+    let mut out_apply_yes = Vec::new();
+    execute_cli_with_policies(
+        cli_apply_yes,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &PasswordPolicy::from_stdin("hunter2\n"),
+        &mut out_apply_yes,
+    )
+    .await
+    .expect("apply-plan Trash with -y executes user items and refuses elevated items");
+    let val_apply: serde_json::Value = serde_json::from_slice(&out_apply_yes).expect("valid json");
+    assert_eq!(val_apply["mode"], "Trash");
+    assert_eq!(val_apply["failed_count"], 1);
+    assert!(spy.take_commands().iter().any(|cmd| matches!(
+        cmd,
+        CoreCommand::CleanItemsElevated {
+            mode: broomie_core::DeletionMode::Trash,
+            allow_permanent_for_elevated: false,
+            ..
+        }
+    )));
+
+    // (b) Interactive `broomie clean --elevate --json` shows the permanent-removal warning
+    // and, after confirmation, runs with `allow_permanent_for_elevated = true`.
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let cli_interactive =
+        Cli::try_parse_from(["broomie", "clean", "--elevate", "--json"]).expect("parse");
+    let mut out_interactive = Vec::new();
+    execute_cli_with_policies(
+        cli_interactive,
+        backend,
+        &ConfirmPolicy::CaptureYes(captured.clone()),
+        &PasswordPolicy::scripted(["hunter2"]),
+        &mut out_interactive,
+    )
+    .await
+    .expect("confirmed interactive Trash clean should succeed");
+
+    let prompts = captured.lock().expect("lock").clone();
+    assert_eq!(prompts.len(), 1);
+    assert!(
+        prompts[0].contains(
+            "Elevated system items cannot move to Trash and will be permanently removed."
+        ),
+        "missing Trash permanent warning in prompt: {}",
+        prompts[0]
+    );
+
+    let val_int: serde_json::Value = serde_json::from_slice(&out_interactive).expect("valid json");
+    assert_eq!(val_int["mode"], "Trash");
+    assert_eq!(val_int["failed_count"], 0);
+    let outcomes_int = val_int["outcomes"].as_array().expect("outcomes");
+    assert!(
+        outcomes_int
+            .iter()
+            .any(|o| o["item_id"] == "system.linux:journalctl" && o["outcome"] == "Deleted"),
+        "confirmed interactive run should execute elevated item: {outcomes_int:?}"
+    );
+    assert!(
+        outcomes_int
+            .iter()
+            .any(|o| o["item_id"] == "system.common:thumbnails" && o["outcome"] == "Trashed"),
+        "user item should move to Trash: {outcomes_int:?}"
+    );
+    assert!(spy.take_commands().iter().any(|cmd| matches!(
+        cmd,
+        CoreCommand::CleanItemsElevated {
+            mode: broomie_core::DeletionMode::Trash,
+            allow_permanent_for_elevated: true,
+            ..
+        }
+    )));
 }
 
 #[tokio::test]
@@ -3177,6 +3415,7 @@ async fn cli_update_check_apply_conflict_and_confirmation_cancellation() {
                 restart_required: true,
                 relaunch_path: None,
                 pending_installer: None,
+                ..Default::default()
             })
         },
         &mut out_yes_human,
@@ -3212,6 +3451,7 @@ async fn cli_update_check_apply_conflict_and_confirmation_cancellation() {
                 restart_required: true,
                 relaunch_path: None,
                 pending_installer: None,
+                ..Default::default()
             })
         },
         &mut out_yes_json,
@@ -3421,6 +3661,7 @@ async fn cli_update_apply_refuses_busy_daemon_and_force_overrides() {
                 restart_required: true,
                 relaunch_path: None,
                 pending_installer: None,
+                ..Default::default()
             })
         },
         &mut out2,
@@ -3624,6 +3865,7 @@ async fn cli_connected_daemon_update_waits_for_exit_and_terminates_stubborn_daem
                 restart_required: true,
                 relaunch_path: None,
                 pending_installer: None,
+                ..Default::default()
             })
         },
         &mut out,
@@ -4392,6 +4634,7 @@ async fn cli_update_force_flag_and_stderr_notice_guards() {
         from_cache: true,
         next_check_at: mock_res.next_check_at,
         assets: Vec::new(),
+        etag: None,
     };
     let mut human_out = Vec::new();
     crate::commands::status::write_update_result(&mut human_out, &cached_sample, false)
@@ -11202,9 +11445,10 @@ async fn manpage_command_is_deterministic_and_documents_all_sections_and_subcomm
         text.contains(&expected_th),
         "missing expected .TH header {expected_th}"
     );
+    let expected_ver = format!("broomie {}", env!("CARGO_PKG_VERSION"));
     assert!(
-        text.contains("broomie 1.0.0"),
-        "manpage should report version 1.0.0"
+        text.contains(&expected_ver),
+        "manpage should report version {expected_ver}"
     );
 
     for section in [
@@ -11540,4 +11784,147 @@ async fn cli06_cli07_cli08_dupes_script_ssh_views_and_upgrade_exit_codes() {
     assert_eq!(ssh_val["color_by"], "BySize");
     assert_eq!(ssh_val["entry_count"], 1);
     assert_eq!(ssh_val["target"]["host"], "homelab.local");
+}
+
+#[tokio::test]
+async fn permissions_status_and_stabilize_signing_cli_and_formatting() {
+    use crate::cli::PermissionsSubcommand;
+    use crate::commands::command_supports_update_notice;
+    use crate::commands::doctor::{DoctorReport, doctor_macos_signing_from_info, write_human};
+    use crate::commands::permissions::{signing_output_from_info, write_signing_status_human};
+    use broomie_core::{MacosSignatureInfo, MacosSigningKind};
+
+    let status_cli = Cli::try_parse_from(["broomie", "permissions", "status", "--json"])
+        .expect("parse permissions status --json");
+    assert!(!command_supports_update_notice(&status_cli.command));
+    let status_human_cli = Cli::try_parse_from(["broomie", "permissions", "status"])
+        .expect("parse permissions status");
+    assert!(command_supports_update_notice(&status_human_cli.command));
+
+    let stabilize_cli = Cli::try_parse_from([
+        "broomie",
+        "permissions",
+        "stabilize-signing",
+        "--path",
+        "/Applications/Broomie.app",
+        "--trust-codesign",
+        "--reset-tcc",
+        "-y",
+        "--json",
+    ])
+    .expect("parse permissions stabilize-signing");
+    match &stabilize_cli.command {
+        Some(Commands::Permissions(args)) => match &args.command {
+            PermissionsSubcommand::StabilizeSigning {
+                path,
+                trust_codesign,
+                reset_tcc,
+                yes,
+                json,
+            } => {
+                assert_eq!(
+                    path.as_deref(),
+                    Some(std::path::Path::new("/Applications/Broomie.app"))
+                );
+                assert!(*trust_codesign);
+                assert!(*reset_tcc);
+                assert!(*yes);
+                assert!(*json);
+            }
+            PermissionsSubcommand::Status { .. } => {
+                panic!("unexpected permissions subcommand: Status")
+            }
+        },
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    // On Linux (MockCoreBackend defaults to Linux), `permissions status --json` reports unsupported cleanly.
+    let backend = mock_backend();
+    if !matches!(backend.profile().os, OsKind::MacOs { .. }) {
+        let mut out = Vec::new();
+        execute_cli(status_cli, backend.clone(), &mut out)
+            .await
+            .expect("permissions status --json succeeds on non-macOS");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out).expect("parse permissions status json");
+        assert_eq!(parsed["supported"], false);
+        assert_eq!(parsed["signing_mode"], "unsupported");
+        assert_eq!(parsed["tcc_persists_across_updates"], false);
+
+        let mut err_out = Vec::new();
+        let err = execute_cli(stabilize_cli, backend.clone(), &mut err_out)
+            .await
+            .expect_err("stabilize-signing must reject non-macOS");
+        assert!(err.to_string().contains("only supported on macOS"));
+    }
+
+    // Verify rendering across Developer ID, LocalCertificate, and AdHoc signature fixtures.
+    let dev_id = MacosSignatureInfo {
+        kind: MacosSigningKind::AppleDeveloperId {
+            authority: "Developer ID Application: Broomie Team (ABCDE12345)".to_string(),
+            team_id: Some("ABCDE12345".to_string()),
+        },
+        identifier: Some("dev.broomie.app".to_string()),
+        designated_requirement: Some("identifier \"dev.broomie.app\" and teamid".to_string()),
+        preserves_tcc_across_updates: true,
+    };
+    let local_cert = MacosSignatureInfo {
+        kind: MacosSigningKind::LocalCertificate {
+            authority: "Broomie Local Code Signing".to_string(),
+            cert_sha1: Some("0123456789ABCDEF0123456789ABCDEF01234567".to_string()),
+        },
+        identifier: Some("dev.broomie.app".to_string()),
+        designated_requirement: Some(
+            "identifier \"dev.broomie.app\" and certificate leaf = H\"012345\"".to_string(),
+        ),
+        preserves_tcc_across_updates: true,
+    };
+    let adhoc = MacosSignatureInfo {
+        kind: MacosSigningKind::AdHoc {
+            cdhash: Some("deadbeef".to_string()),
+        },
+        identifier: Some("dev.broomie.app".to_string()),
+        designated_requirement: Some("cdhash H\"deadbeef\"".to_string()),
+        preserves_tcc_across_updates: false,
+    };
+
+    for (info, expected_mode, expected_persist) in [
+        (&dev_id, "developer-id", true),
+        (&local_cert, "local-certificate", true),
+        (&adhoc, "adhoc", false),
+    ] {
+        let perm_out = signing_output_from_info(
+            true,
+            Some(PathBuf::from("/Applications/Broomie.app")),
+            Some(info),
+            None,
+        );
+        assert_eq!(perm_out.signing_mode, expected_mode);
+        assert_eq!(perm_out.tcc_persists_across_updates, expected_persist);
+        let mut buf = Vec::new();
+        write_signing_status_human(&mut buf, &perm_out).expect("render permissions human");
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(text.contains(expected_mode));
+        assert!(text.contains(&expected_persist.to_string()));
+
+        let doc_sig = doctor_macos_signing_from_info(info);
+        assert_eq!(doc_sig.signing_mode, expected_mode);
+        assert_eq!(doc_sig.tcc_persists_across_updates, expected_persist);
+        let report = DoctorReport {
+            platform: backend.profile(),
+            paths: backend.paths(),
+            config_path: backend.paths().broomie_config_path(),
+            config_exists: false,
+            user_rules_dir: backend.paths().broomie_user_rules_dir(),
+            telemetry_db: backend.paths().broomie_telemetry_db(),
+            log_file: backend.paths().broomie_log_file(),
+            macos_code_signing: Some(doc_sig),
+        };
+        let mut doc_buf = Vec::new();
+        write_human(&mut doc_buf, &report).expect("render doctor human");
+        let doc_text = String::from_utf8(doc_buf).expect("utf8");
+        assert!(doc_text.contains("macOS Code Signing"));
+        assert!(doc_text.contains(expected_mode));
+        assert!(doc_text.contains("tcc_persists_across_updates:"));
+    }
 }

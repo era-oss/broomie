@@ -31,6 +31,19 @@ impl AgentsSubView {
             Self::Proposals => "agents.tab_proposals",
         }
     }
+
+    #[must_use]
+    pub const fn is_power_only(self) -> bool {
+        matches!(
+            self,
+            Self::McpSecurity | Self::FlightRecorder | Self::Proposals
+        )
+    }
+
+    #[must_use]
+    pub const fn visible_in(self, mode: super::GuiUiMode) -> bool {
+        !self.is_power_only() || mode.is_power()
+    }
 }
 
 /// Flattened coding-agent row used for rendering the agent tree in a table or inspector list.

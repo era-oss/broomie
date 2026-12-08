@@ -17,8 +17,11 @@ use crate::action::Action;
 use crate::error::TuiError;
 
 use super::runtime::{
-    GUARD_PANIC_ACTIVE, TaskKind, TaskTracker, apply_tagged_core_msg,
-    claim_panic_restore_for_thread, handle_shutdown_daemon_effect, prepare_force_update_backend,
+    DaemonJobsPollResult, FAST_UI_TICK, GUARD_PANIC_ACTIVE, IDLE_UI_TICK, SpawnOutcome, TaskKind,
+    TaskTracker, apply_daemon_jobs_poll_result, apply_tagged_core_msg,
+    claim_panic_restore_for_thread, dispatch_core_command_in_tui, handle_shutdown_daemon_effect,
+    maybe_spawn_daemon_jobs_poll, prepare_force_update_backend, should_poll_daemon_jobs,
+    tui_ui_tick_interval,
 };
 use super::state::BusyOp;
 use broomie_core::MockCoreBackend;
@@ -423,8 +426,10 @@ async fn task_kind_does_not_alias_distinct_commands_or_cancel_siblings() {
         }
     }
 
-    // Re-spawning the SAME cancellable scan kind MUST cancel the older generation
-    tracker.spawn(backend.clone(), CoreCommand::RunSmartCareScan, tx.clone());
+    // Re-spawning the SAME dedup scan kind while in-flight MUST return AlreadyRunning
+    // with ZERO cancel-restart, ZERO duplicate spawn, and ZERO queue.
+    let outcome = tracker.spawn(backend.clone(), CoreCommand::RunSmartCareScan, tx.clone());
+    assert_eq!(outcome, SpawnOutcome::AlreadyRunning);
     tokio::time::sleep(Duration::from_millis(25)).await;
     {
         let recorded = backend.tokens.lock().unwrap_or_else(|e| e.into_inner());
@@ -433,12 +438,11 @@ async fn task_kind_does_not_alias_distinct_commands_or_cancel_siblings() {
             .filter(|(tag, _)| tag.starts_with("RunSmartCareScan"))
             .map(|(_, tok)| tok)
             .collect();
-        assert_eq!(smart_care_tokens.len(), 2);
+        assert_eq!(smart_care_tokens.len(), 1);
         assert!(
-            smart_care_tokens[0].is_cancelled(),
-            "re-spawning same cancellable scan must cancel prior generation"
+            !smart_care_tokens[0].is_cancelled(),
+            "re-spawning an in-flight scan must NOT cancel or restart the running scan"
         );
-        assert!(!smart_care_tokens[1].is_cancelled());
     }
 
     root_cancel.cancel();
@@ -1095,6 +1099,7 @@ fn logs_clear_watermark_persists_and_filters_historical_origins() {
         message: "Live error".to_string(),
         detail: None,
         origin: DiagnosticOrigin::Live,
+        ..DiagnosticEntry::default()
     });
     state.diagnostic_logs.push(DiagnosticEntry {
         id: 2,
@@ -1104,6 +1109,7 @@ fn logs_clear_watermark_persists_and_filters_historical_origins() {
         message: "History warning".to_string(),
         detail: None,
         origin: DiagnosticOrigin::PersistedFile,
+        ..DiagnosticEntry::default()
     });
     assert_eq!(state.diagnostic_origin_counts(), (1, 1));
 
@@ -1141,6 +1147,7 @@ fn logs_clear_watermark_persists_and_filters_historical_origins() {
             message: "Should stay hidden".to_string(),
             detail: None,
             origin: DiagnosticOrigin::PersistedFile,
+            ..DiagnosticEntry::default()
         },
         DiagnosticEntry {
             id: 100,
@@ -1150,6 +1157,7 @@ fn logs_clear_watermark_persists_and_filters_historical_origins() {
             message: "After clear".to_string(),
             detail: None,
             origin: DiagnosticOrigin::PersistedFile,
+            ..DiagnosticEntry::default()
         },
     ]));
     assert_eq!(state.diagnostic_logs.len(), 1);
@@ -1217,7 +1225,8 @@ fn part2_cleaner_external_deletion_mode_plan_and_dev_options() {
     assert_eq!(state.external_volume_items.len(), 1);
     assert_eq!(state.external_volume_selected_ids.len(), 1);
 
-    // 4-way deletion mode cycle `[T]` / `[M]` preserves `[m]` on Cleaner
+    // 4-way deletion mode cycle `[T]` / `[M]` preserves `[m]` on Cleaner (Power mode unlocks Shred)
+    state.config.ui_mode = broomie_core::UiMode::Power;
     state.cleaner_subview = CleanerSubView::Items;
     assert_eq!(state.cleaner_deletion_mode, DeletionMode::Trash);
     state.apply_action(Action::CycleDeletionMode);
@@ -1487,8 +1496,9 @@ fn part2_tools_apps_review_orphans_extensions_upgrades_hygiene_settings_and_perm
         assert!(macos_eff.is_empty());
     }
 
-    // Expanded Settings (38 across 4 collapsible groups) + Permissions subview
-    assert_eq!(SETTINGS_COUNT, 38);
+    // Expanded Settings (46 across 4 collapsible groups) + Permissions subview
+    assert_eq!(SETTINGS_COUNT, 46);
+    state.config.ui_mode = broomie_core::UiMode::Power;
     state.active_tab = TabId::SystemSettings;
     state.tools_subview = ToolsSubView::Settings;
     state.expand_and_select_setting(32);
@@ -1629,6 +1639,7 @@ fn part2_disk_agents_monitor_radar_and_recovery_full_parity() {
     )));
     assert_eq!(state.net_tx_history.last().copied(), Some(6));
 
+    state.config.ui_mode = broomie_core::UiMode::Power;
     state.agents_subview = AgentsSubView::JunkRadar;
     state.radar_subview = RadarSubView::Audit;
     let radar_eff = state.apply_action(Action::SelectTab(TabId::Agents));
@@ -1787,6 +1798,9 @@ fn pass1_confirm_modal_copy_matches_deletion_mode_across_tabs_and_languages() {
     state.large_files = vec![LargeFileEntry {
         path: big_path.clone(),
         size_bytes: 4096,
+        allocated_bytes: 4096,
+        is_cloud_placeholder: false,
+        cloud_provider: None,
         age_days: 30,
         modified_at: Utc::now(),
     }];
@@ -2008,6 +2022,7 @@ fn pass1_vi_prompts_and_mini_hud_hints_match_bindings() {
 
     // Vietnamese Settings prompt and Recovery prompt localization
     state.language = Language::Vi;
+    state.config.ui_mode = broomie_core::UiMode::Power;
     state.active_tab = TabId::SystemSettings;
     state.tools_subview = ToolsSubView::Settings;
     state.expand_and_select_setting(15);
@@ -2067,6 +2082,7 @@ fn diagnostic_report_redacts_secrets_tokens_and_home_paths_for_single_and_multi(
             .to_string(),
         ),
         origin: DiagnosticOrigin::Live,
+        ..DiagnosticEntry::default()
     };
 
     let single =
@@ -2113,6 +2129,7 @@ fn diagnostic_report_redacts_secrets_tokens_and_home_paths_for_single_and_multi(
         message: "brew cleanup warning on /home/charlie/cache".to_string(),
         detail: None,
         origin: DiagnosticOrigin::PersistedFile,
+        ..DiagnosticEntry::default()
     };
 
     let persisted_single =
@@ -2135,7 +2152,7 @@ fn diagnostic_report_redacts_secrets_tokens_and_home_paths_for_single_and_multi(
         "token=searchsecret /Users/dana",
     );
     assert!(multi.starts_with("## Broomie Diagnostic Report (2 entries)\n"));
-    assert!(multi.contains("- **Session**: 1 current session, 1 persisted broomie.log"));
+    assert!(multi.contains("- **Entries Origin**: 1 current session, 1 persisted broomie.log"));
     assert!(multi.contains("- **Entries**: 2"));
     assert!(multi.contains("### Entry 1 — [ERROR] `broomie_core::safety`"));
     assert!(multi.contains("### Entry 2 — [WARN] `broomie_cleaners::brew`"));
@@ -2329,6 +2346,7 @@ async fn persistent_clipboard_worker_uses_injected_writer_and_updates_state() {
             message: "Something broke for /Users/alice".to_string(),
             detail: Some("Authorization: Bearer supersecret".to_string()),
             origin: DiagnosticOrigin::Live,
+            ..DiagnosticEntry::default()
         },
         false,
     );
@@ -2976,6 +2994,7 @@ fn diagnostic_report_saves_under_log_dir_prunes_to_30_and_falls_back_on_clipboar
             message: "Failure under /Users/alice/app".to_string(),
             detail: Some("token=secret_value_123".to_string()),
             origin: DiagnosticOrigin::Live,
+            ..DiagnosticEntry::default()
         },
         false,
     );
@@ -3444,7 +3463,7 @@ async fn tui_settings_auto_check_updates_and_skipped_version_controls() {
         Some(TabId::SystemSettings),
     );
     state.tools_subview = ToolsSubView::Settings;
-    assert_eq!(SETTINGS_COUNT, 38);
+    assert_eq!(SETTINGS_COUNT, 46);
     assert!(state.config.auto_check_updates);
     assert_eq!(state.config.skipped_update_version, None);
 
@@ -3982,5 +4001,1816 @@ fn wave4_tui10_tui11_localized_badges_dashboard_bytes_and_palette_actions() {
             palette_cmds.iter().any(|c| c.action == expected_act),
             "missing palette command for {expected_act:?}"
         );
+    }
+}
+
+#[test]
+fn tui_logs_suppresses_benign_winit_and_resolved_persisted_schema_warnings() {
+    use broomie_core::{DiagnosticCategory, DiagnosticEntry, DiagnosticLevel, DiagnosticOrigin};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let mock = MockCoreBackend::new();
+    let mut state = AppState::new(
+        mock.profile(),
+        mock.config(),
+        mock.paths(),
+        Some(TabId::Dashboard),
+    );
+    state.diagnostic_logs.clear();
+    state.unread_error_count = 0;
+
+    // 1. Live benign winit warning MUST be dropped (never recorded, never increments badge).
+    state.push_diagnostic(
+        DiagnosticEntry {
+            id: 0,
+            timestamp: Utc::now(),
+            level: DiagnosticLevel::Warn,
+            source: "winit::platform_impl::macos::window_delegate".to_string(),
+            message: "got screen with invalid display ID".to_string(),
+            origin: DiagnosticOrigin::Live,
+            ..DiagnosticEntry::default()
+        },
+        false,
+    );
+    assert!(state.diagnostic_logs.is_empty());
+    assert_eq!(state.unread_error_count, 0);
+
+    // 2. Historical persisted entries: < Warn is filtered, resolved historical schema warning
+    //    (found <= LATEST_SCHEMA_VERSION) is suppressed, while unresolved Error + future warning kept.
+    let mut resolved_schema_warn = DiagnosticEntry {
+        id: 0,
+        timestamp: Utc::now(),
+        level: DiagnosticLevel::Warn,
+        source: "broomie_storage".to_string(),
+        message: "database schema version 2 is newer than supported version 1".to_string(),
+        origin: DiagnosticOrigin::PersistedFile,
+        ..DiagnosticEntry::default()
+    };
+    resolved_schema_warn.session_id = Some("old-session".to_string());
+
+    let persisted_info = DiagnosticEntry {
+        id: 0,
+        timestamp: Utc::now(),
+        level: DiagnosticLevel::Info,
+        source: "broomie_cli".to_string(),
+        message: "noisy info from earlier run".to_string(),
+        origin: DiagnosticOrigin::PersistedFile,
+        ..DiagnosticEntry::default()
+    };
+
+    let persisted_err = DiagnosticEntry {
+        id: 0,
+        timestamp: Utc::now(),
+        level: DiagnosticLevel::Error,
+        source: "broomie_core::ipc".to_string(),
+        message: "daemon socket timeout".to_string(),
+        category: DiagnosticCategory::Ipc,
+        error_code: Some("E_IPC_TIMEOUT".to_string()),
+        os_errno: Some(110),
+        callsite: Some("crates/broomie-core/src/daemon/client.rs:99".to_string()),
+        thread_name: Some("ipc-worker".to_string()),
+        span_trace: vec!["ipc_call".to_string(), "read_frame".to_string()],
+        origin: DiagnosticOrigin::PersistedFile,
+        ..DiagnosticEntry::default()
+    };
+
+    state.merge_historical_diagnostics(vec![resolved_schema_warn, persisted_info, persisted_err]);
+    assert_eq!(state.diagnostic_logs.len(), 1);
+    assert_eq!(state.diagnostic_logs[0].source, "broomie_core::ipc");
+
+    // 3. 60s burst collapsing on identical live errors increments occurrence_count -> `[x2]`.
+    let now = Utc::now();
+    for offset in [0i64, 5] {
+        state.push_diagnostic(
+            DiagnosticEntry {
+                id: 0,
+                timestamp: now + chrono::Duration::seconds(offset),
+                level: DiagnosticLevel::Error,
+                source: "broomie_core::fs_walk".to_string(),
+                message: "Permission denied reading /var/db/secret".to_string(),
+                category: DiagnosticCategory::TccPermission,
+                error_code: Some("E_PERM".to_string()),
+                os_errno: Some(13),
+                callsite: Some("crates/broomie-analyzer/src/walk.rs:42".to_string()),
+                thread_name: Some("scanner-1".to_string()),
+                span_trace: vec!["scan_disk".to_string()],
+                origin: DiagnosticOrigin::Live,
+                ..DiagnosticEntry::default()
+            },
+            false,
+        );
+    }
+    assert_eq!(state.diagnostic_logs.len(), 2);
+    let burst = &state.diagnostic_logs[0];
+    assert_eq!(burst.occurrence_count, 2);
+
+    // 4. Open Logs overlay and verify `[x2]` + Phase 4 detail rows render in EN & VI with zero panics.
+    state.show_logs_jobs_overlay = true;
+    state.logs_jobs_tab = LogsJobsOverlayTab::Logs;
+    state.logs_selected = 0;
+    for lang in [Language::En, Language::Vi] {
+        state.language = lang;
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        terminal
+            .draw(|frame| crate::render_app(frame, &mut state))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        assert!(out.contains("[×2]") || out.contains("2x") || out.contains("2 lần"));
+        assert!(out.contains("E_PERM"));
+        assert!(out.contains("scanner-1"));
+        assert!(out.contains("scan_disk"));
+    }
+
+    // 5. Filtered markdown diagnostic report includes build/env header and redacts secrets.
+    let (_count, md) = state.filtered_diagnostic_report().expect("filtered report");
+    assert!(md.contains("Broomie Version"));
+}
+
+#[test]
+fn fix_tui_review_p1_live_trash_undo_waits_for_matching_session_ids() {
+    use broomie_core::recovery::{AuditUndoSession, ConflictPolicy, TrashItem};
+    use broomie_core::{CleanItemOutcome, CleanSummary, DeletionMode};
+
+    let mock = MockCoreBackend::new();
+    let mut state = AppState::new(
+        mock.profile(),
+        mock.config(),
+        mock.paths(),
+        Some(TabId::Cleaner),
+    );
+    let trashed_path = state.paths.home.join("cache.tmp");
+
+    // 1. CleanCompleted(Trash) seeds banner with empty item_ids (never cleaner IDs).
+    state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+        session_id: "sess-new".to_string(),
+        mode: DeletionMode::Trash,
+        freed_bytes: 2048,
+        succeeded_count: 1,
+        skipped_count: 0,
+        failed_count: 0,
+        outcomes: vec![CleanItemOutcome {
+            item_id: "browser.chrome.cache".to_string(),
+            path: trashed_path.clone(),
+            size_bytes: 2048,
+            outcome: "Trashed".to_string(),
+            error: None,
+        }],
+    }));
+    let banner = state.active_undo_banner.as_ref().expect("undo banner");
+    assert_eq!(banner.session_id, "sess-new");
+    assert!(
+        banner.item_ids.is_empty(),
+        "must not seed banner.item_ids with cleaner IDs before TrashUndoReady"
+    );
+    assert!(!state.pending_quick_undo);
+    assert!(state.trash_reload_needed);
+
+    // 2. Unrelated older session in TrashUndoReady must NEVER bind to sess-new's banner.
+    let old_session = AuditUndoSession {
+        session_id: "sess-old".to_string(),
+        cleaner_ids: vec!["old.cache".to_string()],
+        timestamp: Utc::now(),
+        matched_items: vec![TrashItem {
+            id: "os-trash-old-99".to_string(),
+            name: "old.tmp".to_string(),
+            trash_path: PathBuf::from("/tmp/trash/old.tmp"),
+            metadata_path: None,
+            original_path: Some(PathBuf::from("/tmp/old.tmp")),
+            deleted_at: None,
+            size_bytes: 512,
+            is_dir: false,
+            source_trash_dir: PathBuf::from("/tmp/trash"),
+        }],
+        unmatched_paths: Vec::new(),
+        total_bytes: 512,
+    };
+    state.apply_event(CoreEvent::TrashUndoReady {
+        sessions: vec![old_session.clone()],
+        items: old_session.matched_items.clone(),
+        permission_notices: Vec::new(),
+    });
+    assert!(
+        state
+            .active_undo_banner
+            .as_ref()
+            .expect("banner kept")
+            .item_ids
+            .is_empty(),
+        "unrelated older session must not populate item_ids"
+    );
+
+    // 3. QuickUndoLastTrash while item_ids is empty sets pending_quick_undo & triggers scan.
+    let eff = state.apply_action(Action::QuickUndoLastTrash);
+    assert!(state.pending_quick_undo);
+    assert!(
+        !eff.iter().any(|e| matches!(
+            e,
+            TuiEffect::DispatchCore(CoreCommand::RestoreTrashItems { .. })
+        )),
+        "must not restore with empty/invalid cleaner IDs"
+    );
+    assert!(
+        eff.iter().any(|e| matches!(
+            e,
+            TuiEffect::DispatchCore(CoreCommand::ScanTrashAndAuditUndo)
+        )),
+        "must ensure ScanTrashAndAuditUndo is triggered when not in flight"
+    );
+
+    // Banner must not be expired while pending_quick_undo is awaiting TrashUndoReady.
+    state.toasts.clear();
+    let expired_check = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    assert!(!state.prune_expired_toasts(expired_check));
+    assert!(state.active_undo_banner.is_some());
+
+    // 4. Matching TrashUndoReady resolves real OS Trash IDs and queues RestoreTrashItems.
+    let new_item = TrashItem {
+        id: "os-trash-real-42".to_string(),
+        name: "cache.tmp".to_string(),
+        trash_path: PathBuf::from("/tmp/trash/cache.tmp"),
+        metadata_path: None,
+        original_path: Some(trashed_path.clone()),
+        deleted_at: None,
+        size_bytes: 2048,
+        is_dir: false,
+        source_trash_dir: PathBuf::from("/tmp/trash"),
+    };
+    let new_session = AuditUndoSession {
+        session_id: "sess-new".to_string(),
+        cleaner_ids: vec!["browser.chrome.cache".to_string()],
+        timestamp: Utc::now(),
+        matched_items: vec![new_item.clone()],
+        unmatched_paths: Vec::new(),
+        total_bytes: 2048,
+    };
+    state.apply_event(CoreEvent::TrashUndoReady {
+        sessions: vec![old_session.clone(), new_session.clone()],
+        items: vec![old_session.matched_items[0].clone(), new_item.clone()],
+        permission_notices: Vec::new(),
+    });
+    assert!(!state.pending_quick_undo);
+    assert!(state.active_undo_banner.is_none());
+    let cmds = super::take_post_event_commands(&mut state);
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            CoreCommand::RestoreTrashItems {
+                item_ids,
+                dest_dir: None,
+                conflict_policy: ConflictPolicy::Rename,
+                dry_run: false,
+            } if item_ids == &vec!["os-trash-real-42".to_string()]
+        )),
+        "expected RestoreTrashItems with real OS Trash ID, got {cmds:?}"
+    );
+
+    // 5. QuickUndoLastTrash after TrashUndoReady already matched immediately restores real OS IDs.
+    state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+        session_id: "sess-ready".to_string(),
+        mode: DeletionMode::Trash,
+        freed_bytes: 1024,
+        succeeded_count: 1,
+        skipped_count: 0,
+        failed_count: 0,
+        outcomes: vec![CleanItemOutcome {
+            item_id: "sys.logs".to_string(),
+            path: trashed_path,
+            size_bytes: 1024,
+            outcome: "Trashed".to_string(),
+            error: None,
+        }],
+    }));
+    let ready_session = AuditUndoSession {
+        session_id: "sess-ready".to_string(),
+        cleaner_ids: vec!["sys.logs".to_string()],
+        timestamp: Utc::now(),
+        matched_items: vec![TrashItem {
+            id: "os-trash-ready-77".to_string(),
+            name: "syslog".to_string(),
+            trash_path: PathBuf::from("/tmp/trash/syslog"),
+            metadata_path: None,
+            original_path: Some(PathBuf::from("/tmp/syslog")),
+            deleted_at: None,
+            size_bytes: 1024,
+            is_dir: false,
+            source_trash_dir: PathBuf::from("/tmp/trash"),
+        }],
+        unmatched_paths: Vec::new(),
+        total_bytes: 1024,
+    };
+    state.apply_event(CoreEvent::TrashUndoReady {
+        sessions: vec![old_session, ready_session.clone()],
+        items: ready_session.matched_items.clone(),
+        permission_notices: Vec::new(),
+    });
+    let eff_ready = state.apply_action(Action::QuickUndoLastTrash);
+    assert!(
+        eff_ready.iter().any(|e| matches!(
+            e,
+            TuiEffect::DispatchCore(CoreCommand::RestoreTrashItems { item_ids, .. })
+            if item_ids == &vec!["os-trash-ready-77".to_string()]
+        )),
+        "expected immediate RestoreTrashItems with real OS Trash ID, got {eff_ready:?}"
+    );
+}
+
+#[test]
+fn fix_tui_review_p1_benign_skip_diagnostics_strict_filter() {
+    use broomie_core::{CleanItemOutcome, CleanSummary, DeletionMode, DiagnosticLevel};
+
+    let mock = MockCoreBackend::new();
+    let mut state = AppState::new(
+        mock.profile(),
+        mock.config(),
+        mock.paths(),
+        Some(TabId::Cleaner),
+    );
+    state.diagnostic_logs.clear();
+
+    let outcomes = vec![
+        CleanItemOutcome {
+            item_id: "item.protected".to_string(),
+            path: PathBuf::from("/System/Library/Protected"),
+            size_bytes: 0,
+            outcome: "Skipped".to_string(),
+            error: Some("ProtectedPath: system integrity path".to_string()),
+        },
+        CleanItemOutcome {
+            item_id: "item.active".to_string(),
+            path: PathBuf::from("/tmp/chrome.lock"),
+            size_bytes: 0,
+            outcome: "Skipped".to_string(),
+            error: Some("ActiveProcess: Google Chrome (pid 42)".to_string()),
+        },
+        CleanItemOutcome {
+            item_id: "item.generic".to_string(),
+            path: PathBuf::from("/tmp/generic"),
+            size_bytes: 0,
+            outcome: "Skipped".to_string(),
+            error: Some("Skipped by policy".to_string()),
+        },
+        CleanItemOutcome {
+            item_id: "item.empty".to_string(),
+            path: PathBuf::from("/tmp/empty"),
+            size_bytes: 0,
+            outcome: "Skipped".to_string(),
+            error: None,
+        },
+        CleanItemOutcome {
+            item_id: "item.cloud".to_string(),
+            path: PathBuf::from("/tmp/icloud.bin"),
+            size_bytes: 0,
+            outcome: "Skipped".to_string(),
+            error: Some("Cloud-only dataless placeholder skipped (0 local bytes)".to_string()),
+        },
+        CleanItemOutcome {
+            item_id: "item.vanished".to_string(),
+            path: PathBuf::from("/tmp/gone.tmp"),
+            size_bytes: 0,
+            outcome: "Skipped".to_string(),
+            error: Some("Target already removed (no longer exists)".to_string()),
+        },
+    ];
+
+    state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+        session_id: "sess-skip".to_string(),
+        mode: DeletionMode::Trash,
+        freed_bytes: 0,
+        succeeded_count: 0,
+        skipped_count: outcomes.len(),
+        failed_count: 0,
+        outcomes,
+    }));
+
+    let level_for = |src: &str| {
+        state
+            .diagnostic_logs
+            .iter()
+            .find(|e| e.source == src)
+            .map(|e| e.level)
+            .unwrap_or_else(|| panic!("missing diagnostic for {src}"))
+    };
+    assert_eq!(level_for("item.protected"), DiagnosticLevel::Warn);
+    assert_eq!(level_for("item.active"), DiagnosticLevel::Warn);
+    assert_eq!(level_for("item.generic"), DiagnosticLevel::Warn);
+    assert_eq!(level_for("item.empty"), DiagnosticLevel::Warn);
+    assert_eq!(level_for("item.cloud"), DiagnosticLevel::Info);
+    assert_eq!(level_for("item.vanished"), DiagnosticLevel::Info);
+}
+
+#[test]
+fn fix_tui_review_p1_recovery_virtual_tree_inspector_and_preview() {
+    use broomie_core::recovery::{
+        DestinationCheck, MediaCategory, Recoverability, RecoveryCandidate, RecoveryTier,
+        RecoveryTimestamps, ValidationLevel, VirtualTreeNode,
+    };
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let mock = MockCoreBackend::new();
+    let mut state = AppState::new(
+        mock.profile(),
+        mock.config(),
+        mock.paths(),
+        Some(TabId::Recovery),
+    );
+    state.config.ui_mode = broomie_core::UiMode::Power;
+    state.recovery_subview = RecoverySubView::DeepScan;
+    state.recovery_view_tree_mode = true;
+    state.recovery_scan_session_id = Some("rec-tree-1".to_string());
+
+    let mk_cand = |id: u64, kind: &str, name: &str, vpath: &str| RecoveryCandidate {
+        id,
+        tier: RecoveryTier::RawCarving,
+        kind: kind.to_string(),
+        category: MediaCategory::Image,
+        extension: kind.to_string(),
+        original_name: Some(name.to_string()),
+        virtual_path: Some(vpath.to_string()),
+        offset: id * 4096,
+        extents: Vec::new(),
+        size_bytes: 1024 * id,
+        validation: ValidationLevel::Validated,
+        recoverability: Recoverability::High,
+        timestamps: RecoveryTimestamps::default(),
+        resident_data: None,
+    };
+    // Flat order: [101, 102, 103]
+    state.set_recovery_candidates(vec![
+        mk_cand(101, "png", "alpha.png", "/photos/alpha.png"),
+        mk_cand(102, "pdf", "doc.pdf", "/docs/doc.pdf"),
+        mk_cand(103, "jpg", "sunset.jpg", "/photos/sunset.jpg"),
+    ]);
+    // Tree rows when "/photos" expanded:
+    //   row 0: dir "/photos" (candidate_id = None)
+    //   row 1: file "sunset.jpg" (candidate_id = 103)  -- flat idx 1 would be 102!
+    //   row 2: file "alpha.png" (candidate_id = 101)   -- flat idx 2 would be 103!
+    state.recovery_virtual_tree = vec![VirtualTreeNode {
+        name: "photos".to_string(),
+        virtual_path: "/photos".to_string(),
+        is_dir: true,
+        candidate_id: None,
+        size_bytes: 204 * 1024,
+        children: vec![
+            VirtualTreeNode {
+                name: "sunset.jpg".to_string(),
+                virtual_path: "/photos/sunset.jpg".to_string(),
+                is_dir: false,
+                candidate_id: Some(103),
+                size_bytes: 103 * 1024,
+                children: Vec::new(),
+            },
+            VirtualTreeNode {
+                name: "alpha.png".to_string(),
+                virtual_path: "/photos/alpha.png".to_string(),
+                is_dir: false,
+                candidate_id: Some(101),
+                size_bytes: 101 * 1024,
+                children: Vec::new(),
+            },
+        ],
+    }];
+    state
+        .recovery_virtual_tree_expanded
+        .insert("/photos".to_string());
+
+    // Row 0 is a directory row -> selected_deep_scan_candidate() must be None.
+    state.recovery_candidate_selected = 0;
+    assert!(state.selected_deep_scan_candidate().is_none());
+    let dir_preview_eff = state.apply_action(Action::RecoveryPreview);
+    assert!(
+        !dir_preview_eff.iter().any(|e| matches!(
+            e,
+            TuiEffect::DispatchCore(CoreCommand::PreviewRecoveryCandidate { .. })
+        )),
+        "folder row must not dispatch PreviewRecoveryCandidate"
+    );
+    state.open_recovery_export_confirm(DestinationCheck::Separate);
+    assert!(
+        state.confirm_modal.is_none(),
+        "folder row with no checked candidates must not export unrelated flat candidate"
+    );
+
+    let render_text = |st: &mut AppState| {
+        let mut terminal = Terminal::new(TestBackend::new(140, 36)).expect("terminal");
+        terminal
+            .draw(|frame| crate::render_app(frame, st))
+            .expect("draw");
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    };
+    let folder_out = render_text(&mut state);
+    assert!(!folder_out.contains("101 · png"));
+
+    // Row 1 is candidate 103 ("sunset.jpg", jpg) — flat index 1 would wrongly be 102!
+    state.recovery_candidate_selected = 1;
+    let resolved = state
+        .selected_deep_scan_candidate()
+        .expect("row 1 should resolve candidate 103");
+    assert_eq!(resolved.id, 103);
+
+    let file_preview_eff = state.apply_action(Action::RecoveryPreview);
+    assert!(file_preview_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::PreviewRecoveryCandidate {
+            candidate_id: 103,
+            ..
+        })
+    )));
+
+    let file_out = render_text(&mut state);
+    assert!(
+        file_out.contains("103 · jpg"),
+        "expected inspector to show candidate 103 · jpg, got:\n{file_out}"
+    );
+    assert!(!file_out.contains("102 · pdf"));
+
+    state.open_recovery_export_confirm(DestinationCheck::Separate);
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::RecoveryExport { candidate_ids, .. })
+        if candidate_ids == &vec![103]
+    ));
+}
+
+#[test]
+fn fix_tui_review_p2_bundle_verify_update_card_wsl_and_mode_gating() {
+    use broomie_core::analyzer::MachineBundleDiff;
+    use broomie_core::cleaners::{VmCompactionPlan, VmDiskEntry, VmDiskInventory, VmDiskRuntime};
+    use broomie_core::monitor::{AgentUsageReport, RollingQuotaWindow, UsageTokenTotals};
+    use broomie_core::{
+        DevInfraInventory, Language, ReleaseAsset, UiMode, UpdateApplyResult, UpdateCheckResult,
+        UpdateInstallTarget, UpdateMethod,
+    };
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let render_text = |st: &mut AppState| {
+        let mut terminal = Terminal::new(TestBackend::new(140, 36)).expect("terminal");
+        terminal
+            .draw(|frame| crate::render_app(frame, st))
+            .expect("draw");
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    };
+
+    let mock = MockCoreBackend::new();
+    let mut state = AppState::new(
+        mock.profile(),
+        mock.config(),
+        mock.paths(),
+        Some(TabId::SystemSettings),
+    );
+
+    // P2 #5: VerifyMachineBundlePath stores real user-submitted path in last_bundle_verify.
+    let custom_bundle = state.paths.home.join("custom-baseline.json");
+    state.prompt_modal = Some(PromptModal::new(
+        "Verify",
+        "Path",
+        custom_bundle.display().to_string(),
+        false,
+        PromptAction::VerifyMachineBundlePath,
+    ));
+    let _ = state.apply_action(Action::Confirm);
+    state.apply_event(CoreEvent::MachineBundleVerified(Box::new(
+        MachineBundleDiff {
+            added: Vec::new(),
+            removed: Vec::new(),
+            changed: Vec::new(),
+            unchanged_count: 3,
+        },
+    )));
+    assert_eq!(
+        state.last_bundle_verify.as_ref().map(|(p, _)| p.as_path()),
+        Some(custom_bundle.as_path())
+    );
+
+    // P2 #6: Update card prefers planned install asset and omits empty sha256_verified.
+    state.profile.os = broomie_core::platform::OsKind::MacOs {
+        version: "15.0".to_string(),
+    };
+    state.profile.arch = "aarch64".to_string();
+    state.update_install_target = UpdateInstallTarget::MacAppBundle {
+        bundle: PathBuf::from("/Applications/Broomie.app"),
+        exe_name: "broomie".to_string(),
+    };
+    state.update_check = Some(UpdateCheckResult {
+        current_version: "0.14.0".to_string(),
+        latest_version: "0.15.0".to_string(),
+        update_available: true,
+        release_url: "https://github.com/era-oss/broomie/releases/tag/v0.15.0".to_string(),
+        asset_name: Some("broomie-cli-v0.15.0-aarch64-apple-darwin.tar.gz".to_string()),
+        asset_url: Some("https://github.com/era-oss/broomie/releases/download/v0.15.0/broomie-cli-v0.15.0-aarch64-apple-darwin.tar.gz".to_string()),
+        sha256_url: Some("https://github.com/era-oss/broomie/releases/download/v0.15.0/broomie-cli-v0.15.0-aarch64-apple-darwin.tar.gz.sha256".to_string()),
+        assets: vec![
+            ReleaseAsset {
+                name: "broomie-gui-v0.15.0-aarch64-apple-darwin.dmg".to_string(),
+                url: "https://github.com/era-oss/broomie/releases/download/v0.15.0/broomie-gui-v0.15.0-aarch64-apple-darwin.dmg".to_string(),
+                size: Some(12_000_000),
+            },
+            ReleaseAsset {
+                name: "broomie-gui-v0.15.0-aarch64-apple-darwin.dmg.sha256".to_string(),
+                url: "https://github.com/era-oss/broomie/releases/download/v0.15.0/broomie-gui-v0.15.0-aarch64-apple-darwin.dmg.sha256".to_string(),
+                size: Some(128),
+            },
+        ],
+        ..UpdateCheckResult::default()
+    });
+    state.last_update_apply = Some(UpdateApplyResult {
+        previous_version: "0.14.0".to_string(),
+        new_version: "0.15.0".to_string(),
+        binary_path: PathBuf::from("/usr/local/bin/broomie"),
+        sha256_verified: String::new(),
+        method: UpdateMethod::ExternalPackageManager,
+        ..UpdateApplyResult::default()
+    });
+    state.active_tab = TabId::SystemSettings;
+    state.tools_subview = ToolsSubView::Update;
+    let upd_out = render_text(&mut state);
+    assert!(
+        upd_out.contains("broomie-gui-v0.15.0-aarch64-apple-darwin.dmg"),
+        "expected planned .dmg asset on Update card, got:\n{upd_out}"
+    );
+    assert!(
+        !upd_out.contains("Verified SHA-256:"),
+        "empty sha256_verified must not render Verified SHA-256 row"
+    );
+
+    // P2 #7: WSL2 [K] hint only shown when disk.runtime == VmDiskRuntime::Wsl2.
+    state.config.ui_mode = UiMode::Power;
+    state.active_tab = TabId::DevCaches;
+    state.dev_subview = DevSubView::DevInfra;
+    state.dev_infra = Some(DevInfraInventory {
+        vm_disks: VmDiskInventory {
+            disks: vec![
+                VmDiskEntry {
+                    id: "orb-1".to_string(),
+                    runtime: VmDiskRuntime::OrbStack,
+                    legacy_kind: None,
+                    label: "OrbStack VM".to_string(),
+                    path: PathBuf::from("/Users/test/OrbStack/data.img"),
+                    apparent_bytes: 1024 * 1024 * 100,
+                    physical_bytes: 1024 * 1024 * 50,
+                    reclaimable_estimate_bytes: 1024 * 1024 * 20,
+                    sparse_vhd_enabled: None,
+                    compaction_plan: VmCompactionPlan {
+                        tool: "orb".to_string(),
+                        commands: vec!["orb restart".to_string()],
+                        requires_shutdown: true,
+                        note: "OrbStack disk".to_string(),
+                    },
+                },
+                VmDiskEntry {
+                    id: "wsl-1".to_string(),
+                    runtime: VmDiskRuntime::Wsl2,
+                    legacy_kind: None,
+                    label: "Ubuntu-24.04".to_string(),
+                    path: PathBuf::from("C:\\wsl\\ext4.vhdx"),
+                    apparent_bytes: 1024 * 1024 * 200,
+                    physical_bytes: 1024 * 1024 * 80,
+                    reclaimable_estimate_bytes: 1024 * 1024 * 30,
+                    sparse_vhd_enabled: Some(true),
+                    compaction_plan: VmCompactionPlan {
+                        tool: "wsl".to_string(),
+                        commands: vec!["wsl --shutdown".to_string()],
+                        requires_shutdown: true,
+                        note: "WSL2 disk".to_string(),
+                    },
+                },
+            ],
+            ..VmDiskInventory::default()
+        },
+        ..DevInfraInventory::default()
+    });
+    // Default DevSortBy::Size desc puts wsl-1 (80 MiB) at index 0 and orb-1 (50 MiB) at index 1.
+    let rows = state.dev_infra_rows();
+    let orb_row = rows
+        .iter()
+        .position(|r| matches!(r, DevInfraRow::VmDisk(0)))
+        .expect("orb row");
+    let wsl_row = rows
+        .iter()
+        .position(|r| matches!(r, DevInfraRow::VmDisk(1)))
+        .expect("wsl row");
+    state.dev_infra_selected = orb_row;
+    let orb_out = render_text(&mut state);
+    assert!(
+        !orb_out.contains("[K] Compact WSL2 VHDX"),
+        "non-WSL VM disk must not render [K] WSL2 hint"
+    );
+    state.dev_infra_selected = wsl_row;
+    let wsl_out = render_text(&mut state);
+    assert!(
+        wsl_out.contains("[K] Compact WSL2 VHDX"),
+        "WSL2 VM disk must render [K] WSL2 hint"
+    );
+
+    // P2 #8: Cleaner v13 Power hints & Dashboard Power workbench/agent cost gated on Power mode.
+    use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+    use broomie_core::{ScanProfile, ScanSummary};
+
+    state.scan_summary = Some(ScanSummary {
+        profile: ScanProfile::Quick,
+        items: vec![CleanItem {
+            id: "sys.cache".to_string(),
+            cleaner_id: "test.p2".to_string(),
+            label: "System Cache".to_string(),
+            category: CleanerCategory::System,
+            path: PathBuf::from("/tmp/sys_cache"),
+            allowed_root: None,
+            size_bytes: 2048,
+            file_count: 1,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::FileDelete,
+            selected_by_default: true,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
+            notes: None,
+        }],
+        total_bytes: 2048,
+        selected_bytes: 2048,
+        duration_ms: 1,
+    });
+    state.config.ui_mode = UiMode::Standard;
+    state.active_tab = TabId::Cleaner;
+    state.cleaner_subview = CleanerSubView::Items;
+    let std_cleaner_out = render_text(&mut state);
+    assert!(std_cleaner_out.contains("[U]"));
+    assert!(!std_cleaner_out.contains("[K]"));
+    assert!(!std_cleaner_out.contains("[Y]"));
+    assert!(!std_cleaner_out.contains("[W]"));
+    assert!(!std_cleaner_out.contains("[Z]"));
+
+    state.agent_usage = Some(AgentUsageReport {
+        rolling_window: RollingQuotaWindow {
+            window_usd: 1.25,
+            burn_rate_usd_per_hour: 0.40,
+            ..RollingQuotaWindow::default()
+        },
+        totals: UsageTokenTotals {
+            prompt_cache_hit_ratio_pct: 87.5,
+            ..UsageTokenTotals::default()
+        },
+        ..AgentUsageReport::default()
+    });
+    state.active_tab = TabId::Dashboard;
+    let std_dash_out = render_text(&mut state);
+    assert!(!std_dash_out.contains("Power Workbench"));
+    assert!(!std_dash_out.contains("Agent Cost & Cache (5h)"));
+
+    state.config.ui_mode = UiMode::Power;
+    for lang in [Language::En, Language::Vi] {
+        state.language = lang;
+        let pwr_dash_out = render_text(&mut state);
+        assert!(pwr_dash_out.contains("$1.25"));
+        assert!(pwr_dash_out.contains("87.5%"));
+        state.active_tab = TabId::Cleaner;
+        let pwr_cleaner_out = render_text(&mut state);
+        assert!(pwr_cleaner_out.contains("[K]"));
+        assert!(pwr_cleaner_out.contains("[Y]"));
+        assert!(pwr_cleaner_out.contains("[W]"));
+        assert!(pwr_cleaner_out.contains("[Z]"));
+        state.active_tab = TabId::Dashboard;
+    }
+}
+
+#[tokio::test]
+async fn tui_inflight_scan_dedup_no_queue_no_restart() {
+    use tokio::sync::Notify;
+
+    struct BarrierScanBackend {
+        inner: MockCoreBackend,
+        release_cleaner: Arc<Notify>,
+        spawns: Arc<Mutex<Vec<(String, CancellationToken)>>>,
+    }
+
+    impl CoreBackend for BarrierScanBackend {
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            events: mpsc::Sender<CoreEvent>,
+            cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let tag = format!("{cmd:?}");
+            let is_cleaner = matches!(cmd, CoreCommand::ScanCleaners { .. });
+            let spawns = self.spawns.clone();
+            let release = self.release_cleaner.clone();
+            Box::pin(async move {
+                spawns
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((tag, cancel.clone()));
+                if is_cleaner {
+                    tokio::select! {
+                        () = cancel.cancelled() => Err(BroomieError::Cancelled),
+                        () = release.notified() => {
+                            drop(events.send(CoreEvent::ScanProgress {
+                                module_id: "browser_cache".to_string(),
+                                scanned_files: 10,
+                                found_bytes: 1024,
+                            }).await);
+                            Ok(())
+                        }
+                    }
+                } else {
+                    let mock = MockCoreBackend::new();
+                    mock.execute(cmd, events, cancel).await
+                }
+            })
+        }
+
+        fn profile(&self) -> PlatformProfile {
+            self.inner.profile()
+        }
+        fn config(&self) -> BroomieConfig {
+            self.inner.config()
+        }
+        fn paths(&self) -> StandardPaths {
+            self.inner.paths()
+        }
+    }
+
+    let release = Arc::new(Notify::new());
+    let spawns = Arc::new(Mutex::new(Vec::new()));
+    let backend = Arc::new(BarrierScanBackend {
+        inner: MockCoreBackend::new(),
+        release_cleaner: release.clone(),
+        spawns: spawns.clone(),
+    });
+    let mut state = AppState::new(
+        backend.profile(),
+        backend.config(),
+        backend.paths(),
+        Some(TabId::Cleaner),
+    );
+    let root_cancel = CancellationToken::new();
+    let mut tracker = TaskTracker::new(root_cancel.clone());
+    let (tx, mut rx) = mpsc::channel(32);
+
+    let scan_cmd = CoreCommand::ScanCleaners {
+        profile: ScanProfile::Quick,
+        filter: None,
+        idle_days_override: None,
+        include_recent_projects: true,
+        sweep_days: None,
+    };
+
+    // 1. First spawn succeeds
+    state.start_busy(BusyOp::CleanerScan, None);
+    assert_eq!(
+        tracker.spawn(backend.clone(), scan_cmd.clone(), tx.clone()),
+        SpawnOutcome::Spawned
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(tracker.active_busy_count(), 1);
+    assert!(tracker.is_kind_in_flight(TaskKind::CleanerScan));
+
+    // 2. Re-triggering same scanner via TaskTracker::spawn returns AlreadyRunning without cancelling
+    assert_eq!(
+        tracker.spawn(backend.clone(), scan_cmd.clone(), tx.clone()),
+        SpawnOutcome::AlreadyRunning
+    );
+    assert_eq!(tracker.active_busy_count(), 1);
+
+    // 3. Re-triggering via AppState TriggerScan (`s`/`r`) sets calm banner and emits 0 effects
+    let retrigger_eff = state.apply_action(Action::TriggerScan);
+    assert!(retrigger_eff.is_empty());
+    assert_eq!(
+        state.status_banner.as_ref().map(|b| b.message.as_str()),
+        Some(crate::i18n::tr(
+            state.language,
+            "tasks.already_running_short"
+        ))
+    );
+
+    // 4. Tab revisit while in-flight is a silent no-op
+    state.status_banner = None;
+    state.apply_action(Action::SelectTab(TabId::Dashboard));
+    let revisit_eff = state.apply_action(Action::SelectTab(TabId::Cleaner));
+    assert!(
+        !revisit_eff
+            .iter()
+            .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::ScanCleaners { .. })))
+    );
+    assert!(state.status_banner.is_none());
+
+    // 5. Unrelated scanner (DiskTree) can still spawn concurrently
+    state.start_busy(BusyOp::DiskTree, None);
+    assert_eq!(
+        tracker.spawn(
+            backend.clone(),
+            CoreCommand::ScanDisk {
+                root: PathBuf::from("/tmp"),
+                max_depth: Some(1),
+            },
+            tx.clone(),
+        ),
+        SpawnOutcome::Spawned
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(tracker.active_busy_count(), 2);
+
+    {
+        let recorded = spawns.lock().unwrap_or_else(|e| e.into_inner());
+        let cleaner_spawns: Vec<&CancellationToken> = recorded
+            .iter()
+            .filter(|(t, _)| t.starts_with("ScanCleaners"))
+            .map(|(_, tok)| tok)
+            .collect();
+        assert_eq!(cleaner_spawns.len(), 1);
+        assert!(
+            !cleaner_spawns[0].is_cancelled(),
+            "in-flight CleanerScan must not be cancelled on duplicate trigger"
+        );
+    }
+
+    // 6. Release CleanerScan -> completes with NO queued follow-up run
+    release.notify_one();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    while let Ok(msg) = rx.try_recv() {
+        apply_tagged_core_msg(msg, &mut tracker, &mut state);
+    }
+    assert!(!tracker.is_kind_in_flight(TaskKind::CleanerScan));
+    assert!(!state.is_busy_op_active(BusyOp::CleanerScan));
+    {
+        let recorded = spawns.lock().unwrap_or_else(|e| e.into_inner());
+        let cleaner_count = recorded
+            .iter()
+            .filter(|(t, _)| t.starts_with("ScanCleaners"))
+            .count();
+        assert_eq!(
+            cleaner_count, 1,
+            "no queued second run may fire after completion"
+        );
+    }
+
+    // 7. Now that it finished, a new trigger spawns cleanly; and cancel_kind releases immediately
+    state.start_busy(BusyOp::CleanerScan, None);
+    assert_eq!(
+        tracker.spawn(backend.clone(), scan_cmd, tx.clone()),
+        SpawnOutcome::Spawned
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(tracker.cancel_kind(TaskKind::CleanerScan));
+    state.cancel_active_task_by_kind(TaskKind::CleanerScan);
+    assert!(!tracker.is_kind_in_flight(TaskKind::CleanerScan));
+    assert!(!state.is_busy_op_active(BusyOp::CleanerScan));
+
+    root_cancel.cancel();
+    while rx.try_recv().is_ok() {}
+}
+
+#[tokio::test]
+async fn tui_recovery_deep_scan_dedup_and_active_dedup_keys_cleanup() {
+    use broomie_core::recovery::{RecoveryScanConfig, RecoverySourceKind, ScanCategories};
+    use broomie_core::{BackgroundJobInfo, BackgroundJobState};
+    use tokio::sync::Notify;
+
+    struct BarrierRecoveryBackend {
+        inner: MockCoreBackend,
+        release_deep: Arc<Notify>,
+        spawns: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl CoreBackend for BarrierRecoveryBackend {
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            events: mpsc::Sender<CoreEvent>,
+            cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let tag = match &cmd {
+                CoreCommand::StartRecoveryScan { .. } => "StartRecoveryScan",
+                CoreCommand::ScanLostPartition { .. } => "ScanLostPartition",
+                _ => "Other",
+            };
+            let is_deep = matches!(
+                cmd,
+                CoreCommand::StartRecoveryScan { .. } | CoreCommand::ScanLostPartition { .. }
+            );
+            let spawns = self.spawns.clone();
+            let release = self.release_deep.clone();
+            Box::pin(async move {
+                spawns
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(tag.to_string());
+                if is_deep {
+                    tokio::select! {
+                        () = cancel.cancelled() => Err(BroomieError::Cancelled),
+                        () = release.notified() => Ok(()),
+                    }
+                } else {
+                    let mock = MockCoreBackend::new();
+                    mock.execute(cmd, events, cancel).await
+                }
+            })
+        }
+
+        fn profile(&self) -> PlatformProfile {
+            self.inner.profile()
+        }
+        fn config(&self) -> BroomieConfig {
+            self.inner.config()
+        }
+        fn paths(&self) -> StandardPaths {
+            self.inner.paths()
+        }
+    }
+
+    let release = Arc::new(Notify::new());
+    let spawns = Arc::new(Mutex::new(Vec::new()));
+    let backend: Arc<dyn CoreBackend> = Arc::new(BarrierRecoveryBackend {
+        inner: MockCoreBackend::new(),
+        release_deep: release.clone(),
+        spawns: spawns.clone(),
+    });
+    let mut state = AppState::new(
+        backend.profile(),
+        backend.config(),
+        backend.paths(),
+        Some(TabId::Recovery),
+    );
+    let root_cancel = CancellationToken::new();
+    let mut tracker = TaskTracker::new(root_cancel.clone());
+    let (tx, mut rx) = mpsc::channel(32);
+
+    let start_cmd = CoreCommand::StartRecoveryScan {
+        source_path: PathBuf::from("/dev/disk9"),
+        mode: broomie_core::recovery::ScanMode::UnusedOnly,
+        categories: Vec::new(),
+        resume_session_id: None,
+        allow_failing_drive: false,
+        unlocked_session_id: None,
+        nsrl_skip_known_good: None,
+    };
+    let part_cmd = CoreCommand::ScanLostPartition {
+        source_path: PathBuf::from("/dev/disk9"),
+        partition_offset: 1024,
+        partition_length: 1024 * 1024,
+        config: Box::new(RecoveryScanConfig {
+            source_path: PathBuf::from("/dev/disk9"),
+            source_kind: RecoverySourceKind::Volume,
+            mode: broomie_core::recovery::ScanMode::UnusedOnly,
+            categories: ScanCategories::all(),
+            max_candidates: Some(100),
+            max_file_size: None,
+            include_resident_data: true,
+        }),
+        unlocked_session_id: None,
+    };
+
+    // 1. StartRecoveryScan spawns and acquires shared "scan.recovery_deep" key
+    state.start_busy(BusyOp::RecoveryScan, None);
+    assert_eq!(
+        dispatch_core_command_in_tui(&mut tracker, &mut state, &backend, start_cmd.clone(), &tx),
+        SpawnOutcome::Spawned
+    );
+    assert!(tracker.is_dedup_key_in_flight("scan.recovery_deep"));
+    assert!(tracker.is_kind_in_flight(TaskKind::RecoveryScan));
+
+    // 2. ScanLostPartition shares "scan.recovery_deep" -> rejected with AlreadyRunning
+    assert_eq!(
+        dispatch_core_command_in_tui(&mut tracker, &mut state, &backend, part_cmd.clone(), &tx),
+        SpawnOutcome::AlreadyRunning
+    );
+    assert!(
+        state
+            .active_tasks
+            .iter()
+            .any(|t| t.op == BusyOp::RecoveryScan && t.kind == TaskKind::RecoveryScan),
+        "rejected ScanLostPartition must not overwrite active StartRecoveryScan TaskKind"
+    );
+
+    // 3. Completing StartRecoveryScan releases "scan.recovery_deep" via mark_done
+    release.notify_one();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    while let Ok(msg) = rx.try_recv() {
+        apply_tagged_core_msg(msg, &mut tracker, &mut state);
+    }
+    assert!(!tracker.is_dedup_key_in_flight("scan.recovery_deep"));
+    assert!(!tracker.is_kind_in_flight(TaskKind::RecoveryScan));
+
+    // 4. Reverse: ScanLostPartition spawns, RecoveryScanProgress preserves TaskKind::ScanLostPartition,
+    //    and StartRecoveryScan is rejected while ScanLostPartition is active
+    state.start_busy(BusyOp::RecoveryScan, None);
+    assert_eq!(
+        dispatch_core_command_in_tui(&mut tracker, &mut state, &backend, part_cmd.clone(), &tx),
+        SpawnOutcome::Spawned
+    );
+    assert!(tracker.is_dedup_key_in_flight("scan.recovery_deep"));
+    state.apply_event(CoreEvent::RecoveryScanProgress {
+        session_id: "sess-1".to_string(),
+        progress: broomie_core::recovery::RecoveryScanProgress {
+            phase: "Carving".to_string(),
+            bytes_scanned: 512,
+            total_bytes: 1024,
+            candidates_found: 1,
+            bad_sector_ranges: 0,
+        },
+    });
+    assert!(
+        state
+            .active_tasks
+            .iter()
+            .any(|t| t.op == BusyOp::RecoveryScan && t.kind == TaskKind::ScanLostPartition),
+        "progress event must preserve ScanLostPartition TaskKind"
+    );
+    assert_eq!(
+        dispatch_core_command_in_tui(&mut tracker, &mut state, &backend, start_cmd.clone(), &tx),
+        SpawnOutcome::AlreadyRunning
+    );
+
+    // 5. cancel_kind releases active_dedup_keys immediately; stale Done from cancelled gen does not clear new gen
+    assert!(tracker.cancel_kind(TaskKind::ScanLostPartition));
+    state.cancel_active_task_by_kind(TaskKind::ScanLostPartition);
+    assert!(!tracker.is_dedup_key_in_flight("scan.recovery_deep"));
+
+    state.start_busy(BusyOp::RecoveryScan, None);
+    assert_eq!(
+        dispatch_core_command_in_tui(&mut tracker, &mut state, &backend, part_cmd.clone(), &tx),
+        SpawnOutcome::Spawned
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    while let Ok(msg) = rx.try_recv() {
+        apply_tagged_core_msg(msg, &mut tracker, &mut state);
+    }
+    assert!(
+        tracker.is_dedup_key_in_flight("scan.recovery_deep"),
+        "stale Done from cancelled generation 1 must not release generation 2 dedup key"
+    );
+    release.notify_one();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    while let Ok(msg) = rx.try_recv() {
+        apply_tagged_core_msg(msg, &mut tracker, &mut state);
+    }
+    assert!(!tracker.is_dedup_key_in_flight("scan.recovery_deep"));
+
+    // 6. Running detached daemon job with dedup_key "scan.recovery_deep" blocks local spawn and cleans premature busy state
+    state.daemon_background_jobs = vec![BackgroundJobInfo {
+        job_id: "job-deep-1".to_string(),
+        label: "Deep Scan".to_string(),
+        state: BackgroundJobState::Running,
+        started_at: Utc::now(),
+        finished_at: None,
+        event_count: 3,
+        error: None,
+        dedup_key: Some("scan.recovery_deep".to_string()),
+    }];
+    state.start_busy(BusyOp::RecoveryScan, None);
+    assert_eq!(
+        dispatch_core_command_in_tui(&mut tracker, &mut state, &backend, start_cmd, &tx),
+        SpawnOutcome::AlreadyRunning
+    );
+    assert!(!state.is_busy_op_active(BusyOp::RecoveryScan));
+    assert!(state.last_completed_job.is_none());
+
+    let recorded = spawns.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(recorded.len(), 3, "only the 3 Spawned commands may execute");
+
+    root_cancel.cancel();
+    while rx.try_recv().is_ok() {}
+}
+
+#[test]
+fn tui_direct_scan_actions_guard_before_wiping_state_and_notify_calmly() {
+    use broomie_core::analyzer::{DiskTreeNode, HiddenSpaceInsight};
+    use broomie_core::recovery::{
+        LostPartitionCandidate, LostPartitionReport, LostPartitionStatus, MediaCategory,
+        PartitionConfidence, PartitionDiscoverySource, Recoverability, RecoveryCandidate,
+        RecoveryTier, RecoveryTimestamps, ValidationLevel,
+    };
+    use broomie_core::{BackgroundJobInfo, BackgroundJobState};
+
+    let backend = MockCoreBackend::new();
+    let mut state = AppState::new(
+        backend.profile(),
+        backend.config(),
+        backend.paths(),
+        Some(TabId::Recovery),
+    );
+    let expected_banner =
+        crate::i18n::tr(state.language, "tasks.already_running_short").to_string();
+
+    // Seed existing recovery candidates + lost partition report
+    state.recovery_subview = RecoverySubView::Partitions;
+    state.recovery_candidates = vec![RecoveryCandidate {
+        id: 7,
+        tier: RecoveryTier::FilesystemMetadata,
+        kind: "PNG".to_string(),
+        category: MediaCategory::Image,
+        extension: "png".to_string(),
+        original_name: Some("keep-me.png".to_string()),
+        virtual_path: Some("/keep-me.png".to_string()),
+        offset: 4096,
+        extents: Vec::new(),
+        size_bytes: 2048,
+        validation: ValidationLevel::Validated,
+        recoverability: Recoverability::High,
+        timestamps: RecoveryTimestamps::default(),
+        resident_data: None,
+    }];
+    state.lost_partitions = Some(LostPartitionReport {
+        source_path: PathBuf::from("/dev/disk9"),
+        total_bytes: 1024 * 1024,
+        sector_size: 512,
+        primary_scheme: PartitionScheme::Gpt,
+        backup_gpt_valid: true,
+        partitions: vec![LostPartitionCandidate {
+            index: 1,
+            start_offset: 2048,
+            size_bytes: 512 * 1024,
+            filesystem: "ext4".to_string(),
+            label: Some("DATA".to_string()),
+            scheme_source: PartitionDiscoverySource::FilesystemSignatureScan,
+            status: LostPartitionStatus::DeletedOrLost,
+            confidence: PartitionConfidence::High,
+            notes: Vec::new(),
+        }],
+        warnings: Vec::new(),
+        read_only_notice: "read-only".to_string(),
+    });
+
+    // 1. Guard RecoveryOverrideFailingDrive & ScanLostPartition while scan.recovery_deep is active
+    state.start_busy(BusyOp::RecoveryScan, None);
+    state.confirm_modal = Some(ConfirmModal {
+        title: "Override".to_string(),
+        message: "Override".to_string(),
+        action: ConfirmAction::RecoveryOverrideFailingDrive {
+            source_path: PathBuf::from("/dev/disk9"),
+        },
+    });
+    let eff_override = state.apply_action(Action::Confirm);
+    assert!(eff_override.is_empty());
+    assert_eq!(state.recovery_candidates.len(), 1);
+    assert_eq!(
+        state.status_banner.as_ref().map(|b| b.message.as_str()),
+        Some(expected_banner.as_str())
+    );
+
+    state.status_banner = None;
+    let eff_part = state.apply_action(Action::RecoveryScanSelectedPartition);
+    assert!(eff_part.is_empty());
+    assert_eq!(state.recovery_candidates.len(), 1);
+    assert_eq!(
+        state.status_banner.as_ref().map(|b| b.message.as_str()),
+        Some(expected_banner.as_str())
+    );
+    state.clear_busy();
+
+    // 2. Direct action triggers blocked when matching daemon job is running (zero local busyOps!)
+    let mut daemon_jobs = Vec::new();
+    for key in [
+        "scan.recovery_deep",
+        "scan.os_traces",
+        "scan.ai_models",
+        "scan.recovery_trash",
+        "scan.pup_threats",
+        "scan.filename_sanitize",
+        "scan.media_elf_hygiene",
+        "scan.cleaners",
+        "scan.dev_caches",
+        "scan.disk_tree",
+        "scan.large_old",
+        "scan.recovery_keywords",
+        "scan.recovery_raid",
+        "scan.ecmp_traceroute",
+        "scan.remote_upgrade_plan",
+        "scan.remote_disk_ssh",
+    ] {
+        daemon_jobs.push(BackgroundJobInfo {
+            job_id: format!("job-{key}"),
+            label: key.to_string(),
+            state: BackgroundJobState::Running,
+            started_at: Utc::now(),
+            finished_at: None,
+            event_count: 1,
+            error: None,
+            dedup_key: Some(key.to_string()),
+        });
+    }
+    state.daemon_background_jobs = daemon_jobs;
+
+    // ScanLostPartition blocked by daemon job
+    state.status_banner = None;
+    assert!(
+        state
+            .apply_action(Action::RecoveryScanSelectedPartition)
+            .is_empty()
+    );
+    assert_eq!(state.recovery_candidates.len(), 1);
+    assert_eq!(
+        state.status_banner.as_ref().map(|b| b.message.as_str()),
+        Some(expected_banner.as_str())
+    );
+
+    // Direct actions in 3166-3268 & 5706-5834
+    for action in [
+        Action::ScanOsTraces,
+        Action::ScanAiModels,
+        Action::OpenCleanerUndo,
+        Action::ScanPupThreats,
+        Action::ScanFilenameSanitize,
+        Action::ScanCorruptedVideosAndElf,
+    ] {
+        state.status_banner = None;
+        let eff = state.apply_action(action.clone());
+        assert!(eff.is_empty(), "{action:?} must not spawn when active");
+        assert_eq!(
+            state.status_banner.as_ref().map(|b| b.message.as_str()),
+            Some(expected_banner.as_str()),
+            "{action:?} must emit tasks.already_running_short"
+        );
+    }
+
+    // Dashboard Quick & Dev Clean (8778-8796)
+    state.active_tab = TabId::Dashboard;
+    for idx in [1usize, 2usize] {
+        state.dashboard_action_selected = idx;
+        state.status_banner = None;
+        assert!(state.apply_action(Action::EnterItem).is_empty());
+        assert_eq!(
+            state.status_banner.as_ref().map(|b| b.message.as_str()),
+            Some(expected_banner.as_str())
+        );
+    }
+
+    // Disk tree drill-down (8869-8877) must not overwrite disk_drill_scanning_path
+    state.active_tab = TabId::Disk;
+    state.disk_subview = DiskSubView::Tree;
+    state.disk_tree = Some(DiskTreeNode {
+        name: "root".to_string(),
+        path: PathBuf::from("/tmp"),
+        size_bytes: 100,
+        apparent_bytes: 100,
+        file_count: 1,
+        dir_count: 1,
+        is_dir: true,
+        modified_at: None,
+        children: vec![DiskTreeNode {
+            name: "deep_dir".to_string(),
+            path: PathBuf::from("/tmp/deep_dir"),
+            size_bytes: 100,
+            apparent_bytes: 100,
+            file_count: 1,
+            dir_count: 0,
+            is_dir: true,
+            modified_at: None,
+            children: Vec::new(),
+        }],
+    });
+    state.disk_selected = 0;
+    state.disk_drill_scanning_path = None;
+    state.status_banner = None;
+    assert!(state.apply_action(Action::EnterItem).is_empty());
+    assert!(state.disk_drill_scanning_path.is_none());
+    assert_eq!(
+        state.status_banner.as_ref().map(|b| b.message.as_str()),
+        Some(expected_banner.as_str())
+    );
+
+    // ReviewInLargeOld (12123-12136) must not overwrite pending_large_files_root
+    state.disk_subview = DiskSubView::Insights;
+    state.hidden_space_insights = vec![HiddenSpaceInsight {
+        id: "old_downloads_90d".to_string(),
+        label: "Large old downloads".to_string(),
+        path: PathBuf::from("/tmp/big"),
+        size_bytes: 1024 * 1024,
+        hint: "Review large old files".to_string(),
+    }];
+    state.disk_insights_selected = 0;
+    state.pending_large_files_root = None;
+    state.status_banner = None;
+    assert!(state.apply_action(Action::EnterItem).is_empty());
+    assert!(state.pending_large_files_root.is_none());
+    assert_eq!(
+        state.status_banner.as_ref().map(|b| b.message.as_str()),
+        Some(expected_banner.as_str())
+    );
+
+    // Prompt scan triggers (13569-13801)
+    for (prompt_action, seed) in [
+        (PromptAction::RecoveryKeywordSearchSpec, "secret"),
+        (PromptAction::RecoveryVirtualRaidSpec, "/dev/a,/dev/b"),
+        (PromptAction::MonitorEcmpTarget, "1.1.1.1"),
+        (PromptAction::MonitorRemoteUpgradeHosts, "host1"),
+        (PromptAction::DiskRemoteSshUri, "user@host:/"),
+    ] {
+        state.status_banner = None;
+        state.prompt_modal = Some(PromptModal::new("t", "h", seed, false, prompt_action));
+        let eff = state.apply_action(Action::Confirm);
+        assert!(eff.is_empty());
+        assert_eq!(
+            state.status_banner.as_ref().map(|b| b.message.as_str()),
+            Some(expected_banner.as_str())
+        );
+    }
+    assert!(!state.is_busy);
+}
+
+#[tokio::test]
+async fn tui_daemon_jobs_tick_interval_auto_poll_and_completion_flash() {
+    use broomie_core::events::{BackendMode, BackendRuntimeInfo, DaemonControl};
+    use broomie_core::{BackgroundJobInfo, BackgroundJobState, DaemonStatusInfo};
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingDaemonControl {
+        list_calls: Arc<AtomicUsize>,
+    }
+
+    impl DaemonControl for CountingDaemonControl {
+        fn daemon_status<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<DaemonStatusInfo, BroomieError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Err(BroomieError::Other("unused".to_string())) })
+        }
+
+        fn list_background_jobs<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Vec<BackgroundJobInfo>, BroomieError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let calls = self.list_calls.clone();
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            })
+        }
+
+        fn submit_background_job<'life0, 'async_trait>(
+            &'life0 self,
+            _label: String,
+            _cmd: CoreCommand,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<BackgroundJobInfo, BroomieError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Err(BroomieError::Other("unused".to_string())) })
+        }
+
+        fn attach_background_job<'life0, 'async_trait>(
+            &'life0 self,
+            _job_id: String,
+            _events: mpsc::Sender<CoreEvent>,
+            _cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<BackgroundJobInfo, BroomieError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Err(BroomieError::Other("unused".to_string())) })
+        }
+
+        fn cancel_background_job<'life0, 'async_trait>(
+            &'life0 self,
+            _job_id: String,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<bool, BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Ok(false) })
+        }
+
+        fn request_shutdown<'life0, 'async_trait>(
+            &'life0 self,
+            _graceful: bool,
+            _force: bool,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(bool, String), BroomieError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Ok((false, String::new())) })
+        }
+    }
+
+    struct CountingDaemonBackend {
+        inner: MockCoreBackend,
+        list_calls: Arc<AtomicUsize>,
+    }
+
+    impl CoreBackend for CountingDaemonBackend {
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            events: mpsc::Sender<CoreEvent>,
+            cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.execute(cmd, events, cancel)
+        }
+        fn profile(&self) -> PlatformProfile {
+            self.inner.profile()
+        }
+        fn config(&self) -> BroomieConfig {
+            self.inner.config()
+        }
+        fn paths(&self) -> StandardPaths {
+            self.inner.paths()
+        }
+        fn runtime_info(&self) -> BackendRuntimeInfo {
+            BackendRuntimeInfo {
+                mode: BackendMode::Daemon {
+                    pid: 1,
+                    uptime_secs: 1,
+                    active_jobs: 0,
+                    persistent: false,
+                    socket_path: "/tmp/test.sock".to_string(),
+                },
+                build_id: "test".to_string(),
+            }
+        }
+        fn daemon_control(&self) -> Option<Arc<dyn DaemonControl>> {
+            Some(Arc::new(CountingDaemonControl {
+                list_calls: Arc::clone(&self.list_calls),
+            }))
+        }
+    }
+
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let backend: Arc<dyn CoreBackend> = Arc::new(CountingDaemonBackend {
+        inner: MockCoreBackend::new(),
+        list_calls: Arc::clone(&list_calls),
+    });
+    let mut state = AppState::new(
+        backend.profile(),
+        backend.config(),
+        backend.paths(),
+        Some(TabId::Dashboard),
+    );
+    let (poll_tx, mut poll_rx) = mpsc::channel(4);
+    let mut in_flight = false;
+
+    // 1. Idle: 0 polls, IDLE_UI_TICK (750ms)
+    assert_eq!(tui_ui_tick_interval(&state), IDLE_UI_TICK);
+    assert!(!should_poll_daemon_jobs(&state));
+    assert!(!maybe_spawn_daemon_jobs_poll(
+        &backend,
+        &state,
+        &mut in_flight,
+        &poll_tx
+    ));
+    assert_eq!(list_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Jobs overlay open on Logs tab alone does NOT poll; Jobs tab DOES poll
+    state.show_logs_jobs_overlay = true;
+    state.logs_jobs_tab = LogsJobsOverlayTab::Logs;
+    assert!(!should_poll_daemon_jobs(&state));
+    state.logs_jobs_tab = LogsJobsOverlayTab::Jobs;
+    assert!(should_poll_daemon_jobs(&state));
+
+    // In-flight guard prevents piling up concurrent polls
+    assert!(maybe_spawn_daemon_jobs_poll(
+        &backend,
+        &state,
+        &mut in_flight,
+        &poll_tx
+    ));
+    assert!(in_flight);
+    assert!(!maybe_spawn_daemon_jobs_poll(
+        &backend,
+        &state,
+        &mut in_flight,
+        &poll_tx
+    ));
+    let _ = poll_rx.recv().await.expect("poll result expected");
+    in_flight = false;
+    assert!(!in_flight);
+    assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+
+    // 3. Running detached daemon job triggers FAST_UI_TICK (150ms) and polls even with overlay closed
+    state.show_logs_jobs_overlay = false;
+    let started_at = Utc::now() - chrono::Duration::seconds(3);
+    let running_job = BackgroundJobInfo {
+        job_id: "job-77".to_string(),
+        label: "Background Disk Scan".to_string(),
+        state: BackgroundJobState::Running,
+        started_at,
+        finished_at: None,
+        event_count: 5,
+        error: None,
+        dedup_key: Some("scan.disk_tree".to_string()),
+    };
+    assert!(apply_daemon_jobs_poll_result(
+        &mut state,
+        DaemonJobsPollResult {
+            status_info: None,
+            jobs: Some(vec![running_job.clone()]),
+        },
+    ));
+    assert!(state.has_running_daemon_jobs());
+    assert_eq!(tui_ui_tick_interval(&state), FAST_UI_TICK);
+    assert!(should_poll_daemon_jobs(&state));
+
+    // Poll update with new event_count refreshes bottom progress bar detail
+    let mut updated_job = running_job.clone();
+    updated_job.event_count = 19;
+    assert!(apply_daemon_jobs_poll_result(
+        &mut state,
+        DaemonJobsPollResult {
+            status_info: None,
+            jobs: Some(vec![updated_job]),
+        },
+    ));
+    let snap_running = state
+        .bottom_progress_snapshot()
+        .expect("running daemon job snapshot");
+    assert!(snap_running.detail.contains("19"));
+
+    // Poll update transitioning Running -> Completed triggers completion flash & stops polling
+    let mut completed_job = running_job;
+    completed_job.state = BackgroundJobState::Completed;
+    completed_job.event_count = 25;
+    completed_job.finished_at = Some(Utc::now());
+    assert!(apply_daemon_jobs_poll_result(
+        &mut state,
+        DaemonJobsPollResult {
+            status_info: None,
+            jobs: Some(vec![completed_job]),
+        },
+    ));
+    assert!(!state.has_running_daemon_jobs());
+    assert!(!should_poll_daemon_jobs(&state));
+    let flash_snap = state
+        .bottom_progress_snapshot()
+        .expect("completion flash expected");
+    assert_eq!(flash_snap.source, TuiBottomJobSource::CompletedNotice);
+    assert!(flash_snap.title.contains("Background Disk Scan"));
+
+    // Once 2.5s completion notice expires, bar clears cleanly and tick drops back to IDLE_UI_TICK
+    assert!(state.prune_expired_completed_job(std::time::Instant::now() + Duration::from_secs(3)));
+    assert!(state.bottom_progress_snapshot().is_none());
+    assert!(!state.has_visible_bottom_progress());
+    assert_eq!(tui_ui_tick_interval(&state), IDLE_UI_TICK);
+}
+
+#[test]
+fn tui_jobs_overlay_renders_localized_labels_without_debug_text() {
+    use broomie_core::{BackgroundJobInfo, BackgroundJobState};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let backend = MockCoreBackend::new();
+    let mut state = AppState::new(
+        backend.profile(),
+        backend.config(),
+        backend.paths(),
+        Some(TabId::Recovery),
+    );
+    state.upsert_active_task(
+        BusyOp::RecoveryScan,
+        TaskKind::ScanLostPartition,
+        Some("Deep Scan".to_string()),
+        None,
+        Some(0.5),
+    );
+    state.daemon_background_jobs = vec![BackgroundJobInfo {
+        job_id: "job-9".to_string(),
+        label: "Disk Sweep".to_string(),
+        state: BackgroundJobState::Completed,
+        started_at: Utc::now() - chrono::Duration::seconds(5),
+        finished_at: Some(Utc::now()),
+        event_count: 12,
+        error: None,
+        dedup_key: Some("scan.disk_tree".to_string()),
+    }];
+    state.show_logs_jobs_overlay = true;
+    state.logs_jobs_tab = LogsJobsOverlayTab::Jobs;
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 32)).expect("test terminal");
+    for lang in [Language::En, Language::Vi] {
+        state.language = lang;
+        state.daemon_job_selected = 0;
+        terminal
+            .draw(|frame| super::runtime::render_app(frame, &mut state))
+            .expect("render overlay local");
+        let buf = terminal.backend().buffer();
+        let mut rendered = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                rendered.push_str(buf[(x, y)].symbol());
+            }
+            rendered.push('\n');
+        }
+        assert!(
+            !rendered.contains("ScanLostPartition")
+                && !rendered.contains("RecoveryScan")
+                && !rendered.contains("ID: local")
+                && !rendered.contains("local"),
+            "Jobs overlay must not expose raw debug TaskKind or hardcoded 'local' for {lang:?}:\n{rendered}"
+        );
+        let expected_op_title = BusyOp::RecoveryScan.display_title(lang);
+        let expected_section = crate::i18n::tr(lang, "jobs.active_tasks_title");
+        assert!(
+            rendered.contains(&expected_op_title) && rendered.contains(expected_section),
+            "Jobs overlay must show localized operation & section labels for {lang:?}:\n{rendered}"
+        );
+
+        // Selecting daemon job row shows localized status rather than raw Debug variant
+        state.daemon_job_selected = 1;
+        terminal
+            .draw(|frame| super::runtime::render_app(frame, &mut state))
+            .expect("render overlay daemon");
+        let buf2 = terminal.backend().buffer();
+        let mut rendered2 = String::new();
+        for y in 0..buf2.area.height {
+            for x in 0..buf2.area.width {
+                rendered2.push_str(buf2[(x, y)].symbol());
+            }
+            rendered2.push('\n');
+        }
+        let expected_completed = crate::i18n::tr(lang, "jobs.status_completed");
+        assert!(
+            rendered2.contains(expected_completed),
+            "Jobs inspector must show localized state {expected_completed:?} for {lang:?}:\n{rendered2}"
+        );
+        if lang == Language::Vi {
+            assert!(
+                !rendered2.contains("Completed"),
+                "Vi Jobs inspector must not leak English Debug 'Completed':\n{rendered2}"
+            );
+        }
     }
 }

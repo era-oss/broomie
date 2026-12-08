@@ -16,15 +16,14 @@ use broomie_platform::{
     is_read_only_filesystem, path_device_id, run_command_bounded, run_command_bounded_in_dir,
     try_cow_clone_file,
 };
-use jwalk::WalkDirGeneric;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::dev::rust::is_cargo_lock_actively_locked;
 use crate::error::CleanerError;
 use crate::fs_util::{
-    adaptive_walk_dir, is_protected_cleaner_target, is_real_dir, make_item_id, measure_path,
-    normalize_lexical_path, normalize_proc_token,
+    is_protected_cleaner_target, is_real_dir, jwalk_busy_to_timed_out, make_item_id, measure_path,
+    normalize_lexical_path, normalize_proc_token, run_walk_with_serial_fallback,
 };
 use crate::traits::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
 
@@ -841,15 +840,12 @@ fn discover_git_repos(
     #[cfg(not(unix))]
     let _ = root_dev;
     let child_mounts = Arc::new(collect_mount_points_under(root));
-    let child_mounts_cb = Arc::clone(&child_mounts);
-    let root_owned = root.to_path_buf();
-    let home_owned = home.map(Path::to_path_buf);
+    run_walk_with_serial_fallback(root, |walker| {
+        let child_mounts_cb = Arc::clone(&child_mounts);
+        let root_owned = root.to_path_buf();
+        let home_owned = home.map(Path::to_path_buf);
 
-    let mut repos = Vec::new();
-    let walker = WalkDirGeneric::<((), ())>::new(root)
-        .follow_links(false)
-        .skip_hidden(false)
-        .process_read_dir(move |depth, dir_path, _state, children| {
+        let walker = walker.process_read_dir(move |depth, dir_path, _state, children| {
             if depth.is_none() {
                 return;
             }
@@ -916,42 +912,60 @@ fn discover_git_repos(
             }
         });
 
-    for entry_res in walker {
-        if cancel.is_cancelled() {
-            break;
-        }
-        let Ok(entry) = entry_res else {
-            continue;
-        };
-        if entry.file_name() == ".git"
-            && !entry.file_type().is_symlink()
-            && let Some(parent) = entry.path().parent()
-        {
-            if entry.file_type().is_dir() {
-                let git_path = entry.path();
-                if is_safe_discovered_repo_root(parent, &git_path, &child_mounts, home, root_dev) {
-                    repos.push(parent.to_path_buf());
+        let mut repos = Vec::new();
+        for entry_res in walker {
+            if cancel.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(err) => {
+                    if err.is_busy() {
+                        return Err(jwalk_busy_to_timed_out(
+                            root,
+                            "git repository discovery",
+                            &err,
+                        ));
+                    }
+                    continue;
                 }
-            } else if entry.file_type().is_file()
-                && let Some(main_repo) = resolve_linked_git_repo_root(&entry.path())
+            };
+            if entry.file_name() == ".git"
+                && !entry.file_type().is_symlink()
+                && let Some(parent) = entry.path().parent()
             {
-                let main_git = main_repo.join(".git");
-                if is_real_dir(&main_git)
-                    && is_safe_discovered_repo_root(
-                        &main_repo,
-                        &main_git,
+                if entry.file_type().is_dir() {
+                    let git_path = entry.path();
+                    if is_safe_discovered_repo_root(
+                        parent,
+                        &git_path,
                         &child_mounts,
                         home,
                         root_dev,
-                    )
+                    ) {
+                        repos.push(parent.to_path_buf());
+                    }
+                } else if entry.file_type().is_file()
+                    && let Some(main_repo) = resolve_linked_git_repo_root(&entry.path())
                 {
-                    repos.push(main_repo);
+                    let main_git = main_repo.join(".git");
+                    if is_real_dir(&main_git)
+                        && is_safe_discovered_repo_root(
+                            &main_repo,
+                            &main_git,
+                            &child_mounts,
+                            home,
+                            root_dev,
+                        )
+                    {
+                        repos.push(main_repo);
+                    }
                 }
             }
         }
-    }
-
-    repos
+        Ok(repos)
+    })
+    .unwrap_or_default()
 }
 
 fn is_safe_discovered_repo_root(
@@ -2104,102 +2118,118 @@ fn cow_seed_dependency_dir(src_dir: &Path, dst_dir: &Path) -> (u64, u64) {
         return (0, 0);
     }
 
-    let mut seeded_files = 0u64;
-    let mut seeded_bytes = 0u64;
-    let mut cow_verified = false;
-    let mut failed = false;
+    let (seeded_files, seeded_bytes, cow_verified, failed) =
+        run_walk_with_serial_fallback(src_dir, |walker| {
+            let mut seeded_files = 0u64;
+            let mut seeded_bytes = 0u64;
+            let mut cow_verified = false;
+            let mut failed = false;
 
-    for entry_res in adaptive_walk_dir(src_dir) {
-        let Ok(entry) = entry_res else {
-            continue;
-        };
-        if entry.depth() == 0 {
-            continue;
-        }
-        let ft = entry.file_type();
-        let entry_path = entry.path();
-        let Ok(rel) = entry_path.strip_prefix(src_dir) else {
-            continue;
-        };
-        let target_path = dst_dir.join(rel);
-        if ft.is_symlink() {
-            let Ok(link_target) = std::fs::read_link(&entry_path) else {
-                continue;
-            };
-            // Only recreate intra-tree symlinks resolving inside `src_dir` (e.g. `node_modules/.bin/*`,
-            // pnpm stores, `.venv/bin/python*`).
-            let resolved_link = if link_target.is_absolute() {
-                link_target.clone()
-            } else if let Some(parent) = entry_path.parent() {
-                parent.join(&link_target)
-            } else {
-                continue;
-            };
-            let resolved_norm = std::fs::canonicalize(&resolved_link)
-                .unwrap_or_else(|_| normalize_lexical_path(&resolved_link));
-            if !resolved_norm.starts_with(&src_canon) {
-                continue;
-            }
-            if let Some(parent) = target_path.parent()
-                && std::fs::create_dir_all(parent).is_err()
-            {
-                continue;
-            }
-            #[cfg(unix)]
-            {
-                if std::os::unix::fs::symlink(&link_target, &target_path).is_ok() {
-                    seeded_files += 1;
-                }
-            }
-            #[cfg(windows)]
-            {
-                let is_dir_target = resolved_norm.is_dir();
-                let res = if is_dir_target {
-                    std::os::windows::fs::symlink_dir(&link_target, &target_path)
-                } else {
-                    std::os::windows::fs::symlink_file(&link_target, &target_path)
+            for entry_res in walker {
+                let entry = match entry_res {
+                    Ok(e) => e,
+                    Err(err) => {
+                        if err.is_busy() {
+                            return Err(jwalk_busy_to_timed_out(
+                                src_dir,
+                                "worktree dependency CoW seeding",
+                                &err,
+                            ));
+                        }
+                        continue;
+                    }
                 };
-                if res.is_ok() {
-                    seeded_files += 1;
+                if entry.depth() == 0 {
+                    continue;
+                }
+                let ft = entry.file_type();
+                let entry_path = entry.path();
+                let Ok(rel) = entry_path.strip_prefix(src_dir) else {
+                    continue;
+                };
+                let target_path = dst_dir.join(rel);
+                if ft.is_symlink() {
+                    let Ok(link_target) = std::fs::read_link(&entry_path) else {
+                        continue;
+                    };
+                    // Only recreate intra-tree symlinks resolving inside `src_dir` (e.g. `node_modules/.bin/*`,
+                    // pnpm stores, `.venv/bin/python*`).
+                    let resolved_link = if link_target.is_absolute() {
+                        link_target.clone()
+                    } else if let Some(parent) = entry_path.parent() {
+                        parent.join(&link_target)
+                    } else {
+                        continue;
+                    };
+                    let resolved_norm = std::fs::canonicalize(&resolved_link)
+                        .unwrap_or_else(|_| normalize_lexical_path(&resolved_link));
+                    if !resolved_norm.starts_with(&src_canon) {
+                        continue;
+                    }
+                    if let Some(parent) = target_path.parent()
+                        && std::fs::create_dir_all(parent).is_err()
+                    {
+                        continue;
+                    }
+                    #[cfg(unix)]
+                    {
+                        if std::os::unix::fs::symlink(&link_target, &target_path).is_ok() {
+                            seeded_files += 1;
+                        }
+                    }
+                    #[cfg(windows)]
+                    {
+                        let is_dir_target = resolved_norm.is_dir();
+                        let res = if is_dir_target {
+                            std::os::windows::fs::symlink_dir(&link_target, &target_path)
+                        } else {
+                            std::os::windows::fs::symlink_file(&link_target, &target_path)
+                        };
+                        if res.is_ok() {
+                            seeded_files += 1;
+                        }
+                    }
+                    continue;
+                }
+                if ft.is_dir() {
+                    if let Err(err) = std::fs::create_dir_all(&target_path) {
+                        tracing::debug!(path = %target_path.display(), error = %err, "failed creating CoW seed dir");
+                    }
+                    continue;
+                }
+                if !ft.is_file() {
+                    continue;
+                }
+                if let Some(parent) = target_path.parent()
+                    && std::fs::create_dir_all(parent).is_err()
+                {
+                    continue;
+                }
+                let file_len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                match try_cow_clone_file(&entry.path(), &target_path) {
+                    Ok(true) => {
+                        cow_verified = true;
+                        seeded_files += 1;
+                        seeded_bytes = seeded_bytes.saturating_add(file_len);
+                    }
+                    Ok(false) => {
+                        if let Err(err) = std::fs::remove_file(&target_path) {
+                            tracing::debug!(path = %target_path.display(), error = %err, "failed removing non-CoW probe file");
+                        }
+                        failed = true;
+                        break;
+                    }
+                    Err(_) => {
+                        if let Err(err) = std::fs::remove_file(&target_path) {
+                            tracing::debug!(path = %target_path.display(), error = %err, "failed removing partial CoW clone file");
+                        }
+                    }
                 }
             }
-            continue;
-        }
-        if ft.is_dir() {
-            if let Err(err) = std::fs::create_dir_all(&target_path) {
-                tracing::debug!(path = %target_path.display(), error = %err, "failed creating CoW seed dir");
-            }
-            continue;
-        }
-        if !ft.is_file() {
-            continue;
-        }
-        if let Some(parent) = target_path.parent()
-            && std::fs::create_dir_all(parent).is_err()
-        {
-            continue;
-        }
-        let file_len = entry.metadata().map(|m| m.len()).unwrap_or(0);
-        match try_cow_clone_file(&entry.path(), &target_path) {
-            Ok(true) => {
-                cow_verified = true;
-                seeded_files += 1;
-                seeded_bytes = seeded_bytes.saturating_add(file_len);
-            }
-            Ok(false) => {
-                if let Err(err) = std::fs::remove_file(&target_path) {
-                    tracing::debug!(path = %target_path.display(), error = %err, "failed removing non-CoW probe file");
-                }
-                failed = true;
-                break;
-            }
-            Err(_) => {
-                if let Err(err) = std::fs::remove_file(&target_path) {
-                    tracing::debug!(path = %target_path.display(), error = %err, "failed removing partial CoW clone file");
-                }
-            }
-        }
-    }
+
+            Ok((seeded_files, seeded_bytes, cow_verified, failed))
+        })
+        .unwrap_or((0, 0, false, true));
 
     if failed && !cow_verified {
         if let Err(err) = std::fs::remove_dir_all(dst_dir) {

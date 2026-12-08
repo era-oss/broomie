@@ -59,7 +59,12 @@ pub fn render_toasts(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         return;
     }
 
-    let max_stack_h = area.height.saturating_sub(4);
+    let bottom_margin: u16 = if state.has_visible_bottom_progress() {
+        3
+    } else {
+        2
+    };
+    let max_stack_h = area.height.saturating_sub(bottom_margin + 2);
     if max_stack_h < 4 {
         return;
     }
@@ -84,7 +89,10 @@ pub fn render_toasts(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     }
 
     let x = area.right().saturating_sub(toast_w).saturating_sub(1);
-    let mut y = area.bottom().saturating_sub(2).saturating_sub(stack_height);
+    let mut y = area
+        .bottom()
+        .saturating_sub(bottom_margin)
+        .saturating_sub(stack_height);
 
     for (toast, card_h) in visible {
         let (color, icon_label) = match toast.level {

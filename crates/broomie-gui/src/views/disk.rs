@@ -10,11 +10,12 @@
 //!    and Disk Snapshots (with optional Custom Snapshot Label & 2-Snapshot Pair Diff selector).
 
 use std::borrow::Cow;
-use std::path::Path;
+use std::path::PathBuf;
 
 use broomie_core::analyzer::{
-    DedupeAction, DiskColorMode, DiskSizeBasis, FileVisualCategory, MediaDiffBadge,
-    NodeProvenanceFlags, SmartSelectStrategy, compute_media_diff_badges,
+    DedupeAction, DiskColorMode, DiskSizeBasis, DiskTreeScanExtras, FileVisualCategory,
+    FlatFileEntry, LargeFileEntry, MediaDiffBadge, NodeProvenanceFlags, SmartSelectStrategy,
+    compute_media_diff_badges,
 };
 use broomie_core::storage::DiskSnapshotSummary;
 use broomie_core::{
@@ -23,18 +24,26 @@ use broomie_core::{
 };
 use broomie_i18n::{tr, tr_args, tr_fmt, tr_pick};
 use chrono::Utc;
-use rune::{Align, Cx, El, ScrollSpec, SurfaceFit, Tx, col, el, row, spacer, text};
+use rune::{Align, Cx, El, Icon, ScrollSpec, SurfaceFit, Tx, col, el, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, Cell, Checkbox, ControlSize, Progress, RollingText, ScrollBar,
-    SegmentedControl, Switch, Table, TableColumn, TableStyle, TextInput, Tree, TreeItem, glyphs,
+    Button, ButtonVariant, Cell, Checkbox, ControlSize, IconButton, IconButtonVariant, MenuEntry,
+    MenuItem, Progress, RollingText, ScrollBar, SegmentedControl, SortDir, Switch, Table,
+    TableColumn, TableStyle, TextInput, Tree, TreeItem, glyphs,
 };
 
 use crate::components::charts::{
     interactive_bar_chart, interactive_sunburst, interactive_treemap_v3, treemap_tile_color,
 };
+use crate::components::filter_bar::{
+    ActiveFilterChip, FilterSegmentOption, FilterToolbar, SortMenuOption, active_filter_chips_bar,
+    filter_count_label, filter_popover_chip_grid, filter_popover_footer, filter_popover_section,
+    filter_popover_trigger, filter_search_input, filter_segment_track, filter_trigger_button,
+    is_filter_menu_open, list_selection_header, sort_menu_control, tools_overflow_menu,
+};
 use crate::components::inspector::{
     HubTabItem, InteractiveRow, MetricTile, MetricTileSize, StickyActionDock, apply_card_surface,
-    bento_card, copyable_command_box_localized, deletion_mode_bar, empty_state,
+    bento_card, copyable_command_box_localized, deletion_mode_bar_for_mode,
+    deletion_mode_pills_compact, deletion_mode_pills_compact_keyed, empty_state,
     hub_tabs_bar_with_badges, kv_row, neutral_badge, risk_badge, section_card, status_pill,
     unified_empty_state,
 };
@@ -43,8 +52,15 @@ use crate::state::disk::media_smart_strategy_i18n_key;
 use crate::state::{
     AgeThresholdFilter, BasketPathStatus, DiskSortBy, DiskSubView, DiskUiLocalState, DupesMode,
     FilePickTarget, FolderPickTarget, GUI_LARGE_FILE_THRESHOLDS_MB, GUI_LIST_PAGE_SIZE, GuiAction,
-    GuiListKind, GuiState, RmaExportFormat, SpaceLensViewMode, format_bytes,
-    format_signed_i128_bytes,
+    GuiListKind, GuiState, LargeFileCategory, LargeFileSortBy, RmaExportFormat, SpaceLensViewMode,
+    format_bytes, format_compact_parent_path, format_signed_i128_bytes,
+    is_likely_protected_large_path,
+};
+
+static ICON_TRASH: Icon = Icon {
+    name: "broomie-disk-trash",
+    view: 16.0,
+    body: r#"<path d="M2.5 4.5H13.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/><path d="M5.5 4.5V3A1 1 0 0 1 6.5 2H9.5A1 1 0 0 1 10.5 3V4.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/><path d="M4 4.5L4.7 13A1 1 0 0 0 5.7 14H10.3A1 1 0 0 0 11.3 13L12 4.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M6.5 7.2V11.5M9.5 7.2V11.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" fill="none"/>"#,
 };
 use crate::theme::BroomieTheme;
 use crate::views::{pagination_bar, pagination_bar_with_page_size};
@@ -128,47 +144,17 @@ fn large_size_bucket_label(bucket: usize) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LargeFileCategory {
-    Video,
-    DiskImage,
-    Archive,
-    ModelData,
-    Other,
-}
-
-fn classify_large_file_category(path: &Path) -> LargeFileCategory {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
-        "mp4" | "mkv" | "mov" | "avi" | "webm" | "m4v" | "flv" | "wmv" | "ts" | "prores" => {
-            LargeFileCategory::Video
-        }
-        "dmg" | "iso" | "img" | "vhd" | "vhdx" | "vmdk" | "qcow2" | "ova" | "ovf" | "pkg"
-        | "raw" => LargeFileCategory::DiskImage,
-        "zip" | "tar" | "gz" | "tgz" | "xz" | "bz2" | "7z" | "rar" | "zst" | "lz4" | "cab" => {
-            LargeFileCategory::Archive
-        }
-        "gguf" | "safetensors" | "bin" | "pt" | "pth" | "onnx" | "ckpt" | "parquet" | "sqlite"
-        | "db" | "dump" | "sql" | "csv" | "json" | "jsonl" | "h5" | "arrow" | "npy" | "npz" => {
-            LargeFileCategory::ModelData
-        }
-        _ => LargeFileCategory::Other,
-    }
-}
-
-fn large_file_category_badge(theme: &BroomieTheme, lang: Language, path: &Path) -> El {
+fn large_file_category_badge(theme: &BroomieTheme, lang: Language, entry: &LargeFileEntry) -> El {
     let k = &theme.kit;
-    let cat = classify_large_file_category(path);
-    let (label, fg) = match cat {
-        LargeFileCategory::Video => (tr(lang, "gui.disk.video"), theme.chart_palette[0]),
-        LargeFileCategory::DiskImage => (tr(lang, "gui.disk.disk_image"), k.c.warning.fg),
-        LargeFileCategory::Archive => (tr(lang, "gui.disk.archive"), k.c.info.fg),
-        LargeFileCategory::ModelData => (tr(lang, "gui.disk.model_data"), theme.chart_palette[3]),
-        LargeFileCategory::Other => (tr_pick(lang, "File", "Tệp"), k.c.text_muted),
+    let cat = LargeFileCategory::from_entry(entry);
+    let label = tr(lang, cat.i18n_key());
+    let fg = match cat {
+        LargeFileCategory::Videos => theme.chart_palette[0],
+        LargeFileCategory::DiskImages => k.c.warning.fg,
+        LargeFileCategory::Archives => k.c.info.fg,
+        LargeFileCategory::VirtualMachines => theme.chart_palette[2],
+        LargeFileCategory::ModelsAndData => theme.chart_palette[3],
+        LargeFileCategory::Other => k.c.text_muted,
     };
     let bg = if theme.is_high_contrast() {
         k.c.bg_deep
@@ -307,8 +293,12 @@ pub fn render<S: GuiHost>(
             layer,
             dispatch,
         ),
-        DiskSubView::LargeOld => render_large_old(host, state, theme, reduced_motion, dispatch),
-        DiskSubView::Duplicates => render_dupes_hygiene(state, theme, dispatch),
+        DiskSubView::LargeOld => {
+            render_large_old(host, state, theme, reduced_motion, layer, dispatch)
+        }
+        DiskSubView::Duplicates => {
+            render_dupes_hygiene(state, theme, reduced_motion, layer, dispatch)
+        }
         DiskSubView::Basket => render_collector_basket_tab(state, theme, reduced_motion, dispatch),
         DiskSubView::Insights => render_insights_and_snapshots(state, theme, dispatch),
     };
@@ -327,6 +317,7 @@ fn render_provenance_badges(
     theme: &BroomieTheme,
     lang: Language,
     flags: NodeProvenanceFlags,
+    is_power: bool,
 ) -> Vec<El> {
     let k = &theme.kit;
     let mut badges = Vec::new();
@@ -336,46 +327,60 @@ fn render_provenance_badges(
             "[Denied]",
             "space_lens.prov_denied_tip",
             k.c.danger,
+            true,
         ),
         (
             NodeProvenanceFlags::FIRMLINK_TWIN,
             "[Firmlink]",
             "space_lens.prov_firmlink_tip",
             k.c.info,
+            false,
         ),
         (
             NodeProvenanceFlags::SKIPPED_MOUNT,
             "[Mount]",
             "space_lens.prov_mount_tip",
             k.c.info,
+            false,
+        ),
+        (
+            NodeProvenanceFlags::CLOUD_PLACEHOLDER,
+            "[Cloud-only]",
+            "space_lens.prov_cloud_placeholder_tip",
+            k.c.info,
+            true,
         ),
         (
             NodeProvenanceFlags::SPARSE_FILE,
             "[Sparse]",
             "space_lens.prov_sparse_tip",
             k.c.warning,
+            false,
         ),
         (
             NodeProvenanceFlags::APFS_CLONE,
             "[Clone]",
             "space_lens.prov_clone_tip",
             k.c.info,
+            false,
         ),
         (
             NodeProvenanceFlags::HARDLINK_DUPLICATE,
             "[Hardlink]",
             "space_lens.prov_hardlink_tip",
             k.c.warning,
+            false,
         ),
         (
             NodeProvenanceFlags::REFLINK_RECLAIMABLE,
             "[Reflink]",
             "worktree.reflink_tip",
             k.c.success,
+            false,
         ),
     ];
-    for (bit, short_lbl, tip_key, role) in specs {
-        if flags.contains(bit) {
+    for (bit, short_lbl, tip_key, role, show_in_standard) in specs {
+        if (show_in_standard || is_power) && flags.contains(bit) {
             let tip = tr(lang, tip_key);
             badges.push(
                 status_pill(theme, short_lbl, role.fg, role.bg, role.border)
@@ -394,57 +399,30 @@ fn render_space_lens_top_strip<S: GuiHost>(
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
+    let is_power = state.ui_mode.is_power();
 
-    let view_labels: Vec<&str> = SpaceLensViewMode::ALL
+    let visible_modes: Vec<SpaceLensViewMode> = SpaceLensViewMode::ALL
+        .iter()
+        .copied()
+        .filter(|m| m.visible_in(state.ui_mode))
+        .collect();
+    let view_labels: Vec<&str> = visible_modes
         .iter()
         .map(|m| tr(lang, m.i18n_key()))
         .collect();
-    let view_idx = SpaceLensViewMode::ALL
+    let view_idx = visible_modes
         .iter()
         .position(|&m| m == state.disk_view_mode);
+    let visible_modes_pick = visible_modes.clone();
     let view_switcher = SegmentedControl::new(&view_labels, view_idx)
         .fit()
         .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-            if let Some(&mode) = SpaceLensViewMode::ALL.get(idx) {
+            if let Some(&mode) = visible_modes_pick.get(idx) {
                 dispatch(s, tx, GuiAction::SetSpaceLensViewMode(mode));
             }
         })
         .build(k)
         .key("disk-view-mode-switcher");
-
-    let basis_labels = [
-        tr(lang, "space_lens.basis_allocated"),
-        tr(lang, "space_lens.basis_apparent"),
-    ];
-    let basis_idx = Some(match state.disk_size_basis {
-        DiskSizeBasis::Allocated => 0,
-        DiskSizeBasis::Apparent => 1,
-    });
-    let basis_toggle = SegmentedControl::new(&basis_labels, basis_idx)
-        .fit()
-        .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-            let next = if idx == 1 {
-                DiskSizeBasis::Apparent
-            } else {
-                DiskSizeBasis::Allocated
-            };
-            dispatch(s, tx, GuiAction::SetDiskSizeBasis(next));
-        })
-        .build(k)
-        .key("disk-size-basis-toggle");
-
-    let wide_tree_btn = Button::new(tr(lang, "space_lens.toggle_tree"))
-        .variant(if state.disk_show_wide_tree {
-            ButtonVariant::Submit
-        } else {
-            ButtonVariant::Outline
-        })
-        .control_size(ControlSize::Mini)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::ToggleDiskWideTree);
-        })
-        .build(k)
-        .key("disk-wide-tree-toggle");
 
     let mut top_bar = row()
         .key("disk-v3-controls-bar")
@@ -453,11 +431,47 @@ fn render_space_lens_top_strip<S: GuiHost>(
         .gap(6.0)
         .center_y()
         .flex_wrap()
-        .child(view_switcher)
-        .child(basis_toggle);
+        .child(view_switcher);
 
-    if wide_split {
-        top_bar = top_bar.child(wide_tree_btn);
+    if is_power {
+        let basis_labels = [
+            tr(lang, "space_lens.basis_allocated"),
+            tr(lang, "space_lens.basis_apparent"),
+        ];
+        let basis_idx = Some(match state.disk_size_basis {
+            DiskSizeBasis::Allocated => 0,
+            DiskSizeBasis::Apparent => 1,
+        });
+        let basis_toggle = SegmentedControl::new(&basis_labels, basis_idx)
+            .fit()
+            .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
+                let next = if idx == 1 {
+                    DiskSizeBasis::Apparent
+                } else {
+                    DiskSizeBasis::Allocated
+                };
+                dispatch(s, tx, GuiAction::SetDiskSizeBasis(next));
+            })
+            .build(k)
+            .key("disk-size-basis-toggle");
+
+        top_bar = top_bar.child(basis_toggle);
+
+        if wide_split {
+            let wide_tree_btn = filter_trigger_button(
+                theme,
+                "disk-wide-tree-toggle",
+                tr(lang, "space_lens.toggle_tree"),
+                None,
+                Some(tr(lang, "space_lens.toggle_tree")),
+                0,
+                false,
+                state.disk_show_wide_tree,
+                GuiAction::ToggleDiskWideTree,
+                dispatch,
+            );
+            top_bar = top_bar.child(wide_tree_btn);
+        }
     }
 
     if let Some(bd) = &state.volume_space_breakdown
@@ -466,16 +480,18 @@ fn render_space_lens_top_strip<S: GuiHost>(
             .as_ref()
             .is_some_and(|r| r.has_significant_discrepancy)
     {
-        top_bar = top_bar.child(
-            Button::new(tr(lang, "space_lens.discrepancy_badge"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetDiskSubView(DiskSubView::Insights));
-                })
-                .build(k)
-                .key("disk-discrepancy-badge"),
-        );
+        top_bar = top_bar.child(filter_trigger_button(
+            theme,
+            "disk-discrepancy-badge",
+            tr(lang, "space_lens.discrepancy_badge"),
+            None,
+            Some(tr(lang, "space_lens.discrepancy_badge")),
+            1,
+            false,
+            false,
+            GuiAction::SetDiskSubView(DiskSubView::Insights),
+            dispatch,
+        ));
     }
 
     let mut strip = col().w_full().min_w(0.0).gap(6.0).child(top_bar);
@@ -515,23 +531,24 @@ fn render_space_lens_top_strip<S: GuiHost>(
             } else {
                 ""
             };
-            let label = format!(
-                "{}{} ({}/{})",
-                vol.name,
-                ro_tag,
+            let vol_title = format!("{}{}", vol.name, ro_tag);
+            let vol_usage = format!(
+                "{}/{}",
                 format_bytes(vol.used_bytes),
                 format_bytes(vol.total_bytes)
             );
+            let label = format!("{vol_title} ({vol_usage})");
             vol_row = vol_row.child(
                 col()
                     .key(format!("disk-volume-chip-{vidx}"))
                     .role("button")
-                    .label(label.clone())
+                    .label(label)
                     .min_w(130.0)
                     .max_w(210.0)
                     .padding(5.0)
                     .gap(3.0)
                     .radius(k.radius.xs)
+                    .clip_rounded(k.radius.xs)
                     .fill(if active_vol {
                         k.c.layer_03
                     } else {
@@ -549,12 +566,33 @@ fn render_space_lens_top_strip<S: GuiHost>(
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SelectMountedVolume(mp.clone()));
                     })
-                    .child(text(label).font(k.ty.small).color(k.c.text_base).truncate())
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(4.0)
+                            .center_y()
+                            .child(
+                                text(vol_title)
+                                    .font(k.ty.small)
+                                    .color(k.c.text_base)
+                                    .truncate()
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0),
+                            )
+                            .child(
+                                text(vol_usage)
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted)
+                                    .nowrap(),
+                            ),
+                    )
                     .child(Progress::new(Some(pct)).build(k)),
             );
         }
-        vol_row = vol_row
-            .child(
+        if is_power {
+            vol_row = vol_row.child(
                 Switch::new(state.disk_include_readonly_mounts)
                     .label(tr(lang, "space_lens.show_readonly_dmg"))
                     .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
@@ -562,17 +600,18 @@ fn render_space_lens_top_strip<S: GuiHost>(
                     })
                     .build(k)
                     .key("disk-readonly-mounts-toggle"),
-            )
-            .child(
-                Button::new(tr(lang, "jobs.refresh"))
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::RefreshMountedVolumes);
-                    })
-                    .build(k)
-                    .key("disk-volumes-refresh-btn"),
             );
+        }
+        vol_row = vol_row.child(
+            Button::new(tr(lang, "jobs.refresh"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RefreshMountedVolumes);
+                })
+                .build(k)
+                .key("disk-volumes-refresh-btn"),
+        );
         strip = strip.child(vol_row);
     }
 
@@ -614,31 +653,6 @@ fn render_space_lens_top_strip<S: GuiHost>(
             );
         }
         strip = strip.child(cache_row);
-    }
-
-    // Non-blocking Rescan Strip (keep old tree interactive underneath!)
-    if state.disk_rescanning && state.disk_tree.is_some() {
-        strip = strip.child(
-            row()
-                .key("disk-rescan-strip")
-                .role("status")
-                .w_full()
-                .min_w(0.0)
-                .padding(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(k.radius.sm)
-                .fill(k.c.info.bg)
-                .border(1.0, k.c.info.border)
-                .child(
-                    text(tr(lang, "space_lens.rescanning_non_blocking"))
-                        .font(k.ty.small_medium)
-                        .color(k.c.info.fg)
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(Progress::new(None).build(k).w(120.0)),
-        );
     }
 
     // In-View Full Disk Access / Unreadable Paths Banner + Drawer
@@ -790,17 +804,17 @@ fn render_age_mime_and_hooks_strip<S: GuiHost>(
     for (idx, entry) in mime_entries.iter().take(10).enumerate() {
         let group_name = entry.mime_group.clone();
         let active = state.disk_selected_mime_group.as_deref() == Some(entry.mime_group.as_str());
-        let label = format!(
-            "{} • {} ({:.1}%)",
-            entry.mime_group,
+        let metric_part = format!(
+            "{} ({:.1}%)",
             format_bytes(entry.bytes),
             entry.ratio * 100.0
         );
+        let label = format!("{} • {metric_part}", entry.mime_group);
         mime_col = mime_col.child(
             row()
                 .key(format!("disk-mime-row-{idx}"))
                 .role("button")
-                .label(label.clone())
+                .label(label)
                 .w_full()
                 .min_w(0.0)
                 .padding(5.0)
@@ -828,11 +842,19 @@ fn render_age_mime_and_hooks_strip<S: GuiHost>(
                     dispatch(s, tx, GuiAction::SetDiskMimeGroupFilter(next));
                 })
                 .child(
-                    text(label)
+                    text(&entry.mime_group)
                         .font(k.ty.small)
                         .color(k.c.text_base)
                         .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
                         .truncate(),
+                )
+                .child(
+                    text(metric_part)
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_muted)
+                        .nowrap(),
                 )
                 .child(
                     Progress::new(Some(entry.ratio.clamp(0.0, 1.0)))
@@ -1080,6 +1102,21 @@ fn render_age_mime_and_hooks_strip<S: GuiHost>(
         .child(hooks_card)
 }
 
+fn truncate_middle_for_ui(s: &str, max_chars: usize) -> String {
+    let char_count = s.chars().count();
+    if max_chars < 5 || char_count <= max_chars {
+        return s.to_string();
+    }
+    let keep_head = (max_chars - 1) / 2;
+    let keep_tail = max_chars - 1 - keep_head;
+    let head: String = s.chars().take(keep_head).collect();
+    let tail: String = s
+        .chars()
+        .skip(char_count.saturating_sub(keep_tail))
+        .collect();
+    format!("{head}…{tail}")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_space_lens<S: GuiHost>(
     host: &S,
@@ -1159,6 +1196,12 @@ fn render_space_lens<S: GuiHost>(
                 .key("disk-color-mode-size"),
         );
 
+    let root_crumb_full = state
+        .disk_tree
+        .as_ref()
+        .map(|t| t.name.as_str())
+        .unwrap_or_else(|| tr_pick(lang, "Root", "Thư mục gốc"));
+    let root_crumb_display = truncate_middle_for_ui(root_crumb_full, 28);
     let mut crumbs = row()
         .key("disk-breadcrumbs")
         .w_full()
@@ -1167,32 +1210,29 @@ fn render_space_lens<S: GuiHost>(
         .flex_wrap()
         .center_y()
         .child(
-            Button::new(
-                state
-                    .disk_tree
-                    .as_ref()
-                    .map(|t| t.name.as_str())
-                    .unwrap_or_else(|| tr_pick(lang, "Root", "Thư mục gốc")),
-            )
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Mini)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::NavigateDiskBreadcrumb(0));
-            })
-            .build(k),
+            Button::new(root_crumb_display)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::NavigateDiskBreadcrumb(0));
+                })
+                .build(k)
+                .label(root_crumb_full),
         );
     for (i, seg) in state.disk_breadcrumb.iter().enumerate() {
         let depth = i + 1;
+        let seg_display = truncate_middle_for_ui(seg, 28);
         crumbs = crumbs
             .child(text("›").font(k.ty.small).color(k.c.text_faint))
             .child(
-                Button::new(seg)
+                Button::new(seg_display)
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Mini)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::NavigateDiskBreadcrumb(depth));
                     })
-                    .build(k),
+                    .build(k)
+                    .label(seg.clone()),
             );
     }
     let up_label = tr(lang, "gui.disk.up");
@@ -1399,7 +1439,9 @@ fn render_space_lens<S: GuiHost>(
                         text(footer_hint)
                             .font(theme.ty_mono_path)
                             .color(k.c.text_muted)
-                            .truncate(),
+                            .w_full()
+                            .min_w(0.0)
+                            .truncate_middle(),
                     );
                 } else {
                     let msg = if is_scanning_active {
@@ -1565,11 +1607,12 @@ fn render_space_lens<S: GuiHost>(
                         .key(format!("disk-miller-col-{cidx}"))
                         .grow(1.0)
                         .shrink()
-                        .min_w(160.0)
+                        .min_w(176.0)
                         .max_h(treemap_h)
                         .padding(6.0)
                         .gap(4.0)
                         .radius(k.radius.sm)
+                        .clip_rounded(k.radius.sm)
                         .fill(k.c.layer_02)
                         .border(1.0, k.c.border_muted)
                         .scroll(ScrollSpec {
@@ -1580,6 +1623,8 @@ fn render_space_lens<S: GuiHost>(
                             text(&col_node.name)
                                 .font(k.ty.small_medium)
                                 .color(k.c.text_muted)
+                                .w_full()
+                                .min_w(0.0)
                                 .truncate(),
                         );
                     for (ridx, child) in col_node
@@ -1592,54 +1637,79 @@ fn render_space_lens<S: GuiHost>(
                         let p_sel = child.path.clone();
                         let is_dir = child.is_dir;
                         let bytes = state.disk_size_basis.node_bytes(child);
-                        col_box = col_box.child(
+                        let is_cloud = state
+                            .disk_node_provenance(child)
+                            .contains(NodeProvenanceFlags::CLOUD_PLACEHOLDER);
+                        let size_str = format_bytes(bytes);
+                        let mut row_content = col().w_full().min_w(0.0).gap(3.0).child(
                             row()
-                                .key(format!("disk-miller-row-{cidx}-{ridx}"))
-                                .role("button")
                                 .w_full()
                                 .min_w(0.0)
-                                .padding(5.0)
                                 .gap(6.0)
                                 .center_y()
-                                .radius(k.radius.xs)
-                                .fill(if is_sel { k.c.layer_03 } else { k.c.layer_01 })
-                                .hover_fill(k.c.layer_02)
-                                .border(
-                                    1.0,
-                                    if is_sel {
-                                        k.c.bg_accent
-                                    } else {
-                                        k.c.border_muted
-                                    },
-                                )
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(
-                                        s,
-                                        tx,
-                                        GuiAction::SetDiskSelectedPath(Some(p_sel.clone())),
-                                    );
-                                    if is_dir {
-                                        dispatch(
-                                            s,
-                                            tx,
-                                            GuiAction::DrillIntoDiskPath(p_sel.clone()),
-                                        );
-                                    }
-                                })
                                 .child(
                                     text(&child.name)
+                                        .key(format!("disk-miller-name-{cidx}-{ridx}"))
                                         .font(k.ty.small)
                                         .color(k.c.text_base)
                                         .truncate()
                                         .grow(1.0)
+                                        .shrink()
                                         .min_w(0.0),
                                 )
                                 .child(
-                                    text(format_bytes(bytes))
+                                    text(size_str.clone())
+                                        .key(format!("disk-miller-size-{cidx}-{ridx}"))
                                         .font(theme.ty_mono_num)
-                                        .color(k.c.text_muted),
+                                        .color(k.c.text_muted)
+                                        .nowrap(),
                                 ),
                         );
+                        if is_cloud {
+                            row_content = row_content.child(
+                                status_pill(
+                                    theme,
+                                    "[Cloud-only]",
+                                    k.c.info.fg,
+                                    k.c.info.bg,
+                                    k.c.info.border,
+                                )
+                                .label(format!(
+                                    "[Cloud-only]: {}",
+                                    tr(lang, "space_lens.prov_cloud_placeholder_tip")
+                                )),
+                            );
+                        }
+                        let miller_row = col()
+                            .key(format!("disk-miller-row-{cidx}-{ridx}"))
+                            .role("button")
+                            .label(format!("{} — {size_str}", child.name))
+                            .w_full()
+                            .min_w(0.0)
+                            .padding(5.0)
+                            .radius(k.radius.xs)
+                            .fill(if is_sel { k.c.layer_03 } else { k.c.layer_01 })
+                            .hover_fill(k.c.layer_02)
+                            .border(
+                                1.0,
+                                if is_sel {
+                                    k.c.bg_accent
+                                } else {
+                                    k.c.border_muted
+                                },
+                            )
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::SetDiskSelectedPath(Some(p_sel.clone())),
+                                );
+                                if is_dir {
+                                    dispatch(s, tx, GuiAction::DrillIntoDiskPath(p_sel.clone()));
+                                }
+                            })
+                            .child(row_content);
+                        col_box = col_box.child(miller_row);
                     }
                     cols_row = cols_row.child(col_box);
                 }
@@ -1709,14 +1779,14 @@ fn render_space_lens<S: GuiHost>(
                 for (fidx, entry) in filtered_flat[f_start..f_end].iter().enumerate() {
                     let p_stage = entry.path.clone();
                     let bytes = state.disk_size_basis_bytes(entry.size_bytes, entry.apparent_bytes);
-                    let mut entry_flags = state
-                        .disk_tree_extras
-                        .as_ref()
-                        .and_then(|ex| ex.provenance_by_path.get(&entry.path).copied())
-                        .unwrap_or(NodeProvenanceFlags::NONE);
-                    if entry.apparent_bytes > entry.size_bytes.saturating_mul(3) / 2 {
-                        entry_flags.insert(NodeProvenanceFlags::SPARSE_FILE);
-                    }
+                    let entry_flags =
+                        flat_file_provenance_flags(state.disk_tree_extras.as_deref(), entry);
+                    let stage_bytes =
+                        if entry_flags.contains(NodeProvenanceFlags::CLOUD_PLACEHOLDER) {
+                            0
+                        } else {
+                            bytes
+                        };
                     let staged =
                         state.basket_path_status(&entry.path) == BasketPathStatus::StagedDirect;
                     flat_col = flat_col.child(
@@ -1731,19 +1801,28 @@ fn render_space_lens<S: GuiHost>(
                             .fill(k.c.layer_01)
                             .border(1.0, k.c.border_muted)
                             .child(neutral_badge(theme, format!(".{}", entry.extension)))
-                            .children(render_provenance_badges(theme, lang, entry_flags))
+                            .children(render_provenance_badges(
+                                theme,
+                                lang,
+                                entry_flags,
+                                state.ui_mode.is_power(),
+                            ))
                             .child(
                                 text(entry.path.display().to_string())
+                                    .key(format!("disk-flat-path-{fidx}"))
                                     .font(theme.ty_mono_path)
                                     .color(k.c.text_base)
-                                    .truncate()
+                                    .truncate_middle()
                                     .grow(1.0)
+                                    .shrink()
                                     .min_w(0.0),
                             )
                             .child(
                                 text(format_bytes(bytes))
+                                    .key(format!("disk-flat-size-{fidx}"))
                                     .font(theme.ty_mono_num)
-                                    .color(k.c.text_accent),
+                                    .color(k.c.text_accent)
+                                    .nowrap(),
                             )
                             .child(
                                 Button::new(if staged {
@@ -1763,7 +1842,7 @@ fn render_space_lens<S: GuiHost>(
                                         tx,
                                         GuiAction::ToggleCollectorBasketItem {
                                             path: p_stage.clone(),
-                                            size_bytes: bytes,
+                                            size_bytes: stage_bytes,
                                             is_dir: false,
                                         },
                                     );
@@ -1787,19 +1866,27 @@ fn render_space_lens<S: GuiHost>(
             .as_ref()
             .and_then(|sp| {
                 active.children.iter().find(|c| &c.path == sp).map(|c| {
-                    (
-                        c.path.clone(),
-                        state.disk_size_basis.node_bytes(c),
-                        c.is_dir,
-                    )
+                    let stage_bytes = if state
+                        .disk_node_provenance(c)
+                        .contains(NodeProvenanceFlags::CLOUD_PLACEHOLDER)
+                    {
+                        0
+                    } else {
+                        state.disk_size_basis.node_bytes(c)
+                    };
+                    (c.path.clone(), stage_bytes, c.is_dir)
                 })
             })
             .unwrap_or_else(|| {
-                (
-                    active.path.clone(),
-                    state.disk_size_basis.node_bytes(active),
-                    active.is_dir,
-                )
+                let stage_bytes = if state
+                    .disk_node_provenance(active)
+                    .contains(NodeProvenanceFlags::CLOUD_PLACEHOLDER)
+                {
+                    0
+                } else {
+                    state.disk_size_basis.node_bytes(active)
+                };
+                (active.path.clone(), stage_bytes, active.is_dir)
             });
         {
             let target_status = state.basket_path_status(&stage_target.0);
@@ -1911,8 +1998,14 @@ fn render_space_lens<S: GuiHost>(
                 BasketPathStatus::ContainsStagedDescendants(n) => n,
                 _ => 0,
             };
+            let child_prov = state.disk_node_provenance(child);
+            let child_stage_bytes = if child_prov.contains(NodeProvenanceFlags::CLOUD_PLACEHOLDER) {
+                0
+            } else {
+                child_bytes
+            };
             let prov_badges =
-                render_provenance_badges(theme, lang, state.disk_node_provenance(child));
+                render_provenance_badges(theme, lang, child_prov, state.ui_mode.is_power());
 
             let (card_fill, card_border_w, card_border_c) = if is_staged_direct {
                 (k.c.layer_02, 1.5, k.c.warning.fg)
@@ -1936,7 +2029,7 @@ fn render_space_lens<S: GuiHost>(
                         tx,
                         GuiAction::ToggleCollectorBasketItem {
                             path: p_check.clone(),
-                            size_bytes: child_bytes,
+                            size_bytes: child_stage_bytes,
                             is_dir: child_is_dir,
                         },
                     );
@@ -1950,60 +2043,43 @@ fn render_space_lens<S: GuiHost>(
                 .unwrap_or_else(|| "—".to_string());
             let items_count = child.file_count + child.dir_count;
 
-            let mut name_row = row()
+            let has_pills =
+                !prov_badges.is_empty() || is_staged_direct || is_covered || nested_count > 0;
+            let inline_stat = !wide_split && !has_pills;
+            let stat_text = format!("{:.1}% • {} • {mod_str}", pct * 100.0, items_count);
+
+            let mut title_row = row()
+                .key(format!("disk-tree-title-{idx}"))
                 .w_full()
                 .min_w(0.0)
                 .gap(6.0)
                 .center_y()
-                .flex_wrap()
                 .child(neutral_badge(theme, format_basket_kind(lang, child_is_dir)))
                 .child(
                     text(&child.name)
+                        .key(format!("disk-tree-name-{idx}"))
                         .font(k.ty.ui_medium)
                         .color(k.c.text_base)
                         .truncate()
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0),
-                )
-                .children(prov_badges);
-            if is_staged_direct {
-                name_row = name_row.child(status_pill(
-                    theme,
-                    tr(lang, "space_lens.staged_pill"),
-                    k.c.warning.fg,
-                    k.c.warning.bg,
-                    k.c.warning.border,
-                ));
-            } else if is_covered {
-                name_row = name_row.child(status_pill(
-                    theme,
-                    tr(lang, "space_lens.in_parent_pill"),
-                    k.c.info.fg,
-                    k.c.info.bg,
-                    k.c.info.border,
-                ));
-            } else if nested_count > 0 {
-                name_row = name_row.child(status_pill(
-                    theme,
-                    format!(
-                        "{nested_count} {}",
-                        tr(lang, "space_lens.nested_staged_fmt")
-                    ),
-                    k.c.info.fg,
-                    k.c.info.bg,
-                    k.c.info.border,
-                ));
+                );
+            if inline_stat {
+                title_row = title_row.child(
+                    text(stat_text.clone())
+                        .key(format!("disk-tree-stat-{idx}"))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .nowrap(),
+                );
             }
-            name_row = name_row.child(
-                text(format!(
-                    "{} ({:.1}%) • {} • {mod_str}",
-                    format_bytes(child_bytes),
-                    pct * 100.0,
-                    items_count
-                ))
-                .font(theme.ty_mono_num)
-                .color(k.c.text_muted),
+            title_row = title_row.child(
+                text(format_bytes(child_bytes))
+                    .key(format!("disk-tree-size-{idx}"))
+                    .font(theme.ty_mono_num)
+                    .color(k.c.text_base)
+                    .nowrap(),
             );
 
             let mut body_col = col()
@@ -2021,8 +2097,57 @@ fn render_space_lens<S: GuiHost>(
                         dispatch(s, tx, GuiAction::SetDiskTreemapHover(None));
                     }
                 })
-                .child(name_row)
-                .child(Progress::new(Some(pct)).build(k));
+                .child(title_row);
+
+            if !inline_stat {
+                let mut meta_row = row()
+                    .key(format!("disk-tree-meta-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .center_y()
+                    .flex_wrap()
+                    .children(prov_badges);
+                if is_staged_direct {
+                    meta_row = meta_row.child(status_pill(
+                        theme,
+                        tr(lang, "space_lens.staged_pill"),
+                        k.c.warning.fg,
+                        k.c.warning.bg,
+                        k.c.warning.border,
+                    ));
+                } else if is_covered {
+                    meta_row = meta_row.child(status_pill(
+                        theme,
+                        tr(lang, "space_lens.in_parent_pill"),
+                        k.c.info.fg,
+                        k.c.info.bg,
+                        k.c.info.border,
+                    ));
+                } else if nested_count > 0 {
+                    meta_row = meta_row.child(status_pill(
+                        theme,
+                        format!(
+                            "{nested_count} {}",
+                            tr(lang, "space_lens.nested_staged_fmt")
+                        ),
+                        k.c.info.fg,
+                        k.c.info.bg,
+                        k.c.info.border,
+                    ));
+                }
+                meta_row = meta_row.child(
+                    text(stat_text)
+                        .key(format!("disk-tree-stat-{idx}"))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                );
+                body_col = body_col.child(meta_row);
+            }
+            body_col = body_col.child(Progress::new(Some(pct)).build(k));
             if child_is_dir {
                 body_col = body_col
                     .role("button")
@@ -2065,7 +2190,7 @@ fn render_space_lens<S: GuiHost>(
                         tx,
                         GuiAction::ToggleCollectorBasketItem {
                             path: p_basket.clone(),
-                            size_bytes: child_bytes,
+                            size_bytes: child_stage_bytes,
                             is_dir: child_is_dir,
                         },
                     );
@@ -2172,7 +2297,7 @@ fn render_space_lens<S: GuiHost>(
             Some(format!(
                 "{} • {}",
                 format_bytes(state.disk_size_basis.node_bytes(active)),
-                active.path.display()
+                truncate_middle_for_ui(&active.path.display().to_string(), 56)
             )),
             None,
             None,
@@ -2195,9 +2320,11 @@ fn render_space_lens<S: GuiHost>(
             out = out.child(treemap_card).child(tree_card);
         }
 
-        out = out.child(render_age_mime_and_hooks_strip(
-            state, theme, lang, dispatch,
-        ));
+        if state.ui_mode.is_power() {
+            out = out.child(render_age_mime_and_hooks_strip(
+                state, theme, lang, dispatch,
+            ));
+        }
     } else if is_initial_scanning {
         out = out
             .child(skeleton_treemap(
@@ -2276,17 +2403,18 @@ fn render_insights_and_snapshots<S: GuiHost>(
         ));
     }
 
-    let mut out = out.child(render_volume_breakdown_card(state, theme, dispatch));
+    let mut out = out
+        .child(render_volume_breakdown_card(state, theme, dispatch))
+        .child(render_disk_snapshots_panel(state, theme, dispatch));
     if state.ui_mode == crate::state::GuiUiMode::Power {
-        out = out.child(render_package_lens_card(state, theme, dispatch));
+        out = out
+            .child(render_package_lens_card(state, theme, dispatch))
+            .child(render_smart_story_benchmark_rma_card(
+                state, theme, dispatch,
+            ))
+            .child(render_remote_ssh_card(state, theme, dispatch))
+            .child(render_remote_upgrade_card(state, theme, dispatch));
     }
-    out = out
-        .child(render_disk_snapshots_panel(state, theme, dispatch))
-        .child(render_smart_story_benchmark_rma_card(
-            state, theme, dispatch,
-        ))
-        .child(render_remote_ssh_card(state, theme, dispatch))
-        .child(render_remote_upgrade_card(state, theme, dispatch));
 
     out
 }
@@ -3454,6 +3582,11 @@ fn render_volume_breakdown_card<S: GuiHost>(
         ));
     }
 
+    let mut actions = vec![refresh_btn];
+    if state.ui_mode.is_power() {
+        actions.push(compsize_btn);
+    }
+
     bento_card(
         theme,
         "disk-volume-breakdown-card",
@@ -3461,7 +3594,7 @@ fn render_volume_breakdown_card<S: GuiHost>(
         None,
         Some(k.c.info.fg),
         None,
-        vec![refresh_btn, compsize_btn],
+        actions,
         body,
     )
 }
@@ -3590,7 +3723,7 @@ fn render_basket_items_list<S: GuiHost>(
     for (idx, item) in state.collector_basket.items().iter().enumerate() {
         let rm_path = item.path.clone();
         let outcome = state.basket_item_outcomes.get(&item.path);
-        let top = row()
+        let mut top = row()
             .w_full()
             .min_w(0.0)
             .gap(8.0)
@@ -3599,7 +3732,17 @@ fn render_basket_items_list<S: GuiHost>(
             .child(neutral_badge(
                 theme,
                 format_basket_category(lang, item.category),
-            ))
+            ));
+        if state.is_basket_item_cloud_placeholder(item) {
+            top = top.child(status_pill(
+                theme,
+                tr(lang, "space_lens.basket_badge_cloud_only"),
+                k.c.info.fg,
+                k.c.info.bg,
+                k.c.info.border,
+            ));
+        }
+        let top = top
             .child(
                 text(item.path.display().to_string())
                     .font(theme.ty_mono_path)
@@ -3935,10 +4078,11 @@ fn render_collector_basket_tab<S: GuiHost>(
                     ),
                 )),
         )
-        .child(deletion_mode_bar(
+        .child(deletion_mode_bar_for_mode(
             theme,
             lang,
             state.deletion_mode,
+            state.ui_mode.is_power(),
             dispatch,
         ));
 
@@ -4701,8 +4845,9 @@ fn render_snapshot_pair_diff_selector<S: GuiHost>(
     box_col
 }
 
-fn render_large_old<S: GuiHost>(
-    host: &S,
+/// Floating Glass Sticky Action Dock pinned to the bottom of `DiskSubView::LargeOld`.
+/// Preserves `"disk-clean-large-btn"` and routes cleanup directly through `RequestCleanLargeFiles`.
+pub(crate) fn render_sticky_large_old_dock<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     reduced_motion: bool,
@@ -4710,86 +4855,382 @@ fn render_large_old<S: GuiHost>(
 ) -> El {
     let k = &theme.kit;
     let lang = state.active_lang();
+    let stats = state.large_selection_stats();
+    let is_danger = matches!(
+        state.deletion_mode,
+        DeletionMode::Permanent | DeletionMode::Shred
+    );
 
-    let mut threshold_row = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .center_y()
-        .flex_wrap()
-        .child(
-            text(tr(lang, "gui.disk.size_threshold"))
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
-        );
-    for &mb in &GUI_LARGE_FILE_THRESHOLDS_MB {
-        let active = state.large_min_size_mb == mb;
-        threshold_row = threshold_row.child(
-            Button::new(format!("{mb} MiB"))
-                .variant(if active {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetLargeMinSizeMb(mb));
-                })
-                .build(k)
-                .key(format!("disk-threshold-{mb}")),
-        );
+    let count_str = stats.selected_count.to_string();
+    let cta_label = match state.deletion_mode {
+        DeletionMode::DryRun => tr_args(lang, "gui.disk.cta_dry_run_n", &[&count_str]),
+        DeletionMode::Trash => tr_args(lang, "gui.disk.cta_trash_n", &[&count_str]),
+        DeletionMode::Permanent => tr_args(lang, "gui.disk.cta_perm_n", &[&count_str]),
+        DeletionMode::Shred => tr_args(lang, "gui.disk.cta_shred_n", &[&count_str]),
+    };
+
+    let clear_btn = Button::new(tr(lang, "gui.disk.clear_selection"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .disabled(stats.selected_count == 0)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ClearLargeFileSelection);
+        })
+        .build(k)
+        .key("disk-large-clear-btn");
+
+    let execute_btn = Button::new(cta_label)
+        .variant(if is_danger {
+            ButtonVariant::Danger
+        } else {
+            ButtonVariant::Submit
+        })
+        .control_size(ControlSize::Small)
+        .disabled(stats.selected_count == 0)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::RequestCleanLargeFiles);
+        })
+        .build(k)
+        .key("disk-clean-large-btn");
+
+    let mut leading_el = row().min_w(0.0).gap(8.0).center_y();
+    let total_rolling = RollingText::new(
+        "disk-large-total-rolling",
+        format_bytes(stats.selected_local_bytes),
+    )
+    .font(k.ty.ui_medium)
+    .color(if stats.selected_count > 0 {
+        k.c.text_accent
+    } else {
+        k.c.text_muted
+    })
+    .reduced_motion(reduced_motion)
+    .build(k);
+    leading_el = leading_el.child(total_rolling);
+
+    if stats.cloud_selected_count > 0 {
+        leading_el = leading_el.child(status_pill(
+            theme,
+            tr_args(
+                lang,
+                "gui.disk.cloud_selected_pill",
+                &[&stats.cloud_selected_count.to_string()],
+            ),
+            k.c.info.fg,
+            k.c.info.bg,
+            k.c.info.border,
+        ));
     }
 
-    let age_labels: Vec<&str> = AgeThresholdFilter::ALL
-        .iter()
-        .map(|a| tr(lang, a.i18n_key()))
-        .collect();
-    let age_idx = AgeThresholdFilter::ALL
-        .iter()
-        .position(|&a| a == state.large_age_filter);
-    threshold_row = threshold_row
-        .child(
-            text(tr(lang, "gui.disk.age_threshold"))
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
-        )
-        .child(
-            SegmentedControl::new(&age_labels, age_idx)
-                .fit()
-                .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-                    if let Some(&af) = AgeThresholdFilter::ALL.get(idx) {
-                        dispatch(s, tx, GuiAction::SetLargeAgeFilter(af));
-                    }
-                })
-                .build(k),
-        );
+    let center_el = deletion_mode_pills_compact(
+        theme,
+        lang,
+        state.deletion_mode,
+        state.ui_mode.is_power(),
+        dispatch,
+    );
 
-    let clean_bar = row()
+    StickyActionDock::new("disk-large-action-dock")
+        .danger(is_danger)
+        .leading(leading_el)
+        .center(center_el)
+        .trailing(clear_btn)
+        .trailing(execute_btn)
+        .build(theme)
+        .role("region")
+        .label(tr(lang, "gui.disk.tab_large"))
+}
+
+fn render_large_old<S: GuiHost>(
+    host: &S,
+    state: &GuiState,
+    theme: &BroomieTheme,
+    reduced_motion: bool,
+    layer: &mut Vec<El>,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+    let stats = state.large_selection_stats();
+
+    let search_input = filter_search_input(
+        theme,
+        "disk-large-search",
+        tr(lang, "gui.disk.large_search_placeholder"),
+        &state.widgets.large_search_edit,
+        |s: &mut S| &mut s.gui_mut().widgets.large_search_edit,
+        move |s: &mut S, tx: &mut Tx| {
+            let q = s.gui().widgets.large_search_edit.text.clone();
+            dispatch(s, tx, GuiAction::SetLargeSearchQuery(q));
+        },
+    );
+
+    let threshold_opts: Vec<FilterSegmentOption> = GUI_LARGE_FILE_THRESHOLDS_MB
+        .iter()
+        .map(|&mb| FilterSegmentOption {
+            key: format!("disk-threshold-{mb}"),
+            label: format!("{mb} MiB"),
+            count: None,
+            dot_color: None,
+            active: state.large_min_size_mb == mb,
+            action: GuiAction::SetLargeMinSizeMb(mb),
+        })
+        .collect();
+    let threshold_track = filter_segment_track(
+        theme,
+        "disk-large-threshold-track",
+        tr(lang, "gui.disk.size_threshold"),
+        threshold_opts,
+        dispatch,
+    );
+
+    let age_opts: Vec<FilterSegmentOption> = AgeThresholdFilter::ALL
+        .iter()
+        .enumerate()
+        .map(|(idx, &af)| FilterSegmentOption {
+            key: format!("disk-large-age-{idx}"),
+            label: tr(lang, af.i18n_key()).to_string(),
+            count: None,
+            dot_color: None,
+            active: state.large_age_filter == af,
+            action: GuiAction::SetLargeAgeFilter(af),
+        })
+        .collect();
+
+    let mut type_opts = vec![FilterSegmentOption {
+        key: "disk-large-cat-all".to_string(),
+        label: tr_args(
+            lang,
+            "gui.agents.all",
+            &[&state.large_files.len().to_string()],
+        ),
+        count: None,
+        dot_color: None,
+        active: state.large_category_filter.is_none(),
+        action: GuiAction::SetLargeCategoryFilter(None),
+    }];
+    for (idx, &cat) in LargeFileCategory::ALL.iter().enumerate() {
+        let active = state.large_category_filter == Some(cat);
+        let next = if active { None } else { Some(cat) };
+        type_opts.push(FilterSegmentOption {
+            key: format!("disk-large-cat-{idx}"),
+            label: tr(lang, cat.i18n_key()).to_string(),
+            count: None,
+            dot_color: None,
+            active,
+            action: GuiAction::SetLargeCategoryFilter(next),
+        });
+    }
+
+    let large_filter_active_count = state.large_filter_active_count();
+
+    let pop_body = col()
         .w_full()
         .min_w(0.0)
-        .gap(8.0)
-        .center_y()
-        .flex_wrap()
-        .child(deletion_mode_bar(
+        .gap(12.0)
+        .child(filter_popover_section(
             theme,
-            lang,
-            state.deletion_mode,
-            dispatch,
+            tr(lang, "gui.disk.age_threshold"),
+            filter_popover_chip_grid(theme, "disk-large-age-grid", age_opts, dispatch),
+        ))
+        .child(filter_popover_section(
+            theme,
+            tr(lang, "gui.disk.type"),
+            filter_popover_chip_grid(theme, "disk-large-cat-grid", type_opts, dispatch),
         ))
         .child(
-            Button::new(tr(lang, "gui.cleaner.run_clean"))
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::RequestCleanLargeFiles);
+            Checkbox::new(state.large_include_cloud_placeholders)
+                .label(tr(lang, "gui.disk.include_cloud_placeholders"))
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleLargeIncludeCloudPlaceholders);
                 })
                 .build(k)
-                .key("disk-clean-large-btn"),
-        );
+                .key("disk-large-cloud-toggle"),
+        )
+        .child(filter_popover_footer(
+            theme,
+            lang,
+            large_filter_active_count > 0,
+            GuiAction::ResetLargeFileFilters,
+            dispatch,
+        ));
 
-    let hist_card = render_large_files_histogram_card(state, theme, lang, dispatch);
+    let large_filter_btn = filter_popover_trigger(
+        theme,
+        "disk-large-filter-popover",
+        "disk-large-filter-trigger",
+        tr(lang, "gui.filter.button"),
+        tr(lang, "gui.filter.title"),
+        large_filter_active_count,
+        is_filter_menu_open(state, "disk-large-filter-popover"),
+        pop_body,
+        layer,
+        dispatch,
+    );
+
+    let large_sort_opts: Vec<SortMenuOption> = LargeFileSortBy::ALL
+        .iter()
+        .map(|&s| SortMenuOption {
+            key: format!("disk-large-sort-{s:?}"),
+            label: tr(lang, s.i18n_key()).to_string(),
+            active: state.large_sort_by == s,
+            action: GuiAction::SetLargeSortBy(s),
+        })
+        .collect();
+    let large_dir_a11y = tr(
+        lang,
+        if !state.large_sort_asc {
+            "gui.filter.sort_direction_desc"
+        } else {
+            "gui.filter.sort_direction_asc"
+        },
+    );
+    let large_sort_ctrl = sort_menu_control(
+        theme,
+        "disk-large-sort-menu",
+        "disk-large-sort-bar",
+        "disk-large-sort-dir-btn",
+        tr(lang, state.large_sort_by.i18n_key()),
+        !state.large_sort_asc,
+        large_dir_a11y,
+        large_sort_opts,
+        is_filter_menu_open(state, "disk-large-sort-menu"),
+        GuiAction::ToggleLargeSortDir,
+        layer,
+        dispatch,
+    );
+
+    let hist_toggle_lbl = if state.large_histogram_collapsed {
+        tr(lang, "gui.disk.toggle_histogram_show")
+    } else {
+        tr(lang, "gui.disk.toggle_histogram_hide")
+    };
+    let hist_btn = filter_trigger_button(
+        theme,
+        "disk-large-hist-toggle",
+        hist_toggle_lbl,
+        None,
+        Some(hist_toggle_lbl),
+        0,
+        false,
+        !state.large_histogram_collapsed,
+        GuiAction::ToggleLargeHistogramCollapsed,
+        dispatch,
+    );
+
+    let mut large_chips = Vec::new();
+    if state.large_age_filter != AgeThresholdFilter::Any {
+        large_chips.push(ActiveFilterChip {
+            key: "disk-large-chip-age".to_string(),
+            facet: tr(lang, "gui.disk.age_threshold").to_string(),
+            value: tr(lang, state.large_age_filter.i18n_key()).to_string(),
+            dot_color: None,
+            remove_action: GuiAction::SetLargeAgeFilter(AgeThresholdFilter::Any),
+        });
+    }
+    if let Some(cat) = state.large_category_filter {
+        large_chips.push(ActiveFilterChip {
+            key: "disk-large-chip-cat".to_string(),
+            facet: tr(lang, "gui.disk.type").to_string(),
+            value: tr(lang, cat.i18n_key()).to_string(),
+            dot_color: None,
+            remove_action: GuiAction::SetLargeCategoryFilter(None),
+        });
+    }
+    if state.large_include_cloud_placeholders {
+        large_chips.push(ActiveFilterChip {
+            key: "disk-large-chip-cloud".to_string(),
+            facet: tr(lang, "gui.filter.title").to_string(),
+            value: tr(lang, "gui.disk.include_cloud_placeholders").to_string(),
+            dot_color: Some(k.c.info.fg),
+            remove_action: GuiAction::ToggleLargeIncludeCloudPlaceholders,
+        });
+    }
+    if let Some(bucket) = state.large_files_size_bucket {
+        large_chips.push(ActiveFilterChip {
+            key: "disk-large-chip-bucket".to_string(),
+            facet: tr(lang, "gui.sort.size").to_string(),
+            value: large_size_bucket_label(bucket).to_string(),
+            dot_color: None,
+            remove_action: GuiAction::SetLargeFilesSizeBucket(None),
+        });
+    }
+    let active_chips_el = active_filter_chips_bar(
+        theme,
+        "disk-large-active-chips",
+        large_chips,
+        tr(lang, "gui.filter.reset_all"),
+        Some(GuiAction::ResetLargeFileFilters),
+        dispatch,
+    );
 
     let filtered_large_len = state.filtered_large_files_with_bucket_len();
+    let mut controls_ft =
+        FilterToolbar::new("disk-large-controls-toolbar", tr(lang, "gui.filter.title"))
+            .leading(search_input)
+            .leading(threshold_track)
+            .leading(large_filter_btn);
+
+    if !state.large_include_cloud_placeholders && stats.hidden_cloud_count > 0 {
+        controls_ft = controls_ft.leading(status_pill(
+            theme,
+            tr_args(
+                lang,
+                "gui.disk.cloud_hidden_pill",
+                &[&stats.hidden_cloud_count.to_string()],
+            ),
+            k.c.info.fg,
+            k.c.info.bg,
+            k.c.info.border,
+        ));
+    }
+
+    let controls_toolbar = controls_ft
+        .trailing(large_sort_ctrl)
+        .trailing(hist_btn)
+        .trailing(filter_count_label(
+            theme,
+            lang,
+            filtered_large_len,
+            state.large_files.len().max(filtered_large_len),
+        ))
+        .active_chips(active_chips_el)
+        .build(theme);
+
+    let select_visible_label = if stats.all_visible_selected {
+        Cow::Borrowed(tr(lang, "gui.disk.deselect_visible"))
+    } else {
+        Cow::Owned(tr_args(
+            lang,
+            "gui.disk.select_visible",
+            &[&stats.selectable_visible_count.to_string()],
+        ))
+    };
+    let large_sel_summary = format!(
+        "{} · {}",
+        tr_args(
+            lang,
+            "gui.cleaner.selected",
+            &[&stats.selected_count.to_string()],
+        ),
+        format_bytes(stats.selected_local_bytes),
+    );
+    let large_sel_header = list_selection_header(
+        theme,
+        "disk-large-selection-bar",
+        stats.all_visible_selected,
+        &select_visible_label,
+        "disk-large-select-visible-btn",
+        GuiAction::ToggleSelectVisibleLargeFiles,
+        vec![(
+            "disk-large-select-old-btn".to_string(),
+            tr(lang, "gui.disk.select_older_1y").to_string(),
+            GuiAction::SelectOldLargeFiles { min_age_days: 365 },
+        )],
+        large_sel_summary,
+        dispatch,
+    );
+
     let is_loading = state.large_files.is_empty()
         && (state.busy || state.active_slot_count > 0 || state.pending_large_files_root.is_some());
 
@@ -4827,11 +5268,11 @@ fn render_large_old<S: GuiHost>(
     } else {
         let theme_cell = theme.clone();
         let accent = k.c.text_accent;
-        let col_path = tr(lang, "gui.disk.file_path");
+        let col_name_path = tr(lang, "gui.disk.col_name_path");
         let col_type = tr(lang, "gui.disk.type");
-        let col_age = tr_pick(lang, "Age", "Tuổi");
+        let col_modified = tr(lang, "gui.disk.col_modified");
         let col_size = tr(lang, "gui.sort.size");
-        let col_stage = tr(lang, "gui.disk.basket");
+        let col_actions = tr(lang, "gui.disk.col_actions");
         let table = Table::new(
             |s: &S| &s.gui().widgets.large_files_table,
             |s: &mut S| &mut s.gui_mut().widgets.large_files_table,
@@ -4845,37 +5286,69 @@ fn render_large_old<S: GuiHost>(
         )
         .column(
             TableColumn::new("sel", "")
-                .label(tr_pick(lang, "Select", "Chọn"))
+                .label(tr(lang, "gui.disk.select"))
                 .width(34.0)
                 .min(34.0)
                 .max(34.0)
                 .resizable(false),
         )
-        .column(TableColumn::new("path", col_path).flex(2.2).min(140.0))
-        .column(TableColumn::new("type", col_type).width(96.0).min(80.0))
         .column(
-            TableColumn::new("age", col_age)
-                .width(64.0)
-                .min(52.0)
-                .align(Align::End),
+            TableColumn::new("name", col_name_path)
+                .flex(2.4)
+                .min(180.0)
+                .sortable(),
+        )
+        .column(TableColumn::new("type", col_type).width(108.0).min(88.0))
+        .column(
+            TableColumn::new("modified", col_modified)
+                .width(104.0)
+                .min(84.0)
+                .sortable(),
         )
         .column(
             TableColumn::new("size", col_size)
-                .width(92.0)
-                .min(76.0)
+                .width(106.0)
+                .min(82.0)
+                .align(Align::End)
+                .sortable(),
+        )
+        .column(
+            TableColumn::new("actions", col_actions)
+                .width(96.0)
+                .min(84.0)
                 .align(Align::End),
         )
-        .column(TableColumn::new("stage", col_stage).width(94.0).min(78.0))
         .style(TableStyle {
-            row_height: 36.0,
+            row_height: 48.0,
             ..TableStyle::from_kit(k)
         })
         .scroll_bar(true)
+        .on_sort(move |s: &mut S, col_id: &str, dir: SortDir, tx: &mut Tx| {
+            let sort = match col_id {
+                "name" => LargeFileSortBy::Name,
+                "modified" => LargeFileSortBy::Age,
+                _ => LargeFileSortBy::Size,
+            };
+            s.gui_mut().large_sort_by = sort;
+            s.gui_mut().large_sort_asc = matches!(dir, SortDir::Ascending);
+            s.gui_mut().rebuild_large_files_cache();
+            let _ = tx;
+        })
+        .on_select(move |s: &mut S, row_id: &str, tx: &mut Tx| {
+            if !row_id.is_empty() {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::SelectLargeInspectPath(Some(PathBuf::from(row_id))),
+                );
+            }
+        })
         .cell(move |s: &S, i, col_id| {
             let Some(entry) = s.gui().filtered_large_file_with_bucket_at(i) else {
                 return Cell::text("");
             };
             let cell_lang = s.gui().active_lang();
+            let protected = is_likely_protected_large_path(&entry.path);
             match col_id {
                 "sel" => {
                     let selected = s.gui().is_large_file_selected(&entry.path);
@@ -4884,6 +5357,7 @@ fn render_large_old<S: GuiHost>(
                         Checkbox::new(selected)
                             .label(entry.path.display().to_string())
                             .hide_label()
+                            .disabled(protected)
                             .on_toggle_tx(move |st: &mut S, tx: &mut Tx| {
                                 dispatch(st, tx, GuiAction::ToggleLargeFile(p.clone()));
                             })
@@ -4891,185 +5365,291 @@ fn render_large_old<S: GuiHost>(
                             .key(format!("large-file-check-{i}")),
                     )
                 }
-                "path" => Cell::el(
-                    text(entry.path.display().to_string())
-                        .key(format!("large-file-{i}"))
-                        .font(theme_cell.ty_mono_path)
-                        .color(theme_cell.kit.c.text_base)
-                        .truncate(),
-                ),
-                "type" => Cell::el(large_file_category_badge(
-                    &theme_cell,
-                    cell_lang,
-                    &entry.path,
-                )),
-                "age" => Cell::text(tr_args(lang, "gui.disk.d", &[&entry.age_days.to_string()]))
-                    .muted()
-                    .mono(),
-                "size" => Cell::text(format_bytes(entry.size_bytes))
-                    .mono()
-                    .color(accent),
-                _ => {
-                    let status = s.gui().basket_path_status(&entry.path);
-                    let staged = status == BasketPathStatus::StagedDirect;
-                    let covered = status == BasketPathStatus::CoveredByAncestor;
-                    let p = entry.path.clone();
-                    let sz = entry.size_bytes;
-                    let lbl = if staged {
-                        tr_pick(cell_lang, "✓ Staged", "✓ Đã chọn")
-                    } else if covered {
-                        tr(cell_lang, "space_lens.in_parent_pill")
-                    } else {
-                        tr_pick(cell_lang, "+ Stage", "+ Giỏ")
-                    };
+                "name" => {
+                    let fname = entry
+                        .path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let parent_lbl = format_compact_parent_path(&entry.path);
+                    let mut top_line = row().min_w(0.0).gap(6.0).center_y().child(
+                        text(fname)
+                            .key(format!("large-file-{i}"))
+                            .font(theme_cell.kit.ty.ui_medium)
+                            .color(theme_cell.kit.c.text_base)
+                            .truncate(),
+                    );
+                    if protected {
+                        top_line = top_line.child(status_pill(
+                            &theme_cell,
+                            tr(cell_lang, "gui.disk.protected_badge"),
+                            theme_cell.kit.c.warning.fg,
+                            theme_cell.kit.c.warning.bg,
+                            theme_cell.kit.c.warning.border,
+                        ));
+                    } else if entry.is_cloud_placeholder {
+                        let cloud_lbl = format!(
+                            "{} · {}",
+                            entry.cloud_provider.as_deref().unwrap_or("Cloud"),
+                            tr(cell_lang, "gui.disk.cloud_only_local_zero")
+                        );
+                        top_line = top_line.child(status_pill(
+                            &theme_cell,
+                            cloud_lbl,
+                            theme_cell.kit.c.info.fg,
+                            theme_cell.kit.c.info.bg,
+                            theme_cell.kit.c.info.border,
+                        ));
+                    }
                     Cell::el(
-                        Button::new(lbl)
-                            .variant(if staged {
-                                ButtonVariant::Submit
-                            } else {
-                                ButtonVariant::Outline
-                            })
-                            .control_size(ControlSize::Mini)
-                            .disabled(covered)
-                            .on_press_tx(move |st: &mut S, tx: &mut Tx| {
-                                dispatch(
-                                    st,
-                                    tx,
-                                    GuiAction::ToggleCollectorBasketItem {
-                                        path: p.clone(),
-                                        size_bytes: sz,
-                                        is_dir: false,
-                                    },
-                                );
-                            })
-                            .build(&theme_cell.kit)
-                            .key(format!("disk-large-stage-{i}")),
+                        col().min_w(0.0).gap(2.0).child(top_line).child(
+                            text(parent_lbl)
+                                .font(theme_cell.kit.ty.small)
+                                .color(theme_cell.kit.c.text_muted)
+                                .truncate(),
+                        ),
+                    )
+                }
+                "type" => Cell::el(large_file_category_badge(&theme_cell, cell_lang, entry)),
+                "modified" => Cell::el(
+                    col()
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(tr_args(
+                                cell_lang,
+                                "gui.disk.d",
+                                &[&entry.age_days.to_string()],
+                            ))
+                            .font(theme_cell.ty_mono_path)
+                            .color(theme_cell.kit.c.text_base),
+                        )
+                        .child(
+                            text(entry.modified_at.format("%Y-%m-%d").to_string())
+                                .font(theme_cell.kit.ty.small)
+                                .color(theme_cell.kit.c.text_muted),
+                        ),
+                ),
+                "size" => {
+                    if entry.is_cloud_placeholder {
+                        Cell::el(
+                            col()
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    text(tr(cell_lang, "gui.disk.cloud_only_local_zero"))
+                                        .font(theme_cell.ty_mono_path)
+                                        .color(theme_cell.kit.c.info.fg),
+                                )
+                                .child(
+                                    text(tr_args(
+                                        cell_lang,
+                                        "gui.disk.cloud_size_suffix",
+                                        &[&format_bytes(entry.size_bytes)],
+                                    ))
+                                    .font(theme_cell.kit.ty.small)
+                                    .color(theme_cell.kit.c.text_muted),
+                                ),
+                        )
+                    } else {
+                        Cell::text(format_bytes(entry.local_bytes()))
+                            .mono()
+                            .color(accent)
+                    }
+                }
+                _ => {
+                    let p_rev = entry.path.clone();
+                    let p_prev = entry.path.clone();
+                    let p_trash = entry.path.clone();
+                    let is_cloud = entry.is_cloud_placeholder;
+                    let reveal_btn = IconButton::new(&glyphs::FOLDER)
+                        .variant(IconButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .label(tr(cell_lang, "gui.charts.reveal_in_file_manager"))
+                        .on_press_tx(move |st: &mut S, tx: &mut Tx| {
+                            dispatch(st, tx, GuiAction::RevealPath(p_rev.clone()));
+                        })
+                        .build(&theme_cell.kit)
+                        .key(format!("disk-large-reveal-{i}"));
+                    let preview_lbl = if is_cloud {
+                        tr(cell_lang, "gui.disk.quick_look_cloud_disabled")
+                    } else {
+                        tr(cell_lang, "gui.disk.quick_look")
+                    };
+                    let preview_btn = IconButton::new(&glyphs::EYE)
+                        .variant(IconButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .label(preview_lbl)
+                        .disabled(is_cloud)
+                        .on_press_tx(move |st: &mut S, tx: &mut Tx| {
+                            dispatch(st, tx, GuiAction::PreviewLargeFile(p_prev.clone()));
+                        })
+                        .build(&theme_cell.kit)
+                        .key(format!("disk-large-preview-{i}"));
+                    let trash_btn = IconButton::new(&ICON_TRASH)
+                        .variant(IconButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .label(tr(cell_lang, "gui.disk.clean_single_file"))
+                        .disabled(protected)
+                        .on_press_tx(move |st: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                st,
+                                tx,
+                                GuiAction::RequestCleanSingleLargeFile(p_trash.clone()),
+                            );
+                        })
+                        .build(&theme_cell.kit)
+                        .key(format!("disk-large-trash-{i}"));
+                    Cell::el(
+                        row()
+                            .gap(2.0)
+                            .center_y()
+                            .child(reveal_btn)
+                            .child(preview_btn)
+                            .child(trash_btn),
                     )
                 }
             }
         })
         .build(host, k);
 
-        let table_h = (filtered_large_len as f32 * 36.0 + 36.0).clamp(180.0, 420.0);
+        let table_h = (filtered_large_len as f32 * 48.0 + 38.0).clamp(190.0, 480.0);
         apply_card_surface(
-            el().w_full()
+            col()
+                .w_full()
                 .min_w(0.0)
-                .h(table_h)
-                .min_h(0.0)
-                .child(table.h_full()),
+                .clip_rounded(k.radius.lg)
+                .child(large_sel_header)
+                .child(
+                    el().w_full()
+                        .min_w(0.0)
+                        .h(table_h)
+                        .min_h(0.0)
+                        .child(table.h_full()),
+                ),
             theme,
             k.radius.lg,
         )
     };
 
-    let large_inspector = state
-        .widgets
-        .large_files_table
-        .cursor()
-        .and_then(|cur| {
-            (0..filtered_large_len)
-                .filter_map(|i| state.filtered_large_file_with_bucket_at(i))
-                .find(|f| f.path.to_string_lossy() == cur)
-        })
-        .or_else(|| {
-            (0..filtered_large_len)
-                .filter_map(|i| state.filtered_large_file_with_bucket_at(i))
-                .find(|f| state.is_large_file_selected(&f.path))
-        })
-        .or_else(|| state.filtered_large_file_with_bucket_at(0))
-        .map(|entry| {
-            let entry_path = entry.path.clone();
-            let entry_bytes = entry.size_bytes;
-            let staged = state.basket_path_status(&entry_path) == BasketPathStatus::StagedDirect;
-            let stage_action_btn = Button::new(if staged {
-                tr(lang, "space_lens.staged_pill")
-            } else {
-                tr(lang, "space_lens.basket_add")
+    let large_inspector = if state.widgets.inspector_pane.is_open() {
+        None
+    } else {
+        state
+            .large_inspect_path
+            .as_ref()
+            .and_then(|p| state.large_files.iter().find(|e| &e.path == p))
+            .or_else(|| {
+                state.widgets.large_files_table.cursor().and_then(|cur| {
+                    (0..filtered_large_len)
+                        .filter_map(|i| state.filtered_large_file_with_bucket_at(i))
+                        .find(|f| f.path.to_string_lossy() == cur)
+                })
             })
-            .variant(if staged {
-                ButtonVariant::Submit
-            } else {
-                ButtonVariant::Outline
+            .or_else(|| {
+                (0..filtered_large_len)
+                    .filter_map(|i| state.filtered_large_file_with_bucket_at(i))
+                    .find(|f| state.is_large_file_selected(&f.path))
             })
-            .control_size(ControlSize::Mini)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(
-                    s,
-                    tx,
-                    GuiAction::ToggleCollectorBasketItem {
-                        path: entry_path.clone(),
-                        size_bytes: entry_bytes,
-                        is_dir: false,
-                    },
-                );
-            })
-            .build(k);
+            .or_else(|| state.filtered_large_file_with_bucket_at(0))
+            .map(|entry| {
+                let p_rev = entry.path.clone();
+                let p_prev = entry.path.clone();
+                let p_clean = entry.path.clone();
+                let protected = is_likely_protected_large_path(&entry.path);
+                let is_cloud = entry.is_cloud_placeholder;
+                let reveal_btn = Button::new(tr(lang, "gui.charts.reveal_in_file_manager"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Mini)
+                    .icon(&glyphs::FOLDER)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::RevealPath(p_rev.clone()));
+                    })
+                    .build(k);
+                let preview_btn = Button::new(tr(lang, "gui.disk.quick_look"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Mini)
+                    .disabled(is_cloud)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::PreviewLargeFile(p_prev.clone()));
+                    })
+                    .build(k);
+                let trash_btn = Button::new(tr(lang, "gui.disk.clean_single_file"))
+                    .variant(ButtonVariant::Danger)
+                    .control_size(ControlSize::Mini)
+                    .disabled(protected)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::RequestCleanSingleLargeFile(p_clean.clone()),
+                        );
+                    })
+                    .build(k);
 
-            bento_card(
-                theme,
-                "disk-large-inspector",
-                entry
-                    .path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or_else(|| tr(lang, "gui.disk.large_file")),
-                None,
-                Some(k.c.warning.fg),
-                None,
-                vec![
-                    large_file_category_badge(theme, lang, &entry.path),
-                    risk_badge(theme, broomie_core::cleaners::RiskLevel::Caution),
-                    stage_action_btn,
-                ],
-                col()
-                    .gap(6.0)
-                    .child(kv_row(
-                        theme,
-                        tr(lang, "cleaner.path"),
-                        entry.path.display().to_string(),
-                        true,
-                    ))
-                    .child(kv_row(
-                        theme,
-                        tr(lang, "gui.sort.size"),
-                        format_bytes(entry.size_bytes),
-                        true,
-                    ))
-                    .child(kv_row(
-                        theme,
-                        tr_pick(lang, "Age", "Tuổi tệp"),
-                        tr_args(lang, "gui.disk.day_s", &[&entry.age_days.to_string()]),
-                        true,
-                    ))
-                    .child(kv_row(
-                        theme,
-                        tr(lang, "delete_mode.label"),
-                        localized_deletion_mode(lang, state.deletion_mode),
-                        false,
-                    )),
-            )
-        });
-
-    let controls_card = apply_card_surface(
-        col()
-            .w_full()
-            .min_w(0.0)
-            .padding(12.0)
-            .gap(8.0)
-            .child(threshold_row)
-            .child(clean_bar),
-        theme,
-        k.radius.md,
-    );
+                bento_card(
+                    theme,
+                    "disk-large-inspector",
+                    entry
+                        .path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_else(|| tr(lang, "gui.disk.large_file")),
+                    None,
+                    Some(k.c.warning.fg),
+                    None,
+                    vec![
+                        large_file_category_badge(theme, lang, entry),
+                        reveal_btn,
+                        preview_btn,
+                        trash_btn,
+                    ],
+                    col()
+                        .gap(6.0)
+                        .child(kv_row(
+                            theme,
+                            tr(lang, "cleaner.path"),
+                            entry.path.display().to_string(),
+                            true,
+                        ))
+                        .child(kv_row(
+                            theme,
+                            tr(lang, "gui.sort.size"),
+                            if is_cloud {
+                                tr(lang, "gui.disk.cloud_only_local_zero").to_string()
+                            } else {
+                                format_bytes(entry.local_bytes())
+                            },
+                            true,
+                        ))
+                        .child(kv_row(
+                            theme,
+                            tr(lang, "gui.disk.age_field"),
+                            tr_args(lang, "gui.disk.day_s", &[&entry.age_days.to_string()]),
+                            true,
+                        ))
+                        .child(kv_row(
+                            theme,
+                            tr(lang, "delete_mode.label"),
+                            localized_deletion_mode(lang, state.deletion_mode),
+                            false,
+                        )),
+                )
+            })
+    };
 
     let mut out = col()
         .w_full()
         .min_w(0.0)
         .min_h(0.0)
         .gap(10.0)
-        .child(controls_card)
-        .child(hist_card)
-        .child(list_col);
+        .child(controls_toolbar);
+    if !state.large_histogram_collapsed {
+        let hist_card = render_large_files_histogram_card(state, theme, lang, dispatch);
+        out = out.child(hist_card);
+    }
+    out = out.child(list_col);
     if let Some(insp) = large_inspector {
         out = out.child(insp);
     }
@@ -5100,7 +5680,7 @@ fn render_large_files_histogram_card<S: GuiHost>(
         tr(lang, "gui.disk.size_distribution_histogram"),
         &bars,
         false,
-        96.0,
+        68.0,
         Some(theme.chart_palette[0]),
         chart_hovered,
         move |v| {
@@ -5191,56 +5771,155 @@ fn render_large_files_histogram_card<S: GuiHost>(
 fn render_dupes_hygiene<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
+    _reduced_motion: bool,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
     let lang = state.active_lang();
 
-    let mode_labels: Vec<&str> = DupesMode::ALL
+    let mode_opts: Vec<FilterSegmentOption> = DupesMode::ALL
         .iter()
-        .map(|m| tr(lang, m.i18n_key()))
+        .enumerate()
+        .map(|(idx, &m)| FilterSegmentOption {
+            key: format!("disk-dupes-mode-{idx}"),
+            label: tr(lang, m.i18n_key()).to_string(),
+            count: None,
+            dot_color: None,
+            active: state.dupes_mode == m,
+            action: GuiAction::SetDupesMode(m),
+        })
         .collect();
-    let mode_idx = DupesMode::ALL.iter().position(|&m| m == state.dupes_mode);
+    let mode_track = filter_segment_track(
+        theme,
+        "disk-dupes-mode-track",
+        tr(lang, "gui.filter.title"),
+        mode_opts,
+        dispatch,
+    );
 
-    let mode_bar = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .center_y()
-        .flex_wrap()
-        .child(
-            SegmentedControl::new(&mode_labels, mode_idx)
-                .fit()
-                .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-                    if let Some(&m) = DupesMode::ALL.get(idx) {
-                        dispatch(s, tx, GuiAction::SetDupesMode(m));
-                    }
-                })
-                .build(k),
-        )
-        .child(deletion_mode_bar(
-            theme,
-            lang,
-            state.deletion_mode,
-            dispatch,
-        ));
+    let mut dupes_ft =
+        FilterToolbar::new("disk-dupes-filter-toolbar", tr(lang, "gui.filter.title"))
+            .leading(mode_track);
+
+    if state.dupes_mode == DupesMode::Exact {
+        dupes_ft = dupes_ft
+            .trailing(
+                Button::new(tr(lang, "gui.disk.scan_exact_blake3"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ScanExactDuplicates);
+                    })
+                    .build(k),
+            )
+            .trailing(tools_overflow_menu(
+                theme,
+                "disk-dupes-tools-menu",
+                "disk-dupes-tools-trigger",
+                tr(lang, "gui.filter.more_tools"),
+                vec![
+                    MenuEntry::item(
+                        MenuItem::new(tr(lang, "dedupe.action_reflink"))
+                            .key("disk-dupes-menu-reflink")
+                            .disabled(state.selected_dupe_paths.is_empty())
+                            .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::CloseFilterMenu);
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::RequestDedupeZeroLoss {
+                                        action: DedupeAction::Reflink,
+                                    },
+                                );
+                            }),
+                    ),
+                    MenuEntry::item(
+                        MenuItem::new(tr(lang, "dedupe.action_extent"))
+                            .key("disk-dupes-menu-extent")
+                            .disabled(state.selected_dupe_paths.is_empty())
+                            .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::CloseFilterMenu);
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::RequestDedupeZeroLoss {
+                                        action: DedupeAction::ExtentDedupe,
+                                    },
+                                );
+                            }),
+                    ),
+                ],
+                is_filter_menu_open(state, "disk-dupes-tools-menu"),
+                layer,
+                dispatch,
+            ));
+    } else if state.dupes_mode == DupesMode::Media {
+        let dist_opts: Vec<FilterSegmentOption> = HAMMING_PRESETS
+            .iter()
+            .map(|&dist| FilterSegmentOption {
+                key: format!("disk-media-hamming-{dist}"),
+                label: dist.to_string(),
+                count: None,
+                dot_color: None,
+                active: state.media_max_distance == dist,
+                action: GuiAction::SetMediaMaxDistance(dist),
+            })
+            .collect();
+        let media_filter_active_count = state.media_filter_active_count();
+        let media_pop_body = col()
+            .w_full()
+            .min_w(0.0)
+            .gap(12.0)
+            .child(filter_popover_section(
+                theme,
+                tr(lang, "gui.disk.max_hamming"),
+                filter_popover_chip_grid(theme, "disk-media-hamming-grid", dist_opts, dispatch),
+            ))
+            .child(
+                Checkbox::new(state.media_include_video)
+                    .label(tr(lang, "gui.disk.include_video"))
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleMediaIncludeVideo);
+                    })
+                    .build(k),
+            )
+            .child(filter_popover_footer(
+                theme,
+                lang,
+                media_filter_active_count > 0,
+                GuiAction::ResetMediaDuplicateFilters,
+                dispatch,
+            ));
+        dupes_ft = dupes_ft
+            .leading(filter_popover_trigger(
+                theme,
+                "disk-media-filter-popover",
+                "disk-media-filter-trigger",
+                tr(lang, "gui.filter.button"),
+                tr(lang, "gui.filter.title"),
+                media_filter_active_count,
+                is_filter_menu_open(state, "disk-media-filter-popover"),
+                media_pop_body,
+                layer,
+                dispatch,
+            ))
+            .trailing(
+                Button::new(tr(lang, "gui.disk.scan_media_duplicates"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ScanMediaDuplicates);
+                    })
+                    .build(k)
+                    .key("disk-media-scan-btn"),
+            );
+    }
+
+    let mode_bar = dupes_ft.build(theme);
 
     let dupes_card = match state.dupes_mode {
         DupesMode::Exact => {
-            let scan_btn = Button::new(tr(lang, "gui.disk.scan_exact_blake3"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ScanExactDuplicates);
-                })
-                .build(k);
-            let clean_btn = Button::new(tr(lang, "gui.cleaner.run_clean"))
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::RequestCleanExactDuplicates);
-                })
-                .build(k);
             let reflink_btn = Button::new(tr(lang, "dedupe.action_reflink"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
@@ -5381,83 +6060,12 @@ fn render_dupes_hygiene<S: GuiHost>(
                 None,
                 None,
                 None,
-                vec![scan_btn, reflink_btn, extent_btn, hardlink_btn, clean_btn],
+                vec![reflink_btn, extent_btn, hardlink_btn],
                 body,
             )
         }
         DupesMode::Media => {
-            let scan_btn = Button::new(tr(lang, "gui.disk.scan_media_duplicates"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ScanMediaDuplicates);
-                })
-                .build(k)
-                .key("disk-media-scan-btn");
-            let (media_clean_label, media_clean_variant) = match state.deletion_mode {
-                DeletionMode::DryRun => (
-                    tr(lang, "gui.disk.media_clean_dry_run_btn"),
-                    ButtonVariant::Outline,
-                ),
-                DeletionMode::Trash => (
-                    tr(lang, "gui.disk.move_selected_to_trash"),
-                    ButtonVariant::Submit,
-                ),
-                DeletionMode::Permanent => (
-                    tr(lang, "gui.disk.media_clean_perm_btn"),
-                    ButtonVariant::Danger,
-                ),
-                DeletionMode::Shred => (
-                    tr(lang, "gui.disk.media_clean_shred_btn"),
-                    ButtonVariant::Danger,
-                ),
-            };
-            let trash_btn = Button::new(media_clean_label)
-                .variant(media_clean_variant)
-                .control_size(ControlSize::Small)
-                .disabled(state.backend_read_only)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::RequestCleanMediaDuplicates);
-                })
-                .build(k)
-                .key("disk-media-trash-btn");
-
-            let dist_labels: Vec<String> = HAMMING_PRESETS.iter().map(|d| d.to_string()).collect();
-            let dist_refs: Vec<&str> = dist_labels.iter().map(String::as_str).collect();
-            let dist_idx = HAMMING_PRESETS
-                .iter()
-                .position(|&d| d == state.media_max_distance);
-
-            let media_controls = row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .flex_wrap()
-                .child(
-                    text(tr(lang, "gui.disk.max_hamming"))
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_muted),
-                )
-                .child(
-                    SegmentedControl::new(&dist_refs, dist_idx)
-                        .fit()
-                        .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-                            if let Some(&dist) = HAMMING_PRESETS.get(idx) {
-                                dispatch(s, tx, GuiAction::SetMediaMaxDistance(dist));
-                            }
-                        })
-                        .build(k),
-                )
-                .child(
-                    Switch::new(state.media_include_video)
-                        .label(tr(lang, "gui.disk.include_video"))
-                        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::ToggleMediaIncludeVideo);
-                        })
-                        .build(k),
-                );
-
-            let mut mcol = col().w_full().gap(8.0).child(media_controls);
+            let mut mcol = col().w_full().gap(8.0);
             if let Some(rep) = &state.media_duplicates {
                 mcol = mcol.child(
                     row().w_full().gap(8.0).flex_wrap().center_y().child(
@@ -5756,7 +6364,7 @@ fn render_dupes_hygiene<S: GuiHost>(
                 None,
                 None,
                 None,
-                vec![scan_btn, trash_btn],
+                vec![],
                 mcol,
             )
         }
@@ -6031,6 +6639,81 @@ fn render_dupes_hygiene<S: GuiHost>(
         broken_body,
     );
 
+    let dupes_dock = {
+        let is_danger = matches!(
+            state.deletion_mode,
+            DeletionMode::Permanent | DeletionMode::Shred
+        );
+        let (sel_count, cta_btn) = match state.dupes_mode {
+            DupesMode::Exact => (
+                state.selected_dupe_paths.len(),
+                Button::new(tr(lang, "gui.cleaner.run_clean"))
+                    .variant(if is_danger {
+                        ButtonVariant::Danger
+                    } else {
+                        ButtonVariant::Submit
+                    })
+                    .control_size(ControlSize::Regular)
+                    .disabled(state.selected_dupe_paths.is_empty())
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::RequestCleanExactDuplicates);
+                    })
+                    .build(k)
+                    .key("disk-exact-clean-btn"),
+            ),
+            DupesMode::Media => {
+                let (media_clean_label, media_clean_variant) = match state.deletion_mode {
+                    DeletionMode::DryRun => (
+                        tr(lang, "gui.disk.media_clean_dry_run_btn"),
+                        ButtonVariant::Outline,
+                    ),
+                    DeletionMode::Trash => (
+                        tr(lang, "gui.disk.move_selected_to_trash"),
+                        ButtonVariant::Submit,
+                    ),
+                    DeletionMode::Permanent => (
+                        tr(lang, "gui.disk.media_clean_perm_btn"),
+                        ButtonVariant::Danger,
+                    ),
+                    DeletionMode::Shred => (
+                        tr(lang, "gui.disk.media_clean_shred_btn"),
+                        ButtonVariant::Danger,
+                    ),
+                };
+                (
+                    state.selected_media_paths.len(),
+                    Button::new(media_clean_label)
+                        .variant(media_clean_variant)
+                        .control_size(ControlSize::Regular)
+                        .disabled(state.backend_read_only)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::RequestCleanMediaDuplicates);
+                        })
+                        .build(k)
+                        .key("disk-media-trash-btn"),
+                )
+            }
+        };
+        StickyActionDock::new("disk-dupes-action-dock")
+            .danger(is_danger)
+            .leading(neutral_badge(
+                theme,
+                tr_args(lang, "gui.cleaner.selected", &[&sel_count.to_string()]),
+            ))
+            .center(deletion_mode_pills_compact_keyed(
+                theme,
+                lang,
+                "deletion-mode-bar",
+                state.deletion_mode,
+                true,
+                state.ui_mode.is_power(),
+                dispatch,
+            ))
+            .trailing(cta_btn)
+            .build(theme)
+            .role("region")
+    };
+
     col()
         .w_full()
         .min_w(0.0)
@@ -6039,6 +6722,24 @@ fn render_dupes_hygiene<S: GuiHost>(
         .child(mode_bar)
         .child(dupes_card)
         .child(broken_card)
+        .child(el().w_full().h(76.0).a11y_hidden())
+        .child(dupes_dock)
+}
+
+fn flat_file_provenance_flags(
+    extras: Option<&DiskTreeScanExtras>,
+    entry: &FlatFileEntry,
+) -> NodeProvenanceFlags {
+    let mut entry_flags = extras
+        .and_then(|ex| ex.provenance_by_path.get(&entry.path).copied())
+        .unwrap_or(NodeProvenanceFlags::NONE);
+    if !entry_flags.contains(NodeProvenanceFlags::CLOUD_PLACEHOLDER)
+        && entry.size_bytes > 0
+        && entry.apparent_bytes > entry.size_bytes.saturating_mul(3) / 2
+    {
+        entry_flags.insert(NodeProvenanceFlags::SPARSE_FILE);
+    }
+    entry_flags
 }
 
 #[cfg(test)]
@@ -6128,5 +6829,43 @@ mod tests {
         let a_reset = sync_disk_local(&st_a);
         assert_eq!(a_reset.pair_before_id, None);
         assert_eq!(a_reset.pair_after_id, None);
+    }
+
+    #[test]
+    fn flat_files_never_mislabels_cloud_placeholder_as_sparse() {
+        use broomie_core::analyzer::{
+            DiskTreeScanExtras, FileVisualCategory, FlatFileEntry, NodeProvenanceFlags,
+        };
+
+        let cloud_path = PathBuf::from("/Users/alice/OneDrive/invoice.zip");
+        let mut extras = DiskTreeScanExtras::default();
+        extras
+            .provenance_by_path
+            .insert(cloud_path.clone(), NodeProvenanceFlags::CLOUD_PLACEHOLDER);
+        let cloud_entry = FlatFileEntry {
+            path: cloud_path,
+            name: "invoice.zip".to_string(),
+            extension: "zip".to_string(),
+            category: FileVisualCategory::Archive,
+            size_bytes: 0,
+            apparent_bytes: 10 * 1024 * 1024,
+            modified_at: None,
+        };
+        let flags = super::flat_file_provenance_flags(Some(&extras), &cloud_entry);
+        assert!(flags.contains(NodeProvenanceFlags::CLOUD_PLACEHOLDER));
+        assert!(!flags.contains(NodeProvenanceFlags::SPARSE_FILE));
+
+        let sparse_entry = FlatFileEntry {
+            path: PathBuf::from("/Users/alice/VMs/disk.qcow2"),
+            name: "disk.qcow2".to_string(),
+            extension: "qcow2".to_string(),
+            category: FileVisualCategory::Archive,
+            size_bytes: 1024 * 1024,
+            apparent_bytes: 10 * 1024 * 1024,
+            modified_at: None,
+        };
+        let sparse_flags = super::flat_file_provenance_flags(Some(&extras), &sparse_entry);
+        assert!(sparse_flags.contains(NodeProvenanceFlags::SPARSE_FILE));
+        assert!(!sparse_flags.contains(NodeProvenanceFlags::CLOUD_PLACEHOLDER));
     }
 }

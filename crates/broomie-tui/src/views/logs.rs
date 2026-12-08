@@ -12,7 +12,7 @@ use crate::components::widgets::{
     render_inline_search_bar, render_scrollable_paragraph, render_subview_strip,
     render_windowed_table,
 };
-use crate::i18n::{tr, tr_pick};
+use crate::i18n::{tr, tr_fmt};
 
 /// Renders `[9] Logs`: 1-row borderless filter strip (`All (N) │ Errors (E) │ Warnings (W)`),
 /// inline `/search`, responsive Master-Detail split with `FocusPane` highlight, and scrollable Detail pane.
@@ -195,18 +195,16 @@ fn render_logs_action_bar(
 
     let palette = state.palette();
     let has_rows = visible_count > 0;
-    let copy_one_label =
-        tr_pick(state.language, " [y] Copy Report ", " [y] Chép Báo cáo ").to_string();
-    let copy_all_label = tr_pick(
+    let copy_one_label = tr(state.language, "tui.logs.y_copy_report").to_string();
+    let copy_all_label = tr_fmt(
         state.language,
-        &format!(" [Y] Copy All ({visible_count}) "),
-        &format!(" [Y] Chép tất cả ({visible_count}) "),
-    )
-    .to_string();
+        "tui.logs.y_copy_all",
+        &[("visible_count", &visible_count.to_string())],
+    );
     let save_label = format!(" [e] {} ", tr(state.language, "logs.save_report"));
-    let session_label = tr_pick(state.language, " [o] Session ", " [o] Phiên ").to_string();
-    let clear_label = tr_pick(state.language, " [x] Clear ", " [x] Xóa ").to_string();
-    let reload_label = tr_pick(state.language, " [r] Reload ", " [r] Nạp lại ").to_string();
+    let session_label = tr(state.language, "tui.logs.o_session").to_string();
+    let clear_label = tr(state.language, "tui.logs.x_clear").to_string();
+    let reload_label = tr(state.language, "tui.logs.r_reload").to_string();
 
     let primary_style = if has_rows {
         palette.pill_accent_style()
@@ -384,7 +382,12 @@ fn render_master_pane(
                 )
             };
             let ts = entry.timestamp.format("%H:%M:%S").to_string();
-            let one_line_msg = entry.message.replace(['\n', '\r'], " ");
+            let base_msg = entry.message.replace(['\n', '\r'], " ");
+            let one_line_msg = if entry.occurrence_count > 1 {
+                format!("[×{}] {base_msg}", entry.occurrence_count)
+            } else {
+                base_msg
+            };
             Row::new(vec![
                 Cell::from(Span::styled(lvl_badge, lvl_style)),
                 Cell::from(Span::styled(origin_badge, origin_style)),
@@ -482,6 +485,7 @@ fn render_detail_pane(
             )));
             lines.push(Line::from(""));
         }
+        let cat_key = format!("logs.cat.{}", entry.category.as_str());
         lines.extend([
             Line::from(vec![
                 Span::styled(
@@ -496,6 +500,13 @@ fn render_detail_pane(
                     palette.muted_style(),
                 ),
                 Span::styled(entry.level.as_str(), lvl_style),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "logs.field_category")),
+                    palette.muted_style(),
+                ),
+                Span::raw(tr(state.language, &cat_key)),
             ]),
             Line::from(vec![
                 Span::styled(
@@ -533,6 +544,98 @@ fn render_detail_pane(
                     state.profile.arch
                 )),
             ]),
+        ]);
+        if let Some(code) = &entry.error_code {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "logs.field_error_code")),
+                    palette.muted_style(),
+                ),
+                Span::styled(code.clone(), Style::default().fg(palette.warning)),
+            ]));
+        }
+        if let Some(errno) = entry.os_errno {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "logs.field_os_errno")),
+                    palette.muted_style(),
+                ),
+                Span::raw(errno.to_string()),
+            ]));
+        }
+        if let Some(callsite) = &entry.callsite {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "logs.field_callsite")),
+                    palette.muted_style(),
+                ),
+                Span::raw(callsite.clone()),
+            ]));
+        }
+        if let Some(thread) = &entry.thread_name {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "logs.field_thread")),
+                    palette.muted_style(),
+                ),
+                Span::raw(thread.clone()),
+            ]));
+        }
+        if entry.session_id.is_some()
+            || entry.app_version.is_some()
+            || entry.schema_version.is_some()
+        {
+            let sess = entry.session_id.as_deref().unwrap_or("-");
+            let ver = entry.app_version.as_deref().unwrap_or("-");
+            let sch = entry
+                .schema_version
+                .map_or_else(|| "-".to_string(), |v| format!("v{v}"));
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "logs.field_session_ver")),
+                    palette.muted_style(),
+                ),
+                Span::raw(format!("{sess} · v{ver} · schema {sch}")),
+            ]));
+        }
+        if entry.occurrence_count > 1 {
+            let first = entry
+                .first_seen_at
+                .unwrap_or(entry.timestamp)
+                .format("%H:%M:%S")
+                .to_string();
+            let last = entry
+                .last_seen_at
+                .unwrap_or(entry.timestamp)
+                .format("%H:%M:%S")
+                .to_string();
+            let range = tr_fmt(
+                state.language,
+                "logs.occurrences_range",
+                &[
+                    ("count", &entry.occurrence_count.to_string()),
+                    ("first", &first),
+                    ("last", &last),
+                ],
+            );
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "logs.field_occurrences")),
+                    palette.muted_style(),
+                ),
+                Span::styled(range, Style::default().fg(palette.warning)),
+            ]));
+        }
+        if !entry.span_trace.is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "logs.field_spans")),
+                    palette.muted_style(),
+                ),
+                Span::raw(entry.span_trace.join(" → ")),
+            ]));
+        }
+        lines.extend([
             Line::from(""),
             Line::from(Span::styled(
                 format!("{}:", tr(state.language, "logs.col_message")),

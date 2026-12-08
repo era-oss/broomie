@@ -101,6 +101,41 @@ pub struct CleanSummary {
     pub outcomes: Vec<CleanItemOutcome>,
 }
 
+impl CleanSummary {
+    /// Returns `(trashed_count, trashed_bytes)` for outcomes actually moved to OS Trash.
+    ///
+    /// When `outcomes` is empty (for synthetic test summaries), falls back to
+    /// `(succeeded_count, freed_bytes)` while `mode == DeletionMode::Trash`.
+    #[must_use]
+    pub fn trashed_totals(&self) -> (usize, u64) {
+        if self.mode != DeletionMode::Trash {
+            return (0, 0);
+        }
+        if self.outcomes.is_empty() {
+            return (self.succeeded_count, self.freed_bytes);
+        }
+        self.outcomes
+            .iter()
+            .fold((0usize, 0u64), |(cnt, bytes), o| {
+                if o.outcome == "Trashed" && o.error.is_none() {
+                    (cnt + 1, bytes.saturating_add(o.size_bytes))
+                } else {
+                    (cnt, bytes)
+                }
+            })
+    }
+
+    /// Returns `true` when permanent/shred mode or an elevated `"Deleted"` outcome succeeded.
+    #[must_use]
+    pub fn has_permanent_deletions(&self) -> bool {
+        matches!(self.mode, DeletionMode::Permanent | DeletionMode::Shred)
+            || self
+                .outcomes
+                .iter()
+                .any(|o| o.outcome == "Deleted" && o.error.is_none())
+    }
+}
+
 /// Summary DTO for a persisted recovery scan/imaging session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoverySessionSummary {
@@ -226,6 +261,8 @@ pub enum CoreCommand {
         allow_active: bool,
         #[serde(skip)]
         credential: ElevationCredential,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_permanent_for_elevated: bool,
     },
     RecordElevatedAudit {
         item: Box<CleanItem>,
@@ -2286,4 +2323,213 @@ pub enum BackendMode {
 pub struct BackendRuntimeInfo {
     pub mode: BackendMode,
     pub build_id: String,
+}
+
+/// Canonical single-flight key for read-only / scanner [`CoreCommand`]s.
+///
+/// Returns `None` for mutations, write actions, and interactive point-queries so they are
+/// never dropped or deduplicated as background scans.
+#[must_use]
+pub fn scan_dedup_key(cmd: &CoreCommand) -> Option<&'static str> {
+    match cmd {
+        // Cleaner & SmartCare
+        CoreCommand::ScanCleaners {
+            profile: ScanProfile::Dev,
+            ..
+        } => Some("scan.dev_caches"),
+        CoreCommand::ScanCleaners { .. } => Some("scan.cleaners"),
+        CoreCommand::RunSmartCareScan => Some("scan.smart_care"),
+        CoreCommand::ScanExternalVolume { .. } => Some("scan.external_volume"),
+        CoreCommand::ScanCloudStorage => Some("scan.cloud_storage"),
+        CoreCommand::InspectBrowserDomainStorage => Some("scan.browser_domains"),
+        CoreCommand::ScanOsTraces => Some("scan.os_traces"),
+        CoreCommand::ScanPupThreats { .. } => Some("scan.pup_threats"),
+        // Dev & AI
+        CoreCommand::ScanAiModels => Some("scan.ai_models"),
+        CoreCommand::ScanAgentStorage => Some("scan.agent_storage"),
+        CoreCommand::ScanGitHygiene { .. } => Some("scan.git_hygiene"),
+        CoreCommand::ScanDevInfra => Some("scan.dev_infra"),
+        // Disk & Storage
+        CoreCommand::ScanDisk { .. } => Some("scan.disk_tree"),
+        CoreCommand::FindLargeOld { .. } => Some("scan.large_old"),
+        CoreCommand::FindDuplicates { .. } => Some("scan.duplicates"),
+        CoreCommand::FindMediaDuplicates { .. } => Some("scan.media_duplicates"),
+        CoreCommand::ScanBrokenFiles { .. } => Some("scan.broken_files"),
+        CoreCommand::ScanHygiene { .. } => Some("scan.hygiene"),
+        CoreCommand::ScanCorruptedVideosAndElf { .. } => Some("scan.media_elf_hygiene"),
+        CoreCommand::ScanFilenameSanitize { .. } => Some("scan.filename_sanitize"),
+        CoreCommand::ListHiddenSpaceInsights => Some("scan.hidden_insights"),
+        CoreCommand::InspectVolumeSpaceBreakdown { .. } => Some("scan.volume_breakdown"),
+        CoreCommand::InspectPackageDiskOwnership { .. } => Some("scan.pkg_ownership"),
+        CoreCommand::InspectBtrfsCompsize { .. } => Some("scan.btrfs_compsize"),
+        CoreCommand::ScanRemoteDiskSsh { .. } => Some("scan.remote_disk_ssh"),
+        // Recovery (scans/audits only — exports/imaging/empty-trash are mutations)
+        CoreCommand::ScanTrashAndAuditUndo => Some("scan.recovery_trash"),
+        CoreCommand::ListSnapshots => Some("scan.recovery_snapshots"),
+        CoreCommand::ListRecoveryDrives => Some("scan.recovery_drives"),
+        CoreCommand::StartRecoveryScan { .. } | CoreCommand::ScanLostPartition { .. } => {
+            Some("scan.recovery_deep")
+        }
+        CoreCommand::SearchLostPartitions { .. } => Some("scan.recovery_partitions"),
+        CoreCommand::ScanVirtualRaid { .. } => Some("scan.recovery_raid"),
+        CoreCommand::SearchUnallocatedKeywords { .. } => Some("scan.recovery_keywords"),
+        // Apps, Orphans, Outdated, Upgrades, Startup, Persistence
+        CoreCommand::ListInstalledApps => Some("scan.apps_installed"),
+        CoreCommand::FindAppRemnants { .. } | CoreCommand::ScanAppLeftovers { .. } => {
+            Some("scan.app_remnants")
+        }
+        CoreCommand::ScanAppFactoryReset { .. } => Some("scan.app_factory_reset"),
+        CoreCommand::ScanForcedUninstall { .. } => Some("scan.forced_uninstall"),
+        CoreCommand::ScanOrphanedAppData => Some("scan.orphans"),
+        CoreCommand::ScanOutdatedPackages => Some("scan.outdated"),
+        CoreCommand::PlanUniversalUpgrade { .. } => Some("scan.upgrade_plan"),
+        CoreCommand::PlanRemoteUpgrade { .. } => Some("scan.remote_upgrade_plan"),
+        CoreCommand::ListStartup => Some("scan.startup"),
+        CoreCommand::ListBrowserExtensions => Some("scan.browser_extensions"),
+        CoreCommand::AuditPersistence { .. } => Some("scan.persistence"),
+        CoreCommand::ScanUniversalApps { .. } => Some("scan.universal_apps"),
+        // Optimize, Privacy & Security
+        CoreCommand::ScanOptimizations => Some("scan.optimizations"),
+        CoreCommand::AuditSecretHygiene { .. } | CoreCommand::AuditSecretHygieneAdvanced { .. } => {
+            Some("scan.secret_hygiene")
+        }
+        CoreCommand::AuditPrivacyPermissions => Some("scan.privacy_permissions"),
+        // Agents, Radar & Monitor
+        CoreCommand::ScanAgents => Some("scan.agents"),
+        CoreCommand::ScanAgentUsage { .. } => Some("scan.agent_usage"),
+        CoreCommand::AuditMcpSecurity { .. } => Some("scan.mcp_security"),
+        CoreCommand::SampleMcpFirewall => Some("scan.mcp_firewall"),
+        CoreCommand::GenerateJunkReport { .. } => Some("scan.junk_radar"),
+        CoreCommand::BuildCausalForensicsGraph { .. } => Some("scan.causal_forensics"),
+        CoreCommand::SampleResources => Some("scan.resources"),
+        CoreCommand::SampleProcessNetwork { .. } => Some("scan.process_network"),
+        CoreCommand::SampleProcessBandwidth { .. } => Some("scan.process_bandwidth"),
+        CoreCommand::SampleAggregatedApps { .. } => Some("scan.aggregated_apps"),
+        CoreCommand::SampleNetworkTimeline { .. } => Some("scan.network_timeline"),
+        CoreCommand::SampleNetworkAnomalies => Some("scan.network_anomalies"),
+        CoreCommand::SampleHardwareHealth => Some("scan.hardware_health"),
+        CoreCommand::SamplePredictiveSmart => Some("scan.predictive_smart"),
+        CoreCommand::SampleDeepSensors => Some("scan.deep_sensors"),
+        CoreCommand::ProbeSmartStoryAndBenchmark {
+            run_benchmark: false,
+            ..
+        } => Some("scan.smart_story"),
+        CoreCommand::ProfileBootTime => Some("scan.boot_profile"),
+        CoreCommand::RunEcmpTraceroute { .. } => Some("scan.ecmp_traceroute"),
+        CoreCommand::CheckUpdate { .. } => Some("scan.update_check"),
+        // Mutations, writes, and interactive point-queries are NEVER deduplicated.
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_dedup_key_classifies_scanners_and_never_drops_mutations() {
+        // Scanners & probes return canonical keys.
+        assert_eq!(
+            scan_dedup_key(&CoreCommand::ScanCleaners {
+                profile: ScanProfile::Quick,
+                filter: None,
+                idle_days_override: None,
+                include_recent_projects: false,
+                sweep_days: None,
+            }),
+            Some("scan.cleaners")
+        );
+        assert_eq!(
+            scan_dedup_key(&CoreCommand::ScanCleaners {
+                profile: ScanProfile::Dev,
+                filter: None,
+                idle_days_override: None,
+                include_recent_projects: false,
+                sweep_days: None,
+            }),
+            Some("scan.dev_caches")
+        );
+        assert_eq!(
+            scan_dedup_key(&CoreCommand::RunSmartCareScan),
+            Some("scan.smart_care")
+        );
+        assert_eq!(
+            scan_dedup_key(&CoreCommand::ScanDisk {
+                root: PathBuf::from("/tmp"),
+                max_depth: None,
+            }),
+            Some("scan.disk_tree")
+        );
+        assert_eq!(
+            scan_dedup_key(&CoreCommand::FindLargeOld {
+                root: PathBuf::from("/tmp"),
+                filter: LargeOldFilter::default(),
+            }),
+            Some("scan.large_old")
+        );
+        assert_eq!(
+            scan_dedup_key(&CoreCommand::FindDuplicates {
+                root: PathBuf::from("/tmp"),
+                min_size_bytes: 1024,
+                include_empty_broken: false,
+            }),
+            Some("scan.duplicates")
+        );
+        assert_eq!(
+            scan_dedup_key(&CoreCommand::ScanAgents),
+            Some("scan.agents")
+        );
+        assert_eq!(
+            scan_dedup_key(&CoreCommand::CheckUpdate {
+                repo: "test/repo".to_string(),
+                target_package: UpdatePackage::Gui,
+                force: false,
+                current_version: None,
+            }),
+            Some("scan.update_check")
+        );
+
+        // Mutations and writes MUST return None so they are never dropped.
+        assert_eq!(
+            scan_dedup_key(&CoreCommand::CleanItems {
+                items: Vec::new(),
+                mode: DeletionMode::DryRun,
+                allow_active: false,
+            }),
+            None
+        );
+        assert_eq!(
+            scan_dedup_key(&CoreCommand::CleanCollectorBasket {
+                items: Vec::new(),
+                mode: DeletionMode::DryRun,
+                allow_nested_project_markers: false,
+            }),
+            None
+        );
+        assert_eq!(
+            scan_dedup_key(&CoreCommand::SaveConfig(BroomieConfig::default())),
+            None
+        );
+        assert_eq!(
+            scan_dedup_key(&CoreCommand::ApplyUpdate {
+                repo: "test/repo".to_string(),
+                target_package: UpdatePackage::Gui,
+                force: false,
+            }),
+            None
+        );
+        assert_eq!(
+            scan_dedup_key(&CoreCommand::EmptyTrash { dry_run: true }),
+            None
+        );
+        assert_eq!(
+            scan_dedup_key(&CoreCommand::CreateDiskImage {
+                source_path: PathBuf::from("/dev/null"),
+                dest_img_path: PathBuf::from("/tmp/out.img"),
+                resume_map_path: None,
+                allow_unknown_destination: false,
+            }),
+            None
+        );
+    }
 }

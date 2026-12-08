@@ -28,6 +28,16 @@ impl RadarSubView {
             Self::CausalForensics => "forensics.tab_label",
         }
     }
+
+    #[must_use]
+    pub const fn is_power_only(self) -> bool {
+        matches!(self, Self::Audit | Self::CausalForensics)
+    }
+
+    #[must_use]
+    pub const fn visible_in(self, mode: super::GuiUiMode) -> bool {
+        !self.is_power_only() || mode.is_power()
+    }
 }
 
 /// Time window presets for Junk Radar growth reports.

@@ -168,7 +168,8 @@ impl GuiAdapter {
                         filter: LargeOldFilter {
                             min_size_bytes: state.large_min_size_mb.saturating_mul(1024 * 1024),
                             min_age_days: state.large_age_filter.min_age_days(),
-                            top: 50,
+                            top: 500,
+                            include_cloud_placeholders: state.large_include_cloud_placeholders,
                         },
                     },
                     CoreCommand::ListHiddenSpaceInsights,
@@ -448,12 +449,39 @@ impl GuiAdapter {
     }
 
     /// Cleans `items` using `mode` and the provided [`ElevationCredential`], respecting `cancel`.
+    ///
+    /// Fails closed on elevated items when `mode == DeletionMode::Trash`; callers with explicit
+    /// user consent must use [`Self::clean_items_elevated_with_options`].
     pub async fn clean_items_elevated_cancellable(
         &self,
         state: &mut GuiState,
         items: Vec<CleanItem>,
         mode: DeletionMode,
         allow_active: bool,
+        credential: ElevationCredential,
+        cancel: CancellationToken,
+    ) -> Result<(), GuiError> {
+        self.clean_items_elevated_with_options(
+            state,
+            items,
+            mode,
+            allow_active,
+            false,
+            credential,
+            cancel,
+        )
+        .await
+    }
+
+    /// Cleans `items` using `mode`, explicit permanent-elevated consent, and [`ElevationCredential`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn clean_items_elevated_with_options(
+        &self,
+        state: &mut GuiState,
+        items: Vec<CleanItem>,
+        mode: DeletionMode,
+        allow_active: bool,
+        allow_permanent_for_elevated: bool,
         credential: ElevationCredential,
         cancel: CancellationToken,
     ) -> Result<(), GuiError> {
@@ -464,6 +492,7 @@ impl GuiAdapter {
                 mode,
                 allow_active,
                 credential,
+                allow_permanent_for_elevated,
             },
             cancel,
         )

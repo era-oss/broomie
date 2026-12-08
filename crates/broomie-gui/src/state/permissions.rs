@@ -9,7 +9,10 @@ use std::time::Duration;
 use broomie_core::platform::{
     ElevationTool, OsKind, PlatformProfile, PrivilegeLevel, StandardPaths, run_command_bounded_os,
 };
-use broomie_core::{Language, TouchIdStatus, inspect_touchid_status};
+use broomie_core::{
+    Language, MacosSignatureInfo, MacosSigningKind, TouchIdStatus, inspect_current_app_signature,
+    inspect_touchid_status,
+};
 use broomie_i18n::{tr, tr_args, tr_fmt, tr_pick};
 
 /// macOS System Settings Privacy & Security deep-links.
@@ -202,6 +205,10 @@ pub struct SystemPermissionsSnapshot {
     pub checked_at_label: Option<String>,
     pub last_action_note: Option<String>,
     pub folders_probed: bool,
+    /// Inspected macOS code-signing identity for the running bundle/executable.
+    pub macos_signing: Option<MacosSignatureInfo>,
+    /// True when Full Disk Access failed on macOS and a stale TCC entry is likely present.
+    pub stale_tcc_likely: bool,
 }
 
 impl SystemPermissionsSnapshot {
@@ -339,6 +346,8 @@ impl SystemPermissionsSnapshot {
             checked_at_label: None,
             last_action_note: None,
             folders_probed: false,
+            macos_signing: None,
+            stale_tcc_likely: false,
         }
     }
 
@@ -424,6 +433,9 @@ pub trait PermissionHostProbe {
         None
     }
     fn query_macos_tcc_client_allowed(&self, tcc_db: &Path, service: &str) -> Option<bool>;
+    fn macos_app_signature(&self) -> Option<MacosSignatureInfo> {
+        None
+    }
     fn open_macos_settings_url(&self, url: &str) -> Result<(), String>;
 }
 
@@ -478,6 +490,10 @@ impl PermissionHostProbe for SystemPermissionProbe {
         let exact_clients = current_macos_client_identifiers();
         let exact_refs: Vec<&str> = exact_clients.iter().map(String::as_str).collect();
         parse_tcc_allowed_rows_for_clients(&text, &exact_refs)
+    }
+
+    fn macos_app_signature(&self) -> Option<MacosSignatureInfo> {
+        inspect_current_app_signature()
     }
 
     fn open_macos_settings_url(&self, url: &str) -> Result<(), String> {
@@ -1188,6 +1204,22 @@ pub fn inspect_system_permissions_with_lang<P: PermissionHostProbe>(
         can_grant: !elev_ready,
     };
 
+    let macos_signing = if is_macos {
+        probe.macos_app_signature()
+    } else {
+        None
+    };
+    let stale_tcc_likely = is_macos
+        && fda_entry.status == PermissionStatus::ActionRequired
+        && (probe.query_macos_tcc_client_allowed(&tcc_db, "kTCCServiceSystemPolicyAllFiles")
+            == Some(true)
+            || macos_signing.as_ref().is_none_or(|sig| {
+                matches!(
+                    sig.kind,
+                    MacosSigningKind::AdHoc { .. } | MacosSigningKind::Unsigned
+                )
+            }));
+
     SystemPermissionsSnapshot {
         entries: vec![
             fda_entry,
@@ -1200,6 +1232,8 @@ pub fn inspect_system_permissions_with_lang<P: PermissionHostProbe>(
         checked_at_label: Some(chrono::Utc::now().format("%H:%M:%S UTC").to_string()),
         last_action_note: previous_note,
         folders_probed: probe_folders || fda_granted || !is_macos,
+        macos_signing,
+        stale_tcc_likely,
     }
 }
 

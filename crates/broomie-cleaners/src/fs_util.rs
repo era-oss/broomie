@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, SystemTime};
 
@@ -10,7 +11,7 @@ use broomie_platform::{
     is_cloud_placeholder, is_read_only_filesystem,
 };
 use globset::{Glob, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
-use jwalk::WalkDir;
+use jwalk::{ClientState, WalkDir, WalkDirGeneric};
 use tokio::runtime::RuntimeFlavor;
 use tokio_util::sync::CancellationToken;
 
@@ -26,51 +27,147 @@ pub(crate) fn current_unix_uid() -> Option<u32> {
     Some(nix::unistd::geteuid().as_raw())
 }
 
+const JWALK_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
+
+static JWALK_POOL: OnceLock<Option<Arc<rayon::ThreadPool>>> = OnceLock::new();
+static ACTIVE_PARALLEL_JWALK: AtomicUsize = AtomicUsize::new(0);
+
+fn shared_jwalk_pool() -> Option<&'static Arc<rayon::ThreadPool>> {
+    JWALK_POOL
+        .get_or_init(|| {
+            let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .thread_name(|idx| format!("broomie-jwalk-{idx}"))
+                .build()
+                .map(Arc::new)
+                .ok()
+        })
+        .as_ref()
+}
+
+struct ParallelWalkLease {
+    acquired: bool,
+}
+
+impl ParallelWalkLease {
+    fn try_acquire() -> Self {
+        // Never use a parallel pool when already inside any Rayon worker thread, and allow at most
+        // one active traversal on the isolated `JWALK_POOL` at a time so concurrent `spawn_blocking`
+        // cleaner tasks never starve each other or contend with the global Rayon pool.
+        let acquired = rayon::current_thread_index().is_none()
+            && shared_jwalk_pool().is_some()
+            && ACTIVE_PARALLEL_JWALK
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok();
+        Self { acquired }
+    }
+}
+
+impl Drop for ParallelWalkLease {
+    fn drop(&mut self) {
+        if self.acquired {
+            ACTIVE_PARALLEL_JWALK.store(0, Ordering::Release);
+        }
+    }
+}
+
+/// Converts a `jwalk` busy-timeout error into `CleanerError::Io(TimedOut)` so
+/// [`run_walk_with_serial_fallback`] can retry serially without emitting spurious warnings.
+pub(crate) fn jwalk_busy_to_timed_out(
+    path: &Path,
+    context: &str,
+    err: &jwalk::Error,
+) -> CleanerError {
+    let thread = std::thread::current()
+        .name()
+        .unwrap_or("unnamed")
+        .to_string();
+    tracing::debug!(
+        path = %path.display(),
+        context,
+        pool_mode = "isolated_jwalk",
+        %thread,
+        io_kind = ?std::io::ErrorKind::TimedOut,
+        error_code = "FS_WALK_BUSY",
+        error = %err,
+        "jwalk busy timeout on parallel pool; requesting serial fallback"
+    );
+    CleanerError::Io(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        err.to_string(),
+    ))
+}
+
 /// Creates a serial `jwalk::WalkDir` (safe inside `rayon::into_par_iter()` without deadlocking).
 pub(crate) fn serial_walk_dir(path: &Path) -> WalkDir {
-    WalkDir::new(path)
+    serial_walk_dir_generic::<((), ())>(path)
+}
+
+/// Creates a serial `jwalk::WalkDirGeneric` (safe inside any Rayon worker without deadlocking).
+pub(crate) fn serial_walk_dir_generic<C: ClientState>(path: &Path) -> WalkDirGeneric<C> {
+    WalkDirGeneric::<C>::new(path)
         .parallelism(jwalk::Parallelism::Serial)
         .follow_links(false)
         .skip_hidden(false)
 }
 
-/// Creates an adaptive `jwalk::WalkDir` that uses `RayonDefaultPool` when called outside Rayon
-/// and automatically falls back to `Serial` when already inside a Rayon worker thread to prevent
-/// thread-pool deadlocks.
-pub(crate) fn adaptive_walk_dir(path: &Path) -> WalkDir {
-    let parallelism = if rayon::current_thread_index().is_some() {
-        jwalk::Parallelism::Serial
-    } else {
-        jwalk::Parallelism::RayonDefaultPool {
-            busy_timeout: Duration::from_secs(2),
-        }
-    };
-    WalkDir::new(path)
-        .parallelism(parallelism)
-        .follow_links(false)
-        .skip_hidden(false)
-}
-
-/// Runs a `jwalk` traversal using [`adaptive_walk_dir`] and automatically retries once with
-/// [`serial_walk_dir`] if Rayon's thread pool reports a `TimedOut` (`is_busy()`) abort.
-pub(crate) fn run_walk_with_serial_fallback<T, F>(
+/// Runs a `jwalk` traversal using an isolated bounded pool when uncontended outside Rayon,
+/// falling back immediately to serial traversal when inside Rayon or when another walk holds
+/// the pool, and retrying serially if `jwalk` ever reports `TimedOut` (`is_busy()`).
+pub(crate) fn run_walk_generic_with_serial_fallback<C, T, F>(
     path: &Path,
     mut run: F,
 ) -> Result<T, CleanerError>
 where
-    F: FnMut(WalkDir) -> Result<T, CleanerError>,
+    C: ClientState,
+    F: FnMut(WalkDirGeneric<C>) -> Result<T, CleanerError>,
 {
-    match run(adaptive_walk_dir(path)) {
+    let lease = ParallelWalkLease::try_acquire();
+    if !lease.acquired {
+        return run(serial_walk_dir_generic::<C>(path));
+    }
+    let Some(pool) = shared_jwalk_pool() else {
+        drop(lease);
+        return run(serial_walk_dir_generic::<C>(path));
+    };
+    let parallel_walker = WalkDirGeneric::<C>::new(path)
+        .parallelism(jwalk::Parallelism::RayonExistingPool {
+            pool: Arc::clone(pool),
+            busy_timeout: Some(JWALK_BUSY_TIMEOUT),
+        })
+        .follow_links(false)
+        .skip_hidden(false);
+
+    match run(parallel_walker) {
         Err(CleanerError::Io(ref err)) if err.kind() == std::io::ErrorKind::TimedOut => {
+            drop(lease);
+            let thread = std::thread::current()
+                .name()
+                .unwrap_or("unnamed")
+                .to_string();
             tracing::debug!(
                 path = %path.display(),
+                pool_mode = "isolated_jwalk",
+                %thread,
+                io_kind = ?err.kind(),
+                os_errno = err.raw_os_error(),
+                error_code = "FS_WALK_BUSY",
                 error = %err,
-                "jwalk busy timeout on Rayon pool; retrying serially"
+                "jwalk busy timeout on dedicated pool; retrying serially"
             );
-            run(serial_walk_dir(path))
+            run(serial_walk_dir_generic::<C>(path))
         }
         other => other,
     }
+}
+
+/// Runs a `jwalk::WalkDir` traversal via [`run_walk_generic_with_serial_fallback`].
+pub(crate) fn run_walk_with_serial_fallback<T, F>(path: &Path, run: F) -> Result<T, CleanerError>
+where
+    F: FnMut(WalkDir) -> Result<T, CleanerError>,
+{
+    run_walk_generic_with_serial_fallback::<((), ()), T, F>(path, run)
 }
 
 /// Returns `true` if `meta` represents a symlink or (on Windows) a reparse point such as
@@ -199,18 +296,20 @@ where
                 Ok(e) => e,
                 Err(err) => {
                     if err.is_busy() {
-                        tracing::warn!(
-                            path = %path.display(),
-                            error = %err,
-                            "jwalk busy timeout during directory measurement"
-                        );
-                        return Err(CleanerError::Io(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            err.to_string(),
-                        )));
+                        return Err(jwalk_busy_to_timed_out(path, "directory measurement", &err));
                     }
+                    let io_err = err.io_error();
+                    let thread = std::thread::current()
+                        .name()
+                        .unwrap_or("unnamed")
+                        .to_string();
                     tracing::debug!(
                         path = %path.display(),
+                        pool_mode = "isolated_jwalk",
+                        %thread,
+                        io_kind = ?io_err.map(std::io::Error::kind),
+                        os_errno = io_err.and_then(std::io::Error::raw_os_error),
+                        error_code = "FS_WALK_IO",
                         error = %err,
                         "skipping unreadable entry during measure_path"
                     );
@@ -294,18 +393,24 @@ pub(crate) fn measure_path_hardlink_stats(
                 Ok(e) => e,
                 Err(err) => {
                     if err.is_busy() {
-                        tracing::warn!(
-                            path = %path.display(),
-                            error = %err,
-                            "jwalk busy timeout during hardlink-aware directory measurement"
-                        );
-                        return Err(CleanerError::Io(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            err.to_string(),
-                        )));
+                        return Err(jwalk_busy_to_timed_out(
+                            path,
+                            "hardlink-aware directory measurement",
+                            &err,
+                        ));
                     }
+                    let io_err = err.io_error();
+                    let thread = std::thread::current()
+                        .name()
+                        .unwrap_or("unnamed")
+                        .to_string();
                     tracing::debug!(
                         path = %path.display(),
+                        pool_mode = "isolated_jwalk",
+                        %thread,
+                        io_kind = ?io_err.map(std::io::Error::kind),
+                        os_errno = io_err.and_then(std::io::Error::raw_os_error),
+                        error_code = "FS_WALK_IO",
                         error = %err,
                         "skipping unreadable entry during measure_path_dedup_inodes"
                     );
@@ -580,18 +685,24 @@ fn expand_recursive_glob(
                 Ok(e) => e,
                 Err(err) => {
                     if err.is_busy() {
-                        tracing::warn!(
-                            path = %prefix.display(),
-                            error = %err,
-                            "jwalk busy timeout during recursive glob expansion"
-                        );
-                        return Err(CleanerError::Io(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            err.to_string(),
-                        )));
+                        return Err(jwalk_busy_to_timed_out(
+                            &prefix,
+                            "recursive glob expansion",
+                            &err,
+                        ));
                     }
+                    let io_err = err.io_error();
+                    let thread = std::thread::current()
+                        .name()
+                        .unwrap_or("unnamed")
+                        .to_string();
                     tracing::debug!(
                         path = %prefix.display(),
+                        pool_mode = "isolated_jwalk",
+                        %thread,
+                        io_kind = ?io_err.map(std::io::Error::kind),
+                        os_errno = io_err.and_then(std::io::Error::raw_os_error),
+                        error_code = "FS_WALK_IO",
                         error = %err,
                         "skipping unreadable entry during recursive glob expansion"
                     );
@@ -2265,15 +2376,11 @@ where
                 Ok(e) => e,
                 Err(err) => {
                     if err.is_busy() {
-                        tracing::warn!(
-                            path = %path.display(),
-                            error = %err,
-                            "jwalk busy timeout during safe directory measurement"
-                        );
-                        return Err(CleanerError::Io(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            err.to_string(),
-                        )));
+                        return Err(jwalk_busy_to_timed_out(
+                            path,
+                            "safe directory measurement",
+                            &err,
+                        ));
                     }
                     tracing::debug!(
                         path = %path.display(),
@@ -2285,15 +2392,11 @@ where
             };
             if let Some(child_err) = entry.read_children.as_ref().and_then(|rc| rc.error()) {
                 if child_err.is_busy() {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = %child_err,
-                        "jwalk busy timeout reading subdirectory during safe directory measurement"
-                    );
-                    return Err(CleanerError::Io(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        child_err.to_string(),
-                    )));
+                    return Err(jwalk_busy_to_timed_out(
+                        path,
+                        "safe directory subdirectory read",
+                        child_err,
+                    ));
                 }
                 tracing::debug!(
                     path = %entry.path().display(),
@@ -3817,5 +3920,103 @@ mod tests {
                 .is_some(),
             "nested `<home>/.cache/helm/plugins/.../.git` must remain cleanable"
         );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn nested_rayon_and_saturated_global_pool_jwalk_stress_never_times_out() {
+        use rayon::prelude::*;
+        use std::sync::{Arc, Barrier};
+
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path();
+
+        let mut target_dirs = Vec::new();
+        for dir_idx in 0..16 {
+            let dir = root.join(format!("cache_{dir_idx:02}"));
+            let sub = dir.join("nested/level1/level2");
+            std::fs::create_dir_all(&sub).expect("mkdir nested cache");
+            std::fs::write(sub.join("blob.bin"), vec![0x5Au8; 1024]).expect("write blob");
+            std::fs::write(dir.join("index.dat"), vec![0xA5u8; 512]).expect("write index");
+            target_dirs.push(dir);
+        }
+
+        let ctx = Arc::new(ProtectedScanContext::new_with_roots(Some(root), Vec::new()));
+        let cancel = CancellationToken::new();
+
+        // 1. Nested inside Rayon (`par_iter`) calling all `fs_util` jwalk entrypoints concurrently.
+        let nested_results: Vec<(u64, u64)> = target_dirs
+            .par_iter()
+            .map(|dir| {
+                let (b1, f1) = measure_path(dir, &cancel).expect("measure_path inside rayon");
+                let (b2, f2) = measure_path_dedup_inodes(dir, &cancel)
+                    .expect("measure_path_dedup_inodes inside rayon");
+                let (b3, f3) = measure_dir_if_safe_for_clean(dir, &ctx, &cancel)
+                    .expect("measure_dir_if_safe_for_clean inside rayon")
+                    .expect("safe dir measurement");
+                let glob_matches = expand_glob_path_with_cancel(&dir.join("**/blob.bin"), &cancel)
+                    .expect("recursive glob inside rayon");
+                assert_eq!((b1, f1), (1536, 2));
+                assert_eq!((b2, f2), (1536, 2));
+                assert_eq!((b3, f3), (1536, 2));
+                assert_eq!(glob_matches.len(), 1);
+                (b1, f1)
+            })
+            .collect();
+        assert_eq!(nested_results.len(), 16);
+
+        // 2. Deliberately saturate 100% of the global Rayon thread pool while 16 external threads
+        //    concurrently invoke `fs_util` jwalk traversals (`16 * 4 = 64` walks). Because
+        //    `fs_util` uses an isolated bounded pool + serial fallback, ZERO busy timeouts or
+        //    deadlocks can occur even while global Rayon is completely blocked.
+        let global_threads = rayon::current_num_threads().max(1);
+        let pool_ready = Arc::new(Barrier::new(global_threads + 1));
+        let pool_release = Arc::new(Barrier::new(global_threads + 1));
+        let mut saturators = Vec::with_capacity(global_threads);
+        for _ in 0..global_threads {
+            let ready = Arc::clone(&pool_ready);
+            let release = Arc::clone(&pool_release);
+            let (tx, rx) = std::sync::mpsc::channel();
+            rayon::spawn(move || {
+                ready.wait();
+                release.wait();
+                tx.send(()).expect("send saturator done");
+            });
+            saturators.push(rx);
+        }
+        pool_ready.wait();
+
+        let worker_handles: Vec<_> = target_dirs
+            .iter()
+            .cloned()
+            .map(|dir| {
+                let ctx_c = Arc::clone(&ctx);
+                let cancel_c = cancel.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..4 {
+                        let m1 = measure_path(&dir, &cancel_c).expect("measure_path under load");
+                        let m2 = measure_path_dedup_inodes(&dir, &cancel_c)
+                            .expect("measure_path_dedup_inodes under load");
+                        let m3 = measure_dir_if_safe_for_clean(&dir, &ctx_c, &cancel_c)
+                            .expect("measure_dir_if_safe_for_clean under load")
+                            .expect("safe dir under load");
+                        let g = expand_glob_path_with_cancel(&dir.join("**/blob.bin"), &cancel_c)
+                            .expect("recursive glob under load");
+                        assert_eq!(m1, (1536, 2));
+                        assert_eq!(m2, (1536, 2));
+                        assert_eq!(m3, (1536, 2));
+                        assert_eq!(g.len(), 1);
+                    }
+                })
+            })
+            .collect();
+
+        for h in worker_handles {
+            h.join().expect("worker thread join");
+        }
+        pool_release.wait();
+        for rx in saturators {
+            rx.recv().expect("global rayon saturator released");
+        }
     }
 }

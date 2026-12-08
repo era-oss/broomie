@@ -299,6 +299,7 @@ async fn mock_core_backend_executes_all_commands() {
                 min_size_bytes: 1024,
                 min_age_days: Some(30),
                 top: 10,
+                include_cloud_placeholders: false,
             },
         },
     )
@@ -620,6 +621,7 @@ async fn real_core_backend_isolated_end_to_end_flows() {
                 min_size_bytes: 1000,
                 min_age_days: None,
                 top: 5,
+                include_cloud_placeholders: false,
             },
         },
     )
@@ -839,6 +841,7 @@ async fn read_only_backend_and_extreme_since_hours_are_safe() {
                 mode: DeletionMode::DryRun,
                 allow_active: false,
                 credential: ElevationCredential::NativePrompt,
+                allow_permanent_for_elevated: false,
             },
             tx,
             CancellationToken::new(),
@@ -926,6 +929,7 @@ async fn read_only_backend_fails_closed_for_all_mutating_commands_with_zero_side
                 mode: DeletionMode::Permanent,
                 allow_active: true,
                 credential: ElevationCredential::NativePrompt,
+                allow_permanent_for_elevated: false,
             },
         ),
         (
@@ -1125,6 +1129,7 @@ async fn core_command_clean_items_elevated_skips_credential_in_json_and_mock_bac
         mode: DeletionMode::Permanent,
         allow_active: false,
         credential: ElevationCredential::Password(ElevationPassword::new(secret.to_string())),
+        allow_permanent_for_elevated: false,
     };
     let json = serde_json::to_string(&cmd_for_json).expect("serialize CleanItemsElevated");
     assert!(!json.contains(secret));
@@ -1134,6 +1139,28 @@ async fn core_command_clean_items_elevated_skips_credential_in_json_and_mock_bac
         deserialized,
         CoreCommand::CleanItemsElevated {
             credential: ElevationCredential::NativePrompt,
+            allow_permanent_for_elevated: false,
+            ..
+        }
+    ));
+
+    // Legacy wire JSON without `allow_permanent_for_elevated` also defaults fail-closed to false,
+    // while `allow_permanent_for_elevated: true` round-trips cleanly.
+    let consented_json = serde_json::to_string(&CoreCommand::CleanItemsElevated {
+        items: vec![elev_item.clone()],
+        mode: DeletionMode::Trash,
+        allow_active: false,
+        credential: ElevationCredential::NativePrompt,
+        allow_permanent_for_elevated: true,
+    })
+    .expect("serialize consented CleanItemsElevated");
+    assert!(consented_json.contains("\"allow_permanent_for_elevated\":true"));
+    let consented_de: CoreCommand =
+        serde_json::from_str(&consented_json).expect("deserialize consented CleanItemsElevated");
+    assert!(matches!(
+        consented_de,
+        CoreCommand::CleanItemsElevated {
+            allow_permanent_for_elevated: true,
             ..
         }
     ));
@@ -1149,6 +1176,7 @@ async fn core_command_clean_items_elevated_skips_credential_in_json_and_mock_bac
                 credential: ElevationCredential::Password(ElevationPassword::new(
                     "wrong".to_string(),
                 )),
+                allow_permanent_for_elevated: false,
             },
             tx_bad,
             CancellationToken::new(),
@@ -1159,7 +1187,29 @@ async fn core_command_clean_items_elevated_skips_credential_in_json_and_mock_bac
     let bad_ev = rx_bad.try_recv().expect("ElevationAuthFailed event");
     assert!(matches!(bad_ev, CoreEvent::ElevationAuthFailed(_)));
 
-    // Right password succeeds for mixed normal + elevated batch and never logs password
+    // Unconsented Trash mode refuses elevated item fail-closed while trashing normal item
+    let refused_evs = dispatch(
+        &mock,
+        CoreCommand::CleanItemsElevated {
+            items: vec![normal_item.clone(), elev_item.clone()],
+            mode: DeletionMode::Trash,
+            allow_active: false,
+            credential: ElevationCredential::Password(ElevationPassword::new(secret.to_string())),
+            allow_permanent_for_elevated: false,
+        },
+    )
+    .await;
+    let refused_sum = refused_evs
+        .iter()
+        .find_map(|e| match e {
+            CoreEvent::CleanCompleted(s) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("CleanCompleted");
+    assert_eq!(refused_sum.succeeded_count, 1);
+    assert_eq!(refused_sum.failed_count, 1);
+
+    // Explicit consent (`allow_permanent_for_elevated: true`) succeeds for mixed normal + elevated batch in Trash mode
     let ok_evs = dispatch(
         &mock,
         CoreCommand::CleanItemsElevated {
@@ -1167,6 +1217,7 @@ async fn core_command_clean_items_elevated_skips_credential_in_json_and_mock_bac
             mode: DeletionMode::Trash,
             allow_active: false,
             credential: ElevationCredential::Password(ElevationPassword::new(secret.to_string())),
+            allow_permanent_for_elevated: true,
         },
     )
     .await;
@@ -1199,6 +1250,7 @@ async fn core_command_clean_items_elevated_skips_credential_in_json_and_mock_bac
             mode: DeletionMode::Permanent,
             allow_active: false,
             credential: ElevationCredential::NativePrompt,
+            allow_permanent_for_elevated: false,
         },
     )
     .await;
@@ -1276,6 +1328,7 @@ async fn real_core_backend_clean_items_elevated_with_mock_runner() {
                 credential: ElevationCredential::Password(ElevationPassword::new(
                     "nope".to_string(),
                 )),
+                allow_permanent_for_elevated: false,
             },
             tx_bad,
             CancellationToken::new(),
@@ -1298,6 +1351,7 @@ async fn real_core_backend_clean_items_elevated_with_mock_runner() {
             credential: ElevationCredential::Password(ElevationPassword::new(
                 "hunter2".to_string(),
             )),
+            allow_permanent_for_elevated: false,
         },
     )
     .await;
@@ -1332,6 +1386,7 @@ async fn real_core_backend_clean_items_elevated_with_mock_runner() {
                 mode: DeletionMode::Permanent,
                 allow_active: false,
                 credential: ElevationCredential::Password(ElevationPassword::new(String::new())),
+                allow_permanent_for_elevated: false,
             },
             tx_empty,
             CancellationToken::new(),

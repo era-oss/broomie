@@ -231,7 +231,10 @@ async fn v100_mcp_initialize_returns_version_1_0_0() {
     );
     assert_eq!(resp["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
     assert_eq!(resp["result"]["serverInfo"]["name"], "broomie");
-    assert_eq!(resp["result"]["serverInfo"]["version"], "1.0.0");
+    assert_eq!(
+        resp["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
 }
 
 #[tokio::test]

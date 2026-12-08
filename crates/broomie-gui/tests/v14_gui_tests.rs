@@ -911,4 +911,350 @@ mod rune_ui_tests {
             Some(GuiConfirmAction::StitchCameraVideoAcr { options, .. }) if !options.dry_run
         ));
     }
+
+    #[test]
+    fn gui_standard_power_mode_toggle_bounce_palette_and_layout_audit() {
+        use broomie_gui::preview::audit_runtime_layout;
+        use broomie_gui::state::{
+            CommandPaletteAction, CommandPaletteDeepLink, GuiAction, GuiUiMode, SpaceLensViewMode,
+        };
+
+        let mut st = rich_v14_state(Language::En);
+        st.ui_mode = GuiUiMode::Standard;
+        st.section = GuiSection::Cleaner;
+        let mut rt = new_headless_runtime(st, (1280.0, 820.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        assert!(rt.find("header-power-mode-badge").is_none());
+        assert!(rt.find("wipe-free-card").is_none());
+        let audit_std = audit_runtime_layout(&rt, (1280.0, 820.0));
+        assert_eq!(audit_std.toolbar_count, 1);
+        assert_eq!(audit_std.empty_toolbars, 0);
+        assert!(audit_std.overflow_elements.is_empty());
+
+        // Toggle Standard -> Power cleanly unlocks Power badge & Power Workbench sub-controls
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(s, tx, GuiAction::ToggleUiMode);
+        });
+        rt.frame(0.0);
+        rt.settle_all();
+        assert_eq!(rt.state.ui_mode, GuiUiMode::Power);
+        assert!(rt.find("header-power-mode-badge").is_some());
+        let audit_pwr = audit_runtime_layout(&rt, (1280.0, 820.0));
+        assert_eq!(audit_pwr.toolbar_count, 1);
+        assert!(audit_pwr.overflow_elements.is_empty());
+
+        // Bouncing Power -> Standard resets Power-only active subtabs & Shred deletion mode
+        rt.update(|s, tx| {
+            s.deletion_mode = broomie_core::DeletionMode::Shred;
+            s.section = GuiSection::Recovery;
+            s.recovery.sub_tab = RecoverySubTab::DeepScan;
+            s.disk_view_mode = SpaceLensViewMode::FlatFiles;
+            s.settings_tab = SettingsTab::SystemHelper;
+            GuiHost::dispatch_action(s, tx, GuiAction::ToggleUiMode);
+        });
+        assert_eq!(rt.state.ui_mode, GuiUiMode::Standard);
+        assert_eq!(rt.state.deletion_mode, broomie_core::DeletionMode::Trash);
+        assert_eq!(rt.state.recovery.sub_tab, RecoverySubTab::TrashUndo);
+        assert_eq!(rt.state.disk_view_mode, SpaceLensViewMode::Treemap);
+        assert_eq!(rt.state.settings_tab, SettingsTab::Appearance);
+
+        // Command Palette deep link to a Power feature auto-promotes Standard -> Power
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(
+                s,
+                tx,
+                GuiAction::ExecutePaletteAction(CommandPaletteAction::NavigateSubView(
+                    CommandPaletteDeepLink::Secrets,
+                )),
+            );
+        });
+        assert_eq!(rt.state.ui_mode, GuiUiMode::Power);
+        assert_eq!(rt.state.section, GuiSection::Cleaner);
+    }
+
+    #[test]
+    fn gui_large_old_single_model_ux_cloud_filtering_sorting_and_layout() {
+        use broomie_core::analyzer::LargeFileEntry;
+        use broomie_gui::preview::audit_runtime_layout;
+        use broomie_gui::state::{
+            DiskSubView, GuiAction, GuiUiMode, LargeFileCategory, LargeFileSortBy,
+        };
+
+        let backend = MockCoreBackend::new();
+        let mut st = GuiState::new(backend.profile(), backend.config());
+        st.ui_mode = GuiUiMode::Standard;
+        st.section = GuiSection::Disk;
+        st.disk_subview = broomie_gui::state::DiskSubView::LargeOld;
+
+        let now = Utc::now();
+        let entries = vec![
+            LargeFileEntry {
+                path: PathBuf::from("/Users/alice/Downloads/ubuntu-24.04.iso"),
+                size_bytes: 2_500_000_000,
+                allocated_bytes: 2_500_000_000,
+                is_cloud_placeholder: false,
+                cloud_provider: None,
+                age_days: 400,
+                modified_at: now - chrono::Duration::days(400),
+            },
+            LargeFileEntry {
+                path: PathBuf::from("/Users/alice/Movies/demo.mkv"),
+                size_bytes: 900_000_000,
+                allocated_bytes: 900_000_000,
+                is_cloud_placeholder: false,
+                cloud_provider: None,
+                age_days: 60,
+                modified_at: now - chrono::Duration::days(60),
+            },
+            LargeFileEntry {
+                path: PathBuf::from("/Users/alice/OneDrive/cloud-backup.zip"),
+                size_bytes: 3_200_000_000,
+                allocated_bytes: 0,
+                is_cloud_placeholder: true,
+                cloud_provider: Some("OneDrive".to_string()),
+                age_days: 500,
+                modified_at: now - chrono::Duration::days(500),
+            },
+            LargeFileEntry {
+                path: PathBuf::from("/System/Library/CoreServices/protected.bin"),
+                size_bytes: 400_000_000,
+                allocated_bytes: 400_000_000,
+                is_cloud_placeholder: false,
+                cloud_provider: None,
+                age_days: 700,
+                modified_at: now - chrono::Duration::days(700),
+            },
+        ];
+        st.apply_event(CoreEvent::LargeOldReady(entries));
+        st.collector_basket
+            .add(PathBuf::from("/tmp/other"), 1024, false);
+
+        assert!(!st.large_include_cloud_placeholders);
+        assert_eq!(st.large_files_hidden_cloud_count(), 1);
+        assert_eq!(st.filtered_large_files_with_bucket_len(), 3);
+
+        let mut rt = new_headless_runtime(st, (1280.0, 820.0));
+        rt.frame(0.0);
+        rt.settle_all();
+
+        // Zero Collector Basket controls in LargeOld
+        assert!(rt.find("disk-large-stage-0").is_none());
+        assert!(rt.find("disk-collector-basket-card").is_none());
+        assert!(rt.find("disk-large-action-dock").is_some());
+        assert!(rt.find("disk-clean-large-btn").is_some());
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Stage in Basket"))
+        );
+
+        let audit = audit_runtime_layout(&rt, (1280.0, 820.0));
+        assert_eq!(audit.toolbar_count, 1);
+        assert!(
+            audit.overflow_elements.is_empty(),
+            "{:?}",
+            audit.overflow_elements
+        );
+
+        // Select >1 yr skips cloud placeholder & protected /System/ file -> only ubuntu ISO (2.5 GB)
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(s, tx, GuiAction::SelectOldLargeFiles { min_age_days: 365 });
+        });
+        let stats = rt.state.large_selection_stats();
+        assert_eq!(stats.selected_count, 1);
+        assert_eq!(stats.selected_local_bytes, 2_500_000_000);
+        assert_eq!(stats.cloud_selected_count, 0);
+
+        // Show cloud placeholders, check local_bytes == 0, Quick Look disabled toast guard
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(s, tx, GuiAction::ToggleLargeIncludeCloudPlaceholders);
+            GuiHost::dispatch_action(
+                s,
+                tx,
+                GuiAction::PreviewLargeFile(PathBuf::from(
+                    "/Users/alice/OneDrive/cloud-backup.zip",
+                )),
+            );
+        });
+        assert_eq!(rt.state.filtered_large_files_with_bucket_len(), 4);
+        assert!(!rt.state.toasts.is_empty());
+
+        // Category + Search + Sort filter cleanly
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(
+                s,
+                tx,
+                GuiAction::SetLargeCategoryFilter(Some(LargeFileCategory::Videos)),
+            );
+        });
+        assert_eq!(rt.state.filtered_large_files_with_bucket_len(), 1);
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(s, tx, GuiAction::SetLargeCategoryFilter(None));
+            GuiHost::dispatch_action(s, tx, GuiAction::SetLargeSortBy(LargeFileSortBy::Name));
+            s.widgets.inspector_pane.set_open(true);
+            GuiHost::dispatch_action(
+                s,
+                tx,
+                GuiAction::SelectLargeInspectPath(Some(PathBuf::from(
+                    "/Users/alice/Movies/demo.mkv",
+                ))),
+            );
+        });
+        rt.frame(0.0);
+        assert!(rt.find("inspector-large-file-details").is_some());
+        let _ = DiskSubView::LargeOld;
+    }
+
+    #[test]
+    fn gui_auto_update_persistent_banner_macos_signing_and_stale_tcc_ui() {
+        use broomie_core::{
+            MacosSignatureInfo, MacosSigningKind, UpdateApplyResult, UpdateMethod,
+            UpdateSigningOutcome,
+        };
+        use broomie_gui::preview::audit_runtime_layout;
+        use broomie_gui::state::{
+            PermissionEntry, PermissionId, PermissionRequirement, PermissionStatus,
+        };
+
+        let backend = MockCoreBackend::new();
+        let mut st = GuiState::new(backend.profile(), backend.config());
+        st.profile.os = broomie_core::platform::OsKind::MacOs {
+            version: "15.2".to_string(),
+        };
+        st.update_banner_dismissed = true;
+        st.last_update_apply = Some(UpdateApplyResult {
+            previous_version: "1.0.0".to_string(),
+            new_version: "1.0.1".to_string(),
+            binary_path: PathBuf::from("/Applications/Broomie.app"),
+            sha256_verified: String::new(),
+            backup_path: None,
+            method: UpdateMethod::MacAppBundle,
+            restart_required: true,
+            relaunch_path: Some(PathBuf::from("/Applications/Broomie.app")),
+            macos_signing_outcome: Some(UpdateSigningOutcome::StabilizedFromAdHoc),
+            tcc_regrant_hint: Some("Re-grant Full Disk Access once after restart.".to_string()),
+            ..Default::default()
+        });
+        st.section = GuiSection::Cleaner;
+
+        let mut rt = new_headless_runtime(st, (1280.0, 900.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        assert!(rt.find("update-ready-banner").is_some());
+        assert!(rt.find("update-ready-restart-btn").is_some());
+
+        // Verify bottom progress bar replaces redundant update-applying-strip outside Settings -> UpdatesAbout
+        rt.update(|s, _tx| {
+            s.last_update_apply = None;
+            s.update_applying = true;
+        });
+        rt.frame(0.0);
+        assert!(rt.find("bottom-progress-bar").is_some());
+        assert!(rt.find("update-applying-strip").is_none());
+
+        // Verify Permissions tab renders signing card & stale TCC hint on ad-hoc macOS FDA failure
+        rt.update(|s, _tx| {
+            s.update_applying = false;
+            s.section = GuiSection::Settings;
+            s.settings_tab = SettingsTab::Permissions;
+            s.permissions_snapshot.entries = vec![PermissionEntry {
+                id: PermissionId::FullDiskAccess,
+                requirement: PermissionRequirement::Required,
+                status: PermissionStatus::ActionRequired,
+                detail: "Denied".to_string(),
+                settings_url: Some(
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+                ),
+                can_grant: true,
+            }];
+            s.permissions_snapshot.macos_signing = Some(MacosSignatureInfo {
+                kind: MacosSigningKind::AdHoc {
+                    cdhash: Some("deadbeef".to_string()),
+                },
+                identifier: Some("dev.broomie.app".to_string()),
+                designated_requirement: None,
+                preserves_tcc_across_updates: false,
+            });
+            s.permissions_snapshot.stale_tcc_likely = true;
+        });
+        rt.frame(0.0);
+        rt.settle_all();
+        assert!(rt.find("settings-permissions-stale-tcc-hint").is_some());
+        assert!(rt.find("settings-permissions-signing-card").is_some());
+        assert!(
+            rt.find("settings-permissions-stabilize-signing-btn")
+                .is_some()
+        );
+        let audit = audit_runtime_layout(&rt, (1280.0, 900.0));
+        assert!(
+            audit.overflow_elements.is_empty(),
+            "{:?}",
+            audit.overflow_elements
+        );
+    }
+
+    #[test]
+    fn gui_error_logs_burst_collapse_and_enriched_detail_modal() {
+        use broomie_core::{
+            DiagnosticCategory, DiagnosticEntry, DiagnosticLevel, DiagnosticOrigin,
+        };
+        use broomie_gui::preview::audit_runtime_layout;
+
+        let backend = MockCoreBackend::new();
+        let mut st = GuiState::new(backend.profile(), backend.config());
+        st.section = GuiSection::Logs;
+        let now = Utc::now();
+        for n in 0..2 {
+            st.push_diagnostic(
+                DiagnosticEntry {
+                    id: 0,
+                    timestamp: now + chrono::Duration::seconds(n),
+                    level: DiagnosticLevel::Error,
+                    source: "broomie_gui::core".to_string(),
+                    message: "IPC socket timeout".to_string(),
+                    detail: Some(
+                        "path=/Users/alice/secret\nAuthorization: Bearer topsecret".to_string(),
+                    ),
+                    origin: DiagnosticOrigin::Live,
+                    category: DiagnosticCategory::Ipc,
+                    error_code: Some("IPC_TIMEOUT".to_string()),
+                    os_errno: Some(60),
+                    callsite: Some("crates/broomie-gui/src/app/tasks.rs:42".to_string()),
+                    thread_name: Some("tokio-runtime".to_string()),
+                    session_id: Some("gui-test-1".to_string()),
+                    app_version: Some("1.0.0".to_string()),
+                    occurrence_count: 1,
+                    ..Default::default()
+                },
+                false,
+            );
+        }
+        assert_eq!(st.diagnostic_logs.len(), 1);
+        assert_eq!(st.diagnostic_logs[0].occurrence_count, 2);
+        assert!(st.diagnostic_logs[0].first_seen_at.is_some());
+        st.log_detail_modal_open = true;
+
+        let mut rt = new_headless_runtime(st, (1280.0, 900.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        assert!(rt.find("log-copy-all-btn").is_some());
+        assert!(rt.find("log-save-report-btn").is_some());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("×2"))
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("IPC_TIMEOUT"))
+        );
+        let audit = audit_runtime_layout(&rt, (1280.0, 900.0));
+        assert!(
+            audit.overflow_elements.is_empty(),
+            "{:?}",
+            audit.overflow_elements
+        );
+    }
 }

@@ -208,6 +208,7 @@ pub struct HiddenSpaceReconciliation {
     pub permission_denied_estimated_bytes: u64,
     /// Signed delta between apparent and allocated bytes (`apparent - allocated`) driven by
     /// sparse files, APFS clones, hardlinks, and cloud placeholders.
+    #[serde(with = "crate::serde_i128_compat")]
     pub sparse_clone_hardlink_delta_bytes: i128,
     /// Apparent size of cloud-only placeholders occupying 0 local physical bytes.
     pub cloud_placeholder_apparent_bytes: u64,

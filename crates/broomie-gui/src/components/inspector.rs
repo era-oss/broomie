@@ -1416,6 +1416,18 @@ pub fn unified_empty_state(
     apply_card_surface(panel, theme, k.radius.lg)
 }
 
+/// Renders the shared Deletion Mode selector bar (`Dry-Run`, `Trash`, `Permanent`, plus `Shred`
+/// when `show_shred` is enabled) for general cleanup tabs.
+pub fn deletion_mode_bar_for_mode<S: 'static>(
+    theme: &BroomieTheme,
+    lang: Language,
+    current: DeletionMode,
+    show_shred: bool,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    render_deletion_mode_bar(theme, lang, current, true, show_shred, dispatch)
+}
+
 /// Renders the shared 4-way Deletion Mode selector bar (`Dry-Run`, `Trash`, `Permanent`, `Shred`)
 /// for general cleanup tabs, highlighting destructive modes and showing the safety auto-reset note.
 pub fn deletion_mode_bar<S: 'static>(
@@ -1424,7 +1436,18 @@ pub fn deletion_mode_bar<S: 'static>(
     current: DeletionMode,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
-    render_deletion_mode_bar(theme, lang, current, true, dispatch)
+    render_deletion_mode_bar(theme, lang, current, true, true, dispatch)
+}
+
+/// Renders the Developer Cleanup Deletion Mode selector bar with optional `Shred` disclosure.
+pub fn dev_deletion_mode_bar_for_mode<S: 'static>(
+    theme: &BroomieTheme,
+    lang: Language,
+    current: DeletionMode,
+    show_shred: bool,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    render_deletion_mode_bar(theme, lang, current, false, show_shred, dispatch)
 }
 
 /// Renders the Developer Cleanup Deletion Mode selector bar where `Permanent` is the calm
@@ -1435,7 +1458,84 @@ pub fn dev_deletion_mode_bar<S: 'static>(
     current: DeletionMode,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
-    render_deletion_mode_bar(theme, lang, current, false, dispatch)
+    render_deletion_mode_bar(theme, lang, current, false, true, dispatch)
+}
+
+/// Compact shrink-wrapped deletion-mode pill strip suitable for embedding inside [`StickyActionDock`].
+pub fn deletion_mode_pills_compact<S: 'static>(
+    theme: &BroomieTheme,
+    lang: Language,
+    current: DeletionMode,
+    show_shred: bool,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    deletion_mode_pills_compact_keyed(
+        theme,
+        lang,
+        "deletion-mode-bar",
+        current,
+        true,
+        show_shred,
+        dispatch,
+    )
+}
+
+/// Compact shrink-wrapped deletion-mode pill strip suitable for embedding inside [`StickyActionDock`],
+/// with an explicit element key and configurable `auto_reset_to_trash` styling for `Permanent`.
+pub fn deletion_mode_pills_compact_keyed<S: 'static>(
+    theme: &BroomieTheme,
+    lang: Language,
+    key: &str,
+    current: DeletionMode,
+    auto_reset_to_trash: bool,
+    show_shred: bool,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let mut modes = vec![
+        (DeletionMode::DryRun, tr(lang, "delete_mode.dry_run")),
+        (DeletionMode::Trash, tr(lang, "delete_mode.trash")),
+        (DeletionMode::Permanent, tr(lang, "delete_mode.permanent")),
+    ];
+    if show_shred {
+        modes.push((DeletionMode::Shred, tr(lang, "delete_mode.shred")));
+    }
+
+    let mut pills = row()
+        .key(key.to_string())
+        .shrink()
+        .min_w(0.0)
+        .gap(3.0)
+        .padding(2.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_weak)
+        .flex_wrap();
+
+    for (mode, label) in modes {
+        let active = mode == current;
+        let variant = if active {
+            if mode == DeletionMode::Shred
+                || (auto_reset_to_trash && mode == DeletionMode::Permanent)
+            {
+                ButtonVariant::Danger
+            } else {
+                ButtonVariant::Submit
+            }
+        } else {
+            ButtonVariant::Ghost
+        };
+        pills = pills.child(
+            Button::new(label)
+                .variant(variant)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetDeletionMode(mode));
+                })
+                .build(k),
+        );
+    }
+    pills
 }
 
 fn render_deletion_mode_bar<S: 'static>(
@@ -1443,15 +1543,18 @@ fn render_deletion_mode_bar<S: 'static>(
     lang: Language,
     current: DeletionMode,
     auto_reset_to_trash: bool,
+    show_shred: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let modes = [
+    let mut modes = vec![
         (DeletionMode::DryRun, tr(lang, "delete_mode.dry_run")),
         (DeletionMode::Trash, tr(lang, "delete_mode.trash")),
         (DeletionMode::Permanent, tr(lang, "delete_mode.permanent")),
-        (DeletionMode::Shred, tr(lang, "delete_mode.shred")),
     ];
+    if show_shred {
+        modes.push((DeletionMode::Shred, tr(lang, "delete_mode.shred")));
+    }
 
     let mut pills = row()
         .shrink()
@@ -1688,6 +1791,109 @@ mod tests {
         }
     }
 
+    fn assert_segment_track_highlight(
+        els: &[rune::ElementInfo],
+        track_key: &str,
+        item_count: usize,
+        expected_active_idx: usize,
+        theme: &BroomieTheme,
+    ) {
+        let track = find_element(els, track_key);
+        let active_key = format!("{track_key}-tab-{expected_active_idx}");
+        let active = find_element(els, &active_key);
+        let active_label = find_element(els, &format!("{active_key}-label"));
+
+        assert_eq!(active.role, "radio");
+        assert!(
+            active.fill.a >= 0.99,
+            "[{track_key}] active segment should have opaque highlight fill, got {:?}",
+            active.fill
+        );
+        assert_ne!(
+            active.fill, track.fill,
+            "[{track_key}] active segment fill must differ from track background ({:?})",
+            track.fill
+        );
+        let Some(active_ink) = active_label.text_color else {
+            panic!("[{track_key}] active segment label missing text_color");
+        };
+        let active_contrast = contrast_ratio(active.fill, active_ink);
+        assert!(
+            active_contrast >= 4.5,
+            "[{track_key}] active segment text contrast must be >= 4.5:1, got {active_contrast:.2}"
+        );
+
+        for idx in 0..item_count {
+            if idx == expected_active_idx {
+                continue;
+            }
+            let inact_key = format!("{track_key}-tab-{idx}");
+            let inactive = find_element(els, &inact_key);
+            let inact_label = find_element(els, &format!("{inact_key}-label"));
+            assert_eq!(inactive.role, "radio");
+            assert_ne!(
+                inactive.fill, active.fill,
+                "[{track_key}] inactive segment {idx} fill must differ from active fill"
+            );
+            assert!(
+                inactive.fill.a <= 0.001,
+                "[{track_key}] inactive segment {idx} should keep transparent resting fill, got {:?}",
+                inactive.fill
+            );
+            assert_eq!(
+                inact_label.text_color,
+                Some(theme.kit.c.text_muted),
+                "[{track_key}] inactive segment {idx} should use muted text ink"
+            );
+        }
+    }
+
+    fn assert_popover_chip_grid_highlight(
+        els: &[rune::ElementInfo],
+        grid_key: &str,
+        item_count: usize,
+        expected_active_idx: usize,
+        theme: &BroomieTheme,
+    ) {
+        let active_key = format!("{grid_key}-tab-{expected_active_idx}");
+        let active = find_element(els, &active_key);
+        let active_label = find_element(els, &format!("{active_key}-label"));
+
+        assert_eq!(active.role, "radio");
+        assert!(
+            active.fill.a >= 0.15,
+            "[{grid_key}] active chip should have visible highlight fill, got {:?}",
+            active.fill
+        );
+        let Some(ref active_style) = active_label.text_style else {
+            panic!("[{grid_key}] active chip label missing text_style");
+        };
+        assert!(
+            active_style.weight >= 500.0,
+            "[{grid_key}] active chip label should be medium/semibold, got {}",
+            active_style.weight
+        );
+
+        for idx in 0..item_count {
+            if idx == expected_active_idx {
+                continue;
+            }
+            let inact_key = format!("{grid_key}-tab-{idx}");
+            let inactive = find_element(els, &inact_key);
+            let inact_label = find_element(els, &format!("{inact_key}-label"));
+            assert_eq!(inactive.role, "radio");
+            assert_ne!(
+                inactive.fill, active.fill,
+                "[{grid_key}] inactive chip {idx} fill must differ from active fill"
+            );
+            assert_eq!(
+                inact_label.text_color,
+                Some(theme.kit.c.text_muted),
+                "[{grid_key}] inactive chip {idx} should use muted text ink"
+            );
+        }
+    }
+
     fn click_key<S: 'static>(rt: &mut Runtime<S>, key: &str) {
         let Some((x, y)) = rt.find(key) else {
             panic!("expected clickable element with key '{key}'");
@@ -1802,7 +2008,8 @@ mod tests {
     fn clicking_tabs_updates_active_highlight_across_sections() {
         // 1. Settings tabs in both Dark and Light modes
         for system_dark in [true, false] {
-            let state = build_standalone_preview_state("settings");
+            let mut state = build_standalone_preview_state("settings");
+            state.ui_mode = crate::state::GuiUiMode::Power;
             let theme = BroomieTheme::resolve(state.config.theme, system_dark);
             let mut rt = Runtime::new(state, view_gui, (1280.0, 820.0), Env::new(system_dark, 1.0));
             rt.frame(0.0);
@@ -1837,50 +2044,42 @@ mod tests {
 
         // 2. Cleaner hub + category + risk tabs
         {
-            let state = build_standalone_preview_state("cleaner");
+            let mut state = build_standalone_preview_state("cleaner");
+            state.ui_mode = crate::state::GuiUiMode::Power;
             let theme = BroomieTheme::resolve(state.config.theme, true);
             let mut rt = Runtime::new(state, view_gui, (1280.0, 820.0), Env::new(true, 1.0));
             rt.frame(0.0);
             rt.frame(0.05);
 
             assert_tab_bar_highlight(&rt.elements(), "hub-section-tabs", 2, 0, &theme);
-            assert_tab_bar_highlight(
-                &rt.elements(),
-                "cleaner-cat-tabs",
-                CleanerCategoryFilter::ALL.len(),
-                0,
-                &theme,
-            );
-            assert_tab_bar_highlight(
-                &rt.elements(),
-                "cleaner-risk-tabs",
-                RiskFilter::ALL.len(),
-                0,
-                &theme,
-            );
+            assert_segment_track_highlight(&rt.elements(), "cleaner-cat-tabs", 5, 0, &theme);
 
             click_key(&mut rt, "cleaner-cat-tabs-tab-2");
             assert_eq!(
                 rt.state.cleaner_category_filter,
                 CleanerCategoryFilter::ALL[2]
             );
-            assert_tab_bar_highlight(
+            assert_segment_track_highlight(&rt.elements(), "cleaner-cat-tabs", 5, 2, &theme);
+
+            // Risk chips live inside the Filter popover; open it, assert active highlight, and click Risk[1]
+            click_key(&mut rt, "cleaner-filter-trigger");
+            assert_popover_chip_grid_highlight(
                 &rt.elements(),
-                "cleaner-cat-tabs",
-                CleanerCategoryFilter::ALL.len(),
-                2,
+                "cleaner-risk-tabs",
+                RiskFilter::ALL.len(),
+                0,
                 &theme,
             );
-
             click_key(&mut rt, "cleaner-risk-tabs-tab-1");
             assert_eq!(rt.state.cleaner_risk_filter, RiskFilter::ALL[1]);
-            assert_tab_bar_highlight(
+            assert_popover_chip_grid_highlight(
                 &rt.elements(),
                 "cleaner-risk-tabs",
                 RiskFilter::ALL.len(),
                 1,
                 &theme,
             );
+            click_key(&mut rt, "cleaner-filter-trigger");
 
             click_key(&mut rt, "hub-section-tabs-tab-1");
             assert_eq!(rt.state.section, GuiSection::DevCaches);
@@ -1905,7 +2104,8 @@ mod tests {
 
         // 3. Monitor & Agents + Junk Radar tabs
         {
-            let state = build_standalone_preview_state("monitor");
+            let mut state = build_standalone_preview_state("monitor");
+            state.ui_mode = crate::state::GuiUiMode::Power;
             let theme = BroomieTheme::resolve(state.config.theme, true);
             let mut rt = Runtime::new(state, view_gui, (1280.0, 820.0), Env::new(true, 1.0));
             rt.frame(0.0);
@@ -1945,7 +2145,8 @@ mod tests {
 
         // 4. Apps & Startup and Optimize live under the unified System hub (`hub-section-tabs`)
         {
-            let state = build_standalone_preview_state("apps");
+            let mut state = build_standalone_preview_state("apps");
+            state.ui_mode = crate::state::GuiUiMode::Power;
             let theme = BroomieTheme::resolve(state.config.theme, true);
             let mut rt = Runtime::new(state, view_gui, (1280.0, 820.0), Env::new(true, 1.0));
             rt.frame(0.0);
@@ -1985,7 +2186,8 @@ mod tests {
 
         // 5. Separate Storage & Recovery sidebar hubs (no redundant hub-section-tabs)
         {
-            let state = build_standalone_preview_state("disk");
+            let mut state = build_standalone_preview_state("disk");
+            state.ui_mode = crate::state::GuiUiMode::Power;
             let theme = BroomieTheme::resolve(state.config.theme, true);
             let mut rt = Runtime::new(state, view_gui, (1280.0, 820.0), Env::new(true, 1.0));
             rt.frame(0.0);

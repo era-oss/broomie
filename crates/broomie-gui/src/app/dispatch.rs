@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use broomie_core::analyzer::{DedupeAction, LargeOldFilter, UpgradePlan};
+use broomie_core::analyzer::{BasketItem, DedupeAction, LargeOldFilter, UpgradePlan};
 use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
 use broomie_core::monitor::{EcmpProbeConfig, ForensicsRemediationAction, ReapAction};
 use broomie_core::platform::{ElevationCredential, ElevationPassword, OsKind, PrivilegeLevel};
@@ -10,11 +10,13 @@ use broomie_core::recovery::{
     SecretRecoveryKey, UnlockCredential,
 };
 use broomie_core::{
-    BackendMode, CoreBackend, CoreCommand, DEFAULT_UPDATE_REPO, DaemonEndpoint, DeletionMode,
-    ElevationPreference, Language, OptimizationAction, ProposalVerifyStatus, ScanProfile,
-    ThemeKind, UpdateMethod, UpdatePackage, UpdateProgress, UpdateStage, clear_persisted_logs,
-    format_bug_report, load_logs_cleared_after, prepare_daemon_for_self_update,
-    read_recent_log_file_after, resolve_daemon_endpoint, verify_cleanup_plan,
+    BackendMode, BreadcrumbKind, CoreBackend, CoreCommand, DEFAULT_UPDATE_REPO, DaemonEndpoint,
+    DeletionMode, DiagnosticEntry, ElevationPreference, Language, OptimizationAction,
+    ProposalVerifyStatus, ScanProfile, ThemeKind, UpdateMethod, UpdatePackage, UpdateProgress,
+    UpdateStage, clear_persisted_logs, diagnostic_reports_dir, format_bug_report_with_env,
+    format_bundle_report, load_logs_cleared_after, prepare_daemon_for_self_update,
+    read_recent_log_file_after, record_breadcrumb, redact_diagnostic_text, resolve_daemon_endpoint,
+    save_diagnostic_report_to_dir, verify_cleanup_plan,
 };
 use broomie_i18n::{next_language, tr, tr_fmt};
 use rune::{FileDialogOptions, Tx};
@@ -22,7 +24,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::tasks::{
-    TaskSlot, build_disk_meta_commands, build_section_commands, drain_batched_events,
+    SpawnOutcome, TaskSlot, build_disk_meta_commands, build_section_commands, drain_batched_events,
     on_slot_cancelled,
 };
 use super::tray_poll::{
@@ -38,7 +40,7 @@ use crate::state::{
     MonitorChartKind, OptimizeSubView, PermissionId, PermissionStatus, RadarSubView,
     RecoveryInspectorTarget, RecoverySubTab, SystemPermissionProbe, SystemPermissionsSnapshot,
     build_acr_stitch_confirm_modal, build_apply_signed_proposal_confirm_modal,
-    build_apply_update_confirm_modal_with_background, build_batch_uninstall_confirm_modal,
+    build_apply_update_confirm_modal_with_asset, build_batch_uninstall_confirm_modal,
     build_clean_items_confirm_modal, build_compact_wsl_vhdx_confirm_modal,
     build_ddrescue_fill_mode_confirm_modal, build_dedupe_worktree_reflinks_confirm_modal,
     build_emergency_evacuation_confirm_modal, build_empty_trash_confirm_modal,
@@ -52,10 +54,12 @@ use crate::state::{
     build_uninstall_helper_confirm_modal, build_winapp2_import_confirm_modal,
     build_wipe_free_space_confirm_modal, format_bytes, format_deletion_mode_localized,
     grant_all_missing_permissions_with, grant_single_permission_with,
-    inspect_system_permissions_with_lang, match_installed_app_for_bundle,
-    next_autostart_toggle_target,
+    inspect_system_permissions_with_lang, is_likely_protected_large_path,
+    match_installed_app_for_bundle, next_autostart_toggle_target,
 };
 use crate::theme::theme_color_scheme;
+
+const LARGE_OLD_DEFAULT_TOP: usize = 500;
 
 fn confirm_modal_for_clean(
     gui: &GuiState,
@@ -63,7 +67,13 @@ fn confirm_modal_for_clean(
     mode: DeletionMode,
     action: GuiConfirmAction,
 ) -> GuiConfirmModal {
-    build_clean_items_confirm_modal(gui.active_lang(), items, mode, action)
+    build_clean_items_confirm_modal(
+        gui.active_lang(),
+        items,
+        mode,
+        action,
+        gui.profile.privilege,
+    )
 }
 
 fn build_clean_git_worktrees_modal(
@@ -724,10 +734,159 @@ fn effective_disk_root(gui: &GuiState, home_dir: &Path) -> PathBuf {
     }
 }
 
+fn auto_promote_to_power_for_target(gui: &mut GuiState, target_label: &str) {
+    if gui.ui_mode == crate::state::GuiUiMode::Power {
+        return;
+    }
+    let lang = gui.active_lang();
+    gui.ui_mode = crate::state::GuiUiMode::Power;
+    gui.config.ui_mode = broomie_core::UiMode::Power;
+    gui.settings_draft.ui_mode = broomie_core::UiMode::Power;
+    let title = tr(lang, "ui_mode.toast_power_title");
+    let detail = tr_fmt(
+        lang,
+        "ui_mode.toast_auto_promoted_detail",
+        &[("target", target_label)],
+    );
+    gui.replace_toast_by_source(
+        GuiToastLevel::Info,
+        tr(lang, "ui_mode.label"),
+        title,
+        Some(detail.clone()),
+    );
+    gui.status_message = detail;
+}
+
+fn reconcile_standard_mode_invariants(gui: &mut GuiState) -> Option<&'static str> {
+    let lang = gui.active_lang();
+    let mut bounced_from: Option<&'static str> = None;
+
+    if gui.dev_caches_subview.is_power_only() {
+        if gui.section == GuiSection::DevCaches {
+            bounced_from = Some(tr(lang, gui.dev_caches_subview.i18n_key()));
+        }
+        gui.dev_caches_subview = DevCachesSubView::DevCaches;
+    }
+    if gui.disk_view_mode.is_power_only() {
+        if gui.section == GuiSection::Disk && gui.disk_subview == DiskSubView::SpaceLens {
+            bounced_from = Some(tr(lang, gui.disk_view_mode.i18n_key()));
+        }
+        gui.disk_view_mode = crate::state::SpaceLensViewMode::Treemap;
+    }
+    gui.disk_size_basis = broomie_core::analyzer::DiskSizeBasis::Allocated;
+    gui.disk_include_readonly_mounts = false;
+
+    if gui.recovery.sub_tab.is_power_only() {
+        if gui.section == GuiSection::Recovery {
+            bounced_from = Some(tr(lang, gui.recovery.sub_tab.i18n_key()));
+        }
+        gui.recovery.sub_tab = RecoverySubTab::TrashUndo;
+    }
+    gui.recovery.evacuation_wizard_open = false;
+    if matches!(
+        gui.selected_recovery_inspector_target,
+        Some(
+            RecoveryInspectorTarget::QuarantineEntry(_)
+                | RecoveryInspectorTarget::DeepScanCandidate(_)
+        )
+    ) {
+        gui.selected_recovery_inspector_target = None;
+    }
+
+    if gui.monitor_subview.is_power_only() {
+        if gui.section == GuiSection::Monitor {
+            bounced_from = Some(tr(lang, gui.monitor_subview.i18n_key()));
+        }
+        gui.monitor_subview = crate::state::MonitorSubView::Overview;
+    }
+    gui.triggers_modal_open = false;
+
+    if gui.agents_subview.is_power_only() {
+        if gui.section == GuiSection::Agents {
+            bounced_from = Some(tr(lang, gui.agents_subview.i18n_key()));
+        }
+        gui.agents_subview = AgentsSubView::LiveTree;
+    }
+    if gui.radar_subview.is_power_only() {
+        if gui.section == GuiSection::JunkRadar {
+            bounced_from = Some(tr(lang, gui.radar_subview.i18n_key()));
+        }
+        gui.radar_subview = RadarSubView::WritersGrowth;
+    }
+    if gui.apps_subview.is_power_only() {
+        if gui.section == GuiSection::AppsStartup {
+            bounced_from = Some(tr(lang, gui.apps_subview.i18n_key()));
+        }
+        gui.apps_subview = AppsSubView::Uninstaller;
+    }
+    if gui.settings_tab.is_power_only() {
+        if gui.section == GuiSection::Settings {
+            bounced_from = Some(tr(lang, gui.settings_tab.i18n_key()));
+        }
+        gui.settings_tab = crate::state::SettingsTab::Appearance;
+    }
+
+    if gui.deletion_mode == DeletionMode::Shred {
+        gui.deletion_mode = DeletionMode::Trash;
+    }
+    if gui.dev_deletion_mode == DeletionMode::Shred {
+        gui.dev_deletion_mode = DeletionMode::Permanent;
+    }
+    if gui.git_worktree_deletion_mode == DeletionMode::Shred {
+        gui.git_worktree_deletion_mode = DeletionMode::Trash;
+    }
+    if gui.cleaner_admin_only {
+        gui.cleaner_admin_only = false;
+        gui.rebuild_cleaner_cache();
+    }
+    gui.winapp2_panel_open = false;
+
+    bounced_from
+}
+
+fn apply_ui_mode_change(gui: &mut GuiState, next: crate::state::GuiUiMode) -> bool {
+    if gui.ui_mode == next {
+        return false;
+    }
+    let lang = gui.active_lang();
+    gui.ui_mode = next;
+    gui.config.ui_mode = next.into();
+    gui.settings_draft.ui_mode = next.into();
+
+    let (title, detail) = match next {
+        crate::state::GuiUiMode::Power => (
+            tr(lang, "ui_mode.toast_power_title").to_string(),
+            tr(lang, "ui_mode.toast_power_detail").to_string(),
+        ),
+        crate::state::GuiUiMode::Standard => {
+            let bounced_from = reconcile_standard_mode_invariants(gui);
+            let detail = match bounced_from {
+                Some(from) => tr_fmt(
+                    lang,
+                    "ui_mode.toast_standard_bounced_detail",
+                    &[("from", from)],
+                ),
+                None => tr(lang, "ui_mode.toast_standard_detail").to_string(),
+            };
+            (tr(lang, "ui_mode.toast_standard_title").to_string(), detail)
+        }
+    };
+
+    gui.replace_toast_by_source(
+        GuiToastLevel::Info,
+        tr(lang, "ui_mode.label"),
+        title.clone(),
+        Some(detail),
+    );
+    gui.status_message = title;
+    true
+}
+
 fn apply_command_palette_deep_link(
     gui: &mut GuiState,
     link: crate::state::CommandPaletteDeepLink,
 ) -> GuiSection {
+    let lang = gui.active_lang();
     match link {
         crate::state::CommandPaletteDeepLink::Orphans => {
             gui.apps_subview = AppsSubView::Orphans;
@@ -742,6 +901,10 @@ fn apply_command_palette_deep_link(
             GuiSection::DevCaches
         }
         crate::state::CommandPaletteDeepLink::GitHygiene => {
+            auto_promote_to_power_for_target(
+                gui,
+                tr(lang, DevCachesSubView::GitHygiene.i18n_key()),
+            );
             gui.dev_caches_subview = DevCachesSubView::GitHygiene;
             GuiSection::DevCaches
         }
@@ -750,6 +913,10 @@ fn apply_command_palette_deep_link(
             GuiSection::Recovery
         }
         crate::state::CommandPaletteDeepLink::BootProfile => {
+            auto_promote_to_power_for_target(
+                gui,
+                tr(lang, crate::state::MonitorSubView::NetworkBoot.i18n_key()),
+            );
             gui.monitor_subview = crate::state::MonitorSubView::NetworkBoot;
             GuiSection::Monitor
         }
@@ -762,10 +929,12 @@ fn apply_command_palette_deep_link(
             GuiSection::Settings
         }
         crate::state::CommandPaletteDeepLink::Persistence => {
+            auto_promote_to_power_for_target(gui, tr(lang, AppsSubView::Persistence.i18n_key()));
             gui.apps_subview = AppsSubView::Persistence;
             GuiSection::AppsStartup
         }
         crate::state::CommandPaletteDeepLink::Secrets => {
+            auto_promote_to_power_for_target(gui, tr(lang, "privacy.secret_audit"));
             gui.cleaner_subview = CleanerSubView::PrivacyHygiene;
             GuiSection::Cleaner
         }
@@ -784,28 +953,43 @@ fn apply_command_palette_v12_deep_link(
     gui: &mut GuiState,
     link: crate::state::CommandPaletteV12DeepLink,
 ) -> GuiSection {
+    let lang = gui.active_lang();
     match link {
         crate::state::CommandPaletteV12DeepLink::AgentUsageCost => {
             gui.agents_subview = AgentsSubView::UsageCost;
             GuiSection::Agents
         }
         crate::state::CommandPaletteV12DeepLink::McpSecurity => {
+            auto_promote_to_power_for_target(gui, tr(lang, AgentsSubView::McpSecurity.i18n_key()));
             gui.agents_subview = AgentsSubView::McpSecurity;
             GuiSection::Agents
         }
         crate::state::CommandPaletteV12DeepLink::FlightRecorder => {
+            auto_promote_to_power_for_target(
+                gui,
+                tr(lang, AgentsSubView::FlightRecorder.i18n_key()),
+            );
             gui.agents_subview = AgentsSubView::FlightRecorder;
             GuiSection::Agents
         }
         crate::state::CommandPaletteV12DeepLink::SignedProposals => {
+            auto_promote_to_power_for_target(gui, tr(lang, AgentsSubView::Proposals.i18n_key()));
             gui.agents_subview = AgentsSubView::Proposals;
             GuiSection::Agents
         }
         crate::state::CommandPaletteV12DeepLink::CausalForensics => {
+            auto_promote_to_power_for_target(
+                gui,
+                tr(lang, RadarSubView::CausalForensics.i18n_key()),
+            );
             gui.radar_subview = RadarSubView::CausalForensics;
             GuiSection::JunkRadar
         }
         crate::state::CommandPaletteV12DeepLink::SystemHelper => {
+            auto_promote_to_power_for_target(
+                gui,
+                tr(lang, crate::state::SettingsTab::SystemHelper.i18n_key()),
+            );
             gui.settings_tab = crate::state::SettingsTab::SystemHelper;
             GuiSection::Settings
         }
@@ -816,21 +1000,35 @@ fn apply_command_palette_v13_deep_link(
     gui: &mut GuiState,
     link: crate::state::CommandPaletteV13DeepLink,
 ) -> GuiSection {
+    let lang = gui.active_lang();
     match link {
         crate::state::CommandPaletteV13DeepLink::SettingsDatasets => {
+            auto_promote_to_power_for_target(
+                gui,
+                tr(lang, crate::state::SettingsTab::Datasets.i18n_key()),
+            );
             gui.settings_tab = crate::state::SettingsTab::Datasets;
             GuiSection::Settings
         }
         crate::state::CommandPaletteV13DeepLink::NetworkTimeMachine => {
+            auto_promote_to_power_for_target(
+                gui,
+                tr(lang, crate::state::MonitorSubView::NetworkBoot.i18n_key()),
+            );
             gui.monitor_subview = crate::state::MonitorSubView::NetworkBoot;
             GuiSection::Monitor
         }
         crate::state::CommandPaletteV13DeepLink::TriggerRules => {
+            auto_promote_to_power_for_target(gui, tr(lang, "triggers.title"));
             gui.monitor_subview = crate::state::MonitorSubView::Processes;
             gui.triggers_modal_open = true;
             GuiSection::Monitor
         }
         crate::state::CommandPaletteV13DeepLink::QuarantineVault => {
+            auto_promote_to_power_for_target(
+                gui,
+                tr(lang, RecoverySubTab::QuarantineVault.i18n_key()),
+            );
             gui.recovery.sub_tab = RecoverySubTab::QuarantineVault;
             GuiSection::Recovery
         }
@@ -924,6 +1122,7 @@ fn handle_drop_files(gui: &mut GuiState, paths: &[PathBuf]) -> DropRouteOutcome 
         gui.disk_drill_scanned_paths.clear();
         gui.disk_rescan_needed = true;
         gui.large_files_scanned_root = None;
+        gui.large_files_scanned_min_age = None;
         gui.pending_large_files_root = None;
         gui.treemap_hovered_path = None;
         gui.treemap_cache.invalidate();
@@ -975,7 +1174,7 @@ fn keyboard_nav_len(gui: &GuiState) -> usize {
         },
         GuiSection::Disk => match gui.disk_subview {
             DiskSubView::SpaceLens => gui.active_disk_node().map_or(0, |n| n.children.len()),
-            DiskSubView::LargeOld => gui.filtered_large_files().len(),
+            DiskSubView::LargeOld => gui.filtered_large_files_with_bucket_len(),
             _ => 0,
         },
         GuiSection::Recovery => match gui.recovery.sub_tab {
@@ -1061,7 +1260,10 @@ fn apply_keyboard_nav_toggle(gui: &mut GuiState) {
             DevCachesSubView::AiModels | DevCachesSubView::DevInfra => {}
         },
         GuiSection::Disk if gui.disk_subview == DiskSubView::LargeOld => {
-            if let Some(path) = gui.filtered_large_files().get(idx).map(|f| f.path.clone()) {
+            if let Some(path) = gui
+                .filtered_large_file_with_bucket_at(idx)
+                .map(|f| f.path.clone())
+            {
                 gui.toggle_large_file_selection(&path);
             }
         }
@@ -1190,6 +1392,15 @@ fn apply_keyboard_nav_activate(gui: &mut GuiState) -> Option<PathBuf> {
                 gui.drill_into_disk_path(&path);
                 gui.keyboard_list_cursor = None;
                 return Some(path);
+            }
+        }
+        GuiSection::Disk if gui.disk_subview == DiskSubView::LargeOld => {
+            if let Some(path) = gui
+                .filtered_large_file_with_bucket_at(idx)
+                .map(|f| f.path.clone())
+            {
+                gui.large_inspect_path = Some(path);
+                gui.widgets.inspector_pane.set_open(true);
             }
         }
         GuiSection::Recovery => match gui.recovery.sub_tab {
@@ -1344,12 +1555,147 @@ fn next_dev_cache_sweep_toggle_action(gui: &GuiState) -> GuiAction {
     }
 }
 
+fn build_clean_large_files_modal(
+    gui: &GuiState,
+    items: Vec<BasketItem>,
+    mode: DeletionMode,
+) -> Option<GuiConfirmModal> {
+    if items.is_empty() {
+        return None;
+    }
+    let total_bytes: u64 = items
+        .iter()
+        .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+    let lang = gui.active_lang();
+    let is_danger = matches!(mode, DeletionMode::Permanent | DeletionMode::Shred);
+    let message = broomie_i18n::tr_args(
+        lang,
+        "gui.modal.execute_on_selected_item_s",
+        &[
+            format_deletion_mode_localized(lang, mode),
+            &items.len().to_string(),
+            &format_bytes(total_bytes),
+        ],
+    );
+    Some(GuiConfirmModal {
+        title: tr(lang, "gui.disk.large_confirm_title").to_string(),
+        message,
+        is_danger,
+        requires_checkbox: is_danger,
+        danger_acknowledged: false,
+        item_count: items.len(),
+        total_bytes,
+        mode: Some(mode),
+        action: GuiConfirmAction::CleanLargeFiles { items, mode },
+    })
+}
+
+fn spawn_preview_file_safe(gui: &mut GuiState, path: PathBuf) {
+    let lang = gui.active_lang();
+    if let Some(entry) = gui.large_files.iter().find(|e| e.path == path)
+        && entry.is_cloud_placeholder
+    {
+        let msg = tr(lang, "gui.disk.quick_look_cloud_disabled").to_string();
+        gui.status_message = msg.clone();
+        gui.push_toast(
+            GuiToastLevel::Warn,
+            tr(lang, "gui.disk.quick_look"),
+            msg,
+            None,
+        );
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let preview_path = path;
+        if let Err(err) = std::thread::Builder::new()
+            .name("broomie-preview".to_string())
+            .spawn(move || {
+                if let Err(err) = std::process::Command::new("qlmanage")
+                    .arg("-p")
+                    .arg(&preview_path)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    tracing::debug!(%err, "failed to preview file via qlmanage");
+                }
+            })
+        {
+            tracing::debug!(%err, "failed to spawn broomie-preview thread");
+        }
+        return;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let safe_preview_ext = matches!(
+            ext.as_str(),
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "webp"
+                | "bmp"
+                | "svg"
+                | "pdf"
+                | "txt"
+                | "md"
+                | "json"
+                | "toml"
+                | "yaml"
+                | "yml"
+                | "csv"
+                | "log"
+                | "mp4"
+                | "mov"
+                | "mkv"
+                | "webm"
+                | "mp3"
+                | "wav"
+                | "flac"
+                | "m4a"
+        );
+        let target = if safe_preview_ext {
+            path
+        } else {
+            path.parent().map(Path::to_path_buf).unwrap_or(path)
+        };
+        if let Err(err) = std::thread::Builder::new()
+            .name("broomie-preview".to_string())
+            .spawn(move || {
+                #[cfg(target_os = "linux")]
+                {
+                    if let Err(err) = std::process::Command::new("xdg-open").arg(&target).status() {
+                        tracing::debug!(%err, "failed to preview file via xdg-open");
+                    }
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    if let Err(err) = std::process::Command::new("explorer").arg(&target).status() {
+                        tracing::debug!(%err, "failed to preview file via explorer");
+                    }
+                }
+            })
+        {
+            tracing::debug!(%err, "failed to spawn broomie-preview thread");
+        }
+    }
+}
+
 fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
     match action {
         GuiAction::Navigate(section) => {
+            record_breadcrumb(BreadcrumbKind::Nav, format!("{section:?}"));
             gui.ephemeral.clear_treemap();
             gui.section = *section;
             gui.keyboard_list_cursor = None;
+            gui.active_filter_menu = None;
             gui.dev_settings_popover_open = false;
             gui.close_log_detail_modal();
             if *section == GuiSection::Logs {
@@ -1368,6 +1714,7 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
             gui.section = GuiSection::Settings;
             gui.settings_tab = *tab;
             gui.keyboard_list_cursor = None;
+            gui.active_filter_menu = None;
             gui.dev_settings_popover_open = false;
             gui.close_log_detail_modal();
             gui.widgets.inspector_pane.set_open(false);
@@ -1378,13 +1725,19 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
             gui.status_message = format!("Loading {}...", GuiSection::Settings.label());
         }
         GuiAction::SetUiMode(mode) => {
-            gui.ui_mode = *mode;
+            gui.active_filter_menu = None;
+            let _ = apply_ui_mode_change(gui, *mode);
         }
         GuiAction::ToggleUiMode => {
-            gui.ui_mode = match gui.ui_mode {
-                crate::state::GuiUiMode::Standard => crate::state::GuiUiMode::Power,
-                crate::state::GuiUiMode::Power => crate::state::GuiUiMode::Standard,
-            };
+            gui.active_filter_menu = None;
+            let next = gui.ui_mode.toggle();
+            let _ = apply_ui_mode_change(gui, next);
+        }
+        GuiAction::OpenRecoveryPowerDeepScan => {
+            gui.active_filter_menu = None;
+            let _ = apply_ui_mode_change(gui, crate::state::GuiUiMode::Power);
+            gui.section = GuiSection::Recovery;
+            gui.recovery.sub_tab = RecoverySubTab::DeepScan;
         }
         GuiAction::SetSearchQuery(q) => {
             gui.search_query = q.clone();
@@ -1419,6 +1772,9 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         }
         GuiAction::ToggleJobsDrawer => {
             gui.jobs_drawer_open = !gui.jobs_drawer_open;
+        }
+        GuiAction::OpenJobsDrawer => {
+            gui.jobs_drawer_open = true;
         }
         GuiAction::CloseJobsDrawer => {
             gui.jobs_drawer_open = false;
@@ -1559,6 +1915,7 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
             gui.rebuild_cleaner_cache();
         }
         GuiAction::SetCleanerSubView(sv) => {
+            gui.active_filter_menu = None;
             gui.cleaner_subview = *sv;
             gui.keyboard_list_cursor = None;
             match sv {
@@ -1589,6 +1946,17 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         }
         GuiAction::ToggleCleanerAdminOnly => {
             gui.cleaner_admin_only = !gui.cleaner_admin_only;
+            gui.keyboard_list_cursor = None;
+            gui.reset_list_page(GuiListKind::Cleaner);
+            gui.rebuild_cleaner_cache();
+        }
+        GuiAction::ResetCleanerFilters => {
+            if gui.cleaner_subview == CleanerSubView::CachesJunk {
+                gui.cleaner_category_filter = CleanerCategoryFilter::All;
+            }
+            gui.cleaner_risk_filter = crate::state::RiskFilter::All;
+            gui.cleaner_admin_only = false;
+            gui.active_filter_menu = None;
             gui.keyboard_list_cursor = None;
             gui.reset_list_page(GuiListKind::Cleaner);
             gui.rebuild_cleaner_cache();
@@ -1703,6 +2071,13 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
             gui.keyboard_list_cursor = None;
             gui.reset_list_page(GuiListKind::DevCaches);
         }
+        GuiAction::ResetDevCacheFilters => {
+            gui.dev_ecosystem_filter = crate::state::DevEcosystem::All;
+            gui.dev_group_by = crate::state::DevGroupBy::default();
+            gui.active_filter_menu = None;
+            gui.keyboard_list_cursor = None;
+            gui.reset_list_page(GuiListKind::DevCaches);
+        }
         GuiAction::ToggleDevGroupCollapsed(group_key) => {
             gui.toggle_dev_group_collapsed(group_key);
             gui.keyboard_list_cursor = None;
@@ -1780,6 +2155,7 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
             gui.dev_idle_days = (*days).max(1);
         }
         GuiAction::SetDevCachesSubView(sv) => {
+            gui.active_filter_menu = None;
             gui.dev_caches_subview = *sv;
             gui.keyboard_list_cursor = None;
         }
@@ -1811,6 +2187,7 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
             gui.clear_dev_cache_selection();
         }
         GuiAction::SetDiskSubView(sv) => {
+            gui.active_filter_menu = None;
             gui.ephemeral.clear_treemap();
             gui.disk_subview = *sv;
         }
@@ -1823,6 +2200,7 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
             gui.disk_rescan_needed = true;
             gui.mark_section_dirty(GuiSection::Disk);
             gui.large_files_scanned_root = None;
+            gui.large_files_scanned_min_age = None;
             gui.pending_large_files_root = None;
             gui.treemap_hovered_path = None;
             gui.treemap_cache.invalidate();
@@ -1845,6 +2223,42 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         GuiAction::SetLargeAgeFilter(af) => {
             gui.large_age_filter = *af;
             gui.rebuild_large_files_cache();
+        }
+        GuiAction::SetLargeSearchQuery(q) => {
+            gui.set_large_search_query(q.clone());
+        }
+        GuiAction::SetLargeCategoryFilter(cat) => {
+            gui.set_large_category_filter(*cat);
+        }
+        GuiAction::SetLargeSortBy(sort_by) => {
+            gui.set_large_sort_by(*sort_by);
+        }
+        GuiAction::ToggleLargeSortDir => {
+            gui.toggle_large_sort_dir();
+        }
+        GuiAction::ToggleLargeIncludeCloudPlaceholders => {
+            gui.toggle_large_include_cloud_placeholders();
+        }
+        GuiAction::ResetLargeFileFilters => {
+            gui.reset_large_file_filters();
+        }
+        GuiAction::ToggleLargeHistogramCollapsed => {
+            gui.toggle_large_histogram_collapsed();
+        }
+        GuiAction::SelectLargeInspectPath(path) => {
+            gui.large_inspect_path = path.clone();
+            if path.is_some() {
+                gui.widgets.inspector_pane.set_open(true);
+            }
+        }
+        GuiAction::ToggleSelectVisibleLargeFiles => {
+            gui.toggle_select_visible_large_files();
+        }
+        GuiAction::SelectOldLargeFiles { min_age_days } => {
+            gui.select_old_large_files(*min_age_days);
+        }
+        GuiAction::ClearLargeFileSelection => {
+            gui.clear_large_file_selection();
         }
         GuiAction::ToggleLargeFile(path) => {
             gui.toggle_large_file_selection(path);
@@ -1873,6 +2287,10 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         }
         GuiAction::ToggleMediaIncludeVideo => {
             gui.media_include_video = !gui.media_include_video;
+        }
+        GuiAction::ResetMediaDuplicateFilters => {
+            gui.reset_media_duplicate_filters();
+            gui.reset_list_page(GuiListKind::DiskMediaDupes);
         }
         GuiAction::ToggleMediaDuplicate(path) => {
             if !gui.toggle_media_duplicate_selection(path) {
@@ -2111,6 +2529,7 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
             }
         }
         GuiAction::SetRadarSubView(sv) => {
+            gui.active_filter_menu = None;
             gui.radar_subview = *sv;
         }
         GuiAction::SetRadarWindow(win) => {
@@ -2129,6 +2548,7 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
             gui.selected_audit_id = *id;
         }
         GuiAction::SetAppsSubView(sv) => {
+            gui.active_filter_menu = None;
             gui.apps_subview = *sv;
         }
         GuiAction::SelectInstalledApp(id) => {
@@ -2239,6 +2659,7 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
             );
         }
         GuiAction::SetOptimizeSubView(sv) => {
+            gui.active_filter_menu = None;
             gui.optimize_subview = *sv;
             if *sv == OptimizeSubView::Hygiene {
                 gui.refresh_dev_sweep_steps();
@@ -2248,6 +2669,7 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
             gui.section = GuiSection::Optimize;
             gui.optimize_subview = OptimizeSubView::Hygiene;
             gui.keyboard_list_cursor = None;
+            gui.active_filter_menu = None;
             gui.dev_settings_popover_open = false;
             gui.widgets.inspector_pane.set_open(false);
             gui.refresh_dev_sweep_steps();
@@ -2264,6 +2686,9 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         }
         GuiAction::ToggleOptActionableOnly => {
             gui.opt_actionable_only = !gui.opt_actionable_only;
+        }
+        GuiAction::ResetOptimizeFilters => {
+            gui.reset_optimize_filters();
         }
         GuiAction::SelectOptimization(id) => {
             gui.select_optimization(id);
@@ -2644,6 +3069,7 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
             gui.status_message = "Diagnostic logs cleared".to_string();
         }
         GuiAction::SetRecoverySubTab(tab) => {
+            gui.active_filter_menu = None;
             gui.recovery.sub_tab = *tab;
         }
         GuiAction::SetRecoveryViewMode(mode) => {
@@ -2723,6 +3149,7 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
             }
         }
         GuiAction::SetSettingsTab(tab) => {
+            gui.active_filter_menu = None;
             gui.settings_tab = *tab;
             if *tab == crate::state::SettingsTab::UpdatesAbout {
                 gui.update_available_modal = None;
@@ -2730,6 +3157,7 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
             }
         }
         GuiAction::SetMonitorSubView(sub) => {
+            gui.active_filter_menu = None;
             gui.monitor_subview = *sub;
         }
         GuiAction::ToggleSidebarVibrancy => {
@@ -2863,10 +3291,22 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
             gui.widgets.inspector_pane.set_open(true);
         }
         GuiAction::ToggleDevSettingsPopover => {
+            gui.active_filter_menu = None;
             gui.dev_settings_popover_open = !gui.dev_settings_popover_open;
         }
         GuiAction::CloseDevSettingsPopover => {
             gui.dev_settings_popover_open = false;
+        }
+        GuiAction::ToggleFilterMenu(key) => {
+            gui.dev_settings_popover_open = false;
+            if gui.active_filter_menu.as_deref() == Some(key.as_str()) {
+                gui.active_filter_menu = None;
+            } else {
+                gui.active_filter_menu = Some(key.clone());
+            }
+        }
+        GuiAction::CloseFilterMenu => {
+            gui.active_filter_menu = None;
         }
         GuiAction::SetDashboardChartHover(idx) => {
             gui.dashboard_chart_hover = *idx;
@@ -2944,6 +3384,11 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
                     }
                 };
                 gui.keyboard_list_cursor = Some(next);
+                if gui.section == GuiSection::Disk && gui.disk_subview == DiskSubView::LargeOld {
+                    gui.large_inspect_path = gui
+                        .filtered_large_file_with_bucket_at(next)
+                        .map(|f| f.path.clone());
+                }
             }
         }
         GuiAction::KeyboardNavToggle => {
@@ -3171,6 +3616,7 @@ fn apply_v11_sync_action(gui: &mut GuiState, action: &GuiAction) {
 fn apply_v12_sync_action(gui: &mut GuiState, action: &GuiAction) {
     match action {
         GuiAction::SetAgentsSubView(sv) => {
+            gui.active_filter_menu = None;
             gui.agents_subview = *sv;
             gui.keyboard_list_cursor = None;
         }
@@ -4393,9 +4839,55 @@ pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiActi
         }
         GuiAction::CopyBugReport => {
             if let Some(entry) = gui.selected_diagnostic() {
-                let report = format_bug_report(entry, &gui.profile);
+                let env = gui.build_diagnostic_environment();
+                let raw = format_bug_report_with_env(entry, &gui.profile, Some(&env));
+                let report = redact_diagnostic_text(&raw, true);
                 tx.copy(report);
                 gui.status_message = tr(gui.active_lang(), "gui.logs.copied_toast").to_string();
+            }
+        }
+        GuiAction::CopyAllBugReports => {
+            let entries = gui.filtered_diagnostics();
+            let count = entries.len();
+            if count > 0 {
+                let env = gui.build_diagnostic_environment();
+                let filter_summary = format!(
+                    "filter={:?}, session={:?}",
+                    gui.log_filter, gui.log_session_filter
+                );
+                let raw =
+                    format_bundle_report(&entries, &gui.profile, Some(&env), Some(&filter_summary));
+                let report = redact_diagnostic_text(&raw, true);
+                tx.copy(report);
+                let lang = gui.active_lang();
+                let msg = tr_fmt(
+                    lang,
+                    "logs.copied_all_toast",
+                    &[("count", &count.to_string())],
+                );
+                gui.status_message = msg.clone();
+                gui.push_toast(
+                    GuiToastLevel::Success,
+                    tr(lang, "nav.section.logs"),
+                    msg,
+                    None,
+                );
+            }
+        }
+        GuiAction::SaveDiagnosticReport => {
+            let entries = gui.filtered_diagnostics();
+            if !entries.is_empty() {
+                let env = gui.build_diagnostic_environment();
+                let filter_summary = format!(
+                    "filter={:?}, session={:?}",
+                    gui.log_filter, gui.log_session_filter
+                );
+                let raw =
+                    format_bundle_report(&entries, &gui.profile, Some(&env), Some(&filter_summary));
+                let _redacted = redact_diagnostic_text(&raw, true);
+                let lang = gui.active_lang();
+                let msg = tr(lang, "logs.save_report_btn").to_string();
+                gui.status_message = msg;
             }
         }
         GuiAction::CheckForUpdates => {
@@ -4503,8 +4995,19 @@ pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiActi
             gui.permissions_snapshot.last_action_note = Some(note.clone());
             gui.status_message = note;
         }
+        GuiAction::StabilizeMacosSigning => {
+            let lang = gui.active_lang();
+            gui.status_message = tr(lang, "permissions.signing_stabilizing").to_string();
+        }
         GuiAction::ApplyVerifiedUpdate => {
             open_update_confirm_if_available(gui, false);
+        }
+        GuiAction::ApplyVerifiedUpdateFromPopup => {
+            if gui.active_background_work_for_update().is_empty() {
+                start_headless_normal_self_update_from_popup(gui);
+            } else {
+                open_update_confirm_if_available(gui, false);
+            }
         }
         GuiAction::ForceApplyUpdate => {
             let _ = handle_update_check_or_prompt(gui, true, false);
@@ -4644,7 +5147,8 @@ pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiActi
                             if dry_run { " (dry-run)" } else { "" }
                         );
                     }
-                    GuiConfirmAction::CleanCollectorBasket { items, mode } => {
+                    GuiConfirmAction::CleanCollectorBasket { items, mode }
+                    | GuiConfirmAction::CleanLargeFiles { items, mode } => {
                         gui.status_message = format!(
                             "Cleaning {} basket item(s) ({})...",
                             items.len(),
@@ -4900,6 +5404,56 @@ pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiActi
                 gui.confirm_modal = Some(modal);
             } else {
                 gui.status_message = tr(gui.active_lang(), "space_lens.basket_empty").to_string();
+            }
+        }
+        GuiAction::RequestCleanLargeFiles => {
+            let lang = gui.active_lang();
+            if gui.backend_read_only {
+                let msg = tr(lang, "gui.cleaner.read_only_blocked").to_string();
+                gui.status_message = msg.clone();
+                gui.push_toast(GuiToastLevel::Warn, tr(lang, "nav.section.disk"), msg, None);
+            } else {
+                let items = gui.selected_large_files_as_basket_items();
+                if let Some(modal) = build_clean_large_files_modal(gui, items, gui.deletion_mode) {
+                    gui.basket_risk_review = None;
+                    gui.confirm_modal = Some(modal);
+                } else {
+                    let msg = tr(lang, "status.nothing_selected").to_string();
+                    gui.status_message = msg.clone();
+                    gui.push_toast(GuiToastLevel::Warn, tr(lang, "nav.section.disk"), msg, None);
+                }
+            }
+        }
+        GuiAction::RequestCleanSingleLargeFile(path) => {
+            let lang = gui.active_lang();
+            if gui.backend_read_only {
+                let msg = tr(lang, "gui.cleaner.read_only_blocked").to_string();
+                gui.status_message = msg.clone();
+                gui.push_toast(GuiToastLevel::Warn, tr(lang, "nav.section.disk"), msg, None);
+            } else if is_likely_protected_large_path(&path) {
+                let msg = tr(lang, "gui.disk.protected_badge").to_string();
+                gui.status_message = msg.clone();
+                gui.push_toast(GuiToastLevel::Warn, tr(lang, "nav.section.disk"), msg, None);
+            } else if let Some(entry) = gui.large_files.iter().find(|e| e.path == path) {
+                let item = GuiState::large_file_to_basket_item(entry);
+                gui.basket_risk_review = None;
+                gui.confirm_modal =
+                    build_clean_large_files_modal(gui, vec![item], DeletionMode::Trash);
+            }
+        }
+        GuiAction::PreviewLargeFile(path) => {
+            if let Some(entry) = gui.large_files.iter().find(|e| e.path == *path)
+                && entry.is_cloud_placeholder
+            {
+                let lang = gui.active_lang();
+                let msg = tr(lang, "gui.disk.quick_look_cloud_disabled").to_string();
+                gui.status_message = msg.clone();
+                gui.push_toast(
+                    GuiToastLevel::Warn,
+                    tr(lang, "gui.disk.quick_look"),
+                    msg,
+                    None,
+                );
             }
         }
         GuiAction::RequestCleanHiddenSpaceInsight(idx) => {
@@ -5667,6 +6221,11 @@ fn dispatch_headless_v14(gui: &mut GuiState, action: GuiAction) {
         GuiAction::RenderPrometheusMetrics => {
             gui.status_message = tr(gui.active_lang(), "prometheus.preview_btn").to_string();
         }
+        GuiAction::CancelBackgroundJob(job_id) => {
+            if let Some(job) = gui.background_jobs.iter_mut().find(|j| j.job_id == job_id) {
+                job.state = broomie_core::BackgroundJobState::Cancelled;
+            }
+        }
         _ => {}
     }
 }
@@ -5692,19 +6251,27 @@ fn spawn_large_old_scan(
     min_size_mb: u64,
     min_age_days: Option<u64>,
     top: usize,
-) {
-    s.gui.pending_large_files_root = Some(root.clone());
-    s.spawn_command(
+    notify_if_busy: bool,
+) -> SpawnOutcome {
+    let include_cloud_placeholders = s.gui.large_include_cloud_placeholders;
+    let outcome = s.try_spawn_scan_cmd(
         TaskSlot::LargeFiles,
         CoreCommand::FindLargeOld {
-            root,
+            root: root.clone(),
             filter: LargeOldFilter {
                 min_size_bytes: min_size_mb.saturating_mul(1024 * 1024),
                 min_age_days,
                 top,
+                include_cloud_placeholders,
             },
         },
+        notify_if_busy,
     );
+    if outcome == SpawnOutcome::Spawned {
+        s.gui.pending_large_files_root = Some(root);
+        s.gui.large_files_scanned_min_age = min_age_days;
+    }
+    outcome
 }
 
 fn spawn_disk_section_tasks(s: &mut RuneAppState, force_rescan: bool) -> bool {
@@ -5736,33 +6303,35 @@ fn spawn_disk_section_tasks(s: &mut RuneAppState, force_rescan: bool) -> bool {
         {
             let min_mb = s.gui.large_min_size_mb;
             let min_age = s.gui.large_age_filter.min_age_days();
-            s.gui.busy = true;
-            spawn_large_old_scan(s, root, min_mb, min_age, 50);
-            started = true;
+            started = spawn_large_old_scan(s, root, min_mb, min_age, LARGE_OLD_DEFAULT_TOP, false)
+                == SpawnOutcome::Spawned;
         }
         return started;
     }
 
-    s.gui.disk_drill_scanning_path = None;
-    s.gui.disk_drill_scanned_paths.clear();
-    if force_rescan {
-        if s.gui.disk_tree.is_some() {
-            s.gui.disk_rescanning = true;
-        }
-        s.gui.disk_rescan_needed = true;
-        s.gui.large_files_scanned_root = None;
-    }
     if s.gui.mounted_volumes.is_empty() {
         s.gui.mounted_volumes = broomie_core::platform::list_mounted_volumes();
     }
 
     let (slot, cmds) = build_section_commands(&s.gui, &s.home_dir, GuiSection::Disk);
-    s.gui.busy = true;
-    s.spawn_commands(slot, cmds);
+    let tree_outcome = s.try_spawn_scan(slot, cmds, force_rescan);
+    let mut started = tree_outcome == SpawnOutcome::Spawned;
+    if tree_outcome == SpawnOutcome::Spawned {
+        s.gui.disk_drill_scanning_path = None;
+        s.gui.disk_drill_scanned_paths.clear();
+        if force_rescan {
+            if s.gui.disk_tree.is_some() {
+                s.gui.disk_rescanning = true;
+            }
+            s.gui.disk_rescan_needed = true;
+        }
+    }
 
     let meta_cmds = build_disk_meta_commands(&s.gui, &s.home_dir, force_rescan);
-    if !meta_cmds.is_empty() {
-        s.spawn_commands(TaskSlot::DiskMeta, meta_cmds);
+    if !meta_cmds.is_empty()
+        && s.try_spawn_scan(TaskSlot::DiskMeta, meta_cmds, false) == SpawnOutcome::Spawned
+    {
+        started = true;
     }
 
     if s.gui.disk_subview == DiskSubView::LargeOld
@@ -5772,10 +6341,16 @@ fn spawn_disk_section_tasks(s: &mut RuneAppState, force_rescan: bool) -> bool {
     {
         let min_mb = s.gui.large_min_size_mb;
         let min_age = s.gui.large_age_filter.min_age_days();
-        spawn_large_old_scan(s, root, min_mb, min_age, 50);
+        if spawn_large_old_scan(s, root, min_mb, min_age, LARGE_OLD_DEFAULT_TOP, false)
+            == SpawnOutcome::Spawned
+        {
+            s.gui.large_files_scanned_root = None;
+            s.gui.large_files_scanned_min_age = None;
+            started = true;
+        }
     }
 
-    true
+    started
 }
 
 pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
@@ -5797,6 +6372,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             | GuiAction::RequestCleanExactDuplicates
             | GuiAction::RequestCleanHygiene
             | GuiAction::RequestCleanLargeFiles
+            | GuiAction::RequestCleanSingleLargeFile(_)
             | GuiAction::RequestCleanOrphans
             | GuiAction::RequestCleanSingleOrphan(_)
             | GuiAction::RequestCleanCollectorBasket
@@ -5807,6 +6383,9 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             | GuiAction::RunTouchId { dry_run: false, .. }
             | GuiAction::GrantPermission(PermissionId::TouchIdSudo)
     );
+    let prev_ui_mode = s.gui.ui_mode;
+    let prev_large_include_cloud = s.gui.large_include_cloud_placeholders;
+    let prev_large_scanned_min_age = s.gui.large_files_scanned_min_age;
     apply_shared_sync_action(&mut s.gui, &action);
 
     match action {
@@ -5834,8 +6413,16 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 return;
             }
             let (slot, cmds) = build_section_commands(&s.gui, &s.home_dir, section);
-            s.gui.busy = true;
-            s.spawn_commands(slot, cmds);
+            if s.try_spawn_scan(slot, cmds, false) == SpawnOutcome::Spawned
+                && section == GuiSection::Settings
+                && s.gui.settings_tab == crate::state::SettingsTab::UpdatesAbout
+                && s.gui.update_check.is_none()
+                && !s.gui.update_checking
+                && s.gui.config.auto_check_updates
+            {
+                s.gui.update_silent_auto_check = true;
+                s.gui.update_checking = true;
+            }
             if section == GuiSection::Settings {
                 s.refresh_daemon_jobs_async();
                 spawn_permissions_task(
@@ -5844,14 +6431,6 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                         probe_folders: false,
                     },
                 );
-                if s.gui.settings_tab == crate::state::SettingsTab::UpdatesAbout
-                    && s.gui.update_check.is_none()
-                    && !s.gui.update_checking
-                    && s.gui.config.auto_check_updates
-                {
-                    s.gui.update_silent_auto_check = true;
-                    s.gui.update_checking = true;
-                }
                 s.gui.mark_section_loaded(GuiSection::Settings);
             }
             s.gui.active_slot_count = s.tasks.active_count();
@@ -5860,21 +6439,27 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             if s.gui.section_needs_refresh(GuiSection::Settings) {
                 let (slot, cmds) =
                     build_section_commands(&s.gui, &s.home_dir, GuiSection::Settings);
-                if cmds
+                let has_check = cmds
                     .iter()
-                    .any(|c| matches!(c, CoreCommand::CheckUpdate { .. }))
-                {
+                    .any(|c| matches!(c, CoreCommand::CheckUpdate { .. }));
+                if s.try_spawn_scan(slot, cmds, false) == SpawnOutcome::Spawned && has_check {
                     s.gui.update_silent_auto_check = true;
                     s.gui.update_checking = true;
                 }
-                s.spawn_commands(slot, cmds);
                 s.refresh_daemon_jobs_async();
                 s.gui.mark_section_loaded(GuiSection::Settings);
             }
             dispatch_live(s, tx, GuiAction::SetSettingsTab(tab));
             return;
         }
-        GuiAction::SetUiMode(_) | GuiAction::ToggleUiMode => {}
+        GuiAction::SetUiMode(_)
+        | GuiAction::ToggleUiMode
+        | GuiAction::OpenRecoveryPowerDeepScan => {
+            if s.gui.ui_mode != prev_ui_mode {
+                let cfg = s.gui.config.clone();
+                s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+            }
+        }
         GuiAction::SetSettingsTab(tab) => {
             if tab == crate::state::SettingsTab::Permissions {
                 spawn_permissions_task(
@@ -5885,71 +6470,73 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 );
             }
             if tab == crate::state::SettingsTab::SystemHelper && s.gui.helper_status.is_none() {
-                s.spawn_command(TaskSlot::Startup, CoreCommand::GetHelperStatus);
+                let _ =
+                    s.try_spawn_scan_cmd(TaskSlot::Startup, CoreCommand::GetHelperStatus, false);
             }
             if tab == crate::state::SettingsTab::UpdatesAbout
                 && s.gui.update_check.is_none()
                 && !s.gui.update_checking
                 && s.gui.config.auto_check_updates
             {
-                s.gui.update_silent_auto_check = true;
-                s.spawn_command(
-                    TaskSlot::Update,
-                    CoreCommand::CheckUpdate {
-                        repo: DEFAULT_UPDATE_REPO.to_string(),
-                        target_package: UpdatePackage::Gui,
-                        force: false,
-                        current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                    },
-                );
-                s.gui.update_checking = true;
+                let cmd = CoreCommand::CheckUpdate {
+                    repo: DEFAULT_UPDATE_REPO.to_string(),
+                    target_package: UpdatePackage::Gui,
+                    force: false,
+                    current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                };
+                if s.try_spawn_scan_cmd(TaskSlot::Update, cmd, false) == SpawnOutcome::Spawned {
+                    s.gui.update_silent_auto_check = true;
+                    s.gui.update_checking = true;
+                }
                 s.gui.active_slot_count = s.tasks.active_count();
             }
         }
         GuiAction::RefreshActiveSection => {
             let section = s.gui.section;
-            s.gui.mark_section_dirty(section);
             if section == GuiSection::Settings
                 && s.gui.settings_tab == crate::state::SettingsTab::UpdatesAbout
             {
-                s.gui.update_silent_auto_check = false;
-                s.spawn_command(
-                    TaskSlot::Update,
-                    CoreCommand::CheckUpdate {
-                        repo: DEFAULT_UPDATE_REPO.to_string(),
-                        target_package: UpdatePackage::Gui,
-                        force: true,
-                        current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                    },
-                );
-                s.gui.update_checking = true;
-                s.gui.status_message = tr(s.gui.active_lang(), "update.checking").to_string();
+                let cmd = CoreCommand::CheckUpdate {
+                    repo: DEFAULT_UPDATE_REPO.to_string(),
+                    target_package: UpdatePackage::Gui,
+                    force: true,
+                    current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                };
+                if s.try_spawn_scan_cmd(TaskSlot::Update, cmd, true) == SpawnOutcome::Spawned {
+                    s.gui.mark_section_dirty(section);
+                    s.gui.update_silent_auto_check = false;
+                    s.gui.update_checking = true;
+                    s.gui.status_message = tr(s.gui.active_lang(), "update.checking").to_string();
+                }
                 s.refresh_daemon_jobs_async();
                 s.gui.active_slot_count = s.tasks.active_count();
             } else if section == GuiSection::Disk {
-                s.gui.status_message = format!("Refreshing {}...", section.label());
-                let _ = spawn_disk_section_tasks(s, true);
+                if spawn_disk_section_tasks(s, true) {
+                    s.gui.mark_section_dirty(section);
+                    s.gui.status_message = format!("Refreshing {}...", section.label());
+                }
                 s.gui.active_slot_count = s.tasks.active_count();
             } else {
-                if matches!(section, GuiSection::Cleaner | GuiSection::DevCaches) {
-                    s.gui.clean_banner_visible = false;
-                    s.gui.cleaner_item_outcomes.clear();
-                }
-                if section == GuiSection::DevCaches {
-                    s.gui.clear_dev_clean_report();
-                }
                 let (slot, cmds) = build_section_commands(&s.gui, &s.home_dir, section);
-                s.gui.busy = true;
-                s.gui.status_message = format!("Refreshing {}...", section.label());
-                s.spawn_commands(slot, cmds);
-                if section == GuiSection::Settings {
-                    s.refresh_daemon_jobs_async();
-                    spawn_permissions_task(
-                        s,
-                        PermissionsTaskOp::Inspect {
-                            probe_folders: s.gui.permissions_snapshot.folders_probed,
-                        },
-                    );
+                if s.try_spawn_scan(slot, cmds, true) == SpawnOutcome::Spawned {
+                    s.gui.mark_section_dirty(section);
+                    if matches!(section, GuiSection::Cleaner | GuiSection::DevCaches) {
+                        s.gui.clean_banner_visible = false;
+                        s.gui.cleaner_item_outcomes.clear();
+                    }
+                    if section == GuiSection::DevCaches {
+                        s.gui.clear_dev_clean_report();
+                    }
+                    s.gui.status_message = format!("Refreshing {}...", section.label());
+                    if section == GuiSection::Settings {
+                        s.refresh_daemon_jobs_async();
+                        spawn_permissions_task(
+                            s,
+                            PermissionsTaskOp::Inspect {
+                                probe_folders: s.gui.permissions_snapshot.folders_probed,
+                            },
+                        );
+                    }
                 }
                 s.gui.active_slot_count = s.tasks.active_count();
             }
@@ -5978,9 +6565,17 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 s.gui.disk_drill_scanning_path = None;
             }
             s.cancel_slot(slot);
+            if let Some(notice) = &s.gui.last_completed_job {
+                let remaining_ms = notice
+                    .expires_at_ms
+                    .saturating_sub(crate::state::now_epoch_ms());
+                if remaining_ms > 0 {
+                    tx.wake_after(Duration::from_millis(remaining_ms));
+                }
+            }
             s.gui.status_message = format!("Cancelled {}", slot.default_label(s.gui.active_lang()));
         }
-        GuiAction::ToggleJobsDrawer => {
+        GuiAction::ToggleJobsDrawer | GuiAction::OpenJobsDrawer => {
             if s.gui.jobs_drawer_open {
                 s.tasks.last_jobs_poll = Instant::now();
                 s.refresh_daemon_jobs_async();
@@ -5997,6 +6592,10 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 }
                 CommandPaletteAction::NavigateSubView(link) => {
                     let sec = apply_command_palette_deep_link(&mut s.gui, link);
+                    if s.gui.ui_mode != prev_ui_mode {
+                        let cfg = s.gui.config.clone();
+                        s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+                    }
                     if sec == GuiSection::Settings {
                         dispatch_live(s, tx, GuiAction::OpenSettingsTab(s.gui.settings_tab));
                     } else {
@@ -6008,6 +6607,10 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 }
                 CommandPaletteAction::NavigateV12SubView(link) => {
                     let sec = apply_command_palette_v12_deep_link(&mut s.gui, link);
+                    if s.gui.ui_mode != prev_ui_mode {
+                        let cfg = s.gui.config.clone();
+                        s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+                    }
                     if sec == GuiSection::Settings {
                         dispatch_live(s, tx, GuiAction::OpenSettingsTab(s.gui.settings_tab));
                     } else {
@@ -6016,6 +6619,10 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 }
                 CommandPaletteAction::NavigateV13SubView(link) => {
                     let sec = apply_command_palette_v13_deep_link(&mut s.gui, link);
+                    if s.gui.ui_mode != prev_ui_mode {
+                        let cfg = s.gui.config.clone();
+                        s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+                    }
                     if sec == GuiSection::Settings {
                         dispatch_live(s, tx, GuiAction::OpenSettingsTab(s.gui.settings_tab));
                     } else {
@@ -6220,7 +6827,9 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             let Some(modal) = s.gui.confirm_modal.take() else {
                 return;
             };
-            if let GuiConfirmAction::CleanCollectorBasket { items, .. } = &modal.action {
+            if let GuiConfirmAction::CleanCollectorBasket { items, .. }
+            | GuiConfirmAction::CleanLargeFiles { items, .. } = &modal.action
+            {
                 if s.gui
                     .basket_risk_review
                     .as_ref()
@@ -6391,7 +7000,9 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         }
         GuiAction::CopyBugReport => {
             if let Some(entry) = s.gui.selected_diagnostic() {
-                let report = format_bug_report(entry, &s.gui.profile);
+                let env = s.gui.build_diagnostic_environment();
+                let raw = format_bug_report_with_env(entry, &s.gui.profile, Some(&env));
+                let report = redact_diagnostic_text(&raw, true);
                 tx.copy(report);
                 let lang = s.gui.active_lang();
                 s.gui.push_toast(
@@ -6402,24 +7013,105 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 );
             }
         }
+        GuiAction::CopyAllBugReports => {
+            let entries = s.gui.filtered_diagnostics();
+            let count = entries.len();
+            if count > 0 {
+                let env = s.gui.build_diagnostic_environment();
+                let filter_summary = format!(
+                    "filter={:?}, session={:?}",
+                    s.gui.log_filter, s.gui.log_session_filter
+                );
+                let raw = format_bundle_report(
+                    &entries,
+                    &s.gui.profile,
+                    Some(&env),
+                    Some(&filter_summary),
+                );
+                let report = redact_diagnostic_text(&raw, true);
+                tx.copy(report);
+                let lang = s.gui.active_lang();
+                let msg = tr_fmt(
+                    lang,
+                    "logs.copied_all_toast",
+                    &[("count", &count.to_string())],
+                );
+                s.gui.status_message = msg.clone();
+                s.gui.push_toast(
+                    GuiToastLevel::Success,
+                    tr(lang, "nav.section.logs"),
+                    msg,
+                    None,
+                );
+            }
+        }
+        GuiAction::SaveDiagnosticReport => {
+            let owned_entries: Vec<DiagnosticEntry> =
+                s.gui.filtered_diagnostics().into_iter().cloned().collect();
+            if !owned_entries.is_empty() {
+                let profile = s.gui.profile.clone();
+                let env = s.gui.build_diagnostic_environment();
+                let filter_summary = format!(
+                    "filter={:?}, session={:?}",
+                    s.gui.log_filter, s.gui.log_session_filter
+                );
+                let paths = s.backend.paths();
+                let handle = s.app_handle.clone();
+                s.rt_handle.spawn_blocking(move || {
+                    let refs: Vec<&DiagnosticEntry> = owned_entries.iter().collect();
+                    let raw =
+                        format_bundle_report(&refs, &profile, Some(&env), Some(&filter_summary));
+                    let redacted = redact_diagnostic_text(&raw, true);
+                    let dir = diagnostic_reports_dir(&paths);
+                    let saved = save_diagnostic_report_to_dir(&dir, &redacted, chrono::Utc::now());
+                    handle.update(move |st: &mut RuneAppState, _tx: &mut Tx| {
+                        let lang = st.gui.active_lang();
+                        match saved {
+                            Ok(path) => {
+                                let path_str = path.display().to_string();
+                                let msg =
+                                    tr_fmt(lang, "logs.saved_report_toast", &[("path", &path_str)]);
+                                st.gui.status_message = msg.clone();
+                                st.gui.push_toast(
+                                    GuiToastLevel::Success,
+                                    tr(lang, "nav.section.logs"),
+                                    msg,
+                                    None,
+                                );
+                            }
+                            Err(err) => {
+                                st.gui.push_toast(
+                                    GuiToastLevel::Error,
+                                    tr(lang, "nav.section.logs"),
+                                    err.to_string(),
+                                    None,
+                                );
+                            }
+                        }
+                    });
+                });
+            }
+        }
         GuiAction::PickFolder(target) => handle_pick_folder(s, tx, target),
         GuiAction::PickFile(target) => handle_pick_file(s, tx, target),
         GuiAction::PickSaveDiskImage => handle_pick_save_disk_image(s, tx),
         GuiAction::PickExportReportPath => handle_pick_export_report_path(s, tx),
         GuiAction::SmartCareScan => {
             let lang = s.gui.active_lang();
-            s.gui.smart_care_auto_prompt_after_scan = false;
-            s.gui.smart_care_scanning = true;
-            s.gui.busy = true;
-            s.gui.status_message = "Running Smart Care scan...".to_string();
-            s.gui.push_toast(
-                GuiToastLevel::Info,
-                tr(lang, "dash.smart_care_label"),
-                tr(lang, "gui.dash.smart_care_scanning"),
-                None,
-            );
-            s.tasks
-                .spawn_command(TaskSlot::CleanerScan, CoreCommand::RunSmartCareScan);
+            if s.try_spawn_scan_cmd(TaskSlot::SmartCareScan, CoreCommand::RunSmartCareScan, true)
+                == SpawnOutcome::Spawned
+            {
+                s.gui.smart_care_auto_prompt_after_scan = false;
+                s.gui.smart_care_scanning = true;
+                s.gui.busy = true;
+                s.gui.status_message = "Running Smart Care scan...".to_string();
+                s.gui.push_toast(
+                    GuiToastLevel::Info,
+                    tr(lang, "dash.smart_care_label"),
+                    tr(lang, "gui.dash.smart_care_scanning"),
+                    None,
+                );
+            }
         }
         GuiAction::SmartCarePreviewDryRun => {
             let lang = s.gui.active_lang();
@@ -6470,15 +7162,14 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 let _ = s.gui.open_smart_care_confirm_modal_or_feedback();
             } else if s.gui.smart_care_report.is_none() {
                 s.gui.smart_care_auto_prompt_after_scan = true;
-                if s.gui.smart_care_scanning && s.tasks.is_slot_active(TaskSlot::CleanerScan) {
+                if s.try_spawn_scan_cmd(
+                    TaskSlot::SmartCareScan,
+                    CoreCommand::RunSmartCareScan,
+                    false,
+                ) == SpawnOutcome::AlreadyRunning
+                {
                     let msg = tr(lang, "gui.dash.smart_care_scan_queued").to_string();
-                    s.gui.status_message = msg.clone();
-                    s.gui.push_toast(
-                        GuiToastLevel::Info,
-                        tr(lang, "dash.smart_care_label"),
-                        msg,
-                        None,
-                    );
+                    s.gui.status_message = msg;
                 } else {
                     s.gui.smart_care_scanning = true;
                     s.gui.busy = true;
@@ -6490,8 +7181,6 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                         msg,
                         None,
                     );
-                    s.tasks
-                        .spawn_command(TaskSlot::CleanerScan, CoreCommand::RunSmartCareScan);
                 }
             } else {
                 let _ = s.gui.open_smart_care_confirm_modal_or_feedback();
@@ -6499,7 +7188,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         }
         GuiAction::ToggleAutoStart => {
             let (enabled, mode) = next_autostart_toggle_target(&s.gui);
-            s.tasks.spawn_command(
+            s.spawn_command(
                 TaskSlot::Startup,
                 CoreCommand::SetAutoStart { enabled, mode },
             );
@@ -6515,22 +7204,20 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             if s.gui.backend_read_only {
                 let _ = s.gui.open_clean_safe_confirm_modal_or_feedback();
             } else if s.gui.scan_summary.is_none() {
-                let already_scanning_cleaners = s.gui.clean_safe_auto_prompt_after_scan
-                    && s.tasks.is_slot_active(TaskSlot::CleanerScan)
-                    && !s.gui.smart_care_scanning;
                 s.gui.clean_safe_auto_prompt_after_scan = true;
-                if already_scanning_cleaners {
-                    let msg = tr(lang, "gui.cleaner.clean_safe_scan_queued").to_string();
-                    s.gui.status_message = msg.clone();
-                    s.gui.push_toast(
-                        GuiToastLevel::Info,
-                        tr(lang, "nav.section.cleaner"),
-                        msg,
-                        None,
-                    );
+                let cmd = CoreCommand::ScanCleaners {
+                    profile: ScanProfile::Quick,
+                    filter: None,
+                    idle_days_override: None,
+                    include_recent_projects: false,
+                    sweep_days: None,
+                };
+                if s.try_spawn_scan_cmd(TaskSlot::CleanerScan, cmd, false)
+                    == SpawnOutcome::AlreadyRunning
+                {
+                    s.gui.status_message =
+                        tr(lang, "gui.cleaner.clean_safe_scan_queued").to_string();
                 } else {
-                    s.gui.smart_care_scanning = false;
-                    s.gui.smart_care_auto_prompt_after_scan = false;
                     s.gui.busy = true;
                     let msg = tr(lang, "gui.cleaner.clean_safe_scanning").to_string();
                     s.gui.status_message = msg.clone();
@@ -6540,29 +7227,21 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                         msg,
                         None,
                     );
-                    s.tasks.spawn_command(
-                        TaskSlot::CleanerScan,
-                        CoreCommand::ScanCleaners {
-                            profile: ScanProfile::Quick,
-                            filter: None,
-                            idle_days_override: None,
-                            include_recent_projects: false,
-                            sweep_days: None,
-                        },
-                    );
                 }
             } else {
                 let _ = s.gui.open_clean_safe_confirm_modal_or_feedback();
             }
         }
         GuiAction::ScanExternalVolume => {
-            if let Some(root) = s.gui.external_volume_root.clone() {
-                s.gui.clean_banner_visible = false;
-                s.gui.cleaner_item_outcomes.clear();
-                s.tasks.spawn_command(
+            if let Some(root) = s.gui.external_volume_root.clone()
+                && s.try_spawn_scan_cmd(
                     TaskSlot::ExternalScan,
                     CoreCommand::ScanExternalVolume { root },
-                );
+                    true,
+                ) == SpawnOutcome::Spawned
+            {
+                s.gui.clean_banner_visible = false;
+                s.gui.cleaner_item_outcomes.clear();
             }
         }
         GuiAction::RequestCleanExternalVolume => {
@@ -6575,19 +7254,18 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             );
         }
         GuiAction::ScanDevCaches => {
-            s.gui.clean_banner_visible = false;
-            s.gui.cleaner_item_outcomes.clear();
-            s.gui.clear_dev_clean_report();
-            s.tasks.spawn_command(
-                TaskSlot::DevScan,
-                CoreCommand::ScanCleaners {
-                    profile: ScanProfile::Dev,
-                    filter: None,
-                    idle_days_override: Some(s.gui.dev_idle_days),
-                    include_recent_projects: s.gui.dev_include_recent,
-                    sweep_days: s.gui.dev_sweep_days.days(),
-                },
-            );
+            let cmd = CoreCommand::ScanCleaners {
+                profile: ScanProfile::Dev,
+                filter: None,
+                idle_days_override: Some(s.gui.dev_idle_days),
+                include_recent_projects: s.gui.dev_include_recent,
+                sweep_days: s.gui.dev_sweep_days.days(),
+            };
+            if s.try_spawn_scan_cmd(TaskSlot::DevScan, cmd, true) == SpawnOutcome::Spawned {
+                s.gui.clean_banner_visible = false;
+                s.gui.cleaner_item_outcomes.clear();
+                s.gui.clear_dev_clean_report();
+            }
         }
         GuiAction::RequestDryRunDevCaches => {
             handle_request_clean_section_with_mode(
@@ -6608,29 +7286,32 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 {
                     let min_mb = s.gui.large_min_size_mb;
                     let min_age = s.gui.large_age_filter.min_age_days();
-                    s.gui.busy = true;
-                    spawn_large_old_scan(s, root, min_mb, min_age, 50);
+                    let _ = spawn_large_old_scan(s, root, min_mb, min_age, 50, false);
                     s.gui.active_slot_count = s.tasks.active_count();
                 }
             }
         }
         GuiAction::ScanDiskRoot => {
-            s.gui.status_message = "Scanning disk...".to_string();
-            let _ = spawn_disk_section_tasks(s, true);
+            if spawn_disk_section_tasks(s, true) {
+                s.gui.status_message = "Scanning disk...".to_string();
+            }
             s.gui.active_slot_count = s.tasks.active_count();
         }
         GuiAction::DrillIntoDiskPath(_) | GuiAction::NavigateDiskBreadcrumb(_) => {
             if let Some(scan_path) = s.gui.active_disk_node_needs_drill_scan() {
-                s.gui.disk_drill_scanning_path = Some(scan_path.clone());
-                s.gui.busy = true;
-                s.gui.status_message = format!("Scanning {}...", scan_path.display());
-                s.spawn_command(
+                if s.try_spawn_scan_cmd(
                     TaskSlot::DiskTree,
                     CoreCommand::ScanDisk {
-                        root: scan_path,
+                        root: scan_path.clone(),
                         max_depth: Some(3),
                     },
-                );
+                    true,
+                ) == SpawnOutcome::Spawned
+                {
+                    s.gui.disk_drill_scanning_path = Some(scan_path.clone());
+                    s.gui.busy = true;
+                    s.gui.status_message = format!("Scanning {}...", scan_path.display());
+                }
                 s.gui.active_slot_count = s.tasks.active_count();
             }
         }
@@ -6648,7 +7329,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             {
                 s.gui
                     .review_old_downloads_insight(path.clone(), min_age_days);
-                s.tasks.spawn_command(
+                if s.try_spawn_scan_cmd(
                     TaskSlot::LargeFiles,
                     CoreCommand::FindLargeOld {
                         root: path,
@@ -6656,9 +7337,14 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                             min_size_bytes: 0,
                             min_age_days: Some(min_age_days),
                             top: 100,
+                            include_cloud_placeholders: false,
                         },
                     },
-                );
+                    true,
+                ) == SpawnOutcome::Spawned
+                {
+                    s.gui.large_files_scanned_min_age = Some(min_age_days);
+                }
             }
         }
         GuiAction::SubmitDiskBackgroundJob => {
@@ -6679,25 +7365,107 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         GuiAction::SetLargeMinSizeMb(mb) => {
             let root = effective_disk_root(&s.gui, &s.home_dir);
             let min_age = s.gui.large_age_filter.min_age_days();
-            spawn_large_old_scan(s, root, mb, min_age, 50);
+            let _ = spawn_large_old_scan(s, root, mb, min_age, LARGE_OLD_DEFAULT_TOP, true);
         }
         GuiAction::SetLargeAgeFilter(af) => {
             let root = effective_disk_root(&s.gui, &s.home_dir);
-            let min_mb = s.gui.large_min_size_mb;
-            spawn_large_old_scan(s, root, min_mb, af.min_age_days(), 50);
+            let scanned_age_narrower = prev_large_scanned_min_age.is_some_and(|scanned| {
+                af.min_age_days()
+                    .is_none_or(|requested| requested < scanned)
+            });
+            if s.gui.large_files_scanned_root.as_deref() != Some(root.as_path())
+                || s.gui.large_files.is_empty()
+                || scanned_age_narrower
+            {
+                let min_mb = s.gui.large_min_size_mb;
+                let _ = spawn_large_old_scan(
+                    s,
+                    root,
+                    min_mb,
+                    af.min_age_days(),
+                    LARGE_OLD_DEFAULT_TOP,
+                    true,
+                );
+            }
+        }
+        GuiAction::ToggleLargeIncludeCloudPlaceholders => {
+            if s.gui.large_include_cloud_placeholders {
+                let root = effective_disk_root(&s.gui, &s.home_dir);
+                let min_mb = s.gui.large_min_size_mb;
+                let min_age = s.gui.large_age_filter.min_age_days();
+                let _ = spawn_large_old_scan(s, root, min_mb, min_age, LARGE_OLD_DEFAULT_TOP, true);
+            }
+        }
+        GuiAction::ResetLargeFileFilters => {
+            if prev_large_include_cloud || prev_large_scanned_min_age.is_some() {
+                let root = effective_disk_root(&s.gui, &s.home_dir);
+                let min_mb = s.gui.large_min_size_mb;
+                let _ = spawn_large_old_scan(s, root, min_mb, None, LARGE_OLD_DEFAULT_TOP, true);
+            }
+        }
+        GuiAction::PreviewLargeFile(path) => {
+            spawn_preview_file_safe(&mut s.gui, path);
         }
         GuiAction::RequestCleanLargeFiles => {
-            let items = s.gui.selected_large_file_clean_items();
-            open_clean_items_modal_or_feedback(
-                &mut s.gui,
-                "nav.section.disk",
-                items,
-                |items, mode| GuiConfirmAction::CleanItems {
-                    section: GuiSection::Disk,
-                    items,
-                    mode,
-                },
-            );
+            let lang = s.gui.active_lang();
+            if s.gui.backend_read_only {
+                let msg = tr(lang, "gui.cleaner.read_only_blocked").to_string();
+                s.gui.status_message = msg.clone();
+                s.gui
+                    .push_toast(GuiToastLevel::Warn, tr(lang, "nav.section.disk"), msg, None);
+            } else {
+                let items = s.gui.selected_large_files_as_basket_items();
+                if let Some(modal) =
+                    build_clean_large_files_modal(&s.gui, items.clone(), s.gui.deletion_mode)
+                {
+                    s.gui.confirm_modal = Some(modal);
+                    s.gui.basket_risk_review = Some(BasketRiskReviewState {
+                        scanning: true,
+                        reports: Vec::new(),
+                        error: None,
+                    });
+                    s.spawn_command(
+                        TaskSlot::BasketRisk,
+                        CoreCommand::InspectCollectorBasketRisks { items },
+                    );
+                } else {
+                    let msg = tr(lang, "status.nothing_selected").to_string();
+                    s.gui.status_message = msg.clone();
+                    s.gui
+                        .push_toast(GuiToastLevel::Warn, tr(lang, "nav.section.disk"), msg, None);
+                }
+            }
+        }
+        GuiAction::RequestCleanSingleLargeFile(path) => {
+            let lang = s.gui.active_lang();
+            if s.gui.backend_read_only {
+                let msg = tr(lang, "gui.cleaner.read_only_blocked").to_string();
+                s.gui.status_message = msg.clone();
+                s.gui
+                    .push_toast(GuiToastLevel::Warn, tr(lang, "nav.section.disk"), msg, None);
+            } else if is_likely_protected_large_path(&path) {
+                let msg = tr(lang, "gui.disk.protected_badge").to_string();
+                s.gui.status_message = msg.clone();
+                s.gui
+                    .push_toast(GuiToastLevel::Warn, tr(lang, "nav.section.disk"), msg, None);
+            } else if let Some(entry) = s.gui.large_files.iter().find(|e| e.path == path) {
+                let item = GuiState::large_file_to_basket_item(entry);
+                let items = vec![item];
+                if let Some(modal) =
+                    build_clean_large_files_modal(&s.gui, items.clone(), DeletionMode::Trash)
+                {
+                    s.gui.confirm_modal = Some(modal);
+                    s.gui.basket_risk_review = Some(BasketRiskReviewState {
+                        scanning: true,
+                        reports: Vec::new(),
+                        error: None,
+                    });
+                    s.spawn_command(
+                        TaskSlot::BasketRisk,
+                        CoreCommand::InspectCollectorBasketRisks { items },
+                    );
+                }
+            }
         }
         GuiAction::ScanExactDuplicates => {
             let root = if s.gui.disk_root.as_os_str().is_empty() {
@@ -6705,13 +7473,14 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             } else {
                 s.gui.disk_root.clone()
             };
-            s.tasks.spawn_command(
+            let _ = s.try_spawn_scan_cmd(
                 TaskSlot::Dupes,
                 CoreCommand::FindDuplicates {
                     root,
                     min_size_bytes: 1024,
                     include_empty_broken: false,
                 },
+                true,
             );
         }
         GuiAction::ScanHygiene => {
@@ -6720,8 +7489,11 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             } else {
                 s.gui.disk_root.clone()
             };
-            s.tasks
-                .spawn_command(TaskSlot::BrokenFiles, CoreCommand::ScanHygiene { root });
+            let _ = s.try_spawn_scan_cmd(
+                TaskSlot::HygieneScan,
+                CoreCommand::ScanHygiene { root },
+                true,
+            );
         }
         GuiAction::RequestCleanExactDuplicates => {
             let items = s.gui.selected_exact_duplicate_clean_items();
@@ -6747,13 +7519,14 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             } else {
                 s.gui.disk_root.clone()
             };
-            s.tasks.spawn_command(
+            let _ = s.try_spawn_scan_cmd(
                 TaskSlot::MediaDupes,
                 CoreCommand::FindMediaDuplicates {
                     root,
                     max_hamming_distance: s.gui.media_max_distance,
                     include_video: s.gui.media_include_video,
                 },
+                true,
             );
         }
         GuiAction::RequestCleanMediaDuplicates => {
@@ -6765,12 +7538,13 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             } else {
                 s.gui.disk_root.clone()
             };
-            s.tasks.spawn_command(
+            let _ = s.try_spawn_scan_cmd(
                 TaskSlot::BrokenFiles,
                 CoreCommand::ScanBrokenFiles {
                     root,
                     check_bad_extensions: true,
                 },
+                true,
             );
         }
         GuiAction::RequestCleanBrokenFiles => {
@@ -6798,8 +7572,8 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         }
         GuiAction::SaveDiskSnapshot { label } => {
             let root = effective_disk_root(&s.gui, &s.home_dir);
-            s.tasks.spawn_command(
-                TaskSlot::DiskTree,
+            s.spawn_command(
+                TaskSlot::Mutation,
                 CoreCommand::SaveDiskSnapshot {
                     root,
                     label,
@@ -6854,8 +7628,8 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 } else {
                     None
                 };
-                s.tasks.spawn_command(
-                    TaskSlot::DiskTree,
+                s.spawn_command(
+                    TaskSlot::Mutation,
                     CoreCommand::ExportDiskSnapshotNcdu {
                         snapshot_id,
                         root,
@@ -6902,13 +7676,14 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 .as_ref()
                 .map(|e| e.cloud_stats.placeholder_apparent_bytes)
                 .unwrap_or(0);
-            s.spawn_command(
+            let _ = s.try_spawn_scan_cmd(
                 TaskSlot::DiskMeta,
                 CoreCommand::InspectVolumeSpaceBreakdown {
                     root,
                     scanned_bytes,
                     cloud_apparent_bytes,
                 },
+                true,
             );
         }
         GuiAction::RequestCleanCollectorBasket => {
@@ -6930,11 +7705,11 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             }
         }
         GuiAction::ScanCloudStorage => {
-            s.tasks
-                .spawn_command(TaskSlot::CleanerScan, CoreCommand::ScanCloudStorage);
+            let _ =
+                s.try_spawn_scan_cmd(TaskSlot::CleanerScan, CoreCommand::ScanCloudStorage, true);
         }
         GuiAction::ScanCloudCleanItems => {
-            s.tasks.spawn_commands(
+            let _ = s.try_spawn_scan(
                 TaskSlot::CleanerScan,
                 vec![
                     CoreCommand::ScanCleaners {
@@ -6946,12 +7721,14 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                     },
                     CoreCommand::ScanCloudStorage,
                 ],
+                true,
             );
         }
         GuiAction::InspectBrowserDomainStorage => {
-            s.tasks.spawn_command(
+            let _ = s.try_spawn_scan_cmd(
                 TaskSlot::CleanerScan,
                 CoreCommand::InspectBrowserDomainStorage,
+                true,
             );
         }
         GuiAction::ToggleDomainAllowlist(_) | GuiAction::BatchSetDomainAllowlist { .. } => {
@@ -6965,32 +7742,34 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             );
         }
         GuiAction::ListBrowserExtensions => {
-            s.tasks
-                .spawn_command(TaskSlot::Apps, CoreCommand::ListBrowserExtensions);
+            let _ = s.try_spawn_scan_cmd(TaskSlot::Apps, CoreCommand::ListBrowserExtensions, true);
         }
         GuiAction::RefreshMonitorNow => {
             let (slot, cmds) = build_section_commands(&s.gui, &s.home_dir, GuiSection::Monitor);
-            s.spawn_commands(slot, cmds);
+            let _ = s.try_spawn_scan(slot, cmds, true);
         }
         GuiAction::SamplePredictiveSmart => {
-            s.tasks
-                .spawn_command(TaskSlot::MonitorInit, CoreCommand::SamplePredictiveSmart);
+            let _ = s.try_spawn_scan_cmd(
+                TaskSlot::MonitorInit,
+                CoreCommand::SamplePredictiveSmart,
+                true,
+            );
         }
         GuiAction::RefreshProcessBandwidth => {
-            s.tasks.spawn_command(
+            let _ = s.try_spawn_scan_cmd(
                 TaskSlot::MonitorInit,
                 CoreCommand::SampleProcessBandwidth {
                     enable_packet_probe: None,
                 },
+                true,
             );
         }
         GuiAction::RefreshDeepSensors => {
-            s.tasks
-                .spawn_command(TaskSlot::MonitorInit, CoreCommand::SampleDeepSensors);
+            let _ =
+                s.try_spawn_scan_cmd(TaskSlot::MonitorInit, CoreCommand::SampleDeepSensors, true);
         }
         GuiAction::RefreshBootProfile => {
-            s.tasks
-                .spawn_command(TaskSlot::MonitorInit, CoreCommand::ProfileBootTime);
+            let _ = s.try_spawn_scan_cmd(TaskSlot::MonitorInit, CoreCommand::ProfileBootTime, true);
         }
         GuiAction::RequestReapAgents { action, dry_run } => {
             if dry_run {
@@ -7016,15 +7795,16 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             }
         }
         GuiAction::SetRadarWindow(win) => {
-            s.tasks.spawn_command(
+            let _ = s.try_spawn_scan_cmd(
                 TaskSlot::Radar,
                 CoreCommand::GenerateJunkReport {
                     since_hours: win.since_hours(),
                 },
+                true,
             );
         }
         GuiAction::TakeJunkSnapshot => {
-            s.tasks.spawn_commands(
+            let _ = s.try_spawn_scan(
                 TaskSlot::Radar,
                 vec![
                     CoreCommand::TakeJunkSnapshot,
@@ -7032,11 +7812,12 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                         since_hours: s.gui.radar_since_hours,
                     },
                 ],
+                true,
             );
         }
         GuiAction::InstallRadarTimer => {
             let interval = s.gui.config.radar_interval_minutes.max(5);
-            s.tasks.spawn_command(
+            s.spawn_command(
                 TaskSlot::Radar,
                 CoreCommand::InstallRadarTimer {
                     interval_minutes: interval,
@@ -7044,8 +7825,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             );
         }
         GuiAction::UninstallRadarTimer => {
-            s.tasks
-                .spawn_command(TaskSlot::Radar, CoreCommand::UninstallRadarTimer);
+            s.spawn_command(TaskSlot::Radar, CoreCommand::UninstallRadarTimer);
         }
         GuiAction::ToggleSentinelService => {
             let installed = s
@@ -7058,7 +7838,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             } else {
                 CoreCommand::InstallSentinelService
             };
-            s.tasks.spawn_command(TaskSlot::Radar, cmd);
+            s.spawn_command(TaskSlot::Radar, cmd);
         }
         GuiAction::AcknowledgeSentinelEvent(id) => {
             s.spawn_command(
@@ -7067,7 +7847,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             );
         }
         GuiAction::BuildSentinelLeftoverItems(event_id) => {
-            s.tasks.spawn_command(
+            s.spawn_command(
                 TaskSlot::Radar,
                 CoreCommand::BuildSentinelLeftoverItems { event_id },
             );
@@ -7079,21 +7859,24 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             s.gui.list_pages.clear();
             s.gui.widgets.apps_search_edit.text = app_name;
             let (slot, cmds) = build_section_commands(&s.gui, &s.home_dir, GuiSection::AppsStartup);
-            s.tasks.spawn_commands(slot, cmds);
+            let _ = s.try_spawn_scan(slot, cmds, false);
         }
         GuiAction::RefreshAuditLogs => {
-            s.tasks
-                .spawn_command(TaskSlot::Radar, CoreCommand::ListAuditLogs { limit: 100 });
+            s.spawn_command(TaskSlot::Radar, CoreCommand::ListAuditLogs { limit: 100 });
         }
         GuiAction::RequestUninstallApp => {
             if let Some(review) = &mut s.gui.uninstall_review {
-                review.scanning = true;
-                review.scan_error = None;
                 let app_identifier = review.app.identifier.clone();
-                s.tasks.spawn_command(
+                if s.try_spawn_scan_cmd(
                     TaskSlot::Apps,
                     CoreCommand::ScanAppLeftovers { app_identifier },
-                );
+                    true,
+                ) == SpawnOutcome::Spawned
+                    && let Some(rev) = &mut s.gui.uninstall_review
+                {
+                    rev.scanning = true;
+                    rev.scan_error = None;
+                }
             }
         }
         GuiAction::RequestCleanOrphans => {
@@ -7104,9 +7887,10 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         }
         GuiAction::ScanAppFactoryReset => {
             if let Some(app) = s.gui.selected_installed_app().cloned() {
-                s.tasks.spawn_command(
+                let _ = s.try_spawn_scan_cmd(
                     TaskSlot::Apps,
                     CoreCommand::ScanAppFactoryReset { app: Box::new(app) },
+                    true,
                 );
             }
         }
@@ -7116,8 +7900,11 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             }
         }
         GuiAction::ScanForcedUninstall(target) => {
-            s.tasks
-                .spawn_command(TaskSlot::Apps, CoreCommand::ScanForcedUninstall { target });
+            let _ = s.try_spawn_scan_cmd(
+                TaskSlot::Apps,
+                CoreCommand::ScanForcedUninstall { target },
+                true,
+            );
         }
         GuiAction::RequestCleanForcedUninstallRemnants => {
             if let Some(modal) = build_clean_forced_uninstall_modal(&s.gui) {
@@ -7125,11 +7912,12 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             }
         }
         GuiAction::PlanUniversalUpgrade => {
-            s.tasks.spawn_command(
+            let _ = s.try_spawn_scan_cmd(
                 TaskSlot::Apps,
                 CoreCommand::PlanUniversalUpgrade {
                     policy_override: None,
                 },
+                true,
             );
         }
         GuiAction::RequestApplyUniversalUpgrade { dry_run } => {
@@ -7152,20 +7940,20 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             }
         }
         GuiAction::ExportMachineBundle { out_path } => {
-            s.tasks.spawn_command(
+            s.spawn_command(
                 TaskSlot::Apps,
                 CoreCommand::ExportMachineBundle { out_path },
             );
         }
         GuiAction::DiffMachineBundles { baseline_path } => {
-            s.tasks.spawn_command(
+            s.spawn_command(
                 TaskSlot::Apps,
                 CoreCommand::DiffMachineBundles { baseline_path },
             );
         }
         GuiAction::SetStartupEnabled { id, enabled } => {
             if let Some(entry) = s.gui.startup_entries.iter().find(|e| e.id == id).cloned() {
-                s.tasks.spawn_command(
+                s.spawn_command(
                     TaskSlot::Startup,
                     CoreCommand::SetStartupEnabled { entry, enabled },
                 );
@@ -7179,7 +7967,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 .and_then(|r| r.recommendations.iter().find(|x| x.id == id))
                 .cloned()
             {
-                s.tasks.spawn_command(
+                s.spawn_command(
                     TaskSlot::Optimize,
                     CoreCommand::ApplyOptimization {
                         recommendation: Box::new(rec),
@@ -7210,7 +7998,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         }
         GuiAction::OpenDevCacheSweepSchedule => {
             let (slot, cmds) = build_section_commands(&s.gui, &s.home_dir, GuiSection::Optimize);
-            s.spawn_commands(slot, cmds);
+            let _ = s.try_spawn_scan(slot, cmds, false);
         }
         GuiAction::SetHygieneSchedule {
             profile_name,
@@ -7218,7 +8006,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             interval_hours,
             stale_days,
         } => {
-            s.tasks.spawn_command(
+            s.spawn_command(
                 TaskSlot::Hygiene,
                 CoreCommand::SetHygieneSchedule {
                     profile_name,
@@ -7243,7 +8031,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                     .hygiene_timers
                     .get(&prof.name)
                     .is_some_and(|t| t.installed);
-                s.tasks.spawn_command(
+                s.spawn_command(
                     TaskSlot::Hygiene,
                     CoreCommand::SetHygieneSchedule {
                         profile_name,
@@ -7259,7 +8047,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             dry_run,
         } => {
             if dry_run {
-                s.tasks.spawn_command(
+                s.spawn_command(
                     TaskSlot::Hygiene,
                     CoreCommand::RunHygieneProfile {
                         profile_name,
@@ -7272,7 +8060,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             profile_name,
             interval_hours,
         } => {
-            s.tasks.spawn_command(
+            s.spawn_command(
                 TaskSlot::Hygiene,
                 CoreCommand::InstallHygieneTimer {
                     profile_name,
@@ -7281,18 +8069,16 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             );
         }
         GuiAction::UninstallHygieneTimer(profile_name) => {
-            s.tasks.spawn_command(
+            s.spawn_command(
                 TaskSlot::Hygiene,
                 CoreCommand::UninstallHygieneTimer { profile_name },
             );
         }
         GuiAction::RefreshDoctor => {
-            s.tasks
-                .spawn_command(TaskSlot::Optimize, CoreCommand::DetectPlatform);
+            s.spawn_command(TaskSlot::Optimize, CoreCommand::DetectPlatform);
         }
         GuiAction::RefreshTouchIdStatus => {
-            s.tasks
-                .spawn_command(TaskSlot::Optimize, CoreCommand::GetTouchIdStatus);
+            s.spawn_command(TaskSlot::Optimize, CoreCommand::GetTouchIdStatus);
         }
         GuiAction::RunTouchId { enabled, dry_run } => {
             if !dry_run && s.gui.profile.privilege == PrivilegeLevel::User {
@@ -7310,11 +8096,12 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             }
         }
         GuiAction::ScanUniversalApps => {
-            s.tasks.spawn_command(
+            let _ = s.try_spawn_scan_cmd(
                 TaskSlot::Optimize,
                 CoreCommand::ScanUniversalApps {
                     root: s.gui.slim_root.clone(),
                 },
+                true,
             );
         }
         GuiAction::DryRunSlimSelected => {
@@ -7364,7 +8151,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         }
         GuiAction::SetDeletionMode(DeletionMode::Shred) => {
             if s.gui.volume_sanitization.is_none() {
-                s.tasks.spawn_command(
+                s.spawn_command(
                     TaskSlot::Privacy,
                     CoreCommand::ProbeVolumeSanitization {
                         path: s.home_dir.clone(),
@@ -7373,9 +8160,11 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             }
         }
         GuiAction::ScanAiModels => {
-            s.gui.clear_dev_clean_report();
-            s.tasks
-                .spawn_command(TaskSlot::DevAiModels, CoreCommand::ScanAiModels);
+            if s.try_spawn_scan_cmd(TaskSlot::DevAiModels, CoreCommand::ScanAiModels, true)
+                == SpawnOutcome::Spawned
+            {
+                s.gui.clear_dev_clean_report();
+            }
         }
         GuiAction::DedupeAiClusterReflink { keep, targets } => {
             if !targets.is_empty() {
@@ -7422,9 +8211,14 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             }
         }
         GuiAction::ScanAgentStorage => {
-            s.gui.clear_dev_clean_report();
-            s.tasks
-                .spawn_command(TaskSlot::DevAgentStorage, CoreCommand::ScanAgentStorage);
+            if s.try_spawn_scan_cmd(
+                TaskSlot::DevAgentStorage,
+                CoreCommand::ScanAgentStorage,
+                true,
+            ) == SpawnOutcome::Spawned
+            {
+                s.gui.clear_dev_clean_report();
+            }
         }
         GuiAction::RequestCleanAgentStorage => {
             let items = s.gui.selected_agent_storage_clean_items();
@@ -7452,11 +8246,14 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             }
         }
         GuiAction::ScanGitHygiene => {
-            s.gui.clear_dev_clean_report();
-            s.tasks.spawn_command(
+            if s.try_spawn_scan_cmd(
                 TaskSlot::DevGitHygiene,
                 CoreCommand::ScanGitHygiene { roots: Vec::new() },
-            );
+                true,
+            ) == SpawnOutcome::Spawned
+            {
+                s.gui.clear_dev_clean_report();
+            }
         }
         GuiAction::RequestCleanSelectedWorktrees => {
             let (items, dirty_names, unmerged_names) = s.gui.selected_worktrees_for_clean();
@@ -7525,15 +8322,15 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             }
         }
         GuiAction::ScanDevInfra => {
-            s.tasks
-                .spawn_command(TaskSlot::DevInfra, CoreCommand::ScanDevInfra);
+            let _ = s.try_spawn_scan_cmd(TaskSlot::DevInfra, CoreCommand::ScanDevInfra, true);
         }
         GuiAction::AuditPersistence | GuiAction::TogglePersistenceHideVerifiedOs => {
-            s.tasks.spawn_command(
+            let _ = s.try_spawn_scan_cmd(
                 TaskSlot::Persistence,
                 CoreCommand::AuditPersistence {
                     hide_verified_os: s.gui.persistence_hide_verified_os,
                 },
+                true,
             );
         }
         GuiAction::LookupVirusTotalHash(sha256) => {
@@ -7552,7 +8349,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                     None,
                 );
             } else {
-                s.tasks.spawn_command(
+                s.spawn_command(
                     TaskSlot::VirusTotal,
                     CoreCommand::LookupVirusTotalHash { sha256 },
                 );
@@ -7564,7 +8361,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             } else {
                 ScanProfile::Quick
             };
-            s.tasks.spawn_command(
+            s.spawn_command(
                 TaskSlot::Plan,
                 CoreCommand::GenerateCleanupPlan {
                     profile,
@@ -7577,7 +8374,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             if let Some(plan) = s.gui.last_cleanup_plan.clone() {
                 match verify_cleanup_plan(&plan, None) {
                     Ok(()) => {
-                        s.tasks.spawn_command(
+                        s.spawn_command(
                             TaskSlot::Plan,
                             CoreCommand::CleanItems {
                                 items: plan.items,
@@ -7598,7 +8395,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             }
         }
         GuiAction::ProbeVolumeSanitization => {
-            s.tasks.spawn_command(
+            s.spawn_command(
                 TaskSlot::Privacy,
                 CoreCommand::ProbeVolumeSanitization {
                     path: s.home_dir.clone(),
@@ -7606,8 +8403,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             );
         }
         GuiAction::ScanOsTraces => {
-            s.tasks
-                .spawn_command(TaskSlot::Privacy, CoreCommand::ScanOsTraces);
+            let _ = s.try_spawn_scan_cmd(TaskSlot::Privacy, CoreCommand::ScanOsTraces, true);
         }
         GuiAction::RequestCleanOsTraces => {
             let items = s.gui.os_trace_clean_items();
@@ -7628,9 +8424,10 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             }
         }
         GuiAction::AuditSecretHygiene => {
-            s.tasks.spawn_command(
+            let _ = s.try_spawn_scan_cmd(
                 TaskSlot::Privacy,
                 CoreCommand::AuditSecretHygiene { max_files: 64 },
+                true,
             );
         }
         GuiAction::RequestFixSshKeyPermissions { path, dry_run } => {
@@ -7647,12 +8444,14 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             }
         }
         GuiAction::AuditPrivacyPermissions => {
-            s.tasks
-                .spawn_command(TaskSlot::Privacy, CoreCommand::AuditPrivacyPermissions);
+            let _ = s.try_spawn_scan_cmd(
+                TaskSlot::Privacy,
+                CoreCommand::AuditPrivacyPermissions,
+                true,
+            );
         }
         GuiAction::InspectFileMetadata(path) => {
-            s.tasks
-                .spawn_command(TaskSlot::Privacy, CoreCommand::InspectFileMetadata { path });
+            s.spawn_command(TaskSlot::Privacy, CoreCommand::InspectFileMetadata { path });
         }
         GuiAction::RequestScrubFileMetadata { paths, dry_run } => {
             if paths.is_empty() {
@@ -7694,12 +8493,14 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             }
         }
         GuiAction::CheckForUpdates => {
-            prepare_manual_update_check(&mut s.gui, false, false);
-            s.spawn_command(TaskSlot::Update, build_manual_update_check_cmd());
+            if s.try_spawn_scan_cmd(TaskSlot::Update, build_manual_update_check_cmd(), true)
+                == SpawnOutcome::Spawned
+            {
+                prepare_manual_update_check(&mut s.gui, false, false);
+            }
         }
         GuiAction::RefreshPermissions => {
-            s.tasks
-                .spawn_command(TaskSlot::Startup, CoreCommand::GetTouchIdStatus);
+            s.spawn_command(TaskSlot::Startup, CoreCommand::GetTouchIdStatus);
             spawn_permissions_task(
                 s,
                 PermissionsTaskOp::Inspect {
@@ -7730,16 +8531,42 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             }
         }
         GuiAction::GrantAllPermissions => {
-            s.tasks
-                .spawn_command(TaskSlot::Startup, CoreCommand::GetTouchIdStatus);
+            s.spawn_command(TaskSlot::Startup, CoreCommand::GetTouchIdStatus);
             spawn_permissions_task(s, PermissionsTaskOp::GrantAll);
+        }
+        GuiAction::StabilizeMacosSigning => {
+            spawn_stabilize_macos_signing(s);
         }
         GuiAction::ApplyVerifiedUpdate => {
             open_update_confirm_if_available(&mut s.gui, false);
         }
+        GuiAction::ApplyVerifiedUpdateFromPopup => {
+            if s.gui.active_background_work_for_update().is_empty() {
+                if !s.gui.update_applying
+                    && s.gui
+                        .update_check
+                        .as_ref()
+                        .is_some_and(|u| u.update_available)
+                {
+                    if s.gui.update_method == UpdateMethod::ExternalPackageManager {
+                        s.gui.update_modal_pending = false;
+                    } else {
+                        s.gui.update_available_modal = None;
+                        s.gui.update_modal_pending = false;
+                        start_local_normal_self_update(s);
+                    }
+                }
+            } else {
+                open_update_confirm_if_available(&mut s.gui, false);
+            }
+        }
         GuiAction::ForceApplyUpdate => {
             if let Some(cmd) = handle_update_check_or_prompt(&mut s.gui, true, false) {
-                s.spawn_command(TaskSlot::Update, cmd);
+                if matches!(cmd, CoreCommand::CheckUpdate { .. }) {
+                    let _ = s.try_spawn_scan_cmd(TaskSlot::Update, cmd, true);
+                } else {
+                    s.spawn_command(TaskSlot::Update, cmd);
+                }
             }
         }
         GuiAction::ConfirmForceUpdate => {
@@ -7754,7 +8581,11 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         }
         GuiAction::CheckAndUpdate => {
             if let Some(cmd) = handle_update_check_or_prompt(&mut s.gui, false, true) {
-                s.spawn_command(TaskSlot::Update, cmd);
+                if matches!(cmd, CoreCommand::CheckUpdate { .. }) {
+                    let _ = s.try_spawn_scan_cmd(TaskSlot::Update, cmd, true);
+                } else {
+                    s.spawn_command(TaskSlot::Update, cmd);
+                }
             }
         }
         GuiAction::RestartAfterUpdate => {
@@ -7901,6 +8732,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                     let cleared_after = load_logs_cleared_after(&paths);
                     let entries = read_recent_log_file_after(&log_path, 200, cleared_after)
                         .into_iter()
+                        .filter(|e| e.level >= broomie_core::DiagnosticLevel::Warn)
                         .map(|mut e| {
                             e.id = 0;
                             e
@@ -7923,8 +8755,11 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             });
         }
         GuiAction::RefreshRecoveryTrash => {
-            s.tasks
-                .spawn_command(TaskSlot::RecoveryMeta, CoreCommand::ScanTrashAndAuditUndo);
+            let _ = s.try_spawn_scan_cmd(
+                TaskSlot::RecoveryMeta,
+                CoreCommand::ScanTrashAndAuditUndo,
+                true,
+            );
         }
         GuiAction::RequestUndoAuditSession(session_id) => {
             if let Some(modal) = build_recovery_undo_audit_modal(&s.gui, &session_id) {
@@ -7936,8 +8771,11 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 if let Some(modal) = build_recovery_undo_audit_modal(&s.gui, &session_id) {
                     s.gui.confirm_modal = Some(modal);
                 } else {
-                    s.tasks
-                        .spawn_command(TaskSlot::RecoveryMeta, CoreCommand::ScanTrashAndAuditUndo);
+                    let _ = s.try_spawn_scan_cmd(
+                        TaskSlot::RecoveryMeta,
+                        CoreCommand::ScanTrashAndAuditUndo,
+                        true,
+                    );
                 }
             }
         }
@@ -7955,7 +8793,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             s.maybe_auto_fetch_recovery_details();
         }
         GuiAction::RefreshRecoverySnapshots => {
-            s.spawn_command(TaskSlot::RecoveryMeta, CoreCommand::ListSnapshots);
+            let _ = s.try_spawn_scan_cmd(TaskSlot::RecoveryMeta, CoreCommand::ListSnapshots, true);
         }
         GuiAction::SelectRecoverySnapshot(snapshot_id) => {
             s.last_auto_fetched_snapshot = Some(snapshot_id.clone());
@@ -7969,7 +8807,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         }
         GuiAction::BrowseSnapshotPath(rel_path) => {
             if let Some(snapshot_id) = s.gui.recovery.selected_snapshot_id.clone() {
-                s.tasks.spawn_command(
+                s.spawn_command(
                     TaskSlot::RecoveryMeta,
                     CoreCommand::BrowseSnapshotDir {
                         snapshot_id,
@@ -7982,7 +8820,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             if let Some(snapshot_id) = s.gui.recovery.selected_snapshot_id.clone() {
                 let mut next_rel = s.gui.recovery.snapshot_rel_path.clone();
                 next_rel.pop();
-                s.tasks.spawn_command(
+                s.spawn_command(
                     TaskSlot::RecoveryMeta,
                     CoreCommand::BrowseSnapshotDir {
                         snapshot_id,
@@ -7997,12 +8835,13 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             }
         }
         GuiAction::RefreshRecoveryDrives => {
-            s.tasks.spawn_commands(
+            let _ = s.try_spawn_scan(
                 TaskSlot::RecoveryMeta,
                 vec![
                     CoreCommand::ListRecoveryDrives,
                     CoreCommand::SamplePredictiveSmart,
                 ],
+                true,
             );
         }
         GuiAction::SelectRecoverySource(source_path) => {
@@ -8045,32 +8884,32 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             if !s.gui.recovery.blocks_deep_scan_until_unlocked()
                 && let Some(source_path) = s.gui.recovery.selected_source_path.clone()
             {
-                s.gui.recovery.clear_candidates();
-                s.gui.recovery.virtual_tree.clear();
-                #[cfg(feature = "rune-ui")]
-                {
-                    s.gui.widgets.sync_recovery_tree(&[]);
-                    s.gui.widgets.recovery_preview_pixels = None;
-                }
-                s.gui.recovery.selected_candidate_ids.clear();
-                s.gui.recovery.focused_candidate_id = None;
-                s.gui.recovery.preview = None;
-                s.gui.status_message =
-                    tr(s.gui.active_lang(), "recovery.status.scanning").to_string();
                 let categories = recovery_scan_categories(&s.gui.recovery.selected_categories);
-                s.spawn_command(
-                    TaskSlot::RecoveryScan,
-                    CoreCommand::StartRecoveryScan {
-                        source_path,
-                        mode: s.gui.recovery.scan_mode,
-                        categories,
-                        resume_session_id: None,
-                        allow_failing_drive: s.gui.recovery.allow_failing_drive,
-                        unlocked_session_id: s.gui.recovery.active_unlocked_session_id.clone(),
-                        nsrl_skip_known_good: Some(s.gui.recovery.nsrl_skip_known_good),
-                    },
-                );
-                s.gui.recovery.scanning = true;
+                let cmd = CoreCommand::StartRecoveryScan {
+                    source_path,
+                    mode: s.gui.recovery.scan_mode,
+                    categories,
+                    resume_session_id: None,
+                    allow_failing_drive: s.gui.recovery.allow_failing_drive,
+                    unlocked_session_id: s.gui.recovery.active_unlocked_session_id.clone(),
+                    nsrl_skip_known_good: Some(s.gui.recovery.nsrl_skip_known_good),
+                };
+                if s.try_spawn_scan_cmd(TaskSlot::RecoveryScan, cmd, true) == SpawnOutcome::Spawned
+                {
+                    s.gui.recovery.clear_candidates();
+                    s.gui.recovery.virtual_tree.clear();
+                    #[cfg(feature = "rune-ui")]
+                    {
+                        s.gui.widgets.sync_recovery_tree(&[]);
+                        s.gui.widgets.recovery_preview_pixels = None;
+                    }
+                    s.gui.recovery.selected_candidate_ids.clear();
+                    s.gui.recovery.focused_candidate_id = None;
+                    s.gui.recovery.preview = None;
+                    s.gui.status_message =
+                        tr(s.gui.active_lang(), "recovery.status.scanning").to_string();
+                    s.gui.recovery.scanning = true;
+                }
             }
         }
         GuiAction::SubmitRecoveryScanBackgroundJob => {
@@ -8102,7 +8941,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         ))
         | GuiAction::FocusRecoveryCandidate(candidate_id) => {
             if let Some(session_id) = s.gui.recovery.active_session_id.clone() {
-                s.tasks.spawn_command(
+                s.spawn_command(
                     TaskSlot::RecoveryPreview,
                     CoreCommand::PreviewRecoveryCandidate {
                         session_id,
@@ -8114,7 +8953,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         }
         GuiAction::SetRecoveryExportDest(dest_dir) => {
             if let Some(source_path) = s.gui.recovery.selected_source_path.clone() {
-                s.tasks.spawn_command(
+                s.spawn_command(
                     TaskSlot::RecoveryMeta,
                     CoreCommand::CheckRecoveryDestination {
                         source_path,
@@ -8158,7 +8997,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 })
                 .or_else(|| s.gui.recovery.selected_source_path.clone());
             if let Some(source_path) = source_path {
-                s.tasks.spawn_command(
+                s.spawn_command(
                     TaskSlot::RecoveryMeta,
                     CoreCommand::CheckRecoveryDestination {
                         source_path,
@@ -8169,7 +9008,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         }
         GuiAction::SetRecoveryImageDest(dest_dir) => {
             if let Some(source_path) = s.gui.recovery.selected_source_path.clone() {
-                s.tasks.spawn_command(
+                s.spawn_command(
                     TaskSlot::RecoveryMeta,
                     CoreCommand::CheckRecoveryDestination {
                         source_path,
@@ -8248,9 +9087,10 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         }
         GuiAction::SearchLostPartitions => {
             if let Some(source_path) = s.gui.recovery.selected_source_path.clone() {
-                s.spawn_command(
+                let _ = s.try_spawn_scan_cmd(
                     TaskSlot::RecoveryMeta,
                     CoreCommand::SearchLostPartitions { source_path },
+                    true,
                 );
             }
         }
@@ -8281,25 +9121,30 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                     max_file_size: None,
                     include_resident_data: true,
                 });
-                s.gui.recovery.sub_tab = RecoverySubTab::DeepScan;
-                s.gui.recovery.clear_candidates();
-                s.gui.recovery.virtual_tree.clear();
-                #[cfg(feature = "rune-ui")]
+                let cmd = CoreCommand::ScanLostPartition {
+                    source_path,
+                    partition_offset: start_offset,
+                    partition_length: size_bytes,
+                    config,
+                    unlocked_session_id: s.gui.recovery.active_unlocked_session_id.clone(),
+                };
+                if s.try_spawn_scan_cmd(TaskSlot::RecoveryScan, cmd, true) == SpawnOutcome::Spawned
                 {
-                    s.gui.widgets.sync_recovery_tree(&[]);
-                    s.gui.widgets.recovery_preview_pixels = None;
+                    s.gui.recovery.sub_tab = RecoverySubTab::DeepScan;
+                    s.gui.recovery.clear_candidates();
+                    s.gui.recovery.virtual_tree.clear();
+                    #[cfg(feature = "rune-ui")]
+                    {
+                        s.gui.widgets.sync_recovery_tree(&[]);
+                        s.gui.widgets.recovery_preview_pixels = None;
+                    }
+                    s.gui.recovery.selected_candidate_ids.clear();
+                    s.gui.recovery.focused_candidate_id = None;
+                    s.gui.recovery.preview = None;
+                    s.gui.status_message =
+                        tr(s.gui.active_lang(), "recovery.partitions.virtual_scan").to_string();
+                    s.gui.recovery.scanning = true;
                 }
-                s.gui.recovery.scanning = true;
-                s.spawn_command(
-                    TaskSlot::RecoveryScan,
-                    CoreCommand::ScanLostPartition {
-                        source_path,
-                        partition_offset: start_offset,
-                        partition_length: size_bytes,
-                        config,
-                        unlocked_session_id: s.gui.recovery.active_unlocked_session_id.clone(),
-                    },
-                );
             }
         }
         GuiAction::SubmitRecoveryImageBackgroundJob => {
@@ -8374,22 +9219,23 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                     .find(|sess| sess.id == session_id)
                     .cloned()
             {
-                s.gui.recovery.sub_tab = crate::state::RecoverySubTab::DeepScan;
-                s.gui.recovery.selected_source_path = Some(PathBuf::from(&sess.source_path));
+                let source_path = PathBuf::from(&sess.source_path);
                 let categories = recovery_scan_categories(&s.gui.recovery.selected_categories);
-                s.spawn_command(
-                    TaskSlot::RecoveryScan,
-                    CoreCommand::StartRecoveryScan {
-                        source_path: PathBuf::from(sess.source_path),
-                        mode: s.gui.recovery.scan_mode,
-                        categories,
-                        resume_session_id: Some(session_id),
-                        allow_failing_drive: s.gui.recovery.allow_failing_drive,
-                        unlocked_session_id: s.gui.recovery.active_unlocked_session_id.clone(),
-                        nsrl_skip_known_good: Some(s.gui.recovery.nsrl_skip_known_good),
-                    },
-                );
-                s.gui.recovery.scanning = true;
+                let cmd = CoreCommand::StartRecoveryScan {
+                    source_path: source_path.clone(),
+                    mode: s.gui.recovery.scan_mode,
+                    categories,
+                    resume_session_id: Some(session_id),
+                    allow_failing_drive: s.gui.recovery.allow_failing_drive,
+                    unlocked_session_id: s.gui.recovery.active_unlocked_session_id.clone(),
+                    nsrl_skip_known_good: Some(s.gui.recovery.nsrl_skip_known_good),
+                };
+                if s.try_spawn_scan_cmd(TaskSlot::RecoveryScan, cmd, true) == SpawnOutcome::Spawned
+                {
+                    s.gui.recovery.sub_tab = crate::state::RecoverySubTab::DeepScan;
+                    s.gui.recovery.selected_source_path = Some(source_path);
+                    s.gui.recovery.scanning = true;
+                }
             }
         }
         GuiAction::RequestDeleteRecoverySession(session_id) => {
@@ -8400,7 +9246,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         }
         GuiAction::StepRecoveryHexSector(_) | GuiAction::SetRecoveryHexOffset(_) => {
             if let Some(source_path) = s.gui.recovery.selected_source_path.clone() {
-                s.tasks.spawn_command(
+                s.spawn_command(
                     TaskSlot::RecoveryMeta,
                     CoreCommand::ReadRecoverySourceHex {
                         source_path,
@@ -8554,12 +9400,13 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         }
         GuiAction::InspectPackageDiskOwnership => {
             let root = effective_disk_root(&s.gui, &s.home_dir);
-            s.spawn_command(
+            let _ = s.try_spawn_scan_cmd(
                 TaskSlot::DiskMeta,
                 CoreCommand::InspectPackageDiskOwnership {
                     root,
                     max_files: 5_000,
                 },
+                true,
             );
         }
         GuiAction::CompleteOnboarding | GuiAction::SkipOnboarding => {
@@ -8569,14 +9416,17 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         GuiAction::DropFiles(paths) => match handle_drop_files(&mut s.gui, &paths) {
             DropRouteOutcome::Apps(app_path) => {
                 if s.gui.installed_apps.is_empty() {
-                    s.tasks
-                        .spawn_command(TaskSlot::Apps, CoreCommand::ListInstalledApps);
-                } else if s.gui.selected_app_id.is_none() && app_path.exists() {
-                    s.gui.widgets.inspector_pane.set_open(true);
-                    s.tasks.spawn_command(
+                    let _ =
+                        s.try_spawn_scan_cmd(TaskSlot::Apps, CoreCommand::ListInstalledApps, false);
+                } else if s.gui.selected_app_id.is_none()
+                    && app_path.exists()
+                    && s.try_spawn_scan_cmd(
                         TaskSlot::Apps,
                         CoreCommand::ScanForcedUninstall { target: app_path },
-                    );
+                        true,
+                    ) == SpawnOutcome::Spawned
+                {
+                    s.gui.widgets.inspector_pane.set_open(true);
                 }
             }
             DropRouteOutcome::Directory(_) => {
@@ -8603,15 +9453,18 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             if let Some(_path) = apply_keyboard_nav_activate(&mut s.gui)
                 && let Some(scan_path) = s.gui.active_disk_node_needs_drill_scan()
             {
-                s.gui.disk_drill_scanning_path = Some(scan_path.clone());
-                s.gui.busy = true;
-                s.spawn_command(
+                if s.try_spawn_scan_cmd(
                     TaskSlot::DiskTree,
                     CoreCommand::ScanDisk {
-                        root: scan_path,
+                        root: scan_path.clone(),
                         max_depth: Some(2),
                     },
-                );
+                    true,
+                ) == SpawnOutcome::Spawned
+                {
+                    s.gui.disk_drill_scanning_path = Some(scan_path);
+                    s.gui.busy = true;
+                }
             } else if s.gui.section == GuiSection::Recovery
                 && matches!(
                     s.gui.recovery.sub_tab,
@@ -8652,8 +9505,8 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         GuiAction::ExportDiskSnapshotNcdu2 { root, out_path } => {
             let target_root = root.unwrap_or_else(|| effective_disk_root(&s.gui, &s.home_dir));
             if let Some(path) = out_path {
-                s.tasks.spawn_command(
-                    TaskSlot::DiskTree,
+                s.spawn_command(
+                    TaskSlot::Mutation,
                     CoreCommand::ExportDiskSnapshotNcdu2 {
                         root: target_root,
                         out_path: path,
@@ -8683,11 +9536,14 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         }
         GuiAction::InspectBtrfsCompsize(path) => {
             let target = path.unwrap_or_else(|| effective_disk_root(&s.gui, &s.home_dir));
-            s.gui.busy = true;
-            s.spawn_command(
+            if s.try_spawn_scan_cmd(
                 TaskSlot::DiskMeta,
                 CoreCommand::InspectBtrfsCompsize { path: target },
-            );
+                true,
+            ) == SpawnOutcome::Spawned
+            {
+                s.gui.busy = true;
+            }
         }
         GuiAction::SaveCustomDiskHook | GuiAction::DeleteCustomDiskHook(_) => {
             let cfg = s.gui.config.clone();
@@ -8758,31 +9614,34 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         }
         GuiAction::SetAgentsSubView(sv) => match sv {
             AgentsSubView::UsageCost if s.gui.agent_usage.is_none() => {
-                s.spawn_command(
+                let _ = s.try_spawn_scan_cmd(
                     TaskSlot::Agents,
                     CoreCommand::ScanAgentUsage {
                         persist_offsets: false,
                     },
+                    false,
                 );
             }
             AgentsSubView::McpSecurity if s.gui.mcp_security.is_none() => {
-                s.spawn_command(
+                let _ = s.try_spawn_scan_cmd(
                     TaskSlot::Agents,
                     CoreCommand::AuditMcpSecurity {
                         probe_live_schemas: s.gui.mcp_probe_live,
                         project_roots: Vec::new(),
                     },
+                    false,
                 );
             }
             AgentsSubView::FlightRecorder
                 if s.gui.flight_sessions.is_empty() || s.gui.mcp_firewall.is_none() =>
             {
-                s.spawn_commands(
+                let _ = s.try_spawn_scan(
                     TaskSlot::Agents,
                     vec![
                         CoreCommand::ListAgentFlightSessions { limit: 30 },
                         CoreCommand::SampleMcpFirewall,
                     ],
+                    false,
                 );
             }
             _ => {}
@@ -8790,29 +9649,36 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         GuiAction::SetRadarSubView(RadarSubView::CausalForensics)
             if s.gui.causal_forensics.is_none() =>
         {
-            s.spawn_command(
+            let _ = s.try_spawn_scan_cmd(
                 TaskSlot::Radar,
                 CoreCommand::BuildCausalForensicsGraph {
                     since_hours: s.gui.radar_since_hours,
                 },
+                false,
             );
         }
         GuiAction::ScanAgentUsage { persist_offsets } => {
-            s.gui.busy = true;
-            s.spawn_command(
+            if s.try_spawn_scan_cmd(
                 TaskSlot::Agents,
                 CoreCommand::ScanAgentUsage { persist_offsets },
-            );
+                true,
+            ) == SpawnOutcome::Spawned
+            {
+                s.gui.busy = true;
+            }
         }
         GuiAction::AuditMcpSecurity { probe_live_schemas } => {
-            s.gui.busy = true;
-            s.spawn_command(
+            if s.try_spawn_scan_cmd(
                 TaskSlot::Agents,
                 CoreCommand::AuditMcpSecurity {
                     probe_live_schemas,
                     project_roots: Vec::new(),
                 },
-            );
+                true,
+            ) == SpawnOutcome::Spawned
+            {
+                s.gui.busy = true;
+            }
         }
         GuiAction::PinMcpBaseline { server_id, approve } => {
             s.spawn_command(
@@ -8846,18 +9712,21 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             }
         }
         GuiAction::AuditSecretHygieneAdvanced => {
-            s.gui.busy = true;
-            s.spawn_command(
+            if s.try_spawn_scan_cmd(
                 TaskSlot::Privacy,
                 CoreCommand::AuditSecretHygieneAdvanced {
                     max_files: 64,
                     cel_filter: s.gui.secret_cel_filter.clone(),
                     verify_live: s.gui.secret_verify_live,
                 },
-            );
+                true,
+            ) == SpawnOutcome::Spawned
+            {
+                s.gui.busy = true;
+            }
         }
         GuiAction::SampleMcpFirewall => {
-            s.spawn_command(TaskSlot::Agents, CoreCommand::SampleMcpFirewall);
+            let _ = s.try_spawn_scan_cmd(TaskSlot::Agents, CoreCommand::SampleMcpFirewall, true);
         }
         GuiAction::RefreshAgentFlightSessions => {
             s.spawn_command(
@@ -8954,11 +9823,14 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             );
         }
         GuiAction::BuildCausalForensicsGraph { since_hours } => {
-            s.gui.busy = true;
-            s.spawn_command(
+            if s.try_spawn_scan_cmd(
                 TaskSlot::Radar,
                 CoreCommand::BuildCausalForensicsGraph { since_hours },
-            );
+                true,
+            ) == SpawnOutcome::Spawned
+            {
+                s.gui.busy = true;
+            }
         }
         GuiAction::RequestForensicsRemediate(action) => {
             s.gui.confirm_modal = Some(build_forensics_remediate_confirm_modal(
@@ -9091,30 +9963,33 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             s.gui.monitor_apps_view = v;
             if v {
                 let inc = s.gui.monitor_show_bg_services;
-                s.spawn_command(
-                    TaskSlot::MonitorTick,
+                let _ = s.try_spawn_scan_cmd(
+                    TaskSlot::MonitorProbe,
                     CoreCommand::SampleAggregatedApps {
                         include_background_services: inc,
                     },
+                    false,
                 );
             }
         }
         GuiAction::ToggleMonitorShowBgServices => {
             let inc = s.gui.monitor_show_bg_services;
-            s.spawn_command(
-                TaskSlot::MonitorTick,
+            let _ = s.try_spawn_scan_cmd(
+                TaskSlot::MonitorProbe,
                 CoreCommand::SampleAggregatedApps {
                     include_background_services: inc,
                 },
+                true,
             );
         }
         GuiAction::RefreshAggregatedApps => {
             let inc = s.gui.monitor_show_bg_services;
-            s.spawn_command(
-                TaskSlot::MonitorTick,
+            let _ = s.try_spawn_scan_cmd(
+                TaskSlot::MonitorProbe,
                 CoreCommand::SampleAggregatedApps {
                     include_background_services: inc,
                 },
+                true,
             );
         }
         GuiAction::InspectFileLocks(target_paths) => {
@@ -9229,23 +10104,36 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         | GuiAction::RefreshNetworkTimeMachine => {
             let proc_f = s.gui.net_tm_process_filter.trim();
             let country_f = s.gui.net_tm_country_filter.trim();
-            s.spawn_command(
-                TaskSlot::MonitorTick,
+            let notify = matches!(
+                action,
+                GuiAction::SetNetworkTimeMachineWindow(_) | GuiAction::RefreshNetworkTimeMachine
+            );
+            let _ = s.try_spawn_scan_cmd(
+                TaskSlot::MonitorProbe,
                 CoreCommand::SampleNetworkTimeline {
                     since_hours: s.gui.net_tm_since_hours,
                     bucket_secs: 60,
                     process_filter: (!proc_f.is_empty()).then(|| proc_f.to_string()),
                     country_filter: (!country_f.is_empty()).then(|| country_f.to_string()),
                 },
+                notify,
             );
         }
         GuiAction::RefreshNetworkAnomalies => {
-            s.spawn_command(TaskSlot::MonitorTick, CoreCommand::SampleNetworkAnomalies);
+            let _ = s.try_spawn_scan_cmd(
+                TaskSlot::MonitorProbe,
+                CoreCommand::SampleNetworkAnomalies,
+                true,
+            );
         }
         GuiAction::ToggleNetworkSilentMode => {
             let cfg = s.gui.config.clone();
             s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
-            s.spawn_command(TaskSlot::MonitorTick, CoreCommand::SampleNetworkAnomalies);
+            let _ = s.try_spawn_scan_cmd(
+                TaskSlot::MonitorProbe,
+                CoreCommand::SampleNetworkAnomalies,
+                false,
+            );
         }
         GuiAction::ExportNetworkPcap {
             out_path,
@@ -9319,11 +10207,14 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             } else {
                 s.gui.hygiene_scan_root.clone()
             };
-            s.gui.busy = true;
-            s.spawn_command(
-                TaskSlot::CleanerScan,
+            if s.try_spawn_scan_cmd(
+                TaskSlot::HygieneScan,
                 CoreCommand::ScanFilenameSanitize { root },
-            );
+                true,
+            ) == SpawnOutcome::Spawned
+            {
+                s.gui.busy = true;
+            }
         }
         GuiAction::ScanCorruptedVideosAndElf => {
             let root = if s.gui.hygiene_scan_root.as_os_str().is_empty() {
@@ -9331,14 +10222,17 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             } else {
                 s.gui.hygiene_scan_root.clone()
             };
-            s.gui.busy = true;
-            s.spawn_command(
-                TaskSlot::CleanerScan,
+            if s.try_spawn_scan_cmd(
+                TaskSlot::HygieneScan,
                 CoreCommand::ScanCorruptedVideosAndElf {
                     root,
                     min_elf_bytes: 4096,
                 },
-            );
+                true,
+            ) == SpawnOutcome::Spawned
+            {
+                s.gui.busy = true;
+            }
         }
         GuiAction::ScanPupThreats => {
             let custom_roots = if s.gui.hygiene_scan_root.as_os_str().is_empty() {
@@ -9346,11 +10240,14 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             } else {
                 vec![s.gui.hygiene_scan_root.clone()]
             };
-            s.gui.busy = true;
-            s.spawn_command(
+            if s.try_spawn_scan_cmd(
                 TaskSlot::CleanerScan,
                 CoreCommand::ScanPupThreats { custom_roots },
-            );
+                true,
+            ) == SpawnOutcome::Spawned
+            {
+                s.gui.busy = true;
+            }
         }
         GuiAction::RefreshQuarantineEntries => {
             s.spawn_command(
@@ -9603,9 +10500,8 @@ fn dispatch_live_v14(s: &mut RuneAppState, action: GuiAction) {
                         .map(str::to_string)
                         .collect()
                 };
-                if !patterns.is_empty() {
-                    s.gui.busy = true;
-                    s.spawn_command(
+                if !patterns.is_empty()
+                    && s.try_spawn_scan_cmd(
                         TaskSlot::RecoveryScan,
                         CoreCommand::SearchUnallocatedKeywords {
                             source_path,
@@ -9619,7 +10515,10 @@ fn dispatch_live_v14(s: &mut RuneAppState, action: GuiAction) {
                             use_free_map: s.gui.recovery.keyword_use_free_map,
                             unlocked_session_id: s.gui.recovery.active_unlocked_session_id.clone(),
                         },
-                    );
+                        true,
+                    ) == SpawnOutcome::Spawned
+                {
+                    s.gui.busy = true;
                 }
             }
         }
@@ -9679,13 +10578,13 @@ fn dispatch_live_v14(s: &mut RuneAppState, action: GuiAction) {
             let config = s.gui.recovery.virtual_raid_config();
             if !config.members.is_empty() {
                 let categories = recovery_scan_categories(&s.gui.recovery.selected_categories);
-                s.gui.busy = true;
-                s.spawn_command(
-                    if run_scan {
-                        TaskSlot::RecoveryScan
-                    } else {
-                        TaskSlot::RecoveryMeta
-                    },
+                let slot = if run_scan {
+                    TaskSlot::RecoveryScan
+                } else {
+                    TaskSlot::RecoveryMeta
+                };
+                if s.try_spawn_scan_cmd(
+                    slot,
                     CoreCommand::ScanVirtualRaid {
                         config,
                         mode: run_scan.then_some(s.gui.recovery.scan_mode),
@@ -9693,7 +10592,11 @@ fn dispatch_live_v14(s: &mut RuneAppState, action: GuiAction) {
                         unlocked_session_id: s.gui.recovery.active_unlocked_session_id.clone(),
                         run_scan,
                     },
-                );
+                    true,
+                ) == SpawnOutcome::Spawned
+                {
+                    s.gui.busy = true;
+                }
             }
         }
         GuiAction::DiffSnapperSnapshots => {
@@ -9716,12 +10619,14 @@ fn dispatch_live_v14(s: &mut RuneAppState, action: GuiAction) {
         }
         GuiAction::ScanRemoteDiskSsh => {
             let uri = s.gui.remote_ssh_uri.trim().to_string();
-            if !uri.is_empty() {
-                s.gui.busy = true;
-                s.spawn_command(
+            if !uri.is_empty()
+                && s.try_spawn_scan_cmd(
                     TaskSlot::DiskMeta,
                     CoreCommand::ScanRemoteDiskSsh { target_uri: uri },
-                );
+                    true,
+                ) == SpawnOutcome::Spawned
+            {
+                s.gui.busy = true;
             }
         }
         GuiAction::ProbeSmartStoryAndBenchmark {
@@ -9741,15 +10646,18 @@ fn dispatch_live_v14(s: &mut RuneAppState, action: GuiAction) {
                     Some(s.gui.disk_root.clone())
                 }
             });
-            s.gui.busy = true;
-            s.spawn_command(
+            if s.try_spawn_scan_cmd(
                 TaskSlot::DiskMeta,
                 CoreCommand::ProbeSmartStoryAndBenchmark {
                     device_id,
                     run_benchmark,
                     benchmark_dir: effective_dir,
                 },
-            );
+                true,
+            ) == SpawnOutcome::Spawned
+            {
+                s.gui.busy = true;
+            }
         }
         GuiAction::ExportRmaDiagnosticBundle { out_path } => {
             let resolved_out_path = if out_path.is_relative() {
@@ -9774,9 +10682,8 @@ fn dispatch_live_v14(s: &mut RuneAppState, action: GuiAction) {
         }
         GuiAction::RunEcmpTraceroute => {
             let target = s.gui.ecmp_target_host.trim().to_string();
-            if !target.is_empty() {
-                s.gui.busy = true;
-                s.spawn_command(
+            if !target.is_empty()
+                && s.try_spawn_scan_cmd(
                     TaskSlot::MonitorProbe,
                     CoreCommand::RunEcmpTraceroute {
                         config: EcmpProbeConfig {
@@ -9785,7 +10692,10 @@ fn dispatch_live_v14(s: &mut RuneAppState, action: GuiAction) {
                             ..EcmpProbeConfig::default()
                         },
                     },
-                );
+                    true,
+                ) == SpawnOutcome::Spawned
+            {
+                s.gui.busy = true;
             }
         }
         GuiAction::ApplyPrometheusBindSetting => {
@@ -9809,16 +10719,18 @@ fn dispatch_live_v14(s: &mut RuneAppState, action: GuiAction) {
                 .filter(|h| !h.is_empty())
                 .map(str::to_string)
                 .collect();
-            if !hosts.is_empty() {
-                s.gui.busy = true;
-                s.spawn_command(
-                    TaskSlot::Mutation,
+            if !hosts.is_empty()
+                && s.try_spawn_scan_cmd(
+                    TaskSlot::Plan,
                     CoreCommand::PlanRemoteUpgrade {
                         hosts,
                         pre_hook: None,
                         post_hook: None,
                     },
-                );
+                    true,
+                ) == SpawnOutcome::Spawned
+            {
+                s.gui.busy = true;
             }
         }
         GuiAction::ApplyRemoteUpgrade { dry_run: true } => {
@@ -9945,6 +10857,18 @@ fn spawn_reveal_in_file_manager(path: PathBuf) {
 }
 
 fn submit_daemon_job_helper(s: &mut RuneAppState, label: String, cmd: CoreCommand) {
+    if let Some(key) = broomie_core::scan_dedup_key(&cmd) {
+        let running_locally = s.tasks.has_active_dedup_key(key);
+        let running_in_daemon = s.gui.background_jobs.iter().any(|j| {
+            j.state == broomie_core::BackgroundJobState::Running
+                && j.dedup_key.as_deref() == Some(key)
+        });
+        if running_locally || running_in_daemon {
+            let lang = s.gui.active_lang();
+            s.gui.status_message = tr_fmt(lang, "tasks.already_running", &[("label", &label)]);
+            return;
+        }
+    }
     let Some(ctrl) = s.backend.daemon_control() else {
         let lang = s.gui.active_lang();
         s.gui.push_toast(
@@ -9956,6 +10880,8 @@ fn submit_daemon_job_helper(s: &mut RuneAppState, label: String, cmd: CoreComman
         return;
     };
     let (cmd_module, cmd_feature) = cmd.feature_context();
+    let submitted_at = chrono::Utc::now();
+    let submitted_label = label.clone();
     let handle = s.app_handle.clone();
     s.rt_handle.spawn(async move {
         match ctrl.submit_background_job(label, cmd).await {
@@ -9963,14 +10889,27 @@ fn submit_daemon_job_helper(s: &mut RuneAppState, label: String, cmd: CoreComman
                 let jobs = ctrl.list_background_jobs().await.unwrap_or_default();
                 handle.update(move |app: &mut RuneAppState, tx: &mut Tx| {
                     let lang = app.gui.active_lang();
+                    let already_known = app.gui.background_jobs.iter().any(|j| {
+                        j.job_id == info.job_id
+                            && j.state == broomie_core::BackgroundJobState::Running
+                    });
+                    let looks_preexisting = info.event_count > 0
+                        || info.label != submitted_label
+                        || (submitted_at - info.started_at) > chrono::TimeDelta::milliseconds(250);
                     app.gui.background_jobs = jobs;
-                    app.gui.jobs_drawer_open = true;
-                    app.gui.push_toast(
-                        GuiToastLevel::Info,
-                        tr(lang, "jobs.title"),
-                        tr_fmt(lang, "toast.jobs.submitted", &[("label", &info.label)]),
-                        None,
-                    );
+                    if already_known || looks_preexisting {
+                        app.gui.status_message =
+                            tr_fmt(lang, "tasks.already_running", &[("label", &info.label)]);
+                    } else {
+                        app.gui.jobs_drawer_open = true;
+                        app.gui.push_toast(
+                            GuiToastLevel::Info,
+                            tr(lang, "jobs.title"),
+                            tr_fmt(lang, "toast.jobs.submitted", &[("label", &info.label)]),
+                            None,
+                        );
+                    }
+                    app.sync_tray_menu();
                     schedule_toast_prune(&app.gui, tx);
                 });
             }
@@ -10192,7 +11131,7 @@ fn execute_confirmed_action_with_basket_flag(
             profile_name,
             dry_run,
         } => {
-            s.tasks.spawn_command(
+            s.spawn_command(
                 TaskSlot::Hygiene,
                 CoreCommand::RunHygieneProfile {
                     profile_name,
@@ -10261,7 +11200,7 @@ fn execute_confirmed_action_with_basket_flag(
             };
             s.gui.pending_lock_retry_command = (!dry_run).then(|| Box::new(cmd.clone()));
             s.gui.pending_lock_retry_in_flight = false;
-            s.tasks.spawn_command(TaskSlot::RecoveryExport, cmd);
+            s.spawn_command(TaskSlot::RecoveryExport, cmd);
         }
         GuiConfirmAction::EmptyTrash => {
             s.gui.busy = true;
@@ -10270,7 +11209,7 @@ fn execute_confirmed_action_with_basket_flag(
             let cmd = CoreCommand::EmptyTrash { dry_run: false };
             s.gui.pending_lock_retry_command = Some(Box::new(cmd.clone()));
             s.gui.pending_lock_retry_in_flight = false;
-            s.tasks.spawn_command(TaskSlot::RecoveryEmptyTrash, cmd);
+            s.spawn_command(TaskSlot::RecoveryEmptyTrash, cmd);
         }
         GuiConfirmAction::RestoreSnapshotItems {
             snapshot_id,
@@ -10280,7 +11219,7 @@ fn execute_confirmed_action_with_basket_flag(
             dry_run,
         } => {
             s.gui.busy = true;
-            s.tasks.spawn_command(
+            s.spawn_command(
                 TaskSlot::RecoveryExport,
                 CoreCommand::RestoreSnapshotItems {
                     snapshot_id,
@@ -10337,8 +11276,7 @@ fn execute_confirmed_action_with_basket_flag(
             s.spawn_commands(TaskSlot::Mutation, cmds);
         }
         GuiConfirmAction::DeleteDiskSnapshot { id } => {
-            s.tasks
-                .spawn_command(TaskSlot::DiskTree, CoreCommand::DeleteDiskSnapshot { id });
+            s.spawn_command(TaskSlot::Mutation, CoreCommand::DeleteDiskSnapshot { id });
         }
         GuiConfirmAction::EnableAllowFailingDriveOverride => {
             s.gui.recovery.allow_failing_drive = true;
@@ -10357,6 +11295,19 @@ fn execute_confirmed_action_with_basket_flag(
             );
         }
         GuiConfirmAction::CleanCollectorBasket { items, mode } => {
+            s.gui.pending_large_files_clean = false;
+            let cmd = CoreCommand::CleanCollectorBasket {
+                items,
+                mode,
+                allow_nested_project_markers,
+            };
+            s.gui.pending_lock_retry_command =
+                (mode != DeletionMode::DryRun).then(|| Box::new(cmd.clone()));
+            s.gui.pending_lock_retry_in_flight = false;
+            s.spawn_command(TaskSlot::Mutation, cmd);
+        }
+        GuiConfirmAction::CleanLargeFiles { items, mode } => {
+            s.gui.pending_large_files_clean = true;
             let cmd = CoreCommand::CleanCollectorBasket {
                 items,
                 mode,
@@ -10374,8 +11325,7 @@ fn execute_confirmed_action_with_basket_flag(
             );
         }
         GuiConfirmAction::DeleteInstallTrace { id } => {
-            s.tasks
-                .spawn_command(TaskSlot::Apps, CoreCommand::DeleteInstallTrace { id });
+            s.spawn_command(TaskSlot::Apps, CoreCommand::DeleteInstallTrace { id });
         }
         GuiConfirmAction::RestoreVaultEntry {
             entry_id,
@@ -10383,7 +11333,7 @@ fn execute_confirmed_action_with_basket_flag(
             conflict_policy,
             dry_run,
         } => {
-            s.tasks.spawn_command(
+            s.spawn_command(
                 TaskSlot::RecoveryExport,
                 CoreCommand::RestoreVaultEntry {
                     entry_id,
@@ -10394,8 +11344,7 @@ fn execute_confirmed_action_with_basket_flag(
             );
         }
         GuiConfirmAction::PruneVaultExpired => {
-            s.tasks
-                .spawn_command(TaskSlot::RecoveryMeta, CoreCommand::PruneVaultExpired);
+            s.spawn_command(TaskSlot::RecoveryMeta, CoreCommand::PruneVaultExpired);
         }
         GuiConfirmAction::InstallCommunityRulePack {
             filename,
@@ -10416,10 +11365,12 @@ fn execute_confirmed_action_with_basket_flag(
                 let lang = s.gui.active_lang();
                 let bg_items = s.gui.active_background_work_for_update();
                 if let Some(upd) = s.gui.update_check.clone() {
-                    s.gui.confirm_modal = Some(build_apply_update_confirm_modal_with_background(
+                    let (planned_asset, _, _) = s.gui.planned_update_asset_display(&upd);
+                    s.gui.confirm_modal = Some(build_apply_update_confirm_modal_with_asset(
                         lang,
                         &upd,
                         s.gui.update_method,
+                        planned_asset.as_deref(),
                         &bg_items,
                         false,
                     ));
@@ -10428,23 +11379,7 @@ fn execute_confirmed_action_with_basket_flag(
             } else if force {
                 execute_force_self_update(s);
             } else {
-                s.gui.busy = true;
-                // Self-update always runs in this GUI process (never a detached daemon) so the
-                // install target is the running Broomie executable / `.app` bundle and the
-                // relaunch helper can wait on this PID.
-                s.spawn_local_command(
-                    TaskSlot::Update,
-                    CoreCommand::ApplyUpdate {
-                        repo: DEFAULT_UPDATE_REPO.to_string(),
-                        target_package: UpdatePackage::Gui,
-                        force: false,
-                    },
-                );
-                s.gui.update_applying = true;
-                s.gui.update_progress = Some(UpdateProgress::stage(
-                    UpdateStage::Checking,
-                    tr(s.gui.active_lang(), "update.stage.checking"),
-                ));
+                start_local_normal_self_update(s);
             }
         }
         GuiConfirmAction::StopDaemon => {
@@ -10510,7 +11445,7 @@ fn execute_confirmed_action_with_basket_flag(
             s.gui.last_hidden_insight_result = None;
             s.gui.busy = true;
             s.gui.status_message = format!("Running cleanup for {label}...");
-            s.tasks.spawn_command(
+            s.spawn_command(
                 TaskSlot::DiskInsightCleanup,
                 CoreCommand::RunHiddenSpaceInsightCleanup { insight_id, action },
             );
@@ -11264,7 +12199,12 @@ fn execute_elevation_target(
         }
     }
     let cmd = match target {
-        ElevationTarget::CleanBatch { items, mode, .. } => {
+        ElevationTarget::CleanBatch {
+            items,
+            mode,
+            allow_permanent_for_elevated,
+            ..
+        } => {
             if mode != DeletionMode::DryRun {
                 s.gui.last_health_score_before_clean = s.gui.health_score().map(|h| h.score);
             }
@@ -11275,6 +12215,7 @@ fn execute_elevation_target(
                 mode,
                 allow_active: false,
                 credential,
+                allow_permanent_for_elevated,
             }
         }
         ElevationTarget::Optimize(recommendation) => CoreCommand::ApplyOptimization {
@@ -11471,14 +12412,62 @@ pub(crate) fn open_update_confirm_if_available(gui: &mut GuiState, force: bool) 
     }
     gui.remind_later_update_popup();
     let bg_items = gui.active_background_work_for_update();
-    gui.confirm_modal = Some(build_apply_update_confirm_modal_with_background(
+    let (planned_asset, _, _) = gui.planned_update_asset_display(&upd);
+    gui.confirm_modal = Some(build_apply_update_confirm_modal_with_asset(
         gui.active_lang(),
         &upd,
         gui.update_method,
+        planned_asset.as_deref(),
         &bg_items,
         force,
     ));
     true
+}
+
+fn start_headless_normal_self_update_from_popup(gui: &mut GuiState) {
+    if gui.update_applying
+        || !gui
+            .update_check
+            .as_ref()
+            .is_some_and(|u| u.update_available)
+    {
+        return;
+    }
+    if gui.update_method == UpdateMethod::ExternalPackageManager {
+        gui.update_modal_pending = false;
+        return;
+    }
+    gui.update_available_modal = None;
+    gui.update_modal_pending = false;
+    let lang = gui.active_lang();
+    gui.update_applying = true;
+    gui.update_progress = Some(UpdateProgress::stage(
+        UpdateStage::Checking,
+        tr(lang, "update.stage.checking"),
+    ));
+    gui.status_message = tr(lang, "update.applying").to_string();
+}
+
+fn start_local_normal_self_update(s: &mut RuneAppState) {
+    let lang = s.gui.active_lang();
+    s.gui.busy = true;
+    // Self-update always runs in this GUI process (never a detached daemon) so the
+    // install target is the running Broomie executable / `.app` bundle and the
+    // relaunch helper can wait on this PID.
+    s.spawn_local_command(
+        TaskSlot::Update,
+        CoreCommand::ApplyUpdate {
+            repo: DEFAULT_UPDATE_REPO.to_string(),
+            target_package: UpdatePackage::Gui,
+            force: false,
+        },
+    );
+    s.gui.update_applying = true;
+    s.gui.update_progress = Some(UpdateProgress::stage(
+        UpdateStage::Checking,
+        tr(lang, "update.stage.checking"),
+    ));
+    s.gui.status_message = tr(lang, "update.applying").to_string();
 }
 
 /// Returns `true` when an async force-update daemon shutdown callback still matches the
@@ -11629,9 +12618,100 @@ fn restart_after_update(s: &mut RuneAppState, tx: &mut Tx) {
             }
             handle.update(|_app: &mut RuneAppState, tx: &mut Tx| tx.quit());
         });
+    } else if let Ok(ep) = resolve_daemon_endpoint(&s.backend.paths()) {
+        let handle = s.app_handle.clone();
+        s.rt_handle.spawn(async move {
+            let sys = broomie_core::platform::SysProcessBackend::new();
+            match tokio::time::timeout(
+                Duration::from_secs(3),
+                broomie_core::force_stop_running_daemon(&ep, Some(&sys), Some(&sys)),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    tracing::debug!(%err, "detached daemon probe/stop before relaunch failed")
+                }
+                Err(_) => tracing::debug!("detached daemon probe/stop before relaunch timed out"),
+            }
+            handle.update(|_app: &mut RuneAppState, tx: &mut Tx| tx.quit());
+        });
     } else {
         tx.quit();
     }
+}
+
+fn spawn_stabilize_macos_signing(s: &mut RuneAppState) {
+    if s.gui.permissions_busy || !matches!(s.gui.profile.os, OsKind::MacOs { .. }) {
+        return;
+    }
+    let lang = s.gui.active_lang();
+    let target = match &s.gui.update_install_target {
+        broomie_core::UpdateInstallTarget::MacAppBundle { bundle, .. } => bundle.clone(),
+        _ => match std::env::current_exe() {
+            Ok(p) => p,
+            Err(err) => {
+                s.gui.status_message = err.to_string();
+                return;
+            }
+        },
+    };
+    s.gui.permissions_busy = true;
+    s.gui.status_message = tr(lang, "permissions.signing_stabilizing").to_string();
+    let profile = s.gui.profile.clone();
+    let paths = s.backend.paths();
+    let backend = s.backend.clone();
+    let prev_probed = s.gui.permissions_snapshot.folders_probed;
+    let handle = s.app_handle.clone();
+    s.rt_handle.spawn(async move {
+        let res = tokio::task::spawn_blocking(move || {
+            let report = broomie_core::stabilize_installed_target(&target, false, false)?;
+            let has_passwordless = backend.has_passwordless_elevation();
+            let snap = inspect_system_permissions_with_lang(
+                &SystemPermissionProbe,
+                &profile,
+                &paths,
+                has_passwordless,
+                prev_probed,
+                Some(tr(lang, "permissions.signing_stabilized_ok").to_string()),
+                lang,
+            );
+            Ok::<_, broomie_core::BroomieError>((report, has_passwordless, snap))
+        })
+        .await;
+
+        handle.update(move |app: &mut RuneAppState, tx: &mut Tx| {
+            app.gui.permissions_busy = false;
+            match res {
+                Ok(Ok((_report, has_passwordless, snap))) => {
+                    app.gui.passwordless_elevation_active = has_passwordless;
+                    app.gui.permissions_snapshot = snap;
+                    let msg = tr(lang, "permissions.signing_stabilized_ok").to_string();
+                    app.gui.status_message = msg.clone();
+                    app.gui.push_toast(
+                        GuiToastLevel::Success,
+                        tr(lang, "permissions.signing_title"),
+                        msg,
+                        None,
+                    );
+                }
+                Ok(Err(err)) => {
+                    let msg = err.to_string();
+                    app.gui.status_message = msg.clone();
+                    app.gui.push_toast(
+                        GuiToastLevel::Error,
+                        tr(lang, "permissions.signing_title"),
+                        msg,
+                        None,
+                    );
+                }
+                Err(err) => {
+                    app.gui.status_message = format!("Signing stabilization task failed: {err}");
+                }
+            }
+            schedule_toast_prune(&app.gui, tx);
+        });
+    });
 }
 
 fn spawn_permissions_task(s: &mut RuneAppState, op: PermissionsTaskOp) {

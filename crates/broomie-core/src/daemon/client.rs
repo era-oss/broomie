@@ -353,6 +353,58 @@ enum PendingRequest {
     Single(oneshot::Sender<Result<ServerFrame, PendingTerminalError>>),
 }
 
+struct PendingEntry {
+    kind: PendingRequest,
+    cmd_feature: &'static str,
+}
+
+const fn ipc_transport_label() -> &'static str {
+    if cfg!(windows) {
+        "named_pipe"
+    } else {
+        "unix_socket"
+    }
+}
+
+fn client_frame_label(frame: &ClientFrame) -> &'static str {
+    match frame {
+        ClientFrame::Hello { .. } => "Daemon -> Hello",
+        ClientFrame::Execute { cmd, .. } => cmd.feature_context().1,
+        ClientFrame::Cancel { .. } => "Daemon -> Cancel",
+        ClientFrame::SubmitJob { cmd, .. } => cmd.feature_context().1,
+        ClientFrame::ListJobs { .. } => "Daemon -> ListJobs",
+        ClientFrame::AttachJob { .. } => "Daemon -> AttachJob",
+        ClientFrame::CancelJob { .. } => "Daemon -> CancelJob",
+        ClientFrame::DaemonStatus { .. } => "Daemon -> DaemonStatus",
+        ClientFrame::DaemonShutdown { .. } => "Daemon -> DaemonShutdown",
+    }
+}
+
+fn extract_io_os_errno(err: &BroomieError) -> Option<i32> {
+    if let BroomieError::Io(io_err) = err {
+        io_err.raw_os_error()
+    } else {
+        None
+    }
+}
+
+fn format_in_flight_summary(pending: &HashMap<u64, PendingEntry>) -> String {
+    if pending.is_empty() {
+        return "none".to_string();
+    }
+    let mut items: Vec<(u64, &'static str)> = pending
+        .iter()
+        .map(|(&req_id, entry)| (req_id, entry.cmd_feature))
+        .collect();
+    items.sort_by_key(|(req_id, _)| *req_id);
+    items
+        .into_iter()
+        .take(4)
+        .map(|(req_id, feat)| format!("{req_id}:{feat}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 struct OutboundClientFrame {
     frame: ClientFrame,
     dispatched_to_socket: Option<Arc<AtomicBool>>,
@@ -435,7 +487,7 @@ struct DaemonConnection {
     known_active_jobs: Arc<AtomicUsize>,
     next_req_id: AtomicU64,
     write_tx: mpsc::Sender<OutboundClientFrame>,
-    pending: Arc<Mutex<HashMap<u64, PendingRequest>>>,
+    pending: Arc<Mutex<HashMap<u64, PendingEntry>>>,
     closed: CancellationToken,
 }
 
@@ -690,9 +742,9 @@ impl DaemonSessionManager {
     fn install_handshake_connection(&self, raw: RawStreamHandshake) -> Arc<DaemonConnection> {
         let generation = self.next_generation.fetch_add(1, Ordering::SeqCst);
         let snapshot = raw.snapshot;
+        let daemon_pid = snapshot.pid;
         let known_active_jobs = Arc::new(AtomicUsize::new(snapshot.active_jobs));
-        let pending: Arc<Mutex<HashMap<u64, PendingRequest>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending: Arc<Mutex<HashMap<u64, PendingEntry>>> = Arc::new(Mutex::new(HashMap::new()));
         let (write_tx, mut write_rx) = mpsc::channel::<OutboundClientFrame>(256);
         let closed = self.backend_shutdown.child_token();
 
@@ -707,6 +759,7 @@ impl DaemonSessionManager {
                     maybe_item = write_rx.recv() => {
                         let Some(item) = maybe_item else { break; };
                         let req_id_opt = item.frame.req_id();
+                        let cmd_feature = client_frame_label(&item.frame);
                         if let Some(ref flag) = item.dispatched_to_socket {
                             flag.store(true, Ordering::Release);
                         }
@@ -715,7 +768,11 @@ impl DaemonSessionManager {
                             Err(FrameWriteError::RejectedBeforeWrite(reason)) => {
                                 tracing::warn!(
                                     generation,
+                                    daemon_pid,
+                                    transport = ipc_transport_label(),
                                     req_id = ?req_id_opt,
+                                    cmd_feature,
+                                    error_code = "IPC_WRITE_REJECTED",
                                     %reason,
                                     "daemon client frame rejected before write; failing only the originating request"
                                 );
@@ -731,7 +788,13 @@ impl DaemonSessionManager {
                             Err(FrameWriteError::Transport(io_err)) => {
                                 tracing::warn!(
                                     generation,
+                                    daemon_pid,
+                                    transport = ipc_transport_label(),
                                     req_id = ?req_id_opt,
+                                    cmd_feature,
+                                    os_errno = io_err.raw_os_error(),
+                                    io_kind = ?io_err.kind(),
+                                    error_code = "IPC_WRITE",
                                     %io_err,
                                     "daemon client IPC transport write error"
                                 );
@@ -774,11 +837,28 @@ impl DaemonSessionManager {
                         .await;
                     }
                     Ok(None) => {
-                        tracing::debug!(generation, "daemon IPC connection closed (EOF)");
+                        tracing::debug!(
+                            generation,
+                            daemon_pid,
+                            "daemon IPC connection closed (EOF)"
+                        );
                         break;
                     }
                     Err(err) => {
-                        tracing::warn!(generation, %err, "daemon IPC reader error");
+                        let in_flight = {
+                            let guard = reader_pending.lock().await;
+                            format_in_flight_summary(&guard)
+                        };
+                        tracing::warn!(
+                            generation,
+                            daemon_pid,
+                            transport = ipc_transport_label(),
+                            %in_flight,
+                            os_errno = extract_io_os_errno(&err),
+                            error_code = "IPC_READ",
+                            %err,
+                            "daemon IPC reader error"
+                        );
                         break;
                     }
                 }
@@ -1004,7 +1084,14 @@ impl DaemonSessionManager {
                 Ok(ConnectionAction::Connected(conn))
             }
             Err(err) => {
-                tracing::warn!(%err, "daemon IPC reconnect attempt failed");
+                tracing::warn!(
+                    last_daemon_pid = self.last_daemon_pid.load(Ordering::Relaxed),
+                    transport = ipc_transport_label(),
+                    os_errno = extract_io_os_errno(&err),
+                    error_code = "IPC_RECONNECT",
+                    %err,
+                    "daemon IPC reconnect attempt failed"
+                );
                 if let Ok(mut t) = self.throttle.lock() {
                     t.record_failure(Instant::now(), &err);
                 }
@@ -1100,6 +1187,7 @@ impl DaemonSessionManager {
         req_id: u64,
         dispatched: &Arc<AtomicBool>,
     ) -> Result<ServerFrame, PendingTerminalError> {
+        let cmd_feature = client_frame_label(&frame);
         let (tx, rx) = oneshot::channel();
         {
             let mut guard = conn.pending.lock().await;
@@ -1108,7 +1196,13 @@ impl DaemonSessionManager {
                     "daemon IPC connection closed".to_string(),
                 ));
             }
-            guard.insert(req_id, PendingRequest::Single(tx));
+            guard.insert(
+                req_id,
+                PendingEntry {
+                    kind: PendingRequest::Single(tx),
+                    cmd_feature,
+                },
+            );
         }
 
         if let Err(err) = conn
@@ -1254,6 +1348,7 @@ impl DaemonSessionManager {
         }
 
         let req_id = conn.next_req_id.fetch_add(1, Ordering::SeqCst);
+        let cmd_feature = cmd.feature_context().1;
         let (ev_fwd_tx, mut ev_fwd_rx) = mpsc::unbounded_channel::<CoreEvent>();
         let (done_tx, done_rx) = oneshot::channel();
         {
@@ -1265,9 +1360,12 @@ impl DaemonSessionManager {
             }
             guard.insert(
                 req_id,
-                PendingRequest::Execute {
-                    events: ev_fwd_tx,
-                    done: done_tx,
+                PendingEntry {
+                    kind: PendingRequest::Execute {
+                        events: ev_fwd_tx,
+                        done: done_tx,
+                    },
+                    cmd_feature,
                 },
             );
         }
@@ -1431,9 +1529,12 @@ impl DaemonSessionManager {
             }
             guard.insert(
                 req_id,
-                PendingRequest::AttachJob {
-                    events: ev_fwd_tx,
-                    done: done_tx,
+                PendingEntry {
+                    kind: PendingRequest::AttachJob {
+                        events: ev_fwd_tx,
+                        done: done_tx,
+                    },
+                    cmd_feature: "Daemon -> AttachJob",
                 },
             );
         }
@@ -2668,7 +2769,7 @@ fn observe_core_event_state(
 
 async fn dispatch_server_frame(
     frame: ServerFrame,
-    pending: &Mutex<HashMap<u64, PendingRequest>>,
+    pending: &Mutex<HashMap<u64, PendingEntry>>,
     config_lock: &RwLock<BroomieConfig>,
     active_jobs_counter: &AtomicUsize,
     local_in_ram_sessions: &StdMutex<HashSet<String>>,
@@ -2685,7 +2786,7 @@ async fn dispatch_server_frame(
             );
             let sender = {
                 let guard = pending.lock().await;
-                match guard.get(&req_id) {
+                match guard.get(&req_id).map(|e| &e.kind) {
                     Some(PendingRequest::Execute { events, .. }) => Some(events.clone()),
                     _ => None,
                 }
@@ -2695,7 +2796,7 @@ async fn dispatch_server_frame(
             }
         }
         ServerFrame::CommandDone { req_id, ok, error } => {
-            let entry = pending.lock().await.remove(&req_id);
+            let entry = pending.lock().await.remove(&req_id).map(|e| e.kind);
             match entry {
                 Some(PendingRequest::Execute { done, .. }) => {
                     let res = if ok {
@@ -2740,7 +2841,7 @@ async fn dispatch_server_frame(
             );
             let sender = {
                 let guard = pending.lock().await;
-                match guard.get(&req_id) {
+                match guard.get(&req_id).map(|e| &e.kind) {
                     Some(PendingRequest::AttachJob { events, .. }) => Some(events.clone()),
                     _ => None,
                 }
@@ -2751,13 +2852,15 @@ async fn dispatch_server_frame(
         }
         ServerFrame::JobDone { req_id, job } => {
             if let Some(PendingRequest::AttachJob { done, .. }) =
-                pending.lock().await.remove(&req_id)
+                pending.lock().await.remove(&req_id).map(|e| e.kind)
             {
                 drop(done.send(Ok(job)));
             }
         }
         ServerFrame::JobSubmitted { req_id, job } => {
-            if let Some(PendingRequest::Single(tx)) = pending.lock().await.remove(&req_id) {
+            if let Some(PendingRequest::Single(tx)) =
+                pending.lock().await.remove(&req_id).map(|e| e.kind)
+            {
                 drop(tx.send(Ok(ServerFrame::JobSubmitted { req_id, job })));
             }
         }
@@ -2767,7 +2870,9 @@ async fn dispatch_server_frame(
                 .filter(|j| j.state == crate::daemon::protocol::BackgroundJobState::Running)
                 .count();
             active_jobs_counter.store(running, Ordering::SeqCst);
-            if let Some(PendingRequest::Single(tx)) = pending.lock().await.remove(&req_id) {
+            if let Some(PendingRequest::Single(tx)) =
+                pending.lock().await.remove(&req_id).map(|e| e.kind)
+            {
                 drop(tx.send(Ok(ServerFrame::JobsList { req_id, jobs })));
             }
         }
@@ -2776,7 +2881,9 @@ async fn dispatch_server_frame(
             job_id,
             cancelled,
         } => {
-            if let Some(PendingRequest::Single(tx)) = pending.lock().await.remove(&req_id) {
+            if let Some(PendingRequest::Single(tx)) =
+                pending.lock().await.remove(&req_id).map(|e| e.kind)
+            {
                 drop(tx.send(Ok(ServerFrame::JobCancelled {
                     req_id,
                     job_id,
@@ -2786,7 +2893,9 @@ async fn dispatch_server_frame(
         }
         ServerFrame::Status { req_id, status } => {
             active_jobs_counter.store(status.active_jobs, Ordering::SeqCst);
-            if let Some(PendingRequest::Single(tx)) = pending.lock().await.remove(&req_id) {
+            if let Some(PendingRequest::Single(tx)) =
+                pending.lock().await.remove(&req_id).map(|e| e.kind)
+            {
                 drop(tx.send(Ok(ServerFrame::Status { req_id, status })));
             }
         }
@@ -2795,7 +2904,9 @@ async fn dispatch_server_frame(
             accepted,
             reason,
         } => {
-            if let Some(PendingRequest::Single(tx)) = pending.lock().await.remove(&req_id) {
+            if let Some(PendingRequest::Single(tx)) =
+                pending.lock().await.remove(&req_id).map(|e| e.kind)
+            {
                 drop(tx.send(Ok(ServerFrame::ShutdownAck {
                     req_id,
                     accepted,
@@ -2807,7 +2918,7 @@ async fn dispatch_server_frame(
             req_id: Some(req_id),
             message,
         } => {
-            if let Some(entry) = pending.lock().await.remove(&req_id) {
+            if let Some(entry) = pending.lock().await.remove(&req_id).map(|e| e.kind) {
                 match entry {
                     PendingRequest::Execute { done, .. } => {
                         drop(done.send(Err(PendingTerminalError::CommandOrServer(
@@ -2849,11 +2960,11 @@ fn classify_command_error(error: Option<String>) -> BroomieError {
 }
 
 async fn fail_single_pending(
-    pending: &Mutex<HashMap<u64, PendingRequest>>,
+    pending: &Mutex<HashMap<u64, PendingEntry>>,
     req_id: u64,
     err: PendingTerminalError,
 ) {
-    if let Some(entry) = pending.lock().await.remove(&req_id) {
+    if let Some(entry) = pending.lock().await.remove(&req_id).map(|e| e.kind) {
         match entry {
             PendingRequest::Execute { done, .. } => {
                 drop(done.send(Err(err)));
@@ -2868,11 +2979,11 @@ async fn fail_single_pending(
     }
 }
 
-async fn fail_all_pending(pending: &Mutex<HashMap<u64, PendingRequest>>, message: &str) {
+async fn fail_all_pending(pending: &Mutex<HashMap<u64, PendingEntry>>, message: &str) {
     let mut guard = pending.lock().await;
     for (_, entry) in guard.drain() {
         let err = PendingTerminalError::ConnectionLost(message.to_string());
-        match entry {
+        match entry.kind {
             PendingRequest::Execute { done, .. } => {
                 drop(done.send(Err(err)));
             }
@@ -2928,6 +3039,54 @@ pub enum DaemonUpdatePrepOutcome {
 
 async fn probe_socket_open(endpoint: &DaemonEndpoint) -> bool {
     connect_stream(endpoint).await.is_ok()
+}
+
+/// Performs a read-only check of whether a running Broomie daemon has active background jobs
+/// or mutating tasks that would block a non-forced self-update (`force == false`), without
+/// disconnecting or shutting down the daemon.
+pub async fn check_daemon_busy_for_self_update(
+    endpoint: &DaemonEndpoint,
+) -> Result<(), BroomieError> {
+    let (_client, _welcome, proto, mut active_jobs, active_mutating_tasks) =
+        match tokio::time::timeout(
+            Duration::from_secs(3),
+            DaemonCoreBackend::connect_raw(endpoint, ClientKind::Cli, build_id()),
+        )
+        .await
+        {
+            Ok(Ok(res)) => res,
+            Ok(Err(ConnectAttemptError::Transport(err))) if is_connect_missing_or_refused(&err) => {
+                return Ok(());
+            }
+            Ok(Err(ConnectAttemptError::Transport(err))) => return Err(BroomieError::Io(err)),
+            Ok(Err(
+                ConnectAttemptError::HandshakeClosed(err) | ConnectAttemptError::Other(err),
+            )) => return Err(err),
+            Err(_) => {
+                return Err(BroomieError::Other(
+                    "timed out connecting to daemon before self-update".to_string(),
+                ));
+            }
+        };
+
+    if proto != DAEMON_PROTOCOL_VERSION {
+        return Err(BroomieError::Other(format!(
+            "daemon protocol version mismatch: server reports {proto}, client expects {DAEMON_PROTOCOL_VERSION}"
+        )));
+    }
+    if let Ok(Ok(status)) =
+        tokio::time::timeout(Duration::from_secs(2), _client.daemon_status()).await
+    {
+        active_jobs = status.active_jobs;
+    }
+
+    if active_jobs > 0 || active_mutating_tasks > 0 {
+        return Err(BroomieError::DaemonBusy {
+            active_jobs,
+            active_mutating_tasks,
+        });
+    }
+    Ok(())
 }
 
 /// Checks and stops (gracefully when idle, or forcefully when `force == true`) any Broomie
@@ -3656,7 +3815,14 @@ pub async fn connect_or_fallback(
     let endpoint = match resolve_daemon_endpoint(&paths) {
         Ok(ep) => ep,
         Err(err) => {
-            tracing::warn!(%err, "failed to resolve daemon endpoint; falling back to standalone backend");
+            tracing::warn!(
+                transport = ipc_transport_label(),
+                ?client_kind,
+                os_errno = extract_io_os_errno(&err),
+                error_code = "DAEMON_FALLBACK",
+                %err,
+                "failed to resolve daemon endpoint; falling back to standalone backend"
+            );
             return Ok(Arc::new(RealCoreBackend::new_with_paths(paths)?));
         }
     };
@@ -3680,7 +3846,14 @@ pub async fn connect_or_fallback(
     match connect_or_spawn_with_policy(client_cfg, build_id(), true, Some(spawner)).await {
         Ok(backend) => Ok(Arc::new(backend)),
         Err(err) => {
-            tracing::warn!(%err, "daemon unavailable; falling back to local standalone backend");
+            tracing::warn!(
+                transport = ipc_transport_label(),
+                ?client_kind,
+                os_errno = extract_io_os_errno(&err),
+                error_code = "DAEMON_FALLBACK",
+                %err,
+                "daemon unavailable; falling back to local standalone backend"
+            );
             Ok(Arc::new(RealCoreBackend::new_with_paths(paths)?))
         }
     }

@@ -391,14 +391,16 @@ mod rendered_gui_audit {
             assert!(rt.find("settings-about").is_some());
             assert!(rt.find("settings-about-brand").is_some());
 
+            let expected_version = env!("CARGO_PKG_VERSION");
+            let expected_tag = format!("v{expected_version}");
             let texts = collect_all_texts(&rt);
             assert!(
-                texts.iter().any(|t| t == "1.0.0"),
-                "[{lang:?}] Settings -> Updates & About must render exact version `1.0.0`"
+                texts.iter().any(|t| t == expected_version),
+                "[{lang:?}] Settings -> Updates & About must render exact version `{expected_version}`"
             );
             assert!(
-                texts.iter().any(|t| t == "v1.0.0"),
-                "[{lang:?}] Sidebar brand & About hero must render `v1.0.0`"
+                texts.iter().any(|t| t == &expected_tag),
+                "[{lang:?}] Sidebar brand & About hero must render `{expected_tag}`"
             );
         }
     }

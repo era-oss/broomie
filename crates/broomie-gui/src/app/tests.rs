@@ -497,6 +497,7 @@ fn tray_fingerprint_skips_unchanged_and_syncs_on_change() {
             checked_at: Some(chrono::Utc::now()),
             next_check_at: Some(chrono::Utc::now()),
             assets: Vec::new(),
+            ..Default::default()
         },
     )));
     assert!(should_sync_tray(
@@ -842,6 +843,7 @@ fn v0_3_0_predictive_smart_monitor_and_recovery_gate_ui() {
         ],
     });
 
+    state.ui_mode = crate::state::GuiUiMode::Power;
     state.section = GuiSection::Monitor;
     state.monitor_subview = crate::state::MonitorSubView::Hardware;
     let mut rt = new_headless_runtime(state, (1280.0, 900.0));
@@ -1888,8 +1890,8 @@ fn headless_v0_5_0_uninstall_ux_error_traceability_and_adaptive_paging() {
     compact_rt.frame(0.0);
     compact_rt.frame(0.5);
     assert!(compact_rt.find("apps-search-input").is_some());
-    assert!(compact_rt.find("apps-sort-size").is_some());
-    assert!(compact_rt.find("apps-sort-date").is_some());
+    assert!(compact_rt.find("apps-sort-bar").is_some());
+    assert!(compact_rt.find("apps-sort-bar-trigger").is_some());
     assert!(compact_rt.find("installed-app-0").is_some());
     assert!(compact_rt.find("app-inspector").is_some());
     let tree = compact_rt.accessibility_tree();
@@ -1908,7 +1910,15 @@ fn headless_v0_5_0_uninstall_ux_error_traceability_and_adaptive_paging() {
     assert!(tall_rt.find("installed-app-0").is_some());
     assert!(tall_rt.find("apps-installed-next-page").is_none());
 
-    // Clicking Size defaults to Desc, then clicking again toggles Asc
+    // Opening sort menu & clicking Size defaults to Desc, then clicking dir button toggles Asc
+    let (stx, sty) = tall_rt
+        .find("apps-sort-bar-trigger")
+        .expect("sort bar trigger");
+    tall_rt.pointer_down(stx, sty);
+    tall_rt.pointer_up(stx, sty);
+    tall_rt.frame(0.0);
+    assert!(tall_rt.find("apps-sort-size").is_some());
+    assert!(tall_rt.find("apps-sort-date").is_some());
     let (sx, sy) = tall_rt.find("apps-sort-size").expect("sort size btn");
     tall_rt.pointer_down(sx, sy);
     tall_rt.pointer_up(sx, sy);
@@ -1920,9 +1930,11 @@ fn headless_v0_5_0_uninstall_ux_error_traceability_and_adaptive_paging() {
         "com.example.app00"
     );
 
-    let (sx2, sy2) = tall_rt.find("apps-sort-size").expect("sort size btn 2");
-    tall_rt.pointer_down(sx2, sy2);
-    tall_rt.pointer_up(sx2, sy2);
+    let (sdx, sdy) = tall_rt
+        .find("apps-sort-dir-btn")
+        .expect("apps sort dir btn");
+    tall_rt.pointer_down(sdx, sdy);
+    tall_rt.pointer_up(sdx, sdy);
     tall_rt.frame(0.0);
     assert!(!tall_rt.state.apps_sort_desc);
     assert_eq!(
@@ -2415,6 +2427,7 @@ fn headless_v0_5_0_space_lens_upgrade_ddrescue_partitions_and_telemetry() {
     assert!(rt.find("bw-proc-0").is_some());
 
     rt.update(|s, _tx| {
+        s.ui_mode = crate::state::GuiUiMode::Power;
         s.monitor_subview = crate::state::MonitorSubView::Hardware;
     });
     rt.frame(0.0);
@@ -2518,6 +2531,7 @@ fn v0_6_0_f18_f19_recovery_vault_and_mp4_repair_render() {
 
     let backend = MockCoreBackend::new();
     let mut state = GuiState::new(backend.profile(), backend.config());
+    state.ui_mode = crate::state::GuiUiMode::Power;
     state.section = GuiSection::Recovery;
     state.recovery.sub_tab = crate::state::RecoverySubTab::Vault;
 
@@ -2645,7 +2659,7 @@ fn v0_6_0_f21_dashboard_analytics_smart_care_context_and_tray_sync() {
 
     let mut cached = None;
     let fp1 = TrayFingerprint::from_gui(&state, true);
-    assert!(should_sync_tray(&mut cached, fp1));
+    assert!(should_sync_tray(&mut cached, fp1.clone()));
     assert!(!should_sync_tray(&mut cached, fp1));
     state
         .space_reclaimed_analytics
@@ -2880,6 +2894,7 @@ fn v0_6_0_coding_agent_expansion_renders_everywhere() {
     assert!(rt.find("persistence-agent-hook-badge-0").is_some());
 
     rt.update(|s, _tx| {
+        s.ui_mode = crate::state::GuiUiMode::Power;
         s.section = GuiSection::Cleaner;
         s.cleaner_subview = crate::state::CleanerSubView::PrivacyHygiene;
         s.apply_event(CoreEvent::SecretHygieneReady(Box::new(
@@ -2959,6 +2974,7 @@ fn reconcile_live_update_event_catches_daemon_client_version_skew() {
         from_cache: false,
         next_check_at: Some(chrono::Utc::now() + chrono::Duration::hours(12)),
         assets: Vec::new(),
+        ..Default::default()
     }));
 
     let reconciled = super::tasks::reconcile_live_update_event(daemon_event, "0.3.2");
@@ -2995,6 +3011,7 @@ fn headless_error_logs_single_selection_with_persisted_and_identical_entries() {
             message: "persisted error alpha".to_string(),
             detail: Some("detail-alpha".to_string()),
             origin: DiagnosticOrigin::PersistedFile,
+            ..Default::default()
         },
         DiagnosticEntry {
             id: 0,
@@ -3004,6 +3021,7 @@ fn headless_error_logs_single_selection_with_persisted_and_identical_entries() {
             message: "persisted warn beta".to_string(),
             detail: Some("detail-warn-beta".to_string()),
             origin: DiagnosticOrigin::PersistedFile,
+            ..Default::default()
         },
         DiagnosticEntry {
             id: 0,
@@ -3013,6 +3031,7 @@ fn headless_error_logs_single_selection_with_persisted_and_identical_entries() {
             message: "persisted warn gamma".to_string(),
             detail: Some("detail-warn-gamma".to_string()),
             origin: DiagnosticOrigin::PersistedFile,
+            ..Default::default()
         },
     ]));
     // Also push an older occurrence with the exact same (level, source, message) as alpha
@@ -3026,6 +3045,7 @@ fn headless_error_logs_single_selection_with_persisted_and_identical_entries() {
             message: "persisted error alpha".to_string(),
             detail: Some("detail-alpha-older".to_string()),
             origin: DiagnosticOrigin::PersistedFile,
+            ..Default::default()
         },
         false,
     );
@@ -3152,6 +3172,7 @@ fn headless_error_logs_single_selection_with_persisted_and_identical_entries() {
                 message: "live arriving error".to_string(),
                 detail: None,
                 origin: DiagnosticOrigin::Live,
+                ..Default::default()
             },
             false,
         );
@@ -3338,6 +3359,7 @@ async fn hidden_space_insight_live_dispatch_guards_busy_slot_and_refreshes_on_su
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
+        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -3555,6 +3577,7 @@ async fn hidden_space_insight_live_dispatch_guards_busy_slot_and_refreshes_on_su
                     min_size_bytes: 0,
                     min_age_days: Some(90),
                     top: 100,
+                    include_cloud_placeholders: false,
                 },
             }] if root == &PathBuf::from("/tmp/Downloads")
         ));
@@ -3716,6 +3739,7 @@ fn headless_error_logs_origin_badges_session_filter_and_zero_overflow_en_vi() {
         message: "old v0.5.0 persisted failure that must be clearly labeled as history".to_string(),
         detail: Some("legacy=true".to_string()),
         origin: DiagnosticOrigin::PersistedFile,
+        ..Default::default()
     }]);
     state.push_diagnostic(
         DiagnosticEntry {
@@ -3726,6 +3750,7 @@ fn headless_error_logs_origin_badges_session_filter_and_zero_overflow_en_vi() {
             message: "current session live warning".to_string(),
             detail: Some("live=true".to_string()),
             origin: DiagnosticOrigin::Live,
+            ..Default::default()
         },
         false,
     );
@@ -3796,7 +3821,7 @@ fn headless_error_logs_origin_badges_session_filter_and_zero_overflow_en_vi() {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(modal_texts.contains("Persisted broomie.log (previous session)"));
-        assert!(modal_texts.contains("entry loaded from persisted broomie.log"));
+        assert!(modal_texts.contains("- **Origin**: Persisted broomie.log (previous session)"));
     }
 }
 
@@ -3809,7 +3834,7 @@ async fn live_clear_logs_persists_watermark_across_reload_and_restart() {
     use broomie_core::{
         BroomieConfig, RealCoreBackend, load_logs_cleared_after, read_recent_log_file_after,
     };
-    use rune::{Env, Runtime};
+    use rune::Env;
     use tempfile::TempDir;
 
     use super::dispatch::dispatch_live;
@@ -3879,6 +3904,7 @@ async fn live_clear_logs_persists_watermark_across_reload_and_restart() {
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
+        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -3887,12 +3913,9 @@ async fn live_clear_logs_persists_watermark_across_reload_and_restart() {
         tray_overlays: Default::default(),
     };
 
-    let mut rt = Runtime::new(
-        app_state,
-        view_app_state,
-        (1280.0, 800.0),
-        Env::new(true, 1.0),
-    );
+    let mut rt = app
+        .init(move || app_state)
+        .headless_runtime((1280.0, 800.0), Env::new(true, 1.0));
 
     // Click Clear Logs: clears UI + persists watermark + best-effort truncates broomie.log.
     rt.update(|s, tx| {
@@ -4068,6 +4091,7 @@ async fn live_clean_collector_basket_dispatches_command_and_prunes_only_on_compl
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
+        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -4161,6 +4185,8 @@ async fn live_clean_collector_basket_dispatches_command_and_prunes_only_on_compl
                 nested_env_samples: Vec::new(),
                 nested_env_count: 0,
                 scan_truncated: false,
+                is_cloud_placeholder: false,
+                cloud_provider: None,
             })
             .collect();
         s.gui
@@ -4255,6 +4281,8 @@ async fn live_clean_collector_basket_dispatches_command_and_prunes_only_on_compl
                 nested_env_samples: vec![PathBuf::from("/tmp/broomie-disk-root/locked/.env")],
                 nested_env_count: 1,
                 scan_truncated: false,
+                is_cloud_placeholder: false,
+                cloud_provider: None,
             },
         ]));
         let modal = s.gui.confirm_modal.as_ref().expect("modal open");
@@ -4298,7 +4326,7 @@ async fn apps_uninstaller_auto_reloads_after_live_cleanup_and_skips_reload_on_dr
 
     use broomie_core::analyzer::{AppRemnant, AppSource, InstalledApp, RemnantKind};
     use broomie_core::{CleanItemOutcome, CleanSummary};
-    use rune::{Env, Runtime};
+    use rune::Env;
 
     use super::dispatch::dispatch_live;
     use super::tasks::handle_slot_post_completion;
@@ -4415,6 +4443,7 @@ async fn apps_uninstaller_auto_reloads_after_live_cleanup_and_skips_reload_on_dr
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
+        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -4423,12 +4452,9 @@ async fn apps_uninstaller_auto_reloads_after_live_cleanup_and_skips_reload_on_dr
         tray_overlays: Default::default(),
     };
 
-    let mut rt = Runtime::new(
-        app_state,
-        view_app_state,
-        (1280.0, 800.0),
-        Env::new(true, 1.0),
-    );
+    let mut rt = app
+        .init(move || app_state)
+        .headless_runtime((1280.0, 800.0), Env::new(true, 1.0));
 
     // 1. Dry-run CleanCompleted must NOT prune apps or remnants and must NOT trigger reload.
     rt.update(|s, _tx| {
@@ -4475,7 +4501,16 @@ async fn apps_uninstaller_auto_reloads_after_live_cleanup_and_skips_reload_on_dr
     });
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if !recorded.lock().expect("lock").is_empty() {
+            let done = {
+                let guard = recorded.lock().expect("lock");
+                guard
+                    .iter()
+                    .any(|c| matches!(c, CoreCommand::UninstallApp { .. }))
+                    && guard
+                        .iter()
+                        .any(|c| matches!(c, CoreCommand::ScanAppLeftovers { .. }))
+            };
+            if done {
                 break;
             }
             notify.notified().await;
@@ -4483,6 +4518,19 @@ async fn apps_uninstaller_auto_reloads_after_live_cleanup_and_skips_reload_on_dr
     })
     .await
     .expect("UninstallApp dispatched");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            rt.frame(0.0);
+            if !rt.state.tasks.is_slot_active(TaskSlot::Apps)
+                && !rt.state.tasks.is_slot_active(TaskSlot::Mutation)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("Apps and Mutation slots settled");
     recorded.lock().expect("lock").clear();
 
     // 3. Live CleanCompleted prunes uninstalled app + remnants, preserves banner/toast,
@@ -4687,6 +4735,7 @@ async fn live_run_safe_fixes_and_clean_safe_items_dispatch_end_to_end() {
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
+        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -4703,19 +4752,19 @@ async fn live_run_safe_fixes_and_clean_safe_items_dispatch_end_to_end() {
     );
 
     // 1. Clicking Run Safe Fixes before any Smart Care scan must NEVER silently return:
-    // it queues RunSmartCareScan on TaskSlot::CleanerScan, shows active running task + toast.
+    // it queues RunSmartCareScan on TaskSlot::SmartCareScan, shows active running task + toast.
     rt.update(|s, tx| {
         dispatch_live(s, tx, GuiAction::SmartCareRunSafeFixes);
         assert!(s.gui.smart_care_scanning);
         assert!(s.gui.smart_care_auto_prompt_after_scan);
         assert!(s.gui.busy);
         assert!(s.gui.confirm_modal.is_none());
-        assert!(s.tasks.slots.contains_key(&TaskSlot::CleanerScan));
+        assert!(s.tasks.slots.contains_key(&TaskSlot::SmartCareScan));
         assert!(
             s.gui
                 .running_tasks
                 .iter()
-                .any(|t| t.slot == TaskSlot::CleanerScan)
+                .any(|t| t.slot == TaskSlot::SmartCareScan)
         );
         assert!(s.gui.status_message.contains("Smart Care"));
         assert!(!s.gui.toasts.is_empty());
@@ -5024,6 +5073,7 @@ async fn live_read_only_mode_blocks_safe_fixes_and_clean_safe_with_toast() {
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
+        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -5151,6 +5201,7 @@ async fn disk_navigation_reuses_cached_tree_defers_large_files_and_invalidates_o
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
+        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -5804,6 +5855,7 @@ async fn onboarding_steps_skip_persistence_and_drop_files_routing() {
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
+        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -6004,6 +6056,7 @@ async fn shared_state_hooks_and_live_dispatch() {
             message: "Synthetic diagnostic".to_string(),
             detail: Some("DETAIL_PAYLOAD_707".to_string()),
             origin: DiagnosticOrigin::Live,
+            ..Default::default()
         },
         false,
     );
@@ -6110,6 +6163,7 @@ async fn shared_state_hooks_and_live_dispatch() {
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
+        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -6428,6 +6482,7 @@ async fn pass1_gui_core_regressions_verified() {
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
+        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -6772,6 +6827,7 @@ async fn empty_trash_command_palette_modal_dispatch_and_auto_reload() {
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
+        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -7159,6 +7215,7 @@ async fn live_elevation_always_confirms_then_auto_skips_toctou_fallback_and_nati
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
+        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -7655,6 +7712,7 @@ async fn gui_session_elevation_password_caching_and_lock() {
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
+        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -8156,6 +8214,7 @@ async fn clean_completed_never_promotes_password_in_trash_or_dry_run_and_mutatio
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
+        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -8372,6 +8431,7 @@ async fn request_elevate_item_in_dev_caches_uses_active_deletion_mode_and_headle
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
+        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -8880,6 +8940,7 @@ async fn dev_caches_scan_skeleton_tracks_dev_scan_and_empty_trash_post_completio
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
+        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -9214,6 +9275,7 @@ async fn live_preclean_running_apps_modal_quit_force_quit_skip_and_active_badges
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
+        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -9702,6 +9764,7 @@ async fn live_update_popup_queue_persistence_and_silent_startup_failure() {
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
+        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -10064,6 +10127,7 @@ async fn round1b_blocker_race_basket_cancel_failclose_and_external_pkg_dispatch(
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
+        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -10388,6 +10452,7 @@ async fn navigate_to_fresh_section_issues_zero_rescan_commands_while_refresh_and
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
+        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -10624,6 +10689,7 @@ async fn gate2_locksmith_auto_retry_safe_renice_readonly_and_tray_kill_focus() {
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
+        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -10905,6 +10971,7 @@ async fn v14_gate2_unlock_deep_scan_nsrl_and_confirm_gates() {
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
+        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -11014,6 +11081,17 @@ fn new_capturing_live_app() -> (
     Arc<std::sync::Mutex<Vec<CoreCommand>>>,
     Arc<tokio::sync::Notify>,
 ) {
+    new_capturing_live_app_with_handle_and_paths(tokio::runtime::Handle::current(), None)
+}
+
+fn new_capturing_live_app_with_handle_and_paths(
+    rt_handle: tokio::runtime::Handle,
+    custom_paths: Option<broomie_core::platform::StandardPaths>,
+) -> (
+    rune::Runtime<super::tray_poll::RuneAppState>,
+    Arc<std::sync::Mutex<Vec<CoreCommand>>>,
+    Arc<tokio::sync::Notify>,
+) {
     use std::sync::Mutex;
     use tokio::sync::Notify;
 
@@ -11021,6 +11099,7 @@ fn new_capturing_live_app() -> (
         inner: MockCoreBackend,
         cmds: Arc<Mutex<Vec<CoreCommand>>>,
         notify: Arc<Notify>,
+        custom_paths: Option<broomie_core::platform::StandardPaths>,
     }
 
     impl CoreBackend for CapturingBackend {
@@ -11049,7 +11128,9 @@ fn new_capturing_live_app() -> (
             self.inner.config()
         }
         fn paths(&self) -> broomie_core::platform::StandardPaths {
-            self.inner.paths()
+            self.custom_paths
+                .clone()
+                .unwrap_or_else(|| self.inner.paths())
         }
         fn is_read_only(&self) -> bool {
             self.inner.is_read_only()
@@ -11062,6 +11143,7 @@ fn new_capturing_live_app() -> (
         inner: MockCoreBackend::new(),
         cmds: Arc::clone(&cmds),
         notify: Arc::clone(&cmd_notify),
+        custom_paths,
     });
     let gui = GuiState::from_backend(backend.as_ref());
     let spec = rune::AppSpec::new(
@@ -11072,7 +11154,6 @@ fn new_capturing_live_app() -> (
     );
     let app = App::new(spec);
     let app_handle = app.handle();
-    let rt_handle = tokio::runtime::Handle::current();
     let app_state = super::tray_poll::RuneAppState {
         gui,
         backend: Arc::clone(&backend),
@@ -11092,6 +11173,7 @@ fn new_capturing_live_app() -> (
         field_menu: None,
         last_live_poll: std::time::Instant::now(),
         last_tray_poll: std::time::Instant::now(),
+        last_auto_update_check: std::time::Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -11396,18 +11478,44 @@ async fn regression_gui_01_live_vs_headless_v13_parity_and_no_stale_saves() {
         dispatch_live(s, tx, GuiAction::ToggleProBalanceFgPressure);
         dispatch_live(s, tx, GuiAction::ToggleNetworkSilentMode);
         dispatch_live(s, tx, GuiAction::ToggleExplainerAiOptIn);
-        dispatch_live(s, tx, GuiAction::SetNetworkTimeMachineWindow(48));
-        dispatch_live(
-            s,
-            tx,
-            GuiAction::SetNetworkTimeMachineProcessFilter("curl".to_string()),
-        );
-        dispatch_live(
-            s,
-            tx,
-            GuiAction::SetNetworkTimeMachineCountryFilter("US".to_string()),
-        );
     });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            rt.frame(0.0);
+            let has_save = cmds
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|c| matches!(c, CoreCommand::SaveConfig(_)));
+            if has_save && !rt.state.tasks.is_slot_active(TaskSlot::MonitorProbe) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("live config & ToggleNetworkSilentMode settled");
+
+    for action in [
+        GuiAction::SetNetworkTimeMachineWindow(48),
+        GuiAction::SetNetworkTimeMachineProcessFilter("curl".to_string()),
+        GuiAction::SetNetworkTimeMachineCountryFilter("US".to_string()),
+    ] {
+        rt.update(|s, tx| {
+            dispatch_live(s, tx, action);
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                rt.frame(0.0);
+                if !rt.state.tasks.is_slot_active(TaskSlot::MonitorProbe) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("SampleNetworkTimeline step settled");
+    }
 
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
@@ -11421,6 +11529,8 @@ async fn regression_gui_01_live_vs_headless_v13_parity_and_no_stale_saves() {
                         c,
                         CoreCommand::SampleNetworkTimeline {
                             since_hours: 48,
+                            process_filter: Some(_),
+                            country_filter: Some(_),
                             ..
                         }
                     )
@@ -12078,8 +12188,9 @@ async fn wave4_gui19_gui26_i18n03_controls_and_guards() {
 
     let (mut rt, cmds, notify) = new_capturing_live_app();
 
-    // GUI-19 (1) Trigger Rules: cooldown + action_target inputs
+    // GUI-19 (1) Trigger Rules + ProBalance-Lite (Power mode features)
     rt.update(|s, _tx| {
+        s.gui.ui_mode = crate::state::GuiUiMode::Power;
         s.gui.section = GuiSection::Monitor;
         s.gui.monitor_subview = MonitorSubView::Processes;
         s.gui.triggers_modal_open = true;
@@ -12199,8 +12310,9 @@ async fn wave4_gui19_gui26_i18n03_controls_and_guards() {
     rt.frame(0.0);
     assert!(rt.find("apps-batch-queue-list").is_none());
 
-    // GUI-19 (5) Virtual RAID layout selector + I18N-03 unlock checkbox
+    // GUI-19 (5) Virtual RAID layout selector + I18N-03 unlock checkbox (Power mode feature)
     rt.update(|s, tx| {
+        s.gui.ui_mode = crate::state::GuiUiMode::Power;
         s.gui.section = GuiSection::Recovery;
         s.gui.recovery.sub_tab = RecoverySubTab::DeepScan;
         s.gui.config.lang = Language::Vi;
@@ -12225,4 +12337,867 @@ async fn wave4_gui19_gui26_i18n03_controls_and_guards() {
             t == broomie_i18n::tr(Language::Vi, "unlock.use_recovery_key_checkbox")
         })
     }));
+}
+
+#[tokio::test]
+async fn live_ui_mode_toggle_persists_save_config() {
+    use super::dispatch::dispatch_live;
+    use crate::state::{GuiAction, GuiUiMode};
+
+    let (mut rt, cmds, notify) = new_capturing_live_app();
+    rt.update(|s, tx| {
+        assert_eq!(s.gui.ui_mode, GuiUiMode::Standard);
+        dispatch_live(s, tx, GuiAction::ToggleUiMode);
+        assert_eq!(s.gui.ui_mode, GuiUiMode::Power);
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if cmds.lock().expect("lock").iter().any(|c| {
+                matches!(
+                    c,
+                    CoreCommand::SaveConfig(cfg) if cfg.ui_mode == broomie_core::UiMode::Power
+                )
+            }) {
+                break;
+            }
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("SaveConfig(UiMode::Power) dispatched");
+}
+
+#[tokio::test]
+async fn live_large_files_clean_routes_basket_risk_review_and_isolates_basket_summary() {
+    use super::dispatch::dispatch_live;
+    use crate::state::{GuiAction, GuiConfirmAction};
+    use broomie_core::analyzer::LargeFileEntry;
+    use broomie_core::{BasketItemRiskReport, CleanItemOutcome, CleanSummary, DeletionMode};
+
+    let (mut rt, cmds, notify) = new_capturing_live_app();
+    let target_path = PathBuf::from("/tmp/large-old-test.mkv");
+    rt.update(|s, tx| {
+        s.gui
+            .apply_event(CoreEvent::LargeOldReady(vec![LargeFileEntry {
+                path: target_path.clone(),
+                size_bytes: 500_000_000,
+                allocated_bytes: 500_000_000,
+                is_cloud_placeholder: false,
+                cloud_provider: None,
+                age_days: 120,
+                modified_at: chrono::Utc::now() - chrono::Duration::days(120),
+            }]));
+        dispatch_live(s, tx, GuiAction::ToggleLargeFile(target_path.clone()));
+        dispatch_live(s, tx, GuiAction::RequestCleanLargeFiles);
+        assert!(matches!(
+            s.gui.confirm_modal.as_ref().map(|m| &m.action),
+            Some(GuiConfirmAction::CleanLargeFiles { items, mode: DeletionMode::Trash })
+                if items.len() == 1 && items[0].path == target_path
+        ));
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if cmds
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|c| matches!(c, CoreCommand::InspectCollectorBasketRisks { .. }))
+            {
+                break;
+            }
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("InspectCollectorBasketRisks dispatched for CleanLargeFiles");
+
+    cmds.lock().expect("lock").clear();
+    rt.update(|s, tx| {
+        s.gui.apply_event(CoreEvent::CollectorBasketRisksReady(vec![
+            BasketItemRiskReport {
+                path: target_path.clone(),
+                hard_blocked_reason: None,
+                nested_git_count: 0,
+                nested_env_count: 0,
+                nested_git_samples: Vec::new(),
+                nested_env_samples: Vec::new(),
+                scan_truncated: false,
+                is_cloud_placeholder: false,
+                cloud_provider: None,
+            },
+        ]));
+        dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
+        assert!(s.gui.pending_large_files_clean);
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if cmds
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|c| matches!(c, CoreCommand::CleanCollectorBasket { .. }))
+            {
+                break;
+            }
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("CleanCollectorBasket dispatched from CleanLargeFiles");
+
+    rt.update(|s, _tx| {
+        s.gui.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+            session_id: "large-undo-sess".to_string(),
+            mode: DeletionMode::Trash,
+            freed_bytes: 500_000_000,
+            succeeded_count: 1,
+            failed_count: 0,
+            skipped_count: 0,
+            outcomes: vec![CleanItemOutcome {
+                item_id: format!("basket:{}", target_path.display()),
+                path: target_path.clone(),
+                outcome: "Trashed".to_string(),
+                size_bytes: 500_000_000,
+                error: None,
+            }],
+        }));
+        assert!(!s.gui.pending_large_files_clean);
+        assert!(s.gui.large_files.is_empty());
+        assert!(
+            s.gui.basket_clean_summary.is_none(),
+            "Large & Old cleanup must not overwrite Collector Basket summary"
+        );
+    });
+}
+
+#[test]
+fn bug_report_formatting_and_redaction_cover_environment_and_secrets() {
+    use broomie_core::{
+        DiagnosticCategory, DiagnosticEntry, DiagnosticLevel, DiagnosticOrigin,
+        format_bug_report_with_env, format_bundle_report, redact_diagnostic_text,
+    };
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::new(backend.profile(), backend.config());
+    state.push_diagnostic(
+        DiagnosticEntry {
+            id: 0,
+            timestamp: chrono::Utc::now(),
+            level: DiagnosticLevel::Error,
+            source: "broomie_gui::core".to_string(),
+            message: "Failed reading /Users/alice/Documents/secret.zip".to_string(),
+            detail: Some(
+                "Authorization: Bearer ghp_1234567890abcdef\npath=/home/bob/.config".to_string(),
+            ),
+            origin: DiagnosticOrigin::Live,
+            category: DiagnosticCategory::FsWalk,
+            error_code: Some("FS_IO".to_string()),
+            ..Default::default()
+        },
+        false,
+    );
+    let env = state.build_diagnostic_environment();
+    assert_eq!(env.ui_frontend, "GUI");
+    let single = redact_diagnostic_text(
+        &format_bug_report_with_env(&state.diagnostic_logs[0], &state.profile, Some(&env)),
+        true,
+    );
+    assert!(!single.contains("alice"));
+    assert!(!single.contains("bob"));
+    assert!(!single.contains("ghp_1234567890abcdef"));
+    assert!(single.contains("<user>"));
+    let refs: Vec<&DiagnosticEntry> = state.diagnostic_logs.iter().collect();
+    let bundle = redact_diagnostic_text(
+        &format_bundle_report(&refs, &state.profile, Some(&env), Some("filter=All")),
+        true,
+    );
+    assert!(!bundle.contains("alice"));
+    assert!(!bundle.contains("ghp_1234567890abcdef"));
+}
+
+#[test]
+fn live_save_diagnostic_report_and_preview_large_file_outside_tokio_runtime() {
+    use broomie_core::platform::StandardPaths;
+    use broomie_core::{
+        DiagnosticCategory, DiagnosticEntry, DiagnosticLevel, DiagnosticOrigin,
+        diagnostic_reports_dir,
+    };
+    use tempfile::TempDir;
+
+    use super::dispatch::dispatch_live;
+    use crate::state::GuiAction;
+
+    assert!(
+        tokio::runtime::Handle::try_current().is_err(),
+        "test thread must match main.rs UI thread without an entered Tokio runtime"
+    );
+
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().join("home"));
+    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let rt_handle = tokio_rt.handle().clone();
+    let _tokio_rt = tokio_rt;
+
+    let (mut rt, _cmds, _notify) =
+        new_capturing_live_app_with_handle_and_paths(rt_handle, Some(paths.clone()));
+
+    rt.update(|s, tx| {
+        s.gui.push_diagnostic(
+            DiagnosticEntry {
+                id: 0,
+                timestamp: chrono::Utc::now(),
+                level: DiagnosticLevel::Error,
+                source: "broomie_gui::test".to_string(),
+                message: "Diagnostic report save outside Tokio context".to_string(),
+                detail: Some("Authorization: Bearer ghp_secret123456".to_string()),
+                origin: DiagnosticOrigin::Live,
+                category: DiagnosticCategory::FsWalk,
+                error_code: Some("TEST_SAVE".to_string()),
+                ..Default::default()
+            },
+            false,
+        );
+        dispatch_live(s, tx, GuiAction::SaveDiagnosticReport);
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::PreviewLargeFile(tmp.path().join("sample-preview.txt")),
+        );
+    });
+
+    let reports_dir = diagnostic_reports_dir(&paths);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let saved_file = loop {
+        if let Ok(entries) = std::fs::read_dir(&reports_dir)
+            && let Some(path) = entries
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .find(|p| p.extension().is_some_and(|ext| ext == "md"))
+        {
+            break path;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for SaveDiagnosticReport to write into {}",
+            reports_dir.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    };
+
+    let content = std::fs::read_to_string(&saved_file).expect("read saved diagnostic report");
+    assert!(content.contains("Diagnostic report save outside Tokio context"));
+    assert!(!content.contains("ghp_secret123456"));
+}
+
+#[test]
+fn reset_large_media_optimize_filters_and_default_badges_behave_cleanly() {
+    use broomie_core::OptimizationCategory;
+    use broomie_core::analyzer::{DiskTreeNode, LargeFileEntry, LargeOldFilter};
+    use broomie_core::platform::StandardPaths;
+    use broomie_i18n::tr;
+    use tempfile::TempDir;
+
+    use super::dispatch::dispatch_live;
+    use crate::state::{
+        AgeThresholdFilter, DEFAULT_MEDIA_MAX_DISTANCE, DupesMode, GuiAction, LargeFileCategory,
+    };
+
+    assert!(
+        tokio::runtime::Handle::try_current().is_err(),
+        "test thread must run outside entered Tokio runtime"
+    );
+
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().join("home"));
+    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let rt_handle = tokio_rt.handle().clone();
+    let _tokio_rt = tokio_rt;
+
+    let (mut rt, cmds, _notify) =
+        new_capturing_live_app_with_handle_and_paths(rt_handle, Some(paths.clone()));
+
+    // 1. Default Similar Media filter state reports active count = 0.
+    assert_eq!(rt.state.gui.media_max_distance, DEFAULT_MEDIA_MAX_DISTANCE);
+    assert_eq!(rt.state.gui.media_max_distance, 6);
+    assert!(!rt.state.gui.media_include_video);
+    assert_eq!(rt.state.gui.media_filter_active_count(), 0);
+
+    // 2. ResetLargeFileFilters clears ALL facets, rebuilds cache, and rescans when cloud/min_age changed.
+    let local_path = paths.home.join("archive.tar.gz");
+    let cloud_path = paths.home.join("cloud-backup.zip");
+    rt.update(|s, tx| {
+        s.gui.disk_root = paths.home.clone();
+        s.gui.apply_event(CoreEvent::LargeOldReady(vec![
+            LargeFileEntry {
+                path: local_path.clone(),
+                size_bytes: 80 * 1024 * 1024,
+                allocated_bytes: 80 * 1024 * 1024,
+                is_cloud_placeholder: false,
+                cloud_provider: None,
+                age_days: 15,
+                modified_at: chrono::Utc::now() - chrono::Duration::days(15),
+            },
+            LargeFileEntry {
+                path: cloud_path.clone(),
+                size_bytes: 120 * 1024 * 1024,
+                allocated_bytes: 0,
+                is_cloud_placeholder: true,
+                cloud_provider: Some("iCloud Drive".to_string()),
+                age_days: 200,
+                modified_at: chrono::Utc::now() - chrono::Duration::days(200),
+            },
+        ]));
+        s.gui.large_age_filter = AgeThresholdFilter::Days90;
+        s.gui.large_category_filter = Some(LargeFileCategory::Archives);
+        s.gui.large_include_cloud_placeholders = true;
+        s.gui.large_files_size_bucket = Some(2);
+        s.gui.large_files_scanned_min_age = Some(90);
+        s.gui.active_filter_menu = Some("disk-large-filter-popover".to_string());
+        s.gui.rebuild_large_files_cache();
+        assert_eq!(s.gui.large_filter_active_count(), 3);
+        assert_eq!(s.gui.filtered_large_files_with_bucket_len(), 0);
+
+        cmds.lock().expect("lock").clear();
+        dispatch_live(s, tx, GuiAction::ResetLargeFileFilters);
+
+        assert_eq!(s.gui.large_age_filter, AgeThresholdFilter::Any);
+        assert_eq!(s.gui.large_category_filter, None);
+        assert!(!s.gui.large_include_cloud_placeholders);
+        assert_eq!(s.gui.large_files_size_bucket, None);
+        assert_eq!(s.gui.active_filter_menu, None);
+        assert_eq!(s.gui.large_filter_active_count(), 0);
+        // Cloud placeholder is excluded, local file in bucket 0 is now visible again.
+        assert_eq!(s.gui.filtered_large_files_with_bucket_len(), 1);
+        assert!(s.tasks.slots.contains_key(&TaskSlot::LargeFiles));
+    });
+    let scan_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if cmds.lock().expect("lock").iter().any(|c| {
+            matches!(
+                c,
+                CoreCommand::FindLargeOld {
+                    filter: LargeOldFilter {
+                        min_age_days: None,
+                        include_cloud_placeholders: false,
+                        ..
+                    },
+                    ..
+                }
+            )
+        }) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < scan_deadline,
+            "expected ResetLargeFileFilters to rescan with min_age_days: None and include_cloud_placeholders: false"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // When cloud was already false and scanned_min_age is None, ResetLargeFileFilters does NOT rescan.
+    rt.update(|s, tx| {
+        s.tasks.cancel_all();
+        s.gui.large_age_filter = AgeThresholdFilter::Days30;
+        s.gui.large_category_filter = Some(LargeFileCategory::Videos);
+        s.gui.large_files_size_bucket = Some(1);
+        s.gui.large_files_scanned_min_age = None;
+        s.gui.rebuild_large_files_cache();
+        cmds.lock().expect("lock").clear();
+
+        dispatch_live(s, tx, GuiAction::ResetLargeFileFilters);
+        assert_eq!(s.gui.large_age_filter, AgeThresholdFilter::Any);
+        assert_eq!(s.gui.large_category_filter, None);
+        assert_eq!(s.gui.large_files_size_bucket, None);
+        assert!(!s.tasks.slots.contains_key(&TaskSlot::LargeFiles));
+    });
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    assert!(cmds.lock().expect("lock").is_empty());
+
+    // 3. ResetMediaDuplicateFilters clears both Hamming distance and video toggle.
+    rt.update(|s, tx| {
+        s.gui.media_max_distance = 10;
+        s.gui.media_include_video = true;
+        s.gui.active_filter_menu = Some("disk-media-filter-popover".to_string());
+        s.gui.list_pages.insert(GuiListKind::DiskMediaDupes, 2);
+        assert_eq!(s.gui.media_filter_active_count(), 2);
+
+        dispatch_live(s, tx, GuiAction::ResetMediaDuplicateFilters);
+        assert_eq!(s.gui.media_max_distance, 6);
+        assert!(!s.gui.media_include_video);
+        assert_eq!(s.gui.active_filter_menu, None);
+        assert_eq!(s.gui.media_filter_active_count(), 0);
+        assert!(!s.gui.list_pages.contains_key(&GuiListKind::DiskMediaDupes));
+    });
+
+    // 4. ResetOptimizeFilters clears both category filter and actionable-only toggle.
+    rt.update(|s, tx| {
+        s.gui.opt_category_filter = Some(OptimizationCategory::Memory);
+        s.gui.opt_actionable_only = true;
+        s.gui.active_filter_menu = Some("opt-filter-popover".to_string());
+        assert_eq!(s.gui.opt_filter_active_count(), 2);
+
+        dispatch_live(s, tx, GuiAction::ResetOptimizeFilters);
+        assert_eq!(s.gui.opt_category_filter, None);
+        assert!(!s.gui.opt_actionable_only);
+        assert_eq!(s.gui.active_filter_menu, None);
+        assert_eq!(s.gui.opt_filter_active_count(), 0);
+    });
+
+    // 5. Headless UI verification: badges & Reset All buttons in rendered views.
+    let backend = MockCoreBackend::new();
+    let mut ui_state = GuiState::new(backend.profile(), backend.config());
+    ui_state.section = GuiSection::Disk;
+    ui_state.ui_mode = crate::state::GuiUiMode::Power;
+    ui_state.disk_subview = DiskSubView::SpaceLens;
+    ui_state.disk_show_wide_tree = true;
+    ui_state.disk_tree = Some(DiskTreeNode {
+        name: "home".to_string(),
+        path: PathBuf::from("/home/mock-user"),
+        size_bytes: 1024,
+        apparent_bytes: 1024,
+        file_count: 1,
+        dir_count: 0,
+        is_dir: true,
+        modified_at: None,
+        children: Vec::new(),
+    });
+    let mut ui_rt = new_headless_runtime(ui_state, (1440.0, 900.0));
+    ui_rt.frame(0.0);
+    let wide_btn = ui_rt
+        .elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some("disk-wide-tree-toggle"))
+        .expect("disk-wide-tree-toggle");
+    let wide_btn_texts: Vec<String> = ui_rt
+        .elements()
+        .into_iter()
+        .filter(|el| el.path.starts_with(&wide_btn.path))
+        .filter_map(|el| el.text)
+        .collect();
+    assert!(
+        !wide_btn_texts.iter().any(|t| t == "1"),
+        "disk-wide-tree-toggle must not render stray '1' pill: {wide_btn_texts:?}"
+    );
+
+    ui_rt.update(|s, _tx| {
+        s.disk_subview = DiskSubView::Duplicates;
+        s.dupes_mode = DupesMode::Media;
+    });
+    ui_rt.frame(0.0);
+    let media_trigger = ui_rt
+        .elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some("disk-media-filter-trigger"))
+        .expect("disk-media-filter-trigger");
+    let media_trigger_texts: Vec<String> = ui_rt
+        .elements()
+        .into_iter()
+        .filter(|el| el.path.starts_with(&media_trigger.path))
+        .filter_map(|el| el.text)
+        .collect();
+    assert!(
+        !media_trigger_texts.iter().any(|t| t == "1"),
+        "default Similar Media Filter trigger must not render bogus '1' badge: {media_trigger_texts:?}"
+    );
+
+    // Open Similar Media popover with non-default filters and click Reset all in footer.
+    ui_rt.update(|s, _tx| {
+        s.media_max_distance = 10;
+        s.media_include_video = true;
+        s.active_filter_menu = Some("disk-media-filter-popover".to_string());
+    });
+    ui_rt.frame(0.0);
+    ui_rt.settle_all();
+    ui_rt.frame(0.0);
+    assert!(
+        ui_rt.find("disk-media-hamming-grid").is_some(),
+        "Similar Media filter popover content must render when open"
+    );
+    let reset_lbl = tr(ui_rt.state.active_lang(), "gui.filter.reset_all").to_string();
+    let media_reset_btn = ui_rt
+        .elements()
+        .into_iter()
+        .find(|el| {
+            el.role == "button"
+                && (el.label.as_deref() == Some(reset_lbl.as_str())
+                    || el.text.as_deref() == Some(reset_lbl.as_str()))
+        })
+        .expect("Similar Media popover Reset all button");
+    let (mrx, mry) = (
+        media_reset_btn.rect[0] + media_reset_btn.rect[2] * 0.5,
+        media_reset_btn.rect[1] + media_reset_btn.rect[3] * 0.5,
+    );
+    ui_rt.pointer_down(mrx, mry);
+    ui_rt.pointer_up(mrx, mry);
+    ui_rt.frame(0.0);
+    assert_eq!(ui_rt.state.media_max_distance, 6);
+    assert!(!ui_rt.state.media_include_video);
+    assert_eq!(ui_rt.state.active_filter_menu, None);
+
+    // Large & Old active chips Reset all clears Category + Cloud + Bucket together.
+    ui_rt.update(|s, _tx| {
+        s.disk_subview = DiskSubView::LargeOld;
+        s.large_category_filter = Some(LargeFileCategory::DiskImages);
+        s.large_include_cloud_placeholders = true;
+        s.large_files_size_bucket = Some(3);
+        s.rebuild_large_files_cache();
+    });
+    ui_rt.frame(0.0);
+    let (lrx, lry) = ui_rt
+        .find("disk-large-active-chips-reset")
+        .expect("disk-large-active-chips-reset");
+    ui_rt.pointer_down(lrx, lry);
+    ui_rt.pointer_up(lrx, lry);
+    ui_rt.frame(0.0);
+    assert_eq!(ui_rt.state.large_category_filter, None);
+    assert!(!ui_rt.state.large_include_cloud_placeholders);
+    assert_eq!(ui_rt.state.large_files_size_bucket, None);
+    assert!(ui_rt.find("disk-large-active-chips").is_none());
+
+    // Optimize -> Rules active chips Reset all clears Category + Actionable only together.
+    ui_rt.update(|s, _tx| {
+        s.section = GuiSection::Optimize;
+        s.optimize_subview = crate::state::OptimizeSubView::Rules;
+        s.opt_category_filter = Some(OptimizationCategory::Storage);
+        s.opt_actionable_only = true;
+    });
+    ui_rt.frame(0.0);
+    let (orx, ory) = ui_rt
+        .find("opt-active-chips-reset")
+        .expect("opt-active-chips-reset");
+    ui_rt.pointer_down(orx, ory);
+    ui_rt.pointer_up(orx, ory);
+    ui_rt.frame(0.0);
+    assert_eq!(ui_rt.state.opt_category_filter, None);
+    assert!(!ui_rt.state.opt_actionable_only);
+    assert!(ui_rt.find("opt-active-chips").is_none());
+}
+
+#[tokio::test]
+#[allow(clippy::expect_used)]
+async fn gui_mixed_trash_and_coredump_confirm_warning_and_explicit_consent() {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+    use broomie_core::platform::{
+        ElevationCredential, ElevationPlan, ElevationTool, LinuxDistro, OsKind, PlatformProfile,
+    };
+    use broomie_core::{CleanSummary, Language, ScanSummary};
+    use rune::{Env, Runtime};
+
+    use super::dispatch::{apply_elevation_confirm_resolution, dispatch_live};
+    use super::tray_poll::RuneAppState;
+    use crate::preview::audit_runtime_layout;
+    use crate::state::{GuiAction, GuiConfirmAction};
+
+    struct RecordingBackend {
+        inner: MockCoreBackend,
+        profile: PlatformProfile,
+        commands: Arc<Mutex<Vec<CoreCommand>>>,
+        captured_summaries: Arc<Mutex<Vec<CleanSummary>>>,
+    }
+
+    impl CoreBackend for RecordingBackend {
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            events: mpsc::Sender<CoreEvent>,
+            cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            if let Ok(mut log) = self.commands.lock() {
+                log.push(cmd.clone());
+            }
+            let (tee_tx, mut tee_rx) = mpsc::channel(32);
+            let summaries = Arc::clone(&self.captured_summaries);
+            let fut = self.inner.execute(cmd, tee_tx, cancel);
+            Box::pin(async move {
+                let res = fut.await;
+                while let Ok(ev) = tee_rx.try_recv() {
+                    if let CoreEvent::CleanCompleted(ref summary) = ev
+                        && let Ok(mut guard) = summaries.lock()
+                    {
+                        guard.push(summary.clone());
+                    }
+                    if let Err(_err) = events.send(ev).await {
+                        break;
+                    }
+                }
+                res
+            })
+        }
+
+        fn profile(&self) -> PlatformProfile {
+            self.profile.clone()
+        }
+
+        fn config(&self) -> broomie_core::BroomieConfig {
+            self.inner.config()
+        }
+
+        fn paths(&self) -> broomie_core::platform::StandardPaths {
+            self.inner.paths()
+        }
+
+        fn has_passwordless_elevation(&self) -> bool {
+            false
+        }
+    }
+
+    let base_mock = MockCoreBackend::new().with_elevation_password("secret");
+    let mut profile = base_mock.profile();
+    profile.os = OsKind::Linux(LinuxDistro::Arch);
+    profile.privilege = PrivilegeLevel::User;
+    profile.elevation_tools = vec![ElevationTool::Pkexec, ElevationTool::Sudo];
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let captured_summaries = Arc::new(Mutex::new(Vec::new()));
+    let backend: Arc<dyn CoreBackend> = Arc::new(RecordingBackend {
+        inner: base_mock,
+        profile: profile.clone(),
+        commands: recorded.clone(),
+        captured_summaries: captured_summaries.clone(),
+    });
+
+    let user_item = CleanItem {
+        id: "system.common:thumbnails".to_string(),
+        cleaner_id: "system.common".to_string(),
+        label: "User Thumbnails".to_string(),
+        path: PathBuf::from("/tmp/user-thumbs"),
+        allowed_root: Some(PathBuf::from("/tmp")),
+        size_bytes: 2048,
+        file_count: 3,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::FileDelete,
+        selected_by_default: true,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+    let coredump_args = vec![
+        "/var/lib/systemd/coredump".to_string(),
+        "-mindepth".to_string(),
+        "1".to_string(),
+        "-maxdepth".to_string(),
+        "1".to_string(),
+        "-type".to_string(),
+        "f".to_string(),
+        "-name".to_string(),
+        "core.*".to_string(),
+        "-delete".to_string(),
+    ];
+    let coredump_refs: Vec<&str> = coredump_args.iter().map(String::as_str).collect();
+    let coredump_item = CleanItem {
+        id: "system.linux:coredump".to_string(),
+        cleaner_id: "system.linux".to_string(),
+        label: "systemd Coredump Files (core.*)".to_string(),
+        path: PathBuf::from("/var/lib/systemd/coredump"),
+        allowed_root: None,
+        size_bytes: 16384,
+        file_count: 2,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::CliCommand {
+            program: "find".to_string(),
+            args: coredump_args.clone(),
+        },
+        selected_by_default: false,
+        requires_elevation: ElevationPlan::for_command(
+            &profile,
+            "find",
+            &coredump_refs,
+            "Clear systemd coredump files",
+        ),
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+
+    let rt_handle = tokio::runtime::Handle::current();
+    let mut gui = GuiState::new(profile, backend.config());
+    gui.section = GuiSection::Cleaner;
+    gui.deletion_mode = DeletionMode::Trash;
+    gui.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+        profile: ScanProfile::Quick,
+        items: vec![user_item.clone(), coredump_item.clone()],
+        total_bytes: 18432,
+        selected_bytes: 2048,
+        duration_ms: 2,
+    }));
+    gui.toggle_item_selection(&coredump_item.id);
+
+    let spec = AppSpec::new(
+        "test-elevated-trash-consent",
+        (1280.0, 900.0),
+        || unreachable!(),
+        view_app_state,
+    );
+    let app = App::new(spec);
+    let app_handle = app.handle();
+    let app_state = RuneAppState {
+        gui,
+        backend: Arc::clone(&backend),
+        rt_handle: rt_handle.clone(),
+        tasks: GuiTaskManager::new(
+            rt_handle,
+            Arc::clone(&backend),
+            app_handle.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ),
+        home_dir: PathBuf::from("/tmp/home"),
+        tray: None,
+        tray_rx: None,
+        last_tray_fingerprint: None,
+        window_visible: false,
+        popup_menu: None,
+        field_menu: None,
+        last_live_poll: Instant::now(),
+        last_tray_poll: Instant::now(),
+        last_auto_update_check: Instant::now(),
+        last_auto_fetched_snapshot: None,
+        last_auto_fetched_source: None,
+        force_update_detaching_gen: None,
+        force_update_prep_gen: 0,
+        app_handle,
+        tray_overlays: Default::default(),
+    };
+    let mut rt = Runtime::new(
+        app_state,
+        view_app_state,
+        (1280.0, 900.0),
+        Env::new(true, 1.0),
+    );
+
+    // 1. RequestCleanCleaner opens ConfirmModal with explicit mixed permanent-elevated warning in EN & VI and 0 layout overflow.
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::RequestCleanCleaner);
+    });
+    assert!(rt.state.gui.confirm_modal.is_some());
+    assert!(
+        rt.state
+            .gui
+            .confirm_modal
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("move 1 user item(s) to Trash")
+    );
+    let mut modal_rt = new_headless_runtime(rt.state.gui.clone(), (1280.0, 900.0));
+    modal_rt.frame(0.0);
+    assert!(
+        modal_rt
+            .find("confirm-elevated-permanent-warning")
+            .is_some()
+    );
+    let confirm_audit = audit_runtime_layout(&modal_rt, (1280.0, 900.0));
+    assert!(
+        confirm_audit.overflow_elements.is_empty(),
+        "confirm modal overflow: {:#?}",
+        confirm_audit.overflow_elements
+    );
+
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::SetLanguagePreview(Language::Vi));
+        dispatch_live(s, tx, GuiAction::ConfirmModalCancel);
+        dispatch_live(s, tx, GuiAction::RequestCleanCleaner);
+    });
+    assert!(
+        rt.state
+            .gui
+            .confirm_modal
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("chuyển 1 mục người dùng vào Thùng rác")
+    );
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::SetLanguagePreview(Language::En));
+        s.gui.settings_dirty = false;
+        dispatch_live(s, tx, GuiAction::ConfirmModalCancel);
+        dispatch_live(s, tx, GuiAction::RequestCleanCleaner);
+        dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
+        let action = GuiConfirmAction::CleanItems {
+            section: GuiSection::Cleaner,
+            items: vec![user_item.clone(), coredump_item.clone()],
+            mode: DeletionMode::Trash,
+        };
+        let prompt = s
+            .gui
+            .build_elevation_prompt_for_confirm(&action)
+            .expect("clean elevation prompt");
+        let g = s.gui.elevation_probe_gen;
+        apply_elevation_confirm_resolution(s, g, false, prompt);
+    });
+    assert!(rt.state.gui.elevation_prompt.as_ref().is_some_and(|p| {
+        matches!(
+            &p.target,
+            crate::state::ElevationTarget::CleanBatch {
+                mode: DeletionMode::Trash,
+                allow_permanent_for_elevated: true,
+                ..
+            }
+        )
+    }));
+    let mut elev_rt = new_headless_runtime(rt.state.gui.clone(), (1280.0, 900.0));
+    elev_rt.frame(0.0);
+    assert!(elev_rt.find("elevation-permanent-warning").is_some());
+    let elev_audit = audit_runtime_layout(&elev_rt, (1280.0, 900.0));
+    assert!(
+        elev_audit.overflow_elements.is_empty(),
+        "elevation modal overflow: {:#?}",
+        elev_audit.overflow_elements
+    );
+
+    // 2. Submitting password dispatches CleanItemsElevated with allow_permanent_for_elevated: true.
+    rt.update(|s, tx| {
+        s.gui.widgets.password_edit.text = "secret".to_string();
+        dispatch_live(s, tx, GuiAction::SubmitPasswordElevation);
+    });
+    for _ in 0..30 {
+        if !captured_summaries.lock().expect("lock").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let summary = captured_summaries
+        .lock()
+        .expect("lock")
+        .pop()
+        .expect("MockCoreBackend emitted CleanCompleted");
+    rt.update(|s, _tx| {
+        s.gui.apply_event(CoreEvent::CleanCompleted(summary));
+    });
+    assert!(recorded.lock().expect("lock").iter().any(|cmd| {
+        matches!(
+            cmd,
+            CoreCommand::CleanItemsElevated {
+                mode: DeletionMode::Trash,
+                allow_permanent_for_elevated: true,
+                credential: ElevationCredential::Password(_),
+                ..
+            }
+        )
+    }));
+    let sum = rt.state.gui.clean_summary.as_ref().expect("clean summary");
+    assert_eq!(sum.succeeded_count, 2);
+    assert_eq!(sum.failed_count, 0);
+    assert_eq!(rt.state.gui.post_clean_trash_pending_bytes, 2048);
 }

@@ -4,18 +4,17 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
-use throbber_widgets_tui::{BRAILLE_SIX, Throbber, WhichUse};
 
 use crate::app::{
     AgentsSubView, AppState, CleanerSubView, DevSubView, DiskSubView, FocusPane,
     LogsJobsOverlayTab, MonitorSubView, RadarSubView, RecoverySubView, StatusLevel, TabId,
-    ToolsSubView,
+    ToolsSubView, format_elapsed_compact,
 };
 use crate::components::widgets::{
     Glyphs, LayoutTier, format_bytes, format_compact_bytes, format_os_label, glyphs,
     health_grade_style, icon_set_name, truncate_display,
 };
-use crate::i18n::{tr, tr_pick};
+use crate::i18n::{tr, tr_fmt, tr_pick};
 use crate::theme::{ThemePalette, theme_name};
 
 fn tab_icon(g: &Glyphs, tab: TabId) -> &'static str {
@@ -62,7 +61,12 @@ fn tab_key_label(tab: TabId) -> &'static str {
     }
 }
 
-fn update_available_pill(state: &AppState) -> Option<String> {
+fn update_available_pill(state: &AppState) -> Option<(String, bool)> {
+    if let Some(applied) = &state.last_update_apply {
+        let ver = applied.new_version.trim_start_matches(['v', 'V']);
+        let text = tr_fmt(state.language, "tui.update.restart_pill", &[("ver", ver)]);
+        return Some((format!(" {text} "), true));
+    }
     let check = state.update_check.as_ref().filter(|u| u.update_available)?;
     let ver = check.latest_version.trim_start_matches(['v', 'V']);
     let arrow = if matches!(state.icon_set, IconSet::Ascii) {
@@ -70,7 +74,7 @@ fn update_available_pill(state: &AppState) -> Option<String> {
     } else {
         "⬆"
     };
-    Some(format!(" {arrow} v{ver} [0] "))
+    Some((format!(" {arrow} v{ver} [0] "), false))
 }
 
 fn runtime_badge_text_and_style(
@@ -121,41 +125,16 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
         return;
     }
 
-    // Row 0: Brand pill + busy throbber if active
+    // Row 0: Brand pill
     let brand_row = Rect::new(inner.x, inner.y, inner.width, 1);
-    let brand_cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(9), Constraint::Min(1)])
-        .split(brand_row);
-
+    let brand_w = 9u16.min(inner.width);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             " broomie ",
             palette.pill_accent_style(),
         ))),
-        brand_cols[0],
+        Rect::new(brand_row.x, brand_row.y, brand_w, 1),
     );
-
-    if state.is_busy && brand_cols[1].width >= 3 {
-        let label = state
-            .busy_label
-            .clone()
-            .unwrap_or_else(|| tr(state.language, "status.scanning").to_string());
-        let throbber = Throbber::default()
-            .label(truncate_display(
-                &label,
-                brand_cols[1].width.saturating_sub(3) as usize,
-            ))
-            .style(Style::default().fg(palette.info))
-            .throbber_style(
-                Style::default()
-                    .fg(palette.accent)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .throbber_set(BRAILLE_SIX)
-            .use_type(WhichUse::Spin);
-        frame.render_stateful_widget(throbber, brand_cols[1], &mut state.throbber_state);
-    }
 
     // Row 1: OS + arch subtitle (clean human label, no {:?})
     if inner.height >= 2 {
@@ -333,10 +312,36 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
         badge_y = badge_y.saturating_add(1);
     }
     if badge_y < max_tab_y {
+        let mode_label = tr(
+            state.language,
+            if state.is_power_mode() {
+                "tui.ui_mode.badge_pwr"
+            } else {
+                "tui.ui_mode.badge_std"
+            },
+        );
+        let mode_pill = format!("[{mode_label}]");
+        let mode_style = if state.is_power_mode() {
+            palette.pill_warning_style()
+        } else {
+            palette.pill_secondary_style()
+        };
         let (full_badge, badge_style) = runtime_badge_text_and_style(state, &palette, true);
         let full_w = Span::raw(full_badge.as_str()).width();
+        let mode_w = Span::raw(mode_pill.as_str()).width();
         let avail_w = (inner.width as usize).saturating_sub(1);
-        if full_w <= avail_w {
+        if full_w + 1 + mode_w <= avail_w {
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled(full_badge, badge_style),
+                    Span::raw(" "),
+                    Span::styled(mode_pill, mode_style),
+                ])),
+                Rect::new(inner.x, badge_y, inner.width, 1),
+            );
+            badge_y = badge_y.saturating_add(1);
+        } else if full_w <= avail_w {
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::raw(" "),
@@ -347,12 +352,15 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
             badge_y = badge_y.saturating_add(1);
         } else {
             let (compact_badge, badge_style) = runtime_badge_text_and_style(state, &palette, false);
-            let compact_trimmed = truncate_display(&compact_badge, avail_w);
+            let compact_avail = avail_w.saturating_sub(mode_w + 1);
+            let compact_trimmed = truncate_display(&compact_badge, compact_avail.max(1));
+            let mut spans = vec![Span::raw(" "), Span::styled(compact_trimmed, badge_style)];
+            if avail_w > mode_w + 3 {
+                spans.push(Span::raw(" "));
+                spans.push(Span::styled(mode_pill, mode_style));
+            }
             frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::raw(" "),
-                    Span::styled(compact_trimmed, badge_style),
-                ])),
+                Paragraph::new(Line::from(spans)),
                 Rect::new(inner.x, badge_y, inner.width, 1),
             );
             badge_y = badge_y.saturating_add(1);
@@ -376,14 +384,19 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
                 badge_y = badge_y.saturating_add(1);
             }
         }
-        if let Some(upd_pill) = update_available_pill(state)
+        if let Some((upd_pill, is_restart)) = update_available_pill(state)
             && badge_y < max_tab_y
         {
             let pill_trimmed = truncate_display(&upd_pill, avail_w);
+            let pill_style = if is_restart {
+                palette.pill_success_style()
+            } else {
+                palette.pill_warning_style()
+            };
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::raw(" "),
-                    Span::styled(pill_trimmed, palette.pill_warning_style()),
+                    Span::styled(pill_trimmed, pill_style),
                 ])),
                 Rect::new(inner.x, badge_y, inner.width, 1),
             );
@@ -489,35 +502,37 @@ pub fn render_top_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
         };
         let badge_w = (Span::raw(badge_text.as_str()).width() as u16)
             .min(avail_after_status.saturating_sub(10));
+        let pwr_pill = state
+            .is_power_mode()
+            .then(|| format!(" {} ", tr(state.language, "tui.ui_mode.badge_pwr")));
+        let pwr_w = pwr_pill
+            .as_ref()
+            .map_or(0u16, |p| Span::raw(p.as_str()).width() as u16);
         let upd_pill = update_available_pill(state);
         let upd_w = upd_pill
             .as_ref()
-            .map_or(0u16, |p| Span::raw(p.as_str()).width() as u16);
-        let show_upd_in_top = upd_w > 0 && avail_after_status >= badge_w + upd_w + 14;
+            .map_or(0u16, |(p, _)| Span::raw(p.as_str()).width() as u16);
+        let show_pwr_in_top = pwr_w > 0 && avail_after_status >= badge_w + pwr_w + 12;
+        let used_pwr_w = if show_pwr_in_top { pwr_w + 1 } else { 0 };
+        let show_upd_in_top = upd_w > 0 && avail_after_status >= badge_w + upd_w + used_pwr_w + 14;
 
-        let top_cols = if show_upd_in_top {
-            Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([
-                    Constraint::Min(9),
-                    Constraint::Length(upd_w),
-                    Constraint::Length(1),
-                    Constraint::Length(badge_w),
-                    Constraint::Length(1),
-                    Constraint::Length(status_w),
-                ])
-                .split(top_row)
-        } else {
-            Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([
-                    Constraint::Min(9),
-                    Constraint::Length(badge_w),
-                    Constraint::Length(1),
-                    Constraint::Length(status_w),
-                ])
-                .split(top_row)
-        };
+        let mut top_constraints = vec![Constraint::Min(9)];
+        if show_upd_in_top {
+            top_constraints.push(Constraint::Length(upd_w));
+            top_constraints.push(Constraint::Length(1));
+        }
+        if show_pwr_in_top {
+            top_constraints.push(Constraint::Length(pwr_w));
+            top_constraints.push(Constraint::Length(1));
+        }
+        top_constraints.push(Constraint::Length(badge_w));
+        top_constraints.push(Constraint::Length(1));
+        top_constraints.push(Constraint::Length(status_w));
+
+        let top_cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints(top_constraints)
+            .split(top_row);
 
         let info_avail = top_cols[0].width.saturating_sub(11) as usize;
         let info_text = truncate_display(
@@ -536,17 +551,32 @@ pub fn render_top_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
         }
         frame.render_widget(Paragraph::new(Line::from(brand_spans)), top_cols[0]);
 
-        let (badge_col, status_area) = if show_upd_in_top {
-            if let Some(pill) = upd_pill {
+        let mut col_idx = 1usize;
+        if show_upd_in_top {
+            if let Some((pill, is_restart)) = upd_pill {
+                let style = if is_restart {
+                    palette.pill_success_style()
+                } else {
+                    palette.pill_warning_style()
+                };
                 frame.render_widget(
-                    Paragraph::new(Line::from(Span::styled(pill, palette.pill_warning_style()))),
-                    top_cols[1],
+                    Paragraph::new(Line::from(Span::styled(pill, style))),
+                    top_cols[col_idx],
                 );
             }
-            (top_cols[3], top_cols[5])
-        } else {
-            (top_cols[1], top_cols[3])
-        };
+            col_idx += 2;
+        }
+        if show_pwr_in_top {
+            if let Some(pill) = pwr_pill {
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(pill, palette.pill_warning_style()))),
+                    top_cols[col_idx],
+                );
+            }
+            col_idx += 2;
+        }
+        let badge_col = top_cols[col_idx];
+        let status_area = top_cols[col_idx + 2];
 
         if badge_col.width > 0 {
             let badge_trimmed = truncate_display(&badge_text, badge_col.width as usize);
@@ -579,27 +609,28 @@ pub fn render_top_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
                 ))),
                 status_area,
             );
-        } else if state.is_busy {
-            let label = state
-                .busy_label
-                .clone()
-                .unwrap_or_else(|| tr(state.language, "status.scanning").to_string());
-            let throbber = Throbber::default()
-                .label(label)
-                .style(Style::default().fg(palette.info))
-                .throbber_style(
-                    Style::default()
-                        .fg(palette.accent)
-                        .add_modifier(Modifier::BOLD),
-                )
-                .throbber_set(BRAILLE_SIX)
-                .use_type(WhichUse::Spin);
-            frame.render_stateful_widget(throbber, status_area, &mut state.throbber_state);
         } else if !state.search_input.value().is_empty() {
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
                     format!("{} /{}", g.search, state.search_input.value()),
                     Style::default().fg(palette.info),
+                ))),
+                status_area,
+            );
+        } else if state.is_busy || !state.active_tasks.is_empty() || state.has_running_daemon_jobs()
+        {
+            let active_n = state.active_tasks.len().max(usize::from(state.is_busy))
+                + state
+                    .daemon_background_jobs
+                    .iter()
+                    .filter(|j| j.state == broomie_core::BackgroundJobState::Running)
+                    .count();
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    format!("{} {active_n}", g.active),
+                    Style::default()
+                        .fg(palette.info)
+                        .add_modifier(Modifier::BOLD),
                 ))),
                 status_area,
             );
@@ -774,6 +805,284 @@ pub fn render_top_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
 /// Renders the persistent header (compatibility entry point forwarding to [`render_top_header`]).
 pub fn render_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     render_top_header(frame, area, state);
+}
+
+fn render_progress_track(cells: usize, frac: Option<f32>, step: usize, ascii: bool) -> String {
+    if cells == 0 {
+        return String::new();
+    }
+    if let Some(f) = frac {
+        let filled = ((f.clamp(0.0, 1.0) * cells as f32).round() as usize).min(cells);
+        let empty = cells.saturating_sub(filled);
+        if ascii {
+            format!("[{}{}]", "#".repeat(filled), "-".repeat(empty))
+        } else {
+            format!("[{}{}]", "█".repeat(filled), "░".repeat(empty))
+        }
+    } else {
+        let pulse_len = 3usize.min(cells);
+        let travel = cells.saturating_sub(pulse_len) + 1;
+        let pos = if travel > 0 { step % travel } else { 0 };
+        let pulse_ch = if ascii { '=' } else { '═' };
+        let mut inner = String::with_capacity(cells * pulse_ch.len_utf8());
+        for i in 0..cells {
+            if i >= pos && i < pos + pulse_len {
+                inner.push(pulse_ch);
+            } else {
+                inner.push(' ');
+            }
+        }
+        format!("[{inner}]")
+    }
+}
+
+/// Renders the single 1-row unified bottom progress bar directly above the 2-row footer.
+pub fn render_bottom_progress_bar(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    state.bottom_progress_area = Rect::default();
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let Some(snap) = state.bottom_progress_snapshot() else {
+        return;
+    };
+    state.bottom_progress_area = area;
+
+    let palette = state.palette();
+    let g = glyphs(state.icon_set);
+    let ascii = matches!(state.icon_set, IconSet::Ascii);
+    let total_w = area.width as usize;
+    let step = state.throbber_state.index() as usize;
+
+    if let Some(notice) = &snap.completed_notice {
+        let accent = if notice.failed {
+            palette.danger
+        } else if notice.cancelled {
+            palette.fg_muted
+        } else {
+            palette.success
+        };
+        let icon = if notice.failed {
+            g.error
+        } else if notice.cancelled {
+            "-"
+        } else {
+            g.ok
+        };
+        let prefix = format!(" {icon} ");
+        let prefix_w = Span::raw(prefix.as_str()).width();
+        let bar_str = if total_w >= 48 {
+            if ascii {
+                "[##########] "
+            } else {
+                "[██████████] "
+            }
+        } else {
+            ""
+        };
+        let bar_w = Span::raw(bar_str).width();
+        if prefix_w >= total_w {
+            let text = truncate_display(prefix.trim_end(), total_w);
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(text, Style::default().fg(accent))))
+                    .style(palette.elevated_surface_style()),
+                area,
+            );
+            return;
+        }
+        let avail = total_w.saturating_sub(prefix_w + bar_w);
+        let title_text = truncate_display(&snap.title, avail);
+        let mut spans = vec![Span::styled(
+            prefix,
+            Style::default().fg(accent).add_modifier(Modifier::BOLD),
+        )];
+        if !bar_str.is_empty() {
+            spans.push(Span::styled(bar_str, Style::default().fg(accent)));
+        }
+        spans.push(Span::styled(
+            title_text,
+            Style::default().fg(palette.surface_fg()),
+        ));
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)).style(palette.elevated_surface_style()),
+            area,
+        );
+        return;
+    }
+
+    const BRAILLE_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    const ASCII_FRAMES: [&str; 4] = ["|", "/", "-", "\\"];
+    let spin = if ascii {
+        ASCII_FRAMES[step % ASCII_FRAMES.len()]
+    } else {
+        BRAILLE_FRAMES[step % BRAILLE_FRAMES.len()]
+    };
+    let prefix = if total_w >= 8 {
+        format!(" {spin} ")
+    } else {
+        spin.to_string()
+    };
+    let prefix_w = Span::raw(prefix.as_str()).width();
+
+    let bar_cells = if total_w >= 120 {
+        12
+    } else if total_w >= 100 {
+        10
+    } else if total_w >= 80 {
+        8
+    } else if total_w >= 44 {
+        6
+    } else {
+        0
+    };
+    let mut track_str = if bar_cells > 0 {
+        format!(
+            "{} ",
+            render_progress_track(bar_cells, snap.progress_fraction, step, ascii)
+        )
+    } else {
+        String::new()
+    };
+
+    let mut pct_str = snap
+        .progress_fraction
+        .map(|f| format!(" {:>3.0}%", f * 100.0))
+        .unwrap_or_default();
+    let mut elapsed_str = if total_w >= 50 {
+        format!(" {}", format_elapsed_compact(snap.elapsed_secs))
+    } else {
+        String::new()
+    };
+    let mut more_str = if snap.active_count >= 2 && total_w >= 65 {
+        let more_n = (snap.active_count - 1).to_string();
+        let plus = tr_fmt(
+            state.language,
+            "progress.bar.more_jobs",
+            &[("count", &more_n)],
+        );
+        if total_w >= 100 {
+            format!(" [{plus} · F9]")
+        } else {
+            format!(" [{plus} F9]")
+        }
+    } else {
+        String::new()
+    };
+    let mut cancel_str = if snap.cancellable {
+        if total_w >= 120 {
+            format!(" [Esc] {}", tr(state.language, "progress.bar.cancel_hint"))
+        } else if total_w >= 100 {
+            " [Esc]".to_string()
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
+    let calc_fixed_w = |t: &str, p: &str, e: &str, m: &str, c: &str| -> usize {
+        let rw = Span::raw(p).width()
+            + Span::raw(e).width()
+            + Span::raw(m).width()
+            + Span::raw(c).width();
+        let trailing = usize::from(rw > 0);
+        prefix_w + Span::raw(t).width() + rw + trailing
+    };
+
+    // Defensive shedding for ultra-narrow terminals (< 80 cols) so Line::width <= total_w
+    if calc_fixed_w(&track_str, &pct_str, &elapsed_str, &more_str, &cancel_str) + 4 > total_w {
+        cancel_str.clear();
+    }
+    if calc_fixed_w(&track_str, &pct_str, &elapsed_str, &more_str, &cancel_str) + 4 > total_w {
+        more_str.clear();
+    }
+    if calc_fixed_w(&track_str, &pct_str, &elapsed_str, &more_str, &cancel_str) + 4 > total_w {
+        track_str.clear();
+    }
+    if calc_fixed_w(&track_str, &pct_str, &elapsed_str, &more_str, &cancel_str) + 4 > total_w {
+        elapsed_str.clear();
+    }
+    if calc_fixed_w(&track_str, &pct_str, &elapsed_str, &more_str, &cancel_str) + 2 > total_w {
+        pct_str.clear();
+    }
+
+    let raw_label = if total_w >= 100 && !snap.detail.is_empty() {
+        format!("{} · {}", snap.title, snap.detail)
+    } else {
+        snap.title.clone()
+    };
+
+    let right_inner_w = Span::raw(pct_str.as_str()).width()
+        + Span::raw(elapsed_str.as_str()).width()
+        + Span::raw(more_str.as_str()).width()
+        + Span::raw(cancel_str.as_str()).width();
+    let trailing_space = usize::from(right_inner_w > 0);
+    let right_w = right_inner_w + trailing_space;
+    let track_w = Span::raw(track_str.as_str()).width();
+
+    if prefix_w >= total_w {
+        let text = truncate_display(prefix.trim(), total_w);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                text,
+                Style::default().fg(palette.accent),
+            )))
+            .style(palette.elevated_surface_style()),
+            area,
+        );
+        return;
+    }
+
+    let avail_label_w = total_w.saturating_sub(prefix_w + track_w + right_w);
+    let label_text = truncate_display(&raw_label, avail_label_w);
+    let label_w = Span::raw(label_text.as_str()).width();
+    let pad_w = total_w.saturating_sub(prefix_w + track_w + label_w + right_w);
+
+    let mut spans = vec![Span::styled(
+        prefix,
+        Style::default()
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if !track_str.is_empty() {
+        spans.push(Span::styled(track_str, Style::default().fg(palette.info)));
+    }
+    spans.push(Span::styled(
+        label_text,
+        Style::default().fg(palette.surface_fg()),
+    ));
+    if pad_w > 0 {
+        spans.push(Span::raw(" ".repeat(pad_w)));
+    }
+    if !pct_str.is_empty() {
+        spans.push(Span::styled(
+            pct_str,
+            Style::default()
+                .fg(palette.info)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if !elapsed_str.is_empty() {
+        spans.push(Span::styled(elapsed_str, palette.muted_style()));
+    }
+    if !more_str.is_empty() {
+        spans.push(Span::styled(
+            more_str,
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if !cancel_str.is_empty() {
+        spans.push(Span::styled(cancel_str, palette.muted_style()));
+    }
+    if trailing_space > 0 {
+        spans.push(Span::raw(" "));
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(palette.elevated_surface_style()),
+        area,
+    );
 }
 
 /// Renders the 2-row adaptive Footer: Row 1 Telemetry Bar + Row 2 Context-Sensitive KeycapBar.
@@ -990,6 +1299,27 @@ pub(crate) fn build_footer_right_span(
     state: &AppState,
     palette: &ThemePalette,
 ) -> Option<Span<'static>> {
+    if let Some(undo) = &state.active_undo_banner {
+        let secs = undo
+            .expires_at
+            .saturating_duration_since(std::time::Instant::now())
+            .as_secs()
+            .max(1);
+        let msg = tr_fmt(
+            state.language,
+            "tui.undo.quick_bar",
+            &[
+                ("count", &undo.count.to_string()),
+                ("size", &format_compact_bytes(undo.freed_bytes)),
+                ("secs", &secs.to_string()),
+            ],
+        );
+        return Some(Span::styled(
+            format!(" {msg} "),
+            palette.pill_warning_style(),
+        ));
+    }
+
     if let Some(banner) = &state.status_banner {
         let g = glyphs(state.icon_set);
         let color = match banner.level {
@@ -1017,8 +1347,13 @@ pub(crate) fn build_footer_right_span(
         ));
     }
 
-    if let Some(upd_pill) = update_available_pill(state) {
-        return Some(Span::styled(upd_pill, palette.pill_warning_style()));
+    if let Some((upd_pill, is_restart)) = update_available_pill(state) {
+        let style = if is_restart {
+            palette.pill_success_style()
+        } else {
+            palette.pill_warning_style()
+        };
+        return Some(Span::styled(upd_pill, style));
     }
 
     None
@@ -1249,52 +1584,89 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                     ("o/O", "key.sort"),
                     ("a", "git_hygiene.select_all_safe"),
                     ("c", "git_hygiene.remove_selected"),
+                    ("g", "git_hygiene.repo.optimize_btn"),
                     ("h/l", "key.subview"),
                     ("s", "key.scan"),
                     ("w", "key.inspector"),
                 ],
-                DevSubView::DevInfra => vec![
-                    ("o/O", "key.sort"),
-                    ("h/l", "key.subview"),
-                    ("s", "key.scan"),
-                    ("w", "key.inspector"),
-                ],
+                DevSubView::DevInfra => {
+                    let mut hints = vec![("o/O", "key.sort")];
+                    let selected_is_wsl2 = state.dev_infra.as_ref().is_some_and(|inv| {
+                        let rows = state.dev_infra_rows();
+                        matches!(
+                            rows.get(crate::app::clamp_index(state.dev_infra_selected, rows.len())),
+                            Some(&crate::app::DevInfraRow::VmDisk(idx))
+                                if inv.vm_disks.disks.get(idx).is_some_and(|d| {
+                                    d.runtime == broomie_core::cleaners::VmDiskRuntime::Wsl2
+                                })
+                        )
+                    });
+                    if selected_is_wsl2 {
+                        hints.push(("K", "wsl_compact.compact_btn"));
+                    }
+                    hints.extend([
+                        ("h/l", "key.subview"),
+                        ("s", "key.scan"),
+                        ("w", "key.inspector"),
+                    ]);
+                    hints
+                }
             },
             TabId::Disk => match state.disk_subview {
-                DiskSubView::Tree => vec![
-                    ("Enter", "key.open"),
-                    ("b", "key.bars_tree"),
-                    ("c", "space_lens.color_by_type"),
-                    ("a", "space_lens.basket_add"),
-                    ("B", "space_lens.basket_execute"),
-                    ("W", "worktree.dedupe_btn"),
-                    ("v", "space_lens.breakdown_title"),
-                    ("n", "key.snapshot"),
-                    ("D", "snapshot.diff"),
-                    ("Bksp", "key.up"),
-                    ("h/l", "key.subview"),
-                    ("s", "key.scan"),
-                    ("w", "key.inspector"),
-                ],
+                DiskSubView::Tree => {
+                    let mut hints = vec![
+                        ("Enter", "key.open"),
+                        ("b", "key.bars_tree"),
+                        ("c", "space_lens.color_by_type"),
+                        ("a", "space_lens.basket_add"),
+                        ("B", "space_lens.basket_execute"),
+                        ("K", "tui.disk.volume_label"),
+                        ("W", "worktree.dedupe_btn"),
+                        ("v", "space_lens.breakdown_title"),
+                        ("n", "key.snapshot"),
+                        ("D", "snapshot.diff"),
+                        ("Bksp", "key.up"),
+                        ("h/l", "key.subview"),
+                        ("s", "key.scan"),
+                        ("w", "key.inspector"),
+                    ];
+                    if state.is_power_mode() {
+                        hints.push(("Y", "space_lens.readonly"));
+                        hints.push(("Z", "btrfs.audit_title"));
+                    }
+                    hints
+                }
                 DiskSubView::LargeOld => vec![
                     ("Space", "key.select"),
+                    ("a", "key.safe"),
                     ("c", "key.trash"),
                     ("m", "key.threshold"),
+                    ("f", "cleaner.category"),
+                    ("O", "key.sort"),
+                    ("C", "gui.disk.include_cloud_placeholders"),
                     ("n", "key.snapshot"),
                     ("h/l", "key.subview"),
                     ("s", "key.scan"),
                     ("w", "key.inspector"),
                 ],
-                DiskSubView::Duplicates => vec![
-                    ("m", "key.media_mode"),
-                    ("Space", "key.select"),
-                    ("c", "key.trash"),
-                    ("f", "dedupe.action_reflink"),
-                    ("H", "dedupe.action_hardlink"),
-                    ("w", "key.hygiene"),
-                    ("s", "key.scan"),
-                    ("h/l", "key.subview"),
-                ],
+                DiskSubView::Duplicates => {
+                    let mut hints = vec![
+                        ("m", "key.media_mode"),
+                        ("Space", "key.select"),
+                        ("c", "key.trash"),
+                        ("f", "dedupe.action_reflink"),
+                        ("H", "dedupe.action_hardlink"),
+                    ];
+                    if state.media_dupe_mode {
+                        hints.push(("K", "tui.media.select_non_keep"));
+                    }
+                    hints.extend([
+                        ("w", "key.hygiene"),
+                        ("s", "key.scan"),
+                        ("h/l", "key.subview"),
+                    ]);
+                    hints
+                }
                 DiskSubView::Basket => vec![
                     ("X", "key.clear"),
                     ("B", "space_lens.basket_execute"),
@@ -1302,16 +1674,25 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                     ("h/l", "key.subview"),
                     ("w", "key.inspector"),
                 ],
-                DiskSubView::Insights => vec![
-                    ("Enter/c", "key.clean"),
-                    ("n/N", "key.snapshot"),
-                    ("D/g", "snapshot.diff"),
-                    ("x", "key.clear"),
-                    ("E", "snapshot.export_ncdu"),
-                    ("s", "key.scan"),
-                    ("h/l", "key.subview"),
-                    ("w", "key.inspector"),
-                ],
+                DiskSubView::Insights => {
+                    let mut hints = vec![
+                        ("Enter/c", "key.clean"),
+                        ("n/N", "key.snapshot"),
+                        ("D/g", "snapshot.diff"),
+                        ("x", "key.clear"),
+                        ("E", "snapshot.export_ncdu"),
+                    ];
+                    if state.is_power_mode() {
+                        hints.push(("J", "snapshot.export_ncdu"));
+                        hints.push(("Z", "disk.btrfs_compsize"));
+                    }
+                    hints.extend([
+                        ("s", "key.scan"),
+                        ("h/l", "key.subview"),
+                        ("w", "key.inspector"),
+                    ]);
+                    hints
+                }
             },
             TabId::Dupes => vec![
                 ("m", "key.media_mode"),
@@ -1495,12 +1876,16 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                 ],
                 ToolsSubView::Secrets => vec![
                     ("f", "privacy.fix_ssh_perms"),
+                    ("V", "key.scan"),
                     ("w", "key.inspector"),
                     ("s", "key.scan"),
                     ("h/l", "key.subview"),
                 ],
                 ToolsSubView::Privacy => vec![
                     ("x", "privacy.scrub_metadata"),
+                    ("F", "hygiene.sanitizer_preview_btn"),
+                    ("A", "hygiene.sanitizer_apply_btn"),
+                    ("V", "key.scan"),
                     ("w", "key.inspector"),
                     ("s", "key.scan"),
                     ("h/l", "key.subview"),
@@ -1527,6 +1912,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                     ("p", "upgrade.pinned"),
                     ("D", "delete_mode.dry_run"),
                     ("e", "upgrade.bundle_export"),
+                    ("V", "upgrade.bundle_diff"),
                     ("r", "upgrade.preview_plan"),
                     ("w", "key.inspector"),
                     ("h/l", "key.subview"),
@@ -1555,6 +1941,12 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                         ("h/l", "key.subview"),
                         ("w", "key.inspector"),
                     ];
+                    if matches!(
+                        state.profile.os,
+                        broomie_core::platform::OsKind::MacOs { .. }
+                    ) {
+                        hints.insert(1, ("b", "permissions.signing_title"));
+                    }
                     if state.has_cached_session_elevation_password() {
                         hints.push(("x", "elevation.session.lock_btn"));
                     }
@@ -1569,6 +1961,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                         vec![
                             ("Enter/u", "key.apply"),
                             ("F", "update.force_btn"),
+                            ("x", "update.skip_version_btn"),
                             ("r", "key.refresh"),
                             ("y", "key.copy"),
                             ("w", "key.inspector"),
@@ -1689,6 +2082,24 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
         spans.push(Span::styled(verb, palette.muted_style()));
         spans.push(Span::raw("  "));
         used_w += item_w;
+    }
+
+    let mode_key = "[F8]";
+    let mode_verb = tr(
+        state.language,
+        if state.is_power_mode() {
+            "tui.ui_mode.badge_pwr"
+        } else {
+            "tui.ui_mode.badge_std"
+        },
+    );
+    let mode_w = Span::raw(mode_key).width() + 1 + Span::raw(mode_verb).width() + 2;
+    if used_w + mode_w + tail_w <= max_w {
+        spans.push(Span::styled(mode_key, keycap_style));
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(mode_verb, palette.muted_style()));
+        spans.push(Span::raw("  "));
+        used_w += mode_w;
     }
 
     if used_w + tail_w <= max_w {

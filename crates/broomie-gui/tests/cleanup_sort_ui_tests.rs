@@ -33,6 +33,11 @@ fn click_key(rt: &mut Runtime<GuiState>, key: &str) {
     rt.frame(0.0);
 }
 
+fn click_sort_option(rt: &mut Runtime<GuiState>, bar_key: &str, option_key: &str) {
+    click_key(rt, &format!("{bar_key}-trigger"));
+    click_key(rt, option_key);
+}
+
 fn dispatch_nav(rt: &mut Runtime<GuiState>, action: GuiAction) {
     rt.update(|s, tx| {
         GuiHost::dispatch_action(s, tx, action);
@@ -525,7 +530,7 @@ fn cleaner_sort_pills_selection_inspector_and_keyboard_nav_stay_stable() {
     assert_eq!(selected_bytes_before, 620 * 1024 * 1024);
 
     // Click Sort by Name -> defaults to Asc ("Alpha Slack Desktop Cache" first)
-    click_key(&mut rt, "cleaner-sort-name");
+    click_sort_option(&mut rt, "cleaner-sort-bar", "cleaner-sort-name");
     assert_eq!(rt.state.cleaner_sort_by, CleanerSortBy::Name);
     assert!(!rt.state.cleaner_sort_desc);
     assert_eq!(rt.state.filtered_cleaner_items()[0].id, "app:slack_cache");
@@ -540,13 +545,13 @@ fn cleaner_sort_pills_selection_inspector_and_keyboard_nav_stay_stable() {
         Some("sys:crash_logs")
     );
 
-    // Clicking active pill again flips direction to Desc ("Zeta System Crash Logs" first)
-    click_key(&mut rt, "cleaner-sort-name");
+    // Clicking direction toggle flips direction to Desc ("Zeta System Crash Logs" first)
+    click_key(&mut rt, "cleaner-sort-dir-btn");
     assert!(rt.state.cleaner_sort_desc);
     assert_eq!(rt.state.filtered_cleaner_items()[0].id, "sys:crash_logs");
 
     // Click Risk -> Asc (Safe first, largest Safe first: browser:chrome_cache)
-    click_key(&mut rt, "cleaner-sort-risk");
+    click_sort_option(&mut rt, "cleaner-sort-bar", "cleaner-sort-risk");
     assert_eq!(rt.state.cleaner_sort_by, CleanerSortBy::Risk);
     assert!(!rt.state.cleaner_sort_desc);
     assert_eq!(
@@ -559,13 +564,13 @@ fn cleaner_sort_pills_selection_inspector_and_keyboard_nav_stay_stable() {
     assert_eq!(rt.state.filtered_cleaner_items()[0].id, "sys:crash_logs");
 
     // Click Category -> Asc (App first: app:slack_cache)
-    click_key(&mut rt, "cleaner-sort-category");
+    click_sort_option(&mut rt, "cleaner-sort-bar", "cleaner-sort-category");
     assert_eq!(rt.state.cleaner_sort_by, CleanerSortBy::Category);
     assert!(!rt.state.cleaner_sort_desc);
     assert_eq!(rt.state.filtered_cleaner_items()[0].id, "app:slack_cache");
 
-    // Switch to Size Asc via Size pill (Desc) + Dir toggle (Asc) -> smallest item first
-    click_key(&mut rt, "cleaner-sort-size");
+    // Switch to Size Asc via Size menu item (Desc) + Dir toggle (Asc) -> smallest item first
+    click_sort_option(&mut rt, "cleaner-sort-bar", "cleaner-sort-size");
     assert!(rt.state.cleaner_sort_desc);
     click_key(&mut rt, "cleaner-sort-dir-btn");
     assert!(!rt.state.cleaner_sort_desc);
@@ -610,7 +615,7 @@ fn cleaner_sort_pills_selection_inspector_and_keyboard_nav_stay_stable() {
     rt.frame(0.0);
     assert!(rt.find("external-sort-bar").is_some());
     assert_eq!(rt.state.sorted_external_items()[0].id, "ext:spotlight");
-    click_key(&mut rt, "external-sort-files");
+    click_sort_option(&mut rt, "external-sort-bar", "external-sort-files");
     assert_eq!(rt.state.external_sort_by, ExternalSortBy::Files);
     assert!(rt.state.external_sort_desc);
     assert_eq!(rt.state.sorted_external_items()[0].id, "ext:appledouble");
@@ -643,7 +648,11 @@ fn domain_and_cloud_sort_controls_preserve_selection_and_inspector() {
     assert!(rt.state.domain_sort_desc);
     assert_eq!(rt.state.filtered_browser_domains()[0].domain, "github.com");
 
-    click_key(&mut rt, "browser-domain-sort-browser");
+    click_sort_option(
+        &mut rt,
+        "browser-domain-sort-pills",
+        "browser-domain-sort-browser",
+    );
     assert_eq!(rt.state.domain_sort_by, DomainSortBy::Browser);
     assert!(!rt.state.domain_sort_desc);
     assert_eq!(
@@ -710,7 +719,7 @@ fn domain_and_cloud_sort_controls_preserve_selection_and_inspector() {
         "cloud:icloud_dmg"
     );
 
-    click_key(&mut rt, "cloud-sort-provider");
+    click_sort_option(&mut rt, "cloud-sort-bar", "cloud-sort-provider");
     assert_eq!(rt.state.cloud_sort_by, CloudSortBy::Provider);
     assert!(!rt.state.cloud_sort_desc);
     assert_eq!(
@@ -723,7 +732,7 @@ fn domain_and_cloud_sort_controls_preserve_selection_and_inspector() {
         Some("cloud:icloud_dmg")
     );
 
-    click_key(&mut rt, "cloud-sort-status");
+    click_sort_option(&mut rt, "cloud-sort-bar", "cloud-sort-status");
     assert_eq!(rt.state.cloud_sort_by, CloudSortBy::Status);
     assert!(!rt.state.cloud_sort_desc);
     assert_eq!(
@@ -764,7 +773,7 @@ fn dev_caches_and_subtabs_sort_controls_preserve_selection_and_inspector() {
     rt.frame(0.0);
 
     // Sort by Name Asc -> "Alpha Web App node_modules" first
-    click_key(&mut rt, "dev-sort-name");
+    click_sort_option(&mut rt, "dev-sort-bar", "dev-sort-name");
     assert_eq!(rt.state.dev_sort_by, DevSortBy::Name);
     assert!(!rt.state.dev_sort_desc);
     assert_eq!(rt.state.filtered_dev_cache_items()[0].id, "dev:node_proj");
@@ -775,13 +784,13 @@ fn dev_caches_and_subtabs_sort_controls_preserve_selection_and_inspector() {
     );
 
     // Sort by Risk Asc -> Safe (largest Safe = Go 2.85G)
-    click_key(&mut rt, "dev-sort-risk");
+    click_sort_option(&mut rt, "dev-sort-bar", "dev-sort-risk");
     assert_eq!(rt.state.dev_sort_by, DevSortBy::Risk);
     assert!(!rt.state.dev_sort_desc);
     assert_eq!(rt.state.filtered_dev_cache_items()[0].id, "dev:go_mod");
 
     // Sort by Ecosystem Asc -> docker-vm first
-    click_key(&mut rt, "dev-sort-ecosystem");
+    click_sort_option(&mut rt, "dev-sort-bar", "dev-sort-ecosystem");
     assert_eq!(rt.state.dev_sort_by, DevSortBy::Ecosystem);
     assert!(!rt.state.dev_sort_desc);
     assert_eq!(
@@ -820,7 +829,7 @@ fn dev_caches_and_subtabs_sort_controls_preserve_selection_and_inspector() {
     rt.frame(0.0);
     assert!(rt.find("ai-models-sort-bar").is_some());
     assert_eq!(rt.state.sorted_ai_models()[0].id, "ai:deepseek");
-    click_key(&mut rt, "ai-models-sort-runtime");
+    click_sort_option(&mut rt, "ai-models-sort-bar", "ai-models-sort-runtime");
     assert_eq!(rt.state.ai_model_sort_by, AiModelSortBy::Runtime);
     click_key(&mut rt, "ai-models-sort-dir-btn");
     assert!(rt.state.ai_model_sort_desc);
@@ -837,7 +846,7 @@ fn dev_caches_and_subtabs_sort_controls_preserve_selection_and_inspector() {
     rt.frame(0.0);
     assert!(rt.find("agent-storage-sort-bar").is_some());
     assert_eq!(rt.state.sorted_agent_storage_entries()[0].id, "ag:claude");
-    click_key(&mut rt, "agent-storage-sort-age");
+    click_sort_option(&mut rt, "agent-storage-sort-bar", "agent-storage-sort-age");
     assert_eq!(rt.state.agent_storage_sort_by, AgentStorageSortBy::Age);
     assert!(rt.state.agent_storage_sort_desc);
     assert_eq!(rt.state.sorted_agent_storage_entries()[0].id, "ag:codex");
@@ -856,7 +865,7 @@ fn dev_caches_and_subtabs_sort_controls_preserve_selection_and_inspector() {
         rt.state.sorted_git_worktrees()[0].worktree_name,
         "wt-dirty-large"
     );
-    click_key(&mut rt, "git-hygiene-sort-status");
+    click_sort_option(&mut rt, "git-hygiene-sort-bar", "git-hygiene-sort-status");
     assert_eq!(rt.state.git_hygiene_sort_by, GitHygieneSortBy::Status);
     assert!(!rt.state.git_hygiene_sort_desc);
     assert_eq!(
@@ -953,12 +962,18 @@ fn all_cleanup_views_with_sort_bars_zero_overflow_across_viewports_themes_and_lo
                     );
                     if lang == Language::Vi {
                         let texts = collect_texts(&rt);
+                        let expected_vi =
+                            broomie_i18n::tr(Language::Vi, "gui.filter.sort_direction_desc");
+                        let leaked_en =
+                            broomie_i18n::tr(Language::En, "gui.filter.sort_direction_desc");
                         assert!(
-                            texts.iter().any(|t| t == "↓ Giảm"),
-                            "[{tag}] missing Vietnamese sort dir button"
+                            texts.iter().any(|t| t == expected_vi),
+                            "[{tag}] missing Vietnamese sort dir label '{expected_vi}'"
                         );
                         assert!(
-                            !texts.iter().any(|t| t == "↓ Desc" || t == "↑ Asc"),
+                            !texts
+                                .iter()
+                                .any(|t| t == leaked_en || t == "↓ Desc" || t == "↑ Asc"),
                             "[{tag}] English sort direction leaked into VI"
                         );
                     }
@@ -999,12 +1014,18 @@ fn all_cleanup_views_with_sort_bars_zero_overflow_across_viewports_themes_and_lo
                     );
                     if lang == Language::Vi {
                         let texts = collect_texts(&rt);
+                        let expected_vi =
+                            broomie_i18n::tr(Language::Vi, "gui.filter.sort_direction_desc");
+                        let leaked_en =
+                            broomie_i18n::tr(Language::En, "gui.filter.sort_direction_desc");
                         assert!(
-                            texts.iter().any(|t| t == "↓ Giảm"),
-                            "[{tag}] missing Vietnamese sort dir button"
+                            texts.iter().any(|t| t == expected_vi),
+                            "[{tag}] missing Vietnamese sort dir label '{expected_vi}'"
                         );
                         assert!(
-                            !texts.iter().any(|t| t == "↓ Desc" || t == "↑ Asc"),
+                            !texts
+                                .iter()
+                                .any(|t| t == leaked_en || t == "↓ Desc" || t == "↑ Asc"),
                             "[{tag}] English sort direction leaked into VI"
                         );
                     }

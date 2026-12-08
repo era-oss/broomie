@@ -18,6 +18,7 @@ use broomie_platform::{
 use broomie_storage::StorageDb;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 
 use crate::config::BroomieConfig;
 use crate::daemon::{BROOMIE_NO_DAEMON_ENV, DaemonEndpoint};
@@ -112,10 +113,26 @@ pub(crate) fn open_storage_rw_graceful(
                     %err,
                     path = %db_path.display(),
                     supported_schema = broomie_storage::LATEST_SCHEMA_VERSION,
+                    app_version = env!("CARGO_PKG_VERSION"),
+                    session_id = crate::diagnostics::current_session_id(),
+                    error_code = "DB_SCHEMA_NEWER",
                     "telemetry database uses a newer schema version than supported by this build; continuing with local telemetry storage disabled"
                 );
             }
             Ok(None)
+        }
+        Err(broomie_storage::StorageError::Io(io_err)) => {
+            tracing::warn!(
+                %io_err,
+                path = %db_path.display(),
+                os_errno = io_err.raw_os_error(),
+                io_kind = ?io_err.kind(),
+                app_version = env!("CARGO_PKG_VERSION"),
+                session_id = crate::diagnostics::current_session_id(),
+                error_code = "DB_OPEN_IO",
+                "failed to open telemetry database"
+            );
+            Err(broomie_storage::StorageError::Io(io_err).into())
         }
         Err(err) => Err(err.into()),
     }
@@ -138,10 +155,26 @@ pub(super) fn open_storage_ro_graceful(
                     %err,
                     path = %db_path.display(),
                     supported_schema = broomie_storage::LATEST_SCHEMA_VERSION,
+                    app_version = env!("CARGO_PKG_VERSION"),
+                    session_id = crate::diagnostics::current_session_id(),
+                    error_code = "DB_SCHEMA_NEWER",
                     "telemetry database uses a newer schema version than supported by this build; continuing with read-only telemetry storage disabled"
                 );
             }
             Ok(None)
+        }
+        Err(broomie_storage::StorageError::Io(io_err)) => {
+            tracing::warn!(
+                %io_err,
+                path = %db_path.display(),
+                os_errno = io_err.raw_os_error(),
+                io_kind = ?io_err.kind(),
+                app_version = env!("CARGO_PKG_VERSION"),
+                session_id = crate::diagnostics::current_session_id(),
+                error_code = "DB_OPEN_IO",
+                "failed to open read-only telemetry database"
+            );
+            Err(broomie_storage::StorageError::Io(io_err).into())
         }
         Err(err) => Err(err.into()),
     }
@@ -354,998 +387,1049 @@ impl CoreBackend for RealCoreBackend {
             return Err(BroomieError::Cancelled);
         }
 
-        match cmd {
-            CoreCommand::DetectPlatform => {
-                Self::emit(
-                    &events,
-                    CoreEvent::PlatformDetected(Box::new(self.profile.clone())),
-                )
-                .await;
-                Ok(())
-            }
+        let cmd_feature = cmd.feature_context().1;
+        let cmd_span = tracing::info_span!("core_cmd", feature = cmd_feature);
+        async move {
+            match cmd {
+                CoreCommand::DetectPlatform => {
+                    Self::emit(
+                        &events,
+                        CoreEvent::PlatformDetected(Box::new(self.profile.clone())),
+                    )
+                    .await;
+                    Ok(())
+                }
 
-            CoreCommand::ScanCleaners {
-                profile,
-                filter,
-                idle_days_override,
-                include_recent_projects,
-                sweep_days,
-            } => {
-                self.cmd_scan_cleaners(
+                CoreCommand::ScanCleaners {
                     profile,
                     filter,
                     idle_days_override,
                     include_recent_projects,
                     sweep_days,
-                    events,
-                    cancel,
-                )
-                .await
-            }
-
-            CoreCommand::CleanItems {
-                items,
-                mode,
-                allow_active,
-            } => {
-                self.cmd_clean_items(items, mode, allow_active, events, cancel)
+                } => {
+                    self.cmd_scan_cleaners(
+                        profile,
+                        filter,
+                        idle_days_override,
+                        include_recent_projects,
+                        sweep_days,
+                        events,
+                        cancel,
+                    )
                     .await
-            }
+                }
 
-            CoreCommand::CleanItemsElevated {
-                items,
-                mode,
-                allow_active,
-                credential,
-            } => {
-                self.cmd_clean_items_elevated(items, mode, allow_active, credential, events, cancel)
+                CoreCommand::CleanItems {
+                    items,
+                    mode,
+                    allow_active,
+                } => {
+                    self.cmd_clean_items(items, mode, allow_active, events, cancel)
+                        .await
+                }
+
+                CoreCommand::CleanItemsElevated {
+                    items,
+                    mode,
+                    allow_active,
+                    credential,
+                    allow_permanent_for_elevated,
+                } => {
+                    self.cmd_clean_items_elevated(
+                        items,
+                        mode,
+                        allow_active,
+                        allow_permanent_for_elevated,
+                        credential,
+                        events,
+                        cancel,
+                    )
                     .await
-            }
+                }
 
-            CoreCommand::RecordElevatedAudit {
-                item,
-                outcome,
-                error,
-            } => self.cmd_record_elevated_audit(*item, outcome, error).await,
+                CoreCommand::RecordElevatedAudit {
+                    item,
+                    outcome,
+                    error,
+                } => self.cmd_record_elevated_audit(*item, outcome, error).await,
 
-            CoreCommand::SampleResources => self.cmd_sample_resources(events).await,
-            CoreCommand::ScanAgents => self.cmd_scan_agents(events).await,
-            CoreCommand::ReapAgents { action, dry_run } => {
-                self.cmd_reap_agents(action, dry_run, events).await
-            }
+                CoreCommand::SampleResources => self.cmd_sample_resources(events).await,
+                CoreCommand::ScanAgents => self.cmd_scan_agents(events).await,
+                CoreCommand::ReapAgents { action, dry_run } => {
+                    self.cmd_reap_agents(action, dry_run, events).await
+                }
 
-            CoreCommand::ScanDisk { root, max_depth } => {
-                self.cmd_scan_disk(root, max_depth, events, cancel).await
-            }
-            CoreCommand::ListHiddenSpaceInsights => {
-                self.cmd_list_hidden_space_insights(events).await
-            }
-            CoreCommand::RunHiddenSpaceInsightCleanup { insight_id, action } => {
-                self.cmd_run_hidden_space_insight_cleanup(insight_id, action, events, cancel)
+                CoreCommand::ScanDisk { root, max_depth } => {
+                    self.cmd_scan_disk(root, max_depth, events, cancel).await
+                }
+                CoreCommand::ListHiddenSpaceInsights => {
+                    self.cmd_list_hidden_space_insights(events).await
+                }
+                CoreCommand::RunHiddenSpaceInsightCleanup { insight_id, action } => {
+                    self.cmd_run_hidden_space_insight_cleanup(insight_id, action, events, cancel)
+                        .await
+                }
+                CoreCommand::FindLargeOld { root, filter } => {
+                    self.cmd_find_large_old(root, filter, events, cancel).await
+                }
+                CoreCommand::FindDuplicates {
+                    root,
+                    min_size_bytes,
+                    include_empty_broken,
+                } => {
+                    self.cmd_find_duplicates(
+                        root,
+                        min_size_bytes,
+                        include_empty_broken,
+                        events,
+                        cancel,
+                    )
                     .await
-            }
-            CoreCommand::FindLargeOld { root, filter } => {
-                self.cmd_find_large_old(root, filter, events, cancel).await
-            }
-            CoreCommand::FindDuplicates {
-                root,
-                min_size_bytes,
-                include_empty_broken,
-            } => {
-                self.cmd_find_duplicates(root, min_size_bytes, include_empty_broken, events, cancel)
-                    .await
-            }
-            CoreCommand::FindMediaDuplicates {
-                root,
-                max_hamming_distance,
-                include_video,
-            } => {
-                self.cmd_find_media_duplicates(
+                }
+                CoreCommand::FindMediaDuplicates {
                     root,
                     max_hamming_distance,
                     include_video,
-                    events,
-                    cancel,
-                )
-                .await
-            }
-            CoreCommand::ScanBrokenFiles {
-                root,
-                check_bad_extensions,
-            } => {
-                self.cmd_scan_broken_files(root, check_bad_extensions, events, cancel)
+                } => {
+                    self.cmd_find_media_duplicates(
+                        root,
+                        max_hamming_distance,
+                        include_video,
+                        events,
+                        cancel,
+                    )
                     .await
-            }
-            CoreCommand::ScanHygiene { root } => self.cmd_scan_hygiene(root, events, cancel).await,
+                }
+                CoreCommand::ScanBrokenFiles {
+                    root,
+                    check_bad_extensions,
+                } => {
+                    self.cmd_scan_broken_files(root, check_bad_extensions, events, cancel)
+                        .await
+                }
+                CoreCommand::ScanHygiene { root } => {
+                    self.cmd_scan_hygiene(root, events, cancel).await
+                }
 
-            CoreCommand::ListSentinelEvents { limit } => {
-                self.cmd_list_sentinel_events(limit, events).await
-            }
-            CoreCommand::SentinelStatus => self.cmd_sentinel_status(events).await,
-            CoreCommand::InstallSentinelService => self.cmd_install_sentinel_service(events).await,
-            CoreCommand::UninstallSentinelService => {
-                self.cmd_uninstall_sentinel_service(events).await
-            }
-            CoreCommand::TakeJunkSnapshot => self.cmd_take_junk_snapshot(events).await,
-            CoreCommand::GenerateJunkReport { since_hours } => {
-                self.cmd_generate_junk_report(since_hours, events).await
-            }
-            CoreCommand::InstallRadarTimer { interval_minutes } => {
-                self.cmd_install_radar_timer(interval_minutes, events).await
-            }
-            CoreCommand::UninstallRadarTimer => self.cmd_uninstall_radar_timer(events).await,
-            CoreCommand::ListAuditLogs { limit } => self.cmd_list_audit_logs(limit, events).await,
-            CoreCommand::ListDiagnosticLogs { limit } => {
-                self.cmd_list_diagnostic_logs(limit, events).await
-            }
-            CoreCommand::ClearDiagnosticLogs { cleared_after } => {
-                self.cmd_clear_diagnostic_logs(cleared_after).await
-            }
+                CoreCommand::ListSentinelEvents { limit } => {
+                    self.cmd_list_sentinel_events(limit, events).await
+                }
+                CoreCommand::SentinelStatus => self.cmd_sentinel_status(events).await,
+                CoreCommand::InstallSentinelService => {
+                    self.cmd_install_sentinel_service(events).await
+                }
+                CoreCommand::UninstallSentinelService => {
+                    self.cmd_uninstall_sentinel_service(events).await
+                }
+                CoreCommand::TakeJunkSnapshot => self.cmd_take_junk_snapshot(events).await,
+                CoreCommand::GenerateJunkReport { since_hours } => {
+                    self.cmd_generate_junk_report(since_hours, events).await
+                }
+                CoreCommand::InstallRadarTimer { interval_minutes } => {
+                    self.cmd_install_radar_timer(interval_minutes, events).await
+                }
+                CoreCommand::UninstallRadarTimer => self.cmd_uninstall_radar_timer(events).await,
+                CoreCommand::ListAuditLogs { limit } => {
+                    self.cmd_list_audit_logs(limit, events).await
+                }
+                CoreCommand::ListDiagnosticLogs { limit } => {
+                    self.cmd_list_diagnostic_logs(limit, events).await
+                }
+                CoreCommand::ClearDiagnosticLogs { cleared_after } => {
+                    self.cmd_clear_diagnostic_logs(cleared_after).await
+                }
 
-            CoreCommand::ListStartup => self.cmd_list_startup(events).await,
-            CoreCommand::SetStartupEnabled { entry, enabled } => {
-                self.cmd_set_startup_enabled(entry, enabled, events).await
-            }
-            CoreCommand::GetAutoStartStatus => self.cmd_get_autostart_status(events).await,
-            CoreCommand::SetAutoStart { enabled, mode } => {
-                self.cmd_set_autostart(enabled, mode, events).await
-            }
-            CoreCommand::ListInstalledApps => self.cmd_list_installed_apps(events).await,
-            CoreCommand::FindAppRemnants { app_filter } => {
-                self.cmd_find_app_remnants(app_filter, events).await
-            }
-            CoreCommand::ScanAppLeftovers { app_identifier } => {
-                self.cmd_scan_app_leftovers(app_identifier, events, cancel)
-                    .await
-            }
-            CoreCommand::UninstallApp {
-                app_identifier,
-                remnants_only,
-                mode,
-                keep_data,
-                selected_remnant_paths,
-            } => {
-                self.cmd_uninstall_app(
+                CoreCommand::ListStartup => self.cmd_list_startup(events).await,
+                CoreCommand::SetStartupEnabled { entry, enabled } => {
+                    self.cmd_set_startup_enabled(entry, enabled, events).await
+                }
+                CoreCommand::GetAutoStartStatus => self.cmd_get_autostart_status(events).await,
+                CoreCommand::SetAutoStart { enabled, mode } => {
+                    self.cmd_set_autostart(enabled, mode, events).await
+                }
+                CoreCommand::ListInstalledApps => self.cmd_list_installed_apps(events).await,
+                CoreCommand::FindAppRemnants { app_filter } => {
+                    self.cmd_find_app_remnants(app_filter, events).await
+                }
+                CoreCommand::ScanAppLeftovers { app_identifier } => {
+                    self.cmd_scan_app_leftovers(app_identifier, events, cancel)
+                        .await
+                }
+                CoreCommand::UninstallApp {
                     app_identifier,
                     remnants_only,
                     mode,
                     keep_data,
                     selected_remnant_paths,
-                    events,
-                    cancel,
-                )
-                .await
-            }
-            CoreCommand::ScanOrphanedAppData => {
-                self.cmd_scan_orphaned_app_data(events, cancel).await
-            }
-            CoreCommand::ScanOutdatedPackages => {
-                self.cmd_scan_outdated_packages(events, cancel).await
-            }
-            CoreCommand::SampleHardwareHealth => {
-                self.cmd_sample_hardware_health(events, cancel).await
-            }
-            CoreCommand::SampleProcessNetwork { top } => {
-                self.cmd_sample_process_network(top, events, cancel).await
-            }
-            CoreCommand::ScanOptimizations => self.cmd_scan_optimizations(events).await,
-            CoreCommand::ApplyOptimization {
-                recommendation,
-                dry_run,
-                credential,
-            } => {
-                self.cmd_apply_optimization(*recommendation, dry_run, credential, events, cancel)
+                } => {
+                    self.cmd_uninstall_app(
+                        app_identifier,
+                        remnants_only,
+                        mode,
+                        keep_data,
+                        selected_remnant_paths,
+                        events,
+                        cancel,
+                    )
                     .await
-            }
+                }
+                CoreCommand::ScanOrphanedAppData => {
+                    self.cmd_scan_orphaned_app_data(events, cancel).await
+                }
+                CoreCommand::ScanOutdatedPackages => {
+                    self.cmd_scan_outdated_packages(events, cancel).await
+                }
+                CoreCommand::SampleHardwareHealth => {
+                    self.cmd_sample_hardware_health(events, cancel).await
+                }
+                CoreCommand::SampleProcessNetwork { top } => {
+                    self.cmd_sample_process_network(top, events, cancel).await
+                }
+                CoreCommand::ScanOptimizations => self.cmd_scan_optimizations(events).await,
+                CoreCommand::ApplyOptimization {
+                    recommendation,
+                    dry_run,
+                    credential,
+                } => {
+                    self.cmd_apply_optimization(
+                        *recommendation,
+                        dry_run,
+                        credential,
+                        events,
+                        cancel,
+                    )
+                    .await
+                }
 
-            CoreCommand::RunSmartCareScan => self.cmd_run_smart_care_scan(events, cancel).await,
-            CoreCommand::ApplySmartCareSafe { items, dry_run } => {
-                self.cmd_apply_smart_care_safe(items, dry_run, events, cancel)
-                    .await
-            }
-            CoreCommand::RunHygieneProfile {
-                profile_name,
-                dry_run,
-            } => {
-                self.cmd_run_hygiene_profile(profile_name, dry_run, events, cancel)
-                    .await
-            }
-            CoreCommand::RadarTimerStatus => self.cmd_radar_timer_status(events).await,
-            CoreCommand::AcknowledgeSentinelEvent { id } => {
-                self.cmd_acknowledge_sentinel_event(id, events).await
-            }
-            CoreCommand::HygieneTimerStatus { profile_name } => {
-                self.cmd_hygiene_timer_status(profile_name, events).await
-            }
-            CoreCommand::InstallHygieneTimer {
-                profile_name,
-                interval_hours,
-            } => {
-                self.cmd_install_hygiene_timer(profile_name, interval_hours, events)
-                    .await
-            }
-            CoreCommand::UninstallHygieneTimer { profile_name } => {
-                self.cmd_uninstall_hygiene_timer(profile_name, events).await
-            }
-            CoreCommand::SetHygieneSchedule {
-                profile_name,
-                enabled,
-                interval_hours,
-                stale_days,
-            } => {
-                self.cmd_set_hygiene_schedule(
+                CoreCommand::RunSmartCareScan => self.cmd_run_smart_care_scan(events, cancel).await,
+                CoreCommand::ApplySmartCareSafe { items, dry_run } => {
+                    self.cmd_apply_smart_care_safe(items, dry_run, events, cancel)
+                        .await
+                }
+                CoreCommand::RunHygieneProfile {
+                    profile_name,
+                    dry_run,
+                } => {
+                    self.cmd_run_hygiene_profile(profile_name, dry_run, events, cancel)
+                        .await
+                }
+                CoreCommand::RadarTimerStatus => self.cmd_radar_timer_status(events).await,
+                CoreCommand::AcknowledgeSentinelEvent { id } => {
+                    self.cmd_acknowledge_sentinel_event(id, events).await
+                }
+                CoreCommand::HygieneTimerStatus { profile_name } => {
+                    self.cmd_hygiene_timer_status(profile_name, events).await
+                }
+                CoreCommand::InstallHygieneTimer {
+                    profile_name,
+                    interval_hours,
+                } => {
+                    self.cmd_install_hygiene_timer(profile_name, interval_hours, events)
+                        .await
+                }
+                CoreCommand::UninstallHygieneTimer { profile_name } => {
+                    self.cmd_uninstall_hygiene_timer(profile_name, events).await
+                }
+                CoreCommand::SetHygieneSchedule {
                     profile_name,
                     enabled,
                     interval_hours,
                     stale_days,
-                    events,
-                )
-                .await
-            }
-            CoreCommand::ScanExternalVolume { root } => {
-                self.cmd_scan_external_volume(root, events, cancel).await
-            }
-            CoreCommand::CheckUpdate {
-                repo,
-                target_package,
-                force,
-                current_version,
-            } => {
-                self.cmd_check_update(repo, target_package, force, current_version, events)
+                } => {
+                    self.cmd_set_hygiene_schedule(
+                        profile_name,
+                        enabled,
+                        interval_hours,
+                        stale_days,
+                        events,
+                    )
                     .await
-            }
-            CoreCommand::ApplyUpdate {
-                repo,
-                target_package,
-                force,
-            } => {
-                self.cmd_apply_update(repo, target_package, force, events, cancel)
-                    .await
-            }
-            CoreCommand::GetTouchIdStatus => self.cmd_get_touchid_status(events).await,
-            CoreCommand::SetTouchId {
-                enabled,
-                dry_run,
-                credential,
-            } => {
-                self.cmd_set_touchid(enabled, dry_run, credential, events, cancel)
-                    .await
-            }
-            CoreCommand::ScanUniversalApps { root } => {
-                self.cmd_scan_universal_apps(root, events).await
-            }
-            CoreCommand::SlimUniversalApps {
-                paths: bundle_paths,
-                dry_run,
-                credential,
-            } => {
-                self.cmd_slim_universal_apps(bundle_paths, dry_run, credential, events, cancel)
-                    .await
-            }
-
-            CoreCommand::SaveConfig(new_cfg) => {
-                if self.read_only {
-                    return Err(BroomieError::Other("backend is read-only".to_string()));
                 }
-                let _save_guard = self.config_save_lock.lock().await;
-                let paths = self.paths.clone();
-                let cfg_to_save = new_cfg.clone();
-                tokio::task::spawn_blocking(move || cfg_to_save.save(&paths))
-                    .await
-                    .map_err(|e| BroomieError::Other(format!("save config join error: {e}")))??;
-                self.write_config(new_cfg.clone());
-                Self::emit(&events, CoreEvent::ConfigUpdated(new_cfg)).await;
-                Ok(())
-            }
+                CoreCommand::ScanExternalVolume { root } => {
+                    self.cmd_scan_external_volume(root, events, cancel).await
+                }
+                CoreCommand::CheckUpdate {
+                    repo,
+                    target_package,
+                    force,
+                    current_version,
+                } => {
+                    self.cmd_check_update(repo, target_package, force, current_version, events)
+                        .await
+                }
+                CoreCommand::ApplyUpdate {
+                    repo,
+                    target_package,
+                    force,
+                } => {
+                    self.cmd_apply_update(repo, target_package, force, events, cancel)
+                        .await
+                }
+                CoreCommand::GetTouchIdStatus => self.cmd_get_touchid_status(events).await,
+                CoreCommand::SetTouchId {
+                    enabled,
+                    dry_run,
+                    credential,
+                } => {
+                    self.cmd_set_touchid(enabled, dry_run, credential, events, cancel)
+                        .await
+                }
+                CoreCommand::ScanUniversalApps { root } => {
+                    self.cmd_scan_universal_apps(root, events).await
+                }
+                CoreCommand::SlimUniversalApps {
+                    paths: bundle_paths,
+                    dry_run,
+                    credential,
+                } => {
+                    self.cmd_slim_universal_apps(bundle_paths, dry_run, credential, events, cancel)
+                        .await
+                }
 
-            CoreCommand::ScanCloudStorage => self.cmd_scan_cloud_storage(events, cancel).await,
-            CoreCommand::DeduplicateGroupZeroLoss {
-                keep,
-                targets,
-                action,
-                dry_run,
-            } => {
-                self.cmd_deduplicate_group_zero_loss(keep, targets, action, dry_run, events, cancel)
+                CoreCommand::SaveConfig(new_cfg) => {
+                    if self.read_only {
+                        return Err(BroomieError::Other("backend is read-only".to_string()));
+                    }
+                    let _save_guard = self.config_save_lock.lock().await;
+                    let paths = self.paths.clone();
+                    let cfg_to_save = new_cfg.clone();
+                    tokio::task::spawn_blocking(move || cfg_to_save.save(&paths))
+                        .await
+                        .map_err(|e| {
+                            BroomieError::Other(format!("save config join error: {e}"))
+                        })??;
+                    self.write_config(new_cfg.clone());
+                    Self::emit(&events, CoreEvent::ConfigUpdated(new_cfg)).await;
+                    Ok(())
+                }
+
+                CoreCommand::ScanCloudStorage => self.cmd_scan_cloud_storage(events, cancel).await,
+                CoreCommand::DeduplicateGroupZeroLoss {
+                    keep,
+                    targets,
+                    action,
+                    dry_run,
+                } => {
+                    self.cmd_deduplicate_group_zero_loss(
+                        keep, targets, action, dry_run, events, cancel,
+                    )
                     .await
-            }
-            CoreCommand::SaveDiskSnapshot {
-                root,
-                label,
-                max_depth,
-            } => {
-                self.cmd_save_disk_snapshot(root, label, max_depth, events, cancel)
+                }
+                CoreCommand::SaveDiskSnapshot {
+                    root,
+                    label,
+                    max_depth,
+                } => {
+                    self.cmd_save_disk_snapshot(root, label, max_depth, events, cancel)
+                        .await
+                }
+                CoreCommand::ListDiskSnapshots { root, limit } => {
+                    self.cmd_list_disk_snapshots(root, limit, events).await
+                }
+                CoreCommand::DiffDiskSnapshots {
+                    before_id,
+                    after_id,
+                    root,
+                    max_entries,
+                } => {
+                    self.cmd_diff_disk_snapshots(
+                        before_id,
+                        after_id,
+                        root,
+                        max_entries,
+                        events,
+                        cancel,
+                    )
                     .await
-            }
-            CoreCommand::ListDiskSnapshots { root, limit } => {
-                self.cmd_list_disk_snapshots(root, limit, events).await
-            }
-            CoreCommand::DiffDiskSnapshots {
-                before_id,
-                after_id,
-                root,
-                max_entries,
-            } => {
-                self.cmd_diff_disk_snapshots(before_id, after_id, root, max_entries, events, cancel)
-                    .await
-            }
-            CoreCommand::DeleteDiskSnapshot { id } => {
-                self.cmd_delete_disk_snapshot(id, events).await
-            }
-            CoreCommand::ExportDiskSnapshotNcdu {
-                snapshot_id,
-                root,
-                out_path,
-            } => {
-                self.cmd_export_disk_snapshot_ncdu(snapshot_id, root, out_path, events, cancel)
-                    .await
-            }
-            CoreCommand::ScanAppFactoryReset { app } => {
-                self.cmd_scan_app_factory_reset(*app, events, cancel).await
-            }
-            CoreCommand::ScanForcedUninstall { target } => {
-                self.cmd_scan_forced_uninstall(target, events, cancel).await
-            }
-            CoreCommand::BuildSentinelLeftoverItems { event_id } => {
-                self.cmd_build_sentinel_leftover_items(event_id, events)
-                    .await
-            }
-            CoreCommand::InspectBrowserDomainStorage => {
-                self.cmd_inspect_browser_domain_storage(events, cancel)
-                    .await
-            }
-            CoreCommand::ListBrowserExtensions => {
-                self.cmd_list_browser_extensions(events, cancel).await
-            }
-            CoreCommand::SamplePredictiveSmart => {
-                self.cmd_sample_predictive_smart(events, cancel).await
-            }
-            CoreCommand::GenerateCleanupPlan {
-                profile,
-                deletion_mode,
-                filter,
-            } => {
-                self.cmd_generate_cleanup_plan(profile, deletion_mode, filter, events, cancel)
-                    .await
-            }
-            CoreCommand::ScanAiModels => self.cmd_scan_ai_models(events, cancel).await,
-            CoreCommand::ScanAgentStorage => self.cmd_scan_agent_storage(events, cancel).await,
-            CoreCommand::ScanGitHygiene { roots } => {
-                self.cmd_scan_git_hygiene(roots, events, cancel).await
-            }
-            CoreCommand::OptimizeGitRepos { targets, dry_run } => {
-                self.cmd_optimize_git_repos(targets, dry_run, events, cancel)
-                    .await
-            }
-            CoreCommand::ScanDevInfra => self.cmd_scan_dev_infra(events, cancel).await,
-            CoreCommand::AuditPersistence { hide_verified_os } => {
-                self.cmd_audit_persistence(hide_verified_os, events, cancel)
-                    .await
-            }
-            CoreCommand::LookupVirusTotalHash { sha256 } => {
-                self.cmd_lookup_virustotal_hash(sha256, events, cancel)
-                    .await
-            }
-            CoreCommand::InspectFileMetadata { path } => {
-                self.cmd_inspect_file_metadata(path, events, cancel).await
-            }
-            CoreCommand::ScrubFileMetadata { paths, dry_run } => {
-                self.cmd_scrub_file_metadata(paths, dry_run, events, cancel)
-                    .await
-            }
-            CoreCommand::ScanOsTraces => self.cmd_scan_os_traces(events, cancel).await,
-            CoreCommand::AuditSecretHygiene { max_files } => {
-                self.cmd_audit_secret_hygiene(max_files, events, cancel)
-                    .await
-            }
-            CoreCommand::FixSshKeyPermissions { path, dry_run } => {
-                self.cmd_fix_ssh_key_permissions(path, dry_run, events, cancel)
-                    .await
-            }
-            CoreCommand::AuditPrivacyPermissions => {
-                self.cmd_audit_privacy_permissions(events, cancel).await
-            }
-            CoreCommand::ProbeVolumeSanitization { path } => {
-                self.cmd_probe_volume_sanitization(path, events, cancel)
-                    .await
-            }
-            CoreCommand::InspectVolumeSpaceBreakdown {
-                root,
-                scanned_bytes,
-                cloud_apparent_bytes,
-            } => {
-                self.cmd_inspect_volume_space_breakdown(
+                }
+                CoreCommand::DeleteDiskSnapshot { id } => {
+                    self.cmd_delete_disk_snapshot(id, events).await
+                }
+                CoreCommand::ExportDiskSnapshotNcdu {
+                    snapshot_id,
+                    root,
+                    out_path,
+                } => {
+                    self.cmd_export_disk_snapshot_ncdu(snapshot_id, root, out_path, events, cancel)
+                        .await
+                }
+                CoreCommand::ScanAppFactoryReset { app } => {
+                    self.cmd_scan_app_factory_reset(*app, events, cancel).await
+                }
+                CoreCommand::ScanForcedUninstall { target } => {
+                    self.cmd_scan_forced_uninstall(target, events, cancel).await
+                }
+                CoreCommand::BuildSentinelLeftoverItems { event_id } => {
+                    self.cmd_build_sentinel_leftover_items(event_id, events)
+                        .await
+                }
+                CoreCommand::InspectBrowserDomainStorage => {
+                    self.cmd_inspect_browser_domain_storage(events, cancel)
+                        .await
+                }
+                CoreCommand::ListBrowserExtensions => {
+                    self.cmd_list_browser_extensions(events, cancel).await
+                }
+                CoreCommand::SamplePredictiveSmart => {
+                    self.cmd_sample_predictive_smart(events, cancel).await
+                }
+                CoreCommand::GenerateCleanupPlan {
+                    profile,
+                    deletion_mode,
+                    filter,
+                } => {
+                    self.cmd_generate_cleanup_plan(profile, deletion_mode, filter, events, cancel)
+                        .await
+                }
+                CoreCommand::ScanAiModels => self.cmd_scan_ai_models(events, cancel).await,
+                CoreCommand::ScanAgentStorage => self.cmd_scan_agent_storage(events, cancel).await,
+                CoreCommand::ScanGitHygiene { roots } => {
+                    self.cmd_scan_git_hygiene(roots, events, cancel).await
+                }
+                CoreCommand::OptimizeGitRepos { targets, dry_run } => {
+                    self.cmd_optimize_git_repos(targets, dry_run, events, cancel)
+                        .await
+                }
+                CoreCommand::ScanDevInfra => self.cmd_scan_dev_infra(events, cancel).await,
+                CoreCommand::AuditPersistence { hide_verified_os } => {
+                    self.cmd_audit_persistence(hide_verified_os, events, cancel)
+                        .await
+                }
+                CoreCommand::LookupVirusTotalHash { sha256 } => {
+                    self.cmd_lookup_virustotal_hash(sha256, events, cancel)
+                        .await
+                }
+                CoreCommand::InspectFileMetadata { path } => {
+                    self.cmd_inspect_file_metadata(path, events, cancel).await
+                }
+                CoreCommand::ScrubFileMetadata { paths, dry_run } => {
+                    self.cmd_scrub_file_metadata(paths, dry_run, events, cancel)
+                        .await
+                }
+                CoreCommand::ScanOsTraces => self.cmd_scan_os_traces(events, cancel).await,
+                CoreCommand::AuditSecretHygiene { max_files } => {
+                    self.cmd_audit_secret_hygiene(max_files, events, cancel)
+                        .await
+                }
+                CoreCommand::FixSshKeyPermissions { path, dry_run } => {
+                    self.cmd_fix_ssh_key_permissions(path, dry_run, events, cancel)
+                        .await
+                }
+                CoreCommand::AuditPrivacyPermissions => {
+                    self.cmd_audit_privacy_permissions(events, cancel).await
+                }
+                CoreCommand::ProbeVolumeSanitization { path } => {
+                    self.cmd_probe_volume_sanitization(path, events, cancel)
+                        .await
+                }
+                CoreCommand::InspectVolumeSpaceBreakdown {
                     root,
                     scanned_bytes,
                     cloud_apparent_bytes,
-                    events,
-                    cancel,
-                )
-                .await
-            }
-            CoreCommand::InspectCollectorBasketRisks { items } => {
-                self.cmd_inspect_collector_basket_risks(items, events, cancel)
+                } => {
+                    self.cmd_inspect_volume_space_breakdown(
+                        root,
+                        scanned_bytes,
+                        cloud_apparent_bytes,
+                        events,
+                        cancel,
+                    )
                     .await
-            }
-            CoreCommand::CleanCollectorBasket {
-                items,
-                mode,
-                allow_nested_project_markers,
-            } => {
-                self.cmd_clean_collector_basket(
+                }
+                CoreCommand::InspectCollectorBasketRisks { items } => {
+                    self.cmd_inspect_collector_basket_risks(items, events, cancel)
+                        .await
+                }
+                CoreCommand::CleanCollectorBasket {
                     items,
                     mode,
                     allow_nested_project_markers,
-                    events,
-                    cancel,
-                )
-                .await
-            }
-            CoreCommand::PlanUniversalUpgrade { policy_override } => {
-                self.cmd_plan_universal_upgrade(policy_override, events, cancel)
+                } => {
+                    self.cmd_clean_collector_basket(
+                        items,
+                        mode,
+                        allow_nested_project_markers,
+                        events,
+                        cancel,
+                    )
                     .await
-            }
-            CoreCommand::ApplyUniversalUpgrade { plan, dry_run } => {
-                self.cmd_apply_universal_upgrade(*plan, dry_run, events, cancel)
-                    .await
-            }
-            CoreCommand::ExportMachineBundle { out_path } => {
-                self.cmd_export_machine_bundle(out_path, events, cancel)
-                    .await
-            }
-            CoreCommand::DiffMachineBundles { baseline_path } => {
-                self.cmd_diff_machine_bundles(baseline_path, events, cancel)
-                    .await
-            }
-            CoreCommand::SampleProcessBandwidth {
-                enable_packet_probe,
-            } => {
-                self.cmd_sample_process_bandwidth(enable_packet_probe, events, cancel)
-                    .await
-            }
-            CoreCommand::SampleDeepSensors => self.cmd_sample_deep_sensors(events, cancel).await,
-            CoreCommand::ProfileBootTime => self.cmd_profile_boot_time(events, cancel).await,
-            CoreCommand::CaptureInstallBaseline { label, roots } => {
-                self.cmd_capture_install_baseline(label, roots, events, cancel)
-                    .await
-            }
-            CoreCommand::DiffAndSaveInstallTrace { app_name, before } => {
-                self.cmd_diff_and_save_install_trace(app_name, *before, events, cancel)
-                    .await
-            }
-            CoreCommand::ListInstallTraces { limit } => {
-                self.cmd_list_install_traces(limit, events).await
-            }
-            CoreCommand::DeleteInstallTrace { id } => {
-                self.cmd_delete_install_trace(id, events).await
-            }
-            CoreCommand::ProtectFileInVault { path, watched_root } => {
-                self.cmd_protect_file_in_vault(path, watched_root, events)
-                    .await
-            }
-            CoreCommand::ListVaultEntries { limit } => {
-                self.cmd_list_vault_entries(limit, events).await
-            }
-            CoreCommand::RestoreVaultEntry {
-                entry_id,
-                dest_override,
-                conflict_policy,
-                dry_run,
-            } => {
-                self.cmd_restore_vault_entry(
+                }
+                CoreCommand::PlanUniversalUpgrade { policy_override } => {
+                    self.cmd_plan_universal_upgrade(policy_override, events, cancel)
+                        .await
+                }
+                CoreCommand::ApplyUniversalUpgrade { plan, dry_run } => {
+                    self.cmd_apply_universal_upgrade(*plan, dry_run, events, cancel)
+                        .await
+                }
+                CoreCommand::ExportMachineBundle { out_path } => {
+                    self.cmd_export_machine_bundle(out_path, events, cancel)
+                        .await
+                }
+                CoreCommand::DiffMachineBundles { baseline_path } => {
+                    self.cmd_diff_machine_bundles(baseline_path, events, cancel)
+                        .await
+                }
+                CoreCommand::SampleProcessBandwidth {
+                    enable_packet_probe,
+                } => {
+                    self.cmd_sample_process_bandwidth(enable_packet_probe, events, cancel)
+                        .await
+                }
+                CoreCommand::SampleDeepSensors => {
+                    self.cmd_sample_deep_sensors(events, cancel).await
+                }
+                CoreCommand::ProfileBootTime => self.cmd_profile_boot_time(events, cancel).await,
+                CoreCommand::CaptureInstallBaseline { label, roots } => {
+                    self.cmd_capture_install_baseline(label, roots, events, cancel)
+                        .await
+                }
+                CoreCommand::DiffAndSaveInstallTrace { app_name, before } => {
+                    self.cmd_diff_and_save_install_trace(app_name, *before, events, cancel)
+                        .await
+                }
+                CoreCommand::ListInstallTraces { limit } => {
+                    self.cmd_list_install_traces(limit, events).await
+                }
+                CoreCommand::DeleteInstallTrace { id } => {
+                    self.cmd_delete_install_trace(id, events).await
+                }
+                CoreCommand::ProtectFileInVault { path, watched_root } => {
+                    self.cmd_protect_file_in_vault(path, watched_root, events)
+                        .await
+                }
+                CoreCommand::ListVaultEntries { limit } => {
+                    self.cmd_list_vault_entries(limit, events).await
+                }
+                CoreCommand::RestoreVaultEntry {
                     entry_id,
                     dest_override,
                     conflict_policy,
                     dry_run,
-                    events,
-                )
-                .await
-            }
-            CoreCommand::PruneVaultExpired => self.cmd_prune_vault_expired(events).await,
-            CoreCommand::RepairMp4WithReference {
-                broken_path,
-                reference_path,
-                output_path,
-                dry_run,
-            } => {
-                self.cmd_repair_mp4_with_reference(
+                } => {
+                    self.cmd_restore_vault_entry(
+                        entry_id,
+                        dest_override,
+                        conflict_policy,
+                        dry_run,
+                        events,
+                    )
+                    .await
+                }
+                CoreCommand::PruneVaultExpired => self.cmd_prune_vault_expired(events).await,
+                CoreCommand::RepairMp4WithReference {
                     broken_path,
                     reference_path,
                     output_path,
                     dry_run,
-                    events,
-                )
-                .await
-            }
-            CoreCommand::GetSpaceReclaimedAnalytics { days } => {
-                self.cmd_get_space_reclaimed_analytics(days, events).await
-            }
-            CoreCommand::EvaluateSmartCareContext { policy_override } => {
-                self.cmd_evaluate_smart_care_context(policy_override, events, cancel)
+                } => {
+                    self.cmd_repair_mp4_with_reference(
+                        broken_path,
+                        reference_path,
+                        output_path,
+                        dry_run,
+                        events,
+                    )
                     .await
-            }
-            CoreCommand::ImportCleanerMlXml { source_label, xml } => {
-                self.cmd_import_cleaner_ml_xml(source_label, xml, events)
-                    .await
-            }
-            CoreCommand::InstallCommunityRulePack {
-                filename,
-                raw_toml,
-                dry_run,
-            } => {
-                self.cmd_install_community_rule_pack(filename, raw_toml, dry_run, events)
-                    .await
-            }
-            CoreCommand::InspectPackageDiskOwnership { root, max_files } => {
-                self.cmd_inspect_package_disk_ownership(root, max_files, events, cancel)
-                    .await
-            }
-            CoreCommand::InspectActiveCleanBlockers { items } => {
-                self.cmd_inspect_active_clean_blockers(items, events, cancel)
-                    .await
-            }
-            CoreCommand::QuitBlockingProcesses { targets, force } => {
-                self.cmd_quit_blocking_processes(targets, force, events, cancel)
-                    .await
-            }
-            CoreCommand::RunCustomDiskHook {
-                hook_id,
-                command_template,
-                target_path,
-            } => {
-                self.cmd_run_custom_disk_hook(
+                }
+                CoreCommand::GetSpaceReclaimedAnalytics { days } => {
+                    self.cmd_get_space_reclaimed_analytics(days, events).await
+                }
+                CoreCommand::EvaluateSmartCareContext { policy_override } => {
+                    self.cmd_evaluate_smart_care_context(policy_override, events, cancel)
+                        .await
+                }
+                CoreCommand::ImportCleanerMlXml { source_label, xml } => {
+                    self.cmd_import_cleaner_ml_xml(source_label, xml, events)
+                        .await
+                }
+                CoreCommand::InstallCommunityRulePack {
+                    filename,
+                    raw_toml,
+                    dry_run,
+                } => {
+                    self.cmd_install_community_rule_pack(filename, raw_toml, dry_run, events)
+                        .await
+                }
+                CoreCommand::InspectPackageDiskOwnership { root, max_files } => {
+                    self.cmd_inspect_package_disk_ownership(root, max_files, events, cancel)
+                        .await
+                }
+                CoreCommand::InspectActiveCleanBlockers { items } => {
+                    self.cmd_inspect_active_clean_blockers(items, events, cancel)
+                        .await
+                }
+                CoreCommand::QuitBlockingProcesses { targets, force } => {
+                    self.cmd_quit_blocking_processes(targets, force, events, cancel)
+                        .await
+                }
+                CoreCommand::RunCustomDiskHook {
                     hook_id,
                     command_template,
                     target_path,
-                    events,
-                    cancel,
-                )
-                .await
-            }
-            CoreCommand::LoadMediaThumbnail { path, max_dim } => {
-                self.cmd_load_media_thumbnail(path, max_dim, events, cancel)
+                } => {
+                    self.cmd_run_custom_disk_hook(
+                        hook_id,
+                        command_template,
+                        target_path,
+                        events,
+                        cancel,
+                    )
                     .await
-            }
-            CoreCommand::CompactWslVhdx {
-                prune_docker,
-                distros,
-            } => {
-                self.cmd_compact_wsl_vhdx(prune_docker, distros, events, cancel)
-                    .await
-            }
-            CoreCommand::ExportDiskSnapshotNcdu2 { root, out_path } => {
-                self.cmd_export_disk_snapshot_ncdu2(root, out_path, events, cancel)
-                    .await
-            }
-            CoreCommand::InspectBtrfsCompsize { path } => {
-                self.cmd_inspect_btrfs_compsize(path, events, cancel).await
-            }
-            // v0.12.0 commands
-            CoreCommand::ScanAgentUsage { persist_offsets } => {
-                self.cmd_scan_agent_usage(persist_offsets, events).await
-            }
-            CoreCommand::AuditMcpSecurity {
-                probe_live_schemas,
-                project_roots,
-            } => {
-                self.cmd_audit_mcp_security(probe_live_schemas, project_roots, events, cancel)
-                    .await
-            }
-            CoreCommand::AuditSecretHygieneAdvanced {
-                max_files,
-                cel_filter,
-                verify_live,
-            } => {
-                self.cmd_audit_secret_hygiene_advanced(
+                }
+                CoreCommand::LoadMediaThumbnail { path, max_dim } => {
+                    self.cmd_load_media_thumbnail(path, max_dim, events, cancel)
+                        .await
+                }
+                CoreCommand::CompactWslVhdx {
+                    prune_docker,
+                    distros,
+                } => {
+                    self.cmd_compact_wsl_vhdx(prune_docker, distros, events, cancel)
+                        .await
+                }
+                CoreCommand::ExportDiskSnapshotNcdu2 { root, out_path } => {
+                    self.cmd_export_disk_snapshot_ncdu2(root, out_path, events, cancel)
+                        .await
+                }
+                CoreCommand::InspectBtrfsCompsize { path } => {
+                    self.cmd_inspect_btrfs_compsize(path, events, cancel).await
+                }
+                // v0.12.0 commands
+                CoreCommand::ScanAgentUsage { persist_offsets } => {
+                    self.cmd_scan_agent_usage(persist_offsets, events).await
+                }
+                CoreCommand::AuditMcpSecurity {
+                    probe_live_schemas,
+                    project_roots,
+                } => {
+                    self.cmd_audit_mcp_security(probe_live_schemas, project_roots, events, cancel)
+                        .await
+                }
+                CoreCommand::AuditSecretHygieneAdvanced {
                     max_files,
                     cel_filter,
                     verify_live,
-                    events,
-                    cancel,
-                )
-                .await
-            }
-            CoreCommand::PinMcpBaseline { server_id, approve } => {
-                self.cmd_pin_mcp_baseline(server_id, approve, events).await
-            }
-            CoreCommand::MigrateMcpSecretToKeychain {
-                config_path,
-                server_name,
-                env_var,
-                dry_run,
-            } => {
-                self.cmd_migrate_mcp_secret_to_keychain(
+                } => {
+                    self.cmd_audit_secret_hygiene_advanced(
+                        max_files,
+                        cel_filter,
+                        verify_live,
+                        events,
+                        cancel,
+                    )
+                    .await
+                }
+                CoreCommand::PinMcpBaseline { server_id, approve } => {
+                    self.cmd_pin_mcp_baseline(server_id, approve, events).await
+                }
+                CoreCommand::MigrateMcpSecretToKeychain {
                     config_path,
                     server_name,
                     env_var,
                     dry_run,
-                    events,
-                )
-                .await
-            }
-            CoreCommand::SampleMcpFirewall => self.cmd_sample_mcp_firewall(events).await,
-            CoreCommand::ListAgentFlightSessions { limit } => {
-                self.cmd_list_agent_flight_sessions(limit, events).await
-            }
-            CoreCommand::CaptureAgentFlightCheckpoint { pid } => {
-                self.cmd_capture_agent_flight_checkpoint(pid, events).await
-            }
-            CoreCommand::RewindAgentFlightSession {
-                session_id,
-                terminate_agent,
-                dry_run,
-            } => {
-                self.cmd_rewind_agent_flight_session(
+                } => {
+                    self.cmd_migrate_mcp_secret_to_keychain(
+                        config_path,
+                        server_name,
+                        env_var,
+                        dry_run,
+                        events,
+                    )
+                    .await
+                }
+                CoreCommand::SampleMcpFirewall => self.cmd_sample_mcp_firewall(events).await,
+                CoreCommand::ListAgentFlightSessions { limit } => {
+                    self.cmd_list_agent_flight_sessions(limit, events).await
+                }
+                CoreCommand::CaptureAgentFlightCheckpoint { pid } => {
+                    self.cmd_capture_agent_flight_checkpoint(pid, events).await
+                }
+                CoreCommand::RewindAgentFlightSession {
                     session_id,
                     terminate_agent,
                     dry_run,
-                    events,
-                    cancel,
-                )
-                .await
-            }
-            CoreCommand::DeduplicateWorktreeReflinks { repo_root, dry_run } => {
-                self.cmd_deduplicate_worktree_reflinks(repo_root, dry_run, events, cancel)
+                } => {
+                    self.cmd_rewind_agent_flight_session(
+                        session_id,
+                        terminate_agent,
+                        dry_run,
+                        events,
+                        cancel,
+                    )
                     .await
-            }
-            CoreCommand::ProposeSignedCleanupPlan {
-                profile,
-                deletion_mode,
-                summary,
-                persist,
-            } => {
-                self.cmd_propose_signed_cleanup_plan(
+                }
+                CoreCommand::DeduplicateWorktreeReflinks { repo_root, dry_run } => {
+                    self.cmd_deduplicate_worktree_reflinks(repo_root, dry_run, events, cancel)
+                        .await
+                }
+                CoreCommand::ProposeSignedCleanupPlan {
                     profile,
                     deletion_mode,
                     summary,
                     persist,
-                    events,
-                    cancel,
-                )
-                .await
-            }
-            CoreCommand::VerifySignedCleanupProposal {
-                uri_or_hash,
-                raw_json,
-            } => {
-                self.cmd_verify_signed_cleanup_proposal(uri_or_hash, raw_json, events, cancel)
+                } => {
+                    self.cmd_propose_signed_cleanup_plan(
+                        profile,
+                        deletion_mode,
+                        summary,
+                        persist,
+                        events,
+                        cancel,
+                    )
                     .await
-            }
-            CoreCommand::ApplySignedCleanupProposal {
-                proposal_hash,
-                dry_run,
-            } => {
-                self.cmd_apply_signed_cleanup_proposal(proposal_hash, dry_run, events, cancel)
-                    .await
-            }
-            CoreCommand::BuildCausalForensicsGraph { since_hours } => {
-                self.cmd_build_causal_forensics_graph(since_hours, events)
-                    .await
-            }
-            CoreCommand::GetHelperStatus => self.cmd_get_helper_status(events).await,
-            CoreCommand::InstallHelperService { dry_run } => {
-                self.cmd_install_helper_service(dry_run, events, cancel)
-                    .await
-            }
-            CoreCommand::UninstallHelperService { dry_run } => {
-                self.cmd_uninstall_helper_service(dry_run, events, cancel)
-                    .await
-            }
-            CoreCommand::InspectFileLocks { target_paths } => {
-                self.cmd_inspect_file_locks(target_paths, events, cancel)
-                    .await
-            }
-            CoreCommand::SampleAggregatedApps {
-                include_background_services,
-            } => {
-                self.cmd_sample_aggregated_apps(include_background_services, events, cancel)
-                    .await
-            }
-            CoreCommand::ListTriggerRules => self.cmd_list_trigger_rules(events).await,
-            CoreCommand::UpsertTriggerRule { rule } => {
-                self.cmd_upsert_trigger_rule(rule, events).await
-            }
-            CoreCommand::DeleteTriggerRule { id } => self.cmd_delete_trigger_rule(id, events).await,
-            CoreCommand::EvaluateTriggersNow => self.cmd_evaluate_triggers_now(events).await,
-            CoreCommand::SleepApp {
-                app_id,
-                display_name,
-                pids,
-                unit_names,
-                dry_run,
-            } => {
-                self.cmd_sleep_app(app_id, display_name, pids, unit_names, dry_run, events)
-                    .await
-            }
-            CoreCommand::WakeApp { app_id, dry_run } => {
-                self.cmd_wake_app(app_id, dry_run, events).await
-            }
-            CoreCommand::ListAppSleepStates => self.cmd_list_app_sleep_states(events).await,
-            CoreCommand::RunProBalancePass { dry_run } => {
-                self.cmd_run_probalance_pass(dry_run, events).await
-            }
-            CoreCommand::SampleNetworkTimeline {
-                since_hours,
-                bucket_secs,
-                process_filter,
-                country_filter,
-            } => {
-                self.cmd_sample_network_timeline(
+                }
+                CoreCommand::VerifySignedCleanupProposal {
+                    uri_or_hash,
+                    raw_json,
+                } => {
+                    self.cmd_verify_signed_cleanup_proposal(uri_or_hash, raw_json, events, cancel)
+                        .await
+                }
+                CoreCommand::ApplySignedCleanupProposal {
+                    proposal_hash,
+                    dry_run,
+                } => {
+                    self.cmd_apply_signed_cleanup_proposal(proposal_hash, dry_run, events, cancel)
+                        .await
+                }
+                CoreCommand::BuildCausalForensicsGraph { since_hours } => {
+                    self.cmd_build_causal_forensics_graph(since_hours, events)
+                        .await
+                }
+                CoreCommand::GetHelperStatus => self.cmd_get_helper_status(events).await,
+                CoreCommand::InstallHelperService { dry_run } => {
+                    self.cmd_install_helper_service(dry_run, events, cancel)
+                        .await
+                }
+                CoreCommand::UninstallHelperService { dry_run } => {
+                    self.cmd_uninstall_helper_service(dry_run, events, cancel)
+                        .await
+                }
+                CoreCommand::InspectFileLocks { target_paths } => {
+                    self.cmd_inspect_file_locks(target_paths, events, cancel)
+                        .await
+                }
+                CoreCommand::SampleAggregatedApps {
+                    include_background_services,
+                } => {
+                    self.cmd_sample_aggregated_apps(include_background_services, events, cancel)
+                        .await
+                }
+                CoreCommand::ListTriggerRules => self.cmd_list_trigger_rules(events).await,
+                CoreCommand::UpsertTriggerRule { rule } => {
+                    self.cmd_upsert_trigger_rule(rule, events).await
+                }
+                CoreCommand::DeleteTriggerRule { id } => {
+                    self.cmd_delete_trigger_rule(id, events).await
+                }
+                CoreCommand::EvaluateTriggersNow => self.cmd_evaluate_triggers_now(events).await,
+                CoreCommand::SleepApp {
+                    app_id,
+                    display_name,
+                    pids,
+                    unit_names,
+                    dry_run,
+                } => {
+                    self.cmd_sleep_app(app_id, display_name, pids, unit_names, dry_run, events)
+                        .await
+                }
+                CoreCommand::WakeApp { app_id, dry_run } => {
+                    self.cmd_wake_app(app_id, dry_run, events).await
+                }
+                CoreCommand::ListAppSleepStates => self.cmd_list_app_sleep_states(events).await,
+                CoreCommand::RunProBalancePass { dry_run } => {
+                    self.cmd_run_probalance_pass(dry_run, events).await
+                }
+                CoreCommand::SampleNetworkTimeline {
                     since_hours,
                     bucket_secs,
                     process_filter,
                     country_filter,
-                    events,
-                )
-                .await
-            }
-            CoreCommand::SampleNetworkAnomalies => self.cmd_sample_network_anomalies(events).await,
-            CoreCommand::ExportNetworkPcap {
-                out_path,
-                max_packets,
-            } => {
-                self.cmd_export_network_pcap(out_path, max_packets, events)
+                } => {
+                    self.cmd_sample_network_timeline(
+                        since_hours,
+                        bucket_secs,
+                        process_filter,
+                        country_filter,
+                        events,
+                    )
                     .await
-            }
-            CoreCommand::InspectNetworkPcap { path, limit } => {
-                self.cmd_inspect_network_pcap(path, limit, events).await
-            }
-            CoreCommand::ImportWinapp2Ini {
-                source_label,
-                ini_content,
-                expected_sha256,
-                dry_run,
-            } => {
-                self.cmd_import_winapp2_ini(
+                }
+                CoreCommand::SampleNetworkAnomalies => {
+                    self.cmd_sample_network_anomalies(events).await
+                }
+                CoreCommand::ExportNetworkPcap {
+                    out_path,
+                    max_packets,
+                } => {
+                    self.cmd_export_network_pcap(out_path, max_packets, events)
+                        .await
+                }
+                CoreCommand::InspectNetworkPcap { path, limit } => {
+                    self.cmd_inspect_network_pcap(path, limit, events).await
+                }
+                CoreCommand::ImportWinapp2Ini {
                     source_label,
                     ini_content,
                     expected_sha256,
                     dry_run,
-                    events,
-                )
-                .await
-            }
-            CoreCommand::ExplainEntity {
-                kind,
-                identifier,
-                detail,
-                use_ai_fallback,
-            } => {
-                self.cmd_explain_entity(kind, identifier, detail, use_ai_fallback, events)
+                } => {
+                    self.cmd_import_winapp2_ini(
+                        source_label,
+                        ini_content,
+                        expected_sha256,
+                        dry_run,
+                        events,
+                    )
                     .await
-            }
-            CoreCommand::PickWindowTarget => self.cmd_pick_window_target(events).await,
-            CoreCommand::RunBatchSilentUninstall { items, dry_run } => {
-                self.cmd_run_batch_silent_uninstall(items, dry_run, events, cancel)
-                    .await
-            }
-            CoreCommand::ScanFilenameSanitize { root } => {
-                self.cmd_scan_filename_sanitize(root, events, cancel).await
-            }
-            CoreCommand::ApplyFilenameSanitize { report, dry_run } => {
-                self.cmd_apply_filename_sanitize(report, dry_run, events)
-                    .await
-            }
-            CoreCommand::ScanCorruptedVideosAndElf {
-                root,
-                min_elf_bytes,
-            } => {
-                self.cmd_scan_corrupted_videos_and_elf(root, min_elf_bytes, events, cancel)
-                    .await
-            }
-            CoreCommand::WipeFreeSpace { options } => {
-                self.cmd_wipe_free_space(options, events, cancel).await
-            }
-            CoreCommand::ScanPupThreats { custom_roots } => {
-                self.cmd_scan_pup_threats(custom_roots, events, cancel)
-                    .await
-            }
-            CoreCommand::QuarantineFile {
-                path,
-                reason,
-                rule_id,
-                severity,
-            } => {
-                self.cmd_quarantine_file(path, reason, rule_id, severity, events)
-                    .await
-            }
-            CoreCommand::ListQuarantineEntries {
-                status_filter,
-                limit,
-            } => {
-                self.cmd_list_quarantine_entries(status_filter, limit, events)
-                    .await
-            }
-            CoreCommand::RestoreQuarantinedFile {
-                entry_id,
-                dest_override,
-                conflict_policy,
-                dry_run,
-            } => {
-                self.cmd_restore_quarantined_file(
+                }
+                CoreCommand::ExplainEntity {
+                    kind,
+                    identifier,
+                    detail,
+                    use_ai_fallback,
+                } => {
+                    self.cmd_explain_entity(kind, identifier, detail, use_ai_fallback, events)
+                        .await
+                }
+                CoreCommand::PickWindowTarget => self.cmd_pick_window_target(events).await,
+                CoreCommand::RunBatchSilentUninstall { items, dry_run } => {
+                    self.cmd_run_batch_silent_uninstall(items, dry_run, events, cancel)
+                        .await
+                }
+                CoreCommand::ScanFilenameSanitize { root } => {
+                    self.cmd_scan_filename_sanitize(root, events, cancel).await
+                }
+                CoreCommand::ApplyFilenameSanitize { report, dry_run } => {
+                    self.cmd_apply_filename_sanitize(report, dry_run, events)
+                        .await
+                }
+                CoreCommand::ScanCorruptedVideosAndElf {
+                    root,
+                    min_elf_bytes,
+                } => {
+                    self.cmd_scan_corrupted_videos_and_elf(root, min_elf_bytes, events, cancel)
+                        .await
+                }
+                CoreCommand::WipeFreeSpace { options } => {
+                    self.cmd_wipe_free_space(options, events, cancel).await
+                }
+                CoreCommand::ScanPupThreats { custom_roots } => {
+                    self.cmd_scan_pup_threats(custom_roots, events, cancel)
+                        .await
+                }
+                CoreCommand::QuarantineFile {
+                    path,
+                    reason,
+                    rule_id,
+                    severity,
+                } => {
+                    self.cmd_quarantine_file(path, reason, rule_id, severity, events)
+                        .await
+                }
+                CoreCommand::ListQuarantineEntries {
+                    status_filter,
+                    limit,
+                } => {
+                    self.cmd_list_quarantine_entries(status_filter, limit, events)
+                        .await
+                }
+                CoreCommand::RestoreQuarantinedFile {
                     entry_id,
                     dest_override,
                     conflict_policy,
                     dry_run,
-                    events,
-                )
-                .await
-            }
-            CoreCommand::PurgeQuarantinedFile { entry_id } => {
-                self.cmd_purge_quarantined_file(entry_id, events).await
-            }
-            CoreCommand::VerifyMachineBundle { baseline_path } => {
-                self.cmd_verify_machine_bundle(baseline_path, events, cancel)
+                } => {
+                    self.cmd_restore_quarantined_file(
+                        entry_id,
+                        dest_override,
+                        conflict_policy,
+                        dry_run,
+                        events,
+                    )
                     .await
-            }
-            CoreCommand::InstallDatasetPack {
-                kind,
-                local_path,
-                url,
-                expected_sha256,
-            } => {
-                self.cmd_install_dataset_pack(kind, local_path, url, expected_sha256, events)
-                    .await
-            }
-            CoreCommand::ListDatasetStatuses => self.cmd_list_dataset_statuses(events).await,
+                }
+                CoreCommand::PurgeQuarantinedFile { entry_id } => {
+                    self.cmd_purge_quarantined_file(entry_id, events).await
+                }
+                CoreCommand::VerifyMachineBundle { baseline_path } => {
+                    self.cmd_verify_machine_bundle(baseline_path, events, cancel)
+                        .await
+                }
+                CoreCommand::InstallDatasetPack {
+                    kind,
+                    local_path,
+                    url,
+                    expected_sha256,
+                } => {
+                    self.cmd_install_dataset_pack(kind, local_path, url, expected_sha256, events)
+                        .await
+                }
+                CoreCommand::ListDatasetStatuses => self.cmd_list_dataset_statuses(events).await,
 
-            // v0.14.0 commands
-            CoreCommand::UnlockEncryptedVolume {
-                source_path,
-                partition_offset,
-                partition_length,
-                credential,
-            } => {
-                self.cmd_unlock_encrypted_volume(
+                // v0.14.0 commands
+                CoreCommand::UnlockEncryptedVolume {
                     source_path,
                     partition_offset,
                     partition_length,
                     credential,
-                    events,
-                )
-                .await
-            }
-            CoreCommand::CloseUnlockedVolume { session_id } => {
-                self.cmd_close_unlocked_volume(session_id, events).await
-            }
-            CoreCommand::ProbeSmartStoryAndBenchmark {
-                device_id,
-                run_benchmark,
-                benchmark_dir,
-            } => {
-                self.cmd_probe_smart_story_and_benchmark(
+                } => {
+                    self.cmd_unlock_encrypted_volume(
+                        source_path,
+                        partition_offset,
+                        partition_length,
+                        credential,
+                        events,
+                    )
+                    .await
+                }
+                CoreCommand::CloseUnlockedVolume { session_id } => {
+                    self.cmd_close_unlocked_volume(session_id, events).await
+                }
+                CoreCommand::ProbeSmartStoryAndBenchmark {
                     device_id,
                     run_benchmark,
                     benchmark_dir,
-                    events,
-                    cancel,
-                )
-                .await
-            }
-            CoreCommand::ExportRmaDiagnosticBundle {
-                out_path,
-                device_id,
-            } => {
-                self.cmd_export_rma_diagnostic_bundle(out_path, device_id, events)
+                } => {
+                    self.cmd_probe_smart_story_and_benchmark(
+                        device_id,
+                        run_benchmark,
+                        benchmark_dir,
+                        events,
+                        cancel,
+                    )
                     .await
-            }
-            CoreCommand::PlanEmergencyEvacuation {
-                device_id,
-                source_mount,
-                dest_dir,
-            } => {
-                self.cmd_plan_emergency_evacuation(
+                }
+                CoreCommand::ExportRmaDiagnosticBundle {
+                    out_path,
+                    device_id,
+                } => {
+                    self.cmd_export_rma_diagnostic_bundle(out_path, device_id, events)
+                        .await
+                }
+                CoreCommand::PlanEmergencyEvacuation {
                     device_id,
                     source_mount,
                     dest_dir,
-                    events,
-                    cancel,
-                )
-                .await
-            }
-            CoreCommand::ExecuteEmergencyEvacuation {
-                plan,
-                dest_dir,
-                allow_unknown_destination,
-                include_disk_image_fallback,
-                dry_run,
-            } => {
-                self.cmd_execute_emergency_evacuation(
+                } => {
+                    self.cmd_plan_emergency_evacuation(
+                        device_id,
+                        source_mount,
+                        dest_dir,
+                        events,
+                        cancel,
+                    )
+                    .await
+                }
+                CoreCommand::ExecuteEmergencyEvacuation {
                     plan,
                     dest_dir,
                     allow_unknown_destination,
                     include_disk_image_fallback,
                     dry_run,
-                    events,
-                    cancel,
-                )
-                .await
-            }
-            CoreCommand::ScanRemoteDiskSsh { target_uri } => {
-                self.cmd_scan_remote_disk_ssh(target_uri, events, cancel)
+                } => {
+                    self.cmd_execute_emergency_evacuation(
+                        plan,
+                        dest_dir,
+                        allow_unknown_destination,
+                        include_disk_image_fallback,
+                        dry_run,
+                        events,
+                        cancel,
+                    )
                     .await
-            }
-            CoreCommand::PlanRemoteUpgrade {
-                hosts,
-                pre_hook,
-                post_hook,
-            } => {
-                self.cmd_plan_remote_upgrade(hosts, pre_hook, post_hook, events)
-                    .await
-            }
-            CoreCommand::ApplyRemoteUpgrade {
-                hosts,
-                pre_hook,
-                post_hook,
-                confirmed,
-                dry_run,
-            } => {
-                self.cmd_apply_remote_upgrade(
-                    hosts, pre_hook, post_hook, confirmed, dry_run, events,
-                )
-                .await
-            }
-            CoreCommand::RunEcmpTraceroute { config } => {
-                self.cmd_run_ecmp_traceroute(config, events).await
-            }
-            CoreCommand::RenderPrometheusMetrics => {
-                self.cmd_render_prometheus_metrics(events).await
-            }
-
-            cmd @ (CoreCommand::ScanTrashAndAuditUndo
-            | CoreCommand::RestoreTrashItems { .. }
-            | CoreCommand::EmptyTrash { .. }
-            | CoreCommand::ListSnapshots
-            | CoreCommand::BrowseSnapshotDir { .. }
-            | CoreCommand::RestoreSnapshotItems { .. }
-            | CoreCommand::ListRecoveryDrives
-            | CoreCommand::InspectRecoverySource { .. }
-            | CoreCommand::ReadRecoverySourceHex { .. }
-            | CoreCommand::CheckRecoveryDestination { .. }
-            | CoreCommand::StartRecoveryScan { .. }
-            | CoreCommand::CreateDiskImage { .. }
-            | CoreCommand::CreateDdrescueImage { .. }
-            | CoreCommand::SearchLostPartitions { .. }
-            | CoreCommand::ScanLostPartition { .. }
-            | CoreCommand::PreviewRecoveryCandidate { .. }
-            | CoreCommand::ExportRecoveryCandidates { .. }
-            | CoreCommand::ListRecoverySessions { .. }
-            | CoreCommand::LoadRecoverySession { .. }
-            | CoreCommand::DeleteRecoverySession { .. }
-            | CoreCommand::GenerateDdrescueDomainMapfile { .. }
-            | CoreCommand::ApplyDdrescueFillMode { .. }
-            | CoreCommand::AnalyzeDdrescueBadSectorImpact { .. }
-            | CoreCommand::RepairMp4Streaming { .. }
-            | CoreCommand::BuildRecoveryMacbTimeline { .. }
-            | CoreCommand::SearchUnallocatedKeywords { .. }
-            | CoreCommand::DiffSnapperSnapshots { .. }
-            | CoreCommand::RollbackSnapperSnapshot { .. }
-            | CoreCommand::ReloadExternalCarvingRules { .. }
-            | CoreCommand::StitchCameraVideoAcr { .. }
-            | CoreCommand::ScanVirtualRaid { .. }) => {
-                let is_live_empty_trash = matches!(cmd, CoreCommand::EmptyTrash { dry_run: false });
-                let cfg = self.read_config();
-                let helper_opt_in_enabled = cfg.helper_opt_in_enabled;
-                let res = execute_real_recovery_command(
-                    cmd,
-                    &self.paths,
-                    self.storage.clone(),
-                    self.read_only,
-                    &self.guard,
-                    self.inspector.clone(),
-                    helper_opt_in_enabled,
-                    cfg.nsrl_bloom_path,
-                    cfg.ddrescue_thermal_pause_celsius,
-                    Arc::clone(&self.unlocked_volumes),
-                    &events,
-                    &cancel,
-                )
-                .await;
-                if res.is_ok() && is_live_empty_trash {
-                    self.invalidate_disk_scan_metrics();
                 }
-                res
+                CoreCommand::ScanRemoteDiskSsh { target_uri } => {
+                    self.cmd_scan_remote_disk_ssh(target_uri, events, cancel)
+                        .await
+                }
+                CoreCommand::PlanRemoteUpgrade {
+                    hosts,
+                    pre_hook,
+                    post_hook,
+                } => {
+                    self.cmd_plan_remote_upgrade(hosts, pre_hook, post_hook, events)
+                        .await
+                }
+                CoreCommand::ApplyRemoteUpgrade {
+                    hosts,
+                    pre_hook,
+                    post_hook,
+                    confirmed,
+                    dry_run,
+                } => {
+                    self.cmd_apply_remote_upgrade(
+                        hosts, pre_hook, post_hook, confirmed, dry_run, events,
+                    )
+                    .await
+                }
+                CoreCommand::RunEcmpTraceroute { config } => {
+                    self.cmd_run_ecmp_traceroute(config, events).await
+                }
+                CoreCommand::RenderPrometheusMetrics => {
+                    self.cmd_render_prometheus_metrics(events).await
+                }
+
+                cmd @ (CoreCommand::ScanTrashAndAuditUndo
+                | CoreCommand::RestoreTrashItems { .. }
+                | CoreCommand::EmptyTrash { .. }
+                | CoreCommand::ListSnapshots
+                | CoreCommand::BrowseSnapshotDir { .. }
+                | CoreCommand::RestoreSnapshotItems { .. }
+                | CoreCommand::ListRecoveryDrives
+                | CoreCommand::InspectRecoverySource { .. }
+                | CoreCommand::ReadRecoverySourceHex { .. }
+                | CoreCommand::CheckRecoveryDestination { .. }
+                | CoreCommand::StartRecoveryScan { .. }
+                | CoreCommand::CreateDiskImage { .. }
+                | CoreCommand::CreateDdrescueImage { .. }
+                | CoreCommand::SearchLostPartitions { .. }
+                | CoreCommand::ScanLostPartition { .. }
+                | CoreCommand::PreviewRecoveryCandidate { .. }
+                | CoreCommand::ExportRecoveryCandidates { .. }
+                | CoreCommand::ListRecoverySessions { .. }
+                | CoreCommand::LoadRecoverySession { .. }
+                | CoreCommand::DeleteRecoverySession { .. }
+                | CoreCommand::GenerateDdrescueDomainMapfile { .. }
+                | CoreCommand::ApplyDdrescueFillMode { .. }
+                | CoreCommand::AnalyzeDdrescueBadSectorImpact { .. }
+                | CoreCommand::RepairMp4Streaming { .. }
+                | CoreCommand::BuildRecoveryMacbTimeline { .. }
+                | CoreCommand::SearchUnallocatedKeywords { .. }
+                | CoreCommand::DiffSnapperSnapshots { .. }
+                | CoreCommand::RollbackSnapperSnapshot { .. }
+                | CoreCommand::ReloadExternalCarvingRules { .. }
+                | CoreCommand::StitchCameraVideoAcr { .. }
+                | CoreCommand::ScanVirtualRaid { .. }) => {
+                    let is_live_empty_trash =
+                        matches!(cmd, CoreCommand::EmptyTrash { dry_run: false });
+                    let cfg = self.read_config();
+                    let helper_opt_in_enabled = cfg.helper_opt_in_enabled;
+                    let res = execute_real_recovery_command(
+                        cmd,
+                        &self.paths,
+                        self.storage.clone(),
+                        self.read_only,
+                        &self.guard,
+                        self.inspector.clone(),
+                        helper_opt_in_enabled,
+                        cfg.nsrl_bloom_path,
+                        cfg.ddrescue_thermal_pause_celsius,
+                        Arc::clone(&self.unlocked_volumes),
+                        &events,
+                        &cancel,
+                    )
+                    .await;
+                    if res.is_ok() && is_live_empty_trash {
+                        self.invalidate_disk_scan_metrics();
+                    }
+                    res
+                }
             }
         }
+        .instrument(cmd_span)
+        .await
     }
 
     fn profile(&self) -> PlatformProfile {

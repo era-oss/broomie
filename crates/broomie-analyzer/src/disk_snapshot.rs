@@ -79,6 +79,7 @@ pub struct DiskPathDelta {
     /// Allocated bytes in the `after` snapshot (`0` if removed).
     pub after_bytes: u64,
     /// Signed allocated byte delta (`after_bytes as i128 - before_bytes as i128`).
+    #[serde(with = "crate::serde_i128_compat")]
     pub delta_bytes: i128,
     /// Whether this path represents a directory.
     pub is_dir: bool,
@@ -92,6 +93,7 @@ pub struct DiskSnapshotDiff {
     /// Total allocated bytes at `after` root.
     pub after_total_bytes: u64,
     /// Net allocated byte delta (`after_total_bytes as i128 - before_total_bytes as i128`).
+    #[serde(with = "crate::serde_i128_compat")]
     pub net_delta_bytes: i128,
     /// Top paths that increased in size, sorted by `delta_bytes` descending.
     pub top_grew: Vec<DiskPathDelta>,

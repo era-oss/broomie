@@ -11,13 +11,14 @@ use std::sync::OnceLock;
 
 pub use client::{
     DaemonClientConfig, DaemonCoreBackend, DaemonUpdatePrepOutcome, RecoveryTimings,
-    connect_existing, connect_or_fallback, connect_or_spawn, ensure_daemon_pid_stopped,
-    force_stop_running_daemon, is_idempotent_retryable_command, prepare_daemon_for_self_update,
-    resolve_daemon_spawn_exe, resolve_daemon_spawn_exe_with,
+    check_daemon_busy_for_self_update, connect_existing, connect_or_fallback, connect_or_spawn,
+    ensure_daemon_pid_stopped, force_stop_running_daemon, is_idempotent_retryable_command,
+    prepare_daemon_for_self_update, resolve_daemon_spawn_exe, resolve_daemon_spawn_exe_with,
 };
 pub use protocol::{
     BackgroundJobInfo, BackgroundJobState, ClientFrame, ClientKind, DAEMON_PROTOCOL_VERSION,
-    DaemonStatusInfo, MAX_DAEMON_FRAME_BYTES, ServerFrame, daemon_protocol_schema,
+    DaemonStatusInfo, MAX_DAEMON_FRAME_BYTES, SafeNdjsonEnvelope, ServerFrame,
+    daemon_protocol_schema, extract_safe_ndjson_envelope,
 };
 pub use server::{DaemonServer, DaemonServerConfig};
 pub use transport::{

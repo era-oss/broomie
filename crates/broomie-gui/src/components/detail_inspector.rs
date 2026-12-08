@@ -15,18 +15,19 @@ use rune::{El, ScrollSpec, SurfaceFit, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Progress, ScrollBar, Switch, glyphs};
 
 use crate::components::inspector::{
-    callout_banner, copyable_command_box_localized, deletion_mode_bar, empty_state, h_divider,
-    kv_row, neutral_badge, risk_badge, status_pill,
+    callout_banner, copyable_command_box_localized, deletion_mode_bar_for_mode, empty_state,
+    h_divider, kv_row, neutral_badge, risk_badge, status_pill,
 };
 use crate::state::{
-    AppsSubView, CleanerSubView, DevCachesSubView, FolderPickTarget, GuiAction, GuiSection,
-    GuiState, GuiToastLevel, RecoveryInspectorTarget, RecoverySubTab, classify_dev_ecosystem,
-    format_activity, format_agent_role, format_agent_state, format_agent_storage_kind,
-    format_app_source, format_bytes, format_cleaner_category, format_deletion_mode_localized,
-    format_elevation_plan_command, format_optimization_category, format_optimization_risk,
-    format_recoverability, format_remnant_confidence_localized, format_remnant_kind,
-    format_remnant_kind_detail, format_remnant_kind_localized, format_snapshot_provider,
-    format_validation_level, friendly_orphan_title_localized, orphan_location_root,
+    AppsSubView, CleanerSubView, DevCachesSubView, DiskSubView, FolderPickTarget, GuiAction,
+    GuiSection, GuiState, GuiToastLevel, LargeFileCategory, RecoveryInspectorTarget,
+    RecoverySubTab, classify_dev_ecosystem, format_activity, format_agent_role, format_agent_state,
+    format_agent_storage_kind, format_app_source, format_bytes, format_cleaner_category,
+    format_deletion_mode_localized, format_elevation_plan_command, format_optimization_category,
+    format_optimization_risk, format_recoverability, format_remnant_confidence_localized,
+    format_remnant_kind, format_remnant_kind_detail, format_remnant_kind_localized,
+    format_snapshot_provider, format_validation_level, friendly_orphan_title_localized,
+    is_likely_protected_large_path, orphan_location_root,
 };
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
@@ -60,6 +61,10 @@ pub fn render_inspector<S: GuiHost>(
         GuiSection::Agents => (
             tr(lang, "gui.detail.agent_process"),
             render_agent_inspector(state, theme, lang, dispatch),
+        ),
+        GuiSection::Disk if state.disk_subview == DiskSubView::LargeOld => (
+            tr(lang, "gui.disk.file_details"),
+            render_large_file_inspector(state, theme, lang, dispatch),
         ),
         GuiSection::Disk => (
             tr_pick(lang, "Collector Basket", "Giỏ dọn dẹp"),
@@ -421,10 +426,11 @@ fn render_app_inspector<S: GuiHost>(
             true,
         ))
         .child(h_divider(theme))
-        .child(deletion_mode_bar(
+        .child(deletion_mode_bar_for_mode(
             theme,
             lang,
             state.deletion_mode,
+            state.ui_mode.is_power(),
             dispatch,
         ))
         .child(
@@ -1034,32 +1040,31 @@ fn render_cleaner_inspector<S: GuiHost>(
         CleanMethod::CloudDehydrate => "Cloud Dehydrate (Evict Local SSD Blocks)",
     };
 
-    let mut content = col()
-        .w_full()
-        .min_w(0.0)
-        .gap(10.0)
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .flex_wrap()
-                .child(
-                    text(&item.label)
-                        .font(theme.ty_section)
-                        .color(k.c.text_base)
-                        .wrap()
-                        .grow(1.0),
-                )
-                .child(risk_badge(theme, item.risk)),
-        )
-        .child(kv_row(
+    let mut content = col().w_full().min_w(0.0).gap(10.0).child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                text(&item.label)
+                    .font(theme.ty_section)
+                    .color(k.c.text_base)
+                    .wrap()
+                    .grow(1.0),
+            )
+            .child(risk_badge(theme, item.risk)),
+    );
+    if state.ui_mode.is_power() {
+        content = content.child(kv_row(
             theme,
             tr_pick(lang, "Cleaner", "Trình dọn"),
             &item.cleaner_id,
             true,
-        ))
+        ));
+    }
+    content = content
         .child(kv_row(
             theme,
             tr(lang, "dev.inspector.path"),
@@ -1083,19 +1088,21 @@ fn render_cleaner_inspector<S: GuiHost>(
             tr(lang, "cleaner.category"),
             format_cleaner_category(item.category),
             false,
-        ))
-        .child(kv_row(
+        ));
+    if state.ui_mode.is_power() {
+        content = content.child(kv_row(
             theme,
             tr(lang, "dev.inspector.method"),
             method_label,
             false,
-        ))
-        .child(kv_row(
-            theme,
-            tr(lang, "gui.modal.confirm_mode"),
-            format_deletion_mode_localized(lang, state.deletion_mode),
-            false,
         ));
+    }
+    content = content.child(kv_row(
+        theme,
+        tr(lang, "gui.modal.confirm_mode"),
+        format_deletion_mode_localized(lang, state.deletion_mode),
+        false,
+    ));
 
     if !item.active_pids.is_empty() {
         let pids = item
@@ -1118,14 +1125,14 @@ fn render_cleaner_inspector<S: GuiHost>(
     }
 
     if let Some(plan) = &item.requires_elevation {
-        content = content
-            .child(kv_row(
-                theme,
-                tr(lang, "gui.detail.elevation_reason"),
-                &plan.description,
-                false,
-            ))
-            .child(copyable_command_box_localized(
+        content = content.child(kv_row(
+            theme,
+            tr(lang, "gui.detail.elevation_reason"),
+            &plan.description,
+            false,
+        ));
+        if state.ui_mode.is_power() {
+            content = content.child(copyable_command_box_localized(
                 theme,
                 lang,
                 "cleaner-inspector-elevate-cmd",
@@ -1133,6 +1140,7 @@ fn render_cleaner_inspector<S: GuiHost>(
                 tr(lang, "gui.detail.elevated_command_copied"),
                 dispatch,
             ));
+        }
     }
 
     if matches!(item.method, CleanMethod::CloudDehydrate) {
@@ -1516,6 +1524,224 @@ fn render_agent_inspector<S: GuiHost>(
         .key("agent-inspector")
 }
 
+fn render_large_file_inspector<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let filtered_len = state.filtered_large_files_with_bucket_len();
+    let entry = state
+        .large_inspect_path
+        .as_ref()
+        .and_then(|p| state.large_files.iter().find(|e| &e.path == p))
+        .or_else(|| {
+            state.widgets.large_files_table.cursor().and_then(|cur| {
+                (0..filtered_len)
+                    .filter_map(|i| state.filtered_large_file_with_bucket_at(i))
+                    .find(|f| f.path.to_string_lossy() == cur)
+            })
+        })
+        .or_else(|| state.filtered_large_file_with_bucket_at(0));
+
+    let Some(entry) = entry else {
+        return empty_state(
+            theme,
+            "inspector-large-empty",
+            tr(lang, "gui.detail.select_an_item"),
+            tr(lang, "gui.detail.click_any_row_to_inspect"),
+        );
+    };
+
+    let path = entry.path.clone();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_else(|| tr(lang, "gui.disk.large_file"))
+        .to_string();
+    let cat = LargeFileCategory::from_entry(entry);
+    let protected = is_likely_protected_large_path(&path);
+    let is_cloud = entry.is_cloud_placeholder;
+    let selected = state.is_large_file_selected(&path);
+
+    let mut badges = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .child(neutral_badge(theme, tr(lang, cat.i18n_key())));
+    if protected {
+        badges = badges.child(status_pill(
+            theme,
+            tr(lang, "gui.disk.protected_badge"),
+            k.c.warning.fg,
+            k.c.warning.bg,
+            k.c.warning.border,
+        ));
+    }
+    if is_cloud {
+        let label = format!(
+            "{} · {}",
+            entry.cloud_provider.as_deref().unwrap_or("Cloud"),
+            tr(lang, "gui.disk.cloud_only_local_zero")
+        );
+        badges = badges.child(status_pill(
+            theme,
+            label,
+            k.c.info.fg,
+            k.c.info.bg,
+            k.c.info.border,
+        ));
+    }
+
+    let size_value = if is_cloud {
+        tr(lang, "gui.disk.cloud_only_local_zero").to_string()
+    } else {
+        format_bytes(entry.local_bytes())
+    };
+    let modified_str = entry.modified_at.format("%Y-%m-%d %H:%M").to_string();
+
+    let mut content = col()
+        .key("inspector-large-file-details")
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .child(
+            text(file_name)
+                .font(theme.ty_section)
+                .color(k.c.text_base)
+                .wrap(),
+        )
+        .child(badges)
+        .child(h_divider(theme))
+        .child(kv_row(
+            theme,
+            tr(lang, "cleaner.path"),
+            path.display().to_string(),
+            true,
+        ))
+        .child(kv_row(theme, tr(lang, "gui.sort.size"), size_value, true));
+
+    if is_cloud {
+        content = content.child(kv_row(
+            theme,
+            tr(lang, "space_lens.basis_apparent"),
+            tr_args(
+                lang,
+                "gui.disk.cloud_size_suffix",
+                &[&format_bytes(entry.size_bytes)],
+            ),
+            true,
+        ));
+    }
+
+    content = content
+        .child(kv_row(
+            theme,
+            tr(lang, "gui.disk.age_field"),
+            tr_args(lang, "gui.disk.day_s", &[&entry.age_days.to_string()]),
+            true,
+        ))
+        .child(kv_row(
+            theme,
+            tr(lang, "gui.disk.col_modified"),
+            modified_str,
+            true,
+        ))
+        .child(kv_row(
+            theme,
+            tr(lang, "delete_mode.label"),
+            format_deletion_mode_localized(lang, state.deletion_mode),
+            false,
+        ));
+
+    if is_cloud {
+        content = content.child(callout_banner(
+            theme,
+            "inspector-large-cloud-note",
+            tr(lang, "space_lens.basket_risk_cloud_title"),
+            tr(lang, "gui.disk.quick_look_cloud_disabled"),
+            k.c.info.fg,
+            k.c.info.bg,
+            k.c.info.border,
+            Vec::new(),
+        ));
+    }
+
+    let p_reveal = path.clone();
+    let p_preview = path.clone();
+    let p_toggle = path.clone();
+    let p_clean = path;
+
+    content
+        .child(h_divider(theme))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .child(
+                    Button::new(tr(lang, "gui.charts.reveal_in_file_manager"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .icon(&glyphs::FOLDER)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::RevealPath(p_reveal.clone()));
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new(tr(lang, "gui.disk.quick_look"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(is_cloud)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::PreviewLargeFile(p_preview.clone()));
+                        })
+                        .build(k)
+                        .key("inspector-large-preview-btn"),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .child(
+                    Button::new(tr(lang, "gui.disk.select"))
+                        .variant(if selected {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Small)
+                        .disabled(protected)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ToggleLargeFile(p_toggle.clone()));
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new(tr(lang, "gui.disk.clean_single_file"))
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Small)
+                        .disabled(protected)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::RequestCleanSingleLargeFile(p_clean.clone()),
+                            );
+                        })
+                        .build(k)
+                        .grow(1.0)
+                        .key("inspector-large-clean-btn"),
+                ),
+        )
+}
+
 fn render_disk_basket_inspector<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
@@ -1626,10 +1852,11 @@ fn render_disk_basket_inspector<S: GuiHost>(
     }
 
     list.child(h_divider(theme))
-        .child(deletion_mode_bar(
+        .child(deletion_mode_bar_for_mode(
             theme,
             lang,
             state.deletion_mode,
+            state.ui_mode.is_power(),
             dispatch,
         ))
         .child(

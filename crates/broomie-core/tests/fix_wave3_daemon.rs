@@ -777,6 +777,7 @@ async fn core38_config_updates_sync_across_ipc_local_backend_and_fallback() {
                 mode: DeletionMode::DryRun,
                 allow_active: false,
                 credential: ElevationCredential::NativePrompt,
+                allow_permanent_for_elevated: false,
             },
             tx0,
             CancellationToken::new(),
@@ -1077,4 +1078,465 @@ async fn core39_protocol_version_classifiers_and_cancel_during_reconnect() {
         "expected Cancelled when cancelled during dropped mutating reconnect, got {mut_res:?}"
     );
     drop_srv.await.expect("drop srv");
+}
+
+async fn roundtrip_server_frame_ndjson(frame: &ServerFrame) -> ServerFrame {
+    let mut buf = Vec::new();
+    write_frame(&mut buf, frame)
+        .await
+        .expect("write ServerFrame NDJSON");
+    let mut reader = BufReader::new(std::io::Cursor::new(buf));
+    let parsed = read_frame::<_, ServerFrame>(&mut reader)
+        .await
+        .expect("read ServerFrame NDJSON must not fail with i128 is not supported")
+        .expect("expected non-EOF ServerFrame");
+
+    let json = serde_json::to_string(frame).expect("serialize ServerFrame to JSON string");
+    let _reparsed: ServerFrame =
+        serde_json::from_str(&json).expect("deserialize ServerFrame from JSON string");
+    parsed
+}
+
+async fn roundtrip_client_frame_ndjson(frame: &ClientFrame) -> ClientFrame {
+    let mut buf = Vec::new();
+    write_frame(&mut buf, frame)
+        .await
+        .expect("write ClientFrame NDJSON");
+    let mut reader = BufReader::new(std::io::Cursor::new(buf));
+    let parsed = read_frame::<_, ClientFrame>(&mut reader)
+        .await
+        .expect("read ClientFrame NDJSON")
+        .expect("expected non-EOF ClientFrame");
+
+    let json = serde_json::to_string(frame).expect("serialize ClientFrame to JSON string");
+    let _reparsed: ClientFrame =
+        serde_json::from_str(&json).expect("deserialize ClientFrame from JSON string");
+    parsed
+}
+
+#[tokio::test]
+async fn daemon_ndjson_roundtrips_all_startup_events_and_i128_frames_end_to_end() {
+    use broomie_core::ScanSummary;
+    use broomie_core::analyzer::{
+        DiskPathDelta, DiskSnapshotDiff, VolumeSpaceBreakdown, reconcile_volume_space,
+    };
+    use broomie_core::daemon::protocol::{BackgroundJobInfo, BackgroundJobState, DaemonStatusInfo};
+    use chrono::Utc;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (paths, real_backend) = isolated_backend(&tmp);
+    std::fs::write(paths.home.join("sample.log"), b"hello broomie").expect("write sample file");
+
+    // 1. Round-trip every ClientFrame variant and representative CoreCommands.
+    let client_frames = vec![
+        ClientFrame::Hello {
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            binary_version: env!("CARGO_PKG_VERSION").to_string(),
+            build_id: build_id().to_string(),
+            client_kind: ClientKind::Gui,
+            storage_schema_version: Some(LATEST_SCHEMA_VERSION),
+        },
+        ClientFrame::Execute {
+            req_id: 1,
+            cmd: Box::new(CoreCommand::SampleResources),
+        },
+        ClientFrame::Execute {
+            req_id: 2,
+            cmd: Box::new(CoreCommand::InspectVolumeSpaceBreakdown {
+                root: paths.home.clone(),
+                scanned_bytes: 12_345,
+                cloud_apparent_bytes: 67_890,
+            }),
+        },
+        ClientFrame::Execute {
+            req_id: 3,
+            cmd: Box::new(CoreCommand::DiffDiskSnapshots {
+                before_id: "snap-1".to_string(),
+                after_id: Some("snap-2".to_string()),
+                root: Some(paths.home.clone()),
+                max_entries: 50,
+            }),
+        },
+        ClientFrame::Cancel { req_id: 4 },
+        ClientFrame::SubmitJob {
+            req_id: 5,
+            label: "disk-scan".to_string(),
+            cmd: Box::new(CoreCommand::ScanDisk {
+                root: paths.home.clone(),
+                max_depth: Some(3),
+            }),
+        },
+        ClientFrame::ListJobs { req_id: 6 },
+        ClientFrame::AttachJob {
+            req_id: 7,
+            job_id: "job-1".to_string(),
+        },
+        ClientFrame::CancelJob {
+            req_id: 8,
+            job_id: "job-1".to_string(),
+        },
+        ClientFrame::DaemonStatus { req_id: 9 },
+        ClientFrame::DaemonShutdown {
+            req_id: 10,
+            graceful: true,
+            force: false,
+        },
+    ];
+    for frame in &client_frames {
+        let _ = roundtrip_client_frame_ndjson(frame).await;
+    }
+
+    // 2. Round-trip all ServerFrame control variants + all startup/scan CoreEvents from MockCoreBackend.
+    let job_info = BackgroundJobInfo {
+        job_id: "job-1".to_string(),
+        label: "scan".to_string(),
+        state: BackgroundJobState::Completed,
+        started_at: Utc::now(),
+        finished_at: Some(Utc::now()),
+        event_count: 12,
+        error: None,
+        dedup_key: None,
+    };
+    let control_frames = vec![
+        ServerFrame::Welcome {
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            binary_version: env!("CARGO_PKG_VERSION").to_string(),
+            build_id: build_id().to_string(),
+            storage_schema_version: Some(LATEST_SCHEMA_VERSION),
+            pid: std::process::id(),
+            uptime_secs: 42,
+            persistent: false,
+            idle_timeout_secs: Some(300),
+            active_jobs: 1,
+            active_mutating_tasks: 0,
+            socket_path: "/tmp/broomie-test.sock".to_string(),
+            profile: Box::new(test_profile()),
+            config: Box::new(BroomieConfig::default()),
+            paths: Box::new(paths.clone()),
+            passwordless_elevation: false,
+        },
+        ServerFrame::CommandDone {
+            req_id: 1,
+            ok: true,
+            error: None,
+        },
+        ServerFrame::JobSubmitted {
+            req_id: 2,
+            job: job_info.clone(),
+        },
+        ServerFrame::JobsList {
+            req_id: 3,
+            jobs: vec![job_info.clone()],
+        },
+        ServerFrame::JobDone {
+            req_id: 4,
+            job: job_info,
+        },
+        ServerFrame::JobCancelled {
+            req_id: 5,
+            job_id: "job-1".to_string(),
+            cancelled: true,
+        },
+        ServerFrame::Status {
+            req_id: 6,
+            status: DaemonStatusInfo {
+                pid: std::process::id(),
+                binary_version: env!("CARGO_PKG_VERSION").to_string(),
+                build_id: build_id().to_string(),
+                protocol_version: DAEMON_PROTOCOL_VERSION,
+                uptime_secs: 42,
+                persistent: false,
+                idle_timeout_secs: Some(300),
+                connected_clients: 1,
+                active_commands: 0,
+                active_jobs: 0,
+                total_jobs: 1,
+                sentinel_embedded: false,
+                socket_path: "/tmp/broomie-test.sock".to_string(),
+                warm_telemetry_ready: true,
+            },
+        },
+        ServerFrame::ShutdownAck {
+            req_id: 7,
+            accepted: true,
+            reason: "ok".to_string(),
+        },
+        ServerFrame::Error {
+            req_id: Some(8),
+            message: "synthetic error".to_string(),
+        },
+    ];
+    for frame in &control_frames {
+        let _ = roundtrip_server_frame_ndjson(frame).await;
+    }
+
+    #[cfg(feature = "test-support")]
+    {
+        let mock = broomie_core::MockCoreBackend::new();
+        let startup_cmds = vec![
+            CoreCommand::DetectPlatform,
+            CoreCommand::ScanCleaners {
+                profile: broomie_core::ScanProfile::Quick,
+                filter: None,
+                idle_days_override: None,
+                include_recent_projects: false,
+                sweep_days: None,
+            },
+            CoreCommand::SampleResources,
+            CoreCommand::SampleHardwareHealth,
+            CoreCommand::SampleDeepSensors,
+            CoreCommand::SamplePredictiveSmart,
+            CoreCommand::ScanAgents,
+            CoreCommand::ScanAgentUsage {
+                persist_offsets: false,
+            },
+            CoreCommand::ScanDisk {
+                root: paths.home.clone(),
+                max_depth: Some(3),
+            },
+            CoreCommand::GetSpaceReclaimedAnalytics { days: 30 },
+            CoreCommand::EvaluateSmartCareContext {
+                policy_override: None,
+            },
+            CoreCommand::InspectVolumeSpaceBreakdown {
+                root: paths.home.clone(),
+                scanned_bytes: 1024 * 1024 * 1024,
+                cloud_apparent_bytes: 512 * 1024 * 1024,
+            },
+            CoreCommand::BuildCausalForensicsGraph { since_hours: 24 },
+            CoreCommand::GetHelperStatus,
+        ];
+
+        let mut req_id = 100u64;
+        for cmd in startup_cmds {
+            req_id += 1;
+            let (tx, mut rx) = mpsc::channel(64);
+            mock.execute(cmd, tx, CancellationToken::new())
+                .await
+                .expect("mock execute");
+            let mut saw_event = false;
+            while let Some(ev) = rx.recv().await {
+                saw_event = true;
+                let srv_ev = ServerFrame::Event {
+                    req_id,
+                    event: Box::new(ev.clone()),
+                };
+                let _ = roundtrip_server_frame_ndjson(&srv_ev).await;
+                let job_ev = ServerFrame::JobEvent {
+                    req_id,
+                    job_id: "job-startup".to_string(),
+                    event: Box::new(ev),
+                };
+                let _ = roundtrip_server_frame_ndjson(&job_ev).await;
+            }
+            assert!(saw_event, "expected at least one event for req_id={req_id}");
+        }
+    }
+
+    // 3. Explicit extreme i128 payloads inside ServerFrame::Event (including negative & >u64::MAX).
+    for delta in [
+        i128::MIN,
+        i128::from(i64::MIN) - 1,
+        -22_000_000_000,
+        0,
+        22_000_000_000,
+        i128::from(u64::MAX) + 1,
+        i128::MAX,
+    ] {
+        let mut rec = reconcile_volume_space(100, 40, 60, 20, 10, 10, 0, 0, 5);
+        rec.sparse_clone_hardlink_delta_bytes = delta;
+        let vsb = VolumeSpaceBreakdown {
+            mount_point: paths.home.clone(),
+            filesystem: "apfs".to_string(),
+            total_bytes: 500,
+            used_bytes: 100,
+            available_bytes: 400,
+            scanned_bytes: 40,
+            purgeable_bytes: 10,
+            apfs_local_snapshots_bytes: 20,
+            apfs_snapshots: Vec::new(),
+            container_other_volumes_bytes: 10,
+            unreadable_or_hidden_bytes: 20,
+            cloud_placeholder_apparent_bytes: 5,
+            notes: Vec::new(),
+            btrfs_audit: None,
+            reconciliation: Some(rec),
+        };
+        let parsed_vsb = roundtrip_server_frame_ndjson(&ServerFrame::Event {
+            req_id: 900,
+            event: Box::new(CoreEvent::VolumeSpaceBreakdownReady(Box::new(vsb))),
+        })
+        .await;
+        match parsed_vsb {
+            ServerFrame::Event { event, .. } => match *event {
+                CoreEvent::VolumeSpaceBreakdownReady(b) => {
+                    assert_eq!(
+                        b.reconciliation
+                            .expect("reconciliation")
+                            .sparse_clone_hardlink_delta_bytes,
+                        delta
+                    );
+                }
+                other => panic!("unexpected event {other:?}"),
+            },
+            other => panic!("unexpected frame {other:?}"),
+        }
+
+        let diff = DiskSnapshotDiff {
+            before_total_bytes: 100,
+            after_total_bytes: 200,
+            net_delta_bytes: delta,
+            top_grew: vec![DiskPathDelta {
+                relative_path: "grew.bin".to_string(),
+                path: paths.home.join("grew.bin"),
+                before_bytes: 10,
+                after_bytes: 110,
+                delta_bytes: delta,
+                is_dir: false,
+            }],
+            top_shrunk: vec![DiskPathDelta {
+                relative_path: "shrunk.bin".to_string(),
+                path: paths.home.join("shrunk.bin"),
+                before_bytes: 200,
+                after_bytes: 50,
+                delta_bytes: -150,
+                is_dir: false,
+            }],
+            added_paths: Vec::new(),
+            removed_paths: Vec::new(),
+        };
+        let parsed_diff = roundtrip_server_frame_ndjson(&ServerFrame::Event {
+            req_id: 901,
+            event: Box::new(CoreEvent::DiskSnapshotDiffReady(Box::new(diff))),
+        })
+        .await;
+        match parsed_diff {
+            ServerFrame::Event { event, .. } => match *event {
+                CoreEvent::DiskSnapshotDiffReady(d) => {
+                    assert_eq!(d.net_delta_bytes, delta);
+                    assert_eq!(d.top_grew[0].delta_bytes, delta);
+                    assert_eq!(d.top_shrunk[0].delta_bytes, -150);
+                }
+                other => panic!("unexpected event {other:?}"),
+            },
+            other => panic!("unexpected frame {other:?}"),
+        }
+    }
+
+    // 4. Live DaemonServer + DaemonClient IPC execution of InspectVolumeSpaceBreakdown & DiffDiskSnapshots.
+    let ep = isolated_endpoint(&tmp, "i128_live_roundtrip");
+    let shutdown = CancellationToken::new();
+    let srv = start_bound_server(ep.clone(), real_backend, shutdown.clone()).await;
+    let client = connect_existing(&ep, ClientKind::Gui)
+        .await
+        .expect("connect to live daemon")
+        .expect("expected live daemon connection");
+
+    let (tx_vsb, mut rx_vsb) = mpsc::channel(8);
+    client
+        .execute(
+            CoreCommand::InspectVolumeSpaceBreakdown {
+                root: paths.home.clone(),
+                scanned_bytes: 1024,
+                cloud_apparent_bytes: 2048,
+            },
+            tx_vsb,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("InspectVolumeSpaceBreakdown over daemon IPC must succeed on generation=1");
+    let mut got_vsb = false;
+    while let Some(ev) = rx_vsb.recv().await {
+        if let CoreEvent::VolumeSpaceBreakdownReady(breakdown) = ev {
+            assert!(breakdown.reconciliation.is_some());
+            got_vsb = true;
+        }
+    }
+    assert!(got_vsb, "expected VolumeSpaceBreakdownReady over live IPC");
+
+    // Save two disk snapshots and diff them over live daemon IPC.
+    let mut snap_ids = Vec::new();
+    for idx in 0..2 {
+        std::fs::write(
+            paths.home.join(format!("snap_{idx}.bin")),
+            vec![0xABu8; 4096 * (idx + 1)],
+        )
+        .expect("write snapshot file");
+        let (tx_s, mut rx_s) = mpsc::channel(4);
+        client
+            .execute(
+                CoreCommand::SaveDiskSnapshot {
+                    root: paths.home.clone(),
+                    label: Some(format!("s{idx}")),
+                    max_depth: None,
+                },
+                tx_s,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("SaveDiskSnapshot over live IPC");
+        while let Some(ev) = rx_s.recv().await {
+            if let CoreEvent::DiskSnapshotSaved(summary) = ev {
+                snap_ids.push(summary.id);
+            }
+        }
+    }
+    assert_eq!(snap_ids.len(), 2);
+
+    let (tx_d, mut rx_d) = mpsc::channel(4);
+    client
+        .execute(
+            CoreCommand::DiffDiskSnapshots {
+                before_id: snap_ids[0].clone(),
+                after_id: Some(snap_ids[1].clone()),
+                root: Some(paths.home.clone()),
+                max_entries: 20,
+            },
+            tx_d,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("DiffDiskSnapshots over live IPC must succeed");
+    let mut got_diff = false;
+    while let Some(ev) = rx_d.recv().await {
+        if let CoreEvent::DiskSnapshotDiffReady(diff) = ev {
+            assert_ne!(diff.net_delta_bytes, 0);
+            got_diff = true;
+        }
+    }
+    assert!(got_diff, "expected DiskSnapshotDiffReady over live IPC");
+
+    let (tx_scan, mut rx_scan) = mpsc::channel(16);
+    client
+        .execute(
+            CoreCommand::SampleResources,
+            tx_scan,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("SampleResources over live IPC");
+    let mut got_res = false;
+    while let Some(ev) = rx_scan.recv().await {
+        if matches!(ev, CoreEvent::ResourceTick(_)) {
+            got_res = true;
+        }
+    }
+    assert!(got_res, "expected ResourceTick over live IPC");
+
+    // Also confirm ScanSummary round-trip explicitly.
+    let _ = roundtrip_server_frame_ndjson(&ServerFrame::Event {
+        req_id: 999,
+        event: Box::new(CoreEvent::ScanCompleted(ScanSummary {
+            profile: broomie_core::ScanProfile::Quick,
+            items: Vec::new(),
+            total_bytes: 0,
+            selected_bytes: 0,
+            duration_ms: 1,
+        })),
+    })
+    .await;
+
+    drop(client);
+    shutdown.cancel();
+    srv.await.expect("server join").expect("server exit");
 }

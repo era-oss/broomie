@@ -23,7 +23,10 @@ use super::cleaner::{
     CleanerSubView, CloudSortBy, DevCachesSubView, DevEcosystem, DevGroupBy, DevSortBy,
     DomainFilterMode, DomainSortBy, ExternalSortBy, GitHygieneSortBy, RiskFilter,
 };
-use super::disk::{AgeThresholdFilter, DiskSortBy, DiskSubView, DupesMode, SpaceLensViewMode};
+use super::disk::{
+    AgeThresholdFilter, DiskSortBy, DiskSubView, DupesMode, LargeFileCategory, LargeFileSortBy,
+    SpaceLensViewMode,
+};
 use super::logs::{GuiLogFilter, GuiLogSessionFilter};
 use super::modals::CommandPaletteAction;
 use super::monitor::ProcessSort;
@@ -54,6 +57,7 @@ pub enum GuiAction {
     SetCommandPaletteQuery(String),
     ExecutePaletteAction(CommandPaletteAction),
     ToggleJobsDrawer,
+    OpenJobsDrawer,
     CloseJobsDrawer,
     SetListPage {
         kind: GuiListKind,
@@ -111,6 +115,7 @@ pub enum GuiAction {
     SetCleanerCategoryFilter(CleanerCategoryFilter),
     SetCleanerRiskFilter(RiskFilter),
     ToggleCleanerAdminOnly,
+    ResetCleanerFilters,
     SetCleanerSortBy(CleanerSortBy),
     ToggleCleanerSortDir,
     ToggleCleanItem(String),
@@ -132,6 +137,7 @@ pub enum GuiAction {
     SetDevCachesSubView(DevCachesSubView),
     SetDevEcosystemFilter(DevEcosystem),
     SetDevGroupBy(DevGroupBy),
+    ResetDevCacheFilters,
     ToggleDevGroupCollapsed(String),
     SetAllDevGroupsExpanded(bool),
     ToggleSelectDevGroup(String),
@@ -194,8 +200,23 @@ pub enum GuiAction {
     SetDiskTreemapHover(Option<PathBuf>),
     SetLargeMinSizeMb(u64),
     SetLargeAgeFilter(AgeThresholdFilter),
+    SetLargeSearchQuery(String),
+    SetLargeCategoryFilter(Option<LargeFileCategory>),
+    SetLargeSortBy(LargeFileSortBy),
+    ToggleLargeSortDir,
+    ToggleLargeIncludeCloudPlaceholders,
+    ResetLargeFileFilters,
+    ToggleLargeHistogramCollapsed,
+    SelectLargeInspectPath(Option<PathBuf>),
+    ToggleSelectVisibleLargeFiles,
+    SelectOldLargeFiles {
+        min_age_days: u64,
+    },
+    ClearLargeFileSelection,
     ToggleLargeFile(PathBuf),
     RequestCleanLargeFiles,
+    RequestCleanSingleLargeFile(PathBuf),
+    PreviewLargeFile(PathBuf),
     SetDupesMode(DupesMode),
     ScanExactDuplicates,
     ScanHygiene,
@@ -205,6 +226,7 @@ pub enum GuiAction {
     RequestCleanHygiene,
     SetMediaMaxDistance(u32),
     ToggleMediaIncludeVideo,
+    ResetMediaDuplicateFilters,
     ScanMediaDuplicates,
     ToggleMediaDuplicate(PathBuf),
     RequestCleanMediaDuplicates,
@@ -381,6 +403,7 @@ pub enum GuiAction {
     SetOptCategoryFilter(Option<OptimizationCategory>),
     SetOptSeverityFilter(Option<OptimizationSeverity>),
     ToggleOptActionableOnly,
+    ResetOptimizeFilters,
     SelectOptimization(String),
     DryRunOptimization(String),
     RequestApplyOptimization(String),
@@ -452,10 +475,13 @@ pub enum GuiAction {
     RefreshPermissions,
     GrantPermission(PermissionId),
     GrantAllPermissions,
+    StabilizeMacosSigning,
     CheckForUpdates,
     /// One-click self-update: check GitHub Releases, then open the confirm dialog if newer.
     CheckAndUpdate,
     ApplyVerifiedUpdate,
+    /// Direct "Update Now" from the "New Version Available" modal (skips second confirmation when idle).
+    ApplyVerifiedUpdateFromPopup,
     ForceApplyUpdate,
     ConfirmForceUpdate,
     /// Relaunch into the freshly installed version (runs pending installer on Windows).
@@ -482,9 +508,12 @@ pub enum GuiAction {
     ClearLogs,
     ReloadFileLogs,
     CopyBugReport,
+    CopyAllBugReports,
+    SaveDiagnosticReport,
 
     // Data Recovery & Disk Imaging
     SetRecoverySubTab(RecoverySubTab),
+    OpenRecoveryPowerDeepScan,
     SetRecoveryViewMode(RecoveryViewMode),
     ToggleRecoveryDryRun,
     SetRecoveryConflictPolicy(ConflictPolicy),
@@ -625,6 +654,8 @@ pub enum GuiAction {
     InspectRecoveryItem(RecoveryInspectorTarget),
     ToggleDevSettingsPopover,
     CloseDevSettingsPopover,
+    ToggleFilterMenu(String),
+    CloseFilterMenu,
     SetDashboardChartHover(Option<usize>),
     SetLargeFilesSizeBucket(Option<usize>),
     SetMonitorChartHover {

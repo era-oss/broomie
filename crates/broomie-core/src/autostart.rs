@@ -635,6 +635,17 @@ fn unescape_xml(input: &str) -> String {
     out
 }
 
+fn is_exe_inside_macos_app_bundle(exe: &Path) -> bool {
+    let comps: Vec<String> = exe
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    comps.windows(2).any(|w| {
+        let parent_lower = w[0].to_ascii_lowercase();
+        parent_lower.ends_with(".app") && parent_lower != ".app" && w[1] == "Contents"
+    })
+}
+
 /// Builds a macOS `LaunchAgents` XML `.plist` for `com.broomie.autostart`.
 pub fn build_macos_launch_agent_plist(
     exe: &Path,
@@ -655,6 +666,14 @@ pub fn build_macos_launch_agent_plist(
         AutoStartMode::Gui => ("<false/>", "Interactive"),
         AutoStartMode::Daemon | AutoStartMode::Sentinel => ("<true/>", "Background"),
     };
+    let associated_bundle_entry = if is_exe_inside_macos_app_bundle(exe) {
+        format!(
+            "    <key>AssociatedBundleIdentifiers</key>\n    <string>{}</string>\n",
+            escape_xml(crate::update_install::BROOMIE_BUNDLE_ID)
+        )
+    } else {
+        String::new()
+    };
 
     Ok(format!(
         concat!(
@@ -664,6 +683,7 @@ pub fn build_macos_launch_agent_plist(
             "<dict>\n",
             "    <key>Label</key>\n",
             "    <string>{label}</string>\n",
+            "{associated_bundle_entry}",
             "    <key>ProgramArguments</key>\n",
             "    <array>\n",
             "{program_args}",
@@ -678,6 +698,7 @@ pub fn build_macos_launch_agent_plist(
             "</plist>\n",
         ),
         label = MACOS_PLIST_LABEL,
+        associated_bundle_entry = associated_bundle_entry,
         program_args = program_args,
         keep_alive = keep_alive,
         process_type = process_type,
@@ -1478,6 +1499,9 @@ mod tests {
         )
         .expect("gui plist");
         assert!(gui_plist.contains("<string>com.broomie.autostart</string>"));
+        assert!(gui_plist.contains(
+            "<key>AssociatedBundleIdentifiers</key>\n    <string>dev.broomie.app</string>"
+        ));
         assert!(gui_plist.contains("<key>KeepAlive</key>\n    <false/>"));
         assert!(gui_plist.contains("<key>ProcessType</key>\n    <string>Interactive</string>"));
         assert!(gui_plist.contains("&amp;"));
@@ -1493,6 +1517,7 @@ mod tests {
             AutoStartMode::Sentinel,
         )
         .expect("sentinel plist");
+        assert!(!sentinel_plist.contains("AssociatedBundleIdentifiers"));
         assert!(sentinel_plist.contains("<key>KeepAlive</key>\n    <true/>"));
         assert!(sentinel_plist.contains("<key>ProcessType</key>\n    <string>Background</string>"));
         let (sent_en, sent_mode, sent_cmd) = parse_macos_launch_agent_plist(&sentinel_plist);

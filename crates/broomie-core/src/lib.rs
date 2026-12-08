@@ -11,6 +11,7 @@ pub mod events;
 pub mod explainer;
 pub mod hidden_insights;
 pub mod hygiene;
+pub mod macos_signing;
 pub mod media_cache;
 pub mod optimizer;
 pub mod plan;
@@ -53,7 +54,7 @@ pub use config::{
     BroomieConfig, CustomDiskActionHook, DEFAULT_DEV_CACHE_SWEEP_INTERVAL_HOURS,
     DEFAULT_DEV_CACHE_SWEEP_STALE_DAYS, DEV_CACHE_SWEEP_PROFILE_NAME, DeletionMode,
     ElevationPreference, HYGIENE_CADENCE_HOURS, HygieneProfile, IconSet, Language,
-    MediaSelectionLearningConfig, ScanProfile, ThemeKind, default_dev_cache_sweep_profile,
+    MediaSelectionLearningConfig, ScanProfile, ThemeKind, UiMode, default_dev_cache_sweep_profile,
     default_hygiene_profiles,
 };
 pub use daemon::{
@@ -61,17 +62,27 @@ pub use daemon::{
     BackgroundJobState, CORE_BUILD_FINGERPRINT, ClientFrame, ClientKind, DAEMON_PROTOCOL_VERSION,
     DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, DaemonClientConfig, DaemonCoreBackend, DaemonEndpoint,
     DaemonLock, DaemonServer, DaemonServerConfig, DaemonStatusInfo, DaemonUpdatePrepOutcome,
-    MAX_DAEMON_FRAME_BYTES, RecoveryTimings, ServerFrame, build_id, connect_existing,
-    connect_or_fallback, connect_or_spawn, daemon_protocol_schema, ensure_daemon_pid_stopped,
-    ensure_secure_socket_dir, force_stop_running_daemon, init_startup_exe,
+    MAX_DAEMON_FRAME_BYTES, RecoveryTimings, SafeNdjsonEnvelope, ServerFrame, build_id,
+    check_daemon_busy_for_self_update, connect_existing, connect_or_fallback, connect_or_spawn,
+    daemon_protocol_schema, ensure_daemon_pid_stopped, ensure_secure_socket_dir,
+    extract_safe_ndjson_envelope, force_stop_running_daemon, init_startup_exe,
     is_idempotent_retryable_command, prepare_daemon_for_self_update, resolve_daemon_endpoint,
     resolve_daemon_spawn_exe, resolve_daemon_spawn_exe_with, spawn_detached_daemon, startup_exe,
 };
 pub use diagnostics::{
-    DEFAULT_DIAGNOSTIC_CAPACITY, DiagnosticCounts, DiagnosticEntry, DiagnosticLevel,
-    DiagnosticLogStore, DiagnosticOrigin, TracingDiagnosticLayer, clear_persisted_logs,
-    diagnostics_state_path, format_bug_report, global_diagnostics, load_logs_cleared_after,
-    read_recent_log_file, read_recent_log_file_after, record_diagnostic, save_logs_cleared_after,
+    BreadcrumbKind, BreadcrumbStore, CLEAN_FAILED_ERROR_CODE, DEFAULT_BREADCRUMB_CAPACITY,
+    DEFAULT_DIAGNOSTIC_CAPACITY, DEFAULT_LOG_ROTATE_BYTES, DiagnosticBreadcrumb,
+    DiagnosticCategory, DiagnosticCounts, DiagnosticEntry, DiagnosticEnvironment, DiagnosticLevel,
+    DiagnosticLogStore, DiagnosticOrigin, ELEVATED_TRASH_UNSUPPORTED_ERROR_CODE,
+    MAX_SAVED_DIAGNOSTIC_REPORTS, SuppressBenignUpstreamLayer, TracingDiagnosticLayer,
+    classify_clean_outcome_error, clear_persisted_logs, current_build_target, current_git_sha,
+    current_session_id, diagnostic_reports_dir, diagnostics_state_path, format_bug_report,
+    format_bug_report_with_env, format_bundle_report, global_breadcrumbs, global_diagnostics,
+    infer_diagnostic_category, init_process_session, is_benign_upstream_diagnostic,
+    is_resolved_historical_schema_warning, load_logs_cleared_after, read_recent_log_file,
+    read_recent_log_file_after, record_breadcrumb, record_diagnostic, redact_diagnostic_text,
+    rotate_log_file_if_oversized, save_diagnostic_report_to_dir, save_logs_cleared_after,
+    scrub_secret_value,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use engine::MockCoreBackend;
@@ -81,7 +92,7 @@ pub use events::{
     AgentFlightSessionSummary, BackendMode, BackendRuntimeInfo, CleanItemOutcome, CleanSummary,
     CoreBackend, CoreCommand, CoreEvent, DaemonControl, DatasetPackKind, DatasetStatusEntry,
     DevInfraInventory, FlightRewindReport, HelperServiceStatus, RecoverySessionSummary,
-    ScanSummary, VirusTotalHashVerdict, WslVhdxCompactReport,
+    ScanSummary, VirusTotalHashVerdict, WslVhdxCompactReport, scan_dedup_key,
 };
 pub use explainer::{ExplainerKind, PlainEnglishExplanation, explain_entity};
 pub use hidden_insights::{
@@ -98,6 +109,16 @@ pub use hygiene::{
     render_launchd_hygiene_plist, render_schtasks_hygiene_args, render_systemd_hygiene_service,
     render_systemd_hygiene_timer, select_hygiene_items, uninstall_hygiene_timer,
     uninstall_hygiene_timer_with_runner, validate_hygiene_profile_name,
+};
+pub use macos_signing::{
+    BROOMIE_CLI_IDENTIFIER, BROOMIE_DISABLE_LOCAL_SIGNING_ENV, BROOMIE_HELPER_IDENTIFIER,
+    BROOMIE_LOCAL_SIGNING_CN, LocalSigningIdentity, MacosSignatureInfo, MacosSigningKind,
+    StabilizeSigningReport, UpdateSigningOutcome, UpdateSigningPlan,
+    build_local_designated_requirement, ensure_local_signing_identity, find_local_signing_identity,
+    find_local_signing_identity_matching, inspect_bundle_signature, inspect_current_app_signature,
+    parse_security_find_identity_matching, plan_update_signing_action, reset_macos_tcc_for_bundle,
+    stabilize_installed_app_bundle, stabilize_installed_target,
+    trust_local_signing_certificate_for_codesign,
 };
 pub use media_cache::StorageMediaHashCache;
 pub use optimizer::{
@@ -134,9 +155,9 @@ pub use remote_upgrade::{
     plan_remote_upgrade, plan_remote_upgrade_with_runner, validate_remote_hook,
 };
 pub use safety::{
-    BasketItemRiskReport, SafetyGuard, clean_item_from_basket_item, clean_item_from_duplicate_path,
-    clean_item_from_hygiene_path, clean_item_from_large_file, clean_item_from_remnant,
-    write_clean_report_ledger,
+    BasketItemRiskReport, CleanBatchModeBreakdown, SafetyGuard, classify_clean_batch_modes,
+    clean_item_from_basket_item, clean_item_from_duplicate_path, clean_item_from_hygiene_path,
+    clean_item_from_large_file, clean_item_from_remnant, write_clean_report_ledger,
 };
 pub use script_emit::{
     ScriptAction, ScriptFormat, clean_items_to_script_actions, emit_script, escape_posix_arg,
@@ -158,12 +179,13 @@ pub use touchid::{
     parse_pam_tid_enabled, render_sudo_local_with_tid,
 };
 pub use update::{
-    BROOMIE_NO_UPDATE_CHECK_ENV, DEFAULT_UPDATE_REPO, InstallPackaging, ReleaseAsset, Sha256Hasher,
-    UPDATE_CHECK_INTERVAL_SECS, UpdateApplyResult, UpdateCheckInfo, UpdateCheckResult,
-    UpdatePackage, apply_github_release_update, apply_github_release_update_for_package,
-    atomic_swap_binary_with_rollback, atomic_swap_file_from_path, check_github_release,
-    check_github_release_cached, check_github_release_for_package, detect_install_packaging,
-    detect_install_packaging_with, extract_binary_from_archive_bytes, host_dist_target_triple,
+    BROOMIE_NO_UPDATE_CHECK_ENV, ConditionalReleaseFetch, DEFAULT_UPDATE_REPO, InstallPackaging,
+    ReleaseAsset, Sha256Hasher, UPDATE_CHECK_INTERVAL_SECS, UpdateApplyResult, UpdateCheckInfo,
+    UpdateCheckResult, UpdatePackage, apply_github_release_update,
+    apply_github_release_update_for_package, atomic_swap_binary_with_rollback,
+    atomic_swap_file_from_path, check_github_release, check_github_release_cached,
+    check_github_release_for_package, detect_install_packaging, detect_install_packaging_with,
+    extract_binary_from_archive_bytes, host_dist_target_triple, interpret_github_http_response,
     is_newer_version, load_cached_update_check, parse_github_release_json,
     parse_github_release_json_for_package, parse_semver_triple, parse_sha256_checksum,
     save_cached_update_check, sha256_hex, sha256_hex_matches, strip_v_prefix,
@@ -171,9 +193,10 @@ pub use update::{
 };
 pub use update_install::{
     SelfUpdateRequest, UpdateInstallPlan, UpdateInstallTarget, UpdateMethod, UpdateProgress,
-    UpdateStage, detect_update_install_target, detect_update_install_target_with,
-    detect_update_install_target_with_probe, plan_update_install, run_self_update,
-    spawn_relaunch_after_exit,
+    UpdateStage, cleanup_stale_update_artifacts, detect_scoop_install,
+    detect_update_install_target, detect_update_install_target_with,
+    detect_update_install_target_with_full_probe, detect_update_install_target_with_probe,
+    plan_update_install, run_self_update, run_self_update_with_pre_swap, spawn_relaunch_after_exit,
 };
 pub use upgrade::{
     PreUpgradeSnapshotOutcome, UniversalUpgradeApplyResult, UpgradeItemExecOutcome,

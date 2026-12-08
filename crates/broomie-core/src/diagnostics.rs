@@ -1,7 +1,8 @@
 //! Shared in-memory diagnostic/error ring buffer, `tracing` subscriber bridge,
-//! persisted log tail reader, and Markdown bug-report formatter.
+//! persisted log rotation & tail parser, secret redactor, breadcrumb ring buffer,
+//! and Markdown bug-report formatter.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -13,13 +14,94 @@ use broomie_platform::{LinuxDistro, OsKind, PlatformProfile, StandardPaths};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tracing::field::{Field, Visit};
+use tracing_subscriber::registry::LookupSpan;
 
 /// Default capacity of the global diagnostic ring buffer.
 pub const DEFAULT_DIAGNOSTIC_CAPACITY: usize = 500;
+/// Default capacity of the global breadcrumb ring buffer.
+pub const DEFAULT_BREADCRUMB_CAPACITY: usize = 15;
+/// Default startup size threshold (5 MiB) before `broomie.log` rotates to `broomie.log.1`.
+pub const DEFAULT_LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
+/// Maximum number of saved diagnostic report files retained in `<log_dir>/reports`.
+pub const MAX_SAVED_DIAGNOSTIC_REPORTS: usize = 30;
 const MAX_MESSAGE_CHARS: usize = 512;
 const MAX_DETAIL_CHARS: usize = 4096;
+const MAX_BREADCRUMB_SUMMARY_CHARS: usize = 160;
+const MAX_SPAN_TRACE_FRAMES: usize = 6;
+const MAX_SPAN_SUMMARY_CHARS: usize = 128;
+const BURST_DEDUP_WINDOW_SECS: i64 = 60;
+const BURST_DEDUP_SCAN_DEPTH: usize = 32;
+const MAX_LATEST_SAMPLE_CHARS: usize = 160;
 const MAX_LOG_TAIL_BYTES: u64 = 256 * 1024;
 const DIAGNOSTICS_STATE_FILENAME: &str = "diagnostics_state.json";
+const WINIT_MACOS_WINDOW_DELEGATE_TARGET: &str = "winit::platform_impl::macos::window_delegate";
+const WINIT_INVALID_DISPLAY_ID_MSG: &str = "got screen with invalid display ID";
+
+/// Returns `true` for known benign upstream third-party warnings (never `ERROR`, never
+/// `broomie*` sources) that should be suppressed from live diagnostics, persisted `broomie.log`,
+/// and UI logs.
+#[must_use]
+pub fn is_benign_upstream_diagnostic(level: DiagnosticLevel, source: &str, message: &str) -> bool {
+    level == DiagnosticLevel::Warn
+        && source == WINIT_MACOS_WINDOW_DELEGATE_TARGET
+        && message.contains(WINIT_INVALID_DISPLAY_ID_MSG)
+}
+
+/// Parses `(found_db_schema, logged_supported_schema)` from a persisted
+/// `database schema version <F> is newer than supported version <S>` warning.
+fn parse_newer_schema_warning_versions(text: &str) -> Option<(i64, i64)> {
+    let after_found = text.split_once("database schema version ")?.1;
+    let (found_str, after_mid) = after_found.split_once(" is newer than supported version ")?;
+    let found: i64 = found_str.trim().parse().ok()?;
+    let trimmed_after = after_mid.trim_start();
+    let sign_len = usize::from(trimmed_after.starts_with('-'));
+    let digit_len = trimmed_after[sign_len..]
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .count();
+    if digit_len == 0 {
+        return None;
+    }
+    let supported: i64 = trimmed_after[..sign_len + digit_len].parse().ok()?;
+    Some((found, supported))
+}
+
+/// Returns `true` when `entry` is a persisted historical schema-version mismatch warning emitted by
+/// an older Broomie build whose schema ceiling is strictly below `current_schema_version`, AND
+/// the reported DB schema version is now supported by this build.
+///
+/// Never suppresses `Live` warnings or unresolved future-schema mismatches (`found > current`).
+#[must_use]
+pub fn is_resolved_historical_schema_warning(
+    entry: &DiagnosticEntry,
+    current_schema_version: i64,
+) -> bool {
+    if entry.origin != DiagnosticOrigin::PersistedFile
+        || entry.level != DiagnosticLevel::Warn
+        || !entry.source.starts_with("broomie")
+    {
+        return false;
+    }
+    let versions = parse_newer_schema_warning_versions(&entry.message).or_else(|| {
+        entry
+            .detail
+            .as_deref()
+            .and_then(parse_newer_schema_warning_versions)
+    });
+    matches!(
+        versions,
+        Some((found, logged_supported))
+            if found >= 0
+                && logged_supported >= 0
+                && found <= current_schema_version
+                && logged_supported < current_schema_version
+    )
+}
+
+fn should_skip_persisted_entry(entry: &DiagnosticEntry) -> bool {
+    is_benign_upstream_diagnostic(entry.level, &entry.source, &entry.message)
+        || is_resolved_historical_schema_warning(entry, broomie_storage::LATEST_SCHEMA_VERSION)
+}
 
 /// Origin indicating whether a [`DiagnosticEntry`] was captured live in the current session
 /// or loaded from the persisted `broomie.log` file.
@@ -56,6 +138,174 @@ impl fmt::Display for DiagnosticLevel {
     }
 }
 
+/// High-level subsystem category for filtering, icon/pill color, and bug triage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticCategory {
+    #[default]
+    General,
+    Ipc,
+    FsWalk,
+    TccPermission,
+    CloudPlaceholder,
+    Update,
+    Database,
+    Cleaner,
+    Recovery,
+    Daemon,
+    Elevation,
+    Security,
+}
+
+impl DiagnosticCategory {
+    /// Returns a stable `snake_case` identifier matching serialization and i18n keys.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Ipc => "ipc",
+            Self::FsWalk => "fs_walk",
+            Self::TccPermission => "tcc_permission",
+            Self::CloudPlaceholder => "cloud_placeholder",
+            Self::Update => "update",
+            Self::Database => "database",
+            Self::Cleaner => "cleaner",
+            Self::Recovery => "recovery",
+            Self::Daemon => "daemon",
+            Self::Elevation => "elevation",
+            Self::Security => "security",
+        }
+    }
+}
+
+impl fmt::Display for DiagnosticCategory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(nb.len())
+        .any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+/// Stable error code for elevated destructive commands refused in Trash deletion mode.
+pub const ELEVATED_TRASH_UNSUPPORTED_ERROR_CODE: &str = "ELEVATED_TRASH_UNSUPPORTED";
+/// Stable generic error code for cleaner execution failures.
+pub const CLEAN_FAILED_ERROR_CODE: &str = "CLEAN_FAILED";
+
+/// Classifies a failed clean item error string into `(DiagnosticCategory, error_code)`.
+#[must_use]
+pub fn classify_clean_outcome_error(error_msg: &str) -> (DiagnosticCategory, &'static str) {
+    if error_msg.contains("Refused elevated destructive command in Trash mode")
+        || error_msg.contains(ELEVATED_TRASH_UNSUPPORTED_ERROR_CODE)
+    {
+        (
+            DiagnosticCategory::Elevation,
+            ELEVATED_TRASH_UNSUPPORTED_ERROR_CODE,
+        )
+    } else {
+        (DiagnosticCategory::Cleaner, CLEAN_FAILED_ERROR_CODE)
+    }
+}
+
+/// Infers a [`DiagnosticCategory`] deterministically from event source, message, detail, and OS errno.
+#[must_use]
+pub fn infer_diagnostic_category(
+    source: &str,
+    message: &str,
+    detail: Option<&str>,
+    os_errno: Option<i32>,
+) -> DiagnosticCategory {
+    let text_has =
+        |needle: &str| message.contains(needle) || detail.is_some_and(|d| d.contains(needle));
+    let text_has_ci = |needle: &str| {
+        contains_ascii_ignore_case(message, needle)
+            || detail.is_some_and(|d| contains_ascii_ignore_case(d, needle))
+    };
+
+    if text_has("Cloud-only")
+        || text_has("SF_DATALESS")
+        || text_has_ci("dataless")
+        || source.contains("::cloud")
+    {
+        return DiagnosticCategory::CloudPlaceholder;
+    }
+    if source.contains("daemon::client")
+        || source.contains("daemon::protocol")
+        || text_has("NDJSON")
+        || detail.is_some_and(|d| d.contains("IPC_"))
+    {
+        return DiagnosticCategory::Ipc;
+    }
+    if source.contains("daemon") {
+        return DiagnosticCategory::Daemon;
+    }
+    if os_errno == Some(1)
+        || text_has("TCC")
+        || text_has("Full Disk Access")
+        || text_has("Operation not permitted")
+    {
+        return DiagnosticCategory::TccPermission;
+    }
+    if source.contains("fs_util")
+        || text_has("jwalk")
+        || detail.is_some_and(|d| d.contains("FS_WALK_"))
+    {
+        return DiagnosticCategory::FsWalk;
+    }
+    if source.contains("update") || source.contains("macos_signing") {
+        return DiagnosticCategory::Update;
+    }
+    if source.contains("storage")
+        || text_has("schema version")
+        || text_has("SQLite")
+        || detail.is_some_and(|d| d.contains("DB_SCHEMA"))
+    {
+        return DiagnosticCategory::Database;
+    }
+    if source.contains("recovery") {
+        return DiagnosticCategory::Recovery;
+    }
+    if source.contains("elevation")
+        || source.contains("touchid")
+        || source.contains("helper")
+        || text_has("Refused elevated destructive command")
+        || text_has(ELEVATED_TRASH_UNSUPPORTED_ERROR_CODE)
+    {
+        return DiagnosticCategory::Elevation;
+    }
+    if source.contains("security")
+        || source.contains("firewall")
+        || source.contains("mcp")
+        || source.contains("secret")
+    {
+        return DiagnosticCategory::Security;
+    }
+    if source.contains("clean") || source.contains("safety") {
+        return DiagnosticCategory::Cleaner;
+    }
+    DiagnosticCategory::General
+}
+
+fn is_default_category(category: &DiagnosticCategory) -> bool {
+    *category == DiagnosticCategory::General
+}
+
+fn default_occurrence_count() -> u32 {
+    1
+}
+
+fn is_one(v: &u32) -> bool {
+    *v <= 1
+}
+
 /// A single diagnostic or error record captured from `tracing` or Broomie subsystems.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticEntry {
@@ -67,14 +317,339 @@ pub struct DiagnosticEntry {
     pub detail: Option<String>,
     #[serde(default)]
     pub origin: DiagnosticOrigin,
+    /// Subsystem category (auto-inferred from target/message/errno if not explicitly set).
+    #[serde(default, skip_serializing_if = "is_default_category")]
+    pub category: DiagnosticCategory,
+    /// Stable short error code (e.g. `"IPC_DECODE"`, `"FS_WALK_IO"`, `"DB_SCHEMA_NEWER"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    /// Raw OS error code from `std::io::Error::raw_os_error()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_errno: Option<i32>,
+    /// Rust source callsite (`"crates/broomie-core/src/daemon/client.rs:781"`), normalized relative to workspace root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callsite: Option<String>,
+    /// Rust module path (`meta.module_path()`), when distinct from `source`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_path: Option<String>,
+    /// Name of the OS/Tokio/Rayon thread that emitted the event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_name: Option<String>,
+    /// Active `tracing` span chain outermost -> innermost (capped at 6 spans).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub span_trace: Vec<String>,
+    /// Process launch session ID (e.g. `"gui-12345-a1b2c3"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Broomie version that emitted this entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
+    /// Storage schema version of the process that emitted this entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<i64>,
+    /// Number of collapsed identical occurrences within the burst deduplication window (`>= 1`).
+    #[serde(default = "default_occurrence_count", skip_serializing_if = "is_one")]
+    pub occurrence_count: u32,
+    /// Timestamp of the first occurrence in a collapsed burst (`None` when `occurrence_count == 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_seen_at: Option<DateTime<Utc>>,
+    /// Timestamp of the most recent occurrence in a collapsed burst (`None` when `occurrence_count == 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<DateTime<Utc>>,
+}
+
+impl Default for DiagnosticEntry {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            timestamp: DateTime::<Utc>::UNIX_EPOCH,
+            level: DiagnosticLevel::Info,
+            source: String::new(),
+            message: String::new(),
+            detail: None,
+            origin: DiagnosticOrigin::Live,
+            category: DiagnosticCategory::General,
+            error_code: None,
+            os_errno: None,
+            callsite: None,
+            module_path: None,
+            thread_name: None,
+            span_trace: Vec::new(),
+            session_id: None,
+            app_version: None,
+            schema_version: None,
+            occurrence_count: 1,
+            first_seen_at: None,
+            last_seen_at: None,
+        }
+    }
 }
 
 impl DiagnosticEntry {
+    /// Constructs a [`DiagnosticEntry`] from its 7 core fields with defaults for all
+    /// structured traceability metadata and auto-inferred [`Self::category`].
+    #[must_use]
+    pub fn new(
+        id: u64,
+        timestamp: DateTime<Utc>,
+        level: DiagnosticLevel,
+        source: impl Into<String>,
+        message: impl Into<String>,
+        detail: Option<String>,
+        origin: DiagnosticOrigin,
+    ) -> Self {
+        let source = source.into();
+        let message = message.into();
+        let category = infer_diagnostic_category(&source, &message, detail.as_deref(), None);
+        Self {
+            id,
+            timestamp,
+            level,
+            source,
+            message,
+            detail,
+            origin,
+            category,
+            ..Self::default()
+        }
+    }
+
     /// Returns `true` when this entry was loaded from the persisted `broomie.log` file
     /// rather than captured live in the current session.
     pub fn is_persisted_history(&self) -> bool {
         self.origin == DiagnosticOrigin::PersistedFile
     }
+}
+
+static PROCESS_SESSION_ID: OnceLock<String> = OnceLock::new();
+
+fn generate_process_session_id(frontend: &str) -> String {
+    let sanitized: String = frontend
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let tag = if sanitized.is_empty() {
+        "core"
+    } else {
+        sanitized.as_str()
+    };
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mixed = ((nanos as u64).wrapping_add((nanos >> 64) as u64)
+        ^ u64::from(pid).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+    .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let hex6 = (mixed ^ (mixed >> 27)) & 0x00ff_ffff;
+    format!("{tag}-{pid}-{hex6:06x}")
+}
+
+/// Initializes the process-wide launch session ID for `frontend` (e.g. `"gui"`, `"tui"`, `"cli"`, `"daemon"`).
+///
+/// Subsequent calls return the already-initialized session ID without mutating it.
+pub fn init_process_session(frontend: &str) -> &'static str {
+    PROCESS_SESSION_ID
+        .get_or_init(|| generate_process_session_id(frontend))
+        .as_str()
+}
+
+/// Returns the process-wide launch session ID, lazily defaulting to `core-<pid>-<6hex>` if
+/// [`init_process_session`] was not called first.
+#[must_use]
+pub fn current_session_id() -> &'static str {
+    PROCESS_SESSION_ID
+        .get_or_init(|| generate_process_session_id("core"))
+        .as_str()
+}
+
+/// Returns the compile-time build profile and target triple (e.g. `"release / x86_64-unknown-linux-gnu"`).
+#[must_use]
+pub fn current_build_target() -> String {
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let target = option_env!("BROOMIE_BUILD_TARGET")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(std::env::consts::ARCH);
+    format!("{profile} / {target}")
+}
+
+/// Returns the optional short Git commit SHA embedded at build time via `BROOMIE_GIT_SHA`.
+#[must_use]
+pub fn current_git_sha() -> Option<String> {
+    option_env!("BROOMIE_GIT_SHA")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Rotates `path` to `<path>.1` (overwriting any previous `.1`) when `path` is a regular file
+/// whose byte size exceeds `max_bytes`.
+///
+/// Returns `Ok(true)` if rotation was performed, `Ok(false)` if missing, non-regular (e.g.
+/// symlink), or at/below `max_bytes`.
+pub fn rotate_log_file_if_oversized(path: &Path, max_bytes: u64) -> std::io::Result<bool> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() <= max_bytes {
+        return Ok(false);
+    }
+
+    let mut backup_os = path.as_os_str().to_os_string();
+    backup_os.push(".1");
+    let backup = PathBuf::from(backup_os);
+    if let Ok(backup_meta) = std::fs::symlink_metadata(&backup)
+        && backup_meta.file_type().is_symlink()
+    {
+        std::fs::remove_file(&backup)?;
+    }
+
+    std::fs::rename(path, &backup)?;
+    Ok(true)
+}
+
+/// Classification for lightweight in-memory [`DiagnosticBreadcrumb`] records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BreadcrumbKind {
+    Lifecycle,
+    Nav,
+    Action,
+    Cmd,
+    Event,
+}
+
+impl BreadcrumbKind {
+    /// Returns a concise stable label for report formatting.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lifecycle => "lifecycle",
+            Self::Nav => "nav",
+            Self::Action => "action",
+            Self::Cmd => "cmd",
+            Self::Event => "event",
+        }
+    }
+}
+
+/// A single lightweight high-level breadcrumb entry leading up to a diagnostic event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticBreadcrumb {
+    pub timestamp: DateTime<Utc>,
+    pub kind: BreadcrumbKind,
+    pub summary: String,
+}
+
+/// Thread-safe bounded ring buffer storing recent [`DiagnosticBreadcrumb`] events (newest last).
+pub struct BreadcrumbStore {
+    entries: Mutex<VecDeque<DiagnosticBreadcrumb>>,
+    capacity: usize,
+}
+
+impl Default for BreadcrumbStore {
+    fn default() -> Self {
+        Self::new(DEFAULT_BREADCRUMB_CAPACITY)
+    }
+}
+
+impl BreadcrumbStore {
+    /// Creates a bounded [`BreadcrumbStore`] with capacity clamped to at least `1`.
+    pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            entries: Mutex::new(VecDeque::with_capacity(
+                capacity.min(DEFAULT_BREADCRUMB_CAPACITY),
+            )),
+            capacity,
+        }
+    }
+
+    /// Records a scrubbed single-line breadcrumb into the ring buffer.
+    pub fn record(&self, kind: BreadcrumbKind, summary: impl Into<String>) -> DiagnosticBreadcrumb {
+        let raw = summary.into();
+        let single_line = raw.replace(['\r', '\n', '\t'], " ");
+        let scrubbed = scrub_secret_value(single_line.trim());
+        let summary = truncate_chars(scrubbed.trim(), MAX_BREADCRUMB_SUMMARY_CHARS);
+        let crumb = DiagnosticBreadcrumb {
+            timestamp: Utc::now(),
+            kind,
+            summary,
+        };
+
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.len() >= self.capacity {
+            guard.pop_front();
+        }
+        guard.push_back(crumb.clone());
+        crumb
+    }
+
+    /// Returns retained breadcrumbs ordered oldest-first (newest last).
+    pub fn snapshot(&self) -> Vec<DiagnosticBreadcrumb> {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().cloned().collect()
+    }
+
+    /// Clears all retained breadcrumbs.
+    pub fn clear(&self) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+    }
+}
+
+static GLOBAL_BREADCRUMBS: OnceLock<BreadcrumbStore> = OnceLock::new();
+
+/// Returns the process-wide [`BreadcrumbStore`] singleton (capacity 15).
+pub fn global_breadcrumbs() -> &'static BreadcrumbStore {
+    GLOBAL_BREADCRUMBS.get_or_init(BreadcrumbStore::default)
+}
+
+/// Records a scrubbed breadcrumb into [`global_breadcrumbs`].
+pub fn record_breadcrumb(kind: BreadcrumbKind, summary: impl Into<String>) -> DiagnosticBreadcrumb {
+    global_breadcrumbs().record(kind, summary)
+}
+
+/// Snapshot of live runtime context attached to Markdown bug reports and diagnostic bundles.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiagnosticEnvironment {
+    /// Frontend emitting the report (`"GUI"`, `"TUI"`, `"CLI"`, `"Daemon"`).
+    pub ui_frontend: String,
+    /// Shared core build fingerprint (`broomie_core::daemon::build_id()`).
+    pub build_id: String,
+    /// Optional short Git SHA if compiled with `BROOMIE_GIT_SHA` (otherwise omitted).
+    pub git_sha: Option<String>,
+    /// Build profile & Rust target triple (e.g. `"release / aarch64-apple-darwin"`).
+    pub build_target: String,
+    /// Current process session ID (`current_session_id()`).
+    pub session_id: String,
+    /// Local storage schema version (`broomie_storage::LATEST_SCHEMA_VERSION`).
+    pub schema_version: i64,
+    /// Active backend runtime mode (e.g. `"Daemon (pid=48215, gen=1)"` or `"Standalone"`).
+    pub runtime_mode: String,
+    /// Detected install target/method (e.g. `"MacAppBundle"`, `"HomebrewCask"`, `"StandaloneBinary"`).
+    pub install_source: String,
+    /// macOS code-signing mode, `None` on non-macOS.
+    pub macos_signing_mode: Option<String>,
+    /// macOS Full Disk Access status cached from existing Permissions snapshot, `None` on non-macOS.
+    pub tcc_fda_status: Option<String>,
+    /// Progressive disclosure mode (`"Standard"` or `"Power"`).
+    pub ui_mode: String,
+    /// Current active view path (e.g. `"Storage -> Large & Old Files"`).
+    pub active_view: String,
+    /// Active UI locale (`"en"` or `"vi"`).
+    pub locale: String,
+    /// Recent high-level user/command/event breadcrumbs (newest last, capped at 15).
+    pub breadcrumbs: Vec<DiagnosticBreadcrumb>,
 }
 
 /// Summary counts of entries currently retained in a [`DiagnosticLogStore`].
@@ -111,7 +686,8 @@ impl DiagnosticLogStore {
         }
     }
 
-    /// Records a diagnostic entry, evicting the oldest entry if at capacity.
+    /// Records a diagnostic entry, collapsing live bursts within 60 seconds and evicting the
+    /// oldest distinct entry when at capacity.
     pub fn record(
         &self,
         level: DiagnosticLevel,
@@ -119,26 +695,119 @@ impl DiagnosticLogStore {
         message: impl Into<String>,
         detail: Option<String>,
     ) -> DiagnosticEntry {
-        let source = source.into();
-        let raw_message = message.into();
-        let message = truncate_chars(&raw_message, MAX_MESSAGE_CHARS);
-        let detail = detail
-            .map(|d| d.trim().to_string())
-            .filter(|d| !d.is_empty())
-            .map(|d| truncate_chars(&d, MAX_DETAIL_CHARS));
-        let timestamp = Utc::now();
-
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let entry = DiagnosticEntry {
-            id,
-            timestamp,
+        let mut entry = DiagnosticEntry::new(
+            0,
+            Utc::now(),
             level,
             source,
             message,
             detail,
-            origin: DiagnosticOrigin::Live,
-        };
+            DiagnosticOrigin::Live,
+        );
+        entry.session_id = Some(current_session_id().to_string());
+        entry.app_version = Some(env!("CARGO_PKG_VERSION").to_string());
+        entry.schema_version = Some(broomie_storage::LATEST_SCHEMA_VERSION);
+        entry.thread_name = std::thread::current().name().map(str::to_string);
+        self.record_entry(entry)
+    }
+
+    /// Records a pre-populated [`DiagnosticEntry`], scrubbing secret values, inferring category
+    /// if `General`, and collapsing identical live bursts within 60 seconds without evicting
+    /// earlier distinct entries.
+    pub fn record_entry(&self, mut entry: DiagnosticEntry) -> DiagnosticEntry {
+        let scrubbed_msg = scrub_secret_value(&entry.message);
+        entry.message = truncate_chars(&scrubbed_msg, MAX_MESSAGE_CHARS);
+        entry.detail = entry
+            .detail
+            .take()
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
+            .map(|d| truncate_chars(&scrub_secret_value(&d), MAX_DETAIL_CHARS));
+        if entry.category == DiagnosticCategory::General {
+            entry.category = infer_diagnostic_category(
+                &entry.source,
+                &entry.message,
+                entry.detail.as_deref(),
+                entry.os_errno,
+            );
+        }
+        entry.occurrence_count = entry.occurrence_count.max(1);
+
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if entry.origin == DiagnosticOrigin::Live {
+            let match_pos = guard
+                .iter()
+                .rev()
+                .take(BURST_DEDUP_SCAN_DEPTH)
+                .position(|existing| {
+                    existing.origin == DiagnosticOrigin::Live
+                        && existing.level == entry.level
+                        && existing.source == entry.source
+                        && existing.message == entry.message
+                        && existing.category == entry.category
+                        && existing.callsite == entry.callsite
+                        && (entry.timestamp - existing.timestamp).num_seconds().abs()
+                            <= BURST_DEDUP_WINDOW_SECS
+                })
+                .map(|rev_idx| guard.len() - 1 - rev_idx);
+
+            if let Some(idx) = match_pos
+                && let Some(mut existing) = guard.remove(idx)
+            {
+                let first_ts = existing.first_seen_at.unwrap_or(existing.timestamp);
+                let last_ts = existing.last_seen_at.unwrap_or(existing.timestamp);
+                existing.occurrence_count = existing.occurrence_count.saturating_add(1);
+                existing.first_seen_at = Some(first_ts.min(entry.timestamp));
+                existing.last_seen_at = Some(last_ts.max(entry.timestamp));
+                existing.timestamp = entry.timestamp;
+
+                if existing.error_code.is_none() {
+                    existing.error_code = entry.error_code;
+                }
+                if existing.os_errno.is_none() {
+                    existing.os_errno = entry.os_errno;
+                }
+                if existing.module_path.is_none() {
+                    existing.module_path = entry.module_path;
+                }
+                if existing.thread_name.is_none() {
+                    existing.thread_name = entry.thread_name;
+                }
+                if existing.span_trace.is_empty() {
+                    existing.span_trace = entry.span_trace;
+                }
+                if existing.session_id.is_none() {
+                    existing.session_id = entry.session_id;
+                }
+                if existing.app_version.is_none() {
+                    existing.app_version = entry.app_version;
+                }
+                if existing.schema_version.is_none() {
+                    existing.schema_version = entry.schema_version;
+                }
+
+                match (&mut existing.detail, entry.detail) {
+                    (None, Some(new_d)) => existing.detail = Some(new_d),
+                    (Some(existing_d), Some(new_d))
+                        if *existing_d != new_d && !existing_d.contains("latest_sample:") =>
+                    {
+                        let compact = new_d.replace(['\r', '\n'], " ");
+                        let sample = truncate_chars(compact.trim(), MAX_LATEST_SAMPLE_CHARS);
+                        let combined = format!("{existing_d}\nlatest_sample: {sample}");
+                        *existing_d = truncate_chars(&combined, MAX_DETAIL_CHARS);
+                    }
+                    _ => {}
+                }
+
+                // Refresh monotonic ID so `entries_since(after_id)` consumers receive updated burst counts.
+                existing.id = self.next_id.fetch_add(1, Ordering::SeqCst);
+                guard.push_back(existing.clone());
+                return existing;
+            }
+        }
+
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        entry.id = id;
         while guard.len() >= self.capacity {
             guard.pop_front();
         }
@@ -201,8 +870,7 @@ pub fn record_diagnostic(
     global_diagnostics().record(level, source, message, detail)
 }
 
-/// Formats a [`DiagnosticEntry`] and host [`PlatformProfile`] as a copy-ready Markdown bug report.
-pub fn format_bug_report(entry: &DiagnosticEntry, profile: &PlatformProfile) -> String {
+fn format_env_flags(profile: &PlatformProfile) -> String {
     let mut env_flags = Vec::new();
     if profile.is_wsl {
         env_flags.push("WSL");
@@ -210,47 +878,285 @@ pub fn format_bug_report(entry: &DiagnosticEntry, profile: &PlatformProfile) -> 
     if profile.is_container {
         env_flags.push("Container");
     }
-    let env_suffix = if env_flags.is_empty() {
+    if env_flags.is_empty() {
         String::new()
     } else {
         format!(" [{}]", env_flags.join(", "))
-    };
+    }
+}
 
-    let (version_line, origin_line) = match entry.origin {
-        DiagnosticOrigin::Live => (
-            env!("CARGO_PKG_VERSION").to_string(),
-            "- **Session**: Current session".to_string(),
-        ),
-        DiagnosticOrigin::PersistedFile => (
-            format!(
-                "{} (current app; entry loaded from persisted broomie.log)",
-                env!("CARGO_PKG_VERSION")
+fn format_entry_timestamp_line(entry: &DiagnosticEntry) -> String {
+    if entry.occurrence_count > 1 {
+        let first = entry
+            .first_seen_at
+            .unwrap_or(entry.timestamp)
+            .format("%H:%M:%SZ");
+        let last = entry
+            .last_seen_at
+            .unwrap_or(entry.timestamp)
+            .format("%H:%M:%SZ");
+        format!(
+            "{} (×{} occurrences: {first} – {last})",
+            entry.timestamp.to_rfc3339(),
+            entry.occurrence_count
+        )
+    } else {
+        entry.timestamp.to_rfc3339()
+    }
+}
+
+fn push_entry_metadata_lines(out: &mut String, entry: &DiagnosticEntry) {
+    out.push_str(&format!(
+        "- **Timestamp**: {}\n",
+        format_entry_timestamp_line(entry)
+    ));
+
+    out.push_str(&format!("- **Severity**: {}", entry.level));
+    if entry.category != DiagnosticCategory::General {
+        out.push_str(&format!(" · **Category**: `{}`", entry.category));
+    }
+    if let Some(code) = &entry.error_code
+        && !code.trim().is_empty()
+    {
+        out.push_str(&format!(" · **Code**: `{code}`"));
+    }
+    if let Some(errno) = entry.os_errno {
+        out.push_str(&format!(" · **OS Error**: `errno={errno}`"));
+    }
+    out.push('\n');
+
+    if let Some(callsite) = &entry.callsite
+        && !callsite.trim().is_empty()
+    {
+        out.push_str(&format!(
+            "- **Source**: `{}` (`{callsite}`)\n",
+            entry.source
+        ));
+    } else {
+        out.push_str(&format!("- **Source**: `{}`\n", entry.source));
+    }
+    if let Some(thread) = &entry.thread_name
+        && !thread.trim().is_empty()
+    {
+        out.push_str(&format!("- **Thread**: `{thread}`\n"));
+    }
+    if !entry.span_trace.is_empty() {
+        let joined = entry
+            .span_trace
+            .iter()
+            .map(|s| format!("`{s}`"))
+            .collect::<Vec<_>>()
+            .join(" > ");
+        out.push_str(&format!("- **Spans**: {joined}\n"));
+    }
+}
+
+fn push_environment_lines(
+    out: &mut String,
+    env: &DiagnosticEnvironment,
+    session_prefix: Option<DiagnosticOrigin>,
+    entry: Option<&DiagnosticEntry>,
+) {
+    let mut ver_details = Vec::new();
+    if !env.build_id.trim().is_empty() {
+        ver_details.push(format!("`{}`", env.build_id));
+    }
+    if !env.build_target.trim().is_empty() {
+        ver_details.push(env.build_target.clone());
+    }
+    if let Some(sha) = &env.git_sha
+        && !sha.trim().is_empty()
+    {
+        ver_details.push(format!("sha {sha}"));
+    }
+    if ver_details.is_empty() {
+        out.push_str(&format!(
+            "- **Broomie Version**: {}\n",
+            env!("CARGO_PKG_VERSION")
+        ));
+    } else {
+        out.push_str(&format!(
+            "- **Broomie Version**: {} ({})\n",
+            env!("CARGO_PKG_VERSION"),
+            ver_details.join(", ")
+        ));
+    }
+
+    match session_prefix {
+        Some(DiagnosticOrigin::Live) => {
+            let sid = entry
+                .and_then(|e| e.session_id.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(env.session_id.as_str());
+            let schema = entry
+                .and_then(|e| e.schema_version)
+                .unwrap_or(env.schema_version);
+            if sid.is_empty() {
+                out.push_str(&format!(
+                    "- **Session**: Current session (schema v{schema})\n"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "- **Session**: Current session (`{sid}`, schema v{schema})\n"
+                ));
+            }
+        }
+        Some(DiagnosticOrigin::PersistedFile) => {
+            let mut meta_parts = Vec::new();
+            if let Some(sid) = entry.and_then(|e| e.session_id.as_deref()) {
+                meta_parts.push(format!("`{sid}`"));
+            }
+            if let Some(ver) = entry.and_then(|e| e.app_version.as_deref()) {
+                meta_parts.push(format!("v{ver}"));
+            }
+            if let Some(schema) = entry.and_then(|e| e.schema_version) {
+                meta_parts.push(format!("schema v{schema}"));
+            }
+            if meta_parts.is_empty() {
+                out.push_str("- **Origin**: Persisted broomie.log (previous session)\n");
+            } else {
+                out.push_str(&format!(
+                    "- **Origin**: Persisted broomie.log (previous session: {})\n",
+                    meta_parts.join(", ")
+                ));
+            }
+        }
+        None => {
+            if !env.session_id.trim().is_empty() {
+                out.push_str(&format!(
+                    "- **Session**: `{}` (schema v{})\n",
+                    env.session_id, env.schema_version
+                ));
+            }
+        }
+    }
+
+    let mut runtime_parts = Vec::new();
+    if !env.runtime_mode.trim().is_empty() {
+        runtime_parts.push(env.runtime_mode.clone());
+    }
+    let mut ui_parts = Vec::new();
+    if !env.ui_mode.trim().is_empty() {
+        ui_parts.push(env.ui_mode.clone());
+    }
+    if !env.locale.trim().is_empty() {
+        ui_parts.push(format!("`{}`", env.locale));
+    }
+    let frontend_desc = if env.ui_frontend.trim().is_empty() {
+        String::new()
+    } else if ui_parts.is_empty() {
+        env.ui_frontend.clone()
+    } else {
+        format!("{} ({})", env.ui_frontend, ui_parts.join(", "))
+    };
+    if !frontend_desc.is_empty() {
+        runtime_parts.push(frontend_desc);
+    }
+    if !runtime_parts.is_empty() {
+        out.push_str(&format!("- **Runtime**: {}\n", runtime_parts.join(" · ")));
+    }
+
+    let mut install_parts = Vec::new();
+    if !env.install_source.trim().is_empty() {
+        install_parts.push(env.install_source.clone());
+    }
+    if let Some(signing) = &env.macos_signing_mode
+        && !signing.trim().is_empty()
+    {
+        install_parts.push(signing.clone());
+    }
+    if !install_parts.is_empty() {
+        let mut line = format!("- **Install / Signing**: {}", install_parts.join(" · "));
+        if let Some(fda) = &env.tcc_fda_status
+            && !fda.trim().is_empty()
+        {
+            line.push_str(&format!(" (TCC FDA: {fda})"));
+        }
+        line.push('\n');
+        out.push_str(&line);
+    } else if let Some(fda) = &env.tcc_fda_status
+        && !fda.trim().is_empty()
+    {
+        out.push_str(&format!("- **TCC FDA**: {fda}\n"));
+    }
+
+    if !env.active_view.trim().is_empty() {
+        out.push_str(&format!("- **Active View**: {}\n", env.active_view));
+    }
+}
+
+fn push_breadcrumbs_section(out: &mut String, breadcrumbs: &[DiagnosticBreadcrumb]) {
+    if breadcrumbs.is_empty() {
+        return;
+    }
+    out.push_str("\n### Recent Breadcrumbs\n\n```text\n");
+    for crumb in breadcrumbs {
+        let ts = crumb.timestamp.format("%H:%M:%S%.3f");
+        let kind_tag = format!("[{}]", crumb.kind.as_str());
+        out.push_str(&format!("{ts} {kind_tag:<11} {}\n", crumb.summary));
+    }
+    out.push_str("```\n");
+}
+
+/// Formats a [`DiagnosticEntry`] and host [`PlatformProfile`] as a copy-ready Markdown bug report.
+pub fn format_bug_report(entry: &DiagnosticEntry, profile: &PlatformProfile) -> String {
+    format_bug_report_with_env(entry, profile, None)
+}
+
+/// Formats a [`DiagnosticEntry`], host [`PlatformProfile`], and optional runtime
+/// [`DiagnosticEnvironment`] as a Markdown diagnostic report (including breadcrumbs when present).
+pub fn format_bug_report_with_env(
+    entry: &DiagnosticEntry,
+    profile: &PlatformProfile,
+    env: Option<&DiagnosticEnvironment>,
+) -> String {
+    let env_suffix = format_env_flags(profile);
+    let mut out = String::from("## Broomie Diagnostic Report\n\n");
+
+    if let Some(env) = env {
+        push_environment_lines(&mut out, env, Some(entry.origin), Some(entry));
+    } else {
+        let (version_line, origin_line) = match entry.origin {
+            DiagnosticOrigin::Live => (
+                env!("CARGO_PKG_VERSION").to_string(),
+                "- **Session**: Current session".to_string(),
             ),
-            "- **Origin**: Persisted broomie.log (previous session)".to_string(),
-        ),
-    };
+            DiagnosticOrigin::PersistedFile => (
+                format!(
+                    "{} (current app; entry loaded from persisted broomie.log)",
+                    env!("CARGO_PKG_VERSION")
+                ),
+                "- **Origin**: Persisted broomie.log (previous session)".to_string(),
+            ),
+        };
+        out.push_str(&format!(
+            "- **Broomie Version**: {version_line}\n{origin_line}\n"
+        ));
+        if entry.session_id.is_some() || entry.app_version.is_some() {
+            let mut parts = Vec::new();
+            if let Some(sid) = &entry.session_id {
+                parts.push(format!("`{sid}`"));
+            }
+            if let Some(ver) = &entry.app_version {
+                parts.push(format!("v{ver}"));
+            }
+            if let Some(schema) = entry.schema_version {
+                parts.push(format!("schema v{schema}"));
+            }
+            out.push_str(&format!("- **Session Info**: {}\n", parts.join(", ")));
+        }
+    }
 
-    let mut out = format!(
-        "## Broomie Diagnostic Report\n\n\
-         - **Broomie Version**: {}\n\
-         {}\n\
-         - **OS / Arch**: {} / {}{}\n\
-         - **Privilege**: {:?}\n\
-         - **Timestamp**: {}\n\
-         - **Severity**: {}\n\
-         - **Source**: `{}`\n\n\
-         ### Message\n\n{}\n",
-        version_line,
-        origin_line,
+    out.push_str(&format!(
+        "- **OS / Arch**: {} / {}{}\n\
+         - **Privilege**: {:?}\n",
         format_os(&profile.os),
         profile.arch,
         env_suffix,
         profile.privilege,
-        entry.timestamp.to_rfc3339(),
-        entry.level,
-        entry.source,
-        entry.message,
-    );
+    ));
+    push_entry_metadata_lines(&mut out, entry);
+    out.push_str(&format!("\n### Message\n\n{}\n", entry.message));
 
     if let Some(detail) = &entry.detail
         && !detail.trim().is_empty()
@@ -263,7 +1169,206 @@ pub fn format_bug_report(entry: &DiagnosticEntry, profile: &PlatformProfile) -> 
         out.push_str("```\n");
     }
 
+    if let Some(env) = env {
+        push_breadcrumbs_section(&mut out, &env.breadcrumbs);
+    }
+
     out
+}
+
+/// Formats multiple filtered [`DiagnosticEntry`] records as a multi-entry Markdown diagnostic bundle.
+pub fn format_bundle_report(
+    entries: &[&DiagnosticEntry],
+    profile: &PlatformProfile,
+    env: Option<&DiagnosticEnvironment>,
+    filter_summary: Option<&str>,
+) -> String {
+    let env_suffix = format_env_flags(profile);
+    let live_count = entries.iter().filter(|e| !e.is_persisted_history()).count();
+    let history_count = entries.len().saturating_sub(live_count);
+    let entry_word = if entries.len() == 1 {
+        "entry"
+    } else {
+        "entries"
+    };
+
+    let mut out = format!(
+        "## Broomie Diagnostic Report ({} {entry_word})\n\n",
+        entries.len()
+    );
+    if let Some(env) = env {
+        push_environment_lines(&mut out, env, None, None);
+    } else {
+        out.push_str(&format!(
+            "- **Broomie Version**: {}\n",
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
+    out.push_str(&format!(
+        "- **Entries Origin**: {live_count} current session, {history_count} persisted broomie.log\n\
+         - **OS / Arch**: {} / {}{}\n\
+         - **Privilege**: {:?}\n",
+        format_os(&profile.os),
+        profile.arch,
+        env_suffix,
+        profile.privilege,
+    ));
+    if let Some(summary) = filter_summary
+        && !summary.trim().is_empty()
+    {
+        out.push_str(&format!("- **Filters**: {summary}\n"));
+    }
+    out.push_str(&format!("- **Entries**: {}\n", entries.len()));
+
+    for (idx, entry) in entries.iter().enumerate() {
+        let origin_line = match entry.origin {
+            DiagnosticOrigin::Live => {
+                if let Some(sid) = &entry.session_id {
+                    format!("- **Session**: Current session (`{sid}`)")
+                } else {
+                    "- **Session**: Current session".to_string()
+                }
+            }
+            DiagnosticOrigin::PersistedFile => {
+                let mut parts = Vec::new();
+                if let Some(sid) = &entry.session_id {
+                    parts.push(format!("`{sid}`"));
+                }
+                if let Some(ver) = &entry.app_version {
+                    parts.push(format!("v{ver}"));
+                }
+                if let Some(schema) = entry.schema_version {
+                    parts.push(format!("schema v{schema}"));
+                }
+                if parts.is_empty() {
+                    "- **Origin**: Persisted broomie.log (previous session)".to_string()
+                } else {
+                    format!(
+                        "- **Origin**: Persisted broomie.log (previous session: {})",
+                        parts.join(", ")
+                    )
+                }
+            }
+        };
+
+        out.push_str(&format!(
+            "\n---\n\n\
+             ### Entry {} — [{}] `{}`\n\n\
+             {}\n",
+            idx + 1,
+            entry.level,
+            entry.source,
+            origin_line,
+        ));
+        push_entry_metadata_lines(&mut out, entry);
+        out.push_str(&format!("\n#### Message\n\n{}\n", entry.message));
+        if let Some(detail) = &entry.detail
+            && !detail.trim().is_empty()
+        {
+            out.push_str("\n#### Details\n\n```text\n");
+            out.push_str(detail);
+            if !detail.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str("```\n");
+        }
+    }
+
+    if let Some(env) = env {
+        push_breadcrumbs_section(&mut out, &env.breadcrumbs);
+    }
+
+    out
+}
+
+/// Returns the diagnostic report directory under the configured log directory (`<log_dir>/reports`).
+#[must_use]
+pub fn diagnostic_reports_dir(paths: &StandardPaths) -> PathBuf {
+    paths
+        .broomie_log_file()
+        .parent()
+        .map_or_else(|| paths.state_dir.clone(), Path::to_path_buf)
+        .join("reports")
+}
+
+/// Saves a redacted Markdown diagnostic report to `<reports_dir>/diagnostic-report-<YYYYMMDD-HHMMSS>.md`
+/// and prunes older report files so at most [`MAX_SAVED_DIAGNOSTIC_REPORTS`] (30) remain.
+pub fn save_diagnostic_report_to_dir(
+    reports_dir: &Path,
+    report: &str,
+    now: DateTime<Utc>,
+) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+
+    std::fs::create_dir_all(reports_dir)?;
+    let base_stem = format!("diagnostic-report-{}", now.format("%Y%m%d-%H%M%S"));
+    let mut suffix = 0usize;
+    let candidate = loop {
+        let path = if suffix == 0 {
+            reports_dir.join(format!("{base_stem}.md"))
+        } else {
+            reports_dir.join(format!("{base_stem}-{suffix:02}.md"))
+        };
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut file) => {
+                file.write_all(report.as_bytes())?;
+                file.flush()?;
+                break path;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                suffix = suffix.saturating_add(1);
+                if suffix > 9999 {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    };
+
+    prune_old_diagnostic_reports(reports_dir, MAX_SAVED_DIAGNOSTIC_REPORTS);
+    Ok(candidate)
+}
+
+fn prune_old_diagnostic_reports(reports_dir: &Path, max_keep: usize) {
+    let Ok(entries) = std::fs::read_dir(reports_dir) else {
+        return;
+    };
+    let mut report_files: Vec<(std::time::SystemTime, String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name_os = entry.file_name();
+            let name = name_os.to_str()?.to_string();
+            if !name.starts_with("diagnostic-report-") || !name.ends_with(".md") {
+                return None;
+            }
+            let path = entry.path();
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            Some((modified, name, path))
+        })
+        .collect();
+
+    if report_files.len() <= max_keep {
+        return;
+    }
+
+    // Sort newest-first (by mtime, then filename) so excess oldest files are removed cleanly.
+    report_files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, stale_path) in report_files.into_iter().skip(max_keep) {
+        if let Err(err) = std::fs::remove_file(&stale_path) {
+            tracing::debug!(%err, path = %stale_path.display(), "failed pruning stale diagnostic report");
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,6 +1446,13 @@ pub fn read_recent_log_file(log_path: &Path, max_entries: usize) -> Vec<Diagnost
     read_recent_log_file_after(log_path, max_entries, None)
 }
 
+#[derive(Clone, Default)]
+struct ParsedSessionBanner {
+    session_id: Option<String>,
+    app_version: Option<String>,
+    schema_version: Option<i64>,
+}
+
 /// Reads recent `tracing_subscriber::fmt` lines from the tail (up to 256 KiB) of `log_path`
 /// strictly newer than `after` (when provided) without ever creating or modifying the file.
 /// Returns entries newest-first, capped at `max_entries`.
@@ -382,13 +1494,73 @@ pub fn read_recent_log_file_after(
     }
 
     let mut parsed = Vec::new();
+    let mut active_banner: Option<ParsedSessionBanner> = None;
+    let mut pending: Option<DiagnosticEntry> = None;
+
+    let flush_pending = |pending: &mut Option<DiagnosticEntry>,
+                         parsed: &mut Vec<DiagnosticEntry>| {
+        if let Some(mut entry) = pending.take() {
+            entry.category = infer_diagnostic_category(
+                &entry.source,
+                &entry.message,
+                entry.detail.as_deref(),
+                entry.os_errno,
+            );
+            if after.is_none_or(|cutoff| entry.timestamp > cutoff)
+                && !should_skip_persisted_entry(&entry)
+            {
+                entry.id = parsed.len() as u64;
+                parsed.push(entry);
+            }
+        }
+    };
+
+    let mut in_pem_private_key = false;
     for raw_line in lines {
-        if let Some(entry) = parse_fmt_log_line(raw_line, parsed.len() as u64)
-            && after.is_none_or(|cutoff| entry.timestamp > cutoff)
-        {
-            parsed.push(entry);
+        if let Some(mut line_parsed) = parse_fmt_log_line_with_fields(raw_line, 0) {
+            flush_pending(&mut pending, &mut parsed);
+
+            let clean_lower = strip_ansi_codes(raw_line).to_ascii_lowercase();
+            in_pem_private_key = update_pem_private_key_state(false, &clean_lower);
+
+            if let Some(banner) = extract_session_banner(&line_parsed.entry, &line_parsed.fields) {
+                active_banner = Some(banner);
+            }
+            if let Some(ref banner) = active_banner {
+                if line_parsed.entry.session_id.is_none() {
+                    line_parsed.entry.session_id = banner.session_id.clone();
+                }
+                if line_parsed.entry.app_version.is_none() {
+                    line_parsed.entry.app_version = banner.app_version.clone();
+                }
+                if line_parsed.entry.schema_version.is_none() {
+                    line_parsed.entry.schema_version = banner.schema_version;
+                }
+            }
+            pending = Some(line_parsed.entry);
+        } else if let Some(ref mut prev) = pending {
+            let clean = strip_ansi_codes(raw_line);
+            let trimmed_end = clean.trim_end();
+            let lower = trimmed_end.to_ascii_lowercase();
+            let enters_pem = line_enters_pem_private_key(&lower);
+            let exits_pem = line_exits_pem_private_key(&lower);
+            let pem_active = in_pem_private_key || enters_pem || exits_pem;
+            in_pem_private_key = update_pem_private_key_state(in_pem_private_key, &lower);
+            if !trimmed_end.trim().is_empty() {
+                let scrubbed = if pem_active {
+                    "[REDACTED]".to_string()
+                } else {
+                    scrub_secret_value(trimmed_end)
+                };
+                let combined = match &prev.detail {
+                    Some(existing) if !existing.is_empty() => format!("{existing}\n{scrubbed}"),
+                    _ => scrubbed,
+                };
+                prev.detail = Some(truncate_chars(&combined, MAX_DETAIL_CHARS));
+            }
         }
     }
+    flush_pending(&mut pending, &mut parsed);
 
     parsed.reverse();
     parsed.truncate(max_entries);
@@ -407,6 +1579,144 @@ impl StoreHandle {
             Self::Static(s) => s,
             Self::Shared(s) => s.as_ref(),
         }
+    }
+}
+
+fn is_benign_upstream_tracing_event(event: &tracing::Event<'_>) -> bool {
+    let meta = event.metadata();
+    if *meta.level() != tracing::Level::WARN || meta.target() != WINIT_MACOS_WINDOW_DELEGATE_TARGET
+    {
+        return false;
+    }
+    struct MsgMatchVisitor(bool);
+    impl Visit for MsgMatchVisitor {
+        fn record_str(&mut self, field: &Field, value: &str) {
+            if !self.0 && field.name() == "message" && value.contains(WINIT_INVALID_DISPLAY_ID_MSG)
+            {
+                self.0 = true;
+            }
+        }
+
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            if !self.0
+                && field.name() == "message"
+                && format!("{value:?}").contains(WINIT_INVALID_DISPLAY_ID_MSG)
+            {
+                self.0 = true;
+            }
+        }
+    }
+    let mut visitor = MsgMatchVisitor(false);
+    event.record(&mut visitor);
+    visitor.0
+}
+
+/// `tracing_subscriber::Layer` wrapper that drops strictly matched benign upstream noise (e.g.
+/// `WARN winit::platform_impl::macos::window_delegate: got screen with invalid display ID`)
+/// before formatting to `broomie.log`, even when `RUST_LOG` is elevated.
+#[derive(Debug, Clone)]
+pub struct SuppressBenignUpstreamLayer<L>(L);
+
+impl<L> SuppressBenignUpstreamLayer<L> {
+    /// Wraps `inner` to filter out known benign upstream tracing events.
+    pub fn new(inner: L) -> Self {
+        Self(inner)
+    }
+}
+
+impl<S, L> tracing_subscriber::Layer<S> for SuppressBenignUpstreamLayer<L>
+where
+    S: tracing::Subscriber,
+    L: tracing_subscriber::Layer<S>,
+{
+    fn on_register_dispatch(&self, subscriber: &tracing::Dispatch) {
+        self.0.on_register_dispatch(subscriber);
+    }
+
+    fn on_layer(&mut self, subscriber: &mut S) {
+        self.0.on_layer(subscriber);
+    }
+
+    fn register_callsite(
+        &self,
+        metadata: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        self.0.register_callsite(metadata)
+    }
+
+    fn enabled(
+        &self,
+        metadata: &tracing::Metadata<'_>,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        self.0.enabled(metadata, ctx)
+    }
+
+    fn max_level_hint(&self) -> Option<tracing_subscriber::filter::LevelFilter> {
+        self.0.max_level_hint()
+    }
+
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        id: &tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        self.0.on_new_span(attrs, id, ctx);
+    }
+
+    fn on_record(
+        &self,
+        span: &tracing::span::Id,
+        values: &tracing::span::Record<'_>,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        self.0.on_record(span, values, ctx);
+    }
+
+    fn on_follows_from(
+        &self,
+        span: &tracing::span::Id,
+        follows: &tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        self.0.on_follows_from(span, follows, ctx);
+    }
+
+    fn event_enabled(
+        &self,
+        event: &tracing::Event<'_>,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        self.0.event_enabled(event, ctx)
+    }
+
+    fn on_event(&self, event: &tracing::Event<'_>, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        if is_benign_upstream_tracing_event(event) {
+            return;
+        }
+        self.0.on_event(event, ctx);
+    }
+
+    fn on_enter(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        self.0.on_enter(id, ctx);
+    }
+
+    fn on_exit(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        self.0.on_exit(id, ctx);
+    }
+
+    fn on_close(&self, id: tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        self.0.on_close(id, ctx);
+    }
+
+    fn on_id_change(
+        &self,
+        old: &tracing::span::Id,
+        new: &tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        self.0.on_id_change(old, new, ctx);
     }
 }
 
@@ -439,12 +1749,130 @@ impl TracingDiagnosticLayer {
     }
 }
 
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for TracingDiagnosticLayer {
-    fn on_event(
+#[derive(Clone, Default)]
+struct SpanSummary {
+    name: &'static str,
+    fields: Vec<String>,
+}
+
+impl SpanSummary {
+    fn rendered(&self) -> String {
+        let raw = if self.fields.is_empty() {
+            self.name.to_string()
+        } else {
+            format!("{}{{{}}}", self.name, self.fields.join(", "))
+        };
+        truncate_chars(&raw, MAX_SPAN_SUMMARY_CHARS)
+    }
+}
+
+#[derive(Default)]
+struct SpanFieldVisitor {
+    fields: Vec<String>,
+}
+
+impl SpanFieldVisitor {
+    fn push(&mut self, field: &Field, value: String, quote_ws: bool) {
+        let name = field.name();
+        if is_sensitive_key(name) {
+            self.fields.push(format!("{name}=[REDACTED]"));
+            return;
+        }
+        let scrubbed = scrub_secret_value(&value);
+        if quote_ws && scrubbed.contains(char::is_whitespace) {
+            self.fields.push(format!("{name}=\"{scrubbed}\""));
+        } else {
+            self.fields.push(format!("{name}={scrubbed}"));
+        }
+    }
+}
+
+impl Visit for SpanFieldVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        self.push(field, format!("{value:?}"), false);
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.push(field, value.to_string(), true);
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.push(field, value.to_string(), false);
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.push(field, value.to_string(), false);
+    }
+
+    fn record_i128(&mut self, field: &Field, value: i128) {
+        self.push(field, value.to_string(), false);
+    }
+
+    fn record_u128(&mut self, field: &Field, value: u128) {
+        self.push(field, value.to_string(), false);
+    }
+
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        self.push(field, value.to_string(), false);
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.push(field, value.to_string(), false);
+    }
+
+    fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
+        self.push(field, value.to_string(), true);
+    }
+}
+
+impl<S> tracing_subscriber::Layer<S> for TracingDiagnosticLayer
+where
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+{
+    fn on_new_span(
         &self,
-        event: &tracing::Event<'_>,
-        _ctx: tracing_subscriber::layer::Context<'_, S>,
+        attrs: &tracing::span::Attributes<'_>,
+        id: &tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
+        let Some(span) = ctx.span(id) else {
+            return;
+        };
+        let mut visitor = SpanFieldVisitor::default();
+        attrs.record(&mut visitor);
+        let summary = SpanSummary {
+            name: attrs.metadata().name(),
+            fields: visitor.fields,
+        };
+        span.extensions_mut().insert(summary);
+    }
+
+    fn on_record(
+        &self,
+        id: &tracing::span::Id,
+        values: &tracing::span::Record<'_>,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let Some(span) = ctx.span(id) else {
+            return;
+        };
+        let mut visitor = SpanFieldVisitor::default();
+        values.record(&mut visitor);
+        if visitor.fields.is_empty() {
+            return;
+        }
+        let mut exts = span.extensions_mut();
+        if let Some(summary) = exts.get_mut::<SpanSummary>() {
+            summary.fields.extend(visitor.fields);
+        } else {
+            exts.insert(SpanSummary {
+                name: span.metadata().name(),
+                fields: visitor.fields,
+            });
+        }
+    }
+
+    fn on_event(&self, event: &tracing::Event<'_>, ctx: tracing_subscriber::layer::Context<'_, S>) {
         let meta = event.metadata();
         let level = match *meta.level() {
             tracing::Level::ERROR => DiagnosticLevel::Error,
@@ -475,9 +1903,66 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for TracingDiagnosticL
             }
         };
 
-        self.store
-            .as_store()
-            .record(level, meta.target(), message, detail);
+        if is_benign_upstream_diagnostic(level, meta.target(), &message) {
+            return;
+        }
+
+        let mut span_trace: Vec<String> = ctx
+            .event_scope(event)
+            .map(|scope| {
+                scope
+                    .from_root()
+                    .map(|span| {
+                        let ext = span.extensions();
+                        ext.get::<SpanSummary>().map_or_else(
+                            || span.metadata().name().to_string(),
+                            SpanSummary::rendered,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if span_trace.len() > MAX_SPAN_TRACE_FRAMES {
+            span_trace.drain(..span_trace.len() - MAX_SPAN_TRACE_FRAMES);
+        }
+
+        let callsite = meta
+            .file()
+            .and_then(|f| normalize_workspace_file(f, meta.line()));
+        let module_path = meta
+            .module_path()
+            .filter(|mp| *mp != meta.target())
+            .map(str::to_string);
+        let thread_name = std::thread::current().name().map(str::to_string);
+        let os_errno = visitor.os_errno;
+        let error_code = visitor.error_code;
+        let category =
+            infer_diagnostic_category(meta.target(), &message, detail.as_deref(), os_errno);
+
+        let entry = DiagnosticEntry {
+            id: 0,
+            timestamp: Utc::now(),
+            level,
+            source: meta.target().to_string(),
+            message,
+            detail,
+            origin: DiagnosticOrigin::Live,
+            category,
+            error_code,
+            os_errno,
+            callsite,
+            module_path,
+            thread_name,
+            span_trace,
+            session_id: Some(current_session_id().to_string()),
+            app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            schema_version: Some(broomie_storage::LATEST_SCHEMA_VERSION),
+            occurrence_count: 1,
+            first_seen_at: None,
+            last_seen_at: None,
+        };
+
+        self.store.as_store().record_entry(entry);
     }
 }
 
@@ -485,6 +1970,17 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for TracingDiagnosticL
 struct DiagnosticFieldVisitor {
     message: Option<String>,
     fields: Vec<String>,
+    os_errno: Option<i32>,
+    error_code: Option<String>,
+}
+
+fn unquote_debug(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        trimmed[1..trimmed.len() - 1].to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 impl DiagnosticFieldVisitor {
@@ -494,10 +1990,22 @@ impl DiagnosticFieldVisitor {
             self.fields.push(format!("{name}=[REDACTED]"));
             return;
         }
+        let scrubbed = scrub_secret_value(&value);
         if name == "message" {
-            self.message = Some(value);
+            self.message = Some(scrubbed);
         } else {
-            self.fields.push(format!("{name}={value}"));
+            if name == "error_code" && self.error_code.is_none() {
+                let code = unquote_debug(&scrubbed);
+                if !code.is_empty() {
+                    self.error_code = Some(code);
+                }
+            } else if name == "os_errno"
+                && self.os_errno.is_none()
+                && let Ok(code) = unquote_debug(&scrubbed).parse::<i32>()
+            {
+                self.os_errno = Some(code);
+            }
+            self.fields.push(format!("{name}={scrubbed}"));
         }
     }
 }
@@ -520,18 +2028,30 @@ impl Visit for DiagnosticFieldVisitor {
     }
 
     fn record_i64(&mut self, field: &Field, value: i64) {
+        if field.name() == "os_errno" && self.os_errno.is_none() {
+            self.os_errno = i32::try_from(value).ok();
+        }
         self.push_field(field, value.to_string());
     }
 
     fn record_u64(&mut self, field: &Field, value: u64) {
+        if field.name() == "os_errno" && self.os_errno.is_none() {
+            self.os_errno = i32::try_from(value).ok();
+        }
         self.push_field(field, value.to_string());
     }
 
     fn record_i128(&mut self, field: &Field, value: i128) {
+        if field.name() == "os_errno" && self.os_errno.is_none() {
+            self.os_errno = i32::try_from(value).ok();
+        }
         self.push_field(field, value.to_string());
     }
 
     fn record_u128(&mut self, field: &Field, value: u128) {
+        if field.name() == "os_errno" && self.os_errno.is_none() {
+            self.os_errno = i32::try_from(value).ok();
+        }
         self.push_field(field, value.to_string());
     }
 
@@ -562,6 +2082,613 @@ fn is_sensitive_key(key: &str) -> bool {
         || lower.contains("api_key")
         || lower.contains("apikey")
         || lower.contains("authorization")
+}
+
+/// Normalizes a Rust source file path relative to the workspace `crates/` root and appends `:line`,
+/// redacting any leading developer home directory segments on non-workspace paths.
+fn normalize_workspace_file(file: &str, line: Option<u32>) -> Option<String> {
+    let trimmed = file.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let slash = trimmed.replace('\\', "/");
+    let normalized = if slash.starts_with("crates/") {
+        slash
+    } else if let Some(idx) = slash.find("/crates/") {
+        slash[idx + 1..].to_string()
+    } else {
+        redact_home_segments(&slash)
+    };
+    Some(match line {
+        Some(n) => format!("{normalized}:{n}"),
+        None => normalized,
+    })
+}
+
+const TOKEN_PREFIX_MIN_LEN: [(&str, usize); 11] = [
+    ("ghp_", 6),
+    ("gho_", 6),
+    ("ghu_", 6),
+    ("ghs_", 6),
+    ("ghr_", 6),
+    ("github_pat_", 6),
+    ("sk-", 16),
+    ("xoxb-", 6),
+    ("xoxp-", 6),
+    ("xoxa-", 6),
+    ("AIza", 6),
+];
+
+const SECRET_KV_KEYS: [&str; 25] = [
+    "virustotal_api_key",
+    "aws_secret_access_key",
+    "aws_session_token",
+    "access_token",
+    "refresh_token",
+    "auth_token",
+    "oauth_token",
+    "client_secret",
+    "client-secret",
+    "private_key",
+    "private-key",
+    "private key",
+    "secret_key",
+    "secret-key",
+    "api_key",
+    "api-key",
+    "apikey",
+    "x-apikey",
+    "x-api-key",
+    "authorization",
+    "password",
+    "passwd",
+    "pwd",
+    "token",
+    "secret",
+];
+
+const QUERY_SECRET_KEYS: [&str; 14] = [
+    "x-amz-signature",
+    "x-amz-security-token",
+    "x-amz-credential",
+    "access_token",
+    "refresh_token",
+    "auth_token",
+    "client_secret",
+    "api_key",
+    "apikey",
+    "signature",
+    "password",
+    "secret",
+    "token",
+    "sig",
+];
+
+fn find_token_prefix_span(
+    line: &str,
+    prefix: &str,
+    min_len: usize,
+    from: usize,
+) -> Option<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut start = from;
+    while let Some(rel) = line[start..].find(prefix) {
+        let idx = start + rel;
+        let boundary_ok = idx == 0
+            || !matches!(
+                bytes[idx - 1],
+                b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'-'
+            );
+        let after = &line[idx + prefix.len()..];
+        let token_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            .count();
+        if boundary_ok && token_len >= min_len {
+            return Some((idx, idx + prefix.len() + token_len));
+        }
+        start = idx + prefix.len();
+    }
+    None
+}
+
+fn find_aws_access_key_span(line: &str, from: usize) -> Option<(usize, usize)> {
+    let bytes = line.as_bytes();
+    for prefix in ["AKIA", "ASIA"] {
+        let mut start = from;
+        while let Some(rel) = line[start..].find(prefix) {
+            let idx = start + rel;
+            let left_ok = idx == 0
+                || !matches!(
+                    bytes[idx - 1],
+                    b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'_'
+                );
+            let after_start = idx + 4;
+            let after_end = after_start + 16;
+            if left_ok
+                && after_end <= bytes.len()
+                && bytes[after_start..after_end]
+                    .iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            {
+                let right_ok = after_end == bytes.len()
+                    || !matches!(
+                        bytes[after_end],
+                        b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'_'
+                    );
+                if right_ok {
+                    return Some((idx, after_end));
+                }
+            }
+            start = idx + 4;
+        }
+    }
+    None
+}
+
+fn find_query_secret_value_span(lower: &str, from: usize) -> Option<(usize, usize)> {
+    for key in QUERY_SECRET_KEYS {
+        for sep in ['?', '&'] {
+            let pat = format!("{sep}{key}=");
+            let mut start = from;
+            while let Some(rel) = lower[start..].find(&pat) {
+                let val_start = start + rel + pat.len();
+                if lower[val_start..].starts_with("[redacted]") {
+                    start = val_start + "[redacted]".len();
+                    continue;
+                }
+                let val_end = lower[val_start..]
+                    .find(|c: char| {
+                        c.is_whitespace() || matches!(c, '&' | '#' | '"' | '\'' | ')' | ']' | '>')
+                    })
+                    .map_or(lower.len(), |i| val_start + i);
+                if val_end > val_start {
+                    return Some((val_start, val_end));
+                }
+                start = val_start;
+            }
+        }
+    }
+    None
+}
+
+fn find_bearer_token_span(lower: &str, from: usize) -> Option<(usize, usize)> {
+    let bytes = lower.as_bytes();
+    let mut start = from;
+    while let Some(rel) = lower[start..].find("bearer ") {
+        let idx = start + rel;
+        let after_kw = idx + "bearer ".len();
+        start = after_kw;
+        let boundary_ok = idx == 0
+            || !matches!(
+                bytes[idx - 1],
+                b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'/' | b'\\'
+            );
+        if !boundary_ok {
+            continue;
+        }
+        let ws_len = lower[after_kw..]
+            .bytes()
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .count();
+        let tok_start = after_kw + ws_len;
+        let rest = &lower[tok_start..];
+        if rest.starts_with("[redacted]") {
+            continue;
+        }
+        let tok_end = rest
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '>')
+            })
+            .unwrap_or(rest.len());
+        let tok = &rest[..tok_end];
+        if tok.len() >= 8
+            && (tok.len() >= 20
+                || tok.bytes().any(|b| {
+                    b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'+' | b'/' | b'=' | b'-')
+                }))
+        {
+            return Some((tok_start, tok_start + tok_end));
+        }
+    }
+    None
+}
+
+fn is_redacted_placeholder_value(rest: &str) -> bool {
+    let trimmed = rest.trim_start();
+    let after_quote = trimmed
+        .strip_prefix('"')
+        .or_else(|| trimmed.strip_prefix('\''))
+        .unwrap_or(trimmed);
+    after_quote
+        .as_bytes()
+        .get(.."[redacted]".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"[redacted]"))
+}
+
+fn find_secret_kv_value_span(lower: &str) -> Option<(usize, usize)> {
+    let bytes = lower.as_bytes();
+    for key in SECRET_KV_KEYS {
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(key) {
+            let idx = search_from + rel;
+            search_from = idx + key.len();
+
+            let mut pos = idx + key.len();
+            let quoted_key = if idx > 0
+                && matches!(bytes[idx - 1], b'"' | b'\'')
+                && pos < bytes.len()
+                && bytes[pos] == bytes[idx - 1]
+            {
+                pos += 1;
+                true
+            } else {
+                false
+            };
+
+            while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+                pos += 1;
+            }
+            let Some(&sep) = bytes.get(pos) else {
+                continue;
+            };
+            if !matches!(sep, b'=' | b':') {
+                continue;
+            }
+            pos += 1;
+
+            while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+                pos += 1;
+            }
+            if pos >= bytes.len() {
+                continue;
+            }
+
+            let boundary_ok = if quoted_key {
+                let q_idx = idx - 1;
+                q_idx == 0 || !matches!(bytes[q_idx - 1], b'/' | b'\\')
+            } else if sep == b'=' {
+                let mut ident_start = idx;
+                while ident_start > 0
+                    && matches!(
+                        bytes[ident_start - 1],
+                        b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'
+                    )
+                {
+                    ident_start -= 1;
+                }
+                ident_start == 0 || !matches!(bytes[ident_start - 1], b'/' | b'\\')
+            } else {
+                idx == 0
+                    || !matches!(
+                        bytes[idx - 1],
+                        b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'/' | b'\\'
+                    )
+            };
+            if boundary_ok && !is_redacted_placeholder_value(&lower[pos..]) {
+                let val_end = if matches!(bytes[pos], b'"' | b'\'') {
+                    let quote = bytes[pos];
+                    let mut i = pos + 1;
+                    let mut escaped = false;
+                    let mut end = lower.len();
+                    while i < bytes.len() {
+                        let b = bytes[i];
+                        if escaped {
+                            escaped = false;
+                        } else if b == b'\\' {
+                            escaped = true;
+                        } else if b == quote {
+                            end = i + 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    end
+                } else {
+                    lower[pos..]
+                        .find(['\n', '\r', ',', ';'])
+                        .unwrap_or(lower.len() - pos)
+                        + pos
+                };
+                return Some((pos, val_end));
+            }
+        }
+    }
+    None
+}
+
+fn find_url_credentials_span(line: &str, from: usize) -> Option<(usize, usize)> {
+    let mut search_from = from;
+    while let Some(rel) = line[search_from..].find("://") {
+        let auth_start = search_from + rel + 3;
+        let rest = &line[auth_start..];
+        let auth_end = rest
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | ']' | '>')
+            })
+            .unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if let Some((userinfo, _host)) = authority.rsplit_once('@')
+            && userinfo.contains(':')
+            && userinfo != "[REDACTED]"
+        {
+            return Some((auth_start, auth_start + userinfo.len()));
+        }
+        search_from = auth_start;
+    }
+    None
+}
+
+fn find_last_pem_private_key_marker(lower: &str, marker_prefix: &str) -> Option<usize> {
+    let mut from = 0usize;
+    let mut last = None;
+    while let Some(rel) = lower[from..].find(marker_prefix) {
+        let marker_start = from + rel;
+        let label_start = marker_start + marker_prefix.len();
+        let label_end = lower[label_start..]
+            .find("-----")
+            .map_or(lower.len(), |i| label_start + i);
+        if lower[label_start..label_end].contains("private key") {
+            last = Some(marker_start);
+        }
+        from = label_end;
+    }
+    last
+}
+
+fn line_enters_pem_private_key(lower: &str) -> bool {
+    find_last_pem_private_key_marker(lower, "-----begin ").is_some()
+}
+
+fn line_exits_pem_private_key(lower: &str) -> bool {
+    find_last_pem_private_key_marker(lower, "-----end ").is_some()
+}
+
+fn update_pem_private_key_state(in_pem: bool, lower: &str) -> bool {
+    let last_begin = find_last_pem_private_key_marker(lower, "-----begin ");
+    let last_end = find_last_pem_private_key_marker(lower, "-----end ");
+    match (last_begin, last_end) {
+        (Some(b), Some(e)) => b > e,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => in_pem,
+    }
+}
+
+fn is_pem_boundary_break(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed == "```"
+        || trimmed == "---"
+        || line.starts_with("## ")
+        || line.starts_with("### ")
+        || line.starts_with("#### ")
+        || parse_fmt_log_line_with_fields(line, 0).is_some()
+}
+
+fn line_has_sensitive_secret(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    if line_enters_pem_private_key(&lower) || line_exits_pem_private_key(&lower) {
+        return true;
+    }
+    if find_secret_kv_value_span(&lower).is_some()
+        || find_query_secret_value_span(&lower, 0).is_some()
+        || find_bearer_token_span(&lower, 0).is_some()
+    {
+        return true;
+    }
+    if find_url_credentials_span(line, 0).is_some() || find_aws_access_key_span(line, 0).is_some() {
+        return true;
+    }
+    TOKEN_PREFIX_MIN_LEN
+        .iter()
+        .any(|(p, min_len)| find_token_prefix_span(line, p, *min_len, 0).is_some())
+}
+
+fn redact_home_segment_at(s: &mut String, start: usize) -> usize {
+    if s[start..].starts_with("<user>") {
+        return start + "<user>".len();
+    }
+    let end_rel = s[start..]
+        .char_indices()
+        .find(|&(_, ch)| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '/' | '\\' | ':' | ';' | ',' | '"' | '\'' | ')' | ']' | '>' | '`'
+                )
+        })
+        .map(|(idx, _)| idx)
+        .unwrap_or(s.len() - start);
+    let end = start + end_rel;
+    if end > start {
+        s.replace_range(start..end, "<user>");
+        start + "<user>".len()
+    } else {
+        start
+    }
+}
+
+fn redact_home_segments(line: &str) -> String {
+    let mut s = line.to_string();
+
+    // Redact `<drive>:\Users\<name>`, `<drive>:\\Users\\<name>`, and `<drive>:/Users/<name>`
+    // for any ASCII drive letter (`A`..=`Z` / `a`..=`z`) while preserving `<user>` guards.
+    for drive_pattern in [":\\\\users\\\\", ":\\users\\", ":/users/"] {
+        let mut search_from = 0usize;
+        while search_from < s.len() {
+            let hay = s[search_from..].to_ascii_lowercase();
+            let Some(rel) = hay.find(drive_pattern) else {
+                break;
+            };
+            let colon_pos = search_from + rel;
+            let has_valid_drive_letter = colon_pos > 0
+                && s.as_bytes()[colon_pos - 1].is_ascii_alphabetic()
+                && (colon_pos == 1 || !s.as_bytes()[colon_pos - 2].is_ascii_alphanumeric());
+            let start = colon_pos + drive_pattern.len();
+            if !has_valid_drive_letter {
+                search_from = start;
+                continue;
+            }
+            search_from = redact_home_segment_at(&mut s, start);
+        }
+    }
+
+    let prefixes: [(&str, bool); 4] = [
+        ("/Users/", false),
+        ("/home/", false),
+        ("\\\\users\\\\", true),
+        ("\\users\\", true),
+    ];
+    for (prefix, case_insensitive) in prefixes {
+        let mut search_from = 0usize;
+        while search_from < s.len() {
+            let hay = if case_insensitive {
+                s[search_from..].to_ascii_lowercase()
+            } else {
+                s[search_from..].to_string()
+            };
+            let Some(rel) = hay.find(prefix) else {
+                break;
+            };
+            let match_start = search_from + rel;
+            if prefix == "\\users\\"
+                && match_start > 0
+                && matches!(s.as_bytes()[match_start - 1], b':' | b'\\')
+            {
+                search_from = match_start + prefix.len();
+                continue;
+            }
+            if prefix == "\\\\users\\\\" && match_start > 0 && s.as_bytes()[match_start - 1] == b':'
+            {
+                search_from = match_start + prefix.len();
+                continue;
+            }
+            let start = match_start + prefix.len();
+            search_from = redact_home_segment_at(&mut s, start);
+        }
+    }
+    s
+}
+
+/// Scrubs secret values inline at capture time (URL credentials, query-string tokens,
+/// `Bearer` tokens, API key prefixes, AWS keys, PEM private keys, and embedded secret `k=v` pairs)
+/// while keeping local file paths intact for local diagnostics inspection.
+#[must_use]
+pub fn scrub_secret_value(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+
+    let mut s = raw.to_string();
+
+    let mut from = 0;
+    while let Some((start, end)) = find_url_credentials_span(&s, from) {
+        s.replace_range(start..end, "[REDACTED]");
+        from = start + "[REDACTED]".len();
+    }
+
+    loop {
+        let lower = s.to_ascii_lowercase();
+        let Some((start, end)) = find_query_secret_value_span(&lower, 0) else {
+            break;
+        };
+        s.replace_range(start..end, "[REDACTED]");
+    }
+
+    loop {
+        let lower = s.to_ascii_lowercase();
+        let Some((start, end)) = find_bearer_token_span(&lower, 0) else {
+            break;
+        };
+        s.replace_range(start..end, "[REDACTED]");
+    }
+
+    for (prefix, min_len) in TOKEN_PREFIX_MIN_LEN {
+        let mut pos = 0;
+        while let Some((start, end)) = find_token_prefix_span(&s, prefix, min_len, pos) {
+            s.replace_range(start..end, "[REDACTED]");
+            pos = start + "[REDACTED]".len();
+        }
+    }
+    let mut aws_pos = 0;
+    while let Some((start, end)) = find_aws_access_key_span(&s, aws_pos) {
+        s.replace_range(start..end, "[REDACTED]");
+        aws_pos = start + "[REDACTED]".len();
+    }
+
+    let mut out_lines = Vec::new();
+    let mut in_pem_private_key = false;
+    for line in s.lines() {
+        let lower_raw = line.to_ascii_lowercase();
+        let enters_pem = line_enters_pem_private_key(&lower_raw);
+        let exits_pem = line_exits_pem_private_key(&lower_raw);
+        let pem_active = in_pem_private_key || enters_pem || exits_pem;
+        in_pem_private_key = update_pem_private_key_state(in_pem_private_key, &lower_raw);
+        if pem_active {
+            out_lines.push("[REDACTED]".to_string());
+            continue;
+        }
+
+        let mut scrubbed_line = line.to_string();
+        for _ in 0..8 {
+            let lower = scrubbed_line.to_ascii_lowercase();
+            let Some((start, end)) = find_secret_kv_value_span(&lower) else {
+                break;
+            };
+            scrubbed_line.replace_range(start..end, "[REDACTED]");
+        }
+        if line_has_sensitive_secret(&scrubbed_line) {
+            out_lines.push("[REDACTED]".to_string());
+        } else {
+            out_lines.push(scrubbed_line);
+        }
+    }
+    if s.ends_with('\n') {
+        let mut joined = out_lines.join("\n");
+        joined.push('\n');
+        joined
+    } else {
+        out_lines.join("\n")
+    }
+}
+
+/// Redacts lines containing credentials, API keys, tokens, URL userinfo, or PEM private keys
+/// (and optionally home-directory usernames when `redact_home_paths == true`) before exporting,
+/// copying, or filing bug reports.
+#[must_use]
+pub fn redact_diagnostic_text(raw: &str, redact_home_paths: bool) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut in_pem_private_key = false;
+    for line in raw.lines() {
+        let lower_raw = line.to_ascii_lowercase();
+        let enters_pem = line_enters_pem_private_key(&lower_raw);
+        let exits_pem = line_exits_pem_private_key(&lower_raw);
+        if in_pem_private_key && !enters_pem && !exits_pem && is_pem_boundary_break(line) {
+            in_pem_private_key = false;
+        }
+        let pem_active = in_pem_private_key || enters_pem || exits_pem;
+        in_pem_private_key = update_pem_private_key_state(in_pem_private_key, &lower_raw);
+        if pem_active {
+            out.push_str("[REDACTED SECRET LINE]\n");
+            continue;
+        }
+
+        let processed = if redact_home_paths {
+            redact_home_segments(line)
+        } else {
+            line.to_string()
+        };
+        if line_has_sensitive_secret(&processed) {
+            out.push_str("[REDACTED SECRET LINE]");
+        } else {
+            out.push_str(&processed);
+        }
+        out.push('\n');
+    }
+    out
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -621,8 +2748,20 @@ fn strip_ansi_codes(input: &str) -> String {
     out
 }
 
+struct ParsedFmtLine {
+    entry: DiagnosticEntry,
+    fields: BTreeMap<String, String>,
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
 fn parse_fmt_log_line(raw_line: &str, synthetic_id: u64) -> Option<DiagnosticEntry> {
+    parse_fmt_log_line_with_fields(raw_line, synthetic_id).map(|p| p.entry)
+}
+
+fn parse_fmt_log_line_with_fields(raw_line: &str, synthetic_id: u64) -> Option<ParsedFmtLine> {
     let clean = strip_ansi_codes(raw_line);
+    let has_leading_ws = clean.starts_with(char::is_whitespace);
     let trimmed = clean.trim();
     if trimmed.is_empty() {
         return None;
@@ -631,7 +2770,7 @@ fn parse_fmt_log_line(raw_line: &str, synthetic_id: u64) -> Option<DiagnosticEnt
     let (first, after_first) = split_next_token(trimmed)?;
     let (timestamp, rest) = if let Ok(dt) = DateTime::parse_from_rfc3339(first) {
         (dt.with_timezone(&Utc), after_first.trim_start())
-    } else if matches!(first, "ERROR" | "WARN" | "INFO") {
+    } else if !has_leading_ws && matches!(first, "ERROR" | "WARN" | "INFO") {
         (Utc::now(), trimmed)
     } else {
         return None;
@@ -650,19 +2789,107 @@ fn parse_fmt_log_line(raw_line: &str, synthetic_id: u64) -> Option<DiagnosticEnt
         return None;
     }
 
-    let (source, message) = extract_source_and_message(remainder);
-    if message.is_empty() {
+    let (span_trace, after_spans) = split_span_prefixes(remainder);
+    let (source, after_source) = extract_source_and_message(after_spans);
+    let (callsite, body) = extract_callsite_prefix(after_source);
+    if body.is_empty() {
         return None;
     }
 
-    Some(DiagnosticEntry {
+    let (msg_raw, kv_pairs) = split_message_and_kv_fields(body);
+    let mut fields_map = BTreeMap::new();
+    let mut detail_lines = Vec::new();
+    let mut os_errno = None;
+    let mut error_code = None;
+
+    for (k, v) in kv_pairs {
+        if is_sensitive_key(&k) {
+            detail_lines.push(format!("{k}=[REDACTED]"));
+            continue;
+        }
+        let scrubbed_val = scrub_secret_value(&v);
+        let unquoted = unquote_debug(&scrubbed_val);
+        if k == "os_errno"
+            && os_errno.is_none()
+            && let Ok(code) = unquoted.parse::<i32>()
+        {
+            os_errno = Some(code);
+        } else if k == "error_code" && error_code.is_none() && !unquoted.is_empty() {
+            error_code = Some(unquoted.clone());
+        }
+        fields_map.insert(k.clone(), unquoted);
+        detail_lines.push(format!("{k}={scrubbed_val}"));
+    }
+
+    let final_callsite = callsite.or_else(|| {
+        fields_map
+            .get("callsite")
+            .and_then(|c| normalize_workspace_file(c, None))
+    });
+
+    let (message, detail) = if !msg_raw.is_empty() {
+        let detail = if detail_lines.is_empty() {
+            None
+        } else {
+            Some(truncate_chars(&detail_lines.join("\n"), MAX_DETAIL_CHARS))
+        };
+        (
+            truncate_chars(&scrub_secret_value(msg_raw), MAX_MESSAGE_CHARS),
+            detail,
+        )
+    } else if !detail_lines.is_empty() {
+        (
+            truncate_chars(&detail_lines.join(", "), MAX_MESSAGE_CHARS),
+            None,
+        )
+    } else {
+        return None;
+    };
+
+    let category = infer_diagnostic_category(&source, &message, detail.as_deref(), os_errno);
+
+    let entry = DiagnosticEntry {
         id: synthetic_id,
         timestamp,
         level,
         source,
-        message: truncate_chars(message, MAX_MESSAGE_CHARS),
-        detail: None,
+        message,
+        detail,
         origin: DiagnosticOrigin::PersistedFile,
+        category,
+        error_code,
+        os_errno,
+        callsite: final_callsite,
+        span_trace,
+        ..DiagnosticEntry::default()
+    };
+
+    Some(ParsedFmtLine {
+        entry,
+        fields: fields_map,
+    })
+}
+
+fn extract_session_banner(
+    entry: &DiagnosticEntry,
+    fields: &BTreeMap<String, String>,
+) -> Option<ParsedSessionBanner> {
+    if entry.level != DiagnosticLevel::Info
+        || !entry.source.starts_with("broomie")
+        || !entry.message.contains("session started")
+    {
+        return None;
+    }
+    let session_id = fields.get("session_id").filter(|s| !s.is_empty()).cloned();
+    let app_version = fields.get("version").filter(|s| !s.is_empty()).cloned();
+    let schema_version = fields.get("schema").and_then(|s| s.parse::<i64>().ok());
+    if session_id.is_none() && app_version.is_none() && schema_version.is_none() {
+        return None;
+    }
+    Some(ParsedSessionBanner {
+        session_id,
+        app_version,
+        schema_version,
     })
 }
 
@@ -677,8 +2904,98 @@ fn split_next_token(s: &str) -> Option<(&str, &str)> {
     }
 }
 
+fn split_span_prefixes(remainder: &str) -> (Vec<String>, &str) {
+    let bytes = remainder.as_bytes();
+    let mut pos = 0usize;
+    let mut spans = Vec::new();
+
+    loop {
+        let mut cursor = pos;
+        let mut saw_brace = false;
+        let mut saw_colon = false;
+        while cursor < bytes.len() {
+            let b = bytes[cursor];
+            if b == b'{' {
+                saw_brace = true;
+                break;
+            }
+            if b == b':' {
+                saw_colon = true;
+                break;
+            }
+            if b.is_ascii_whitespace() {
+                break;
+            }
+            cursor += 1;
+        }
+        if !saw_brace {
+            // Allow bare span names (e.g. `read_frame:`) inside an already-started braced span chain.
+            if !spans.is_empty() && saw_colon && cursor > pos {
+                let seg = &remainder[pos..cursor];
+                spans.push(seg.to_string());
+                pos = cursor + 1;
+                if pos < bytes.len() && bytes[pos] == b' ' {
+                    let rest = remainder[pos..].trim_start();
+                    if spans.len() > MAX_SPAN_TRACE_FRAMES {
+                        spans.drain(..spans.len() - MAX_SPAN_TRACE_FRAMES);
+                    }
+                    return (spans, rest);
+                }
+                continue;
+            }
+            break;
+        }
+        let mut depth = 0usize;
+        let mut in_quotes = false;
+        let mut escaped = false;
+        let mut closed_idx = None;
+        while cursor < bytes.len() {
+            let b = bytes[cursor];
+            if in_quotes {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_quotes = false;
+                }
+            } else if b == b'"' {
+                in_quotes = true;
+            } else if b == b'{' {
+                depth += 1;
+            } else if b == b'}' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    closed_idx = Some(cursor);
+                    break;
+                }
+            }
+            cursor += 1;
+        }
+
+        let Some(brace_end) = closed_idx else {
+            break;
+        };
+        if bytes.get(brace_end + 1) != Some(&b':') {
+            break;
+        }
+        let span_str = scrub_secret_value(&remainder[pos..=brace_end]);
+        spans.push(span_str);
+        pos = brace_end + 2;
+        if pos < bytes.len() && bytes[pos] == b' ' {
+            let rest = remainder[pos..].trim_start();
+            if spans.len() > MAX_SPAN_TRACE_FRAMES {
+                spans.drain(..spans.len() - MAX_SPAN_TRACE_FRAMES);
+            }
+            return (spans, rest);
+        }
+    }
+
+    (Vec::new(), remainder)
+}
+
 fn extract_source_and_message(mut remainder: &str) -> (String, &str) {
-    // Skip any leading span prefixes (e.g. `span_name{k=v}: target: message`).
+    // Skip any uncaptured span prefixes ending in `}` if encountered.
     while let Some((prefix, after)) = remainder.split_once(": ") {
         if prefix.ends_with('}') {
             remainder = after.trim_start();
@@ -690,6 +3007,122 @@ fn extract_source_and_message(mut remainder: &str) -> (String, &str) {
         break;
     }
     ("broomie".to_string(), remainder.trim())
+}
+
+fn extract_callsite_prefix(input: &str) -> (Option<String>, &str) {
+    let Some((prefix, after)) = input.split_once(": ") else {
+        return (None, input);
+    };
+    if prefix.contains(char::is_whitespace) || prefix.contains("://") {
+        return (None, input);
+    }
+    let Some((file_part, line_part)) = prefix.rsplit_once(':') else {
+        return (None, input);
+    };
+    if line_part.is_empty()
+        || !line_part.bytes().all(|b| b.is_ascii_digit())
+        || !(file_part.ends_with(".rs") || file_part.contains('/') || file_part.contains('\\'))
+    {
+        return (None, input);
+    }
+    let Ok(line_num) = line_part.parse::<u32>() else {
+        return (None, input);
+    };
+    let normalized = normalize_workspace_file(file_part, Some(line_num));
+    (normalized, after.trim_start())
+}
+
+fn parse_field_key_at(s: &str, idx: usize) -> Option<(&str, usize)> {
+    let bytes = s.as_bytes();
+    if idx >= bytes.len() {
+        return None;
+    }
+    let first = bytes[idx];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    let mut end = idx + 1;
+    while end < bytes.len() {
+        let b = bytes[end];
+        if b == b'=' {
+            return Some((&s[idx..end], end + 1));
+        }
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' {
+            end += 1;
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn split_message_and_kv_fields(body: &str) -> (&str, Vec<(String, String)>) {
+    let bytes = body.as_bytes();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+
+    let mut field_starts: Vec<(usize, String, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'"' => in_quotes = true,
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            _ => {}
+        }
+
+        let at_token_start = i == 0 || bytes[i - 1] == b' ';
+        if at_token_start
+            && paren_depth == 0
+            && bracket_depth == 0
+            && brace_depth == 0
+            && !in_quotes
+            && let Some((key, val_start)) = parse_field_key_at(body, i)
+        {
+            field_starts.push((i, key.to_string(), val_start));
+            i = val_start;
+            continue;
+        }
+        i += 1;
+    }
+
+    if field_starts.is_empty() {
+        return (body.trim(), Vec::new());
+    }
+
+    let first_start = field_starts[0].0;
+    let message = body[..first_start].trim();
+    let mut pairs = Vec::with_capacity(field_starts.len());
+    for (idx, (_, key, val_start)) in field_starts.iter().enumerate() {
+        let val_end = if idx + 1 < field_starts.len() {
+            field_starts[idx + 1].0
+        } else {
+            body.len()
+        };
+        let val = body[*val_start..val_end].trim();
+        pairs.push((key.clone(), val.to_string()));
+    }
+    (message, pairs)
 }
 
 #[cfg(test)]
@@ -900,6 +3333,7 @@ mod tests {
             message: "Refused to remove protected path".to_string(),
             detail: Some("path=/etc/passwd".to_string()),
             origin: DiagnosticOrigin::Live,
+            ..DiagnosticEntry::default()
         };
 
         let report = format_bug_report(&entry, &profile);
@@ -1056,5 +3490,668 @@ mod tests {
 
         assert_eq!(entries[2].level, DiagnosticLevel::Info);
         assert_eq!(entries[2].source, "broomie_pad");
+    }
+
+    #[test]
+    fn suppress_benign_upstream_layer_and_diag_layer_drop_only_winit_invalid_display_id_warn() {
+        #[derive(Clone, Default)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("lock").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let buf = SharedBuf::default();
+        let store = Arc::new(DiagnosticLogStore::new(32));
+        let fmt_layer = SuppressBenignUpstreamLayer::new(
+            tracing_subscriber::fmt::layer()
+                .with_writer(buf.clone())
+                .with_ansi(false),
+        )
+        .with_filter(tracing_subscriber::EnvFilter::new("info"));
+
+        let subscriber = tracing_subscriber::registry()
+            .with(fmt_layer)
+            .with(TracingDiagnosticLayer::with_store(store.clone()));
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(
+                target: "winit::platform_impl::macos::window_delegate",
+                display_id = 12u32,
+                "got screen with invalid display ID"
+            );
+            tracing::warn!(
+                target: "winit::platform_impl::macos::window_delegate",
+                message = "got screen with invalid display ID"
+            );
+            tracing::error!(
+                target: "winit::platform_impl::macos::window_delegate",
+                display_id = 12u32,
+                "got screen with invalid display ID"
+            );
+            tracing::warn!(
+                target: "winit::platform_impl::macos::window_delegate",
+                "failed to determine the theme of the appearance"
+            );
+            tracing::warn!(
+                target: "broomie_gui::clean",
+                "real broomie warning"
+            );
+        });
+
+        let log_text = String::from_utf8(buf.0.lock().expect("lock").clone()).expect("utf8");
+        assert!(
+            !log_text.contains("WARN winit::platform_impl::macos::window_delegate: got screen with invalid display ID"),
+            "benign winit WARN must not be written to log file: {log_text}"
+        );
+        assert!(
+            log_text.contains("ERROR winit::platform_impl::macos::window_delegate"),
+            "winit ERROR must be preserved: {log_text}"
+        );
+        assert!(
+            log_text.contains("failed to determine the theme of the appearance"),
+            "other winit WARNs must be preserved: {log_text}"
+        );
+        assert!(
+            log_text.contains("real broomie warning"),
+            "broomie* WARNs must be preserved: {log_text}"
+        );
+
+        let snap = store.snapshot();
+        assert_eq!(snap.len(), 3);
+        assert!(snap.iter().all(|e| !(e.level == DiagnosticLevel::Warn
+            && e.source == "winit::platform_impl::macos::window_delegate"
+            && e.message.contains("got screen with invalid display ID"))));
+        assert!(snap.iter().any(|e| e.level == DiagnosticLevel::Error
+            && e.source == "winit::platform_impl::macos::window_delegate"));
+        assert!(snap.iter().any(|e| e.level == DiagnosticLevel::Warn
+            && e.message.contains("failed to determine the theme")));
+        assert!(
+            snap.iter()
+                .any(|e| e.level == DiagnosticLevel::Warn && e.source == "broomie_gui::clean")
+        );
+    }
+
+    #[test]
+    fn persisted_log_filters_benign_winit_and_resolved_schema_warnings_preserving_future_and_live()
+    {
+        let tmp = TempDir::new().expect("tempdir");
+        let log_path = tmp.path().join("broomie.log");
+        std::fs::write(
+            &log_path,
+            "2026-12-07T16:10:00Z  WARN winit::platform_impl::macos::window_delegate: got screen with invalid display ID display_id=1\n\
+             2026-12-07T16:10:01Z ERROR winit::platform_impl::macos::window_delegate: got screen with invalid display ID display_id=2\n\
+             2026-12-07T16:10:02Z  WARN winit::platform_impl::macos::window_delegate: failed to determine the theme of the appearance\n\
+             2026-12-07T16:10:03Z  WARN broomie_core::engine: telemetry database uses a newer schema version than supported by this build; continuing with local telemetry storage disabled err=invalid stored data: database schema version 7 is newer than supported version 1 path=/Users/a/telemetry.db supported_schema=1\n\
+             2026-12-07T16:10:04Z  WARN broomie_core::engine: telemetry database uses a newer schema version than supported by this build; continuing with local telemetry storage disabled err=invalid stored data: database schema version 99 is newer than supported version 11 path=/Users/a/telemetry.db supported_schema=11\n\
+             2026-12-07T16:10:05Z  WARN broomie_old: real historical v0.5.0 warning\n",
+        )
+        .expect("write synthetic log");
+
+        let entries = read_recent_log_file_after(&log_path, 50, None);
+        assert_eq!(entries.len(), 4);
+        assert!(!entries.iter().any(|e| e.level == DiagnosticLevel::Warn
+            && e.source == "winit::platform_impl::macos::window_delegate"
+            && e.message.contains("invalid display ID")));
+        assert!(!entries.iter().any(|e| {
+            e.message
+                .contains("database schema version 7 is newer than supported version 1")
+        }));
+        assert!(entries.iter().any(|e| e.level == DiagnosticLevel::Error
+            && e.source == "winit::platform_impl::macos::window_delegate"));
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.message.contains("failed to determine the theme"))
+        );
+        assert!(entries.iter().any(|e| {
+            e.message
+                .contains("database schema version 99 is newer than supported version 11")
+                || e.detail.as_deref().is_some_and(|d| {
+                    d.contains("database schema version 99 is newer than supported version 11")
+                })
+        }));
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.message.contains("real historical v0.5.0 warning"))
+        );
+
+        // Live schema warnings are NEVER suppressed by `is_resolved_historical_schema_warning`,
+        // even if text matches v7/v1.
+        let live_schema_warn = DiagnosticEntry {
+            id: 1,
+            timestamp: Utc::now(),
+            level: DiagnosticLevel::Warn,
+            source: "broomie_core::engine".to_string(),
+            message: "database schema version 7 is newer than supported version 1".to_string(),
+            detail: None,
+            origin: DiagnosticOrigin::Live,
+            ..DiagnosticEntry::default()
+        };
+        assert!(!is_resolved_historical_schema_warning(
+            &live_schema_warn,
+            broomie_storage::LATEST_SCHEMA_VERSION
+        ));
+
+        let persisted_v7_v1 = DiagnosticEntry {
+            origin: DiagnosticOrigin::PersistedFile,
+            ..live_schema_warn.clone()
+        };
+        assert!(is_resolved_historical_schema_warning(
+            &persisted_v7_v1,
+            broomie_storage::LATEST_SCHEMA_VERSION
+        ));
+
+        let persisted_v99_v11 = DiagnosticEntry {
+            origin: DiagnosticOrigin::PersistedFile,
+            message: "database schema version 99 is newer than supported version 11".to_string(),
+            ..live_schema_warn
+        };
+        assert!(!is_resolved_historical_schema_warning(
+            &persisted_v99_v11,
+            broomie_storage::LATEST_SCHEMA_VERSION
+        ));
+    }
+
+    #[test]
+    fn legacy_diagnostic_entry_json_deserializes_with_defaults() {
+        let legacy_json = serde_json::json!({
+            "id": 99,
+            "timestamp": "2026-12-04T14:17:00Z",
+            "level": "Warn",
+            "source": "broomie_core::daemon::client",
+            "message": "legacy warning without new metadata",
+            "detail": "generation=1"
+        });
+        let entry: DiagnosticEntry =
+            serde_json::from_value(legacy_json).expect("deserialize legacy JSON");
+        assert_eq!(entry.id, 99);
+        assert_eq!(entry.origin, DiagnosticOrigin::Live);
+        assert_eq!(entry.category, DiagnosticCategory::General);
+        assert_eq!(entry.occurrence_count, 1);
+        assert!(entry.span_trace.is_empty());
+        assert!(entry.error_code.is_none());
+        assert!(entry.os_errno.is_none());
+        assert!(entry.callsite.is_none());
+        assert!(entry.module_path.is_none());
+        assert!(entry.thread_name.is_none());
+        assert!(entry.session_id.is_none());
+        assert!(entry.app_version.is_none());
+        assert!(entry.schema_version.is_none());
+        assert!(entry.first_seen_at.is_none());
+        assert!(entry.last_seen_at.is_none());
+    }
+
+    #[test]
+    fn tracing_layer_captures_callsite_thread_span_chain_errno_and_scrubs_value_secrets() {
+        let store = Arc::new(DiagnosticLogStore::new(32));
+        let subscriber =
+            tracing_subscriber::registry().with(TracingDiagnosticLayer::with_store(store.clone()));
+
+        tracing::subscriber::with_default(subscriber, || {
+            let outer = tracing::info_span!("core_cmd", feature = "Cleaner -> CleanItems");
+            let _outer_guard = outer.enter();
+            let inner =
+                tracing::info_span!("clean_item", mode = "Trash", token = "ghp_spansecret123456");
+            let _inner_guard = inner.enter();
+            tracing::error!(
+                os_errno = 1i32,
+                error_code = "FS_EPERM",
+                err = "request to https://alice:hunter2@proxy.internal/dl?token=tok_q_123&X-Amz-Signature=sig_val_99 failed with ghp_1234567890abcdef and AKIAIOSFODNN7EXAMPLE",
+                "operation not permitted"
+            );
+        });
+
+        let snap = store.snapshot();
+        assert_eq!(snap.len(), 1);
+        let entry = &snap[0];
+        assert_eq!(entry.level, DiagnosticLevel::Error);
+        assert_eq!(entry.category, DiagnosticCategory::TccPermission);
+        assert_eq!(entry.os_errno, Some(1));
+        assert_eq!(entry.error_code.as_deref(), Some("FS_EPERM"));
+        let callsite = entry.callsite.as_deref().expect("callsite");
+        assert!(
+            callsite.starts_with("crates/broomie-core/src/diagnostics.rs:"),
+            "expected workspace-normalized callsite, got {callsite}"
+        );
+        assert!(entry.thread_name.is_some(), "thread_name must be captured");
+        assert_eq!(entry.span_trace.len(), 2);
+        assert!(entry.span_trace[0].starts_with("core_cmd{"));
+        assert!(entry.span_trace[1].contains("token=[REDACTED]"));
+        assert!(entry.session_id.is_some());
+        assert_eq!(
+            entry.app_version.as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(
+            entry.schema_version,
+            Some(broomie_storage::LATEST_SCHEMA_VERSION)
+        );
+
+        let detail = entry.detail.as_deref().expect("detail");
+        assert!(detail.contains("proxy.internal/dl"));
+        for leaked in [
+            "hunter2",
+            "tok_q_123",
+            "sig_val_99",
+            "ghp_1234567890abcdef",
+            "AKIAIOSFODNN7EXAMPLE",
+            "ghp_spansecret123456",
+        ] {
+            assert!(
+                !detail.contains(leaked)
+                    && !entry.message.contains(leaked)
+                    && !entry.span_trace.iter().any(|s| s.contains(leaked)),
+                "secret `{leaked}` leaked in captured entry: {entry:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn burst_dedup_collapses_identical_events_and_tracks_first_last_timestamps() {
+        let store = DiagnosticLogStore::new(3);
+        let base_ts = DateTime::parse_from_rfc3339("2026-12-08T11:00:00Z")
+            .expect("ts")
+            .with_timezone(&Utc);
+
+        let root_cause = store.record_entry(DiagnosticEntry {
+            timestamp: base_ts - chrono::Duration::seconds(10),
+            level: DiagnosticLevel::Error,
+            source: "broomie_core::daemon::client".to_string(),
+            message: "initial root-cause error".to_string(),
+            origin: DiagnosticOrigin::Live,
+            ..DiagnosticEntry::default()
+        });
+        assert_eq!(root_cause.id, 1);
+
+        let mut first_burst_id = 0;
+        for i in 0..10 {
+            let ts = base_ts + chrono::Duration::milliseconds(i * 500);
+            let recorded = store.record_entry(DiagnosticEntry {
+                timestamp: ts,
+                level: DiagnosticLevel::Warn,
+                source: "broomie_cleaners::fs_util".to_string(),
+                message: "Operation not permitted".to_string(),
+                detail: Some(format!("path=/tmp/locked-{i}")),
+                callsite: Some("crates/broomie-cleaners/src/fs_util.rs:284".to_string()),
+                origin: DiagnosticOrigin::Live,
+                ..DiagnosticEntry::default()
+            });
+            if i == 0 {
+                first_burst_id = recorded.id;
+            }
+        }
+
+        let snap = store.snapshot();
+        assert_eq!(
+            snap.len(),
+            2,
+            "burst must collapse to 1 entry and preserve earlier root cause"
+        );
+        assert_eq!(snap[0].message, "Operation not permitted");
+        assert_eq!(snap[0].occurrence_count, 10);
+        assert_eq!(snap[0].first_seen_at, Some(base_ts));
+        assert_eq!(
+            snap[0].last_seen_at,
+            Some(base_ts + chrono::Duration::milliseconds(4500))
+        );
+        assert!(snap[0].first_seen_at <= snap[0].last_seen_at);
+        assert!(
+            snap[0]
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("latest_sample:")),
+            "distinct detail sample should be recorded once"
+        );
+        assert_eq!(snap[1].message, "initial root-cause error");
+
+        let updates = store.entries_since(first_burst_id);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].occurrence_count, 10);
+
+        // An occurrence > 60s later creates a fresh entry instead of collapsing.
+        let after_window = store.record_entry(DiagnosticEntry {
+            timestamp: base_ts + chrono::Duration::seconds(70),
+            level: DiagnosticLevel::Warn,
+            source: "broomie_cleaners::fs_util".to_string(),
+            message: "Operation not permitted".to_string(),
+            callsite: Some("crates/broomie-cleaners/src/fs_util.rs:284".to_string()),
+            origin: DiagnosticOrigin::Live,
+            ..DiagnosticEntry::default()
+        });
+        assert_eq!(after_window.occurrence_count, 1);
+        assert_eq!(store.snapshot().len(), 3);
+    }
+
+    #[test]
+    fn persisted_log_parser_attributes_session_banner_spans_callsite_and_structured_details() {
+        let tmp = TempDir::new().expect("tempdir");
+        let log_path = tmp.path().join("broomie.log");
+        std::fs::write(
+            &log_path,
+            "2026-12-08T10:00:00Z  INFO broomie_cli: crates/broomie-cli/src/main.rs:150: broomie-tui session started session_id=tui-100-aaa111 version=0.9.0 build_id=core:0.9.0-p1-1111 schema=7 target=linux arch=x86_64\n\
+             2026-12-08T10:01:00Z  WARN core_cmd{feature=\"Cleaner -> CleanItems\"}: broomie_core::safety: crates/broomie-core/src/safety.rs:2349: failed to trash item path=/tmp/protected os_errno=1 error_code=\"FS_EPERM\"\n\
+             \tcaused by: Operation not permitted\n\
+             2026-12-08T11:00:00Z  INFO broomie_gui: crates/broomie-gui/src/main.rs:134: broomie-gui session started session_id=gui-200-bbb222 version=1.0.1 build_id=core:1.0.1-p1-2222 schema=11 target=macos arch=aarch64\n\
+             2026-12-08T11:05:00Z ERROR daemon_reader{gen=1}:read_frame: broomie_core::daemon::client: /Users/devuser/src/broomie/crates/broomie-core/src/daemon/client.rs:781: daemon IPC reader error generation=1 error_code=IPC_READ os_errno=13\n",
+        )
+        .expect("write multi-session log");
+
+        let entries = read_recent_log_file_after(&log_path, 50, None);
+        // Newest-first: 2 warnings/errors + 2 session banners = 4 entries
+        assert_eq!(entries.len(), 4);
+
+        let latest = &entries[0];
+        assert_eq!(latest.level, DiagnosticLevel::Error);
+        assert_eq!(latest.session_id.as_deref(), Some("gui-200-bbb222"));
+        assert_eq!(latest.app_version.as_deref(), Some("1.0.1"));
+        assert_eq!(latest.schema_version, Some(11));
+        assert_eq!(
+            latest.callsite.as_deref(),
+            Some("crates/broomie-core/src/daemon/client.rs:781")
+        );
+        assert_eq!(
+            latest.span_trace,
+            vec!["daemon_reader{gen=1}".to_string(), "read_frame".to_string()]
+        );
+        assert_eq!(latest.error_code.as_deref(), Some("IPC_READ"));
+        assert_eq!(latest.os_errno, Some(13));
+        assert_eq!(latest.category, DiagnosticCategory::Ipc);
+        assert_eq!(latest.message, "daemon IPC reader error");
+        let latest_detail = latest.detail.as_deref().expect("latest detail");
+        assert!(latest_detail.contains("generation=1"));
+
+        let older_warn = &entries[2];
+        assert_eq!(older_warn.level, DiagnosticLevel::Warn);
+        assert_eq!(older_warn.session_id.as_deref(), Some("tui-100-aaa111"));
+        assert_eq!(older_warn.app_version.as_deref(), Some("0.9.0"));
+        assert_eq!(older_warn.schema_version, Some(7));
+        assert_eq!(
+            older_warn.callsite.as_deref(),
+            Some("crates/broomie-core/src/safety.rs:2349")
+        );
+        assert_eq!(
+            older_warn.span_trace,
+            vec!["core_cmd{feature=\"Cleaner -> CleanItems\"}".to_string()]
+        );
+        assert_eq!(older_warn.os_errno, Some(1));
+        assert_eq!(older_warn.error_code.as_deref(), Some("FS_EPERM"));
+        assert_eq!(older_warn.category, DiagnosticCategory::TccPermission);
+        assert_eq!(older_warn.message, "failed to trash item");
+        let older_detail = older_warn.detail.as_deref().expect("older detail");
+        assert!(older_detail.contains("path=/tmp/protected"));
+        assert!(older_detail.contains("caused by: Operation not permitted"));
+    }
+
+    #[test]
+    fn breadcrumb_store_caps_at_15_and_renders_in_redacted_report() {
+        let store = BreadcrumbStore::default();
+        for i in 0..18 {
+            if i == 17 {
+                store.record(
+                    BreadcrumbKind::Cmd,
+                    "Fetch https://bob:superpass@example.com/dl?api_key=vt999",
+                );
+            } else {
+                store.record(BreadcrumbKind::Nav, format!("Section -> View {i}"));
+            }
+        }
+        let crumbs = store.snapshot();
+        assert_eq!(crumbs.len(), DEFAULT_BREADCRUMB_CAPACITY);
+        assert_eq!(crumbs[0].summary, "Section -> View 3");
+        let last_summary = &crumbs[14].summary;
+        assert!(!last_summary.contains("superpass"));
+        assert!(!last_summary.contains("vt999"));
+        assert!(last_summary.contains("example.com"));
+
+        let profile = test_profile();
+        let env = DiagnosticEnvironment {
+            ui_frontend: "GUI".to_string(),
+            build_id: "core:1.0.1-p1-abcd".to_string(),
+            git_sha: Some("deadbeef".to_string()),
+            build_target: "release / x86_64-unknown-linux-gnu".to_string(),
+            session_id: "gui-123-456abc".to_string(),
+            schema_version: 11,
+            runtime_mode: "Daemon (pid=42, gen=1)".to_string(),
+            install_source: "StandaloneBinary".to_string(),
+            macos_signing_mode: Some("LocalCertificate".to_string()),
+            tcc_fda_status: Some("Granted".to_string()),
+            ui_mode: "Power".to_string(),
+            active_view: "Storage -> Large & Old Files".to_string(),
+            locale: "en".to_string(),
+            breadcrumbs: crumbs,
+        };
+
+        let mut entry = DiagnosticEntry::new(
+            7,
+            Utc::now(),
+            DiagnosticLevel::Error,
+            "broomie_core::safety",
+            "Authentication failed: wrong password",
+            Some(
+                "safe_path=/etc/passwd\n\
+                 mac_path=/Users/alice/.ssh/id_ed25519\n\
+                 win_path=C:\\Users\\bob\\AppData\\Local\n\
+                 unc_path=\\\\Users\\\\carol\\Cache\n\
+                 leak_gh=ghp_1234567890abcdef\n\
+                 leak_aws=AKIAIOSFODNN7EXAMPLE\n\
+                 leak_q=https://example.invalid/x?token=secret123&sig=abc123\n\
+                 leak_url=https://alice:toppass@proxy.internal:8080/api\n\
+                 -----BEGIN OPENSSH PRIVATE KEY-----"
+                    .to_string(),
+            ),
+            DiagnosticOrigin::Live,
+        );
+        entry.error_code = Some("FS_EPERM".to_string());
+        entry.os_errno = Some(1);
+        entry.callsite = Some("crates/broomie-core/src/safety.rs:2349".to_string());
+        entry.thread_name = Some("tokio-runtime-worker".to_string());
+        entry.span_trace = vec!["core_cmd{feature=\"Clean\"}".to_string()];
+        entry.occurrence_count = 3;
+
+        let single_raw = format_bug_report_with_env(&entry, &profile, Some(&env));
+        let single_redacted = redact_diagnostic_text(&single_raw, true);
+        assert!(single_redacted.contains("core:1.0.1-p1-abcd"));
+        assert!(single_redacted.contains("sha deadbeef"));
+        assert!(single_redacted.contains("Daemon (pid=42, gen=1)"));
+        assert!(single_redacted.contains("Storage -> Large & Old Files"));
+        assert!(single_redacted.contains("### Recent Breadcrumbs"));
+        assert!(single_redacted.contains("Authentication failed: wrong password"));
+        assert!(single_redacted.contains("safe_path=/etc/passwd"));
+        assert!(single_redacted.contains("/Users/<user>/.ssh/id_ed25519"));
+        assert!(single_redacted.contains("C:\\Users\\<user>\\AppData\\Local"));
+        assert!(single_redacted.contains("\\\\Users\\\\<user>\\Cache"));
+
+        for secret in [
+            "alice",
+            "ghp_1234567890abcdef",
+            "AKIAIOSFODNN7EXAMPLE",
+            "secret123",
+            "abc123",
+            "toppass",
+            "OPENSSH PRIVATE KEY",
+        ] {
+            assert!(
+                !single_redacted.contains(secret),
+                "sensitive text `{secret}` must be redacted:\n{single_redacted}"
+            );
+        }
+
+        let bundle_raw =
+            format_bundle_report(&[&entry], &profile, Some(&env), Some("Severity=Errors"));
+        let bundle_redacted = redact_diagnostic_text(&bundle_raw, true);
+        assert!(bundle_redacted.contains("## Broomie Diagnostic Report (1 entry)"));
+        assert!(bundle_redacted.contains("Severity=Errors"));
+        assert!(bundle_redacted.contains("### Recent Breadcrumbs"));
+        assert!(!bundle_redacted.contains("ghp_1234567890abcdef"));
+    }
+
+    #[test]
+    fn rotate_log_file_if_oversized_rotates_to_dot_1_without_losing_new_writes() {
+        let tmp = TempDir::new().expect("tempdir");
+        let log_path = tmp.path().join("broomie.log");
+        let rotated_path = tmp.path().join("broomie.log.1");
+
+        // Missing file is a no-op.
+        assert!(!rotate_log_file_if_oversized(&log_path, 128).expect("missing"));
+
+        // Under-threshold file is not rotated.
+        std::fs::write(&log_path, b"small log\n").expect("write small");
+        assert!(!rotate_log_file_if_oversized(&log_path, 128).expect("under limit"));
+        assert!(log_path.exists());
+        assert!(!rotated_path.exists());
+
+        // Over-threshold file rotates to `.1` and preserves subsequent writes to fresh file.
+        let oversized = vec![b'x'; 256];
+        std::fs::write(&log_path, &oversized).expect("write oversized");
+        assert!(rotate_log_file_if_oversized(&log_path, 128).expect("oversized"));
+        assert!(!log_path.exists());
+        assert_eq!(std::fs::read(&rotated_path).expect("read .1"), oversized);
+
+        std::fs::write(&log_path, b"new session line\n").expect("write new session");
+        assert_eq!(
+            std::fs::read_to_string(&log_path).expect("read new"),
+            "new session line\n"
+        );
+        assert_eq!(
+            std::fs::read(&rotated_path).expect("read .1 kept"),
+            oversized
+        );
+    }
+
+    #[test]
+    fn redacts_multiline_pem_private_key_bodies_across_report_and_persisted_logs() {
+        let pem_text = "\
+safe_before=true
+-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
+Proc-Type: 4,ENCRYPTED
+DEK-Info: AES-128-CBC,0123456789ABCDEF
+
+AAAAE2VjZHNhLXNoYTItbmlzdHAyNTY=
+-----END OPENSSH PRIVATE KEY-----
+safe_after=true";
+
+        let redacted_report = redact_diagnostic_text(pem_text, true);
+        assert!(redacted_report.contains("safe_before=true"));
+        assert!(redacted_report.contains("safe_after=true"));
+        for secret in [
+            "OPENSSH PRIVATE KEY",
+            "b3BlbnNzaC1rZXktdjE",
+            "Proc-Type",
+            "DEK-Info",
+            "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTY=",
+        ] {
+            assert!(
+                !redacted_report.contains(secret),
+                "PEM line `{secret}` leaked in redact_diagnostic_text:\n{redacted_report}"
+            );
+        }
+
+        let scrubbed = scrub_secret_value(pem_text);
+        assert!(scrubbed.contains("safe_before=true"));
+        assert!(scrubbed.contains("safe_after=true"));
+        assert!(!scrubbed.contains("b3BlbnNzaC1rZXktdjE"));
+        assert!(!scrubbed.contains("AAAAE2VjZHNhLXNoYTItbmlzdHAyNTY="));
+
+        let tmp = TempDir::new().expect("tempdir");
+        let log_path = tmp.path().join("broomie.log");
+        std::fs::write(
+            &log_path,
+            "2026-12-08T12:00:00Z ERROR broomie_core::auth: key load failed path=/etc/ssh\n\
+             -----BEGIN RSA PRIVATE KEY-----\n\
+             MIIEowIBAAKCAQEAsecretbase64bodyline1\n\
+             MIIEowIBAAKCAQEAsecretbase64bodyline2\n\
+             -----END RSA PRIVATE KEY-----\n\
+             caused by: permission denied\n\
+             2026-12-08T12:00:01Z  WARN broomie_core::auth: inline pem=-----BEGIN EC PRIVATE KEY-----\n\
+             MHcCAQEEIInlineEcBodySecretLine\n\
+             -----END EC PRIVATE KEY-----\n\
+             trailing ok line\n",
+        )
+        .expect("write log");
+
+        let entries = read_recent_log_file_after(&log_path, 20, None);
+        assert_eq!(entries.len(), 2);
+        for entry in &entries {
+            let detail = entry.detail.as_deref().unwrap_or("");
+            for secret in [
+                "RSA PRIVATE KEY",
+                "EC PRIVATE KEY",
+                "secretbase64bodyline1",
+                "secretbase64bodyline2",
+                "MHcCAQEEIInlineEcBodySecretLine",
+            ] {
+                assert!(
+                    !entry.message.contains(secret) && !detail.contains(secret),
+                    "PEM line `{secret}` leaked in persisted log entry: {entry:?}"
+                );
+            }
+        }
+        assert!(
+            entries[1]
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("caused by: permission denied"))
+        );
+        assert!(
+            entries[0]
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("trailing ok line"))
+        );
+    }
+
+    #[test]
+    fn redacts_arbitrary_windows_drive_home_paths_and_escaped_quotes_in_secret_kv() {
+        let paths_input = "\
+d_win=D:\\Users\\alice\\AppData\\Local\n\
+d_slash=D:/Users/bob/.ssh/id_ed25519\n\
+z_escaped=z:\\\\Users\\\\carol\\\\Documents\n\
+e_file=file:///E:/Users/dave/cache\n\
+already=D:\\Users\\<user>\\kept\n\
+unc=\\\\Users\\\\erin\\Share\n\
+rel=\\Users\\frank\\Docs";
+        let redacted_paths = redact_diagnostic_text(paths_input, true);
+        assert!(redacted_paths.contains("D:\\Users\\<user>\\AppData\\Local"));
+        assert!(redacted_paths.contains("D:/Users/<user>/.ssh/id_ed25519"));
+        assert!(redacted_paths.contains("z:\\\\Users\\\\<user>\\\\Documents"));
+        assert!(redacted_paths.contains("file:///E:/Users/<user>/cache"));
+        assert!(redacted_paths.contains("already=D:\\Users\\<user>\\kept"));
+        assert!(redacted_paths.contains("unc=\\\\Users\\\\<user>\\Share"));
+        assert!(redacted_paths.contains("rel=\\Users\\<user>\\Docs"));
+        for user in ["alice", "bob", "carol", "dave", "erin", "frank"] {
+            assert!(
+                !redacted_paths.contains(user),
+                "username `{user}` leaked:\n{redacted_paths}"
+            );
+        }
+
+        let escaped_secret_line =
+            r#"{"password":"abc\"tail_secret_123","api_key":"k\\","safe":"visible_ok"}"#;
+        let scrubbed = scrub_secret_value(escaped_secret_line);
+        assert!(
+            !scrubbed.contains("tail_secret_123") && !scrubbed.contains("abc"),
+            "escaped quote tail leaked in scrub_secret_value: {scrubbed}"
+        );
+        assert!(
+            scrubbed.contains("\"safe\":\"visible_ok\""),
+            "escaped backslash before closing quote over-redacted safe sibling field: {scrubbed}"
+        );
+
+        let redacted_kv = redact_diagnostic_text(r#"password="part1\"part2_secret""#, false);
+        assert_eq!(redacted_kv.trim_end(), "[REDACTED SECRET LINE]");
     }
 }

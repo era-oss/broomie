@@ -1,23 +1,25 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use broomie_core::analyzer::{
     AgeMatrixCell, AppPermissionEntry, AppRemnant, BadExtensionEntry, BasketItem,
     BatchUninstallItem, BatchUninstallReport, BrokenFileEntry, BrokenFilesReport,
-    BrowserExtensionInfo, CollectorBasket, ConfigReference, DedupeAction, DiskColorMode,
-    DiskSizeBasis, DiskSnapshotDiff, DiskTreeNode, DiskTreeScanExtras, DuplicateGroup,
-    DuplicateReport, ExtensionBreakdownEntry, FilenameSanitizeApplyResult, FilenameSanitizeReport,
-    FlatFileEntry, HiddenSpaceInsight, HygieneScanReport, InstallDiffReport, InstallSnapshot,
-    InstalledApp, LargeFileEntry, MachineBundle, MachineBundleDiff, McpSecretMigrationResult,
-    McpSecurityReport, MediaDuplicateGroup, MediaDuplicateReport, MediaElfHygieneReport, MediaItem,
-    MediaKind, MimeHistogramEntry, NestedBarRow, NodeProvenanceFlags, OrphanedAppEntry,
-    OutdatedReport, PackageOwnershipReport, PersistenceAuditReport, PersistenceEntry,
-    PrivacyPermissionsReport, PupScanReport, RemnantConfidence, RemoteSshScanReport,
-    SecretHygieneFinding, SecretHygieneReport, SmartSelectStrategy, StartupEntry, UpgradePlan,
-    UpgradePlanItem, VolumeSpaceBreakdown, WorktreeReflinkReport, ZeroLossDedupeReport,
-    build_age_matrix_and_mime_histogram, build_flat_file_index, build_nested_bar_rows,
-    is_sparse_file_entry, official_uninstaller_warning,
+    BrowserExtensionInfo, BtrfsCompsizeReport, CollectorBasket, ConfigReference, DedupeAction,
+    DiskColorMode, DiskSizeBasis, DiskSnapshotDiff, DiskTreeNode, DiskTreeScanExtras,
+    DuplicateGroup, DuplicateReport, ExtensionBreakdownEntry, FilenameSanitizeApplyResult,
+    FilenameSanitizeReport, FlatFileEntry, HiddenSpaceInsight, HygieneScanReport,
+    InstallDiffReport, InstallSnapshot, InstalledApp, LargeFileEntry, MachineBundle,
+    MachineBundleDiff, McpSecretMigrationResult, McpSecurityReport, MediaDuplicateGroup,
+    MediaDuplicateReport, MediaElfHygieneReport, MediaItem, MediaKind, MimeHistogramEntry,
+    NestedBarRow, NodeProvenanceFlags, OrphanedAppEntry, OutdatedReport, PackageOwnershipReport,
+    PersistenceAuditReport, PersistenceEntry, PrivacyPermissionsReport, PupScanReport,
+    RemnantConfidence, RemoteSshScanReport, SecretHygieneFinding, SecretHygieneReport,
+    SmartSelectStrategy, StartupEntry, UpgradePlan, UpgradePlanItem, VolumeSpaceBreakdown,
+    WorktreeReflinkReport, ZeroLossDedupeReport, build_age_matrix_and_mime_histogram,
+    build_flat_file_index, build_nested_bar_rows, is_sparse_file_entry,
+    official_uninstaller_warning,
 };
 use broomie_core::cleaners::dev::docker::{
     DOCKER_SYSTEM_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID, conflicting_prune_item_ids,
@@ -39,9 +41,9 @@ use broomie_core::monitor::{
     compute_health_score_with_hardware,
 };
 use broomie_core::platform::{
-    ElevationCredential, ElevationPassword, ElevationPlan, ElevationTool, FileLockReport, OsKind,
-    PickedWindowTarget, PlatformProfile, PrivilegeLevel, StandardPaths, TrustStatus,
-    VolumeSanitizationProfile,
+    ElevationCredential, ElevationPassword, ElevationPlan, ElevationTool, FileLockReport,
+    MountedVolumeInfo, OsKind, PickedWindowTarget, PlatformProfile, PrivilegeLevel, StandardPaths,
+    TrustStatus, VolumeSanitizationProfile,
 };
 use broomie_core::recovery::{
     AcrStitchOptions, AcrStitchReport, AuditUndoSession, ConflictPolicy, DdrescueOptions,
@@ -62,18 +64,22 @@ use broomie_core::storage::{
     TriggerRuleRecord, VaultEntryRecord,
 };
 use broomie_core::{
-    AgentFlightSessionSummary, AutoStartStatus, BackendMode, BackendRuntimeInfo, BackgroundJobInfo,
-    BackgroundJobState, BasketItemRiskReport, BroomieConfig, CleanSummary, CleanupPlan,
-    CoreCommand, DaemonStatusInfo, DatasetStatusEntry, DeletionMode, DevInfraInventory,
-    DiagnosticCounts, DiagnosticEntry, DiagnosticLevel, DiagnosticOrigin, ElevationPreference,
+    ActiveCleanBlockersReport, AgentFlightSessionSummary, AutoStartStatus, BackendMode,
+    BackendRuntimeInfo, BackgroundJobInfo, BackgroundJobState, BasketItemRiskReport,
+    BreadcrumbKind, BroomieConfig, CleanSummary, CleanupPlan, CoreCommand, DaemonStatusInfo,
+    DatasetPackKind, DatasetStatusEntry, DeletionMode, DevInfraInventory, DiagnosticCounts,
+    DiagnosticEntry, DiagnosticEnvironment, DiagnosticLevel, DiagnosticOrigin, ElevationPreference,
     ExplainerKind, FlightRewindReport, HelperServiceStatus, HiddenSpaceInsightAction, IconSet,
     Language, OptimizationAction, OptimizationRecommendation, OptimizationReport,
     PlainEnglishExplanation, QuitProcessTarget, RecoverySessionSummary, ResolvedSupportedAgent,
     ScanSummary, SignedCleanupProposal, SlimCandidate, SlimExecutionOutcome, SmartCareApplyResult,
-    SmartCareReport, ThemeKind, TouchIdStatus, UniversalUpgradeApplyResult, UpdateApplyResult,
-    UpdateCheckResult, UpdateInstallTarget, UpdatePackage, VerifiedProposalInspection,
-    VirusTotalHashVerdict, build_slim_execution_plan, clean_item_from_hygiene_path,
-    detect_update_install_target, load_logs_cleared_after, resolve_supported_coding_agents,
+    SmartCareReport, StabilizeSigningReport, ThemeKind, TouchIdStatus, UiMode,
+    UniversalUpgradeApplyResult, UpdateApplyResult, UpdateCheckResult, UpdateInstallTarget,
+    UpdatePackage, VerifiedProposalInspection, VirusTotalHashVerdict, build_slim_execution_plan,
+    clean_item_from_hygiene_path, current_build_target, current_git_sha, current_session_id,
+    detect_update_install_target, global_breadcrumbs, is_benign_upstream_diagnostic,
+    is_resolved_historical_schema_warning, load_logs_cleared_after, record_breadcrumb,
+    resolve_supported_coding_agents,
 };
 use chrono::{DateTime, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -86,9 +92,10 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::action::Action;
 use crate::app::permissions::{PermissionId, SystemPermissionsSnapshot};
+use crate::app::runtime::TaskKind;
 use crate::components::toasts::{MAX_QUEUED_TOASTS, ToastNotification, toast_ttl};
 use crate::components::widgets::{LayoutTier, format_optimization_category_label};
-use crate::i18n::{tr, tr_pick};
+use crate::i18n::{tr, tr_fmt, tr_pick};
 use crate::theme::ThemePalette;
 
 /// Size threshold presets (in MiB) for `4: Disk -> Large/Old`.
@@ -101,7 +108,7 @@ pub const MEDIA_DUPE_GROUPS_PER_PAGE: usize = 20;
 pub(super) const MAX_DIAGNOSTIC_LOGS: usize = 500;
 
 /// Number of settings entries in `0: Settings`.
-pub const SETTINGS_COUNT: usize = 38;
+pub const SETTINGS_COUNT: usize = 46;
 
 /// Number of interactive Quick Actions on `1: Dashboard`.
 pub const DASHBOARD_ACTIONS_COUNT: usize = 5;
@@ -406,6 +413,102 @@ impl OrphanSortBy {
     }
 }
 
+/// File category filter for `[4] Disk -> Large & Old Files`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LargeFileCategory {
+    Archives,
+    Videos,
+    DiskImages,
+    VirtualMachines,
+    ModelsData,
+    Other,
+}
+
+impl LargeFileCategory {
+    pub const ALL: [Self; 6] = [
+        Self::Archives,
+        Self::Videos,
+        Self::DiskImages,
+        Self::VirtualMachines,
+        Self::ModelsData,
+        Self::Other,
+    ];
+
+    pub fn classify(path: &Path) -> Self {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        match ext.as_str() {
+            "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "7z" | "rar" => Self::Archives,
+            "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" | "flv" => Self::Videos,
+            "iso" | "dmg" | "img" | "pkg" | "msi" | "appimage" | "deb" | "rpm" => Self::DiskImages,
+            "vhd" | "vhdx" | "qcow2" | "vmdk" | "vdi" | "ova" | "ovf" => Self::VirtualMachines,
+            "gguf" | "onnx" | "safetensors" | "pt" | "pth" | "bin" | "parquet" | "sqlite"
+            | "db" | "npy" | "npz" => Self::ModelsData,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn next_opt(current: Option<Self>) -> Option<Self> {
+        match current {
+            None => Some(Self::Archives),
+            Some(Self::Archives) => Some(Self::Videos),
+            Some(Self::Videos) => Some(Self::DiskImages),
+            Some(Self::DiskImages) => Some(Self::VirtualMachines),
+            Some(Self::VirtualMachines) => Some(Self::ModelsData),
+            Some(Self::ModelsData) => Some(Self::Other),
+            Some(Self::Other) => None,
+        }
+    }
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Archives => "gui.disk.cat_archives",
+            Self::Videos => "gui.disk.cat_videos",
+            Self::DiskImages => "gui.disk.cat_disk_images",
+            Self::VirtualMachines => "gui.disk.cat_vms",
+            Self::ModelsData => "gui.disk.cat_models_data",
+            Self::Other => "gui.disk.cat_other",
+        }
+    }
+}
+
+/// Sort field for `[4] Disk -> Large & Old Files`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LargeSortBy {
+    #[default]
+    Size,
+    Age,
+    Name,
+    Category,
+}
+
+impl LargeSortBy {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Size => Self::Age,
+            Self::Age => Self::Name,
+            Self::Name => Self::Category,
+            Self::Category => Self::Size,
+        }
+    }
+
+    pub const fn default_desc(self) -> bool {
+        matches!(self, Self::Size | Self::Age)
+    }
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Size => "cleaner.size",
+            Self::Age => "disk.age_days",
+            Self::Name => "gui.disk.col_name_path",
+            Self::Category => "logs.field_category",
+        }
+    }
+}
+
 /// Active subview within Tab `[7] Monitor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MonitorSubView {
@@ -419,6 +522,33 @@ pub enum MonitorSubView {
     JunkRadar,
 }
 
+impl MonitorSubView {
+    pub const ALL: [Self; 7] = [
+        Self::Overview,
+        Self::Bandwidth,
+        Self::Sensors,
+        Self::Boot,
+        Self::NetworkIntel,
+        Self::TriggersLocks,
+        Self::JunkRadar,
+    ];
+
+    pub const fn visible_in(self, mode: UiMode) -> bool {
+        match mode {
+            UiMode::Power => true,
+            UiMode::Standard => matches!(self, Self::Overview | Self::Bandwidth | Self::Sensors),
+        }
+    }
+
+    pub fn visible_list(mode: UiMode) -> Vec<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .filter(|v| v.visible_in(mode))
+            .collect()
+    }
+}
+
 /// Active subview within Tab `[8] Agents`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AgentsSubView {
@@ -429,6 +559,32 @@ pub enum AgentsSubView {
     FlightRecorder,
     Proposals,
     JunkRadar,
+}
+
+impl AgentsSubView {
+    pub const ALL: [Self; 6] = [
+        Self::Agents,
+        Self::UsageCost,
+        Self::McpSecurity,
+        Self::FlightRecorder,
+        Self::Proposals,
+        Self::JunkRadar,
+    ];
+
+    pub const fn visible_in(self, mode: UiMode) -> bool {
+        match mode {
+            UiMode::Power => true,
+            UiMode::Standard => matches!(self, Self::Agents | Self::UsageCost),
+        }
+    }
+
+    pub fn visible_list(mode: UiMode) -> Vec<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .filter(|v| v.visible_in(mode))
+            .collect()
+    }
 }
 
 /// Active section in the global `[L]` / `F9` `Logs & Jobs` overlay.
@@ -463,7 +619,21 @@ pub enum ConfirmAction {
         items: Vec<CleanItem>,
         mode: DeletionMode,
     },
-    CleanLargeFiles,
+    CleanLargeFiles {
+        items: Vec<BasketItem>,
+    },
+    ApplyWinapp2Import {
+        path: PathBuf,
+    },
+    OptimizeGitRepos {
+        targets: Vec<broomie_core::cleaners::GitRepoOptimizeRequest>,
+    },
+    CompactWslVhdx {
+        distros: Vec<String>,
+    },
+    ApplyFilenameSanitize {
+        report: Box<FilenameSanitizeReport>,
+    },
     CleanDuplicatesAndHygiene,
     ReapAgent(ReapAction),
     RewindAgentFlightSession {
@@ -714,13 +884,30 @@ impl PartialEq for ConfirmAction {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::CleanSelected, Self::CleanSelected)
-            | (Self::CleanLargeFiles, Self::CleanLargeFiles)
             | (Self::CleanDuplicatesAndHygiene, Self::CleanDuplicatesAndHygiene)
             | (Self::ApplySmartCareSafe, Self::ApplySmartCareSafe)
             | (Self::UpdateAvailablePrompt, Self::UpdateAvailablePrompt)
             | (Self::ApplyUpdate, Self::ApplyUpdate)
             | (Self::ForceApplyUpdate, Self::ForceApplyUpdate)
             | (Self::RecoveryEmptyTrash, Self::RecoveryEmptyTrash) => true,
+            (Self::CleanLargeFiles { items: ia }, Self::CleanLargeFiles { items: ib }) => ia == ib,
+            (Self::ApplyWinapp2Import { path: pa }, Self::ApplyWinapp2Import { path: pb }) => {
+                pa == pb
+            }
+            (Self::OptimizeGitRepos { targets: ta }, Self::OptimizeGitRepos { targets: tb }) => {
+                ta.len() == tb.len()
+                    && ta
+                        .iter()
+                        .zip(tb.iter())
+                        .all(|(a, b)| a.repo_root == b.repo_root)
+            }
+            (Self::CompactWslVhdx { distros: da }, Self::CompactWslVhdx { distros: db }) => {
+                da == db
+            }
+            (
+                Self::ApplyFilenameSanitize { report: ra },
+                Self::ApplyFilenameSanitize { report: rb },
+            ) => ra.candidates.len() == rb.candidates.len(),
             (Self::ReapAgent(a), Self::ReapAgent(b)) => a == b,
             (
                 Self::UninstallApp {
@@ -1275,6 +1462,12 @@ pub enum PromptAction {
     MonitorRmaBundlePath,
     MonitorRemoteUpgradeHosts,
     DiskRemoteSshUri,
+    VerifyMachineBundlePath,
+    InstallDatasetPackSource {
+        kind: DatasetPackKind,
+    },
+    AddCustomDiskHookSpec,
+    SetPrometheusBindAddr,
 }
 
 /// Single-line text prompt overlay state.
@@ -1817,6 +2010,38 @@ pub struct BasketRiskReviewState {
     pub error: Option<String>,
 }
 
+/// Pre-clean running-apps blocker dialog state.
+#[derive(Debug, Clone)]
+pub struct RunningAppsBlockerModal {
+    pub report: ActiveCleanBlockersReport,
+    pub pending_items: Vec<CleanItem>,
+    pub mode: DeletionMode,
+    pub selected_group: usize,
+}
+
+/// Live 5-second Trash Undo banner shown in the footer after moving items to Trash.
+#[derive(Debug, Clone)]
+pub struct TrashUndoBanner {
+    pub session_id: String,
+    pub item_ids: Vec<String>,
+    pub count: usize,
+    pub freed_bytes: u64,
+    pub expires_at: Instant,
+}
+
+/// Flattened row inside `Recovery -> DeepScan` Virtual Tree mode.
+#[derive(Debug, Clone)]
+pub struct RecoveryVirtualTreeRow {
+    pub virtual_path: String,
+    pub name: String,
+    pub depth: usize,
+    pub is_dir: bool,
+    pub expanded: bool,
+    pub child_count: usize,
+    pub size_bytes: u64,
+    pub candidate_id: Option<u64>,
+}
+
 impl BasketRiskReviewState {
     /// Returns `true` when any staged item contains nested `.git`/`.env*` markers or hit scan truncation.
     pub fn has_nested_project_markers_or_truncated(&self) -> bool {
@@ -1828,6 +2053,11 @@ impl BasketRiskReviewState {
     /// Returns `true` when at least one staged item is unconditionally hard-blocked.
     pub fn any_hard_blocked(&self) -> bool {
         self.reports.iter().any(|r| r.hard_blocked_reason.is_some())
+    }
+
+    /// Returns `true` when at least one staged item is a cloud-only dataless placeholder (`0 B` local).
+    pub fn any_cloud_placeholder(&self) -> bool {
+        self.reports.iter().any(|r| r.is_cloud_placeholder)
     }
 
     /// Returns `true` when every staged item in `items` is hard-blocked.
@@ -1883,6 +2113,7 @@ pub struct ElevationModal {
     pub error_message: Option<String>,
     pub attempts: u8,
     pub submitting: bool,
+    pub allow_permanent_for_elevated: bool,
 }
 
 impl std::fmt::Debug for ElevationModal {
@@ -1907,6 +2138,18 @@ impl std::fmt::Debug for ElevationModal {
 impl ElevationModal {
     /// Creates an [`ElevationModal`] targeting a single elevation-locked item.
     pub fn for_single(item: CleanItem, plan: ElevationPlan, password_supported: bool) -> Self {
+        Self::for_single_with_mode(item, plan, DeletionMode::Trash, password_supported, false)
+    }
+
+    /// Creates an [`ElevationModal`] targeting a single elevation-locked item with an explicit
+    /// deletion mode and permanent-elevated consent flag.
+    pub fn for_single_with_mode(
+        item: CleanItem,
+        plan: ElevationPlan,
+        mode: DeletionMode,
+        password_supported: bool,
+        allow_permanent_for_elevated: bool,
+    ) -> Self {
         let password_supported = password_supported && plan.sudo_stdin_command().is_some();
         Self {
             target: ElevationTarget::CleanBatch,
@@ -1914,13 +2157,14 @@ impl ElevationModal {
             elevated_items: vec![(item.clone(), plan.clone())],
             item,
             plan,
-            mode: DeletionMode::Trash,
+            mode,
             password_supported,
             entering_password: password_supported,
             password: Zeroizing::new(String::new()),
             error_message: None,
             attempts: 0,
             submitting: false,
+            allow_permanent_for_elevated,
         }
     }
 
@@ -1982,7 +2226,15 @@ impl ElevationModal {
             error_message: None,
             attempts: 0,
             submitting: false,
+            allow_permanent_for_elevated: false,
         }
+    }
+
+    /// Sets explicit user consent allowing non-trashable elevated items in Trash mode.
+    #[must_use]
+    pub fn with_allow_permanent_for_elevated(mut self, allow: bool) -> Self {
+        self.allow_permanent_for_elevated = allow;
+        self
     }
 
     /// Creates an [`ElevationModal`] targeting an elevated [`OptimizationRecommendation`].
@@ -2027,6 +2279,7 @@ impl ElevationModal {
             error_message: None,
             attempts: 0,
             submitting: false,
+            allow_permanent_for_elevated: false,
         }
     }
 
@@ -2072,6 +2325,7 @@ impl ElevationModal {
             error_message: None,
             attempts: 0,
             submitting: false,
+            allow_permanent_for_elevated: false,
         }
     }
 
@@ -2114,6 +2368,7 @@ impl ElevationModal {
             error_message: None,
             attempts: 0,
             submitting: false,
+            allow_permanent_for_elevated: false,
         }
     }
 }
@@ -2917,6 +3172,24 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
             hint: "",
             action: Action::OpenQuarantineVault,
         },
+        PaletteCommand {
+            id: "ui.toggle_mode",
+            label: tr(lang, "gui.palette.toggle_ui_mode"),
+            hint: "F8",
+            action: Action::ToggleUiMode,
+        },
+        PaletteCommand {
+            id: "disk.snapshot_export_ncdu2",
+            label: tr(lang, "snapshot.export_ncdu"),
+            hint: "J",
+            action: Action::ExportDiskSnapshotNcdu2,
+        },
+        PaletteCommand {
+            id: "settings.datasets",
+            label: tr(lang, "tui.settings.datasets"),
+            hint: "",
+            action: Action::SelectToolsSubView(ToolsSubView::Settings),
+        },
     ]
 }
 
@@ -3261,6 +3534,33 @@ pub enum DevSubView {
     DevInfra,
 }
 
+impl DevSubView {
+    pub const ALL: [Self; 5] = [
+        Self::Caches,
+        Self::AiModels,
+        Self::AgentStorage,
+        Self::GitHygiene,
+        Self::DevInfra,
+    ];
+
+    pub const fn visible_in(self, mode: UiMode) -> bool {
+        match mode {
+            UiMode::Power => true,
+            UiMode::Standard => {
+                matches!(self, Self::Caches | Self::AiModels | Self::AgentStorage)
+            }
+        }
+    }
+
+    pub fn visible_list(mode: UiMode) -> Vec<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .filter(|v| v.visible_in(mode))
+            .collect()
+    }
+}
+
 /// Flattened row inside `DevSubView::AiModels`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiModelListRow {
@@ -3307,6 +3607,15 @@ pub enum SpaceLensViewMode {
     FlatFiles,
 }
 
+impl SpaceLensViewMode {
+    pub const fn visible_in(self, mode: UiMode) -> bool {
+        match mode {
+            UiMode::Power => true,
+            UiMode::Standard => matches!(self, Self::Tree),
+        }
+    }
+}
+
 /// Collector Basket staging status of a filesystem path in Space Lens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BasketPathStatus {
@@ -3342,6 +3651,17 @@ pub enum ToolsSubView {
     Update,
 }
 
+impl ToolsSubView {
+    pub const fn visible_in(self, mode: UiMode) -> bool {
+        match mode {
+            UiMode::Power => true,
+            UiMode::Standard => {
+                !matches!(self, Self::Extensions | Self::Persistence | Self::Secrets)
+            }
+        }
+    }
+}
+
 /// Ordered subviews for `[9] Apps & Upgrades`.
 pub const APPS_UPGRADES_SUBVIEWS: [ToolsSubView; 5] = [
     ToolsSubView::Apps,
@@ -3362,7 +3682,7 @@ pub const SYSTEM_SETTINGS_SUBVIEWS: [ToolsSubView; 7] = [
     ToolsSubView::Update,
 ];
 
-/// Collapsible groups in `[0] System & Settings -> Settings` covering all 37 setting IDs.
+/// Collapsible groups in `[0] System & Settings -> Settings` covering all 46 setting IDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsGroup {
     GeneralAppearance = 0,
@@ -3394,10 +3714,22 @@ impl SettingsGroup {
 
     pub const fn setting_ids(self) -> &'static [usize] {
         match self {
-            Self::GeneralAppearance => &[0, 1, 3, 29],
-            Self::CleaningVault => &[2, 4, 11, 12, 26, 27, 30, 31, 14, 15, 16],
-            Self::SmartCareAutomation => &[17, 18, 19, 20, 21, 5, 6, 7, 24, 25],
-            Self::DaemonElevationUpdates => &[8, 13, 9, 10, 28, 32, 33, 34, 22, 23, 35, 36, 37],
+            Self::GeneralAppearance => &[38, 0, 1, 3, 29],
+            Self::CleaningVault => &[2, 4, 11, 12, 26, 27, 30, 31, 14, 15, 16, 39, 40],
+            Self::SmartCareAutomation => &[17, 18, 19, 20, 21, 5, 6, 7, 24, 25, 41, 42, 43],
+            Self::DaemonElevationUpdates => {
+                &[8, 13, 9, 10, 28, 32, 33, 34, 22, 23, 35, 36, 37, 44, 45]
+            }
+        }
+    }
+
+    pub const fn is_setting_visible_in(id: usize, mode: UiMode) -> bool {
+        match mode {
+            UiMode::Power => true,
+            UiMode::Standard => !matches!(
+                id,
+                15 | 16 | 24 | 25 | 28 | 30 | 31 | 32 | 37 | 39 | 40 | 41 | 42 | 43 | 44 | 45
+            ),
         }
     }
 }
@@ -3419,6 +3751,33 @@ pub enum RecoverySubView {
     Partitions,
     Vault,
     Quarantine,
+}
+
+impl RecoverySubView {
+    pub const ALL: [Self; 7] = [
+        Self::TrashUndo,
+        Self::Snapshots,
+        Self::DeepScan,
+        Self::SessionsImaging,
+        Self::Partitions,
+        Self::Vault,
+        Self::Quarantine,
+    ];
+
+    pub const fn visible_in(self, mode: UiMode) -> bool {
+        match mode {
+            UiMode::Power => true,
+            UiMode::Standard => matches!(self, Self::TrashUndo | Self::Snapshots | Self::Vault),
+        }
+    }
+
+    pub fn visible_list(mode: UiMode) -> Vec<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .filter(|v| v.visible_in(mode))
+            .collect()
+    }
 }
 
 /// Side-effect returned by [`AppState::apply_action`] for the runtime loop to execute.
@@ -3452,6 +3811,7 @@ pub enum TuiEffect {
     RefreshDaemonJobs,
     SilentRefreshDaemonJobs,
     CancelDaemonJob(String),
+    CancelActiveTask(TaskKind),
     ShutdownDaemon {
         graceful: bool,
     },
@@ -3467,12 +3827,13 @@ pub enum TuiEffect {
     },
     ResolveElevationAfterConfirm(Box<ElevationModal>),
     GrantSystemPermission(PermissionId),
+    StabilizeMacosSigning,
     Quit,
 }
 
 /// Foreground task slots used to keep `is_busy` accurate across concurrent commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum BusyOp {
+pub enum BusyOp {
     CleanerScan,
     ExternalVolumeScan,
     SmartCareScan,
@@ -3623,6 +3984,512 @@ pub(super) enum BusyOp {
     PrometheusMetrics,
 }
 
+impl BusyOp {
+    /// Returns `true` for Tier 1 critical mutations, recovery writes, and self-updates.
+    pub fn is_mutation_priority(self) -> bool {
+        matches!(
+            self,
+            Self::Clean
+                | Self::SmartCareApply
+                | Self::HygieneProfile
+                | Self::UpdateApply
+                | Self::RecoveryExport
+                | Self::RecoveryEmptyTrash
+                | Self::RecoveryImage
+                | Self::RecoveryDdrescue
+                | Self::Uninstall
+                | Self::BatchUninstall
+                | Self::ApplyOptimization
+                | Self::UniversalUpgradeApply
+                | Self::WipeFreeSpace
+                | Self::EmergencyEvacuationRun
+                | Self::RemoteUpgradeApply
+                | Self::AppFactoryReset
+                | Self::ForcedUninstall
+                | Self::ZeroLossDedupe
+                | Self::WorktreeReflink
+                | Self::FixSshPermissions
+                | Self::FileMetadataScrub
+                | Self::Quarantine
+                | Self::VaultRestore
+                | Self::VaultPrune
+                | Self::Mp4Repair
+                | Self::AcrVideoStitch
+                | Self::Reap
+                | Self::ProposalApply
+                | Self::RecoverySnapperRollback
+                | Self::McpSecretMigrate
+        )
+    }
+
+    /// Returns `true` when this task belongs to the user's currently active tab (Tier 2).
+    pub fn belongs_to_tab(self, tab: TabId) -> bool {
+        match tab {
+            TabId::Dashboard => matches!(
+                self,
+                Self::CleanerScan
+                    | Self::SmartCareScan
+                    | Self::Optimizations
+                    | Self::SpaceReclaimedAnalytics
+                    | Self::SmartCareContext
+            ),
+            TabId::Cleaner => matches!(
+                self,
+                Self::CleanerScan
+                    | Self::ExternalVolumeScan
+                    | Self::SmartCareScan
+                    | Self::OsTraces
+                    | Self::PupScan
+                    | Self::CleanerMlImport
+                    | Self::CommunityRuleInstall
+            ),
+            TabId::DevCaches => matches!(
+                self,
+                Self::CleanerScan
+                    | Self::AiModels
+                    | Self::AgentStorage
+                    | Self::GitHygiene
+                    | Self::DevInfra
+            ),
+            TabId::Disk | TabId::Dupes => matches!(
+                self,
+                Self::DiskTree
+                    | Self::DiskLargeOld
+                    | Self::DiskDuplicates
+                    | Self::DiskMediaDuplicates
+                    | Self::DiskBrokenFiles
+                    | Self::DiskSnapshotSave
+                    | Self::DiskSnapshotDiff
+                    | Self::DiskSnapshotDelete
+                    | Self::DiskSnapshotExport
+                    | Self::VolumeSpaceBreakdown
+                    | Self::PackageOwnership
+                    | Self::FilenameSanitize
+                    | Self::MediaElfHygiene
+                    | Self::RemoteDiskSsh
+            ),
+            TabId::Recovery => matches!(
+                self,
+                Self::RecoveryTrash
+                    | Self::RecoverySnapshots
+                    | Self::RecoverySnapshotBrowse
+                    | Self::RecoveryDrives
+                    | Self::RecoverySourceInspect
+                    | Self::RecoveryScan
+                    | Self::RecoverySessions
+                    | Self::RecoverySessionLoad
+                    | Self::RecoverySessionDelete
+                    | Self::RecoveryLostPartitions
+                    | Self::RecoveryUnlockVolume
+                    | Self::RecoveryDdrescueDomainMap
+                    | Self::RecoveryDdrescueFill
+                    | Self::RecoveryBadSectorImpact
+                    | Self::RecoveryMacbTimeline
+                    | Self::RecoveryKeywordSearch
+                    | Self::RecoverySnapperDiff
+                    | Self::RecoveryCarvingRules
+                    | Self::VaultProtect
+                    | Self::VaultList
+                    | Self::EmergencyEvacuationPlan
+            ),
+            TabId::Monitor => matches!(
+                self,
+                Self::Snapshot
+                    | Self::JunkReport
+                    | Self::RadarTimer
+                    | Self::AuditLogs
+                    | Self::CausalForensics
+                    | Self::NetworkTimeline
+                    | Self::NetworkAnomalies
+                    | Self::NetworkPcap
+                    | Self::TriggerRules
+                    | Self::TriggersEvaluate
+                    | Self::AppSleep
+                    | Self::ProBalance
+                    | Self::FileLocks
+                    | Self::AggregatedApps
+                    | Self::SmartStoryBenchmark
+                    | Self::RmaDiagnosticExport
+                    | Self::EcmpTraceroute
+                    | Self::PrometheusMetrics
+            ),
+            TabId::Agents => matches!(
+                self,
+                Self::AgentsScan
+                    | Self::AgentUsage
+                    | Self::McpSecurity
+                    | Self::McpPinBaseline
+                    | Self::McpFirewall
+                    | Self::FlightSessions
+                    | Self::FlightCheckpoint
+                    | Self::FlightRewind
+                    | Self::ProposalPropose
+                    | Self::ProposalVerify
+                    | Self::JunkReport
+                    | Self::CausalForensics
+                    | Self::AuditLogs
+            ),
+            TabId::AppsUpgrades => matches!(
+                self,
+                Self::ToolsApps
+                    | Self::ToolsInstalledApps
+                    | Self::ToolsOrphans
+                    | Self::ToolsOutdated
+                    | Self::ToolsStartup
+                    | Self::UniversalUpgradePlan
+                    | Self::RemoteUpgradePlan
+                    | Self::InstallBaseline
+                    | Self::InstallDiff
+                    | Self::InstallTraces
+                    | Self::InstallTraceDelete
+                    | Self::BundleVerify
+                    | Self::DatasetStatus
+            ),
+            TabId::SystemSettings => matches!(
+                self,
+                Self::SentinelStatus
+                    | Self::SentinelService
+                    | Self::SentinelEvents
+                    | Self::SentinelLeftovers
+                    | Self::AutoStartStatus
+                    | Self::AutoStartSet
+                    | Self::Optimizations
+                    | Self::UpdateCheck
+                    | Self::DiagnosticLogs
+                    | Self::PersistenceAudit
+                    | Self::SecretHygiene
+                    | Self::PrivacyPermissions
+                    | Self::TouchId
+                    | Self::UniversalApps
+                    | Self::HygieneTimer
+                    | Self::HelperStatus
+                    | Self::HelperInstall
+                    | Self::DaemonControl
+                    | Self::Winapp2Import
+                    | Self::VirusTotalLookup
+                    | Self::FileMetadataInspect
+                    | Self::ExplainEntity
+                    | Self::PickWindowTarget
+            ),
+        }
+    }
+
+    /// Returns `true` for Tier 4 background/secondary probes.
+    pub fn is_secondary_probe(self) -> bool {
+        matches!(
+            self,
+            Self::DaemonControl
+                | Self::HelperStatus
+                | Self::SentinelStatus
+                | Self::AutoStartStatus
+                | Self::DiagnosticLogs
+                | Self::SpaceReclaimedAnalytics
+                | Self::SmartCareContext
+        )
+    }
+
+    /// Returns `true` when this task supports explicit user cancellation.
+    pub fn is_cancellable_task(self) -> bool {
+        !matches!(self, Self::DaemonControl)
+    }
+
+    /// Returns the canonical [`TaskKind`] associated with this [`BusyOp`].
+    pub fn default_task_kind(self) -> TaskKind {
+        match self {
+            Self::CleanerScan => TaskKind::CleanerScan,
+            Self::ExternalVolumeScan => TaskKind::ExternalVolumeScan,
+            Self::SmartCareScan => TaskKind::SmartCareScan,
+            Self::Clean => TaskKind::Clean,
+            Self::SmartCareApply => TaskKind::SmartCareApply,
+            Self::HygieneProfile => TaskKind::HygieneProfile,
+            Self::HygieneTimer => TaskKind::HygieneTimerStatus,
+            Self::TouchId => TaskKind::TouchIdStatus,
+            Self::UniversalApps => TaskKind::UniversalAppsScan,
+            Self::DaemonControl => TaskKind::GetHelperStatus,
+            Self::Reap => TaskKind::Reap,
+            Self::DiskTree => TaskKind::DiskTree,
+            Self::DiskLargeOld => TaskKind::DiskLargeOld,
+            Self::DiskDuplicates => TaskKind::DiskDuplicates,
+            Self::DiskMediaDuplicates => TaskKind::MediaDuplicates,
+            Self::DiskBrokenFiles => TaskKind::BrokenFiles,
+            Self::ZeroLossDedupe => TaskKind::ZeroLossDedupe,
+            Self::DiskSnapshotSave => TaskKind::SaveDiskSnapshot,
+            Self::DiskSnapshotDiff => TaskKind::DiffDiskSnapshots,
+            Self::DiskSnapshotDelete => TaskKind::DeleteDiskSnapshot,
+            Self::DiskSnapshotExport => TaskKind::ExportDiskSnapshotNcdu,
+            Self::AgentsScan => TaskKind::AgentsScan,
+            Self::Snapshot => TaskKind::Snapshot,
+            Self::JunkReport => TaskKind::JunkReport,
+            Self::RadarTimer => TaskKind::RadarTimerStatus,
+            Self::AuditLogs => TaskKind::AuditLogs,
+            Self::DiagnosticLogs => TaskKind::DiagnosticLogs,
+            Self::ToolsApps => TaskKind::ToolsApps,
+            Self::ToolsInstalledApps => TaskKind::ToolsInstalledApps,
+            Self::ToolsOrphans => TaskKind::ToolsOrphans,
+            Self::ToolsOutdated => TaskKind::ToolsOutdated,
+            Self::ToolsStartup => TaskKind::ToolsStartup,
+            Self::AppFactoryReset => TaskKind::AppFactoryReset,
+            Self::ForcedUninstall => TaskKind::ForcedUninstall,
+            Self::SentinelStatus => TaskKind::SentinelStatus,
+            Self::SentinelService => TaskKind::SentinelService,
+            Self::SentinelEvents => TaskKind::SentinelEvents,
+            Self::SentinelLeftovers => TaskKind::SentinelLeftovers,
+            Self::AutoStartStatus => TaskKind::AutoStartStatus,
+            Self::AutoStartSet => TaskKind::AutoStartSet,
+            Self::Optimizations => TaskKind::ScanOptimizations,
+            Self::ApplyOptimization => TaskKind::ApplyOptimization,
+            Self::Uninstall => TaskKind::Uninstall,
+            Self::UpdateCheck => TaskKind::UpdateCheck,
+            Self::UpdateApply => TaskKind::UpdateApply,
+            Self::RecoveryTrash => TaskKind::RecoveryTrash,
+            Self::RecoveryEmptyTrash => TaskKind::RecoveryEmptyTrash,
+            Self::RecoverySnapshots => TaskKind::RecoverySnapshots,
+            Self::RecoverySnapshotBrowse => TaskKind::RecoverySnapshotBrowse,
+            Self::RecoveryDrives => TaskKind::RecoveryDrives,
+            Self::RecoverySourceInspect => TaskKind::RecoverySourceInspect,
+            Self::RecoveryScan => TaskKind::RecoveryScan,
+            Self::RecoveryExport => TaskKind::RecoveryExport,
+            Self::RecoveryImage => TaskKind::RecoveryImage,
+            Self::RecoverySessions => TaskKind::RecoverySessions,
+            Self::RecoverySessionLoad => TaskKind::RecoverySessionLoad,
+            Self::RecoverySessionDelete => TaskKind::RecoverySessionDelete,
+            Self::CleanupPlan => TaskKind::GenerateCleanupPlan,
+            Self::AiModels => TaskKind::ScanAiModels,
+            Self::AgentStorage => TaskKind::ScanAgentStorage,
+            Self::GitHygiene => TaskKind::ScanGitHygiene,
+            Self::DevInfra => TaskKind::ScanDevInfra,
+            Self::PersistenceAudit => TaskKind::AuditPersistence,
+            Self::VirusTotalLookup => TaskKind::LookupVirusTotalHash,
+            Self::FileMetadataInspect => TaskKind::InspectFileMetadata,
+            Self::FileMetadataScrub => TaskKind::ScrubFileMetadata,
+            Self::OsTraces => TaskKind::ScanOsTraces,
+            Self::SecretHygiene => TaskKind::AuditSecretHygiene,
+            Self::FixSshPermissions => TaskKind::FixSshKeyPermissions,
+            Self::PrivacyPermissions => TaskKind::AuditPrivacyPermissions,
+            Self::VolumeSpaceBreakdown => TaskKind::InspectVolumeSpaceBreakdown,
+            Self::UniversalUpgradePlan => TaskKind::PlanUniversalUpgrade,
+            Self::UniversalUpgradeApply => TaskKind::ApplyUniversalUpgrade,
+            Self::MachineBundleExport => TaskKind::ExportMachineBundle,
+            Self::MachineBundleDiff => TaskKind::DiffMachineBundles,
+            Self::RecoveryDdrescue => TaskKind::CreateDdrescueImage,
+            Self::RecoveryLostPartitions => TaskKind::SearchLostPartitions,
+            Self::InstallBaseline => TaskKind::CaptureInstallBaseline,
+            Self::InstallDiff => TaskKind::DiffAndSaveInstallTrace,
+            Self::InstallTraces => TaskKind::ListInstallTraces,
+            Self::InstallTraceDelete => TaskKind::DeleteInstallTrace,
+            Self::VaultProtect => TaskKind::ProtectFileInVault,
+            Self::VaultList => TaskKind::ListVaultEntries,
+            Self::VaultRestore => TaskKind::RestoreVaultEntry,
+            Self::VaultPrune => TaskKind::PruneVaultExpired,
+            Self::Mp4Repair => TaskKind::RepairMp4WithReference,
+            Self::SpaceReclaimedAnalytics => TaskKind::GetSpaceReclaimedAnalytics,
+            Self::SmartCareContext => TaskKind::EvaluateSmartCareContext,
+            Self::CleanerMlImport => TaskKind::ImportCleanerMlXml,
+            Self::CommunityRuleInstall => TaskKind::InstallCommunityRulePack,
+            Self::PackageOwnership => TaskKind::InspectPackageDiskOwnership,
+            Self::AgentUsage => TaskKind::ScanAgentUsage,
+            Self::McpSecurity => TaskKind::AuditMcpSecurity,
+            Self::McpPinBaseline => TaskKind::PinMcpBaseline,
+            Self::McpSecretMigrate => TaskKind::MigrateMcpSecret,
+            Self::McpFirewall => TaskKind::SampleMcpFirewall,
+            Self::FlightSessions => TaskKind::ListAgentFlightSessions,
+            Self::FlightCheckpoint => TaskKind::CaptureAgentFlightCheckpoint,
+            Self::FlightRewind => TaskKind::RewindAgentFlightSession,
+            Self::WorktreeReflink => TaskKind::DeduplicateWorktreeReflinks,
+            Self::ProposalPropose => TaskKind::ProposeSignedCleanupPlan,
+            Self::ProposalVerify => TaskKind::VerifySignedCleanupProposal,
+            Self::ProposalApply => TaskKind::ApplySignedCleanupProposal,
+            Self::CausalForensics => TaskKind::BuildCausalForensicsGraph,
+            Self::HelperStatus => TaskKind::GetHelperStatus,
+            Self::HelperInstall => TaskKind::InstallHelperService,
+            Self::FileLocks => TaskKind::InspectFileLocks,
+            Self::AggregatedApps => TaskKind::SampleAggregatedApps,
+            Self::TriggerRules => TaskKind::ListTriggerRules,
+            Self::TriggersEvaluate => TaskKind::EvaluateTriggersNow,
+            Self::AppSleep => TaskKind::ListAppSleepStates,
+            Self::ProBalance => TaskKind::RunProBalancePass,
+            Self::NetworkTimeline => TaskKind::SampleNetworkTimeline,
+            Self::NetworkAnomalies => TaskKind::SampleNetworkAnomalies,
+            Self::NetworkPcap => TaskKind::InspectNetworkPcap,
+            Self::Winapp2Import => TaskKind::ImportWinapp2Ini,
+            Self::ExplainEntity => TaskKind::ExplainEntity,
+            Self::PickWindowTarget => TaskKind::PickWindowTarget,
+            Self::BatchUninstall => TaskKind::RunBatchSilentUninstall,
+            Self::FilenameSanitize => TaskKind::ScanFilenameSanitize,
+            Self::MediaElfHygiene => TaskKind::ScanCorruptedVideosAndElf,
+            Self::WipeFreeSpace => TaskKind::WipeFreeSpace,
+            Self::PupScan => TaskKind::ScanPupThreats,
+            Self::Quarantine => TaskKind::ListQuarantineEntries,
+            Self::BundleVerify => TaskKind::VerifyMachineBundle,
+            Self::DatasetStatus => TaskKind::ListDatasetStatuses,
+            Self::RecoveryUnlockVolume => TaskKind::UnlockEncryptedVolume,
+            Self::RecoveryDdrescueDomainMap => TaskKind::GenerateDdrescueDomainMapfile,
+            Self::RecoveryDdrescueFill => TaskKind::ApplyDdrescueFillMode,
+            Self::RecoveryBadSectorImpact => TaskKind::AnalyzeDdrescueBadSectorImpact,
+            Self::RecoveryMacbTimeline => TaskKind::BuildRecoveryMacbTimeline,
+            Self::RecoveryKeywordSearch => TaskKind::SearchUnallocatedKeywords,
+            Self::RecoverySnapperDiff => TaskKind::DiffSnapperSnapshots,
+            Self::RecoverySnapperRollback => TaskKind::RollbackSnapperSnapshot,
+            Self::RecoveryCarvingRules => TaskKind::ReloadExternalCarvingRules,
+            Self::SmartStoryBenchmark => TaskKind::ProbeSmartStoryAndBenchmark,
+            Self::RmaDiagnosticExport => TaskKind::ExportRmaDiagnosticBundle,
+            Self::EmergencyEvacuationPlan => TaskKind::PlanEmergencyEvacuation,
+            Self::EmergencyEvacuationRun => TaskKind::ExecuteEmergencyEvacuation,
+            Self::AcrVideoStitch => TaskKind::StitchCameraVideoAcr,
+            Self::VirtualRaidScan => TaskKind::ScanVirtualRaid,
+            Self::RemoteDiskSsh => TaskKind::ScanRemoteDiskSsh,
+            Self::RemoteUpgradePlan => TaskKind::PlanRemoteUpgrade,
+            Self::RemoteUpgradeApply => TaskKind::ApplyRemoteUpgrade,
+            Self::EcmpTraceroute => TaskKind::RunEcmpTraceroute,
+            Self::PrometheusMetrics => TaskKind::RenderPrometheusMetrics,
+        }
+    }
+
+    /// Returns a concise localized display title for the unified bottom progress bar.
+    pub fn display_title(self, lang: Language) -> String {
+        let key = match self {
+            Self::CleanerScan | Self::ExternalVolumeScan | Self::OsTraces | Self::PupScan => {
+                "tab.cleaner"
+            }
+            Self::SmartCareScan | Self::SmartCareApply | Self::SmartCareContext => "tab.dashboard",
+            Self::Clean | Self::WipeFreeSpace => "status.cleaning",
+            Self::Reap => "status.reaping",
+            Self::Uninstall
+            | Self::BatchUninstall
+            | Self::AppFactoryReset
+            | Self::ForcedUninstall => "status.uninstalling",
+            Self::ApplyOptimization | Self::HygieneProfile | Self::ProBalance => {
+                "status.optimizing"
+            }
+            Self::DiskTree => "disk.tree",
+            Self::DiskLargeOld => "disk.large_old",
+            Self::DiskDuplicates | Self::ZeroLossDedupe => "disk.duplicates",
+            Self::DiskMediaDuplicates => "disk.media_duplicates",
+            Self::DiskBrokenFiles => "disk.empty_broken",
+            Self::AiModels | Self::AgentStorage | Self::GitHygiene | Self::DevInfra => {
+                "tab.dev_caches"
+            }
+            Self::RecoveryDdrescue
+            | Self::RecoveryDdrescueDomainMap
+            | Self::RecoveryDdrescueFill => "recovery.ddrescue.title",
+            Self::RecoveryScan
+            | Self::RecoveryImage
+            | Self::RecoveryExport
+            | Self::RecoveryTrash
+            | Self::RecoveryEmptyTrash
+            | Self::RecoverySnapshots
+            | Self::RecoverySnapshotBrowse
+            | Self::RecoveryDrives
+            | Self::RecoverySourceInspect
+            | Self::RecoverySessions
+            | Self::RecoverySessionLoad
+            | Self::RecoverySessionDelete
+            | Self::RecoveryLostPartitions
+            | Self::RecoveryUnlockVolume
+            | Self::RecoveryBadSectorImpact
+            | Self::RecoveryMacbTimeline
+            | Self::RecoveryKeywordSearch
+            | Self::RecoverySnapperDiff
+            | Self::RecoverySnapperRollback
+            | Self::RecoveryCarvingRules
+            | Self::EmergencyEvacuationPlan
+            | Self::EmergencyEvacuationRun
+            | Self::VirtualRaidScan => "tab.recovery",
+            Self::UpdateCheck => "update.checking",
+            Self::UpdateApply => "update.progress_title",
+            Self::AgentsScan
+            | Self::AgentUsage
+            | Self::McpSecurity
+            | Self::McpPinBaseline
+            | Self::McpSecretMigrate
+            | Self::McpFirewall
+            | Self::FlightSessions
+            | Self::FlightCheckpoint
+            | Self::FlightRewind
+            | Self::ProposalPropose
+            | Self::ProposalVerify
+            | Self::ProposalApply => "tab.agents",
+            Self::JunkReport | Self::Snapshot | Self::RadarTimer | Self::CausalForensics => {
+                "tab.junk_radar"
+            }
+            Self::ToolsApps
+            | Self::ToolsInstalledApps
+            | Self::ToolsOrphans
+            | Self::ToolsOutdated
+            | Self::ToolsStartup
+            | Self::UniversalUpgradePlan
+            | Self::UniversalUpgradeApply
+            | Self::RemoteUpgradePlan
+            | Self::RemoteUpgradeApply
+            | Self::Optimizations
+            | Self::PersistenceAudit
+            | Self::SecretHygiene
+            | Self::PrivacyPermissions => "tab.tools",
+            Self::DiagnosticLogs | Self::AuditLogs => "tab.logs",
+            Self::DaemonControl => "hud.jobs",
+            _ => "status.scanning",
+        };
+        tr(lang, key).to_string()
+    }
+}
+
+/// Structured active local TUI task displayed in the unified bottom progress bar and Jobs overlay.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveTuiTask {
+    pub op: BusyOp,
+    pub kind: TaskKind,
+    pub label: String,
+    pub detail: String,
+    pub started_at: Instant,
+    pub progress_fraction: Option<f32>,
+    pub cancellable: bool,
+    pub started_order: u64,
+}
+
+/// Brief 2.5s completion flash notice shown after the last visible task finishes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedTuiJobNotice {
+    pub label: String,
+    pub duration_secs: u64,
+    pub cancelled: bool,
+    pub failed: bool,
+    pub expires_at: Instant,
+}
+
+/// Origin of the primary item selected for the unified bottom progress bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TuiBottomJobSource {
+    LocalTuiOp(BusyOp, TaskKind),
+    DaemonJob(String),
+    SyntheticBusy,
+    CompletedNotice,
+}
+
+/// Snapshot rendered by the single 1-row unified bottom progress bar.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TuiBottomProgressView {
+    pub source: TuiBottomJobSource,
+    pub priority: u8,
+    pub title: String,
+    pub detail: String,
+    pub progress_fraction: Option<f32>,
+    pub elapsed_secs: u64,
+    pub cancellable: bool,
+    pub active_count: usize,
+    pub completed_notice: Option<CompletedTuiJobNotice>,
+}
+
+/// Formats an elapsed duration compactly (`4s` / `1m 12s`).
+pub fn format_elapsed_compact(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        format!("{mins}m {rem:02}s")
+    }
+}
+
 /// Summary of the most recent SSH key permission fix operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshPermFixSummary {
@@ -3661,7 +4528,13 @@ pub struct AppState {
     pub status_banner: Option<StatusBanner>,
 
     pub confirm_modal: Option<ConfirmModal>,
+    pub pending_confirm_elevated_permanent: bool,
     pub basket_risk_review: Option<BasketRiskReviewState>,
+    pub running_apps_modal: Option<RunningAppsBlockerModal>,
+    pub pending_blocker_clean: Option<(Vec<CleanItem>, DeletionMode)>,
+    pub active_undo_banner: Option<TrashUndoBanner>,
+    pub pending_quick_undo: bool,
+    pub pending_quick_undo_restore_ids: Option<Vec<String>>,
     pub prompt_modal: Option<PromptModal>,
     pub uninstall_review: Option<UninstallReviewState>,
     pub uninstall_remnants_only: bool,
@@ -3838,6 +4711,7 @@ pub struct AppState {
     pub(super) pending_large_files_root: Option<PathBuf>,
     pub(super) preserve_disk_breadcrumb_on_next_scan: bool,
     pub(super) pending_basket_clean_refresh: bool,
+    pub pending_large_files_clean: bool,
     pub basket_refresh_needed: bool,
     pub apps_reload_needed: bool,
     pub trash_reload_needed: bool,
@@ -3858,7 +4732,15 @@ pub struct AppState {
     pub large_files: Vec<LargeFileEntry>,
     pub large_threshold_idx: usize,
     pub large_age_filter: LargeAgeFilter,
+    pub large_include_cloud_placeholders: bool,
+    pub large_category_filter: Option<LargeFileCategory>,
+    pub large_sort_by: LargeSortBy,
+    pub large_sort_desc: bool,
     pub selected_large_paths: HashSet<PathBuf>,
+    pub mounted_volumes: Vec<MountedVolumeInfo>,
+    pub disk_include_readonly_mounts: bool,
+    pub disk_volume_idx: usize,
+    pub btrfs_compsize_report: Option<BtrfsCompsizeReport>,
     pub duplicates: Option<DuplicateReport>,
     pub hygiene: Option<HygieneScanReport>,
     pub broken_files: Option<BrokenFilesReport>,
@@ -3925,6 +4807,8 @@ pub struct AppState {
     pub last_slim_outcomes: Vec<SlimExecutionOutcome>,
     pub system_permissions: SystemPermissionsSnapshot,
     pub permissions_selected: usize,
+    pub signing_stabilizing: bool,
+    pub last_signing_report: Option<StabilizeSigningReport>,
     pub daemon_status_info: Option<DaemonStatusInfo>,
     pub daemon_background_jobs: Vec<BackgroundJobInfo>,
     pub daemon_job_selected: usize,
@@ -3963,6 +4847,11 @@ pub struct AppState {
     pub update_silent_auto_check: bool,
     pub toasts: Vec<ToastNotification>,
     pub toast_areas: Vec<(u64, Rect)>,
+
+    pub active_tasks: Vec<ActiveTuiTask>,
+    pub last_completed_job: Option<CompletedTuiJobNotice>,
+    pub bottom_progress_area: Rect,
+    pub(super) next_task_order: u64,
 
     pub tab_bar_areas: Vec<(TabId, Rect)>,
     pub subview_bar_areas: Vec<(usize, Rect)>,
@@ -4091,7 +4980,13 @@ pub struct AppState {
     // v0.13.0 Cleaner / Tools / Recovery state
     pub last_emitted_script_path: Option<PathBuf>,
     pub last_winapp2_import: Option<Winapp2ImportReport>,
+    pub pending_winapp2_import_path: Option<PathBuf>,
     pub last_wipe_free_report: Option<WipeFreeSpaceReport>,
+    pub last_git_optimize: Option<broomie_core::cleaners::GitOptimizeSummary>,
+    pub last_bundle_verify: Option<(PathBuf, MachineBundleDiff)>,
+    pub pending_verify_bundle_path: Option<PathBuf>,
+    pub dataset_selected_idx: usize,
+    pub recovery_virtual_tree_expanded: HashSet<String>,
     pub filename_sanitize_report: Option<FilenameSanitizeReport>,
     pub last_filename_sanitize_apply: Option<FilenameSanitizeApplyResult>,
     pub media_elf_hygiene: Option<MediaElfHygieneReport>,
@@ -4242,7 +5137,13 @@ impl AppState {
             busy_label: None,
             status_banner: None,
             confirm_modal: None,
+            pending_confirm_elevated_permanent: false,
             basket_risk_review: None,
+            running_apps_modal: None,
+            pending_blocker_clean: None,
+            active_undo_banner: None,
+            pending_quick_undo: false,
+            pending_quick_undo_restore_ids: None,
             prompt_modal: None,
             uninstall_review: None,
             uninstall_remnants_only: true,
@@ -4414,6 +5315,7 @@ impl AppState {
             pending_large_files_root: None,
             preserve_disk_breadcrumb_on_next_scan: false,
             pending_basket_clean_refresh: false,
+            pending_large_files_clean: false,
             basket_refresh_needed: false,
             apps_reload_needed: false,
             trash_reload_needed: false,
@@ -4434,7 +5336,15 @@ impl AppState {
             large_files: Vec::new(),
             large_threshold_idx: 0,
             large_age_filter: LargeAgeFilter::All,
+            large_include_cloud_placeholders: false,
+            large_category_filter: None,
+            large_sort_by: LargeSortBy::Size,
+            large_sort_desc: true,
             selected_large_paths: HashSet::new(),
+            mounted_volumes: Vec::new(),
+            disk_include_readonly_mounts: false,
+            disk_volume_idx: 0,
+            btrfs_compsize_report: None,
             duplicates: None,
             hygiene: None,
             broken_files: None,
@@ -4499,6 +5409,8 @@ impl AppState {
             last_slim_outcomes: Vec::new(),
             system_permissions,
             permissions_selected: 0,
+            signing_stabilizing: false,
+            last_signing_report: None,
             daemon_status_info: None,
             daemon_background_jobs: Vec::new(),
             daemon_job_selected: 0,
@@ -4536,6 +5448,10 @@ impl AppState {
             update_silent_auto_check: false,
             toasts: Vec::new(),
             toast_areas: Vec::new(),
+            active_tasks: Vec::new(),
+            last_completed_job: None,
+            bottom_progress_area: Rect::default(),
+            next_task_order: 0,
             tab_bar_areas: Vec::new(),
             subview_bar_areas: Vec::new(),
             radar_subview_bar_areas: Vec::new(),
@@ -4657,7 +5573,13 @@ impl AppState {
             package_ownership: None,
             last_emitted_script_path: None,
             last_winapp2_import: None,
+            pending_winapp2_import_path: None,
             last_wipe_free_report: None,
+            last_git_optimize: None,
+            last_bundle_verify: None,
+            pending_verify_bundle_path: None,
+            dataset_selected_idx: 0,
+            recovery_virtual_tree_expanded: HashSet::new(),
             filename_sanitize_report: None,
             last_filename_sanitize_apply: None,
             media_elf_hygiene: None,
@@ -4760,6 +5682,16 @@ impl AppState {
         self.active_tab == TabId::SystemSettings && self.tools_subview == ToolsSubView::Update
     }
 
+    /// Active progressive disclosure mode (`Standard` or `Power`).
+    pub fn ui_mode(&self) -> UiMode {
+        self.config.ui_mode
+    }
+
+    /// Returns `true` when `Power` progressive disclosure mode is active.
+    pub fn is_power_mode(&self) -> bool {
+        self.config.ui_mode.is_power()
+    }
+
     /// Ordered subviews for `[9] Apps & Upgrades` or `[0] System & Settings`.
     pub fn active_tools_subviews(&self) -> &'static [ToolsSubView] {
         if self.active_tab == TabId::AppsUpgrades {
@@ -4769,14 +5701,41 @@ impl AppState {
         }
     }
 
+    /// Ordered subviews visible in the current [`UiMode`] for `[9]` or `[0]`.
+    pub fn visible_tools_subviews(&self) -> Vec<ToolsSubView> {
+        let mode = self.ui_mode();
+        self.active_tools_subviews()
+            .iter()
+            .copied()
+            .filter(|s| s.visible_in(mode))
+            .collect()
+    }
+
+    /// Mounted volumes filtered by `disk_include_readonly_mounts` (Power mode).
+    pub fn filtered_mounted_volumes(&self) -> Vec<&MountedVolumeInfo> {
+        self.mounted_volumes
+            .iter()
+            .filter(|v| {
+                if self.is_power_mode() && self.disk_include_readonly_mounts {
+                    true
+                } else {
+                    !v.is_read_only && !v.is_disk_image
+                }
+            })
+            .collect()
+    }
+
     /// Visible flattened rows in the 4-group collapsible Settings pane.
     pub fn visible_settings_rows(&self) -> Vec<SettingsRow> {
+        let mode = self.ui_mode();
         let mut rows = Vec::with_capacity(4 + SETTINGS_COUNT);
         for group in SettingsGroup::ALL {
             rows.push(SettingsRow::GroupHeader(group));
             if self.settings_expanded_groups[group.index()] {
                 for &id in group.setting_ids() {
-                    rows.push(SettingsRow::Item(id));
+                    if SettingsGroup::is_setting_visible_in(id, mode) {
+                        rows.push(SettingsRow::Item(id));
+                    }
                 }
             }
         }
@@ -4925,19 +5884,86 @@ impl AppState {
 
     /// Records a diagnostic entry newest-first (capped at 500), updating unread error badge and optional toast.
     pub fn push_diagnostic(&mut self, entry: DiagnosticEntry, emit_toast: bool) {
-        let duplicate = if entry.id > 0 {
-            self.diagnostic_logs.iter().any(|e| {
-                e.id == entry.id
-                    && e.level == entry.level
-                    && e.source == entry.source
-                    && e.message == entry.message
-            })
-        } else {
-            self.diagnostic_logs.iter().take(24).any(|e| {
-                e.level == entry.level && e.source == entry.source && e.message == entry.message
-            })
-        };
-        if duplicate {
+        if is_benign_upstream_diagnostic(entry.level, &entry.source, &entry.message) {
+            return;
+        }
+        const BURST_WINDOW_SECS: i64 = 60;
+
+        if entry.id > 0
+            && let Some(existing) = self.diagnostic_logs.iter_mut().find(|e| e.id == entry.id)
+        {
+            existing.occurrence_count = existing.occurrence_count.max(entry.occurrence_count);
+            existing.first_seen_at = match (existing.first_seen_at, entry.first_seen_at) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            existing.last_seen_at = match (existing.last_seen_at, entry.last_seen_at) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            existing.timestamp = existing.timestamp.max(entry.timestamp);
+            if existing.callsite.is_none() {
+                existing.callsite = entry.callsite;
+            }
+            if existing.span_trace.is_empty() && !entry.span_trace.is_empty() {
+                existing.span_trace = entry.span_trace;
+            }
+            if existing.os_errno.is_none() {
+                existing.os_errno = entry.os_errno;
+            }
+            if existing.error_code.is_none() {
+                existing.error_code = entry.error_code;
+            }
+            return;
+        }
+
+        let burst_match = self.diagnostic_logs.iter_mut().take(32).find(|e| {
+            !e.is_persisted_history()
+                && !entry.is_persisted_history()
+                && e.level == entry.level
+                && e.source == entry.source
+                && e.message == entry.message
+                && e.category == entry.category
+                && e.callsite == entry.callsite
+                && entry
+                    .timestamp
+                    .signed_duration_since(e.timestamp)
+                    .num_seconds()
+                    .abs()
+                    <= BURST_WINDOW_SECS
+        });
+        if let Some(existing) = burst_match {
+            let bump = entry.occurrence_count.max(1);
+            existing.occurrence_count = existing.occurrence_count.saturating_add(bump);
+            let earliest = existing
+                .first_seen_at
+                .unwrap_or(existing.timestamp)
+                .min(entry.first_seen_at.unwrap_or(entry.timestamp));
+            let latest = existing
+                .last_seen_at
+                .unwrap_or(existing.timestamp)
+                .max(entry.last_seen_at.unwrap_or(entry.timestamp));
+            existing.first_seen_at = Some(earliest);
+            existing.last_seen_at = Some(latest);
+            existing.timestamp = latest;
+            if existing.detail.is_none() {
+                existing.detail = entry.detail;
+            }
+            if existing.callsite.is_none() {
+                existing.callsite = entry.callsite;
+            }
+            if existing.span_trace.is_empty() && !entry.span_trace.is_empty() {
+                existing.span_trace = entry.span_trace;
+            }
+            if existing.os_errno.is_none() {
+                existing.os_errno = entry.os_errno;
+            }
+            if existing.error_code.is_none() {
+                existing.error_code = entry.error_code;
+            }
+            if existing.session_id.is_none() {
+                existing.session_id = entry.session_id;
+            }
             return;
         }
 
@@ -4982,18 +6008,43 @@ impl AppState {
             {
                 continue;
             }
-            let duplicate = if entry.id > 0 {
-                self.diagnostic_logs.iter().any(|e| {
+            if is_benign_upstream_diagnostic(entry.level, &entry.source, &entry.message) {
+                continue;
+            }
+            if is_resolved_historical_schema_warning(
+                &entry,
+                broomie_core::storage::LATEST_SCHEMA_VERSION,
+            ) {
+                continue;
+            }
+            if entry.is_persisted_history() && entry.level < DiagnosticLevel::Warn {
+                continue;
+            }
+            if entry.id > 0
+                && let Some(existing) = self.diagnostic_logs.iter_mut().find(|e| {
                     e.id == entry.id
                         && e.level == entry.level
                         && e.source == entry.source
                         && e.message == entry.message
                 })
-            } else {
-                self.diagnostic_logs.iter().any(|e| {
-                    e.level == entry.level && e.source == entry.source && e.message == entry.message
-                })
-            };
+            {
+                existing.occurrence_count = existing.occurrence_count.max(entry.occurrence_count);
+                existing.first_seen_at = existing.first_seen_at.or(entry.first_seen_at);
+                existing.last_seen_at = existing.last_seen_at.or(entry.last_seen_at);
+                if existing.callsite.is_none() {
+                    existing.callsite = entry.callsite;
+                }
+                if existing.span_trace.is_empty() && !entry.span_trace.is_empty() {
+                    existing.span_trace = entry.span_trace;
+                }
+                continue;
+            }
+            let duplicate = self.diagnostic_logs.iter().any(|e| {
+                e.origin == entry.origin
+                    && e.level == entry.level
+                    && e.source == entry.source
+                    && e.message == entry.message
+            });
             if !duplicate {
                 self.diagnostic_logs.push(entry);
             }
@@ -5009,13 +6060,101 @@ impl AppState {
         }
     }
 
-    /// Removes expired toasts and returns `true` if any toast expired.
+    /// Builds a zero-I/O [`DiagnosticEnvironment`] snapshot from cached TUI state.
+    pub fn build_diagnostic_environment(&self) -> DiagnosticEnvironment {
+        let runtime_mode = match &self.runtime_info.mode {
+            BackendMode::Standalone => "Standalone".to_string(),
+            BackendMode::Daemon {
+                pid,
+                active_jobs,
+                persistent,
+                ..
+            } => format!("Daemon (pid={pid}, jobs={active_jobs}, persistent={persistent})"),
+        };
+        let install_source = match &self.update_install_target {
+            UpdateInstallTarget::StandaloneBinary { .. } => "StandaloneBinary".to_string(),
+            UpdateInstallTarget::MacAppBundle { .. } => "MacAppBundle".to_string(),
+            UpdateInstallTarget::LinuxAppImage { .. } => "LinuxAppImage".to_string(),
+            UpdateInstallTarget::WindowsInstaller { .. } => "WindowsInstaller".to_string(),
+            UpdateInstallTarget::Homebrew { formula, .. } => format!("Homebrew({formula})"),
+            UpdateInstallTarget::ExternalPackageManager { manager, .. } => {
+                format!("External({manager})")
+            }
+        };
+        let macos_signing_mode = self
+            .system_permissions
+            .macos_signature
+            .as_ref()
+            .map(|sig| format!("{:?}", sig.kind));
+        let tcc_fda_status = if self.system_permissions.is_macos {
+            self.system_permissions
+                .entries
+                .iter()
+                .find(|e| e.id == PermissionId::FullDiskAccess)
+                .map(|e| format!("{:?}", e.status))
+        } else {
+            None
+        };
+        let active_view = self.active_view_breadcrumb_label();
+        DiagnosticEnvironment {
+            ui_frontend: "TUI".to_string(),
+            build_id: self.runtime_info.build_id.clone(),
+            git_sha: current_git_sha(),
+            build_target: current_build_target(),
+            session_id: current_session_id().to_string(),
+            schema_version: broomie_core::storage::LATEST_SCHEMA_VERSION,
+            runtime_mode,
+            install_source,
+            macos_signing_mode,
+            tcc_fda_status,
+            ui_mode: if self.is_power_mode() {
+                "Power".to_string()
+            } else {
+                "Standard".to_string()
+            },
+            active_view,
+            locale: if self.language == Language::Vi {
+                "vi".to_string()
+            } else {
+                "en".to_string()
+            },
+            breadcrumbs: global_breadcrumbs().snapshot(),
+        }
+    }
+
+    pub(super) fn active_view_breadcrumb_label(&self) -> String {
+        match self.active_tab {
+            TabId::Dashboard => "Dashboard".to_string(),
+            TabId::Cleaner => format!("Cleaner -> {:?}", self.cleaner_subview),
+            TabId::DevCaches => format!("DevCaches -> {:?}", self.dev_subview),
+            TabId::Disk => format!("Storage -> {:?}", self.disk_subview),
+            TabId::Dupes => "Storage -> Duplicates".to_string(),
+            TabId::Recovery => format!("Recovery -> {:?}", self.recovery_subview),
+            TabId::Monitor => format!("Monitor -> {:?}", self.monitor_subview),
+            TabId::Agents => format!("Agents -> {:?}", self.agents_subview),
+            TabId::AppsUpgrades => format!("AppsUpgrades -> {:?}", self.tools_subview),
+            TabId::SystemSettings => format!("SystemSettings -> {:?}", self.tools_subview),
+        }
+    }
+
+    pub(super) fn record_nav_breadcrumb(&self) {
+        record_breadcrumb(BreadcrumbKind::Nav, self.active_view_breadcrumb_label());
+    }
+
+    /// Removes expired toasts and expired live Trash Undo banners, returning `true` if UI state changed.
     pub fn prune_expired_toasts(&mut self, now: Instant) -> bool {
         let before = self.toasts.len();
         self.toasts.retain(|t| t.expires_at > now);
-        let changed = self.toasts.len() != before;
+        let mut changed = self.toasts.len() != before;
         if changed && self.toasts.is_empty() {
             self.toast_areas.clear();
+        }
+        if let Some(banner) = &self.active_undo_banner
+            && banner.expires_at <= now
+            && !self.pending_quick_undo
+        {
+            self.active_undo_banner = None;
+            changed = true;
         }
         changed
     }
@@ -5710,6 +6849,7 @@ impl AppState {
                 message: msg.clone(),
                 detail: None,
                 origin: DiagnosticOrigin::Live,
+                ..DiagnosticEntry::default()
             },
             true,
         );
@@ -5743,6 +6883,7 @@ impl AppState {
                 message: msg.clone(),
                 detail: Some(detail),
                 origin: DiagnosticOrigin::Live,
+                ..DiagnosticEntry::default()
             },
             true,
         );
@@ -6803,6 +7944,17 @@ impl AppState {
         Some(cur)
     }
 
+    /// Returns `true` when a staged Collector Basket item is a cloud-only dataless placeholder.
+    pub fn is_basket_item_cloud_placeholder(&self, item: &BasketItem) -> bool {
+        self.disk_scan_extras
+            .as_ref()
+            .and_then(|e| e.provenance_by_path.get(&item.path))
+            .is_some_and(|f| f.contains(NodeProvenanceFlags::CLOUD_PLACEHOLDER))
+            || (!item.is_dir
+                && item.size_bytes == 0
+                && broomie_core::platform::detect_cloud_provider_for_path(&item.path).is_some())
+    }
+
     /// Returns combined [`NodeProvenanceFlags`] for `node` from scan extras plus sparse heuristics.
     pub fn provenance_flags_for_node(&self, node: &DiskTreeNode) -> NodeProvenanceFlags {
         let mut flags = self
@@ -6813,7 +7965,7 @@ impl AppState {
         if is_sparse_file_entry(
             &node.name,
             node.is_dir,
-            false,
+            flags.contains(NodeProvenanceFlags::CLOUD_PLACEHOLDER),
             node.size_bytes,
             node.apparent_bytes,
         ) {
@@ -6952,9 +8104,14 @@ impl AppState {
     pub fn filtered_large_files(&self) -> Vec<&LargeFileEntry> {
         let needle = self.search_input.value().trim().to_ascii_lowercase();
         let min_days = self.large_age_filter.min_days();
-        self.large_files
+        let cat_filter = self.large_category_filter;
+        let include_cloud = self.large_include_cloud_placeholders;
+        let mut out: Vec<&LargeFileEntry> = self
+            .large_files
             .iter()
+            .filter(|e| include_cloud || !e.is_cloud_placeholder)
             .filter(|e| min_days.is_none_or(|d| e.age_days >= d))
+            .filter(|e| cat_filter.is_none_or(|c| LargeFileCategory::classify(&e.path) == c))
             .filter(|e| {
                 needle.is_empty()
                     || e.path
@@ -6962,7 +8119,95 @@ impl AppState {
                         .to_ascii_lowercase()
                         .contains(&needle)
             })
-            .collect()
+            .collect();
+        let desc = self.large_sort_desc;
+        out.sort_by(|a, b| {
+            let ord = match self.large_sort_by {
+                LargeSortBy::Size => cmp_dir(
+                    a.local_bytes()
+                        .cmp(&b.local_bytes())
+                        .then_with(|| a.size_bytes.cmp(&b.size_bytes)),
+                    desc,
+                ),
+                LargeSortBy::Age => cmp_dir(a.age_days.cmp(&b.age_days), desc),
+                LargeSortBy::Name => {
+                    let an = a
+                        .path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let bn = b
+                        .path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    cmp_dir(an.cmp(&bn), desc)
+                }
+                LargeSortBy::Category => {
+                    let ac = LargeFileCategory::classify(&a.path) as u8;
+                    let bc = LargeFileCategory::classify(&b.path) as u8;
+                    cmp_dir(ac.cmp(&bc), desc)
+                }
+            };
+            ord.then_with(|| b.local_bytes().cmp(&a.local_bytes()))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        out
+    }
+
+    /// Flattened rows for `Recovery -> DeepScan` Virtual Tree mode (`recovery_view_tree_mode == true`).
+    pub fn recovery_virtual_tree_rows(&self) -> Vec<RecoveryVirtualTreeRow> {
+        fn walk(
+            nodes: &[VirtualTreeNode],
+            depth: usize,
+            expanded_set: &HashSet<String>,
+            needle: &str,
+            out: &mut Vec<RecoveryVirtualTreeRow>,
+        ) {
+            for node in nodes {
+                let matches_needle = needle.is_empty()
+                    || node.name.to_ascii_lowercase().contains(needle)
+                    || node.virtual_path.to_ascii_lowercase().contains(needle)
+                    || node_descendant_matches(&node.children, needle);
+                if !matches_needle {
+                    continue;
+                }
+                let expanded = !needle.is_empty() || expanded_set.contains(&node.virtual_path);
+                out.push(RecoveryVirtualTreeRow {
+                    virtual_path: node.virtual_path.clone(),
+                    name: node.name.clone(),
+                    depth,
+                    is_dir: node.is_dir,
+                    expanded,
+                    child_count: node.children.len(),
+                    size_bytes: node.size_bytes,
+                    candidate_id: node.candidate_id,
+                });
+                if node.is_dir && expanded {
+                    walk(&node.children, depth + 1, expanded_set, needle, out);
+                }
+            }
+        }
+        fn node_descendant_matches(children: &[VirtualTreeNode], needle: &str) -> bool {
+            children.iter().any(|c| {
+                c.name.to_ascii_lowercase().contains(needle)
+                    || c.virtual_path.to_ascii_lowercase().contains(needle)
+                    || node_descendant_matches(&c.children, needle)
+            })
+        }
+
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        let mut rows = Vec::new();
+        walk(
+            &self.recovery_virtual_tree,
+            0,
+            &self.recovery_virtual_tree_expanded,
+            &needle,
+            &mut rows,
+        );
+        rows
     }
 
     pub fn filtered_duplicate_groups(&self) -> Vec<&DuplicateGroup> {
@@ -7879,9 +9124,408 @@ impl AppState {
         self.resources.as_ref().map_or(0, |r| r.top_processes.len())
     }
 
+    /// Returns `true` when at least one detached daemon job is currently `Running`.
+    pub fn has_running_daemon_jobs(&self) -> bool {
+        self.daemon_background_jobs
+            .iter()
+            .any(|j| j.state == BackgroundJobState::Running)
+    }
+
+    /// Replaces `daemon_background_jobs` with the latest snapshot, returning `true` when the list
+    /// changed and recording a 2.5s completion notice if the last running daemon job finished
+    /// while no local operations remain active.
+    pub fn apply_daemon_jobs_snapshot(&mut self, jobs: Vec<BackgroundJobInfo>) -> bool {
+        if self.daemon_background_jobs == jobs {
+            return false;
+        }
+        let prev_running: Vec<BackgroundJobInfo> = self
+            .daemon_background_jobs
+            .iter()
+            .filter(|j| j.state == BackgroundJobState::Running)
+            .cloned()
+            .collect();
+        self.daemon_background_jobs = jobs;
+        if self.has_running_daemon_jobs() {
+            self.last_completed_job = None;
+        } else if !prev_running.is_empty() && !self.is_busy && self.active_tasks.is_empty() {
+            let transitioned = prev_running
+                .iter()
+                .filter_map(|prev| {
+                    self.daemon_background_jobs.iter().find(|cur| {
+                        cur.job_id == prev.job_id && cur.state != BackgroundJobState::Running
+                    })
+                })
+                .max_by_key(|cur| cur.finished_at.unwrap_or(cur.started_at));
+            let notice_source = transitioned.cloned().or_else(|| {
+                prev_running
+                    .into_iter()
+                    .find(|prev| {
+                        !self
+                            .daemon_background_jobs
+                            .iter()
+                            .any(|cur| cur.job_id == prev.job_id)
+                    })
+                    .map(|mut prev| {
+                        prev.state = BackgroundJobState::Completed;
+                        prev.finished_at = Some(Utc::now());
+                        prev
+                    })
+            });
+            if let Some(job) = notice_source {
+                let label = if job.label.trim().is_empty() {
+                    tr(self.language, "jobs.title").to_string()
+                } else {
+                    job.label
+                };
+                let end = job.finished_at.unwrap_or_else(Utc::now);
+                let duration_secs = (end - job.started_at).num_seconds().max(0) as u64;
+                self.last_completed_job = Some(CompletedTuiJobNotice {
+                    label,
+                    duration_secs,
+                    cancelled: job.state == BackgroundJobState::Cancelled,
+                    failed: job.state == BackgroundJobState::Failed,
+                    expires_at: Instant::now() + Duration::from_millis(2500),
+                });
+            }
+        }
+        self.mark_dirty_and_clamp_selections();
+        true
+    }
+
+    /// Returns `true` when `op` is currently running in-flight locally.
+    pub fn is_busy_op_active(&self, op: BusyOp) -> bool {
+        self.busy_ops.contains(&op) || self.active_tasks.iter().any(|t| t.op == op)
+    }
+
+    /// Returns `true` when a detached daemon job with matching `dedup_key` is `Running`.
+    pub fn has_running_daemon_job_for_key(&self, key: &str) -> bool {
+        self.daemon_background_jobs
+            .iter()
+            .any(|j| j.state == BackgroundJobState::Running && j.dedup_key.as_deref() == Some(key))
+    }
+
+    /// Returns `true` when the 1-row unified bottom progress bar should be allocated.
+    pub fn has_visible_bottom_progress(&self) -> bool {
+        !self.active_tasks.is_empty()
+            || self.is_busy
+            || self.has_running_daemon_jobs()
+            || self
+                .last_completed_job
+                .as_ref()
+                .is_some_and(|n| Instant::now() < n.expires_at)
+    }
+
+    /// Clears `last_completed_job` once its 2.5s expiry has elapsed.
+    pub fn prune_expired_completed_job(&mut self, now: Instant) -> bool {
+        if let Some(notice) = &self.last_completed_job
+            && now >= notice.expires_at
+        {
+            self.last_completed_job = None;
+            return true;
+        }
+        false
+    }
+
+    /// Total rows shown in the `[L]` / `F9` Jobs overlay (active local tasks + daemon jobs).
+    pub fn overlay_jobs_count(&self) -> usize {
+        self.active_tasks.len() + self.daemon_background_jobs.len()
+    }
+
+    /// Inserts or refreshes a structured [`ActiveTuiTask`] while preserving `started_at`.
+    pub fn upsert_active_task(
+        &mut self,
+        op: BusyOp,
+        kind: TaskKind,
+        label: Option<String>,
+        detail: Option<String>,
+        progress_fraction: Option<f32>,
+    ) {
+        self.busy_ops.insert(op);
+        self.is_busy = true;
+        self.last_completed_job = None;
+        let scanning_fallback = tr(self.language, "status.scanning");
+        let resolved_label = label
+            .as_deref()
+            .filter(|l| !l.trim().is_empty() && *l != scanning_fallback)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| op.display_title(self.language));
+
+        if let Some(task) = self.active_tasks.iter_mut().find(|t| t.op == op) {
+            task.kind = kind;
+            if let Some(lbl) = label.filter(|l| !l.trim().is_empty() && l != scanning_fallback) {
+                task.label = lbl;
+            }
+            if let Some(d) = detail {
+                task.detail = d;
+            }
+            if progress_fraction.is_some() {
+                task.progress_fraction = progress_fraction;
+            }
+        } else {
+            self.next_task_order = self.next_task_order.saturating_add(1);
+            self.active_tasks.push(ActiveTuiTask {
+                op,
+                kind,
+                label: resolved_label,
+                detail: detail.unwrap_or_default(),
+                started_at: Instant::now(),
+                progress_fraction,
+                cancellable: op.is_cancellable_task(),
+                started_order: self.next_task_order,
+            });
+        }
+    }
+
+    /// Updates live detail and optional determinate progress fraction for `op`.
+    pub fn update_active_task_progress(
+        &mut self,
+        op: BusyOp,
+        detail: String,
+        progress_fraction: Option<f32>,
+    ) {
+        self.busy_ops.insert(op);
+        self.is_busy = true;
+        if self.busy_label.is_none() {
+            self.busy_label = Some(op.display_title(self.language));
+        }
+        // Preserve the spawned TaskKind (e.g. ScanLostPartition sharing BusyOp::RecoveryScan)
+        // so cancellation and tracker cleanup target the actual running task.
+        let kind = self
+            .active_tasks
+            .iter()
+            .find(|t| t.op == op)
+            .map_or_else(|| op.default_task_kind(), |t| t.kind);
+        self.upsert_active_task(op, kind, None, Some(detail), progress_fraction);
+    }
+
+    /// Removes active task(s) matching `kind` upon explicit cancellation.
+    pub fn cancel_active_task_by_kind(&mut self, kind: TaskKind) {
+        let mut removed: Option<ActiveTuiTask> = None;
+        let mut idx = 0;
+        while idx < self.active_tasks.len() {
+            if self.active_tasks[idx].kind == kind {
+                let task = self.active_tasks.remove(idx);
+                self.busy_ops.remove(&task.op);
+                if removed.is_none() {
+                    removed = Some(task);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        if let Some(op) = kind.busy_op() {
+            self.busy_ops.remove(&op);
+        }
+        if self.busy_ops.is_empty() && self.active_tasks.is_empty() {
+            self.is_busy = false;
+            self.busy_label = None;
+            if let Some(task) = removed
+                && !self.has_running_daemon_jobs()
+            {
+                self.last_completed_job = Some(CompletedTuiJobNotice {
+                    label: task.label,
+                    duration_secs: task.started_at.elapsed().as_secs(),
+                    cancelled: true,
+                    failed: false,
+                    expires_at: Instant::now() + Duration::from_millis(2500),
+                });
+            }
+        }
+        self.mark_dirty_and_clamp_selections();
+    }
+
+    /// Finishes `op` with explicit cancellation/failure outcome, recording a 2.5s notice if it was the last visible job.
+    pub fn finish_busy_with_outcome(&mut self, op: BusyOp, cancelled: bool, failed: bool) {
+        self.busy_ops.remove(&op);
+        let removed = if let Some(pos) = self.active_tasks.iter().position(|t| t.op == op) {
+            Some(self.active_tasks.remove(pos))
+        } else {
+            None
+        };
+        if self.busy_ops.is_empty() && self.active_tasks.is_empty() {
+            self.is_busy = false;
+            self.busy_label = None;
+            if let Some(task) = removed
+                && !self.has_running_daemon_jobs()
+            {
+                let elapsed_ms = task.started_at.elapsed().as_millis();
+                if !matches!(task.op, BusyOp::DaemonControl)
+                    && (elapsed_ms >= 400 || task.op.is_mutation_priority() || cancelled || failed)
+                {
+                    self.last_completed_job = Some(CompletedTuiJobNotice {
+                        label: task.label,
+                        duration_secs: task.started_at.elapsed().as_secs(),
+                        cancelled,
+                        failed,
+                        expires_at: Instant::now() + Duration::from_millis(2500),
+                    });
+                }
+            }
+        }
+        self.mark_dirty_and_clamp_selections();
+    }
+
+    /// Computes the primary item for the single 1-row unified bottom progress bar using deterministic 4-tier priority.
+    pub fn bottom_progress_snapshot(&self) -> Option<TuiBottomProgressView> {
+        struct Candidate {
+            priority: u8,
+            has_progress: bool,
+            started_order: u64,
+            stable_key: String,
+            source: TuiBottomJobSource,
+            title: String,
+            detail: String,
+            progress_fraction: Option<f32>,
+            elapsed_secs: u64,
+            cancellable: bool,
+        }
+
+        let mut candidates: Vec<Candidate> =
+            Vec::with_capacity(self.active_tasks.len() + self.daemon_background_jobs.len() + 1);
+
+        for task in &self.active_tasks {
+            let priority = if task.op.is_mutation_priority() {
+                100
+            } else if task.op.belongs_to_tab(self.active_tab) {
+                70
+            } else if !task.op.is_secondary_probe() {
+                40
+            } else {
+                20
+            };
+            candidates.push(Candidate {
+                priority,
+                has_progress: task.progress_fraction.is_some(),
+                started_order: task.started_order,
+                stable_key: format!("local:{:?}", task.op),
+                source: TuiBottomJobSource::LocalTuiOp(task.op, task.kind),
+                title: task.label.clone(),
+                detail: task.detail.clone(),
+                progress_fraction: task.progress_fraction,
+                elapsed_secs: task.started_at.elapsed().as_secs(),
+                cancellable: task.cancellable,
+            });
+        }
+
+        let now_utc = Utc::now();
+        for job in &self.daemon_background_jobs {
+            if job.state != BackgroundJobState::Running {
+                continue;
+            }
+            let elapsed_secs = (now_utc - job.started_at).num_seconds().max(0) as u64;
+            let started_order = job.started_at.timestamp_millis().max(0) as u64;
+            let detail = format!(
+                "{} {}",
+                job.event_count,
+                tr(self.language, "jobs.events_suffix")
+            );
+            candidates.push(Candidate {
+                priority: 20,
+                has_progress: false,
+                started_order,
+                stable_key: format!("daemon:{}", job.job_id),
+                source: TuiBottomJobSource::DaemonJob(job.job_id.clone()),
+                title: job.label.clone(),
+                detail,
+                progress_fraction: None,
+                elapsed_secs,
+                cancellable: true,
+            });
+        }
+
+        if candidates.is_empty() && self.is_busy {
+            let title = self
+                .busy_label
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| tr(self.language, "status.scanning").to_string());
+            candidates.push(Candidate {
+                priority: 40,
+                has_progress: false,
+                started_order: 0,
+                stable_key: "synthetic:busy".to_string(),
+                source: TuiBottomJobSource::SyntheticBusy,
+                title,
+                detail: String::new(),
+                progress_fraction: None,
+                elapsed_secs: 0,
+                cancellable: false,
+            });
+        }
+
+        if !candidates.is_empty() {
+            let active_count = candidates.len();
+            candidates.sort_by(|a, b| {
+                (
+                    Reverse(a.priority),
+                    Reverse(a.has_progress),
+                    a.started_order,
+                    &a.stable_key,
+                )
+                    .cmp(&(
+                        Reverse(b.priority),
+                        Reverse(b.has_progress),
+                        b.started_order,
+                        &b.stable_key,
+                    ))
+            });
+            let best = candidates.into_iter().next()?;
+            return Some(TuiBottomProgressView {
+                source: best.source,
+                priority: best.priority,
+                title: best.title,
+                detail: best.detail,
+                progress_fraction: best.progress_fraction,
+                elapsed_secs: best.elapsed_secs,
+                cancellable: best.cancellable,
+                active_count,
+                completed_notice: None,
+            });
+        }
+
+        if let Some(notice) = &self.last_completed_job
+            && Instant::now() < notice.expires_at
+        {
+            let title = if notice.failed {
+                tr_fmt(
+                    self.language,
+                    "progress.bar.failed_fmt",
+                    &[("label", &notice.label)],
+                )
+            } else if notice.cancelled {
+                tr_fmt(
+                    self.language,
+                    "progress.bar.cancelled_fmt",
+                    &[("label", &notice.label)],
+                )
+            } else {
+                let elapsed = format_elapsed_compact(notice.duration_secs);
+                tr_fmt(
+                    self.language,
+                    "progress.bar.done_fmt",
+                    &[("label", &notice.label), ("elapsed", &elapsed)],
+                )
+            };
+            return Some(TuiBottomProgressView {
+                source: TuiBottomJobSource::CompletedNotice,
+                priority: 0,
+                title,
+                detail: String::new(),
+                progress_fraction: Some(1.0),
+                elapsed_secs: notice.duration_secs,
+                cancellable: false,
+                active_count: 0,
+                completed_notice: Some(notice.clone()),
+            });
+        }
+
+        None
+    }
+
     pub(super) fn start_busy(&mut self, op: BusyOp, label: Option<String>) {
         self.busy_ops.insert(op);
         self.is_busy = true;
+        self.upsert_active_task(op, op.default_task_kind(), label.clone(), None, None);
         if let Some(lbl) = label {
             self.busy_label = Some(lbl);
         } else if self.busy_label.is_none() {
@@ -7890,15 +9534,24 @@ impl AppState {
     }
 
     pub(super) fn finish_busy(&mut self, op: BusyOp) {
+        self.finish_busy_with_outcome(op, false, false);
+    }
+
+    /// Removes `op` from local busy tracking without recording a completion flash notice,
+    /// used when a spawn was skipped because an identical daemon job is already active.
+    pub(super) fn clear_unspawned_busy_op(&mut self, op: BusyOp) {
         self.busy_ops.remove(&op);
-        if self.busy_ops.is_empty() {
+        self.active_tasks.retain(|t| t.op != op);
+        if self.busy_ops.is_empty() && self.active_tasks.is_empty() {
             self.is_busy = false;
             self.busy_label = None;
         }
+        self.mark_dirty_and_clamp_selections();
     }
 
     pub(super) fn clear_busy(&mut self) {
         self.busy_ops.clear();
+        self.active_tasks.clear();
         self.is_busy = false;
         self.busy_label = None;
     }
@@ -7906,7 +9559,9 @@ impl AppState {
     pub(super) fn clear_non_update_busy(&mut self) {
         self.busy_ops
             .retain(|op| matches!(op, BusyOp::UpdateCheck | BusyOp::UpdateApply));
-        if self.busy_ops.is_empty() {
+        self.active_tasks
+            .retain(|t| matches!(t.op, BusyOp::UpdateCheck | BusyOp::UpdateApply));
+        if self.busy_ops.is_empty() && self.active_tasks.is_empty() {
             self.is_busy = false;
             self.busy_label = None;
         }
@@ -8099,6 +9754,54 @@ impl AppState {
             self.confirm_modal = None;
         }
         self.update_modal_pending = false;
+    }
+
+    /// Resolves the planned release asset name for `upd` based on [`Self::update_install_target`].
+    pub fn planned_update_asset_name(&self, upd: &UpdateCheckResult) -> Option<String> {
+        if let Some(triple) = broomie_core::host_dist_target_triple(&self.profile)
+            && let Ok(plan) = broomie_core::plan_update_install(
+                upd,
+                &self.update_install_target,
+                triple,
+                UpdatePackage::Cli,
+            )
+            && !plan.asset_name.is_empty()
+        {
+            return Some(plan.asset_name);
+        }
+        upd.asset_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    }
+
+    /// Returns the currently focused [`RecoveryCandidate`] in `Recovery -> DeepScan`,
+    /// resolving `row.candidate_id` via `recovery_candidate_index` when Virtual Tree mode
+    /// is active (returning `None` on folder rows).
+    pub fn selected_deep_scan_candidate(&self) -> Option<&RecoveryCandidate> {
+        if self.recovery_view_tree_mode && !self.recovery_virtual_tree.is_empty() {
+            let rows = self.recovery_virtual_tree_rows();
+            let row = rows.get(clamp_index(self.recovery_candidate_selected, rows.len()))?;
+            let candidate_id = row.candidate_id?;
+            return self
+                .recovery_candidate_index
+                .get(&candidate_id)
+                .and_then(|&idx| self.recovery_candidates.get(idx))
+                .filter(|c| c.id == candidate_id)
+                .or_else(|| {
+                    self.recovery_candidates
+                        .iter()
+                        .find(|c| c.id == candidate_id)
+                });
+        }
+        let filtered = self.filtered_recovery_candidates();
+        filtered
+            .get(clamp_index(
+                self.recovery_candidate_selected,
+                filtered.len(),
+            ))
+            .copied()
     }
 
     /// Clears all TUI recovery candidates and their `O(1)` lookup index.
@@ -8323,8 +10026,7 @@ impl AppState {
                 self.tools_selected = clamp_index(self.tools_selected, tools_len);
             }
         }
-        self.daemon_job_selected =
-            clamp_index(self.daemon_job_selected, self.daemon_background_jobs.len());
+        self.daemon_job_selected = clamp_index(self.daemon_job_selected, self.overlay_jobs_count());
         let logs_len = self.filtered_diagnostic_logs().len();
         self.logs_selected = clamp_index(self.logs_selected, logs_len);
         let trash_len = self.filtered_recovery_trash_items().len();
@@ -8344,7 +10046,11 @@ impl AppState {
         }
         self.recovery_drive_selected =
             clamp_index(self.recovery_drive_selected, self.recovery_drives.len());
-        let cand_len = self.filtered_recovery_candidates().len();
+        let cand_len = if self.recovery_view_tree_mode && !self.recovery_virtual_tree.is_empty() {
+            self.recovery_virtual_tree_rows().len()
+        } else {
+            self.filtered_recovery_candidates().len()
+        };
         self.recovery_candidate_selected = clamp_index(self.recovery_candidate_selected, cand_len);
         self.recovery_session_selected =
             clamp_index(self.recovery_session_selected, self.recovery_sessions.len());
@@ -8427,12 +10133,7 @@ impl AppState {
                 .copied()
                 .collect()
         } else {
-            let filtered = self.filtered_recovery_candidates();
-            filtered
-                .get(clamp_index(
-                    self.recovery_candidate_selected,
-                    filtered.len(),
-                ))
+            self.selected_deep_scan_candidate()
                 .map(|c| vec![c.id])
                 .unwrap_or_default()
         };
@@ -8859,6 +10560,16 @@ pub fn take_post_event_commands(state: &mut AppState) -> Vec<CoreCommand> {
         cmds.push(CoreCommand::SampleResources);
         cmds.push(CoreCommand::GetSpaceReclaimedAnalytics { days: 30 });
     }
+    if let Some(item_ids) = state.pending_quick_undo_restore_ids.take()
+        && !item_ids.is_empty()
+    {
+        cmds.push(CoreCommand::RestoreTrashItems {
+            item_ids,
+            dest_dir: None,
+            conflict_policy: ConflictPolicy::Rename,
+            dry_run: false,
+        });
+    }
     if let Some(retry_cmd) = state.locksmith_retry_command.take() {
         cmds.push(retry_cmd);
     }
@@ -9140,8 +10851,14 @@ impl AppState {
         message: String,
         action: ConfirmAction,
     ) -> Vec<TuiEffect> {
-        let needs_probe = self.confirm_modal_requires_elevation(&action)
-            && self.config.elevation_preference.allows_passwordless_sudo();
+        let needs_elev = self.confirm_modal_requires_elevation(&action);
+        let elev_mode = match &action {
+            ConfirmAction::CleanSelected => self.active_deletion_mode(),
+            ConfirmAction::CleanExplicitItems { mode, .. } => *mode,
+            _ => DeletionMode::Permanent,
+        };
+        self.pending_confirm_elevated_permanent = needs_elev && elev_mode == DeletionMode::Trash;
+        let needs_probe = needs_elev && self.config.elevation_preference.allows_passwordless_sudo();
         self.confirm_modal = Some(ConfirmModal {
             title,
             message,
@@ -9221,6 +10938,7 @@ impl AppState {
                     mode: modal.mode,
                     allow_active: false,
                     credential,
+                    allow_permanent_for_elevated: modal.allow_permanent_for_elevated,
                 },
             ),
             ElevationTarget::Optimize(recommendation) => (

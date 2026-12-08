@@ -782,6 +782,7 @@ async fn core34_mock_read_only_rejects_all_previously_unguarded_mutators() {
                 mode: DeletionMode::DryRun,
                 allow_active: false,
                 credential: ElevationCredential::NativePrompt,
+                allow_permanent_for_elevated: false,
             },
         ),
         (

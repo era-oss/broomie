@@ -943,7 +943,7 @@ fn append_v13_cleaner_inspector(
 ) {
     let lang = state.language;
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
+    let hint_line = if state.is_power_mode() {
         format!(
             "[U] {} ({})  ·  [K] {}  ·  [Y] {}  ·  [W] {}  ·  [Z] {}",
             tr(lang, "cleaner.undo_bar_title"),
@@ -952,7 +952,16 @@ fn append_v13_cleaner_inspector(
             tr(lang, "winapp2.import_btn"),
             tr(lang, "cleaner.wipe_free_title"),
             tr(lang, "pup.scan_btn"),
-        ),
+        )
+    } else {
+        format!(
+            "[U] {} ({})",
+            tr(lang, "cleaner.undo_bar_title"),
+            state.recovery_undo_sessions.len(),
+        )
+    };
+    lines.push(Line::from(Span::styled(
+        hint_line,
         Style::default().fg(palette.accent),
     )));
     if let Some(path) = &state.last_emitted_script_path {
@@ -980,6 +989,25 @@ fn append_v13_cleaner_inspector(
                 ("count", &pup.findings.len().to_string()),
                 ("scanned", &pup.scanned_files.to_string()),
             ],
+        )));
+    }
+    if let Some(wipe) = &state.last_wipe_free_report {
+        let status_line = if wipe.aborted_or_cancelled {
+            tr(lang, "cleaner.wipe_free_cancelled").to_string()
+        } else {
+            crate::i18n::tr_fmt(
+                lang,
+                "cleaner.wipe_free_done",
+                &[("bytes", &format_bytes(wipe.bytes_written))],
+            )
+        };
+        lines.push(Line::from(Span::styled(
+            format!("{status_line} ({})", wipe.target_dir.display()),
+            if wipe.aborted_or_cancelled {
+                Style::default().fg(palette.warning)
+            } else {
+                Style::default().fg(palette.success)
+            },
         )));
     }
 }

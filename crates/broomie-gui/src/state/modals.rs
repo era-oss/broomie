@@ -171,6 +171,10 @@ pub enum GuiConfirmAction {
         items: Vec<BasketItem>,
         mode: DeletionMode,
     },
+    CleanLargeFiles {
+        items: Vec<BasketItem>,
+        mode: DeletionMode,
+    },
     ApplyUniversalUpgrade {
         plan: Box<UpgradePlan>,
         dry_run: bool,
@@ -391,7 +395,8 @@ impl GuiConfirmModal {
                     bytes: item.size_bytes,
                 })
                 .collect(),
-            GuiConfirmAction::CleanCollectorBasket { items, .. } => items
+            GuiConfirmAction::CleanCollectorBasket { items, .. }
+            | GuiConfirmAction::CleanLargeFiles { items, .. } => items
                 .iter()
                 .map(|item| DryRunDiffEntry {
                     path: item.path.display().to_string(),
@@ -649,6 +654,11 @@ impl BasketRiskReviewState {
     /// Returns `true` when at least one staged item is unconditionally hard-blocked.
     pub fn any_hard_blocked(&self) -> bool {
         self.reports.iter().any(|r| r.hard_blocked_reason.is_some())
+    }
+
+    /// Returns `true` when at least one staged item is a cloud-only dataless placeholder (`0 B` local).
+    pub fn any_cloud_placeholder(&self) -> bool {
+        self.reports.iter().any(|r| r.is_cloud_placeholder)
     }
 
     /// Returns `true` when every staged item in `items` is hard-blocked.
@@ -912,6 +922,19 @@ pub fn build_apply_update_confirm_modal_with_background(
     lang: Language,
     upd: &UpdateCheckResult,
     method: UpdateMethod,
+    bg_items: &[String],
+    force: bool,
+) -> GuiConfirmModal {
+    build_apply_update_confirm_modal_with_asset(lang, upd, method, None, bg_items, force)
+}
+
+/// Builds the self-update confirmation dialog using an explicitly resolved release asset label
+/// (such as `.dmg` / `.AppImage` / `.msi` from `plan_update_install`).
+pub fn build_apply_update_confirm_modal_with_asset(
+    lang: Language,
+    upd: &UpdateCheckResult,
+    method: UpdateMethod,
+    planned_asset: Option<&str>,
     _bg_items: &[String],
     force: bool,
 ) -> GuiConfirmModal {
@@ -923,9 +946,15 @@ pub fn build_apply_update_confirm_modal_with_background(
         tr(lang, "update.method_label"),
         tr(lang, method.i18n_key()),
     );
+    let asset_to_show = planned_asset.filter(|a| !a.is_empty()).or_else(|| {
+        (method == UpdateMethod::BinarySwap)
+            .then_some(upd.asset_name.as_deref())
+            .flatten()
+            .filter(|a| !a.is_empty())
+    });
     if method != UpdateMethod::Homebrew
-        && let Some(asset) = upd.asset_name.as_deref().filter(|a| !a.is_empty())
-        && method == UpdateMethod::BinarySwap
+        && method != UpdateMethod::ExternalPackageManager
+        && let Some(asset) = asset_to_show
     {
         message.push_str(&format!("\n{}: {asset}", tr(lang, "update.asset_label")));
     }
@@ -991,6 +1020,7 @@ pub enum ElevationTarget {
         items: Vec<CleanItem>,
         elevated_items: Vec<(CleanItem, ElevationPlan)>,
         mode: DeletionMode,
+        allow_permanent_for_elevated: bool,
     },
     Optimize(Box<OptimizationRecommendation>),
     TouchId {
@@ -1168,6 +1198,7 @@ pub fn build_clean_items_confirm_modal(
     items: Vec<CleanItem>,
     mode: DeletionMode,
     action: GuiConfirmAction,
+    privilege: PrivilegeLevel,
 ) -> GuiConfirmModal {
     let total_bytes: u64 = items
         .iter()
@@ -1179,6 +1210,9 @@ pub fn build_clean_items_confirm_modal(
             ..
         }
     ) && mode == DeletionMode::Permanent;
+    let breakdown = broomie_core::classify_clean_batch_modes(&items, privilege);
+    let is_elevated_trash_permanent =
+        mode == DeletionMode::Trash && breakdown.elevated_permanent_count > 0;
     let is_danger =
         !is_dev_caches_permanent && matches!(mode, DeletionMode::Permanent | DeletionMode::Shred);
     let (title, message) = if is_dev_caches_permanent {
@@ -1191,6 +1225,33 @@ pub fn build_clean_items_confirm_modal(
                 "gui.modal.delete_regenerable_developer_cache_i",
                 &[&count_s, &size_s],
             ),
+        )
+    } else if is_elevated_trash_permanent {
+        let count_s = items.len().to_string();
+        let size_s = format_bytes(total_bytes);
+        let elev_s = breakdown.elevated_permanent_count.to_string();
+        let prompt = if breakdown.trash_user_count > 0 {
+            let trash_s = breakdown.trash_user_count.to_string();
+            broomie_i18n::tr_fmt(
+                lang,
+                "clean.confirm.elevated_trash_mixed_prompt",
+                &[
+                    ("count", &count_s),
+                    ("size", &size_s),
+                    ("trash_count", &trash_s),
+                    ("elev_count", &elev_s),
+                ],
+            )
+        } else {
+            broomie_i18n::tr_fmt(
+                lang,
+                "clean.confirm.elevated_trash_only_prompt",
+                &[("count", &count_s), ("size", &size_s)],
+            )
+        };
+        (
+            tr(lang, "gui.modal.confirm_clean_title").to_string(),
+            prompt,
         )
     } else {
         let mode_s = format_deletion_mode_localized(lang, mode);

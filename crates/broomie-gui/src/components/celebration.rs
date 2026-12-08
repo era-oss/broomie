@@ -87,7 +87,8 @@ pub fn render_post_clean_impact_card<S: 'static>(
     let freed_str = format_bytes(summary.freed_bytes);
     let show_undo = impact.can_undo_trash
         && summary.mode == DeletionMode::Trash
-        && !summary.session_id.is_empty();
+        && !summary.session_id.is_empty()
+        && summary.trashed_totals().0 > 0;
 
     let badge_bg = if theme.is_high_contrast() {
         k.c.bg_deep
@@ -522,5 +523,112 @@ mod tests {
         assert!(rt.find("clean-impact-undo-btn").is_none());
         assert!(rt.find("clean-impact-health-delta").is_none());
         assert!(rt.find("clean-impact-export-btn").is_some());
+    }
+
+    #[test]
+    fn hides_undo_for_elevated_only_trash_and_shows_for_mixed_trash() {
+        use std::path::PathBuf;
+
+        use broomie_core::CleanItemOutcome;
+
+        struct Harness {
+            theme: BroomieTheme,
+            summary: CleanSummary,
+        }
+
+        fn view(state: &Harness, _: &mut Cx<Harness>) -> El {
+            let impact = PostCleanImpact {
+                summary: &state.summary,
+                health_delta: None,
+                can_undo_trash: state.summary.mode == DeletionMode::Trash
+                    && !state.summary.session_id.is_empty()
+                    && state.summary.trashed_totals().0 > 0,
+                reduced_motion: true,
+            };
+            let card = render_post_clean_impact_card::<Harness>(
+                &state.theme,
+                Language::En,
+                "clean-impact",
+                &impact,
+                GuiAction::DismissUpdateBanner,
+                |_, _, _| {},
+            );
+            col().w_full().padding(16.0).children(card)
+        }
+
+        let elevated_only = CleanSummary {
+            session_id: "sess-elev-only".to_string(),
+            mode: DeletionMode::Trash,
+            freed_bytes: 64 * 1024 * 1024,
+            succeeded_count: 1,
+            failed_count: 0,
+            skipped_count: 0,
+            outcomes: vec![CleanItemOutcome {
+                item_id: "system.linux:coredump".to_string(),
+                path: PathBuf::from("/var/lib/systemd/coredump"),
+                size_bytes: 64 * 1024 * 1024,
+                outcome: "Deleted".to_string(),
+                error: None,
+            }],
+        };
+        assert_eq!(elevated_only.trashed_totals(), (0, 0));
+
+        let mut rt_elev = Runtime::new(
+            Harness {
+                theme: BroomieTheme::resolve(ThemeKind::Adaptive, true),
+                summary: elevated_only,
+            },
+            view,
+            (920.0, 320.0),
+            Env::new(true, 1.0),
+        );
+        rt_elev.frame(0.0);
+        assert!(rt_elev.find("clean-impact").is_some());
+        assert!(
+            rt_elev.find("clean-impact-undo-btn").is_none(),
+            "elevated-only Trash batch must hide Undo (Trash) button"
+        );
+
+        let mixed = CleanSummary {
+            session_id: "sess-mixed".to_string(),
+            mode: DeletionMode::Trash,
+            freed_bytes: 64 * 1024 * 1024 + 4096,
+            succeeded_count: 2,
+            failed_count: 0,
+            skipped_count: 0,
+            outcomes: vec![
+                CleanItemOutcome {
+                    item_id: "system.common:thumbnails".to_string(),
+                    path: PathBuf::from("/tmp/thumbs"),
+                    size_bytes: 4096,
+                    outcome: "Trashed".to_string(),
+                    error: None,
+                },
+                CleanItemOutcome {
+                    item_id: "system.linux:coredump".to_string(),
+                    path: PathBuf::from("/var/lib/systemd/coredump"),
+                    size_bytes: 64 * 1024 * 1024,
+                    outcome: "Deleted".to_string(),
+                    error: None,
+                },
+            ],
+        };
+        assert_eq!(mixed.trashed_totals(), (1, 4096));
+
+        let mut rt_mixed = Runtime::new(
+            Harness {
+                theme: BroomieTheme::resolve(ThemeKind::Adaptive, true),
+                summary: mixed,
+            },
+            view,
+            (920.0, 320.0),
+            Env::new(true, 1.0),
+        );
+        rt_mixed.frame(0.0);
+        assert!(rt_mixed.find("clean-impact").is_some());
+        assert!(
+            rt_mixed.find("clean-impact-undo-btn").is_some(),
+            "mixed Trash batch with user trashed items must show Undo (Trash) button"
+        );
     }
 }

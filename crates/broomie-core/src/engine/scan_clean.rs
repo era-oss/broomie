@@ -375,11 +375,13 @@ impl RealCoreBackend {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn cmd_clean_items_elevated(
         &self,
         items: Vec<CleanItem>,
         mode: DeletionMode,
         allow_active: bool,
+        allow_permanent_for_elevated: bool,
         credential: ElevationCredential,
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
@@ -396,10 +398,11 @@ impl RealCoreBackend {
         let events_bg = events.clone();
 
         let res = tokio::task::spawn_blocking(move || {
-            guard.execute_clean_elevated_with_progress(
+            guard.execute_clean_elevated_with_options(
                 &items,
                 mode,
                 allow_active,
+                allow_permanent_for_elevated,
                 &credential,
                 elevation_runner.as_ref(),
                 inspector.as_ref(),

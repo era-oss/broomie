@@ -22,6 +22,7 @@ pub mod zstd_frame;
 pub use cloud::{
     CloudHydrationState, CloudProvider, DehydrateOutcome, dehydrate_cloud_file,
     detect_cloud_provider_for_path, is_cloud_placeholder, is_cloud_placeholder_metadata,
+    is_cloud_placeholder_metadata_at, is_macos_cloud_placeholder_raw,
     resolve_windows_dehydrate_attributes,
 };
 pub use cmd::{

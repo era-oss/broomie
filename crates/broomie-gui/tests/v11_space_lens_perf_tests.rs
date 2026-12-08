@@ -275,7 +275,8 @@ fn sticky_action_dock_outside_main_scroll_and_strictly_gated() {
         main_scroll.rect
     );
 
-    // 2. In DiskSubView::LargeOld: hidden when basket is empty, shown outside main-scroll when populated.
+    // 2. In DiskSubView::LargeOld: renders single-model `disk-large-action-dock` outside main-scroll
+    //    and never leaks `disk-collector-basket-card` even when Collector Basket is populated.
     rt.update(|s, tx| {
         GuiHost::dispatch_action(s, tx, GuiAction::SetDiskSubView(DiskSubView::LargeOld));
     });
@@ -283,6 +284,21 @@ fn sticky_action_dock_outside_main_scroll_and_strictly_gated() {
     rt.settle_all();
     rt.frame(0.0);
     assert!(rt.find("disk-collector-basket-card").is_none());
+    let elements = rt.elements();
+    let main_scroll = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("main-scroll"))
+        .expect("main-scroll");
+    let large_old_dock = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("disk-large-action-dock"))
+        .expect("single-model sticky action dock shown in LargeOld");
+    assert!(
+        large_old_dock.rect[1] >= main_scroll.rect[1] + main_scroll.rect[3] - 1.0,
+        "LargeOld dock ({:?}) must render below main-scroll ({:?})",
+        large_old_dock.rect,
+        main_scroll.rect
+    );
 
     rt.update(|s, tx| {
         GuiHost::dispatch_action(
@@ -298,20 +314,9 @@ fn sticky_action_dock_outside_main_scroll_and_strictly_gated() {
     rt.frame(0.0);
     rt.settle_all();
     rt.frame(0.0);
-    let elements = rt.elements();
-    let main_scroll = elements
-        .iter()
-        .find(|e| e.key.as_deref() == Some("main-scroll"))
-        .expect("main-scroll");
-    let large_old_dock = elements
-        .iter()
-        .find(|e| e.key.as_deref() == Some("disk-collector-basket-card"))
-        .expect("dock shown in LargeOld when basket populated");
     assert!(
-        large_old_dock.rect[1] >= main_scroll.rect[1] + main_scroll.rect[3] - 1.0,
-        "LargeOld dock ({:?}) must render below main-scroll ({:?})",
-        large_old_dock.rect,
-        main_scroll.rect
+        rt.find("disk-collector-basket-card").is_none(),
+        "LargeOld must not bleed Collector Basket card when basket is populated"
     );
 
     // 3. In DiskSubView::Basket: exactly 1 card rendered inside main-scroll (never duplicated).

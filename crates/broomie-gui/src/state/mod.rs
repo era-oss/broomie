@@ -85,9 +85,11 @@ pub use cleaner::{
     ExternalSortBy, GitHygieneSortBy, RiskFilter, classify_dev_ecosystem,
 };
 pub use disk::{
-    AgeThresholdFilter, BasketPathStatus, CustomDiskHookResultState, DiskSessionCacheEntry,
-    DiskSortBy, DiskSubView, DupesMode, GUI_LARGE_FILE_THRESHOLDS_MB, PendingIrreversibleCountdown,
-    SpaceLensAnalyticsCache, SpaceLensViewMode,
+    AgeThresholdFilter, BasketPathStatus, CustomDiskHookResultState, DEFAULT_MEDIA_MAX_DISTANCE,
+    DiskSessionCacheEntry, DiskSortBy, DiskSubView, DupesMode, GUI_LARGE_FILE_THRESHOLDS_MB,
+    LargeFileCategory, LargeFileSortBy, LargeFilesCacheKey, LargeSelectionStats,
+    PendingIrreversibleCountdown, SpaceLensAnalyticsCache, SpaceLensViewMode,
+    format_compact_parent_path, is_likely_protected_large_path,
 };
 pub use logs::{GuiLogFilter, GuiLogSessionFilter};
 pub use modals::{
@@ -97,18 +99,18 @@ pub use modals::{
     GuiElevationPrompt, GuiOptimizeAction, GuiOptimizeConfirmOutcome, GuiRunningAppsModal,
     GuiToast, GuiToastLevel, UninstallLeftoverChoice, UninstallReviewState,
     build_acr_stitch_confirm_modal, build_apply_signed_proposal_confirm_modal,
-    build_apply_update_confirm_modal, build_apply_update_confirm_modal_with_background,
-    build_auto_locksmith_confirm_modal, build_batch_uninstall_confirm_modal,
-    build_clean_items_confirm_modal, build_compact_wsl_vhdx_confirm_modal,
-    build_daemon_busy_force_update_modal, build_ddrescue_fill_mode_confirm_modal,
-    build_dedupe_worktree_reflinks_confirm_modal, build_emergency_evacuation_confirm_modal,
-    build_empty_trash_confirm_modal, build_forensics_remediate_confirm_modal,
-    build_install_helper_confirm_modal, build_migrate_mcp_secret_confirm_modal,
-    build_mp4_repair_streaming_confirm_modal, build_purge_quarantine_confirm_modal,
-    build_quarantine_file_confirm_modal, build_remote_upgrade_confirm_modal,
-    build_restore_quarantine_confirm_modal, build_rewind_flight_confirm_modal,
-    build_run_custom_disk_hook_confirm_modal, build_run_hygiene_confirm_modal,
-    build_sleep_app_confirm_modal, build_smart_care_confirm_modal,
+    build_apply_update_confirm_modal, build_apply_update_confirm_modal_with_asset,
+    build_apply_update_confirm_modal_with_background, build_auto_locksmith_confirm_modal,
+    build_batch_uninstall_confirm_modal, build_clean_items_confirm_modal,
+    build_compact_wsl_vhdx_confirm_modal, build_daemon_busy_force_update_modal,
+    build_ddrescue_fill_mode_confirm_modal, build_dedupe_worktree_reflinks_confirm_modal,
+    build_emergency_evacuation_confirm_modal, build_empty_trash_confirm_modal,
+    build_forensics_remediate_confirm_modal, build_install_helper_confirm_modal,
+    build_migrate_mcp_secret_confirm_modal, build_mp4_repair_streaming_confirm_modal,
+    build_purge_quarantine_confirm_modal, build_quarantine_file_confirm_modal,
+    build_remote_upgrade_confirm_modal, build_restore_quarantine_confirm_modal,
+    build_rewind_flight_confirm_modal, build_run_custom_disk_hook_confirm_modal,
+    build_run_hygiene_confirm_modal, build_sleep_app_confirm_modal, build_smart_care_confirm_modal,
     build_snapper_rollback_confirm_modal, build_touchid_confirm_modal,
     build_uninstall_helper_confirm_modal, build_winapp2_import_confirm_modal,
     build_wipe_free_space_confirm_modal,
@@ -180,6 +182,10 @@ pub enum GuiUiMode {
 }
 
 impl GuiUiMode {
+    pub const fn is_power(self) -> bool {
+        matches!(self, Self::Power)
+    }
+
     pub const fn i18n_key(self) -> &'static str {
         match self {
             Self::Standard => "ui_mode.standard",
@@ -191,6 +197,24 @@ impl GuiUiMode {
         match self {
             Self::Standard => Self::Power,
             Self::Power => Self::Standard,
+        }
+    }
+}
+
+impl From<broomie_core::UiMode> for GuiUiMode {
+    fn from(mode: broomie_core::UiMode) -> Self {
+        match mode {
+            broomie_core::UiMode::Standard => Self::Standard,
+            broomie_core::UiMode::Power => Self::Power,
+        }
+    }
+}
+
+impl From<GuiUiMode> for broomie_core::UiMode {
+    fn from(mode: GuiUiMode) -> Self {
+        match mode {
+            GuiUiMode::Standard => Self::Standard,
+            GuiUiMode::Power => Self::Power,
         }
     }
 }
@@ -482,6 +506,16 @@ impl SettingsTab {
     pub fn label(self, lang: Language) -> &'static str {
         tr(lang, self.i18n_key())
     }
+
+    #[must_use]
+    pub const fn is_power_only(self) -> bool {
+        matches!(self, Self::Datasets | Self::SystemHelper)
+    }
+
+    #[must_use]
+    pub const fn visible_in(self, mode: GuiUiMode) -> bool {
+        !self.is_power_only() || mode.is_power()
+    }
 }
 
 /// Sub-tabs inside the Monitor workspace (eliminating the 9-card endless scroll).
@@ -513,6 +547,16 @@ impl MonitorSubView {
 
     pub fn label(self, lang: Language) -> &'static str {
         tr(lang, self.i18n_key())
+    }
+
+    #[must_use]
+    pub const fn is_power_only(self) -> bool {
+        matches!(self, Self::NetworkBoot)
+    }
+
+    #[must_use]
+    pub const fn visible_in(self, mode: GuiUiMode) -> bool {
+        !self.is_power_only() || mode.is_power()
     }
 }
 
@@ -775,6 +819,8 @@ pub struct GuiState {
     pub search_query: String,
     pub command_palette: CommandPaletteState,
     pub jobs_drawer_open: bool,
+    /// Key of the currently open filter/sort/tools overlay (at most one open globally).
+    pub active_filter_menu: Option<String>,
     pub ephemeral: GuiUiEphemeral,
 
     // Core & Config
@@ -982,6 +1028,7 @@ pub struct GuiState {
     pub disk_scanned_root: Option<PathBuf>,
     pub disk_rescan_needed: bool,
     pub large_files_scanned_root: Option<PathBuf>,
+    pub large_files_scanned_min_age: Option<u64>,
     pub pending_large_files_root: Option<PathBuf>,
     pub treemap_hovered_path: Option<PathBuf>,
     pub disk_tree: Option<DiskTreeNode>,
@@ -991,12 +1038,20 @@ pub struct GuiState {
     pub cached_filtered_large_bucket_indices: Vec<usize>,
     pub cached_large_bucket_counts: [u32; 5],
     pub cached_large_bucket_bytes: [u64; 5],
-    pub cached_large_files_filter_key: (usize, String, AgeThresholdFilter, Option<usize>),
+    pub cached_large_files_filter_key: LargeFilesCacheKey,
     pub hidden_space_insights: Vec<HiddenSpaceInsight>,
     pub hidden_insight_running: Option<String>,
     pub last_hidden_insight_result: Option<HiddenSpaceInsightCleanResult>,
     pub large_min_size_mb: u64,
     pub large_age_filter: AgeThresholdFilter,
+    pub large_search_query: String,
+    pub large_category_filter: Option<LargeFileCategory>,
+    pub large_sort_by: LargeFileSortBy,
+    pub large_sort_asc: bool,
+    pub large_include_cloud_placeholders: bool,
+    pub large_histogram_collapsed: bool,
+    pub large_inspect_path: Option<PathBuf>,
+    pub pending_large_files_clean: bool,
     pub large_files_size_bucket: Option<usize>,
     pub selected_large_paths: BTreeSet<PathBuf>,
     pub dupes_mode: DupesMode,
@@ -1273,6 +1328,8 @@ pub struct GuiState {
     pub busy: bool,
     pub active_slot_count: usize,
     pub running_tasks: Vec<RunningTaskInfo>,
+    pub last_completed_job: Option<CompletedJobNotice>,
+    pub last_progress_elapsed_sec: u64,
     pub list_pages: BTreeMap<GuiListKind, usize>,
     pub last_resources_fp: u64,
     pub last_agents_fp: u64,
@@ -1311,7 +1368,7 @@ impl GuiState {
             SystemPermissionsSnapshot::baseline_for_profile_localized(&profile, None, init_lang);
         Self {
             section: GuiSection::Dashboard,
-            ui_mode: GuiUiMode::Standard,
+            ui_mode: GuiUiMode::from(config.ui_mode),
             section_cache: BTreeMap::new(),
             settings_tab: SettingsTab::Appearance,
             monitor_subview: MonitorSubView::Overview,
@@ -1319,6 +1376,7 @@ impl GuiState {
             search_query: String::new(),
             command_palette: CommandPaletteState::default(),
             jobs_drawer_open: false,
+            active_filter_menu: None,
             ephemeral: GuiUiEphemeral::default(),
             profile,
             config,
@@ -1508,6 +1566,7 @@ impl GuiState {
             disk_scanned_root: None,
             disk_rescan_needed: false,
             large_files_scanned_root: None,
+            large_files_scanned_min_age: None,
             pending_large_files_root: None,
             treemap_hovered_path: None,
             disk_tree: None,
@@ -1517,12 +1576,29 @@ impl GuiState {
             cached_filtered_large_bucket_indices: Vec::new(),
             cached_large_bucket_counts: [0; 5],
             cached_large_bucket_bytes: [0; 5],
-            cached_large_files_filter_key: (0, String::new(), AgeThresholdFilter::Any, None),
+            cached_large_files_filter_key: (
+                0,
+                String::new(),
+                AgeThresholdFilter::Any,
+                None,
+                None,
+                LargeFileSortBy::Size,
+                false,
+                false,
+            ),
             hidden_space_insights: Vec::new(),
             hidden_insight_running: None,
             last_hidden_insight_result: None,
             large_min_size_mb: 50,
             large_age_filter: AgeThresholdFilter::Any,
+            large_search_query: String::new(),
+            large_category_filter: None,
+            large_sort_by: LargeFileSortBy::Size,
+            large_sort_asc: false,
+            large_include_cloud_placeholders: false,
+            large_histogram_collapsed: false,
+            large_inspect_path: None,
+            pending_large_files_clean: false,
             large_files_size_bucket: None,
             selected_large_paths: BTreeSet::new(),
             dupes_mode: DupesMode::Exact,
@@ -1532,7 +1608,7 @@ impl GuiState {
             selected_hygiene_paths: BTreeSet::new(),
             media_duplicates: None,
             selected_media_paths: BTreeSet::new(),
-            media_max_distance: 6,
+            media_max_distance: DEFAULT_MEDIA_MAX_DISTANCE,
             media_include_video: false,
             broken_files: None,
             selected_broken_paths: BTreeSet::new(),
@@ -1775,6 +1851,8 @@ impl GuiState {
             busy: false,
             active_slot_count: 0,
             running_tasks: Vec::new(),
+            last_completed_job: None,
+            last_progress_elapsed_sec: 0,
             list_pages: BTreeMap::new(),
             last_resources_fp: 0,
             last_agents_fp: 0,
@@ -1980,6 +2058,7 @@ impl GuiState {
                         items: items.clone(),
                         elevated_items: elevated_items.clone(),
                         mode: *mode,
+                        allow_permanent_for_elevated: *mode == DeletionMode::Trash,
                     },
                     items: items.clone(),
                     elevated_items,
@@ -2197,7 +2276,7 @@ impl GuiState {
             CoreEvent::CleanCompleted(summary) => {
                 self.clear_pending_passwordless_fallback();
                 self.pending_cached_elevation_fallback = None;
-                if matches!(summary.mode, DeletionMode::Permanent | DeletionMode::Shred)
+                if summary.has_permanent_deletions()
                     && summary.failed_count == 0
                     && summary.succeeded_count > 0
                 {
@@ -2351,11 +2430,14 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::ConfigUpdated(config) => {
-                self.status_message = format!(
-                    "Configuration saved (idle threshold {}d, profile {})",
-                    config.idle_days,
-                    format_scan_profile(config.default_profile)
-                );
+                let from_settings_save = std::mem::take(&mut self.settings_save_pending);
+                if from_settings_save {
+                    self.status_message = format!(
+                        "Configuration saved (idle threshold {}d, profile {})",
+                        config.idle_days,
+                        format_scan_profile(config.default_profile)
+                    );
+                }
                 let mut config = config;
                 config.ensure_builtin_hygiene_profiles();
                 if let Some(learned) = config
@@ -2366,13 +2448,14 @@ impl GuiState {
                 {
                     self.media_smart_strategy = learned;
                 }
-                let from_settings_save = std::mem::take(&mut self.settings_save_pending);
+                self.ui_mode = GuiUiMode::from(config.ui_mode);
                 self.config = config.clone();
                 if from_settings_save || !self.settings_dirty {
                     self.dev_idle_days = config.idle_days;
                     self.settings_draft = config;
                     self.settings_dirty = false;
                 } else {
+                    self.settings_draft.ui_mode = config.ui_mode;
                     self.settings_draft.pinned_packages = config.pinned_packages.clone();
                     self.settings_draft.whitelist_domains = config.whitelist_domains.clone();
                     self.settings_draft.onboarding_completed = config.onboarding_completed;
@@ -2639,6 +2722,7 @@ impl GuiState {
                 if result.succeeded {
                     self.disk_rescan_needed = true;
                     self.large_files_scanned_root = None;
+                    self.large_files_scanned_min_age = None;
                     let msg = if result.reclaimed_bytes > 0 {
                         format!(
                             "{} ({insight_label} • {} freed)",
@@ -2717,6 +2801,13 @@ impl GuiState {
                     self.large_files.iter().map(|e| e.path.clone()).collect();
                 self.selected_large_paths
                     .retain(|path| present.contains(path));
+                if self
+                    .large_inspect_path
+                    .as_ref()
+                    .is_some_and(|path| !present.contains(path))
+                {
+                    self.large_inspect_path = None;
+                }
                 self.busy = false;
             }
             CoreEvent::HygieneReady(hygiene) => {
@@ -3903,6 +3994,7 @@ impl GuiState {
                     if report.succeeded_count > 0 {
                         self.disk_rescan_needed = true;
                         self.large_files_scanned_root = None;
+                        self.large_files_scanned_min_age = None;
                     }
                     for item in &report.results {
                         if item.succeeded {
@@ -4795,6 +4887,7 @@ impl GuiState {
                     Some(modal) if matches!(
                         &modal.action,
                         GuiConfirmAction::CleanCollectorBasket { items, .. }
+                        | GuiConfirmAction::CleanLargeFiles { items, .. }
                             if items.len() == reports.len()
                                 && items.iter().all(|i| reports.iter().any(|r| r.path == i.path))
                     )
@@ -4810,7 +4903,11 @@ impl GuiState {
                 let has_markers = review.has_nested_project_markers_or_truncated();
                 let any_blocked = review.any_hard_blocked();
                 if let Some(modal) = &mut self.confirm_modal
-                    && matches!(modal.action, GuiConfirmAction::CleanCollectorBasket { .. })
+                    && matches!(
+                        modal.action,
+                        GuiConfirmAction::CleanCollectorBasket { .. }
+                            | GuiConfirmAction::CleanLargeFiles { .. }
+                    )
                 {
                     if has_markers {
                         modal.is_danger = true;
@@ -4930,6 +5027,7 @@ impl GuiState {
                 } else {
                     self.disk_rescan_needed = true;
                     self.large_files_scanned_root = None;
+                    self.large_files_scanned_min_age = None;
                     self.recovery_trash_reload_needed = true;
                     self.recovery.loaded_once = false;
                     self.recovery.trash_permission_notices = summary.permission_notices.clone();
@@ -6183,6 +6281,39 @@ impl GuiState {
         self.update_banner_dismissed = true;
     }
 
+    /// Resolves the planned release asset name, SHA-256 checksum URL, and optional byte size
+    /// for `upd` based on [`Self::update_install_target`] (so macOS `.app` displays `.dmg`,
+    /// Linux AppImage displays `.AppImage`, and Windows MSI displays `.msi`).
+    #[must_use]
+    pub fn planned_update_asset_display(
+        &self,
+        upd: &UpdateCheckResult,
+    ) -> (Option<String>, Option<String>, Option<u64>) {
+        if let Some(triple) = broomie_core::host_dist_target_triple(&self.profile)
+            && let Ok(plan) = broomie_core::plan_update_install(
+                upd,
+                &self.update_install_target,
+                triple,
+                broomie_core::UpdatePackage::Gui,
+            )
+        {
+            let name = (!plan.asset_name.is_empty()).then_some(plan.asset_name);
+            let sha = (!plan.sha256_url.is_empty()).then_some(plan.sha256_url);
+            return (name, sha, plan.asset_size);
+        }
+        let fallback_size = upd.asset_name.as_deref().and_then(|name| {
+            upd.assets
+                .iter()
+                .find(|a| a.name == name)
+                .and_then(|a| a.size)
+        });
+        (
+            upd.asset_name.clone(),
+            upd.sha256_url.clone(),
+            fallback_size,
+        )
+    }
+
     /// Returns `(manager, package, upgrade_command)` when [`Self::update_method`] is
     /// [`UpdateMethod::ExternalPackageManager`].
     #[must_use]
@@ -6246,6 +6377,8 @@ impl GuiState {
         let prev_note = self.permissions_snapshot.last_action_note.take();
         let prev_probed = self.permissions_snapshot.folders_probed;
         let prev_checked = self.permissions_snapshot.checked_at_label.take();
+        let prev_signing = self.permissions_snapshot.macos_signing.take();
+        let prev_stale_tcc = self.permissions_snapshot.stale_tcc_likely;
         if prev_checked.is_none() {
             let mut next = SystemPermissionsSnapshot::baseline_for_profile_localized(
                 &self.profile,
@@ -6254,10 +6387,14 @@ impl GuiState {
             );
             next.last_action_note = prev_note;
             next.folders_probed = prev_probed;
+            next.macos_signing = prev_signing;
+            next.stale_tcc_likely = prev_stale_tcc;
             self.permissions_snapshot = next;
         } else {
             self.permissions_snapshot.last_action_note = prev_note;
             self.permissions_snapshot.checked_at_label = prev_checked;
+            self.permissions_snapshot.macos_signing = prev_signing;
+            self.permissions_snapshot.stale_tcc_likely = prev_stale_tcc;
             self.sync_touchid_permission();
         }
     }
@@ -6287,6 +6424,28 @@ impl GuiState {
                 entry.can_grant = true;
             }
         }
+    }
+
+    /// Removes any existing toast with `source`, then pushes a fresh toast so rapid
+    /// mode toggles never stack duplicate notifications.
+    pub fn replace_toast_by_source(
+        &mut self,
+        level: GuiToastLevel,
+        source: impl Into<String>,
+        message: impl Into<String>,
+        detail: Option<String>,
+    ) {
+        let src = source.into();
+        let ids: Vec<u64> = self
+            .toasts
+            .iter()
+            .filter(|t| t.source == src)
+            .map(|t| t.id)
+            .collect();
+        for id in ids {
+            self.dismiss_toast(id);
+        }
+        self.push_toast(level, src, message, detail);
     }
 
     /// Pushes a floating toast notification, deduplicating active toasts with the same
@@ -7368,6 +7527,7 @@ pub enum TaskSlot {
     MonitorTick,
     MonitorProbe,
     CleanerScan,
+    SmartCareScan,
     DevScan,
     DevAiModels,
     DevAgentStorage,
@@ -7385,6 +7545,7 @@ pub enum TaskSlot {
     MediaDupes,
     MediaThumbnails,
     BrokenFiles,
+    HygieneScan,
     ExternalScan,
     RecoveryMeta,
     RecoveryScan,
@@ -7416,6 +7577,7 @@ impl TaskSlot {
             Self::MonitorTick => "monitor-tick",
             Self::MonitorProbe => "monitor-probe",
             Self::CleanerScan => "cleaner-scan",
+            Self::SmartCareScan => "smart-care-scan",
             Self::DevScan => "dev-scan",
             Self::DevAiModels => "dev-ai-models",
             Self::DevAgentStorage => "dev-agent-storage",
@@ -7433,6 +7595,7 @@ impl TaskSlot {
             Self::MediaDupes => "media-dupes",
             Self::MediaThumbnails => "media-thumbnails",
             Self::BrokenFiles => "broken-files",
+            Self::HygieneScan => "hygiene-scan",
             Self::ExternalScan => "external-scan",
             Self::RecoveryMeta => "recovery-meta",
             Self::RecoveryScan => "recovery-scan",
@@ -7464,6 +7627,7 @@ impl TaskSlot {
             Self::MonitorTick => tr(lang, "gui.state.live_telemetry_poll"),
             Self::MonitorProbe => tr(lang, "gui.state.monitor_network_probe"),
             Self::CleanerScan => tr(lang, "gui.state.cleaner_privacy_scan"),
+            Self::SmartCareScan => tr(lang, "dash.smart_care_label"),
             Self::DevScan => tr(lang, "gui.state.developer_cleanup_scan"),
             Self::DevAiModels => tr(lang, "gui.state.ai_model_inventory_scan"),
             Self::DevAgentStorage => tr(lang, "gui.state.agent_storage_scan"),
@@ -7481,6 +7645,7 @@ impl TaskSlot {
             Self::MediaDupes => tr(lang, "gui.state.media_duplicates_scan"),
             Self::MediaThumbnails => tr(lang, "gui.state.media_thumbnails_load"),
             Self::BrokenFiles => tr(lang, "gui.state.broken_files_hygiene_scan"),
+            Self::HygieneScan => tr(lang, "gui.disk.hygiene_section"),
             Self::ExternalScan => tr(lang, "gui.state.external_volume_scan"),
             Self::RecoveryMeta => tr(lang, "gui.state.recovery_trash_audit"),
             Self::RecoveryScan => tr(lang, "gui.state.deep_recovery_scan"),
@@ -7503,6 +7668,161 @@ impl TaskSlot {
             Self::Mutation => tr(lang, "gui.state.cleanup_system_action"),
         }
     }
+
+    /// Returns `true` for read-only / scanner slots governed by `SpawnPolicy::IgnoreIfRunning`.
+    #[must_use]
+    pub const fn is_scan_slot(self) -> bool {
+        matches!(
+            self,
+            Self::DashboardInit
+                | Self::MonitorInit
+                | Self::MonitorTick
+                | Self::MonitorProbe
+                | Self::CleanerScan
+                | Self::SmartCareScan
+                | Self::DevScan
+                | Self::DevAiModels
+                | Self::DevAgentStorage
+                | Self::DevGitHygiene
+                | Self::DevInfra
+                | Self::DiskTree
+                | Self::DiskMeta
+                | Self::DiskReconcile
+                | Self::LargeFiles
+                | Self::Dupes
+                | Self::MediaDupes
+                | Self::BrokenFiles
+                | Self::HygieneScan
+                | Self::ExternalScan
+                | Self::RecoveryMeta
+                | Self::RecoveryScan
+                | Self::Agents
+                | Self::Radar
+                | Self::Apps
+                | Self::Startup
+                | Self::Persistence
+                | Self::Optimize
+                | Self::Privacy
+                | Self::DaemonJobs
+        )
+    }
+
+    /// Returns `true` for Tier 1 critical mutations, recovery writes, and self-updates.
+    #[must_use]
+    pub const fn is_mutation_priority(self) -> bool {
+        matches!(
+            self,
+            Self::Mutation
+                | Self::Update
+                | Self::RecoveryExport
+                | Self::RecoveryEmptyTrash
+                | Self::RecoveryImage
+                | Self::DiskInsightCleanup
+                | Self::BlockerQuit
+                | Self::Hygiene
+        )
+    }
+
+    /// Returns `true` for Tier 4 secondary probes that sit below active/background scans.
+    #[must_use]
+    pub const fn is_secondary_probe_priority(self) -> bool {
+        matches!(
+            self,
+            Self::MonitorInit
+                | Self::MonitorProbe
+                | Self::Startup
+                | Self::DaemonJobs
+                | Self::BasketRisk
+                | Self::BlockerInspect
+                | Self::RecoveryPreview
+                | Self::Plan
+                | Self::VirusTotal
+        )
+    }
+
+    /// Returns the primary [`GuiSection`] owning this slot for Tier 2 active-view priority.
+    #[must_use]
+    pub const fn owning_section(self) -> Option<GuiSection> {
+        match self {
+            Self::DashboardInit | Self::SmartCareScan => Some(GuiSection::Dashboard),
+            Self::CleanerScan | Self::ExternalScan => Some(GuiSection::Cleaner),
+            Self::DevScan
+            | Self::DevAiModels
+            | Self::DevAgentStorage
+            | Self::DevGitHygiene
+            | Self::DevInfra => Some(GuiSection::DevCaches),
+            Self::DiskTree
+            | Self::DiskMeta
+            | Self::DiskReconcile
+            | Self::LargeFiles
+            | Self::Dupes
+            | Self::MediaDupes
+            | Self::BrokenFiles
+            | Self::HygieneScan => Some(GuiSection::Disk),
+            Self::RecoveryScan | Self::RecoveryMeta => Some(GuiSection::Recovery),
+            Self::Agents => Some(GuiSection::Agents),
+            Self::Radar => Some(GuiSection::JunkRadar),
+            Self::Apps | Self::Persistence => Some(GuiSection::AppsStartup),
+            Self::Optimize | Self::Privacy => Some(GuiSection::Optimize),
+            Self::MonitorInit | Self::MonitorProbe | Self::MonitorTick => Some(GuiSection::Monitor),
+            Self::Startup => Some(GuiSection::Settings),
+            Self::DaemonJobs => Some(GuiSection::Logs),
+            Self::BasketRisk
+            | Self::BlockerInspect
+            | Self::BlockerQuit
+            | Self::DiskInsightCleanup
+            | Self::MediaThumbnails
+            | Self::RecoveryImage
+            | Self::RecoveryPreview
+            | Self::RecoveryExport
+            | Self::RecoveryEmptyTrash
+            | Self::VirusTotal
+            | Self::Hygiene
+            | Self::Plan
+            | Self::Update
+            | Self::Mutation => None,
+        }
+    }
+
+    /// Returns `true` when this slot is silent and must never surface on the bottom progress bar.
+    #[must_use]
+    pub const fn is_silent_on_bottom_bar(self) -> bool {
+        matches!(self, Self::MonitorTick | Self::MediaThumbnails)
+    }
+}
+
+/// Calm 2.5s post-completion notice rendered on the unified bottom progress bar after the last
+/// active job completes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedJobNotice {
+    pub label: String,
+    pub duration_secs: u64,
+    pub cancelled: bool,
+    pub failed: bool,
+    pub expires_at_ms: u64,
+}
+
+/// Source identity of the primary item shown on the unified bottom progress bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BottomProgressSource {
+    LocalGuiSlot(TaskSlot),
+    DaemonJob(String),
+    SyntheticUpdate,
+}
+
+/// View-model snapshot rendered by [`crate::components::progress_bar::render_bottom_progress_bar`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum BottomProgressView {
+    Running {
+        source: BottomProgressSource,
+        title: String,
+        detail: String,
+        progress_fraction: Option<f32>,
+        elapsed_secs: u64,
+        total_active: usize,
+        cancellable: bool,
+    },
+    Completed(CompletedJobNotice),
 }
 
 /// Snapshot of an active user-visible task running inside `GuiTaskManager`.
@@ -7560,11 +7880,12 @@ impl GuiState {
         }
     }
 
-    /// Returns active user/section tasks currently running (excluding silent `MonitorTick` polls).
+    /// Returns active user/section tasks currently running (excluding silent background slots
+    /// such as `MonitorTick` and `MediaThumbnails`).
     pub fn visible_running_tasks(&self) -> Vec<&RunningTaskInfo> {
         self.running_tasks
             .iter()
-            .filter(|t| t.slot != TaskSlot::MonitorTick)
+            .filter(|t| !t.slot.is_silent_on_bottom_bar())
             .collect()
     }
 
@@ -7576,6 +7897,186 @@ impl GuiState {
             .filter(|j| j.state == BackgroundJobState::Running)
             .count();
         running_daemon_jobs + self.visible_running_tasks().len()
+    }
+
+    /// Clears `last_completed_job` once `now_ms >= expires_at_ms`, returning `true` when changed.
+    pub fn prune_expired_completed_job(&mut self, now_ms: u64) -> bool {
+        if self
+            .last_completed_job
+            .as_ref()
+            .is_some_and(|n| now_ms >= n.expires_at_ms)
+        {
+            self.last_completed_job = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` when the unified bottom progress bar should be mounted (nonzero height).
+    #[must_use]
+    pub fn has_visible_bottom_progress(&self) -> bool {
+        self.bottom_progress_snapshot(now_epoch_ms()).is_some()
+    }
+
+    /// Selects the highest-priority active job (4-tier deterministic selector) or recent 2.5s
+    /// completion notice for the unified bottom progress bar.
+    #[must_use]
+    pub fn bottom_progress_snapshot(&self, now_ms: u64) -> Option<BottomProgressView> {
+        use std::cmp::Reverse;
+
+        struct Candidate {
+            source: BottomProgressSource,
+            priority: u8,
+            title: String,
+            detail: String,
+            progress_fraction: Option<f32>,
+            elapsed_secs: u64,
+            cancellable: bool,
+            started_order: u64,
+            stable_key: String,
+        }
+
+        let lang = self.active_lang();
+        let mut candidates: Vec<Candidate> = Vec::new();
+        let mut has_local_update_slot = false;
+
+        for task in &self.running_tasks {
+            if task.slot.is_silent_on_bottom_bar() {
+                continue;
+            }
+            if task.slot == TaskSlot::Update {
+                has_local_update_slot = true;
+            }
+            let priority = if task.slot.is_mutation_priority() {
+                100
+            } else if task.slot.is_secondary_probe_priority() {
+                20
+            } else if task.slot.owning_section() == Some(self.section) {
+                70
+            } else {
+                40
+            };
+            let title = if task.total_steps > 1 || task.label.trim().is_empty() {
+                task.slot.default_label(lang).to_string()
+            } else {
+                task.label.clone()
+            };
+            let cancellable = if task.slot == TaskSlot::Update {
+                self.update_progress.as_ref().is_none_or(|p| {
+                    matches!(
+                        p.stage,
+                        broomie_core::UpdateStage::Checking
+                            | broomie_core::UpdateStage::Downloading
+                    )
+                })
+            } else {
+                true
+            };
+            candidates.push(Candidate {
+                source: BottomProgressSource::LocalGuiSlot(task.slot),
+                priority,
+                title,
+                detail: task.detail.clone(),
+                progress_fraction: task.progress_fraction.map(|f| f.clamp(0.0, 1.0)),
+                elapsed_secs: now_ms.saturating_sub(task.started_at_ms) / 1000,
+                cancellable,
+                started_order: task.started_at_ms,
+                stable_key: format!("0:{}", task.slot.key_slug()),
+            });
+        }
+
+        if self.update_applying && !has_local_update_slot {
+            let (progress_fraction, detail) = if let Some(p) = &self.update_progress {
+                let frac = p.overall_fraction().clamp(0.0, 1.0);
+                let det = match p.total_bytes {
+                    Some(total) if p.stage == broomie_core::UpdateStage::Downloading => tr_fmt(
+                        lang,
+                        "tasks.update_downloading",
+                        &[
+                            ("done", &format_bytes(p.downloaded_bytes)),
+                            ("total", &format_bytes(total)),
+                        ],
+                    ),
+                    _ => tr(lang, p.stage.i18n_key()).to_string(),
+                };
+                (Some(frac), det)
+            } else {
+                (None, String::new())
+            };
+            candidates.push(Candidate {
+                source: BottomProgressSource::SyntheticUpdate,
+                priority: 100,
+                title: tr(lang, "update.applying").to_string(),
+                detail,
+                progress_fraction,
+                elapsed_secs: 0,
+                cancellable: false,
+                started_order: 0,
+                stable_key: "1:synthetic-update".to_string(),
+            });
+        }
+
+        let now_utc = chrono::Utc::now();
+        for job in &self.background_jobs {
+            if job.state != BackgroundJobState::Running {
+                continue;
+            }
+            let elapsed_secs = (now_utc - job.started_at).num_seconds().max(0) as u64;
+            let started_ms = job.started_at.timestamp_millis().max(0) as u64;
+            candidates.push(Candidate {
+                source: BottomProgressSource::DaemonJob(job.job_id.clone()),
+                priority: 20,
+                title: job.label.clone(),
+                detail: format!(
+                    "{} • {} {}",
+                    tr(lang, "jobs.status_running"),
+                    job.event_count,
+                    tr(lang, "jobs.events_suffix")
+                ),
+                progress_fraction: None,
+                elapsed_secs,
+                cancellable: true,
+                started_order: started_ms,
+                stable_key: format!("2:{}", job.job_id),
+            });
+        }
+
+        let total_active = candidates.len();
+        if total_active > 0 {
+            candidates.sort_by(|a, b| {
+                (
+                    Reverse(a.priority),
+                    Reverse(a.progress_fraction.is_some()),
+                    a.started_order,
+                    &a.stable_key,
+                )
+                    .cmp(&(
+                        Reverse(b.priority),
+                        Reverse(b.progress_fraction.is_some()),
+                        b.started_order,
+                        &b.stable_key,
+                    ))
+            });
+            let primary = candidates.into_iter().next()?;
+            return Some(BottomProgressView::Running {
+                source: primary.source,
+                title: primary.title,
+                detail: primary.detail,
+                progress_fraction: primary.progress_fraction,
+                elapsed_secs: primary.elapsed_secs,
+                total_active,
+                cancellable: primary.cancellable,
+            });
+        }
+
+        if let Some(notice) = &self.last_completed_job
+            && now_ms < notice.expires_at_ms
+        {
+            return Some(BottomProgressView::Completed(notice.clone()));
+        }
+
+        None
     }
 
     /// Returns human-readable descriptions of active non-update background tasks or running daemon
@@ -7932,6 +8433,7 @@ mod tests {
             vec![elev_item.clone()],
             DeletionMode::Trash,
             trash_action.clone(),
+            gui.profile.privilege,
         ));
         let (lvl, badge) = gui
             .confirm_modal_elevation_badge()
@@ -7990,5 +8492,45 @@ mod tests {
                 .is_some_and(|e| e.contains("sudo: a password is required"))
         );
         assert!(!gui.try_open_passwordless_fallback("duplicate"));
+    }
+
+    #[test]
+    fn build_clean_items_confirm_modal_respects_privilege_level() {
+        let mut profile = MockCoreBackend::new().profile();
+        profile.privilege = PrivilegeLevel::User;
+        let elev_item = elevated_clean_item(&profile);
+        let action = GuiConfirmAction::CleanItems {
+            section: GuiSection::Cleaner,
+            items: vec![elev_item.clone()],
+            mode: DeletionMode::Trash,
+        };
+
+        let user_modal = build_clean_items_confirm_modal(
+            Language::En,
+            vec![elev_item.clone()],
+            DeletionMode::Trash,
+            action.clone(),
+            PrivilegeLevel::User,
+        );
+        assert!(
+            user_modal.message.contains("Permanently clean"),
+            "user privilege should warn about permanent elevated clean: {}",
+            user_modal.message
+        );
+
+        for priv_level in [PrivilegeLevel::Root, PrivilegeLevel::Administrator] {
+            let priv_modal = build_clean_items_confirm_modal(
+                Language::En,
+                vec![elev_item.clone()],
+                DeletionMode::Trash,
+                action.clone(),
+                priv_level,
+            );
+            assert!(
+                !priv_modal.message.contains("Permanently clean"),
+                "{priv_level:?} privilege should not treat elevated items as unprivileged permanent deletion: {}",
+                priv_modal.message
+            );
+        }
     }
 }

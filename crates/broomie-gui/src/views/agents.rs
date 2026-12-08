@@ -17,9 +17,12 @@ use rune::{Color, Cx, El, LineCap, LoopSpec, Shape, Tx, canvas_with, col, el, ro
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, TextInput, glyphs};
 
 use crate::components::charts::thermal_load_color;
+use crate::components::filter_bar::{
+    FilterSegmentOption, FilterToolbar, filter_count_label, filter_segment_track,
+};
 use crate::components::inspector::{
-    HubTabItem, InteractiveRow, apply_card_surface, bento_card, hub_tabs_bar_with_badges, kv_row,
-    neutral_badge, section_card, status_pill, unified_empty_state,
+    HubTabItem, InteractiveRow, bento_card, hub_tabs_bar_with_badges, kv_row, neutral_badge,
+    section_card, status_pill, unified_empty_state,
 };
 use crate::components::skeleton::skeleton_table_rows;
 use crate::state::{
@@ -100,7 +103,9 @@ pub fn render<S: GuiHost>(
 
     let tab_items: Vec<HubTabItem<'_>> = AgentsSubView::ALL
         .iter()
-        .map(|&sv| {
+        .copied()
+        .filter(|sv| sv.visible_in(state.ui_mode))
+        .map(|sv| {
             let mut item = HubTabItem::new(
                 tr(lang, sv.i18n_key()),
                 state.agents_subview == sv,
@@ -467,17 +472,9 @@ fn render_summary_toolbar<S: GuiHost>(
             (k.c.danger.fg, k.c.danger.bg, k.c.danger.border),
         ));
 
-    let bar = row()
-        .key("agents-summary")
-        .w_full()
-        .min_w(0.0)
-        .padding(10.0)
-        .gap(10.0)
-        .center_y()
-        .flex_wrap()
-        .child(badges)
-        .child(spacer())
-        .child(
+    FilterToolbar::new("agents-summary", tr(lang, "gui.filter.title"))
+        .leading(badges)
+        .leading(
             Checkbox::new(state.agents_anomalies_only)
                 .label(tr(lang, "gui.agents.anomalies_only"))
                 .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
@@ -486,7 +483,7 @@ fn render_summary_toolbar<S: GuiHost>(
                 .build(k)
                 .key("agents-anomalies-checkbox"),
         )
-        .child(
+        .trailing(
             Button::new(tr(lang, "gui.agents.dry_run_orphans"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
@@ -504,7 +501,7 @@ fn render_summary_toolbar<S: GuiHost>(
                 .build(k)
                 .key("agents-reap-orphans-dry-btn"),
         )
-        .child(
+        .trailing(
             Button::new(tr(lang, "gui.agents.reap_all_orphans"))
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Small)
@@ -521,8 +518,8 @@ fn render_summary_toolbar<S: GuiHost>(
                 })
                 .build(k)
                 .key("agents-reap-orphans-btn"),
-        );
-    apply_card_surface(bar, theme, k.radius.md)
+        )
+        .build(theme)
 }
 
 fn anomaly_pill(
@@ -1076,50 +1073,36 @@ pub(crate) fn render_supported_agents_catalog_card<S: GuiHost>(
         ),
     ];
 
-    let mut filter_bar = row()
-        .key("agents-catalog-filter-bar")
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .center_y()
-        .flex_wrap();
-    for (token, label, key) in filter_chips {
-        let active = cat_filter == token;
-        let token_owned = token.to_string();
-        filter_bar = filter_bar.child(
-            Button::new(label)
-                .variant(if active {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::SetAgentsCatalogFilter(token_owned.clone()),
-                    );
-                })
-                .build(k)
-                .key(key),
-        );
-    }
-
+    let cat_opts: Vec<FilterSegmentOption> = filter_chips
+        .into_iter()
+        .map(|(token, label, key)| FilterSegmentOption {
+            key: key.to_string(),
+            label,
+            count: None,
+            dot_color: None,
+            active: cat_filter == token,
+            action: GuiAction::SetAgentsCatalogFilter(token.to_string()),
+        })
+        .collect();
+    let cat_track = filter_segment_track(
+        theme,
+        "agents-catalog-filter-track",
+        tr(lang, "gui.filter.title"),
+        cat_opts,
+        dispatch,
+    );
+    let mut filter_bar_ft =
+        FilterToolbar::new("agents-catalog-filter-bar", tr(lang, "gui.filter.title"))
+            .leading(cat_track);
     if !cat_filter.is_empty() || !global_query.is_empty() {
-        filter_bar = filter_bar.child(
-            text(tr_args(
-                lang,
-                "gui.agents.showing",
-                &[
-                    &visible_agents.len().to_string(),
-                    &dir.total_supported.to_string(),
-                ],
-            ))
-            .font(theme.ty_mono_num)
-            .color(k.c.text_muted),
-        );
+        filter_bar_ft = filter_bar_ft.trailing(filter_count_label(
+            theme,
+            lang,
+            visible_agents.len(),
+            dir.total_supported,
+        ));
     }
+    let filter_bar = filter_bar_ft.build(theme);
 
     let grid_body = if visible_agents.is_empty() {
         unified_empty_state(

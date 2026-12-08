@@ -13,11 +13,15 @@ use broomie_core::storage::{AuditRecord, SentinelEventRecord};
 use broomie_i18n::tr;
 use rune::{Align, Cx, El, Tx, col, el, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, Cell, ControlSize, SegmentedControl, Table, TableColumn, TableStyle,
-    glyphs,
+    Button, ButtonVariant, Cell, ControlSize, Placement, SegmentedControl, Table, TableColumn,
+    TableStyle, glyphs,
 };
 
 use crate::components::charts::BroomieBarChart;
+use crate::components::filter_bar::{
+    ActiveFilterChip, FilterMenuOption, FilterToolbar, active_filter_chips_bar, filter_count_label,
+    filter_dropdown_menu, is_filter_menu_open,
+};
 use crate::components::inspector::{
     HubTabItem, InteractiveRow, MetricTile, MetricTileSize, apply_card_surface, bento_card,
     copyable_command_box_localized, hub_tabs_bar_with_badges, kv_row, neutral_badge, status_pill,
@@ -35,7 +39,7 @@ pub fn render<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     cx: &mut Cx<S>,
-    _layer: &mut Vec<El>,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let lang = state.active_lang();
@@ -44,7 +48,7 @@ pub fn render<S: GuiHost>(
     let content = match state.radar_subview {
         RadarSubView::WritersGrowth => render_writers_growth(state, theme, lang, dispatch),
         RadarSubView::Sentinel => render_sentinel(state, theme, lang, dispatch),
-        RadarSubView::Audit => render_audit(host, state, theme, lang, dispatch),
+        RadarSubView::Audit => render_audit(host, state, theme, lang, layer, dispatch),
         RadarSubView::CausalForensics => render_causal_forensics(state, theme, lang, dispatch),
     };
 
@@ -75,7 +79,9 @@ fn render_top_bar<S: GuiHost>(
 
     let tab_specs: Vec<HubTabItem<'_>> = RadarSubView::ALL
         .iter()
-        .map(|&s| {
+        .copied()
+        .filter(|s| s.visible_in(state.ui_mode))
+        .map(|s| {
             let mut item = HubTabItem::new(
                 tr(lang, s.i18n_key()),
                 state.radar_subview == s,
@@ -1028,6 +1034,7 @@ fn render_audit<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -1048,61 +1055,108 @@ fn render_audit<S: GuiHost>(
         ("Failed", Some("Failed")),
     ];
 
-    let mut filter_bar = row()
-        .key("radar-audit-filters")
-        .w_full()
-        .gap(6.0)
-        .flex_wrap()
-        .center_y()
-        .child(
-            text(format!("{}:", tr(lang, "gui.radar.audit_filter_mode")))
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
-        );
-    for (label, val) in modes {
-        let active = state.audit_mode_filter.as_deref() == val;
-        let next = val.map(str::to_string);
-        filter_bar = filter_bar.child(
-            Button::new(label)
-                .variant(if active {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetAuditModeFilter(next.clone()));
-                })
-                .build(k),
-        );
-    }
-
-    filter_bar = filter_bar.child(
-        text(format!("  {}:", tr(lang, "gui.radar.audit_filter_outcome")))
-            .font(k.ty.small_medium)
-            .color(k.c.text_muted),
+    let mode_opts: Vec<FilterMenuOption> = modes
+        .iter()
+        .enumerate()
+        .map(|(idx, &(label, val))| FilterMenuOption {
+            key: format!("radar-audit-mode-{idx}"),
+            label: label.to_string(),
+            badge: None,
+            active: state.audit_mode_filter.as_deref() == val,
+            action: GuiAction::SetAuditModeFilter(val.map(str::to_string)),
+        })
+        .collect();
+    let mode_lbl = format!(
+        "{}: {}",
+        tr(lang, "gui.radar.audit_filter_mode"),
+        state.audit_mode_filter.as_deref().unwrap_or(all_label)
     );
-    for (label, val) in outcomes {
-        let active = state.audit_outcome_filter.as_deref() == val;
-        let next = val.map(str::to_string);
-        filter_bar = filter_bar.child(
-            Button::new(label)
-                .variant(if active {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetAuditOutcomeFilter(next.clone()));
-                })
-                .build(k),
-        );
-    }
+    let mode_menu = filter_dropdown_menu(
+        theme,
+        "radar-audit-mode-menu",
+        "radar-audit-mode-trigger",
+        &mode_lbl,
+        tr(lang, "gui.radar.audit_filter_mode"),
+        None,
+        usize::from(state.audit_mode_filter.is_some()),
+        mode_opts,
+        is_filter_menu_open(state, "radar-audit-mode-menu"),
+        Placement::BottomStart,
+        layer,
+        dispatch,
+    );
 
-    let filter_card = apply_card_surface(filter_bar.padding(10.0), theme, k.radius.md);
+    let outcome_opts: Vec<FilterMenuOption> = outcomes
+        .iter()
+        .enumerate()
+        .map(|(idx, &(label, val))| FilterMenuOption {
+            key: format!("radar-audit-outcome-{idx}"),
+            label: label.to_string(),
+            badge: None,
+            active: state.audit_outcome_filter.as_deref() == val,
+            action: GuiAction::SetAuditOutcomeFilter(val.map(str::to_string)),
+        })
+        .collect();
+    let outcome_lbl = format!(
+        "{}: {}",
+        tr(lang, "gui.radar.audit_filter_outcome"),
+        state.audit_outcome_filter.as_deref().unwrap_or(all_label)
+    );
+    let outcome_menu = filter_dropdown_menu(
+        theme,
+        "radar-audit-outcome-menu",
+        "radar-audit-outcome-trigger",
+        &outcome_lbl,
+        tr(lang, "gui.radar.audit_filter_outcome"),
+        None,
+        usize::from(state.audit_outcome_filter.is_some()),
+        outcome_opts,
+        is_filter_menu_open(state, "radar-audit-outcome-menu"),
+        Placement::BottomStart,
+        layer,
+        dispatch,
+    );
+
+    let mut audit_chips = Vec::new();
+    if let Some(ref m) = state.audit_mode_filter {
+        audit_chips.push(ActiveFilterChip {
+            key: "radar-audit-chip-mode".to_string(),
+            facet: tr(lang, "gui.radar.audit_filter_mode").to_string(),
+            value: m.clone(),
+            dot_color: None,
+            remove_action: GuiAction::SetAuditModeFilter(None),
+        });
+    }
+    if let Some(ref o) = state.audit_outcome_filter {
+        audit_chips.push(ActiveFilterChip {
+            key: "radar-audit-chip-outcome".to_string(),
+            facet: tr(lang, "gui.radar.audit_filter_outcome").to_string(),
+            value: o.clone(),
+            dot_color: None,
+            remove_action: GuiAction::SetAuditOutcomeFilter(None),
+        });
+    }
+    let active_chips_el = active_filter_chips_bar(
+        theme,
+        "radar-audit-active-chips",
+        audit_chips,
+        tr(lang, "gui.filter.reset_all"),
+        None,
+        dispatch,
+    );
 
     let records_len = state.filtered_audit_logs_len();
+    let filter_card = FilterToolbar::new("radar-audit-filters", tr(lang, "gui.filter.title"))
+        .leading(mode_menu)
+        .leading(outcome_menu)
+        .trailing(filter_count_label(
+            theme,
+            lang,
+            records_len,
+            state.audit_logs.len().max(records_len),
+        ))
+        .active_chips(active_chips_el)
+        .build(theme);
     if records_len == 0 {
         let cta = Button::new(tr(lang, "gui.monitor.refresh_now"))
             .variant(ButtonVariant::Outline)

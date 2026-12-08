@@ -1,7 +1,7 @@
 # Flatpak manifest for Broomie v1.0.0 (GPL-3.0-only)
 id: dev.broomie.app
 runtime: org.freedesktop.Platform
-runtime-version: '24.08'
+runtime-version: '26.08'
 sdk: org.freedesktop.Sdk
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
@@ -49,9 +49,9 @@ modules:
           [source.crates-io]
           replace-with = "vendored-sources"
 
-          [source."git+https://github.com/anomalyco/rune?rev=3845da27466cc649437e1543cb51b8ec115df99c"]
+          [source."git+https://github.com/anomalyco/rune?rev=18266e2165cdf532dfdec35de9068624e33abec4"]
           git = "https://github.com/anomalyco/rune"
-          rev = "3845da27466cc649437e1543cb51b8ec115df99c"
+          rev = "18266e2165cdf532dfdec35de9068624e33abec4"
           replace-with = "vendored-sources"
 
           [source.vendored-sources]

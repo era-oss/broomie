@@ -14,7 +14,7 @@ use broomie_core::analyzer::{
 use broomie_core::monitor::{HealthGrade, SystemHealthScore};
 use broomie_i18n::{tr, tr_fmt};
 use chrono::Utc;
-use rune::{Color, El, LineCap, Shape, Tx, canvas_with, col, el, row, spacer, text};
+use rune::{Align, Color, El, LineCap, Shape, Tx, canvas_with, col, el, row, spacer, text};
 use rune_kit::{
     BarChart, Button, ButtonVariant, ControlSize, HoverCard, LineChart, MenuItem, Placement,
     RollingText, ScrollBar, context_menu, glyphs,
@@ -904,6 +904,298 @@ fn format_tile_age(
     }
 }
 
+fn truncate_label_for_width(s: &str, avail_w: f32, avg_char_w: f32) -> String {
+    if avail_w <= 0.0 || s.is_empty() {
+        return String::new();
+    }
+    let budget = (avail_w / avg_char_w.max(1.0)).floor().max(1.0) as usize;
+    let char_count = s.chars().count();
+    if char_count <= budget {
+        return s.to_string();
+    }
+    if budget <= 1 {
+        return "…".to_string();
+    }
+    let mut out: String = s.chars().take(budget - 1).collect();
+    out.push('…');
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TreemapTileTextMode {
+    TwoLine,
+    SideBySide,
+    NameOnly,
+    Hidden,
+}
+
+struct TreemapTileHeaderMetrics {
+    tile_pad: f32,
+    mode: TreemapTileTextMode,
+    show_staged_badge: bool,
+    show_prov_tag: bool,
+    size_text: Option<String>,
+    size_small_font: bool,
+    header_bottom: f32,
+}
+
+fn compute_treemap_tile_header_metrics(
+    tile_w: f32,
+    tile_h: f32,
+    size_bytes: u64,
+    pct: f64,
+    is_staged: bool,
+    prov_tag: Option<&str>,
+) -> TreemapTileHeaderMetrics {
+    let short_size = format_bytes(size_bytes);
+    let full_size = format!("{short_size} ({pct:.0}%)");
+    let short_chars = short_size.chars().count() as f32;
+    let full_chars = full_size.chars().count() as f32;
+
+    let show_staged_badge = is_staged && tile_w >= 110.0 && tile_h >= 52.0;
+    let head_h = if show_staged_badge { 16.0 } else { 12.0 };
+    let two_line_pad = if tile_w >= 88.0 && tile_h >= 52.0 {
+        7.0
+    } else {
+        4.0
+    };
+    let min_two_line_mono_h = two_line_pad * 2.0 + head_h + 2.0 + 18.0;
+    let min_two_line_small_h = two_line_pad * 2.0 + head_h + 2.0 + 12.0;
+
+    if tile_w >= 80.0 && tile_h >= min_two_line_small_h {
+        let tile_pad = two_line_pad;
+        let avail_w = (tile_w - tile_pad * 2.0 - 2.0).max(0.0);
+        let can_mono_h = tile_h >= min_two_line_mono_h;
+
+        let (size_text, size_small_font) = if can_mono_h && avail_w >= full_chars * 7.8 + 4.0 {
+            (Some(full_size), false)
+        } else if can_mono_h && avail_w >= short_chars * 7.8 {
+            (Some(short_size), false)
+        } else if avail_w >= short_chars * 6.5 {
+            (Some(short_size), true)
+        } else {
+            (None, true)
+        };
+
+        let size_h = match (&size_text, size_small_font) {
+            (None, _) => 0.0,
+            (Some(_), true) => 12.0,
+            (Some(_), false) => 18.0,
+        };
+        let header_content_h = head_h
+            + if size_text.is_some() {
+                2.0 + size_h
+            } else {
+                0.0
+            };
+        let header_bottom = tile_pad + header_content_h + 6.0;
+
+        let staged_w = if show_staged_badge { 28.0 } else { 0.0 };
+        let show_prov_tag = prov_tag.is_some_and(|tag| {
+            let tag_w = (tag.chars().count() as f32) * 6.4 + 8.0;
+            avail_w - staged_w - tag_w >= 56.0
+        });
+
+        return TreemapTileHeaderMetrics {
+            tile_pad,
+            mode: TreemapTileTextMode::TwoLine,
+            show_staged_badge,
+            show_prov_tag,
+            size_text,
+            size_small_font,
+            header_bottom,
+        };
+    }
+
+    let compact_pad = 4.0;
+    let avail_w = (tile_w - compact_pad * 2.0 - 2.0).max(0.0);
+    let side_size_w = short_chars * 6.6 + 6.0;
+    if tile_w >= 160.0 && tile_h >= 22.0 && avail_w - side_size_w - 8.0 >= 64.0 {
+        return TreemapTileHeaderMetrics {
+            tile_pad: compact_pad,
+            mode: TreemapTileTextMode::SideBySide,
+            show_staged_badge: false,
+            show_prov_tag: false,
+            size_text: Some(short_size),
+            size_small_font: true,
+            header_bottom: compact_pad + 12.0 + 4.0,
+        };
+    }
+
+    if tile_w >= 46.0 && tile_h >= 20.0 {
+        return TreemapTileHeaderMetrics {
+            tile_pad: compact_pad,
+            mode: TreemapTileTextMode::NameOnly,
+            show_staged_badge: false,
+            show_prov_tag: false,
+            size_text: None,
+            size_small_font: true,
+            header_bottom: compact_pad + 12.0 + 4.0,
+        };
+    }
+
+    TreemapTileHeaderMetrics {
+        tile_pad: compact_pad,
+        mode: TreemapTileTextMode::Hidden,
+        show_staged_badge: false,
+        show_prov_tag: false,
+        size_text: None,
+        size_small_font: true,
+        header_bottom: compact_pad,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_treemap_tile_header(
+    theme: &BroomieTheme,
+    tile_w: f32,
+    display_name: &str,
+    prov_tag: Option<&str>,
+    tile_fg: Color,
+    tile_sub_fg: Color,
+    border_staged: Color,
+    metrics: &TreemapTileHeaderMetrics,
+) -> Option<El> {
+    let k = &theme.kit;
+    let avail_w = (tile_w - metrics.tile_pad * 2.0 - 2.0).max(0.0);
+    match metrics.mode {
+        TreemapTileTextMode::Hidden => None,
+        TreemapTileTextMode::NameOnly => {
+            let bounded = truncate_label_for_width(display_name, avail_w, 5.4);
+            Some(
+                text(bounded)
+                    .font(k.ty.small)
+                    .color(tile_fg)
+                    .w_full()
+                    .min_w(0.0)
+                    .truncate(),
+            )
+        }
+        TreemapTileTextMode::SideBySide => {
+            let size_str = metrics.size_text.as_deref()?;
+            let size_est_w = (size_str.chars().count() as f32) * 6.6 + 6.0;
+            let name_w = (avail_w - size_est_w - 8.0).max(12.0);
+            let bounded = truncate_label_for_width(display_name, name_w, 5.4);
+            Some(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .justify_between()
+                    .child(
+                        text(bounded)
+                            .font(k.ty.small_medium)
+                            .color(tile_fg)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
+                    )
+                    .child(text(size_str).font(k.ty.small).color(tile_sub_fg).nowrap()),
+            )
+        }
+        TreemapTileTextMode::TwoLine => {
+            let staged_w = if metrics.show_staged_badge { 28.0 } else { 0.0 };
+            let prov_w = if metrics.show_prov_tag {
+                prov_tag
+                    .map(|t| (t.chars().count() as f32) * 6.4 + 8.0)
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let name_avail_w = (avail_w - staged_w - prov_w).max(12.0);
+            let bounded_name = truncate_label_for_width(display_name, name_avail_w, 5.4);
+
+            let mut head = row().w_full().min_w(0.0).gap(4.0).center_y().child(
+                text(bounded_name)
+                    .font(k.ty.small_medium)
+                    .color(tile_fg)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            );
+            if metrics.show_prov_tag
+                && let Some(tag) = prov_tag
+            {
+                head = head.child(text(tag).font(k.ty.small).color(tile_sub_fg).nowrap());
+            }
+            if metrics.show_staged_badge {
+                head = head.child(
+                    row()
+                        .h(16.0)
+                        .px(5.0)
+                        .center()
+                        .radius(4.0)
+                        .fill(Color::BLACK.alpha(0.45))
+                        .border(1.0, border_staged)
+                        .child(text("✓").font(k.ty.small_medium).color(border_staged)),
+                );
+            }
+
+            let mut header_col = col().w_full().min_w(0.0).gap(2.0).child(head);
+            if let Some(size_str) = &metrics.size_text {
+                let size_font = if metrics.size_small_font {
+                    k.ty.small
+                } else {
+                    theme.ty_mono_num
+                };
+                header_col = header_col.child(
+                    text(size_str)
+                        .font(size_font)
+                        .color(tile_sub_fg)
+                        .w_full()
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            }
+            Some(header_col)
+        }
+    }
+}
+
+fn map_treemap_child_preview_rect(
+    r: &TreemapRect,
+    tile_w: f32,
+    tile_h: f32,
+    metrics: &TreemapTileHeaderMetrics,
+    sub: &TreemapRect,
+) -> Option<[f32; 4]> {
+    if tile_w < 117.0 || tile_h < 69.0 || metrics.mode != TreemapTileTextMode::TwoLine {
+        return None;
+    }
+    let sub_area_left = metrics.tile_pad;
+    let sub_area_right = tile_w - metrics.tile_pad;
+    let sub_area_w = sub_area_right - sub_area_left;
+    let sub_area_top = metrics.header_bottom;
+    let sub_area_bottom = tile_h - 5.0;
+    let sub_area_h = sub_area_bottom - sub_area_top;
+    if sub_area_w < 26.0 || sub_area_h < 18.0 {
+        return None;
+    }
+
+    let orig_x0 = r.x + 4.0;
+    let orig_w = (r.w - 8.0).max(1.0);
+    let orig_y0 = r.y + 20.0;
+    let orig_h = (r.h - 24.0).max(1.0);
+
+    let fx0 = ((sub.x - orig_x0) / orig_w).clamp(0.0, 1.0);
+    let fx1 = ((sub.x + sub.w - orig_x0) / orig_w).clamp(fx0, 1.0);
+    let fy0 = ((sub.y - orig_y0) / orig_h).clamp(0.0, 1.0);
+    let fy1 = ((sub.y + sub.h - orig_y0) / orig_h).clamp(fy0, 1.0);
+
+    let rx = sub_area_left + fx0 * sub_area_w + 1.0;
+    let ry = sub_area_top + fy0 * sub_area_h + 1.0;
+    let rw = (fx1 - fx0) * sub_area_w - 2.0;
+    let rh = (fy1 - fy0) * sub_area_h - 2.0;
+    if rw >= 24.0 && rh >= 16.0 {
+        Some([rx, ry, rw, rh])
+    } else {
+        None
+    }
+}
+
 /// Renders Treemap 2.0: responsive squarified treemap with subtle diagonal tile gradients
 /// (disabled in HighContrast), crisp inner borders, gold staged highlight + diagonal hatch +
 /// `✓` badge, lazy `rune_kit::HoverCard` preview built **only** for the single hovered tile,
@@ -994,6 +1286,7 @@ pub fn interactive_treemap_v2<S: GuiHost>(
         .h(height)
         .radius(k.radius.md)
         .continuous_corners()
+        .clip_rounded(k.radius.md)
         .fill(k.c.layer_02)
         .border(1.0, k.c.border_muted)
         .child(bg_canvas.absolute(0.0, 0.0));
@@ -1045,20 +1338,20 @@ pub fn interactive_treemap_v2<S: GuiHost>(
         let pad = 1.5;
         let tile_w = (r.w - pad * 2.0).max(4.0);
         let tile_h = (r.h - pad * 2.0).max(4.0);
+        let header_metrics =
+            compute_treemap_tile_header_metrics(tile_w, tile_h, r.size_bytes, pct, is_staged, None);
 
-        let mut tile = row()
+        let mut tile = col()
             .key(format!("disk-treemap-tile-{idx}"))
             .role("button")
             .label(tile_label)
             .w_full()
             .h_full()
-            .padding(if tile_w >= 88.0 && tile_h >= 40.0 {
-                7.0
-            } else {
-                4.0
-            })
+            .items_start()
+            .padding(header_metrics.tile_pad)
             .radius(5.0)
             .continuous_corners()
+            .clip_rounded(5.0)
             .on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| {
                 if inside {
                     if s.gui().treemap_hovered_path.as_ref() != Some(&path_hover) {
@@ -1148,43 +1441,17 @@ pub fn interactive_treemap_v2<S: GuiHost>(
             tile = tile.child(hatch_overlay);
         }
 
-        if tile_w >= 80.0 && tile_h >= 38.0 {
-            let mut head = row().w_full().min_w(0.0).gap(4.0).center_y().child(
-                text(&r.name)
-                    .font(k.ty.small_medium)
-                    .color(tile_fg)
-                    .truncate()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0),
-            );
-            if is_staged && tile_w >= 110.0 {
-                head = head.child(
-                    row()
-                        .h(16.0)
-                        .px(5.0)
-                        .center()
-                        .radius(4.0)
-                        .fill(Color::BLACK.alpha(0.45))
-                        .border(1.0, border_staged)
-                        .child(text("✓").font(k.ty.small_medium).color(border_staged)),
-                );
-            }
-            tile = tile.child(
-                col().w_full().min_w(0.0).gap(2.0).child(head).child(
-                    text(format!("{} ({pct:.0}%)", format_bytes(r.size_bytes)))
-                        .font(theme.ty_mono_num)
-                        .color(tile_sub_fg)
-                        .truncate(),
-                ),
-            );
-        } else if tile_w >= 46.0 && tile_h >= 20.0 {
-            tile = tile.child(
-                text(&display_name)
-                    .font(k.ty.small)
-                    .color(tile_fg)
-                    .truncate(),
-            );
+        if let Some(header_el) = build_treemap_tile_header(
+            theme,
+            tile_w,
+            &display_name,
+            None,
+            tile_fg,
+            tile_sub_fg,
+            border_staged,
+            &header_metrics,
+        ) {
+            tile = tile.child(header_el);
         }
 
         // Lazy HoverCard: construct body & overlay ONLY for the single hovered tile (`card_open`).
@@ -1277,6 +1544,7 @@ pub fn interactive_treemap_v2<S: GuiHost>(
                                 .color(k.c.text_base)
                                 .truncate()
                                 .grow(1.0)
+                                .shrink()
                                 .min_w(0.0),
                         )
                         .child(text(kind_str).font(k.ty.small).color(k.c.text_muted)),
@@ -1285,7 +1553,7 @@ pub fn interactive_treemap_v2<S: GuiHost>(
                     text(r.path.display().to_string())
                         .font(theme.ty_mono_path)
                         .color(k.c.text_muted)
-                        .wrap()
+                        .wrap_anywhere()
                         .w_full(),
                 )
                 .child(
@@ -1476,6 +1744,8 @@ pub fn provenance_short_tag(flags: NodeProvenanceFlags) -> Option<&'static str> 
         Some("[Firmlink]")
     } else if flags.contains(NodeProvenanceFlags::SKIPPED_MOUNT) {
         Some("[Mount]")
+    } else if flags.contains(NodeProvenanceFlags::CLOUD_PLACEHOLDER) {
+        Some("[Cloud-only]")
     } else if flags.contains(NodeProvenanceFlags::REFLINK_RECLAIMABLE) {
         Some("[Reflink]")
     } else if flags.contains(NodeProvenanceFlags::SPARSE_FILE) {
@@ -1567,9 +1837,53 @@ pub fn interactive_treemap_v3<S: GuiHost>(
     };
     let resolved_colors = tile_colors_rgba.unwrap_or(&fallback_colors);
 
+    let total_bytes: u64 = nested_rects
+        .iter()
+        .map(|nr| nr.rect.size_bytes)
+        .sum::<u64>()
+        .max(1);
+
     let bg_fill = k.c.bg_base;
     let sub_border = Color::WHITE.alpha(if theme.dark { 0.20 } else { 0.32 });
     let sub_fill = Color::BLACK.alpha(if theme.dark { 0.16 } else { 0.08 });
+    let tile_metrics: Vec<TreemapTileHeaderMetrics> = nested_rects
+        .iter()
+        .enumerate()
+        .map(|(idx, nr)| {
+            let r = &nr.rect;
+            let pad = 1.5;
+            let tile_w = (r.w - pad * 2.0).max(4.0);
+            let tile_h = (r.h - pad * 2.0).max(4.0);
+            let pct = (r.size_bytes as f64 / total_bytes as f64) * 100.0;
+            let is_staged = staged_flags.get(idx).copied().unwrap_or(false);
+            let prov_flags = provenance_by_path
+                .and_then(|m| m.get(&r.path).copied())
+                .unwrap_or(NodeProvenanceFlags::NONE);
+            let prov_tag = provenance_short_tag(prov_flags);
+            compute_treemap_tile_header_metrics(
+                tile_w,
+                tile_h,
+                r.size_bytes,
+                pct,
+                is_staged,
+                prov_tag,
+            )
+        })
+        .collect();
+    let canvas_sub_rects: Vec<[f32; 4]> = nested_rects
+        .iter()
+        .zip(tile_metrics.iter())
+        .flat_map(|(nr, metrics)| {
+            let r = &nr.rect;
+            let pad = 1.5;
+            let tile_w = (r.w - pad * 2.0).max(4.0);
+            let tile_h = (r.h - pad * 2.0).max(4.0);
+            nr.child_previews.iter().take(6).filter_map(move |sub| {
+                map_treemap_child_preview_rect(r, tile_w, tile_h, metrics, sub)
+                    .map(|[rx, ry, rw, rh]| [r.x + pad + rx, r.y + pad + ry, rw, rh])
+            })
+        })
+        .collect();
     let bg_canvas = canvas_with(move |_size: [f32; 2], _scale: f32| {
         let mut shape = Shape::new();
         for nr in &rects_owned {
@@ -1578,25 +1892,10 @@ pub fn interactive_treemap_v3<S: GuiHost>(
             let rw = (r.w - pad * 2.0).max(2.0);
             let rh = (r.h - pad * 2.0).max(2.0);
             shape = shape.rounded_rect([r.x + pad, r.y + pad, rw, rh], 5.0, bg_fill);
-            for sub in &nr.child_previews {
-                if sub.w >= 10.0 && sub.h >= 8.0 {
-                    shape = shape.rounded_rect(
-                        [
-                            sub.x + 1.0,
-                            sub.y + 1.0,
-                            (sub.w - 2.0).max(2.0),
-                            (sub.h - 2.0).max(2.0),
-                        ],
-                        3.0,
-                        sub_fill,
-                    );
-                    shape = shape.rounded_rect(
-                        [sub.x + 1.0, sub.y + 1.0, (sub.w - 2.0).max(2.0), 1.0],
-                        0.5,
-                        sub_border,
-                    );
-                }
-            }
+        }
+        for sub_box in &canvas_sub_rects {
+            shape = shape.rounded_rect(*sub_box, 3.0, sub_fill);
+            shape = shape.rounded_rect([sub_box[0], sub_box[1], sub_box[2], 1.0], 0.5, sub_border);
         }
         shape
     })
@@ -1610,17 +1909,13 @@ pub fn interactive_treemap_v3<S: GuiHost>(
         .h(height)
         .radius(k.radius.md)
         .continuous_corners()
+        .clip_rounded(k.radius.md)
         .fill(k.c.layer_02)
         .border(1.0, k.c.border_muted)
         .child(bg_canvas.absolute(0.0, 0.0));
 
     let ctx_state = ephemeral.treemap_ctx_menu();
     let ctx_open = ctx_state.is_some();
-    let total_bytes: u64 = nested_rects
-        .iter()
-        .map(|nr| nr.rect.size_bytes)
-        .sum::<u64>()
-        .max(1);
 
     for (idx, nr) in nested_rects.iter().enumerate() {
         let r = &nr.rect;
@@ -1671,7 +1966,11 @@ pub fn interactive_treemap_v3<S: GuiHost>(
         let path_click = r.path.clone();
         let path_hover = r.path.clone();
         let path_ctx = r.path.clone();
-        let tile_bytes = r.size_bytes;
+        let tile_bytes = if prov_flags.contains(NodeProvenanceFlags::CLOUD_PLACEHOLDER) {
+            0
+        } else {
+            r.size_bytes
+        };
         let tile_is_dir = r.is_dir;
         let is_other = nr.is_other;
 
@@ -1694,20 +1993,19 @@ pub fn interactive_treemap_v3<S: GuiHost>(
         let pad = 1.5;
         let tile_w = (r.w - pad * 2.0).max(4.0);
         let tile_h = (r.h - pad * 2.0).max(4.0);
+        let header_metrics = &tile_metrics[idx];
 
-        let mut tile = row()
+        let mut tile = col()
             .key(format!("disk-treemap-tile-{idx}"))
             .role("button")
             .label(tile_label)
             .w_full()
             .h_full()
-            .padding(if tile_w >= 88.0 && tile_h >= 40.0 {
-                7.0
-            } else {
-                4.0
-            })
+            .items_start()
+            .padding(header_metrics.tile_pad)
             .radius(5.0)
             .continuous_corners()
+            .clip_rounded(5.0)
             .on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| {
                 if is_other {
                     return;
@@ -1830,76 +2128,50 @@ pub fn interactive_treemap_v3<S: GuiHost>(
             tile = tile.child(hatch_overlay);
         }
 
-        // Render 2-level nested folder preview overlay inside large parent tiles (`>= 120x72px`)
-        if !nr.child_previews.is_empty() && tile_w >= 120.0 && tile_h >= 72.0 {
+        // Render 2-level nested folder preview overlay strictly below parent header (`header_bottom`)
+        if !nr.child_previews.is_empty() {
             for (sidx, sub) in nr.child_previews.iter().take(6).enumerate() {
-                if sub.w < 26.0 || sub.h < 18.0 {
-                    continue;
-                }
-                let rx = (sub.x - (r.x + pad)).max(4.0);
-                let ry = (sub.y - (r.y + pad)).max(26.0);
-                let rw = (sub.w - 3.0).min(tile_w - rx - 4.0);
-                let rh = (sub.h - 3.0).min(tile_h - ry - 4.0);
-                if rw >= 24.0 && rh >= 14.0 {
-                    let sub_badge = el()
+                if let Some([rx, ry, rw, rh]) =
+                    map_treemap_child_preview_rect(r, tile_w, tile_h, header_metrics, sub)
+                {
+                    let mut sub_badge = el()
                         .key(format!("disk-treemap-sub-{idx}-{sidx}"))
                         .w(rw)
                         .h(rh)
                         .px(4.0)
-                        .py(2.0)
+                        .py(if rh >= 20.0 { 2.0 } else { 1.0 })
                         .radius(3.0)
+                        .clip_rounded(3.0)
                         .fill(Color::BLACK.alpha(if theme.dark { 0.24 } else { 0.14 }))
                         .border(1.0, Color::WHITE.alpha(0.18))
-                        .a11y_hidden()
-                        .child(text(&sub.name).font(k.ty.small).color(tile_fg).truncate())
-                        .absolute(rx, ry);
-                    tile = tile.child(sub_badge);
+                        .a11y_hidden();
+                    if rw >= 34.0 && rh >= 16.0 {
+                        let bounded_sub = truncate_label_for_width(&sub.name, rw - 8.0, 5.4);
+                        sub_badge = sub_badge.child(
+                            text(bounded_sub)
+                                .font(k.ty.small)
+                                .color(tile_fg)
+                                .w_full()
+                                .min_w(0.0)
+                                .truncate(),
+                        );
+                    }
+                    tile = tile.child(sub_badge.absolute(rx, ry));
                 }
             }
         }
 
-        if tile_w >= 80.0 && tile_h >= 38.0 {
-            let mut head = row().w_full().min_w(0.0).gap(4.0).center_y().child(
-                text(&display_name)
-                    .font(k.ty.small_medium)
-                    .color(tile_fg)
-                    .truncate()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0),
-            );
-            if let Some(tag) = prov_tag
-                && tile_w >= 130.0
-            {
-                head = head.child(text(tag).font(k.ty.small).color(tile_sub_fg));
-            }
-            if is_staged && tile_w >= 110.0 {
-                head = head.child(
-                    row()
-                        .h(16.0)
-                        .px(5.0)
-                        .center()
-                        .radius(4.0)
-                        .fill(Color::BLACK.alpha(0.45))
-                        .border(1.0, border_staged)
-                        .child(text("✓").font(k.ty.small_medium).color(border_staged)),
-                );
-            }
-            tile = tile.child(
-                col().w_full().min_w(0.0).gap(2.0).child(head).child(
-                    text(format!("{} ({pct:.0}%)", format_bytes(r.size_bytes)))
-                        .font(theme.ty_mono_num)
-                        .color(tile_sub_fg)
-                        .truncate(),
-                ),
-            );
-        } else if tile_w >= 46.0 && tile_h >= 20.0 {
-            tile = tile.child(
-                text(&display_name)
-                    .font(k.ty.small)
-                    .color(tile_fg)
-                    .truncate(),
-            );
+        if let Some(header_el) = build_treemap_tile_header(
+            theme,
+            tile_w,
+            &display_name,
+            prov_tag,
+            tile_fg,
+            tile_sub_fg,
+            border_staged,
+            header_metrics,
+        ) {
+            tile = tile.child(header_el);
         }
 
         let card_open = is_hovered && !ctx_open && !nr.is_other;
@@ -1995,6 +2267,7 @@ pub fn interactive_treemap_v3<S: GuiHost>(
                                 .color(k.c.text_base)
                                 .truncate()
                                 .grow(1.0)
+                                .shrink()
                                 .min_w(0.0),
                         )
                         .child(text(kind_str).font(k.ty.small).color(k.c.text_muted)),
@@ -2003,7 +2276,7 @@ pub fn interactive_treemap_v3<S: GuiHost>(
                     text(r.path.display().to_string())
                         .font(theme.ty_mono_path)
                         .color(k.c.text_muted)
-                        .wrap()
+                        .wrap_anywhere()
                         .w_full(),
                 )
                 .child(
@@ -2033,8 +2306,12 @@ pub fn interactive_treemap_v3<S: GuiHost>(
                         .child(text(age_str).font(k.ty.small).color(k.c.text_faint)),
                 );
             if let Some(tag) = prov_tag {
-                hover_body =
-                    hover_body.child(text(tag).font(k.ty.small_medium).color(k.c.warning.fg));
+                let tag_color = if prov_flags.contains(NodeProvenanceFlags::CLOUD_PLACEHOLDER) {
+                    k.c.info.fg
+                } else {
+                    k.c.warning.fg
+                };
+                hover_body = hover_body.child(text(tag).font(k.ty.small_medium).color(tag_color));
             }
             if is_staged {
                 hover_body = hover_body.child(
@@ -2185,11 +2462,14 @@ pub fn interactive_sunburst<S: GuiHost>(
     let selected_owned = selected_path.cloned();
     let other_color = k.c.text_faint.alpha(0.55);
 
+    let max_r = (ring_size * 0.5 - 8.0).max(40.0);
+    let inner_hub = max_r * 0.28;
+    let hub_w = (inner_hub * 1.75).max(52.0);
     let ring_canvas = canvas_with(move |size: [f32; 2], _scale: f32| {
         let cx = size[0] * 0.5;
         let cy = size[1] * 0.5;
         let max_r = (size[0].min(size[1]) * 0.5 - 8.0).max(40.0);
-        let inner_hub = max_r * 0.25;
+        let inner_hub = max_r * 0.28;
         let ring_count = arcs_owned
             .iter()
             .map(|a| a.depth)
@@ -2245,20 +2525,29 @@ pub fn interactive_sunburst<S: GuiHost>(
     .h(ring_size);
 
     let total_bytes = basis.node_bytes(active_node);
+    let hub_name = truncate_label_for_width(&active_node.name, hub_w - 4.0, 5.4);
     let mut center_hub = col()
-        .w(ring_size * 0.44)
+        .w(hub_w)
+        .clip_rounded(hub_w * 0.5)
         .center()
         .gap(2.0)
         .child(
-            text(&active_node.name)
+            text(hub_name)
                 .font(k.ty.small_medium)
                 .color(k.c.text_base)
+                .w_full()
+                .min_w(0.0)
+                .align(Align::Center)
                 .truncate(),
         )
         .child(
             text(format_bytes(total_bytes))
-                .font(theme.ty_mono_num)
-                .color(k.c.text_accent),
+                .font(k.ty.small_medium)
+                .color(k.c.text_accent)
+                .w_full()
+                .min_w(0.0)
+                .align(Align::Center)
+                .truncate(),
         );
     if can_go_up {
         center_hub = center_hub.child(
@@ -2293,19 +2582,19 @@ pub fn interactive_sunburst<S: GuiHost>(
         } else {
             palette[(idx + arc.depth) % palette.len()]
         };
-        let label = format!(
-            "{}{} — {} ({:.1}%)",
-            if arc.depth > 1 { "  ↳ " } else { "" },
-            arc.name,
+        let name_part = format!("{}{}", if arc.depth > 1 { "↳ " } else { "" }, arc.name);
+        let size_part = format!(
+            "{} ({:.1}%)",
             format_bytes(arc.size_bytes),
             arc.ratio * 100.0
         );
+        let label = format!("{name_part} — {size_part}");
         let p_hover = arc.path.clone();
         slice_list = slice_list.child(
             row()
                 .key(format!("disk-sunburst-slice-{idx}"))
                 .role("button")
-                .label(label.clone())
+                .label(label)
                 .w_full()
                 .min_w(0.0)
                 .padding(6.0)
@@ -2347,12 +2636,21 @@ pub fn interactive_sunburst<S: GuiHost>(
                 })
                 .child(el().size(10.0, 10.0).radius(3.0).fill(swatch).a11y_hidden())
                 .child(
-                    text(label)
+                    text(name_part)
+                        .key(format!("disk-sunburst-slice-name-{idx}"))
                         .font(k.ty.small)
                         .color(k.c.text_base)
                         .truncate()
                         .grow(1.0)
+                        .shrink()
                         .min_w(0.0),
+                )
+                .child(
+                    text(size_part)
+                        .key(format!("disk-sunburst-slice-size-{idx}"))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_muted)
+                        .nowrap(),
                 ),
         );
     }

@@ -13,6 +13,9 @@ pub const SYSTEMD_HELPER_UNIT_NAME: &str = "broomie-helper.service";
 /// Canonical macOS LaunchDaemon / SMAppService label.
 pub const MACOS_HELPER_LABEL: &str = "dev.broomie.helper";
 
+/// Canonical macOS parent app bundle identifier for TCC & Login Items attribution.
+pub const MACOS_APP_BUNDLE_ID: &str = "dev.broomie.app";
+
 /// Canonical Windows Service name.
 pub const WINDOWS_HELPER_SERVICE_NAME: &str = "BroomieHelper";
 
@@ -97,6 +100,8 @@ pub fn render_macos_launchd_plist(helper_bin: &Path, allowed_uid: u32) -> String
 <dict>
     <key>Label</key>
     <string>{MACOS_HELPER_LABEL}</string>
+    <key>AssociatedBundleIdentifiers</key>
+    <string>{MACOS_APP_BUNDLE_ID}</string>
     <key>ProgramArguments</key>
     <array>
         <string>{bin_xml}</string>

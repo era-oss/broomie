@@ -272,6 +272,16 @@ impl DevCachesSubView {
             Self::DevInfra => "dev_infra.mobile_sdk",
         }
     }
+
+    #[must_use]
+    pub const fn is_power_only(self) -> bool {
+        matches!(self, Self::GitHygiene | Self::DevInfra)
+    }
+
+    #[must_use]
+    pub const fn visible_in(self, mode: super::GuiUiMode) -> bool {
+        !self.is_power_only() || mode.is_power()
+    }
 }
 
 /// Developer ecosystem / resource classification for Developer Cleanup badges and filtering.
@@ -1824,6 +1834,7 @@ impl GuiState {
                 items,
                 mode,
             },
+            self.profile.privilege,
         ));
         true
     }
@@ -2131,6 +2142,7 @@ impl GuiState {
                     items: items.clone(),
                     elevated_items: elevated_items.clone(),
                     mode,
+                    allow_permanent_for_elevated: false,
                 },
                 items,
                 elevated_items,
@@ -2167,6 +2179,7 @@ impl GuiState {
                 items: items.clone(),
                 elevated_items: elevated_items.clone(),
                 mode,
+                allow_permanent_for_elevated: false,
             },
             items,
             elevated_items,
@@ -2329,6 +2342,7 @@ impl GuiState {
             if summary.succeeded_count > 0 {
                 self.disk_rescan_needed = true;
                 self.large_files_scanned_root = None;
+                self.large_files_scanned_min_age = None;
             }
             self.prune_cleaned_outcomes(&summary);
         }
@@ -2378,10 +2392,11 @@ impl GuiState {
         if summary.mode != DeletionMode::DryRun && summary.succeeded_count > 0 {
             self.recovery.loaded_once = false;
         }
-        if summary.mode == DeletionMode::Trash && summary.freed_bytes > 0 {
+        let (trashed_count, trashed_bytes) = summary.trashed_totals();
+        if summary.mode == DeletionMode::Trash && trashed_bytes > 0 {
             self.post_clean_trash_pending_bytes = self
                 .post_clean_trash_pending_bytes
-                .saturating_add(summary.freed_bytes);
+                .saturating_add(trashed_bytes);
             self.recovery_trash_reload_needed = true;
         }
         if summary.mode != DeletionMode::DryRun && is_apps_batch && summary.succeeded_count > 0 {
@@ -2429,7 +2444,7 @@ impl GuiState {
                 );
             }
             let undo_session = if summary.mode == DeletionMode::Trash
-                && summary.succeeded_count > 0
+                && trashed_count > 0
                 && !summary.session_id.is_empty()
             {
                 Some(summary.session_id.clone())
@@ -2594,6 +2609,14 @@ impl GuiState {
                 .retain(|entry| !pruned_paths.contains(&entry.path));
             self.selected_large_paths
                 .retain(|path| !pruned_paths.contains(path));
+            if self
+                .large_inspect_path
+                .as_ref()
+                .is_some_and(|p| pruned_paths.contains(p))
+            {
+                self.large_inspect_path = None;
+            }
+            self.rebuild_large_files_cache();
             self.selected_media_paths
                 .retain(|path| !pruned_paths.contains(path));
             self.selected_dupe_paths
@@ -3176,7 +3199,7 @@ impl GuiState {
             if outcome.outcome.eq_ignore_ascii_case("failed") {
                 recorded_any = true;
                 let err_text = outcome.error.as_deref().unwrap_or("Unknown clean failure");
-                let entry = self.make_diagnostic(
+                let mut entry = self.make_diagnostic(
                     DiagnosticLevel::Error,
                     source,
                     format!("Failed to clean {}: {err_text}", outcome.path.display()),
@@ -3185,11 +3208,23 @@ impl GuiState {
                         outcome.item_id, outcome.outcome
                     )),
                 );
+                let (category, error_code) = broomie_core::classify_clean_outcome_error(err_text);
+                if entry.category == broomie_core::DiagnosticCategory::General {
+                    entry.category = category;
+                }
+                entry.error_code = Some(error_code.to_string());
                 self.push_diagnostic(entry, false);
             } else if outcome.outcome.eq_ignore_ascii_case("skipped") {
                 let reason = outcome.error.as_deref().unwrap_or("Skipped");
-                let entry = self.make_diagnostic(
-                    DiagnosticLevel::Warn,
+                let is_cloud_skip = reason.contains("Cloud-only dataless placeholder skipped");
+                let is_benign_skip = is_cloud_skip || reason.contains("Target already removed");
+                let level = if is_benign_skip {
+                    DiagnosticLevel::Info
+                } else {
+                    DiagnosticLevel::Warn
+                };
+                let mut entry = self.make_diagnostic(
+                    level,
                     source,
                     format!("Skipped cleaning {}: {reason}", outcome.path.display()),
                     Some(format!(
@@ -3197,6 +3232,13 @@ impl GuiState {
                         outcome.item_id, outcome.outcome
                     )),
                 );
+                entry.category = if is_cloud_skip {
+                    broomie_core::DiagnosticCategory::CloudPlaceholder
+                } else if entry.category == broomie_core::DiagnosticCategory::General {
+                    broomie_core::DiagnosticCategory::Cleaner
+                } else {
+                    entry.category
+                };
                 self.push_diagnostic(entry, false);
             }
         }
@@ -5534,5 +5576,67 @@ mod tests {
                 .last()
                 .is_some_and(|t| t.level == crate::state::GuiToastLevel::Error)
         );
+    }
+
+    #[test]
+    fn benign_skip_reasons_record_at_info_level_while_actionable_skips_stay_warn() {
+        let mut state = GuiState::new(PlatformProfile::detect(), BroomieConfig::default());
+        state.section = crate::state::GuiSection::Logs;
+
+        state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+            session_id: "s-benign".to_string(),
+            mode: DeletionMode::Trash,
+            freed_bytes: 0,
+            succeeded_count: 0,
+            failed_count: 0,
+            skipped_count: 3,
+            outcomes: vec![
+                CleanItemOutcome {
+                    item_id: "auto:1".to_string(),
+                    path: PathBuf::from("/Users/alice/OneDrive/invoice.zip"),
+                    size_bytes: 0,
+                    outcome: "Skipped".to_string(),
+                    error: Some(
+                        "Cloud-only dataless placeholder skipped (0 local bytes)".to_string(),
+                    ),
+                },
+                CleanItemOutcome {
+                    item_id: "auto:2".to_string(),
+                    path: PathBuf::from("/tmp/vanished.tmp"),
+                    size_bytes: 0,
+                    outcome: "Skipped".to_string(),
+                    error: Some("Target already removed (no longer exists)".to_string()),
+                },
+                CleanItemOutcome {
+                    item_id: "auto:3".to_string(),
+                    path: PathBuf::from("/tmp/locked.db"),
+                    size_bytes: 4096,
+                    outcome: "Skipped".to_string(),
+                    error: Some("Active process running (PIDs: [42])".to_string()),
+                },
+            ],
+        }));
+
+        assert_eq!(state.diagnostic_logs.len(), 3);
+        let cloud_log = state
+            .diagnostic_logs
+            .iter()
+            .find(|e| e.message.contains("invoice.zip"))
+            .expect("cloud skip log");
+        assert_eq!(cloud_log.level, broomie_core::DiagnosticLevel::Info);
+
+        let vanished_log = state
+            .diagnostic_logs
+            .iter()
+            .find(|e| e.message.contains("vanished.tmp"))
+            .expect("vanished skip log");
+        assert_eq!(vanished_log.level, broomie_core::DiagnosticLevel::Info);
+
+        let locked_log = state
+            .diagnostic_logs
+            .iter()
+            .find(|e| e.message.contains("locked.db"))
+            .expect("locked skip log");
+        assert_eq!(locked_log.level, broomie_core::DiagnosticLevel::Warn);
     }
 }

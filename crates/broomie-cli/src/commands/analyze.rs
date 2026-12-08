@@ -477,6 +477,7 @@ pub async fn run_analyze(
                         min_size_bytes: args.large,
                         min_age_days: args.age_days,
                         top: args.top,
+                        include_cloud_placeholders: false,
                     },
                 },
             )

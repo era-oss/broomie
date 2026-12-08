@@ -225,6 +225,9 @@ fn v0_5_0_feature_keys_present_in_both_languages() {
         "space_lens.basket_risk_truncated",
         "space_lens.basket_badge_blocked",
         "space_lens.basket_badge_markers",
+        "space_lens.basket_badge_cloud_only",
+        "space_lens.basket_risk_cloud_title",
+        "space_lens.basket_risk_cloud_note",
         "space_lens.basket_risk_error_wait",
         "space_lens.basket_risk_error_all_blocked",
         "space_lens.basket_risk_error_ack",
@@ -572,6 +575,7 @@ fn v0_11_0_space_lens_and_parity_keys_present_in_both_languages() {
         "space_lens.open_privacy_settings",
         "space_lens.perm_denied_dirs",
         "space_lens.prov_clone_tip",
+        "space_lens.prov_cloud_placeholder_tip",
         "space_lens.prov_denied_tip",
         "space_lens.prov_firmlink_tip",
         "space_lens.prov_hardlink_tip",
@@ -1342,6 +1346,363 @@ fn v0_14_0_keys_present_in_both_languages() {
     }
 }
 
+#[test]
+fn v1_0_1_sync_and_parity_keys_present_in_both_languages() {
+    let required_keys = [
+        // Auto-update polish (QW-1 / QW-2 / QW-3)
+        "update.apply_confirm_title",
+        "update.progress_title",
+        "update.applied_title",
+        "update.confirm_transition",
+        "update.applied_restart",
+        "update.sha256_verified_note",
+        "update.applying",
+        "tasks.update_downloading",
+        "tasks.update_stage",
+        "update.ready_banner",
+        "update.open_update_btn",
+        "update.restart_now_btn",
+        "update.updating_strip",
+        "tray.update_available",
+        "tray.restart_to_update",
+        // macOS code-signing & stale-TCC guidance
+        "permissions.signing_title",
+        "permissions.signing_stable_dev_id",
+        "permissions.signing_stable_local",
+        "permissions.signing_adhoc_warn",
+        "permissions.signing_stabilize_btn",
+        "permissions.signing_stabilizing",
+        "permissions.signing_stabilized_ok",
+        "permissions.stale_tcc_hint",
+        "update.tcc_preserved_note",
+        "update.tcc_regrant_once_note",
+        // Standard vs Power mode
+        "ui_mode.header_badge_power",
+        "ui_mode.header_badge_tooltip",
+        "ui_mode.toast_power_title",
+        "ui_mode.toast_power_detail",
+        "ui_mode.toast_standard_title",
+        "ui_mode.toast_standard_detail",
+        "ui_mode.toast_standard_bounced_detail",
+        "ui_mode.toast_auto_promoted_detail",
+        "ui_mode.settings_summary_standard",
+        "ui_mode.settings_summary_power",
+        "ui_mode.power_workbench_title",
+        "ui_mode.unlock_recovery_power_cta",
+        // Large & Old Files UX upgrade
+        "gui.disk.cat_archives",
+        "gui.disk.cat_videos",
+        "gui.disk.cat_disk_images",
+        "gui.disk.cat_vms",
+        "gui.disk.cat_models_data",
+        "gui.disk.cat_other",
+        "gui.disk.large_search_placeholder",
+        "gui.disk.include_cloud_placeholders",
+        "gui.disk.cloud_hidden_pill",
+        "gui.disk.cloud_only_local_zero",
+        "gui.disk.cloud_size_suffix",
+        "gui.disk.cloud_selected_pill",
+        "gui.disk.select_visible",
+        "gui.disk.deselect_visible",
+        "gui.disk.select_older_1y",
+        "gui.disk.clear_selection",
+        "gui.disk.toggle_histogram_hide",
+        "gui.disk.toggle_histogram_show",
+        "gui.disk.col_name_path",
+        "gui.disk.col_modified",
+        "gui.disk.col_actions",
+        "gui.disk.quick_look",
+        "gui.disk.quick_look_cloud_disabled",
+        "gui.disk.clean_single_file",
+        "gui.disk.protected_badge",
+        "gui.disk.file_details",
+        "gui.disk.large_confirm_title",
+        "gui.disk.cta_trash_n",
+        "gui.disk.cta_dry_run_n",
+        "gui.disk.cta_perm_n",
+        "gui.disk.cta_shred_n",
+        // TUI parity sync (Waves 1, 2 & 3)
+        "tui.ui_mode.badge_std",
+        "tui.ui_mode.badge_pwr",
+        "tui.recovery.unlock_power_hint",
+        "tui.recovery.virtual_tree_badge",
+        "tui.recovery.flat_list_badge",
+        "tui.update.restart_pill",
+        "tui.update.packaging_card_title",
+        "tui.update.packaging_label",
+        "tui.update.copy_release_url",
+        "tui.update.no_notes_hint",
+        "tui.update.auto_detected_asset",
+        "tui.update.confirm_upgrade_msg",
+        "tui.undo.quick_bar",
+        "tui.disk.volume_label",
+        "tui.disk.open_fda_hint",
+        "tui.disk.age_matrix_title",
+        "tui.disk.hooks_empty_hint",
+        "tui.blocker.modal_title",
+        "tui.blocker.hint_bar",
+        "tui.media.acoustic_badge",
+        "tui.media.select_non_keep",
+        "tui.winapp2.confirm_apply_title",
+        "tui.privacy.sanitize_confirm_title",
+        "tui.settings.custom_hooks",
+        "tui.settings.ddrescue_thermal",
+        "tui.settings.datasets",
+        "tui.settings.prometheus_bind",
+        "tui.settings.flight_recorder",
+        "tui.settings.mcp_firewall",
+        "tui.settings.explainer_ai",
+    ];
+
+    let all: HashSet<&str> = ALL_KEYS.iter().copied().collect();
+    for key in required_keys {
+        assert!(all.contains(key), "missing v1.0.1 key in ALL_KEYS: {key}");
+        let en = tr(Language::En, key);
+        let vi = tr(Language::Vi, key);
+        assert!(!en.trim().is_empty(), "empty EN string for {key}");
+        assert!(!vi.trim().is_empty(), "empty VI string for {key}");
+        assert_ne!(en, "Unknown", "missing EN string for {key}");
+        assert_ne!(vi, "Không rõ", "missing VI string for {key}");
+        assert_ne!(vi, "Unknown", "fallback EN string in VI for {key}");
+        assert_ne!(
+            en, vi,
+            "expected distinct Vietnamese translation for key: {key}"
+        );
+        assert_eq!(
+            extract_placeholders(en),
+            extract_placeholders(vi),
+            "mismatched placeholders between EN and VI for key: {key}"
+        );
+    }
+
+    for &key in ALL_KEYS {
+        if key.starts_with("update.") || key.starts_with("tasks.update_") {
+            for lang in [Language::En, Language::Vi] {
+                let text = tr(lang, key).to_lowercase();
+                assert!(
+                    !text.contains("self-update")
+                        && !text.contains("self-updating")
+                        && !text.contains("tự cập nhật"),
+                    "found forbidden self-update wording in {key} ({lang:?}): {text}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn diagnostic_tracing_logs_keys_present_with_placeholder_parity() {
+    let required_keys = [
+        "logs.field_category",
+        "logs.field_error_code",
+        "logs.field_os_errno",
+        "logs.field_callsite",
+        "logs.field_thread",
+        "logs.field_spans",
+        "logs.field_session_ver",
+        "logs.field_occurrences",
+        "logs.occurrences_range",
+        "logs.copy_all_btn",
+        "logs.save_report_btn",
+        "logs.saved_report_toast",
+        "logs.copied_all_toast",
+        "logs.cat.general",
+        "logs.cat.ipc",
+        "logs.cat.fs_walk",
+        "logs.cat.tcc_permission",
+        "logs.cat.cloud_placeholder",
+        "logs.cat.update",
+        "logs.cat.database",
+        "logs.cat.cleaner",
+        "logs.cat.recovery",
+        "logs.cat.daemon",
+        "logs.cat.elevation",
+        "logs.cat.security",
+    ];
+
+    let all: HashSet<&str> = ALL_KEYS.iter().copied().collect();
+    for key in required_keys {
+        assert!(all.contains(key), "missing logs key in ALL_KEYS: {key}");
+        let en = tr(Language::En, key);
+        let vi = tr(Language::Vi, key);
+        assert!(!en.trim().is_empty(), "empty EN string for {key}");
+        assert!(!vi.trim().is_empty(), "empty VI string for {key}");
+        assert_ne!(en, "Unknown", "missing EN string for {key}");
+        assert_ne!(vi, "Không rõ", "missing VI string for {key}");
+        assert_ne!(vi, "Unknown", "fallback EN string in VI for {key}");
+        if !matches!(key, "logs.cat.ipc" | "logs.cat.daemon") {
+            assert_ne!(
+                en, vi,
+                "expected distinct Vietnamese translation for key: {key}"
+            );
+        }
+        assert_eq!(
+            extract_placeholders(en),
+            extract_placeholders(vi),
+            "mismatched placeholders between EN and VI for key: {key}"
+        );
+    }
+
+    assert_eq!(
+        tr_fmt(
+            Language::En,
+            "logs.occurrences_range",
+            &[
+                ("count", "3"),
+                ("first", "11:05:10Z"),
+                ("last", "11:05:14Z")
+            ]
+        ),
+        "3x (11:05:10Z — 11:05:14Z)"
+    );
+    assert_eq!(
+        tr_fmt(
+            Language::Vi,
+            "logs.occurrences_range",
+            &[
+                ("count", "3"),
+                ("first", "11:05:10Z"),
+                ("last", "11:05:14Z")
+            ]
+        ),
+        "3 lần (11:05:10Z — 11:05:14Z)"
+    );
+    assert_eq!(
+        tr_fmt(Language::En, "logs.copy_all_btn", &[("count", "12")]),
+        "Copy All (12)"
+    );
+    assert_eq!(
+        tr_fmt(Language::Vi, "logs.copy_all_btn", &[("count", "12")]),
+        "Chép tất cả (12)"
+    );
+    assert_eq!(
+        tr_fmt(
+            Language::En,
+            "logs.saved_report_toast",
+            &[("path", "/tmp/report.md")]
+        ),
+        "Diagnostic report saved to /tmp/report.md"
+    );
+    assert_eq!(
+        tr_fmt(
+            Language::Vi,
+            "logs.saved_report_toast",
+            &[("path", "/tmp/report.md")]
+        ),
+        "Đã lưu báo cáo chẩn đoán tại /tmp/report.md"
+    );
+    assert_eq!(
+        tr_fmt(Language::En, "logs.copied_all_toast", &[("count", "5")]),
+        "Copied 5 redacted diagnostic entries"
+    );
+    assert_eq!(
+        tr_fmt(Language::Vi, "logs.copied_all_toast", &[("count", "5")]),
+        "Đã sao chép 5 mục nhật ký đã ẩn dữ liệu nhạy cảm"
+    );
+}
+
+#[test]
+fn gui_filter_bar_keys_present_with_en_vi_and_placeholder_parity() {
+    let required_keys = [
+        "gui.filter.button",
+        "gui.filter.title",
+        "gui.filter.reset_all",
+        "gui.filter.done",
+        "gui.filter.more_tools",
+        "gui.filter.power_tools",
+        "gui.filter.sort_direction_asc",
+        "gui.filter.sort_direction_desc",
+        "gui.filter.group_by",
+        "gui.filter.ecosystem",
+        "gui.filter.smart_select",
+        "gui.filter.source",
+        "gui.filter.provider",
+        "gui.filter.browser",
+        "gui.filter.risk_level",
+        "gui.filter.privileges",
+        "gui.filter.items_count",
+        "gui.filter.items_filtered",
+        "gui.filter.select_all_count",
+        "gui.filter.select_safe_short",
+        "gui.filter.select_safe_stale_short",
+        "gui.filter.select_high_conf_short",
+        "gui.filter.clear_short",
+        "gui.filter.undo_sessions",
+    ];
+
+    let all: HashSet<&str> = ALL_KEYS.iter().copied().collect();
+    for key in required_keys {
+        assert!(all.contains(key), "missing filter key in ALL_KEYS: {key}");
+        let en = tr(Language::En, key);
+        let vi = tr(Language::Vi, key);
+        assert!(!en.trim().is_empty(), "empty EN string for {key}");
+        assert!(!vi.trim().is_empty(), "empty VI string for {key}");
+        assert_ne!(en, "Unknown", "missing EN string for {key}");
+        assert_ne!(vi, "Không rõ", "missing VI string for {key}");
+        assert_ne!(vi, "Unknown", "fallback EN string in VI for {key}");
+        if key != "gui.filter.items_filtered" {
+            assert_ne!(
+                en, vi,
+                "expected distinct Vietnamese translation for key: {key}"
+            );
+        }
+        assert_eq!(
+            extract_placeholders(en),
+            extract_placeholders(vi),
+            "mismatched placeholders between EN and VI for key: {key}"
+        );
+    }
+
+    assert_eq!(
+        tr_fmt(Language::En, "gui.filter.items_count", &[("count", "40")]),
+        "40 items"
+    );
+    assert_eq!(
+        tr_fmt(Language::Vi, "gui.filter.items_count", &[("count", "40")]),
+        "40 mục"
+    );
+    assert_eq!(
+        tr_fmt(
+            Language::En,
+            "gui.filter.items_filtered",
+            &[("shown", "14"), ("total", "40")]
+        ),
+        "14 / 40"
+    );
+    assert_eq!(
+        tr_fmt(
+            Language::Vi,
+            "gui.filter.items_filtered",
+            &[("shown", "14"), ("total", "40")]
+        ),
+        "14 / 40"
+    );
+    assert_eq!(
+        tr_fmt(
+            Language::En,
+            "gui.filter.select_all_count",
+            &[("count", "40")]
+        ),
+        "Select all (40)"
+    );
+    assert_eq!(
+        tr_fmt(
+            Language::Vi,
+            "gui.filter.select_all_count",
+            &[("count", "40")]
+        ),
+        "Chọn tất cả (40)"
+    );
+    assert_eq!(
+        tr_fmt(Language::En, "gui.filter.undo_sessions", &[("count", "2")]),
+        "Undo Trash (2)"
+    );
+    assert_eq!(
+        tr_fmt(Language::Vi, "gui.filter.undo_sessions", &[("count", "2")]),
+        "Hoàn tác Thùng rác (2)"
+    );
+}
+
 /// Scans `crates/broomie-gui/src` and `crates/broomie-tui/src` (outside `#[cfg(test)]` and
 /// `tests.rs`) for remaining inline `Language::En =>` / `Language::Vi =>` translation arms.
 fn find_inline_language_branches(workspace_root: &Path) -> Vec<String> {
@@ -1540,5 +1901,134 @@ fn all_ui_tr_literal_keys_exist_in_all_keys() {
         "found {} tr/tr_fmt/tr_args call(s) referencing unregistered key(s):\n{}",
         missing.len(),
         missing.join("\n")
+    );
+}
+
+#[test]
+fn bottom_progress_bar_and_dedup_keys_present_with_en_vi_and_placeholder_parity() {
+    let required_keys = [
+        "progress.bar.more_jobs",
+        "progress.bar.more_jobs_tooltip",
+        "progress.bar.done_fmt",
+        "progress.bar.cancelled_fmt",
+        "progress.bar.failed_fmt",
+        "progress.bar.cancel_hint",
+        "progress.bar.open_jobs_hint",
+        "progress.bar.a11y_running",
+        "tasks.already_running",
+        "tasks.already_running_short",
+    ];
+
+    let all: HashSet<&str> = ALL_KEYS.iter().copied().collect();
+    for key in required_keys {
+        assert!(
+            all.contains(key),
+            "missing progress bar key in ALL_KEYS: {key}"
+        );
+        let en = tr(Language::En, key);
+        let vi = tr(Language::Vi, key);
+        assert!(!en.trim().is_empty(), "empty EN string for {key}");
+        assert!(!vi.trim().is_empty(), "empty VI string for {key}");
+        assert_ne!(en, "Unknown", "missing EN string for {key}");
+        assert_ne!(vi, "Không rõ", "missing VI string for {key}");
+        assert_ne!(vi, "Unknown", "fallback EN string in VI for {key}");
+        if key != "progress.bar.more_jobs" {
+            assert_ne!(
+                en, vi,
+                "expected distinct Vietnamese translation for key: {key}"
+            );
+        }
+        assert_eq!(
+            extract_placeholders(en),
+            extract_placeholders(vi),
+            "mismatched placeholders between EN and VI for key: {key}"
+        );
+    }
+
+    assert_eq!(
+        tr_fmt(Language::En, "progress.bar.more_jobs", &[("count", "2")]),
+        "+2"
+    );
+    assert_eq!(
+        tr_fmt(Language::Vi, "progress.bar.more_jobs", &[("count", "2")]),
+        "+2"
+    );
+    assert_eq!(
+        tr_fmt(
+            Language::En,
+            "progress.bar.done_fmt",
+            &[("label", "Disk Scan"), ("elapsed", "4s")]
+        ),
+        "Done · Disk Scan · 4s"
+    );
+    assert_eq!(
+        tr_fmt(
+            Language::Vi,
+            "progress.bar.done_fmt",
+            &[("label", "Quét ổ đĩa"), ("elapsed", "4s")]
+        ),
+        "Hoàn tất · Quét ổ đĩa · 4s"
+    );
+    assert_eq!(
+        tr_fmt(
+            Language::En,
+            "tasks.already_running",
+            &[("label", "Cleaner Scan")]
+        ),
+        "Cleaner Scan is already running — wait for it to finish or cancel it first."
+    );
+    assert_eq!(
+        tr_fmt(
+            Language::Vi,
+            "tasks.already_running",
+            &[("label", "Quét dọn rác")]
+        ),
+        "Quét dọn rác đang chạy — hãy đợi hoàn tất hoặc hủy trước khi quét lại."
+    );
+}
+
+#[test]
+fn elevated_trash_confirmation_keys_present_with_en_vi_and_placeholder_parity() {
+    let required_keys = [
+        "clean.confirm.elevated_permanent_title",
+        "clean.confirm.elevated_trash_mixed_warning",
+        "clean.confirm.elevated_trash_only_warning",
+        "clean.confirm.elevated_trash_mixed_prompt",
+        "clean.confirm.elevated_trash_only_prompt",
+        "clean.confirm.elevated_require_admin_note",
+    ];
+    let all: HashSet<&str> = ALL_KEYS.iter().copied().collect();
+    for key in required_keys {
+        assert!(all.contains(key), "missing elevated confirm key: {key}");
+        let en = tr(Language::En, key);
+        let vi = tr(Language::Vi, key);
+        assert!(!en.trim().is_empty(), "empty EN string for {key}");
+        assert!(!vi.trim().is_empty(), "empty VI string for {key}");
+        assert_ne!(en, "Unknown", "missing EN string for {key}");
+        assert_ne!(vi, "Không rõ", "missing VI string for {key}");
+        assert_ne!(vi, "Unknown", "fallback EN string in VI for {key}");
+        assert_ne!(en, vi, "expected distinct VI translation for {key}");
+        assert_eq!(
+            extract_placeholders(en),
+            extract_placeholders(vi),
+            "mismatched placeholders between EN and VI for {key}"
+        );
+    }
+
+    assert_eq!(
+        tr_fmt(
+            Language::En,
+            "clean.confirm.elevated_trash_mixed_warning",
+            &[("elev_count", "6"), ("trash_count", "3")]
+        ),
+        "6 admin/system item(s) cannot be moved to Trash and will be permanently removed via elevation; 3 user item(s) will still move to Trash."
+    );
+    assert!(
+        tr_fmt(
+            Language::Vi,
+            "clean.confirm.elevated_trash_mixed_warning",
+            &[("elev_count", "6"), ("trash_count", "3")]
+        )
+        .contains("6 mục quản trị/hệ thống")
     );
 }

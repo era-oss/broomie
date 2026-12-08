@@ -34,8 +34,8 @@ use crate::components::inspector::{
     bento_card, bento_card_hero, callout_banner, kv_row, metric_tile_v2, neutral_badge, status_pill,
 };
 use crate::state::{
-    AgentsSubView, GuiAction, GuiSection, GuiState, TaskSlot, format_autostart_mode, format_bytes,
-    format_os, format_rate, format_runtime_mode_badge,
+    AgentsSubView, GuiAction, GuiSection, GuiState, format_autostart_mode, format_bytes, format_os,
+    format_rate, format_runtime_mode_badge,
 };
 use crate::theme::BroomieTheme;
 use crate::views::cleaner::{empty_state_card, localized_cleaner_category};
@@ -401,7 +401,9 @@ fn render_dashboard_impact_card<S: GuiHost>(
         .as_ref()
         .and_then(|r| r.post_health.as_ref().map(|h| h.score))
         .or_else(|| health.map(|h| h.score));
-    let can_undo_trash = summary.mode == DeletionMode::Trash && !summary.session_id.is_empty();
+    let can_undo_trash = summary.mode == DeletionMode::Trash
+        && !summary.session_id.is_empty()
+        && summary.trashed_totals().0 > 0;
 
     render_post_clean_impact_card(
         theme,
@@ -614,65 +616,6 @@ fn render_smart_care_card<S: GuiHost>(
             .child(smart_scan_btn)
             .child(smart_preview_btn),
     );
-
-    let running = state.visible_running_tasks();
-    let active_dash_task = running.iter().copied().find(|t| {
-        matches!(t.slot, TaskSlot::CleanerScan | TaskSlot::Mutation)
-            && (state.smart_care_scanning
-                || state.smart_care_applying
-                || state.clean_safe_auto_prompt_after_scan)
-    });
-    let is_active_progress = state.smart_care_scanning
-        || state.smart_care_applying
-        || state.clean_safe_auto_prompt_after_scan
-        || active_dash_task.is_some();
-
-    if is_active_progress {
-        let status_label = if state.smart_care_applying {
-            tr(lang, "gui.dash.smart_care_applying")
-        } else if state.clean_safe_auto_prompt_after_scan {
-            tr(lang, "gui.cleaner.clean_safe_scanning")
-        } else if state.smart_care_scanning {
-            tr(lang, "gui.dash.smart_care_scanning")
-        } else {
-            active_dash_task
-                .map(|t| t.label.as_str())
-                .unwrap_or_else(|| tr(lang, "gui.dash.smart_care_scanning"))
-        };
-        let detail = active_dash_task
-            .map(|t| t.detail.as_str())
-            .filter(|d| !d.is_empty());
-        let frac = active_dash_task.and_then(|t| t.progress_fraction);
-        let mut prog_col = col()
-            .key("dashboard-smart-care-progress")
-            .w_full()
-            .min_w(0.0)
-            .px(12.0)
-            .py(10.0)
-            .gap(6.0)
-            .radius(k.radius.md)
-            .continuous_corners()
-            .fill(k.c.info.bg)
-            .border(1.0, k.c.info.border)
-            .child(
-                text(status_label)
-                    .font(k.ty.small_medium)
-                    .color(k.c.info.fg)
-                    .wrap()
-                    .w_full(),
-            );
-        if let Some(detail_text) = detail {
-            prog_col = prog_col.child(
-                text(detail_text)
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .truncate()
-                    .w_full(),
-            );
-        }
-        prog_col = prog_col.child(Progress::new(frac).build(k));
-        smart_body = smart_body.child(prog_col);
-    }
 
     if let Some(report) = &state.smart_care_report {
         let pre_score = report
@@ -2027,7 +1970,6 @@ pub fn render<S: GuiHost>(
 
     let metrics_row =
         render_metrics_grid(state, theme, lang, is_wide_2col, reduced_motion, dispatch);
-    let agent_cost_widget = render_agent_cost_mini_widget(state, theme, lang, dispatch);
 
     let storage_card = render_storage_card(state, theme, lang, dispatch);
     let quick_actions_card =
@@ -2101,14 +2043,112 @@ pub fn render<S: GuiHost>(
     for banner in context_banners {
         root = root.child(banner);
     }
+    if state.ui_mode.is_power() {
+        root = root.child(render_power_workbench_ribbon(state, theme, lang, dispatch));
+    }
     if let Some(impact) = impact_card {
         root = root.child(impact);
     }
-    root.child(hero_row)
-        .child(metrics_row)
-        .child(overview_row)
-        .child(agent_cost_widget)
-        .child(bottom_row)
+    root = root.child(hero_row).child(metrics_row).child(overview_row);
+    if state.ui_mode.is_power() {
+        root = root.child(render_agent_cost_mini_widget(state, theme, lang, dispatch));
+    }
+    root.child(bottom_row)
+}
+
+fn render_power_workbench_ribbon<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let runtime_pill = neutral_badge(
+        theme,
+        format!(
+            "{} · PID {}",
+            crate::state::format_runtime_mode_badge(&state.runtime_info.mode),
+            std::process::id()
+        ),
+    );
+    row()
+        .key("dashboard-power-strip")
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .radius(k.radius.md)
+        .fill(k.c.warning.bg)
+        .border(1.0, k.c.warning.border)
+        .child(
+            text(tr(lang, "ui_mode.power_workbench_title"))
+                .font(k.ty.small_medium)
+                .color(k.c.warning.fg),
+        )
+        .child(
+            Button::new(tr(lang, "recovery.tab.deep_scan"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetRecoverySubTab(crate::state::RecoverySubTab::DeepScan),
+                    );
+                    dispatch(s, tx, GuiAction::Navigate(GuiSection::Recovery));
+                })
+                .build(k)
+                .key("dashboard-power-jump-deepscan"),
+        )
+        .child(
+            Button::new(tr(lang, "gui.state.sockets_boot"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetMonitorSubView(crate::state::MonitorSubView::NetworkBoot),
+                    );
+                    dispatch(s, tx, GuiAction::Navigate(GuiSection::Monitor));
+                })
+                .build(k)
+                .key("dashboard-power-jump-network"),
+        )
+        .child(
+            Button::new(tr(lang, "probalance.title"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetOptimizeSubView(crate::state::OptimizeSubView::Rules),
+                    );
+                    dispatch(s, tx, GuiAction::Navigate(GuiSection::Optimize));
+                })
+                .build(k)
+                .key("dashboard-power-jump-probalance"),
+        )
+        .child(
+            Button::new(tr(lang, "datasets.tab_label"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::OpenSettingsTab(crate::state::SettingsTab::Datasets),
+                    );
+                })
+                .build(k)
+                .key("dashboard-power-jump-datasets"),
+        )
+        .child(spacer())
+        .child(runtime_pill)
 }
 
 fn render_agent_cost_mini_widget<S: GuiHost>(

@@ -16,10 +16,32 @@ use tokio_util::sync::CancellationToken;
 
 use super::tray_poll::{RuneAppState, is_daemon_ipc_disconnect_error, schedule_toast_prune};
 use crate::app_icons::AppIconLoader;
-use crate::state::{GuiSection, GuiState, GuiToastLevel, format_bytes, now_epoch_ms};
+use crate::state::{
+    CompletedJobNotice, GuiSection, GuiState, GuiToastLevel, format_bytes, now_epoch_ms,
+};
 pub use crate::state::{RunningTaskInfo, TaskSlot};
 
 const PROGRESS_BATCH_INTERVAL: Duration = Duration::from_millis(60);
+const COMPLETION_NOTICE_DURATION_MS: u64 = 2_500;
+
+/// Spawn deduplication policy for `GuiTaskManager`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnPolicy {
+    /// Strict no-queue, no-restart, no-duplicate guard for all scanners & probes.
+    /// If the same slot or canonical `scan_dedup_key` is already active in-flight,
+    /// returns [`SpawnOutcome::AlreadyRunning`] immediately without cancelling or queueing.
+    IgnoreIfRunning,
+    /// Mutations / explicit write actions (`Clean`, `SaveConfig`, `Uninstall`, `ApplyUpdate`,
+    /// etc.) are never blocked by scans.
+    AlwaysRun,
+}
+
+/// Result of attempting to spawn commands into [`GuiTaskManager`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnOutcome {
+    Spawned,
+    AlreadyRunning,
+}
 
 #[derive(Debug)]
 pub(super) struct ActiveSlot {
@@ -38,6 +60,8 @@ pub struct GuiTaskManager {
     handle: AppHandle<RuneAppState>,
     pub(super) slots: HashMap<TaskSlot, ActiveSlot>,
     meta: HashMap<TaskSlot, RunningTaskInfo>,
+    pub(super) active_dedup_keys: HashMap<&'static str, TaskSlot>,
+    slot_dedup_keys: HashMap<TaskSlot, Vec<&'static str>>,
     next_gen: u64,
     last_diag_id: Arc<AtomicU64>,
     pub(super) last_jobs_poll: Instant,
@@ -64,6 +88,8 @@ impl GuiTaskManager {
             handle,
             slots: HashMap::new(),
             meta: HashMap::new(),
+            active_dedup_keys: HashMap::new(),
+            slot_dedup_keys: HashMap::new(),
             next_gen: 1,
             last_diag_id,
             last_jobs_poll: Instant::now(),
@@ -128,12 +154,75 @@ impl GuiTaskManager {
         self.slots.contains_key(&slot)
     }
 
-    /// Snapshots active user-visible tasks (excluding silent periodic `MonitorTick` polls).
+    pub(super) fn has_active_dedup_key(&self, key: &str) -> bool {
+        self.active_dedup_keys.contains_key(key)
+    }
+
+    pub(super) fn active_label_for_cmds(
+        &self,
+        cmds: &[CoreCommand],
+        slot: TaskSlot,
+        lang: Language,
+    ) -> String {
+        for cmd in cmds {
+            if let Some(key) = broomie_core::scan_dedup_key(cmd)
+                && let Some(&active_slot) = self.active_dedup_keys.get(key)
+                && let Some(info) = self.meta.get(&active_slot)
+            {
+                return if info.total_steps > 1 {
+                    active_slot.default_label(lang).to_string()
+                } else {
+                    info.label.clone()
+                };
+            }
+        }
+        if let Some(info) = self.meta.get(&slot) {
+            return if info.total_steps > 1 {
+                slot.default_label(lang).to_string()
+            } else {
+                info.label.clone()
+            };
+        }
+        slot.default_label(lang).to_string()
+    }
+
+    fn register_slot_dedup_keys(&mut self, slot: TaskSlot, cmds: &[CoreCommand]) {
+        self.clear_slot_dedup_keys(slot);
+        // MonitorTick is silent background polling and must never block user-initiated scans.
+        if slot == TaskSlot::MonitorTick {
+            return;
+        }
+        let mut keys = Vec::new();
+        for cmd in cmds {
+            if let Some(key) = broomie_core::scan_dedup_key(cmd)
+                && !self.active_dedup_keys.contains_key(key)
+            {
+                self.active_dedup_keys.insert(key, slot);
+                keys.push(key);
+            }
+        }
+        if !keys.is_empty() {
+            self.slot_dedup_keys.insert(slot, keys);
+        }
+    }
+
+    fn clear_slot_dedup_keys(&mut self, slot: TaskSlot) {
+        if let Some(keys) = self.slot_dedup_keys.remove(&slot) {
+            for key in keys {
+                if self.active_dedup_keys.get(key) == Some(&slot) {
+                    self.active_dedup_keys.remove(key);
+                }
+            }
+        }
+    }
+
+    /// Snapshots active user-visible tasks (excluding silent background slots such as
+    /// `MonitorTick` and `MediaThumbnails`).
     pub(super) fn running_tasks_snapshot(&self, lang: Language) -> Vec<RunningTaskInfo> {
         let mut out: Vec<RunningTaskInfo> = self
             .slots
             .keys()
-            .filter(|&&slot| slot != TaskSlot::MonitorTick)
+            .filter(|&&slot| !slot.is_silent_on_bottom_bar())
             .map(|&slot| {
                 if let Some(info) = self.meta.get(&slot) {
                     let mut info = info.clone();
@@ -164,17 +253,32 @@ impl GuiTaskManager {
     }
 
     pub(super) fn cancel_slot(&mut self, slot: TaskSlot) -> bool {
-        self.meta.remove(&slot);
+        self.cancel_slot_returning_info(slot).is_some()
+    }
+
+    pub(super) fn cancel_slot_returning_info(&mut self, slot: TaskSlot) -> Option<RunningTaskInfo> {
+        let info = self.meta.remove(&slot);
+        self.clear_slot_dedup_keys(slot);
         if let Some(prev) = self.slots.remove(&slot) {
             prev.cancel.cancel();
-            true
+            Some(info.unwrap_or_else(|| RunningTaskInfo {
+                slot,
+                label: slot.default_label(Language::En).to_string(),
+                detail: String::new(),
+                total_steps: 1,
+                completed_steps: 0,
+                started_at_ms: now_epoch_ms(),
+                progress_fraction: None,
+            }))
         } else {
-            false
+            None
         }
     }
 
     pub(super) fn cancel_all(&mut self) -> Vec<TaskSlot> {
         self.meta.clear();
+        self.active_dedup_keys.clear();
+        self.slot_dedup_keys.clear();
         let mut cancelled = Vec::with_capacity(self.slots.len());
         for (slot, active) in self.slots.drain() {
             active.cancel.cancel();
@@ -183,10 +287,53 @@ impl GuiTaskManager {
         cancelled
     }
 
+    pub(super) fn try_spawn_commands(
+        &mut self,
+        slot: TaskSlot,
+        cmds: Vec<CoreCommand>,
+        policy: SpawnPolicy,
+        running_daemon_jobs: &[broomie_core::BackgroundJobInfo],
+    ) -> SpawnOutcome {
+        let backend = Arc::clone(&self.backend);
+        self.try_spawn_commands_with_backend(slot, cmds, policy, running_daemon_jobs, backend)
+    }
+
+    fn try_spawn_commands_with_backend(
+        &mut self,
+        slot: TaskSlot,
+        cmds: Vec<CoreCommand>,
+        policy: SpawnPolicy,
+        running_daemon_jobs: &[broomie_core::BackgroundJobInfo],
+        backend: Arc<dyn CoreBackend>,
+    ) -> SpawnOutcome {
+        if policy == SpawnPolicy::IgnoreIfRunning {
+            if self.is_slot_active(slot) {
+                return SpawnOutcome::AlreadyRunning;
+            }
+            for cmd in &cmds {
+                if let Some(key) = broomie_core::scan_dedup_key(cmd) {
+                    if self.active_dedup_keys.contains_key(key) {
+                        return SpawnOutcome::AlreadyRunning;
+                    }
+                    if running_daemon_jobs.iter().any(|j| {
+                        j.state == broomie_core::BackgroundJobState::Running
+                            && j.dedup_key.as_deref() == Some(key)
+                    }) {
+                        return SpawnOutcome::AlreadyRunning;
+                    }
+                }
+            }
+        }
+        self.spawn_commands_with_backend(slot, cmds, backend);
+        SpawnOutcome::Spawned
+    }
+
+    #[cfg(test)]
     pub(super) fn spawn_command(&mut self, slot: TaskSlot, cmd: CoreCommand) {
         self.spawn_commands(slot, vec![cmd]);
     }
 
+    #[cfg(test)]
     pub(super) fn spawn_commands(&mut self, slot: TaskSlot, cmds: Vec<CoreCommand>) {
         let backend = Arc::clone(&self.backend);
         self.spawn_commands_with_backend(slot, cmds, backend);
@@ -236,6 +383,7 @@ impl GuiTaskManager {
                 cancel: cancel.clone(),
             },
         );
+        self.register_slot_dedup_keys(slot, &cmds);
         self.meta.insert(
             slot,
             RunningTaskInfo {
@@ -254,11 +402,23 @@ impl GuiTaskManager {
 
         self.rt.spawn(async move {
             let mut failed_disconnect = false;
+            let mut saw_error = false;
             for (step_idx, cmd) in cmds.into_iter().enumerate() {
                 if cancel.is_cancelled() {
                     break;
                 }
                 let (cmd_module, cmd_feature) = cmd.feature_context();
+                if !matches!(
+                    &cmd,
+                    CoreCommand::SampleResources
+                        | CoreCommand::SampleDeepSensors
+                        | CoreCommand::LoadMediaThumbnail { .. }
+                ) {
+                    broomie_core::record_breadcrumb(
+                        broomie_core::BreadcrumbKind::Cmd,
+                        cmd_feature,
+                    );
+                }
                 if step_idx > 0 {
                     let step_handle = handle.clone();
                     let detail = cmd_feature.to_string();
@@ -468,14 +628,14 @@ impl GuiTaskManager {
                                 }
                                 if let Some(root) = refresh_disk_root {
                                     s.gui.preserve_disk_breadcrumb_on_next_scan = true;
-                                    s.tasks.spawn_command(
+                                    let _ = s.try_spawn_scan_cmd(
                                         TaskSlot::DiskTree,
                                         CoreCommand::ScanDisk {
                                             root,
                                             max_depth: Some(3),
                                         },
+                                        false,
                                     );
-                                    sync_task_state(&mut s.gui, &s.tasks);
                                 }
                             }
                             if has_ev {
@@ -499,6 +659,7 @@ impl GuiTaskManager {
                         break;
                     }
                     Ok(Err(BroomieError::ElevationAuthFailed(msg))) => {
+                        saw_error = true;
                         if !saw_auth_failed.load(Ordering::Acquire) {
                             let handle_ref = handle.clone();
                             handle_ref.update(move |s: &mut RuneAppState, tx: &mut Tx| {
@@ -511,6 +672,7 @@ impl GuiTaskManager {
                         break;
                     }
                     Ok(Err(err)) => {
+                        saw_error = true;
                         let is_disconnect = backend.daemon_control().is_some()
                             && is_daemon_ipc_disconnect_error(&err)
                             && !matches!(
@@ -554,6 +716,7 @@ impl GuiTaskManager {
                         break;
                     }
                     Err(join_err) => {
+                        saw_error = true;
                         let msg = format!("Background task join error: {join_err}");
                         let handle_ref = handle.clone();
                         handle_ref.update(move |s: &mut RuneAppState, tx: &mut Tx| {
@@ -572,7 +735,7 @@ impl GuiTaskManager {
             let diags = drain_live_diagnostics(&last_diag_id);
             let was_cancelled = cancel.is_cancelled();
             handle.update(move |s: &mut RuneAppState, tx: &mut Tx| {
-                s.tasks.finish_slot(slot, gen_id);
+                let finished_info = s.tasks.finish_slot(slot, gen_id);
                 sync_task_state(&mut s.gui, &s.tasks);
                 s.gui.busy = !s.gui.running_tasks.is_empty();
                 s.gui.runtime_info = s.tasks.backend.runtime_info();
@@ -580,6 +743,15 @@ impl GuiTaskManager {
                     s.gui.push_diagnostic(entry, true);
                 }
                 handle_slot_post_completion(s, slot, was_cancelled, failed_disconnect);
+                if let Some(info) = finished_info {
+                    record_completed_job_notice_if_last(
+                        &mut s.gui,
+                        &info,
+                        was_cancelled,
+                        saw_error,
+                        Some(tx),
+                    );
+                }
                 s.sync_tray_menu();
                 schedule_toast_prune(&s.gui, tx);
             });
@@ -631,11 +803,59 @@ impl GuiTaskManager {
             .is_none_or(|active| active.gen_id == gen_id)
     }
 
-    fn finish_slot(&mut self, slot: TaskSlot, gen_id: u64) {
+    fn finish_slot(&mut self, slot: TaskSlot, gen_id: u64) -> Option<RunningTaskInfo> {
         if self.slots.get(&slot).is_some_and(|a| a.gen_id == gen_id) {
             self.slots.remove(&slot);
-            self.meta.remove(&slot);
+            self.clear_slot_dedup_keys(slot);
+            self.meta.remove(&slot)
+        } else {
+            None
         }
+    }
+}
+
+pub(super) fn record_completed_job_notice_if_last(
+    gui: &mut GuiState,
+    info: &RunningTaskInfo,
+    was_cancelled: bool,
+    failed: bool,
+    tx: Option<&mut Tx>,
+) {
+    if info.slot.is_silent_on_bottom_bar() {
+        return;
+    }
+    let has_other_active = gui
+        .running_tasks
+        .iter()
+        .any(|t| !t.slot.is_silent_on_bottom_bar())
+        || gui
+            .background_jobs
+            .iter()
+            .any(|j| j.state == broomie_core::BackgroundJobState::Running)
+        || gui.update_applying;
+    if has_other_active {
+        return;
+    }
+    let now_ms = now_epoch_ms();
+    let elapsed_ms = now_ms.saturating_sub(info.started_at_ms);
+    if elapsed_ms < 400 && !info.slot.is_mutation_priority() && !was_cancelled && !failed {
+        return;
+    }
+    let lang = gui.active_lang();
+    let label = if info.total_steps > 1 || info.label.trim().is_empty() {
+        info.slot.default_label(lang).to_string()
+    } else {
+        info.label.clone()
+    };
+    gui.last_completed_job = Some(CompletedJobNotice {
+        label,
+        duration_secs: elapsed_ms / 1000,
+        cancelled: was_cancelled,
+        failed: failed && !was_cancelled,
+        expires_at_ms: now_ms.saturating_add(COMPLETION_NOTICE_DURATION_MS),
+    });
+    if let Some(tx) = tx {
+        tx.wake_after(Duration::from_millis(COMPLETION_NOTICE_DURATION_MS));
     }
 }
 
@@ -687,13 +907,14 @@ pub(super) fn handle_slot_post_completion(
             .disk_tree_extras
             .as_ref()
             .map_or(0, |e| e.cloud_stats.placeholder_apparent_bytes);
-        s.spawn_command(
+        let _ = s.try_spawn_scan_cmd(
             TaskSlot::DiskReconcile,
             CoreCommand::InspectVolumeSpaceBreakdown {
                 root,
                 scanned_bytes,
                 cloud_apparent_bytes,
             },
+            false,
         );
     }
     if slot == TaskSlot::RecoveryMeta {
@@ -724,13 +945,21 @@ pub(super) fn handle_slot_post_completion(
             s.gui.widgets.inspector_pane.set_open(true);
         } else if target.exists() {
             s.gui.widgets.inspector_pane.set_open(true);
-            s.spawn_command(TaskSlot::Apps, CoreCommand::ScanForcedUninstall { target });
+            let _ = s.try_spawn_scan_cmd(
+                TaskSlot::Apps,
+                CoreCommand::ScanForcedUninstall { target },
+                false,
+            );
         }
     }
     if slot == TaskSlot::RecoveryEmptyTrash && s.gui.recovery_trash_reload_needed {
         s.gui.recovery_trash_reload_needed = false;
-        s.spawn_command(TaskSlot::RecoveryMeta, CoreCommand::ScanTrashAndAuditUndo);
-        s.spawn_commands(
+        let _ = s.try_spawn_scan_cmd(
+            TaskSlot::RecoveryMeta,
+            CoreCommand::ScanTrashAndAuditUndo,
+            false,
+        );
+        let _ = s.try_spawn_scan(
             TaskSlot::DashboardInit,
             vec![
                 CoreCommand::SampleResources,
@@ -739,6 +968,7 @@ pub(super) fn handle_slot_post_completion(
                     policy_override: None,
                 },
             ],
+            false,
         );
     }
     if slot == TaskSlot::Mutation && s.gui.apps_reload_needed {
@@ -765,7 +995,7 @@ fn progress_update_from_event(lang: Language, ev: &CoreEvent) -> Option<(Option<
                 _ => tr_fmt(
                     lang,
                     "tasks.update_stage",
-                    &[("stage", &format!("{:?}", p.stage))],
+                    &[("stage", tr(lang, p.stage.i18n_key()))],
                 ),
             },
         )),
@@ -971,9 +1201,11 @@ pub(crate) fn on_slot_cancelled(gui: &mut GuiState, slot: TaskSlot) {
         TaskSlot::RecoveryEmptyTrash => {
             gui.recovery_trash_reload_needed = false;
         }
-        TaskSlot::CleanerScan => {
+        TaskSlot::SmartCareScan => {
             gui.smart_care_scanning = false;
             gui.smart_care_auto_prompt_after_scan = false;
+        }
+        TaskSlot::CleanerScan => {
             gui.clean_safe_auto_prompt_after_scan = false;
         }
         TaskSlot::Apps => {
@@ -1493,6 +1725,1107 @@ mod tests {
         sync_task_state(&mut gui, &mgr);
         assert!(gui.running_tasks.is_empty());
         assert_eq!(gui.active_jobs_and_tasks_count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn inflight_scan_dedup_no_queue_no_restart_gui() -> Result<(), String> {
+        use std::sync::atomic::AtomicUsize;
+
+        use broomie_core::{BackendRuntimeInfo, DaemonControl};
+        use tokio::sync::Notify;
+
+        struct BlockingScanBackend {
+            inner: MockCoreBackend,
+            release_cleaner: Arc<Notify>,
+            cleaner_spawns: Arc<AtomicUsize>,
+            disk_spawns: Arc<AtomicUsize>,
+            mutation_spawns: Arc<AtomicUsize>,
+            daemon_submits: Arc<AtomicUsize>,
+        }
+
+        struct CountingDaemonControl {
+            daemon_submits: Arc<AtomicUsize>,
+        }
+
+        impl DaemonControl for CountingDaemonControl {
+            fn daemon_status<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<broomie_core::DaemonStatusInfo, BroomieError>,
+                        > + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Err(BroomieError::Other("offline".into())) })
+            }
+
+            fn list_background_jobs<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<Vec<broomie_core::BackgroundJobInfo>, BroomieError>,
+                        > + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+
+            fn submit_background_job<'life0, 'async_trait>(
+                &'life0 self,
+                label: String,
+                cmd: CoreCommand,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<broomie_core::BackgroundJobInfo, BroomieError>,
+                        > + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.daemon_submits.fetch_add(1, Ordering::SeqCst);
+                let dedup_key = broomie_core::scan_dedup_key(&cmd).map(str::to_string);
+                Box::pin(async move {
+                    Ok(broomie_core::BackgroundJobInfo {
+                        job_id: "job-1".to_string(),
+                        label,
+                        state: broomie_core::BackgroundJobState::Running,
+                        started_at: chrono::Utc::now(),
+                        finished_at: None,
+                        event_count: 0,
+                        error: None,
+                        dedup_key,
+                    })
+                })
+            }
+
+            fn attach_background_job<'life0, 'async_trait>(
+                &'life0 self,
+                _job_id: String,
+                _events: mpsc::Sender<CoreEvent>,
+                _cancel: CancellationToken,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<broomie_core::BackgroundJobInfo, BroomieError>,
+                        > + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Err(BroomieError::Other("offline".into())) })
+            }
+
+            fn cancel_background_job<'life0, 'async_trait>(
+                &'life0 self,
+                _job_id: String,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<bool, BroomieError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(false) })
+            }
+
+            fn request_shutdown<'life0, 'async_trait>(
+                &'life0 self,
+                _graceful: bool,
+                _force: bool,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<(bool, String), BroomieError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok((true, String::new())) })
+            }
+        }
+
+        impl CoreBackend for BlockingScanBackend {
+            fn execute<'life0, 'async_trait>(
+                &'life0 self,
+                cmd: CoreCommand,
+                events: mpsc::Sender<CoreEvent>,
+                cancel: CancellationToken,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<(), BroomieError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                match &cmd {
+                    CoreCommand::ScanCleaners {
+                        profile: ScanProfile::Quick,
+                        ..
+                    } => {
+                        self.cleaner_spawns.fetch_add(1, Ordering::SeqCst);
+                        let release = Arc::clone(&self.release_cleaner);
+                        Box::pin(async move {
+                            tokio::select! {
+                                _ = release.notified() => Ok(()),
+                                _ = cancel.cancelled() => Err(BroomieError::Cancelled),
+                            }
+                        })
+                    }
+                    CoreCommand::ScanDisk { .. } => {
+                        self.disk_spawns.fetch_add(1, Ordering::SeqCst);
+                        let release = Arc::clone(&self.release_cleaner);
+                        Box::pin(async move {
+                            tokio::select! {
+                                _ = release.notified() => Ok(()),
+                                _ = cancel.cancelled() => Err(BroomieError::Cancelled),
+                            }
+                        })
+                    }
+                    CoreCommand::SaveConfig(_) => {
+                        self.mutation_spawns.fetch_add(1, Ordering::SeqCst);
+                        self.inner.execute(cmd, events, cancel)
+                    }
+                    _ => self.inner.execute(cmd, events, cancel),
+                }
+            }
+
+            fn profile(&self) -> broomie_core::platform::PlatformProfile {
+                self.inner.profile()
+            }
+
+            fn config(&self) -> broomie_core::BroomieConfig {
+                self.inner.config()
+            }
+
+            fn paths(&self) -> broomie_core::platform::StandardPaths {
+                self.inner.paths()
+            }
+
+            fn is_read_only(&self) -> bool {
+                self.inner.is_read_only()
+            }
+
+            fn runtime_info(&self) -> BackendRuntimeInfo {
+                self.inner.runtime_info()
+            }
+
+            fn daemon_control(&self) -> Option<Arc<dyn DaemonControl>> {
+                Some(Arc::new(CountingDaemonControl {
+                    daemon_submits: Arc::clone(&self.daemon_submits),
+                }))
+            }
+        }
+
+        let release_cleaner = Arc::new(Notify::new());
+        let cleaner_spawns = Arc::new(AtomicUsize::new(0));
+        let disk_spawns = Arc::new(AtomicUsize::new(0));
+        let mutation_spawns = Arc::new(AtomicUsize::new(0));
+        let daemon_submits = Arc::new(AtomicUsize::new(0));
+        let backend: Arc<dyn CoreBackend> = Arc::new(BlockingScanBackend {
+            inner: MockCoreBackend::new(),
+            release_cleaner: Arc::clone(&release_cleaner),
+            cleaner_spawns: Arc::clone(&cleaner_spawns),
+            disk_spawns: Arc::clone(&disk_spawns),
+            mutation_spawns: Arc::clone(&mutation_spawns),
+            daemon_submits: Arc::clone(&daemon_submits),
+        });
+
+        let mut gui = GuiState::from_backend(backend.as_ref());
+        gui.section = GuiSection::Cleaner;
+        gui.mark_section_dirty(GuiSection::Cleaner);
+
+        let spec = AppSpec::new(
+            "test-scan-dedup-gui",
+            (1024.0, 768.0),
+            || unreachable!(),
+            view_app_state,
+        );
+        let app = App::new(spec);
+        let app_handle = app.handle();
+        let rt_handle = tokio::runtime::Handle::current();
+        let app_state = RuneAppState {
+            gui,
+            backend: Arc::clone(&backend),
+            rt_handle: rt_handle.clone(),
+            tasks: GuiTaskManager::new(
+                rt_handle,
+                Arc::clone(&backend),
+                app_handle.clone(),
+                Arc::new(AtomicU64::new(0)),
+            ),
+            home_dir: backend.paths().home,
+            tray: None,
+            tray_rx: None,
+            last_tray_fingerprint: None,
+            window_visible: false,
+            popup_menu: None,
+            field_menu: None,
+            last_live_poll: Instant::now(),
+            last_tray_poll: Instant::now(),
+            last_auto_update_check: Instant::now(),
+            last_auto_fetched_snapshot: None,
+            last_auto_fetched_source: None,
+            force_update_detaching_gen: None,
+            force_update_prep_gen: 0,
+            tray_overlays: Default::default(),
+            app_handle,
+        };
+        let mut rt = app
+            .init(move || app_state)
+            .headless_runtime((1024.0, 768.0), rune::Env::new(true, 1.0));
+
+        // 1. Spawn initial CleanerScan -> gen_id == 1, active count == 1.
+        let mut initial_gen = 0;
+        rt.update(|s, _tx| {
+            let outcome = s.try_spawn_scan_cmd(
+                TaskSlot::CleanerScan,
+                CoreCommand::ScanCleaners {
+                    profile: ScanProfile::Quick,
+                    filter: None,
+                    idle_days_override: None,
+                    include_recent_projects: false,
+                    sweep_days: None,
+                },
+                true,
+            );
+            assert_eq!(outcome, SpawnOutcome::Spawned);
+            assert_eq!(s.gui.active_jobs_and_tasks_count(), 1);
+            let slot = s
+                .tasks
+                .slots
+                .get(&TaskSlot::CleanerScan)
+                .expect("CleanerScan slot active");
+            initial_gen = slot.gen_id;
+            assert!(!slot.cancel.is_cancelled());
+        });
+
+        // 2. Re-trigger CleanerScan via RefreshActiveSection, Navigate, and direct try_spawn_scan ->
+        //    must return AlreadyRunning, keep count == 1, keep gen_id == initial_gen, NOT cancel!
+        rt.update(|s, tx| {
+            let toasts_before = s.gui.toasts.len();
+            let outcome = s.try_spawn_scan_cmd(
+                TaskSlot::CleanerScan,
+                CoreCommand::ScanCleaners {
+                    profile: ScanProfile::Quick,
+                    filter: None,
+                    idle_days_override: None,
+                    include_recent_projects: false,
+                    sweep_days: None,
+                },
+                true,
+            );
+            assert_eq!(outcome, SpawnOutcome::AlreadyRunning);
+            assert!(
+                s.gui.status_message.contains("already running")
+                    || s.gui.status_message.contains("đang chạy"),
+                "unexpected status_message: {}",
+                s.gui.status_message
+            );
+            assert_eq!(s.gui.toasts.len(), toasts_before, "no toast spam on dup");
+
+            crate::app::dispatch::dispatch_live(
+                s,
+                tx,
+                crate::state::GuiAction::RefreshActiveSection,
+            );
+            s.gui.mark_section_dirty(GuiSection::Cleaner);
+            crate::app::dispatch::dispatch_live(
+                s,
+                tx,
+                crate::state::GuiAction::Navigate(GuiSection::Cleaner),
+            );
+
+            assert_eq!(s.gui.active_jobs_and_tasks_count(), 1);
+            let slot = s
+                .tasks
+                .slots
+                .get(&TaskSlot::CleanerScan)
+                .expect("CleanerScan still active");
+            assert_eq!(slot.gen_id, initial_gen);
+            assert!(!slot.cancel.is_cancelled());
+        });
+
+        // 3. Unrelated DiskTree scan CAN spawn concurrently (count == 2), while
+        //    SubmitDiskBackgroundJob is blocked because scan.disk_tree is active locally!
+        rt.update(|s, tx| {
+            let disk_outcome = s.try_spawn_scan_cmd(
+                TaskSlot::DiskTree,
+                CoreCommand::ScanDisk {
+                    root: PathBuf::from("/tmp"),
+                    max_depth: Some(2),
+                },
+                true,
+            );
+            assert_eq!(disk_outcome, SpawnOutcome::Spawned);
+            assert_eq!(s.gui.active_jobs_and_tasks_count(), 2);
+
+            crate::app::dispatch::dispatch_live(
+                s,
+                tx,
+                crate::state::GuiAction::SubmitDiskBackgroundJob,
+            );
+
+            // Non-scan Mutation (SaveConfig) is NEVER blocked by running scans!
+            s.spawn_command(
+                TaskSlot::Mutation,
+                CoreCommand::SaveConfig(s.gui.config.clone()),
+            );
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        rt.frame(0.0);
+        assert_eq!(cleaner_spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(disk_spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(mutation_spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            daemon_submits.load(Ordering::SeqCst),
+            0,
+            "SubmitDiskBackgroundJob must not submit duplicate while scan.disk_tree runs locally"
+        );
+
+        // 4. Also verify SubmitDiskBackgroundJob is blocked when daemon background_jobs has Running scan.disk_tree.
+        rt.update(|s, tx| {
+            s.cancel_slot(TaskSlot::DiskTree);
+            s.gui.background_jobs.push(broomie_core::BackgroundJobInfo {
+                job_id: "job-daemon-disk".to_string(),
+                label: "Daemon disk scan".to_string(),
+                state: broomie_core::BackgroundJobState::Running,
+                started_at: chrono::Utc::now(),
+                finished_at: None,
+                event_count: 1,
+                error: None,
+                dedup_key: Some("scan.disk_tree".to_string()),
+            });
+            crate::app::dispatch::dispatch_live(
+                s,
+                tx,
+                crate::state::GuiAction::SubmitDiskBackgroundJob,
+            );
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(daemon_submits.load(Ordering::SeqCst), 0);
+
+        // 5. Explicitly cancel CleanerScan -> no queued second run fires, and a new manual
+        //    trigger now spawns cleanly with a fresh gen_id!
+        rt.update(|s, _| {
+            assert!(s.tasks.cancel_slot(TaskSlot::CleanerScan));
+            sync_task_state(&mut s.gui, &s.tasks);
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        rt.frame(0.0);
+        assert_eq!(
+            cleaner_spawns.load(Ordering::SeqCst),
+            1,
+            "no queued CleanerScan may auto-start after cancel"
+        );
+
+        rt.update(|s, _| {
+            let outcome = s.try_spawn_scan_cmd(
+                TaskSlot::CleanerScan,
+                CoreCommand::ScanCleaners {
+                    profile: ScanProfile::Quick,
+                    filter: None,
+                    idle_days_override: None,
+                    include_recent_projects: false,
+                    sweep_days: None,
+                },
+                true,
+            );
+            assert_eq!(outcome, SpawnOutcome::Spawned);
+            let slot = s
+                .tasks
+                .slots
+                .get(&TaskSlot::CleanerScan)
+                .expect("fresh CleanerScan");
+            assert!(slot.gen_id > initial_gen);
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(cleaner_spawns.load(Ordering::SeqCst), 2);
+        release_cleaner.notify_waiters();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn media_thumbnails_excluded_from_visible_running_tasks_and_counts() -> Result<(), String>
+    {
+        let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+        let mut gui = GuiState::new(backend.profile(), backend.config());
+        let spec = AppSpec::new(
+            "test-media-thumbs-silent",
+            (800.0, 600.0),
+            || unreachable!(),
+            view_app_state,
+        );
+        let app = App::new(spec);
+        let mut mgr = GuiTaskManager::new(
+            tokio::runtime::Handle::current(),
+            Arc::clone(&backend),
+            app.handle(),
+            Arc::new(AtomicU64::new(0)),
+        );
+
+        mgr.spawn_command(
+            TaskSlot::MediaThumbnails,
+            CoreCommand::LoadMediaThumbnail {
+                path: PathBuf::from("/tmp/sample.png"),
+                max_dim: 160,
+            },
+        );
+        assert!(mgr.is_slot_active(TaskSlot::MediaThumbnails));
+        sync_task_state(&mut gui, &mgr);
+        assert!(
+            gui.running_tasks.is_empty(),
+            "MediaThumbnails must be omitted from running_tasks_snapshot"
+        );
+        assert!(gui.visible_running_tasks().is_empty());
+        assert_eq!(gui.active_jobs_and_tasks_count(), 0);
+        assert!(!gui.has_visible_bottom_progress());
+
+        // Even if a RunningTaskInfo with MediaThumbnails is present in GuiState directly,
+        // visible_running_tasks() and active_jobs_and_tasks_count() must still exclude it.
+        gui.running_tasks.push(RunningTaskInfo {
+            slot: TaskSlot::MediaThumbnails,
+            label: "Loading thumbnails".to_string(),
+            detail: String::new(),
+            total_steps: 1,
+            completed_steps: 0,
+            started_at_ms: now_epoch_ms(),
+            progress_fraction: None,
+        });
+        assert!(gui.visible_running_tasks().is_empty());
+        assert_eq!(gui.active_jobs_and_tasks_count(), 0);
+        assert!(!gui.has_visible_bottom_progress());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scan_lost_partition_while_recovery_scan_running_preserves_candidates_and_returns_already_running()
+    -> Result<(), String> {
+        use std::sync::atomic::AtomicUsize;
+
+        use broomie_core::recovery::{
+            Extent, MediaCategory, Recoverability, RecoveryScanConfig, RecoverySourceKind,
+            RecoveryTier, RecoveryTimestamps, ScanCategories, ScanMode, ValidationLevel,
+        };
+        use broomie_core::{BackendRuntimeInfo, RecoverySessionSummary};
+        use tokio::sync::Notify;
+
+        struct BlockingRecoveryBackend {
+            inner: MockCoreBackend,
+            release: Arc<Notify>,
+            recovery_spawns: Arc<AtomicUsize>,
+            privacy_spawns: Arc<AtomicUsize>,
+            recovery_meta_spawns: Arc<AtomicUsize>,
+        }
+
+        impl CoreBackend for BlockingRecoveryBackend {
+            fn execute<'life0, 'async_trait>(
+                &'life0 self,
+                cmd: CoreCommand,
+                events: mpsc::Sender<CoreEvent>,
+                cancel: CancellationToken,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<(), BroomieError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                match &cmd {
+                    CoreCommand::StartRecoveryScan { .. }
+                    | CoreCommand::ScanLostPartition { .. } => {
+                        self.recovery_spawns.fetch_add(1, Ordering::SeqCst);
+                        let release = Arc::clone(&self.release);
+                        Box::pin(async move {
+                            tokio::select! {
+                                _ = release.notified() => Ok(()),
+                                _ = cancel.cancelled() => Err(BroomieError::Cancelled),
+                            }
+                        })
+                    }
+                    CoreCommand::AuditSecretHygiene { .. }
+                    | CoreCommand::AuditPrivacyPermissions => {
+                        self.privacy_spawns.fetch_add(1, Ordering::SeqCst);
+                        let release = Arc::clone(&self.release);
+                        Box::pin(async move {
+                            tokio::select! {
+                                _ = release.notified() => Ok(()),
+                                _ = cancel.cancelled() => Err(BroomieError::Cancelled),
+                            }
+                        })
+                    }
+                    CoreCommand::ListRecoveryDrives
+                    | CoreCommand::ScanTrashAndAuditUndo
+                    | CoreCommand::SearchLostPartitions { .. } => {
+                        self.recovery_meta_spawns.fetch_add(1, Ordering::SeqCst);
+                        let release = Arc::clone(&self.release);
+                        Box::pin(async move {
+                            tokio::select! {
+                                _ = release.notified() => Ok(()),
+                                _ = cancel.cancelled() => Err(BroomieError::Cancelled),
+                            }
+                        })
+                    }
+                    _ => self.inner.execute(cmd, events, cancel),
+                }
+            }
+
+            fn profile(&self) -> broomie_core::platform::PlatformProfile {
+                self.inner.profile()
+            }
+
+            fn config(&self) -> broomie_core::BroomieConfig {
+                self.inner.config()
+            }
+
+            fn paths(&self) -> broomie_core::platform::StandardPaths {
+                self.inner.paths()
+            }
+
+            fn is_read_only(&self) -> bool {
+                self.inner.is_read_only()
+            }
+
+            fn runtime_info(&self) -> BackendRuntimeInfo {
+                self.inner.runtime_info()
+            }
+        }
+
+        let release = Arc::new(Notify::new());
+        let recovery_spawns = Arc::new(AtomicUsize::new(0));
+        let privacy_spawns = Arc::new(AtomicUsize::new(0));
+        let recovery_meta_spawns = Arc::new(AtomicUsize::new(0));
+        let backend: Arc<dyn CoreBackend> = Arc::new(BlockingRecoveryBackend {
+            inner: MockCoreBackend::new(),
+            release: Arc::clone(&release),
+            recovery_spawns: Arc::clone(&recovery_spawns),
+            privacy_spawns: Arc::clone(&privacy_spawns),
+            recovery_meta_spawns: Arc::clone(&recovery_meta_spawns),
+        });
+
+        let mut gui = GuiState::from_backend(backend.as_ref());
+        gui.section = GuiSection::Recovery;
+        gui.recovery.selected_source_path = Some(PathBuf::from("/dev/disk99"));
+        gui.recovery.sessions.push(RecoverySessionSummary {
+            id: "sess-1".to_string(),
+            source_path: "/dev/disk88".to_string(),
+            source_kind: "volume".to_string(),
+            filesystem: "ext4".to_string(),
+            scan_mode: "deep".to_string(),
+            tier_mask: 1,
+            total_bytes: 4096,
+            scanned_bytes: 1024,
+            status: "paused".to_string(),
+            bad_ranges: Vec::new(),
+            candidate_count: 1,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+        });
+
+        let spec = AppSpec::new(
+            "test-recovery-scan-dedup",
+            (1024.0, 768.0),
+            || unreachable!(),
+            view_app_state,
+        );
+        let app = App::new(spec);
+        let app_handle = app.handle();
+        let rt_handle = tokio::runtime::Handle::current();
+        let app_state = RuneAppState {
+            gui,
+            backend: Arc::clone(&backend),
+            rt_handle: rt_handle.clone(),
+            tasks: GuiTaskManager::new(
+                rt_handle,
+                Arc::clone(&backend),
+                app_handle.clone(),
+                Arc::new(AtomicU64::new(0)),
+            ),
+            home_dir: backend.paths().home,
+            tray: None,
+            tray_rx: None,
+            last_tray_fingerprint: None,
+            window_visible: false,
+            popup_menu: None,
+            field_menu: None,
+            last_live_poll: Instant::now(),
+            last_tray_poll: Instant::now(),
+            last_auto_update_check: Instant::now(),
+            last_auto_fetched_snapshot: None,
+            last_auto_fetched_source: None,
+            force_update_detaching_gen: None,
+            force_update_prep_gen: 0,
+            tray_overlays: Default::default(),
+            app_handle,
+        };
+        let mut rt = app
+            .init(move || app_state)
+            .headless_runtime((1024.0, 768.0), rune::Env::new(true, 1.0));
+
+        let mut initial_gen = 0;
+        rt.update(|s, tx| {
+            crate::app::dispatch::dispatch_live(s, tx, crate::state::GuiAction::StartRecoveryScan);
+            let slot = s
+                .tasks
+                .slots
+                .get(&TaskSlot::RecoveryScan)
+                .expect("RecoveryScan slot active");
+            initial_gen = slot.gen_id;
+            assert!(s.tasks.has_active_dedup_key("scan.recovery_deep"));
+
+            // Populate an existing discovered candidate as if streaming progress arrived.
+            s.gui.apply_recovery_candidate_batch(vec![(
+                "sess-active".to_string(),
+                RecoveryCandidate {
+                    id: 42,
+                    tier: RecoveryTier::RawCarving,
+                    category: MediaCategory::Image,
+                    kind: "png".to_string(),
+                    extension: "png".to_string(),
+                    original_name: Some("keep_me.png".to_string()),
+                    virtual_path: Some("/keep_me.png".to_string()),
+                    offset: 1024,
+                    extents: vec![Extent {
+                        offset: 1024,
+                        length: 512,
+                    }],
+                    size_bytes: 512,
+                    validation: ValidationLevel::Validated,
+                    recoverability: Recoverability::High,
+                    timestamps: RecoveryTimestamps::default(),
+                    resident_data: None,
+                },
+            )]);
+
+            // Re-triggering ScanLostPartition must return AlreadyRunning and preserve candidates.
+            let direct = s.try_spawn_scan_cmd(
+                TaskSlot::RecoveryScan,
+                CoreCommand::ScanLostPartition {
+                    source_path: PathBuf::from("/dev/disk99"),
+                    partition_offset: 0,
+                    partition_length: 4096,
+                    config: Box::new(RecoveryScanConfig {
+                        source_path: PathBuf::from("/dev/disk99"),
+                        source_kind: RecoverySourceKind::Volume,
+                        mode: ScanMode::FullRaw,
+                        categories: ScanCategories::all(),
+                        max_candidates: Some(5000),
+                        max_file_size: None,
+                        include_resident_data: true,
+                    }),
+                    unlocked_session_id: None,
+                },
+                true,
+            );
+            assert_eq!(direct, SpawnOutcome::AlreadyRunning);
+
+            crate::app::dispatch::dispatch_live(
+                s,
+                tx,
+                crate::state::GuiAction::ScanLostPartition {
+                    start_offset: 0,
+                    size_bytes: 4096,
+                },
+            );
+            crate::app::dispatch::dispatch_live(
+                s,
+                tx,
+                crate::state::GuiAction::ResumeRecoverySession("sess-1".to_string()),
+            );
+
+            assert_eq!(s.gui.recovery.candidates.len(), 1);
+            assert_eq!(s.gui.recovery.candidates[0].id, 42);
+            assert_eq!(
+                s.gui.recovery.selected_source_path.as_deref(),
+                Some(Path::new("/dev/disk99"))
+            );
+            assert!(
+                s.gui.status_message.contains("already running")
+                    || s.gui.status_message.contains("đang chạy"),
+                "unexpected status_message: {}",
+                s.gui.status_message
+            );
+            let slot = s
+                .tasks
+                .slots
+                .get(&TaskSlot::RecoveryScan)
+                .expect("RecoveryScan still active");
+            assert_eq!(slot.gen_id, initial_gen);
+            assert!(!slot.cancel.is_cancelled());
+
+            // Also verify direct tasks.spawn_command bypasses (AuditPrivacyPermissions,
+            // RefreshRecoveryTrash, ToastStackUndo, SearchLostPartitions) are now deduped
+            // and keep running_tasks synced.
+            assert_eq!(
+                s.try_spawn_scan_cmd(
+                    TaskSlot::Privacy,
+                    CoreCommand::AuditSecretHygiene { max_files: 64 },
+                    false,
+                ),
+                SpawnOutcome::Spawned
+            );
+            let priv_gen = s.tasks.slots[&TaskSlot::Privacy].gen_id;
+            crate::app::dispatch::dispatch_live(
+                s,
+                tx,
+                crate::state::GuiAction::AuditPrivacyPermissions,
+            );
+            assert_eq!(s.tasks.slots[&TaskSlot::Privacy].gen_id, priv_gen);
+            assert!(!s.tasks.slots[&TaskSlot::Privacy].cancel.is_cancelled());
+
+            assert_eq!(
+                s.try_spawn_scan_cmd(
+                    TaskSlot::RecoveryMeta,
+                    CoreCommand::ListRecoveryDrives,
+                    false,
+                ),
+                SpawnOutcome::Spawned
+            );
+            let meta_gen = s.tasks.slots[&TaskSlot::RecoveryMeta].gen_id;
+            crate::app::dispatch::dispatch_live(
+                s,
+                tx,
+                crate::state::GuiAction::RefreshRecoveryTrash,
+            );
+            crate::app::dispatch::dispatch_live(
+                s,
+                tx,
+                crate::state::GuiAction::ToastStackUndo {
+                    toast_id: 1,
+                    session_id: "missing-session".to_string(),
+                },
+            );
+            crate::app::dispatch::dispatch_live(
+                s,
+                tx,
+                crate::state::GuiAction::SearchLostPartitions,
+            );
+            assert_eq!(s.tasks.slots[&TaskSlot::RecoveryMeta].gen_id, meta_gen);
+            assert!(!s.tasks.slots[&TaskSlot::RecoveryMeta].cancel.is_cancelled());
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(recovery_spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(privacy_spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(recovery_meta_spawns.load(Ordering::SeqCst), 1);
+        release.notify_waiters();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn submit_daemon_job_helper_skips_duplicate_toast_when_daemon_deduplicates_lagging_cache()
+    -> Result<(), String> {
+        use broomie_core::{BackendRuntimeInfo, DaemonControl};
+
+        struct LaggingDedupDaemonControl;
+
+        impl DaemonControl for LaggingDedupDaemonControl {
+            fn daemon_status<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<broomie_core::DaemonStatusInfo, BroomieError>,
+                        > + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Err(BroomieError::Other("unused".into())) })
+            }
+
+            fn list_background_jobs<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<Vec<broomie_core::BackgroundJobInfo>, BroomieError>,
+                        > + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async {
+                    Ok(vec![broomie_core::BackgroundJobInfo {
+                        job_id: "job-77".to_string(),
+                        label: "Disk scan: /tmp".to_string(),
+                        state: broomie_core::BackgroundJobState::Running,
+                        started_at: chrono::Utc::now() - chrono::TimeDelta::seconds(3),
+                        finished_at: None,
+                        event_count: 5,
+                        error: None,
+                        dedup_key: Some("scan.disk_tree".to_string()),
+                    }])
+                })
+            }
+
+            fn submit_background_job<'life0, 'async_trait>(
+                &'life0 self,
+                _label: String,
+                _cmd: CoreCommand,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<broomie_core::BackgroundJobInfo, BroomieError>,
+                        > + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                // Simulates daemon returning an already-running deduplicated job that GUI's 2s
+                // poll cache didn't know about yet (or lacked dedup_key for).
+                Box::pin(async {
+                    Ok(broomie_core::BackgroundJobInfo {
+                        job_id: "job-77".to_string(),
+                        label: "Disk scan: /tmp".to_string(),
+                        state: broomie_core::BackgroundJobState::Running,
+                        started_at: chrono::Utc::now() - chrono::TimeDelta::seconds(3),
+                        finished_at: None,
+                        event_count: 5,
+                        error: None,
+                        dedup_key: Some("scan.disk_tree".to_string()),
+                    })
+                })
+            }
+
+            fn attach_background_job<'life0, 'async_trait>(
+                &'life0 self,
+                _job_id: String,
+                _events: mpsc::Sender<CoreEvent>,
+                _cancel: CancellationToken,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<broomie_core::BackgroundJobInfo, BroomieError>,
+                        > + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Err(BroomieError::Other("unused".into())) })
+            }
+
+            fn cancel_background_job<'life0, 'async_trait>(
+                &'life0 self,
+                _job_id: String,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<bool, BroomieError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(false) })
+            }
+
+            fn request_shutdown<'life0, 'async_trait>(
+                &'life0 self,
+                _graceful: bool,
+                _force: bool,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<(bool, String), BroomieError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok((true, String::new())) })
+            }
+        }
+
+        struct DaemonMockBackend {
+            inner: MockCoreBackend,
+        }
+
+        impl CoreBackend for DaemonMockBackend {
+            fn execute<'life0, 'async_trait>(
+                &'life0 self,
+                cmd: CoreCommand,
+                events: mpsc::Sender<CoreEvent>,
+                cancel: CancellationToken,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<(), BroomieError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.inner.execute(cmd, events, cancel)
+            }
+
+            fn profile(&self) -> broomie_core::platform::PlatformProfile {
+                self.inner.profile()
+            }
+
+            fn config(&self) -> broomie_core::BroomieConfig {
+                self.inner.config()
+            }
+
+            fn paths(&self) -> broomie_core::platform::StandardPaths {
+                self.inner.paths()
+            }
+
+            fn is_read_only(&self) -> bool {
+                self.inner.is_read_only()
+            }
+
+            fn runtime_info(&self) -> BackendRuntimeInfo {
+                self.inner.runtime_info()
+            }
+
+            fn daemon_control(&self) -> Option<Arc<dyn DaemonControl>> {
+                Some(Arc::new(LaggingDedupDaemonControl))
+            }
+        }
+
+        let backend: Arc<dyn CoreBackend> = Arc::new(DaemonMockBackend {
+            inner: MockCoreBackend::new(),
+        });
+        let mut gui = GuiState::from_backend(backend.as_ref());
+        // Pre-seed stale cache entry without dedup_key so pre-check doesn't short-circuit,
+        // verifying the post-submit job_id check too.
+        gui.background_jobs.push(broomie_core::BackgroundJobInfo {
+            job_id: "job-77".to_string(),
+            label: "Disk scan: /tmp".to_string(),
+            state: broomie_core::BackgroundJobState::Running,
+            started_at: chrono::Utc::now() - chrono::TimeDelta::seconds(3),
+            finished_at: None,
+            event_count: 2,
+            error: None,
+            dedup_key: None,
+        });
+
+        let spec = AppSpec::new(
+            "test-bg-job-dedup-toast",
+            (1024.0, 768.0),
+            || unreachable!(),
+            view_app_state,
+        );
+        let app = App::new(spec);
+        let app_handle = app.handle();
+        let rt_handle = tokio::runtime::Handle::current();
+        let app_state = RuneAppState {
+            gui,
+            backend: Arc::clone(&backend),
+            rt_handle: rt_handle.clone(),
+            tasks: GuiTaskManager::new(
+                rt_handle,
+                Arc::clone(&backend),
+                app_handle.clone(),
+                Arc::new(AtomicU64::new(0)),
+            ),
+            home_dir: backend.paths().home,
+            tray: None,
+            tray_rx: None,
+            last_tray_fingerprint: None,
+            window_visible: false,
+            popup_menu: None,
+            field_menu: None,
+            last_live_poll: Instant::now(),
+            last_tray_poll: Instant::now(),
+            last_auto_update_check: Instant::now(),
+            last_auto_fetched_snapshot: None,
+            last_auto_fetched_source: None,
+            force_update_detaching_gen: None,
+            force_update_prep_gen: 0,
+            tray_overlays: Default::default(),
+            app_handle,
+        };
+        let mut rt = app
+            .init(move || app_state)
+            .headless_runtime((1024.0, 768.0), rune::Env::new(true, 1.0));
+
+        rt.update(|s, tx| {
+            crate::app::dispatch::dispatch_live(
+                s,
+                tx,
+                crate::state::GuiAction::SubmitDiskBackgroundJob,
+            );
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                rt.frame(0.0);
+                if rt.state.gui.background_jobs.iter().any(|j| {
+                    j.job_id == "job-77" && j.dedup_key.as_deref() == Some("scan.disk_tree")
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("background_jobs synced");
+
+        assert!(
+            rt.state.gui.toasts.is_empty(),
+            "duplicate toast.jobs.submitted must not be pushed: {:?}",
+            rt.state.gui.toasts
+        );
+        assert!(
+            rt.state.gui.status_message.contains("already running")
+                || rt.state.gui.status_message.contains("đang chạy"),
+            "expected calm tasks.already_running status_message, got: {}",
+            rt.state.gui.status_message
+        );
         Ok(())
     }
 }

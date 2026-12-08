@@ -9,7 +9,10 @@ use std::time::Duration;
 use broomie_core::platform::{
     OsKind, PlatformProfile, PrivilegeLevel, StandardPaths, run_command_bounded_os,
 };
-use broomie_core::{Language, TouchIdStatus, inspect_touchid_status};
+use broomie_core::{
+    Language, MacosSignatureInfo, StabilizeSigningReport, TouchIdStatus, inspect_bundle_signature,
+    inspect_current_app_signature, inspect_touchid_status, stabilize_installed_target,
+};
 
 use crate::i18n::tr_pick;
 
@@ -185,6 +188,7 @@ pub struct SystemPermissionsSnapshot {
     pub is_macos: bool,
     pub entries: Vec<PermissionEntry>,
     pub last_action_note: Option<String>,
+    pub macos_signature: Option<MacosSignatureInfo>,
 }
 
 impl SystemPermissionsSnapshot {
@@ -377,6 +381,7 @@ impl SystemPermissionsSnapshot {
             is_macos,
             entries,
             last_action_note: None,
+            macos_signature: None,
         }
     }
 
@@ -441,6 +446,9 @@ pub fn probe_system_permissions(
     let touchid = touchid_override.or(tid_owned.as_ref());
     let mut snap = SystemPermissionsSnapshot::baseline_for_profile(profile, touchid, lang);
     if snap.is_macos {
+        snap.macos_signature = resolve_default_macos_signing_target()
+            .and_then(|p| inspect_bundle_signature(&p).ok())
+            .or_else(inspect_current_app_signature);
         for entry in &mut snap.entries {
             match entry.id {
                 PermissionId::FullDiskAccess => {
@@ -623,4 +631,28 @@ pub fn grant_single_permission(
     };
     snap.last_action_note = Some(note);
     snap
+}
+
+/// Resolves the active macOS `.app` bundle or executable target for signing inspection/stabilization.
+#[must_use]
+pub fn resolve_default_macos_signing_target() -> Option<std::path::PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(bundle) = broomie_core::update_install::enclosing_app_bundle(&exe) {
+            return Some(bundle);
+        }
+        let default_app = std::path::PathBuf::from("/Applications/Broomie.app");
+        if default_app.is_dir() {
+            return Some(default_app);
+        }
+        return Some(exe);
+    }
+    let default_app = std::path::PathBuf::from("/Applications/Broomie.app");
+    default_app.is_dir().then_some(default_app)
+}
+
+/// Stabilizes the installed macOS bundle/binary using the persistent local signing identity.
+pub fn stabilize_macos_signing_for_tui() -> Result<StabilizeSigningReport, String> {
+    let target = resolve_default_macos_signing_target()
+        .ok_or_else(|| "Could not determine Broomie.app or executable path".to_string())?;
+    stabilize_installed_target(&target, false, false).map_err(|e| e.to_string())
 }

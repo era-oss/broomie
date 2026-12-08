@@ -40,6 +40,9 @@ fn build_5k_large_files() -> Vec<LargeFileEntry> {
         .map(|i| LargeFileEntry {
             path: PathBuf::from(format!("/tmp/large/file_{i:04}.bin")),
             size_bytes: ((5_000 - i) as u64 + 60) * 1024 * 1024,
+            allocated_bytes: ((5_000 - i) as u64 + 60) * 1024 * 1024,
+            is_cloud_placeholder: false,
+            cloud_provider: None,
             age_days: (i as u64 % 400) + 1,
             modified_at: Utc::now(),
         })

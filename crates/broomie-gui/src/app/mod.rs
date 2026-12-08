@@ -179,8 +179,53 @@ fn render_shell<S: GuiHost>(
         main_pane = main_pane.child(hub_bar);
     }
 
-    if let Some(upd) = &gui.update_check
+    if let Some(applied) = &gui.last_update_apply {
+        let ready_text = tr_fmt(
+            active_lang,
+            "update.ready_banner",
+            &[("version", &applied.new_version)],
+        );
+        let restart_label = if applied.pending_installer.is_some() {
+            tr(active_lang, "update.install_restart_btn")
+        } else {
+            tr(active_lang, "update.restart_now_btn")
+        };
+        let ready_banner = row()
+            .key("update-ready-banner")
+            .role("status")
+            .label(ready_text.clone())
+            .w_full()
+            .px(20.0)
+            .py(8.0)
+            .gap(10.0)
+            .center_y()
+            .fill(k.c.success.bg)
+            .border(1.0, k.c.success.border)
+            .child(
+                text(ready_text)
+                    .font(k.ty.small_medium)
+                    .color(k.c.success.fg)
+                    .truncate()
+                    .grow(1.0)
+                    .a11y_hidden(),
+            )
+            .child(
+                Button::new(restart_label)
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .disabled(
+                        applied.relaunch_path.is_none() && applied.pending_installer.is_none(),
+                    )
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::RestartAfterUpdate);
+                    })
+                    .build(k)
+                    .key("update-ready-restart-btn"),
+            );
+        main_pane = main_pane.child(ready_banner);
+    } else if let Some(upd) = &gui.update_check
         && upd.update_available
+        && !gui.update_applying
         && !gui.update_banner_dismissed
         && !(gui.section == GuiSection::Settings
             && gui.settings_tab == crate::state::SettingsTab::UpdatesAbout)
@@ -288,18 +333,41 @@ fn render_shell<S: GuiHost>(
         ));
     }
 
-    // Pinned Sticky Collector Basket Dock outside main-scroll, strictly gated to
-    // Disk::{SpaceLens, LargeOld} so "disk-collector-basket-card" never duplicates in Basket.
-    if gui.section == GuiSection::Disk
-        && (gui.disk_subview == DiskSubView::SpaceLens
-            || (gui.disk_subview == DiskSubView::LargeOld && !gui.collector_basket.is_empty()))
-    {
-        main_pane = main_pane.child(render_pinned_disk_dock(
-            gui,
-            theme,
-            cx.is_reduced_motion(),
-            dispatch,
-        ));
+    // Pinned Sticky Docks outside main-scroll:
+    // - Disk::SpaceLens -> Collector Basket dock (so "disk-collector-basket-card" never duplicates in Basket or LargeOld)
+    // - Disk::LargeOld  -> Single-model Large & Old Files action dock
+    if gui.section == GuiSection::Disk {
+        match gui.disk_subview {
+            DiskSubView::SpaceLens => {
+                main_pane = main_pane.child(render_pinned_disk_dock(
+                    gui,
+                    theme,
+                    cx.is_reduced_motion(),
+                    dispatch,
+                ));
+            }
+            DiskSubView::LargeOld => {
+                main_pane = main_pane.child(el().w_full().min_w(0.0).px(20.0).pb(12.0).child(
+                    views::disk::render_sticky_large_old_dock(
+                        gui,
+                        theme,
+                        cx.is_reduced_motion(),
+                        dispatch,
+                    ),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(progress_bar) = crate::components::progress_bar::render_bottom_progress_bar(
+        gui,
+        theme,
+        active_lang,
+        cx.is_reduced_motion(),
+        dispatch,
+    ) {
+        main_pane = main_pane.child(progress_bar);
     }
 
     let has_unread = gui.unread_error_count > 0
@@ -781,6 +849,7 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
             field_menu: None,
             last_live_poll: Instant::now(),
             last_tray_poll: Instant::now(),
+            last_auto_update_check: Instant::now(),
             last_auto_fetched_snapshot: None,
             last_auto_fetched_source: None,
             force_update_detaching_gen: None,
@@ -797,21 +866,29 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
                     .ensure_prewarmed(&state.app_handle, &state.gui);
                 let (slot, cmds) =
                     build_section_commands(&state.gui, &state.home_dir, GuiSection::Dashboard);
-                state.gui.busy = true;
-                state.spawn_commands(slot, cmds);
+                let _ = state.try_spawn_scan(slot, cmds, false);
                 if state.gui.config.auto_check_updates {
-                    state.gui.update_silent_auto_check = true;
-                    state.gui.update_checking = true;
-                    state.spawn_command(
-                        TaskSlot::Update,
-                        CoreCommand::CheckUpdate {
-                            repo: DEFAULT_UPDATE_REPO.to_string(),
-                            target_package: UpdatePackage::Gui,
-                            force: false,
-                            current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                        },
-                    );
+                    let cmd = CoreCommand::CheckUpdate {
+                        repo: DEFAULT_UPDATE_REPO.to_string(),
+                        target_package: UpdatePackage::Gui,
+                        force: false,
+                        current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                    };
+                    if state.try_spawn_scan_cmd(TaskSlot::Update, cmd, false)
+                        == tasks::SpawnOutcome::Spawned
+                    {
+                        state.gui.update_silent_auto_check = true;
+                        state.gui.update_checking = true;
+                    }
                 }
+                let cleanup_paths = state.backend.paths();
+                state.rt_handle.spawn_blocking(move || {
+                    let exe = std::env::current_exe().ok();
+                    let _ = broomie_core::cleanup_stale_update_artifacts(
+                        &cleanup_paths,
+                        exe.as_deref(),
+                    );
+                });
                 state.sync_task_state();
                 state.refresh_daemon_jobs_async();
                 tx.instant();

@@ -378,6 +378,12 @@ fn windows_sddl_and_os_service_templates_are_hardened() {
     assert!(
         mac_plan
             .launchd_plist
+            .contains("<key>AssociatedBundleIdentifiers</key>")
+    );
+    assert!(mac_plan.launchd_plist.contains("dev.broomie.app"));
+    assert!(
+        mac_plan
+            .launchd_plist
             .contains("/var/run/broomie-helper/helper.sock")
     );
     assert!(

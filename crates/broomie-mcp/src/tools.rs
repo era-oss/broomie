@@ -1599,6 +1599,7 @@ async fn handle_find_large_files(
                 min_size_bytes,
                 min_age_days,
                 top,
+                include_cloud_placeholders: false,
             },
         },
         cancel,

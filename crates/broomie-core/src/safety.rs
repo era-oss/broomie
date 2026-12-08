@@ -111,6 +111,12 @@ pub struct BasketItemRiskReport {
     pub nested_env_count: usize,
     /// `true` when directory inspection hit the entry cap before exhausting the subtree.
     pub scan_truncated: bool,
+    /// `true` when this staged item is a cloud-only dataless placeholder (`0 B` local).
+    #[serde(default)]
+    pub is_cloud_placeholder: bool,
+    /// Detected cloud provider display name (e.g. `"OneDrive"`, `"iCloud Drive"`), if applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_provider: Option<String>,
 }
 
 impl BasketItemRiskReport {
@@ -191,6 +197,8 @@ pub struct SafetyGuard {
     canon_home_norm_lower: Option<String>,
     privilege: PrivilegeLevel,
     paths: StandardPaths,
+    #[cfg(test)]
+    test_cloud_placeholders: HashSet<PathBuf>,
 }
 
 impl SafetyGuard {
@@ -304,7 +312,55 @@ impl SafetyGuard {
             canon_home_norm_lower,
             privilege,
             paths: paths.clone(),
+            #[cfg(test)]
+            test_cloud_placeholders: HashSet::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_cloud_placeholders(
+        mut self,
+        paths: impl IntoIterator<Item = PathBuf>,
+    ) -> Self {
+        for p in paths {
+            self.test_cloud_placeholders
+                .insert(canonicalize_or_lexical(&p));
+            self.test_cloud_placeholders.insert(p);
+        }
+        self
+    }
+
+    fn is_cloud_placeholder_path(&self, path: &Path) -> bool {
+        #[cfg(test)]
+        if self.test_cloud_placeholders.contains(path) {
+            return true;
+        }
+        broomie_platform::is_cloud_placeholder(path)
+    }
+
+    fn is_cloud_placeholder_metadata_path(
+        &self,
+        path: &Path,
+        metadata: &std::fs::Metadata,
+    ) -> bool {
+        #[cfg(test)]
+        if self.test_cloud_placeholders.contains(path) {
+            return true;
+        }
+        broomie_platform::is_cloud_placeholder_metadata_at(path, metadata)
+    }
+
+    #[cfg(unix)]
+    fn is_unix_stat_cloud_placeholder_entry(
+        &self,
+        path: &Path,
+        st: &nix::sys::stat::FileStat,
+    ) -> bool {
+        #[cfg(test)]
+        if self.test_cloud_placeholders.contains(path) {
+            return true;
+        }
+        is_unix_stat_cloud_placeholder(path, st)
     }
 
     /// Returns the `StandardPaths` associated with this safety guard.
@@ -1221,6 +1277,8 @@ impl SafetyGuard {
             nested_env_samples: Vec::new(),
             nested_env_count: 0,
             scan_truncated: false,
+            is_cloud_placeholder: false,
+            cloud_provider: None,
         };
 
         if let Err(err) = self.validate_basket_hard_floor_with_swaps(&item.path, active_swaps) {
@@ -1234,6 +1292,11 @@ impl SafetyGuard {
             Err(err) if is_not_found_io_err(&err) => return Ok(report),
             Err(_) => return Ok(report),
         };
+        if !is_link_like(&meta) && self.is_cloud_placeholder_metadata_path(&clean_target, &meta) {
+            report.is_cloud_placeholder = true;
+            report.cloud_provider = broomie_platform::detect_cloud_provider_for_path(&clean_target)
+                .map(|p| p.display_name().to_string());
+        }
         if is_link_like(&meta) || !meta.file_type().is_dir() {
             return Ok(report);
         }
@@ -1715,6 +1778,10 @@ impl SafetyGuard {
 
     /// Executes cleanup across a mixed batch of unprivileged and elevation-required items.
     ///
+    /// Fails closed on elevated commands when `mode == DeletionMode::Trash`; callers that have
+    /// obtained explicit user consent to permanently remove non-trashable elevated items must call
+    /// [`Self::execute_clean_elevated_with_options`] with `allow_permanent_for_elevated = true`.
+    ///
     /// When `mode != DeletionMode::DryRun` and `credential` is [`ElevationCredential::Password`],
     /// validates the password **once** before mutating any normal or elevated item so an incorrect
     /// password aborts with [`BroomieError::ElevationAuthFailed`] without leaving partial state or
@@ -1732,18 +1799,51 @@ impl SafetyGuard {
         cancel: &CancellationToken,
         progress_cb: Option<&dyn Fn(usize, usize, u64)>,
     ) -> Result<CleanSummary, BroomieError> {
+        self.execute_clean_elevated_with_options(
+            items,
+            mode,
+            allow_active,
+            false,
+            credential,
+            runner,
+            inspector,
+            storage,
+            cancel,
+            progress_cb,
+        )
+    }
+
+    /// Executes cleanup across a mixed batch of unprivileged and elevation-required items.
+    ///
+    /// When `allow_permanent_for_elevated` is `true`, items with `requires_elevation` are permitted
+    /// to execute their irreversible elevated command even when `mode == DeletionMode::Trash`,
+    /// while unprivileged items in the same batch still move safely to OS Trash. When `false`,
+    /// `DeletionMode::Trash` refuses elevated items fail-closed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_clean_elevated_with_options(
+        &self,
+        items: &[CleanItem],
+        mode: DeletionMode,
+        allow_active: bool,
+        allow_permanent_for_elevated: bool,
+        credential: &ElevationCredential,
+        runner: &dyn ElevationRunner,
+        inspector: &dyn ProcessInspector,
+        storage: Option<&StorageDb>,
+        cancel: &CancellationToken,
+        progress_cb: Option<&dyn Fn(usize, usize, u64)>,
+    ) -> Result<CleanSummary, BroomieError> {
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
         }
 
         let has_elevated_items = self.privilege == PrivilegeLevel::User
             && items.iter().any(|item| item.requires_elevation.is_some());
+        let will_execute_elevated = mode != DeletionMode::DryRun
+            && (mode != DeletionMode::Trash || allow_permanent_for_elevated)
+            && has_elevated_items;
 
-        if mode != DeletionMode::DryRun
-            && mode != DeletionMode::Trash
-            && has_elevated_items
-            && let ElevationCredential::Password(pwd) = credential
-        {
+        if will_execute_elevated && let ElevationCredential::Password(pwd) = credential {
             if pwd.expose().contains(['\0', '\n', '\r']) {
                 return Err(BroomieError::ElevationAuthFailed(
                     "password cannot contain NUL or newline characters".to_string(),
@@ -1845,7 +1945,8 @@ impl SafetyGuard {
                             &mut first_safety_violation,
                         );
                     } else {
-                        let err_msg = err.to_string();
+                        let err_msg = format_safety_error_for_outcome(&err);
+                        log_safety_io_failure(item, elev_mode_label, &err);
                         batch.push_audit_with_mode_label(
                             item,
                             item.size_bytes,
@@ -1907,7 +2008,8 @@ impl SafetyGuard {
                                     &mut first_safety_violation,
                                 );
                             } else {
-                                let err_msg = err.to_string();
+                                let err_msg = format_safety_error_for_outcome(&err);
+                                log_safety_io_failure(item, elev_mode_label, &err);
                                 batch.push_audit_with_mode_label(
                                     item,
                                     item.size_bytes,
@@ -1952,7 +2054,8 @@ impl SafetyGuard {
                             &mut first_safety_violation,
                         );
                     } else {
-                        let err_msg = err.to_string();
+                        let err_msg = format_safety_error_for_outcome(&err);
+                        log_safety_io_failure(item, elev_mode_label, &err);
                         batch.push_audit_with_mode_label(
                             item,
                             item.size_bytes,
@@ -1977,8 +2080,15 @@ impl SafetyGuard {
                     continue;
                 }
 
-                if mode == DeletionMode::Trash {
-                    let msg = "Refused elevated destructive command in Trash mode; re-run with Permanent or Shred deletion mode".to_string();
+                if mode == DeletionMode::Trash && !allow_permanent_for_elevated {
+                    let msg = "Refused elevated destructive command in Trash mode; elevated system items cannot move to OS Trash — re-run with Permanent or Shred deletion mode (or confirm permanent elevated removal)".to_string();
+                    tracing::warn!(
+                        item_id = %item.id,
+                        cleaner = %item.cleaner_id,
+                        path = %item.path.display(),
+                        error_code = crate::diagnostics::ELEVATED_TRASH_UNSUPPORTED_ERROR_CODE,
+                        "{msg}"
+                    );
                     batch.push_audit_with_mode_label(
                         item,
                         item.size_bytes,
@@ -2145,7 +2255,8 @@ impl SafetyGuard {
                 );
                 return Ok(());
             }
-            let err_msg = err.to_string();
+            let err_msg = format_safety_error_for_outcome(&err);
+            log_safety_io_failure(item, deletion_mode_str(mode), &err);
             batch.push_audit(item, mode, "Failed", Some(err_msg.clone()));
             batch.push_failed(item, err_msg);
             return Ok(());
@@ -2180,20 +2291,26 @@ impl SafetyGuard {
                 );
                 return Ok(());
             }
-            let err_msg = err.to_string();
+            let err_msg = format_safety_error_for_outcome(&err);
+            log_safety_io_failure(item, deletion_mode_str(mode), &err);
             batch.push_audit(item, mode, "Failed", Some(err_msg.clone()));
             batch.push_failed(item, err_msg);
             return Ok(());
         }
 
-        if matches!(item.method, CleanMethod::FileDelete)
-            && broomie_platform::is_cloud_placeholder(&item.path)
-        {
+        let is_cloud_placeholder = matches!(item.method, CleanMethod::FileDelete)
+            && self.is_cloud_placeholder_path(&item.path);
+        if is_cloud_placeholder && !enforce_basket_hard_floor {
             let msg = "Cloud-only dataless placeholder skipped (0 local bytes)".to_string();
             batch.push_audit(item, mode, "Skipped", Some(msg.clone()));
             batch.push_skipped(item, msg);
             return Ok(());
         }
+        let reported_freed = if is_cloud_placeholder {
+            0
+        } else {
+            item.size_bytes
+        };
 
         if matches!(item.method, CleanMethod::CloudDehydrate)
             && let Err(err) =
@@ -2212,7 +2329,8 @@ impl SafetyGuard {
                 );
                 return Ok(());
             }
-            let err_msg = err.to_string();
+            let err_msg = format_safety_error_for_outcome(&err);
+            log_safety_io_failure(item, deletion_mode_str(mode), &err);
             batch.push_audit(item, mode, "Failed", Some(err_msg.clone()));
             batch.push_failed(item, err_msg);
             return Ok(());
@@ -2230,8 +2348,8 @@ impl SafetyGuard {
         }
 
         if mode == DeletionMode::DryRun {
-            batch.push_audit(item, mode, "DryRun", None);
-            batch.push_succeeded(item, "DryRun".to_string(), item.size_bytes);
+            batch.push_audit_with_size(item, reported_freed, mode, "DryRun", None);
+            batch.push_succeeded(item, "DryRun".to_string(), reported_freed);
             return Ok(());
         }
 
@@ -2245,7 +2363,7 @@ impl SafetyGuard {
                             policy,
                             active_swaps,
                         )
-                        .map(|()| ("Trashed".to_string(), item.size_bytes)),
+                        .map(|()| ("Trashed".to_string(), reported_freed)),
                     DeletionMode::Permanent => self
                         .safe_remove_target_with_policy(
                             &item.path,
@@ -2254,7 +2372,7 @@ impl SafetyGuard {
                             policy,
                             active_swaps,
                         )
-                        .map(|()| ("Deleted".to_string(), item.size_bytes)),
+                        .map(|()| ("Deleted".to_string(), reported_freed)),
                     DeletionMode::Shred => self
                         .safe_remove_target_with_policy(
                             &item.path,
@@ -2263,7 +2381,7 @@ impl SafetyGuard {
                             policy,
                             active_swaps,
                         )
-                        .map(|()| ("Deleted".to_string(), item.size_bytes)),
+                        .map(|()| ("Deleted".to_string(), reported_freed)),
                     DeletionMode::DryRun => unreachable!("handled above"),
                 };
                 match file_res {
@@ -2360,6 +2478,19 @@ impl SafetyGuard {
                 record_safety_violation(item, audit_mode_label, err, batch, first_safety_violation);
             }
             Err(err) => {
+                if let BroomieError::Io(ref io_err) = err {
+                    tracing::warn!(
+                        item_id = %item.id,
+                        cleaner = %item.cleaner_id,
+                        path = %item.path.display(),
+                        mode = audit_mode_label,
+                        io_kind = ?io_err.kind(),
+                        os_errno = io_err.raw_os_error(),
+                        error_code = safety_io_error_code(io_err),
+                        %io_err,
+                        "clean item I/O failure"
+                    );
+                }
                 let err_msg = err.to_string();
                 batch.push_audit_with_mode_label(
                     item,
@@ -2791,6 +2922,7 @@ impl SafetyGuard {
                     validated.leaves.push(ValidatedLeaf {
                         name: ar.push_cstr(name_cstr),
                         is_reg: matches!(d_type, Some(Type::File)),
+                        is_dataless: false,
                         dev: 0,
                         ino: 0,
                     });
@@ -2845,6 +2977,7 @@ impl SafetyGuard {
                     validated.leaves.push(ValidatedLeaf {
                         name: ar.push_cstr(name_cstr),
                         is_reg: false,
+                        is_dataless: false,
                         dev: st.st_dev as u64,
                         ino: st.st_ino as u64,
                     });
@@ -2945,10 +3078,42 @@ impl SafetyGuard {
                 }
                 dir_buf.pop();
             } else if let Some(ar) = arena.as_deref_mut() {
+                let is_reg = kind == SFlag::S_IFREG;
+                let is_dataless = walk.shred && is_reg && {
+                    #[cfg(target_os = "macos")]
+                    let os_dataless =
+                        if broomie_platform::cloud::is_macos_dataless_flags(st.st_flags) {
+                            true
+                        } else if st.st_blocks == 0 && st.st_size > 0 {
+                            dir_buf.push(child_name);
+                            let in_cloud =
+                                broomie_platform::detect_cloud_provider_for_path(dir_buf).is_some();
+                            dir_buf.pop();
+                            in_cloud
+                        } else {
+                            false
+                        };
+                    #[cfg(not(target_os = "macos"))]
+                    let os_dataless = false;
+
+                    #[cfg(test)]
+                    let test_dataless =
+                        !os_dataless && !self.test_cloud_placeholders.is_empty() && {
+                            dir_buf.push(child_name);
+                            let matched = self.test_cloud_placeholders.contains(dir_buf.as_path());
+                            dir_buf.pop();
+                            matched
+                        };
+                    #[cfg(not(test))]
+                    let test_dataless = false;
+
+                    os_dataless || test_dataless
+                };
                 #[allow(clippy::unnecessary_cast)]
                 validated.leaves.push(ValidatedLeaf {
                     name: ar.push_cstr(name_cstr),
-                    is_reg: kind == SFlag::S_IFREG,
+                    is_reg,
+                    is_dataless,
                     dev: st.st_dev as u64,
                     ino: st.st_ino as u64,
                 });
@@ -3251,17 +3416,24 @@ impl SafetyGuard {
         }
 
         if shred && kind == SFlag::S_IFREG {
-            let fd = openat(
-                parent_dir.as_fd(),
-                file_name,
-                OFlag::O_WRONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|err| SafetyError::Io {
-                path: target.to_path_buf(),
-                source: std::io::Error::from(err),
-            })?;
-            shred_open_file(std::fs::File::from(fd), target)?;
+            if self.is_unix_stat_cloud_placeholder_entry(&resolved_leaf, &st) {
+                tracing::debug!(
+                    path = %resolved_leaf.display(),
+                    "skipping shred overwrite passes for cloud-only dataless placeholder; unlinking directly"
+                );
+            } else {
+                let fd = openat(
+                    parent_dir.as_fd(),
+                    file_name,
+                    OFlag::O_WRONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|err| SafetyError::Io {
+                    path: target.to_path_buf(),
+                    source: std::io::Error::from(err),
+                })?;
+                shred_open_file(std::fs::File::from(fd), target)?;
+            }
         }
 
         unlinkat(parent_dir.as_fd(), file_name, UnlinkatFlags::NoRemoveDir).map_err(|err| {
@@ -3347,7 +3519,10 @@ impl SafetyGuard {
             return Ok(());
         }
 
-        if shred && meta.file_type().is_file() {
+        if shred
+            && meta.file_type().is_file()
+            && !self.is_cloud_placeholder_metadata_path(&clean_target, &meta)
+        {
             shred_regular_file(&clean_target)?;
         }
         std::fs::remove_file(&clean_target).map_err(|source| SafetyError::Io {
@@ -3473,6 +3648,7 @@ impl SafetyGuard {
             } else {
                 if shred
                     && meta.file_type().is_file()
+                    && !self.is_cloud_placeholder_metadata_path(&child, &meta)
                     && let Err(err) = shred_regular_file(&child)
                 {
                     if is_not_found_safety_error(&err) {
@@ -3662,6 +3838,33 @@ impl SafetyGuard {
     }
 }
 
+/// Breakdown of selected clean items by Trash vs non-trashable elevated vs Cloud Dehydrate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CleanBatchModeBreakdown {
+    pub trash_user_count: usize,
+    pub elevated_permanent_count: usize,
+    pub cloud_dehydrate_count: usize,
+}
+
+/// Classifies `items` into user-trashable, non-trashable elevated, and cloud-dehydrate counts.
+#[must_use]
+pub fn classify_clean_batch_modes(
+    items: &[CleanItem],
+    privilege: PrivilegeLevel,
+) -> CleanBatchModeBreakdown {
+    let mut out = CleanBatchModeBreakdown::default();
+    for item in items {
+        if privilege == PrivilegeLevel::User && item.requires_elevation.is_some() {
+            out.elevated_permanent_count += 1;
+        } else if matches!(item.method, CleanMethod::CloudDehydrate) {
+            out.cloud_dehydrate_count += 1;
+        } else {
+            out.trash_user_count += 1;
+        }
+    }
+    out
+}
+
 /// Converts an [`AppRemnant`] into a [`CleanItem`] routed through [`SafetyGuard`].
 pub fn clean_item_from_remnant(remnant: &AppRemnant) -> CleanItem {
     CleanItem {
@@ -3765,7 +3968,7 @@ pub fn clean_item_from_large_file(entry: &LargeFileEntry) -> CleanItem {
         ),
         path: entry.path.clone(),
         allowed_root: entry.path.parent().map(Path::to_path_buf),
-        size_bytes: entry.size_bytes,
+        size_bytes: entry.local_bytes(),
         file_count: 1,
         category: CleanerCategory::Disk,
         risk: RiskLevel::Caution,
@@ -3849,10 +4052,58 @@ fn is_not_found_safety_error(err: &SafetyError) -> bool {
     matches!(err, SafetyError::Io { source, .. } if is_not_found_io_err(source))
 }
 
+fn safety_io_error_code(source: &std::io::Error) -> &'static str {
+    if source.raw_os_error() == Some(1) || source.kind() == std::io::ErrorKind::PermissionDenied {
+        "FS_EPERM"
+    } else {
+        "FS_IO"
+    }
+}
+
+fn log_safety_io_failure(item: &CleanItem, mode_label: &str, err: &SafetyError) {
+    if let SafetyError::Io { path, source } = err {
+        tracing::warn!(
+            item_id = %item.id,
+            cleaner = %item.cleaner_id,
+            path = %path.display(),
+            mode = mode_label,
+            io_kind = ?source.kind(),
+            os_errno = source.raw_os_error(),
+            error_code = safety_io_error_code(source),
+            %source,
+            "clean target safety I/O failure"
+        );
+    }
+}
+
+fn format_safety_error_for_outcome(err: &SafetyError) -> String {
+    if let SafetyError::Io { source, .. } = err {
+        if let Some(code) = source.raw_os_error() {
+            return format!("{err} (errno={code}, {:?})", source.kind());
+        }
+        return format!("{err} ({:?})", source.kind());
+    }
+    err.to_string()
+}
+
 fn safety_to_broomie(err: SafetyError) -> BroomieError {
     match err {
         SafetyError::ProtectedPath { .. } | SafetyError::SymlinkEscape { .. } => {
             BroomieError::SafetyViolation(err)
+        }
+        SafetyError::Io {
+            ref path,
+            ref source,
+        } => {
+            tracing::warn!(
+                path = %path.display(),
+                io_kind = ?source.kind(),
+                os_errno = source.raw_os_error(),
+                error_code = safety_io_error_code(source),
+                %source,
+                "clean target I/O failure"
+            );
+            BroomieError::Other(format_safety_error_for_outcome(&err))
         }
         other => BroomieError::Other(other.to_string()),
     }
@@ -5641,6 +5892,13 @@ fn shred_open_file(mut file: std::fs::File, path: &Path) -> Result<(), SafetyErr
         );
         return Ok(());
     }
+    if broomie_platform::is_cloud_placeholder_metadata(&meta) {
+        tracing::debug!(
+            path = %path.display(),
+            "skipping in-place shred of cloud-only dataless placeholder; unlinking only"
+        );
+        return Ok(());
+    }
     let len = meta.len();
 
     if len > 0 {
@@ -5785,9 +6043,31 @@ impl ValidatedArena {
 }
 
 #[cfg(unix)]
+fn is_unix_stat_cloud_placeholder(path: &Path, st: &nix::sys::stat::FileStat) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if broomie_platform::cloud::is_macos_dataless_flags(st.st_flags) {
+            return true;
+        }
+        let kind =
+            nix::sys::stat::SFlag::from_bits_truncate(st.st_mode) & nix::sys::stat::SFlag::S_IFMT;
+        kind == nix::sys::stat::SFlag::S_IFREG
+            && st.st_blocks == 0
+            && st.st_size > 0
+            && broomie_platform::detect_cloud_provider_for_path(path).is_some()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, st);
+        false
+    }
+}
+
+#[cfg(unix)]
 struct ValidatedLeaf {
     name: (usize, usize),
     is_reg: bool,
+    is_dataless: bool,
     dev: u64,
     ino: u64,
 }
@@ -5840,33 +6120,40 @@ fn unlink_validated_dir_unix(
         let name_cstr = arena.get_cstr(leaf.name);
         if shred && leaf.is_reg {
             let child_path = dir_path.join(OsStr::from_bytes(name_cstr.to_bytes()));
-            let fd = match openat(
-                dir.as_fd(),
-                name_cstr,
-                OFlag::O_WRONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-                Mode::empty(),
-            ) {
-                Ok(fd) => fd,
-                Err(Errno::ENOENT) => continue,
-                Err(err) => {
-                    return Err(SafetyError::Io {
+            if leaf.is_dataless {
+                tracing::debug!(
+                    path = %child_path.display(),
+                    "skipping shred overwrite passes for cloud-only dataless leaf; unlinking directly"
+                );
+            } else {
+                let fd = match openat(
+                    dir.as_fd(),
+                    name_cstr,
+                    OFlag::O_WRONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                ) {
+                    Ok(fd) => fd,
+                    Err(Errno::ENOENT) => continue,
+                    Err(err) => {
+                        return Err(SafetyError::Io {
+                            path: child_path,
+                            source: std::io::Error::from(err),
+                        });
+                    }
+                };
+                let file = std::fs::File::from(fd);
+                let meta = file.metadata().map_err(|source| SafetyError::Io {
+                    path: child_path.clone(),
+                    source,
+                })?;
+                if meta.dev() != leaf.dev || meta.ino() != leaf.ino {
+                    return Err(SafetyError::InvalidPath {
                         path: child_path,
-                        source: std::io::Error::from(err),
+                        reason: "file changed between pre-validation and shred".to_string(),
                     });
                 }
-            };
-            let file = std::fs::File::from(fd);
-            let meta = file.metadata().map_err(|source| SafetyError::Io {
-                path: child_path.clone(),
-                source,
-            })?;
-            if meta.dev() != leaf.dev || meta.ino() != leaf.ino {
-                return Err(SafetyError::InvalidPath {
-                    path: child_path,
-                    reason: "file changed between pre-validation and shred".to_string(),
-                });
+                shred_open_file(file, &child_path)?;
             }
-            shred_open_file(file, &child_path)?;
         }
         match unlinkat(dir.as_fd(), name_cstr, UnlinkatFlags::NoRemoveDir) {
             Ok(()) | Err(Errno::ENOENT) => {}
@@ -7839,5 +8126,341 @@ $root = if ($env:ProgramData) { $env:ProgramData } else { Join-Path $env:SystemD
             supports_password_stdin: false,
         };
         assert!(guard.validate_elevated_plan(&item, &forged_uac).is_err());
+    }
+
+    #[test]
+    fn cloud_placeholder_automated_skip_vs_explicit_basket_delete_and_shred_no_hydration() {
+        use broomie_analyzer::{BasketItem, FileVisualCategory};
+
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        let onedrive = home.join("OneDrive/Docs");
+        std::fs::create_dir_all(&onedrive).expect("mkdir onedrive");
+
+        let auto_target = onedrive.join("auto-skip.zip");
+        let dry_target = onedrive.join("dry-run.zip");
+        let perm_target = onedrive.join("perm-delete.zip");
+        let trash_target = onedrive.join("trash-delete.zip");
+        let shred_leaf = onedrive.join("shred-readonly.zip");
+        let staged_dir = onedrive.join("FolderWithPlaceholder");
+        std::fs::create_dir_all(&staged_dir).expect("mkdir staged dir");
+        let nested_dataless = staged_dir.join("nested-dataless.zip");
+        let nested_local = staged_dir.join("local.txt");
+
+        for f in [
+            &auto_target,
+            &dry_target,
+            &perm_target,
+            &trash_target,
+            &shred_leaf,
+            &nested_dataless,
+        ] {
+            std::fs::write(f, b"cloud-placeholder-stub").expect("write stub");
+        }
+        std::fs::write(&nested_local, b"local-hydrated-data").expect("write local");
+
+        // Mark `shred_leaf` and `nested_dataless` read-only (`0o444` on Unix): if `Shred` ever
+        // calls `openat(O_WRONLY)` to overwrite them, the OS fails with `EACCES`. Unlinking
+        // directly succeeds only when overwrite passes are skipped.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&shred_leaf, std::fs::Permissions::from_mode(0o444))
+                .expect("chmod 444 leaf");
+            std::fs::set_permissions(&nested_dataless, std::fs::Permissions::from_mode(0o444))
+                .expect("chmod 444 nested");
+        }
+
+        let paths = StandardPaths::for_home(home);
+        let guard = SafetyGuard::new(&paths, PrivilegeLevel::User).with_test_cloud_placeholders([
+            auto_target.clone(),
+            dry_target.clone(),
+            perm_target.clone(),
+            trash_target.clone(),
+            shred_leaf.clone(),
+            nested_dataless.clone(),
+        ]);
+        let inspector = MockProcessBackend::default();
+
+        // 1. Preflight Basket inspection reports cloud placeholder status & provider without blocking.
+        let reports = guard
+            .inspect_basket_item_risks(
+                &[BasketItem {
+                    path: perm_target.clone(),
+                    size_bytes: 0,
+                    is_dir: false,
+                    category: FileVisualCategory::Archive,
+                }],
+                &CancellationToken::new(),
+            )
+            .expect("inspect basket risks");
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].is_cloud_placeholder);
+        assert_eq!(reports[0].cloud_provider.as_deref(), Some("OneDrive"));
+        assert!(reports[0].hard_blocked_reason.is_none());
+
+        // 2. Automated cleaner (`enforce_basket_hard_floor == false`) still skips cloud placeholders.
+        let auto_item = CleanItem {
+            id: "auto.cloud".to_string(),
+            cleaner_id: "auto.cloud".to_string(),
+            label: "auto-skip.zip".to_string(),
+            path: auto_target.clone(),
+            allowed_root: Some(onedrive.clone()),
+            size_bytes: 50_000_000,
+            file_count: 1,
+            category: CleanerCategory::Disk,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::FileDelete,
+            selected_by_default: true,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
+            notes: None,
+        };
+        let auto_sum = guard
+            .execute_clean(
+                &[auto_item],
+                DeletionMode::Permanent,
+                false,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+            )
+            .expect("automated clean runs");
+        assert_eq!(auto_sum.skipped_count, 1);
+        assert_eq!(auto_sum.succeeded_count, 0);
+        assert!(
+            auto_sum.outcomes[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Cloud-only dataless placeholder skipped"))
+        );
+        assert!(auto_target.exists());
+
+        // 3. Explicit Basket DryRun succeeds with 0 freed local bytes (even if BasketItem had apparent bytes).
+        let dry_sum = guard
+            .execute_user_basket_clean_with_progress(
+                &[BasketItem {
+                    path: dry_target.clone(),
+                    size_bytes: 12_345_678,
+                    is_dir: false,
+                    category: FileVisualCategory::Archive,
+                }],
+                DeletionMode::DryRun,
+                false,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+                None,
+            )
+            .expect("basket dry run succeeds");
+        assert_eq!(dry_sum.succeeded_count, 1);
+        assert_eq!(dry_sum.freed_bytes, 0);
+        assert_eq!(dry_sum.outcomes[0].size_bytes, 0);
+        assert!(dry_target.exists());
+
+        // 4. Explicit Basket Permanent deletion removes placeholder and reports 0 local bytes freed.
+        let perm_sum = guard
+            .execute_user_basket_clean_with_progress(
+                &[BasketItem {
+                    path: perm_target.clone(),
+                    size_bytes: 50_000_000,
+                    is_dir: false,
+                    category: FileVisualCategory::Archive,
+                }],
+                DeletionMode::Permanent,
+                false,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+                None,
+            )
+            .expect("basket permanent clean succeeds");
+        assert_eq!(perm_sum.succeeded_count, 1);
+        assert_eq!(perm_sum.skipped_count, 0);
+        assert_eq!(perm_sum.freed_bytes, 0);
+        assert_eq!(perm_sum.outcomes[0].outcome, "Deleted");
+        assert_eq!(perm_sum.outcomes[0].size_bytes, 0);
+        assert!(!perm_target.exists());
+
+        // 5. Explicit Basket Trash never hits "Skipped" and reports 0 freed when OS Trash succeeds.
+        let trash_sum = guard
+            .execute_user_basket_clean_with_progress(
+                &[BasketItem {
+                    path: trash_target.clone(),
+                    size_bytes: 50_000_000,
+                    is_dir: false,
+                    category: FileVisualCategory::Archive,
+                }],
+                DeletionMode::Trash,
+                false,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+                None,
+            )
+            .expect("basket trash clean returns summary");
+        assert_eq!(trash_sum.skipped_count, 0);
+        if trash_sum.succeeded_count == 1 {
+            assert_eq!(trash_sum.outcomes[0].outcome, "Trashed");
+            assert_eq!(trash_sum.freed_bytes, 0);
+            assert!(!trash_target.exists());
+        }
+
+        // 6. Explicit Basket Shred on BOTH a direct 0o444 dataless file AND a staged directory
+        // containing a nested 0o444 dataless ValidatedLeaf succeeds without opening dataless
+        // leaves `O_WRONLY`.
+        let shred_sum = guard
+            .execute_user_basket_clean_with_progress(
+                &[
+                    BasketItem {
+                        path: shred_leaf.clone(),
+                        size_bytes: 9_999,
+                        is_dir: false,
+                        category: FileVisualCategory::Archive,
+                    },
+                    BasketItem {
+                        path: staged_dir.clone(),
+                        size_bytes: 19,
+                        is_dir: true,
+                        category: FileVisualCategory::Other,
+                    },
+                ],
+                DeletionMode::Shred,
+                false,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+                None,
+            )
+            .expect("basket shred succeeds without hydrating dataless leaves");
+        assert_eq!(shred_sum.succeeded_count, 2);
+        assert_eq!(shred_sum.failed_count, 0);
+        assert_eq!(shred_sum.skipped_count, 0);
+        assert_eq!(shred_sum.outcomes[0].size_bytes, 0);
+        assert_eq!(shred_sum.outcomes[1].size_bytes, 19);
+        assert!(!shred_leaf.exists());
+        assert!(!staged_dir.exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_real_zero_block_cloud_placeholder_basket_lifecycle() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use broomie_analyzer::{BasketItem, FileVisualCategory};
+
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        let onedrive = home.join("OneDrive/Docs");
+        std::fs::create_dir_all(&onedrive).expect("mkdir onedrive");
+
+        let make_placeholder = |name: &str| {
+            let p = onedrive.join(name);
+            let f = std::fs::File::create(&p).expect("create placeholder");
+            f.set_len(1024 * 1024).expect("set apparent len");
+            p
+        };
+
+        let auto_target = make_placeholder("auto.zip");
+        let perm_target = make_placeholder("perm.zip");
+        let shred_leaf = make_placeholder("shred-leaf.zip");
+        std::fs::set_permissions(&shred_leaf, std::fs::Permissions::from_mode(0o444))
+            .expect("chmod 444");
+
+        let staged_dir = onedrive.join("NestedCloudDir");
+        std::fs::create_dir_all(&staged_dir).expect("mkdir nested");
+        let nested_dataless = staged_dir.join("nested.zip");
+        let f = std::fs::File::create(&nested_dataless).expect("create nested");
+        f.set_len(2 * 1024 * 1024).expect("set nested apparent len");
+        std::fs::set_permissions(&nested_dataless, std::fs::Permissions::from_mode(0o444))
+            .expect("chmod 444 nested");
+
+        let paths = StandardPaths::for_home(home);
+        let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+        let inspector = MockProcessBackend::default();
+
+        let reports = guard
+            .inspect_basket_item_risks(
+                &[BasketItem {
+                    path: perm_target.clone(),
+                    size_bytes: 0,
+                    is_dir: false,
+                    category: FileVisualCategory::Archive,
+                }],
+                &CancellationToken::new(),
+            )
+            .expect("inspect");
+        assert!(reports[0].is_cloud_placeholder);
+        assert_eq!(reports[0].cloud_provider.as_deref(), Some("OneDrive"));
+
+        let auto_sum = guard
+            .execute_clean(
+                &[CleanItem {
+                    id: "auto.mac".to_string(),
+                    cleaner_id: "auto.mac".to_string(),
+                    label: "auto.zip".to_string(),
+                    path: auto_target.clone(),
+                    allowed_root: Some(onedrive.clone()),
+                    size_bytes: 1024 * 1024,
+                    file_count: 1,
+                    category: CleanerCategory::Disk,
+                    risk: RiskLevel::Safe,
+                    method: CleanMethod::FileDelete,
+                    selected_by_default: true,
+                    requires_elevation: None,
+                    active_pids: Vec::new(),
+                    activity: None,
+                    guard_process_names: Vec::new(),
+                    guard_app_label: None,
+                    notes: None,
+                }],
+                DeletionMode::Permanent,
+                false,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+            )
+            .expect("auto clean");
+        assert_eq!(auto_sum.skipped_count, 1);
+        assert!(auto_target.exists());
+
+        let basket_sum = guard
+            .execute_user_basket_clean_with_progress(
+                &[
+                    BasketItem {
+                        path: perm_target.clone(),
+                        size_bytes: 1024 * 1024,
+                        is_dir: false,
+                        category: FileVisualCategory::Archive,
+                    },
+                    BasketItem {
+                        path: shred_leaf.clone(),
+                        size_bytes: 1024 * 1024,
+                        is_dir: false,
+                        category: FileVisualCategory::Archive,
+                    },
+                    BasketItem {
+                        path: staged_dir.clone(),
+                        size_bytes: 0,
+                        is_dir: true,
+                        category: FileVisualCategory::Other,
+                    },
+                ],
+                DeletionMode::Shred,
+                false,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+                None,
+            )
+            .expect("basket shred");
+        assert_eq!(basket_sum.succeeded_count, 3);
+        assert_eq!(basket_sum.freed_bytes, 0);
+        assert!(!perm_target.exists());
+        assert!(!shred_leaf.exists());
+        assert!(!staged_dir.exists());
     }
 }

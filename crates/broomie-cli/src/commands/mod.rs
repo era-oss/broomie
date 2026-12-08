@@ -15,6 +15,7 @@ pub mod manpage;
 pub mod monitor;
 pub mod network;
 pub mod optimize;
+pub mod permissions;
 pub mod plan;
 pub mod quarantine;
 pub mod radar;
@@ -54,11 +55,11 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::cli::{
     AgentsSubcommand, AuditSubcommand, AutostartSubcommand, BundleSubcommand, Cli, CloudSubcommand,
     Commands, DaemonSubcommand, DevSubcommand, ExtensionsSubcommand, HelperSubcommand,
-    HygieneSubcommand, OptimizeSubcommand, PlanSubcommand, PrivacySubcommand, RadarSubcommand,
-    RecoverSessionsSubcommand, RecoverSnapperSubcommand, RecoverSnapshotsSubcommand,
-    RecoverSubcommand, ReportFormatArg, RulesSubcommand, SanitizeSubcommand, SentinelSubcommand,
-    StartupSubcommand, TelemetrySubcommand, UninstallSubcommand, UninstallTraceSubcommand,
-    VaultSubcommand,
+    HygieneSubcommand, OptimizeSubcommand, PermissionsSubcommand, PlanSubcommand,
+    PrivacySubcommand, RadarSubcommand, RecoverSessionsSubcommand, RecoverSnapperSubcommand,
+    RecoverSnapshotsSubcommand, RecoverSubcommand, ReportFormatArg, RulesSubcommand,
+    SanitizeSubcommand, SentinelSubcommand, StartupSubcommand, TelemetrySubcommand,
+    UninstallSubcommand, UninstallTraceSubcommand, VaultSubcommand,
 };
 
 /// Policy governing interactive confirmation prompts for destructive operations.
@@ -474,6 +475,10 @@ pub(crate) fn command_supports_update_notice(cmd: &Option<Commands>) -> bool {
         Some(Commands::Installers(a)) => !a.json,
         Some(Commands::Touchid(a)) => !a.json,
         Some(Commands::Slim(a)) => !a.json,
+        Some(Commands::Permissions(a)) => match &a.command {
+            PermissionsSubcommand::Status { json, .. }
+            | PermissionsSubcommand::StabilizeSigning { json, .. } => !*json,
+        },
         Some(Commands::Analyze(a)) => !a.json,
         Some(Commands::Dupes(a)) => !a.json,
         Some(Commands::Agents(a)) => match &a.command {
@@ -764,6 +769,9 @@ async fn execute_cli_with_policies_inner(
                 args, &backend, confirm, password, &runner, out,
             ))
             .await
+        }
+        Some(Commands::Permissions(args)) => {
+            Box::pin(permissions::run_permissions(args, &backend, confirm, out)).await
         }
         Some(Commands::Analyze(args)) => {
             Box::pin(analyze::run_analyze(args, &backend, standalone, out)).await

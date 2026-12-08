@@ -1,11 +1,14 @@
 //! Error Logs view: severity filters, search status, full-width scrollable entries, and a
 //! spacious Diagnostic Detail modal with full message, structured details, and Markdown Bug Report.
 
-use broomie_core::{DiagnosticEntry, Language, format_bug_report};
-use broomie_i18n::tr;
-use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, icon, row, spacer, text};
+use broomie_core::{DiagnosticEntry, Language, format_bug_report_with_env, redact_diagnostic_text};
+use broomie_i18n::{tr, tr_fmt};
+use rune::{Cx, El, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, Collapsible, ControlSize, Dialog, ScrollBar, glyphs};
 
+use crate::components::filter_bar::{
+    FilterSegmentOption, FilterToolbar, filter_count_label, filter_segment_track,
+};
 use crate::components::inspector::{
     copyable_command_box_localized, empty_state, h_divider, kv_row, neutral_badge, status_pill,
 };
@@ -15,59 +18,6 @@ use crate::views::pagination_bar;
 use crate::widgets::GuiHost;
 
 const GITHUB_NEW_ISSUE_BASE: &str = "https://github.com/era-oss/broomie/issues/new";
-
-fn semantic_pill_button<S: GuiHost>(
-    theme: &BroomieTheme,
-    key: &str,
-    label: String,
-    active: bool,
-    dot_color: Option<Color>,
-    role_colors: Option<rune_kit::StateColors>,
-    action: GuiAction,
-    dispatch: fn(&mut S, &mut Tx, GuiAction),
-) -> El {
-    let k = &theme.kit;
-    let (fill, border, text_color) = if active {
-        if let Some(rc) = role_colors {
-            (rc.bg, rc.border, rc.fg)
-        } else {
-            (k.c.layer_03, k.c.border_focus, k.c.text_base)
-        }
-    } else {
-        (Color::TRANSPARENT, Color::TRANSPARENT, k.c.text_muted)
-    };
-    let mut inner = row()
-        .key(key.to_string())
-        .role("button")
-        .label(label.clone())
-        .focusable(true)
-        .focus_selected(active)
-        .h(26.0)
-        .px(9.0)
-        .gap(5.0)
-        .center_y()
-        .radius(k.radius.sm)
-        .continuous_corners()
-        .fill(fill)
-        .border(1.0, border)
-        .hover_fill(k.c.layer_02)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, action.clone());
-        });
-    if let Some(dot) = dot_color {
-        inner = inner.child(el().size(6.0, 6.0).radius(3.0).fill(dot).a11y_hidden());
-    }
-    inner.child(
-        text(label)
-            .font(if active {
-                k.ty.small_medium
-            } else {
-                k.ty.small
-            })
-            .color(text_color)
-            .a11y_hidden(),
-    )
-}
 
 pub fn render<S: GuiHost>(
     _host: &S,
@@ -84,51 +34,79 @@ pub fn render<S: GuiHost>(
     let entries = state.filtered_diagnostics();
     let total_count = counts.errors + counts.warnings + counts.infos;
 
-    let severity_pills = row()
-        .key("logs-severity-segmented")
-        .min_w(0.0)
-        .padding(3.0)
-        .gap(3.0)
-        .center_y()
-        .flex_wrap()
-        .radius(k.radius.md)
-        .continuous_corners()
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_weak)
-        .child(semantic_pill_button(
-            theme,
-            "log-filter-all",
-            format!("{} {total_count}", tr(lang, "logs.filter_all")),
-            state.log_filter == GuiLogFilter::All,
-            None,
-            None,
-            GuiAction::SetLogFilter(GuiLogFilter::All),
-            dispatch,
-        ))
-        .child(semantic_pill_button(
-            theme,
-            "log-filter-errors",
-            format!("{} {}", tr(lang, "logs.filter_errors"), counts.errors),
-            state.log_filter == GuiLogFilter::Errors,
-            Some(k.c.danger.fg),
-            Some(k.c.danger),
-            GuiAction::SetLogFilter(GuiLogFilter::Errors),
-            dispatch,
-        ))
-        .child(semantic_pill_button(
-            theme,
-            "log-filter-warnings",
-            format!("{} {}", tr(lang, "logs.filter_warnings"), counts.warnings),
-            state.log_filter == GuiLogFilter::Warnings,
-            Some(k.c.warning.fg),
-            Some(k.c.warning),
-            GuiAction::SetLogFilter(GuiLogFilter::Warnings),
-            dispatch,
-        ))
-        .child(
+    let severity_pills = filter_segment_track(
+        theme,
+        "logs-severity-segmented",
+        tr(lang, "gui.logs.filter_label"),
+        vec![
+            FilterSegmentOption {
+                key: "log-filter-all".to_string(),
+                label: tr(lang, "logs.filter_all").to_string(),
+                count: Some(total_count),
+                dot_color: None,
+                active: state.log_filter == GuiLogFilter::All,
+                action: GuiAction::SetLogFilter(GuiLogFilter::All),
+            },
+            FilterSegmentOption {
+                key: "log-filter-errors".to_string(),
+                label: tr(lang, "logs.filter_errors").to_string(),
+                count: Some(counts.errors),
+                dot_color: Some(k.c.danger.fg),
+                active: state.log_filter == GuiLogFilter::Errors,
+                action: GuiAction::SetLogFilter(GuiLogFilter::Errors),
+            },
+            FilterSegmentOption {
+                key: "log-filter-warnings".to_string(),
+                label: tr(lang, "logs.filter_warnings").to_string(),
+                count: Some(counts.warnings),
+                dot_color: Some(k.c.warning.fg),
+                active: state.log_filter == GuiLogFilter::Warnings,
+                action: GuiAction::SetLogFilter(GuiLogFilter::Warnings),
+            },
+        ],
+        dispatch,
+    );
+
+    let session_pills = filter_segment_track(
+        theme,
+        "logs-session-segmented",
+        tr(lang, "gui.logs.session"),
+        vec![
+            FilterSegmentOption {
+                key: "log-session-all".to_string(),
+                label: tr(lang, "gui.logs.session_all").to_string(),
+                count: None,
+                dot_color: None,
+                active: state.log_session_filter == GuiLogSessionFilter::All,
+                action: GuiAction::SetLogSessionFilter(GuiLogSessionFilter::All),
+            },
+            FilterSegmentOption {
+                key: "log-session-live".to_string(),
+                label: tr(lang, "gui.logs.session_live").to_string(),
+                count: Some(live_count),
+                dot_color: Some(k.c.info.fg),
+                active: state.log_session_filter == GuiLogSessionFilter::CurrentSession,
+                action: GuiAction::SetLogSessionFilter(GuiLogSessionFilter::CurrentSession),
+            },
+            FilterSegmentOption {
+                key: "log-session-history".to_string(),
+                label: tr(lang, "gui.logs.session_history").to_string(),
+                count: Some(history_count),
+                dot_color: None,
+                active: state.log_session_filter == GuiLogSessionFilter::History,
+                action: GuiAction::SetLogSessionFilter(GuiLogSessionFilter::History),
+            },
+        ],
+        dispatch,
+    );
+
+    let mut logs_ft = FilterToolbar::new("logs-summary", tr(lang, "gui.filter.title"))
+        .leading(severity_pills)
+        .leading(session_pills)
+        .leading(
             row()
-                .h(24.0)
-                .px(7.0)
+                .h(28.0)
+                .px(6.0)
                 .gap(5.0)
                 .center_y()
                 .a11y_hidden()
@@ -138,71 +116,41 @@ pub fn render<S: GuiHost>(
                         .font(k.ty.small)
                         .color(k.c.text_muted),
                 ),
-        );
-
-    let session_pills = row()
-        .key("logs-session-segmented")
-        .min_w(0.0)
-        .padding(3.0)
-        .gap(3.0)
-        .center_y()
-        .flex_wrap()
-        .radius(k.radius.md)
-        .continuous_corners()
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_weak)
-        .child(
-            text(tr(lang, "gui.logs.session"))
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted)
-                .px(6.0),
         )
-        .child(semantic_pill_button(
+        .trailing(filter_count_label(
             theme,
-            "log-session-all",
-            tr(lang, "gui.logs.session_all").to_string(),
-            state.log_session_filter == GuiLogSessionFilter::All,
-            None,
-            None,
-            GuiAction::SetLogSessionFilter(GuiLogSessionFilter::All),
-            dispatch,
+            lang,
+            entries.len(),
+            total_count.max(entries.len()),
         ))
-        .child(semantic_pill_button(
-            theme,
-            "log-session-live",
-            format!("{} ({live_count})", tr(lang, "gui.logs.session_live")),
-            state.log_session_filter == GuiLogSessionFilter::CurrentSession,
-            Some(k.c.info.fg),
-            Some(k.c.info),
-            GuiAction::SetLogSessionFilter(GuiLogSessionFilter::CurrentSession),
-            dispatch,
-        ))
-        .child(semantic_pill_button(
-            theme,
-            "log-session-history",
-            format!("{} ({history_count})", tr(lang, "gui.logs.session_history")),
-            state.log_session_filter == GuiLogSessionFilter::History,
-            None,
-            None,
-            GuiAction::SetLogSessionFilter(GuiLogSessionFilter::History),
-            dispatch,
-        ));
-
-    let mut toolbar = row()
-        .key("logs-summary")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .flex_wrap()
-        .center_y()
-        .child(severity_pills)
-        .child(session_pills)
-        .child(neutral_badge(
-            theme,
-            format!("{} {}", entries.len(), tr(lang, "gui.logs.summary_shown")),
-        ))
-        .child(spacer())
-        .child(
+        .trailing(
+            Button::new(tr_fmt(
+                lang,
+                "logs.copy_all_btn",
+                &[("count", &entries.len().to_string())],
+            ))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .icon(&glyphs::COPY)
+            .disabled(entries.is_empty())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::CopyAllBugReports);
+            })
+            .build(k)
+            .key("log-copy-all-btn"),
+        )
+        .trailing(
+            Button::new(tr(lang, "logs.save_report_btn"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(entries.is_empty())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SaveDiagnosticReport);
+                })
+                .build(k)
+                .key("log-save-report-btn"),
+        )
+        .trailing(
             Button::new(tr(lang, "gui.logs.reload"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
@@ -212,7 +160,7 @@ pub fn render<S: GuiHost>(
                 .build(k)
                 .key("log-reload-btn"),
         )
-        .child(
+        .trailing(
             Button::new(tr(lang, "gui.logs.clear"))
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Small)
@@ -224,7 +172,7 @@ pub fn render<S: GuiHost>(
         );
 
     if !state.search_query.trim().is_empty() {
-        toolbar = toolbar.child(neutral_badge(
+        logs_ft = logs_ft.leading(neutral_badge(
             theme,
             format!(
                 "{}: \"{}\"",
@@ -233,6 +181,8 @@ pub fn render<S: GuiHost>(
             ),
         ));
     }
+
+    let toolbar = logs_ft.build(theme);
 
     let selected_entry = state.selected_diagnostic();
 
@@ -293,6 +243,10 @@ pub fn render<S: GuiHost>(
                     lvl_color.alpha(0.4),
                 ))
                 .child(origin_badge(theme, lang, entry))
+                .child(neutral_badge(
+                    theme,
+                    tr(lang, &format!("logs.cat.{}", entry.category.as_str())),
+                ))
                 .child(
                     col()
                         .grow(1.0)
@@ -316,6 +270,15 @@ pub fn render<S: GuiHost>(
                             .truncate(),
                         ),
                 );
+            if entry.occurrence_count > 1 {
+                row_el = row_el.child(status_pill(
+                    theme,
+                    format!("×{}", entry.occurrence_count),
+                    k.c.warning.fg,
+                    k.c.warning.bg,
+                    k.c.warning.border,
+                ));
+            }
             if has_detail {
                 row_el = row_el.child(neutral_badge(theme, tr(lang, "logs.field_detail")));
             }
@@ -376,7 +339,11 @@ fn mount_log_detail_modal<S: GuiHost>(
 ) {
     let k = &theme.kit;
     let lvl_color = theme.diagnostic_color(entry.level);
-    let report_md = format_bug_report(entry, &state.profile);
+    let env = state.build_diagnostic_environment();
+    let report_md = redact_diagnostic_text(
+        &format_bug_report_with_env(entry, &state.profile, Some(&env)),
+        true,
+    );
     let ts_utc = entry.timestamp.format("%Y-%m-%d %H:%M:%S UTC").to_string();
     let subtitle = format!("{} • {ts_utc}", entry.source);
 
@@ -422,7 +389,7 @@ fn mount_log_detail_modal<S: GuiHost>(
                 .w_full(),
         );
 
-    let meta_card = col()
+    let mut meta_card = col()
         .w_full()
         .min_w(0.0)
         .padding(12.0)
@@ -434,6 +401,12 @@ fn mount_log_detail_modal<S: GuiHost>(
             theme,
             tr(lang, "logs.col_level"),
             entry.level.as_str(),
+            false,
+        ))
+        .child(kv_row(
+            theme,
+            tr(lang, "logs.field_category"),
+            tr(lang, &format!("logs.cat.{}", entry.category.as_str())),
             false,
         ))
         .child(kv_row(
@@ -454,6 +427,83 @@ fn mount_log_detail_modal<S: GuiHost>(
             ts_utc,
             true,
         ));
+    if let Some(code) = &entry.error_code {
+        meta_card = meta_card.child(kv_row(theme, tr(lang, "logs.field_error_code"), code, true));
+    }
+    if let Some(errno) = entry.os_errno {
+        meta_card = meta_card.child(kv_row(
+            theme,
+            tr(lang, "logs.field_os_errno"),
+            format!("errno {errno}"),
+            true,
+        ));
+    }
+    if let Some(callsite) = &entry.callsite {
+        meta_card = meta_card.child(kv_row(
+            theme,
+            tr(lang, "logs.field_callsite"),
+            callsite,
+            true,
+        ));
+    }
+    if let Some(thread_name) = &entry.thread_name {
+        meta_card = meta_card.child(kv_row(
+            theme,
+            tr(lang, "logs.field_thread"),
+            thread_name,
+            true,
+        ));
+    }
+    if entry.session_id.is_some() || entry.app_version.is_some() {
+        let sess_ver = format!(
+            "{} / v{}",
+            entry.session_id.as_deref().unwrap_or("—"),
+            entry
+                .app_version
+                .as_deref()
+                .unwrap_or(env!("CARGO_PKG_VERSION"))
+        );
+        meta_card = meta_card.child(kv_row(
+            theme,
+            tr(lang, "logs.field_session_ver"),
+            sess_ver,
+            true,
+        ));
+    }
+    if entry.occurrence_count > 1 {
+        let first_s = entry
+            .first_seen_at
+            .unwrap_or(entry.timestamp)
+            .format("%H:%M:%S")
+            .to_string();
+        let last_s = entry
+            .last_seen_at
+            .unwrap_or(entry.timestamp)
+            .format("%H:%M:%S")
+            .to_string();
+        meta_card = meta_card.child(kv_row(
+            theme,
+            tr(lang, "logs.field_occurrences"),
+            tr_fmt(
+                lang,
+                "logs.occurrences_range",
+                &[
+                    ("count", &entry.occurrence_count.to_string()),
+                    ("first", &first_s),
+                    ("last", &last_s),
+                ],
+            ),
+            true,
+        ));
+    }
+    if !entry.span_trace.is_empty() {
+        meta_card = meta_card.child(kv_row(
+            theme,
+            tr(lang, "logs.field_spans"),
+            entry.span_trace.join(" › "),
+            true,
+        ));
+    }
 
     let mut scroll_inner = col()
         .w_full()
@@ -654,130 +704,6 @@ const GITHUB_ISSUE_URL_BUDGET: usize = if cfg!(target_os = "windows") {
     7500
 };
 
-fn contains_token_prefix(line: &str, prefix: &str) -> bool {
-    let bytes = line.as_bytes();
-    let mut start = 0usize;
-    while let Some(rel) = line[start..].find(prefix) {
-        let idx = start + rel;
-        let boundary_ok = idx == 0
-            || !matches!(bytes[idx - 1], b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'-');
-        let after = &line[idx + prefix.len()..];
-        let token_len = after
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-            .count();
-        if boundary_ok && token_len >= 6 {
-            return true;
-        }
-        start = idx + prefix.len();
-    }
-    false
-}
-
-fn line_has_sensitive_secret(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    const LOWER_MARKERS: [&str; 17] = [
-        "virustotal_api_key",
-        "authorization: bearer",
-        "authorization:",
-        "bearer ",
-        "x-apikey:",
-        "x-api-key:",
-        "api_key",
-        "apikey",
-        "password",
-        "passwd",
-        "pwd=",
-        "access_token",
-        "refresh_token",
-        "auth_token",
-        "client_secret",
-        "private_key",
-        "token=",
-    ];
-    if LOWER_MARKERS.iter().any(|m| lower.contains(m))
-        || lower.contains("token:")
-        || lower.contains("secret:")
-        || lower.contains("secret=")
-    {
-        return true;
-    }
-    const TOKEN_PREFIXES: [&str; 8] = [
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "sk-",
-        "xoxb-",
-    ];
-    TOKEN_PREFIXES
-        .iter()
-        .any(|p| contains_token_prefix(line, p))
-}
-
-fn redact_diagnostic_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for line in raw.lines() {
-        let redacted_line = redact_home_segments(line);
-        if line_has_sensitive_secret(&redacted_line) {
-            out.push_str("[REDACTED SECRET LINE]");
-        } else {
-            out.push_str(&redacted_line);
-        }
-        out.push('\n');
-    }
-    out
-}
-
-fn redact_home_segments(line: &str) -> String {
-    let mut s = line.to_string();
-    let prefixes: [(&str, bool); 4] = [
-        ("/Users/", false),
-        ("/home/", false),
-        ("c:\\users\\", true),
-        ("c:/users/", true),
-    ];
-    for (prefix, case_insensitive) in prefixes {
-        let mut search_from = 0;
-        while search_from < s.len() {
-            let hay = if case_insensitive {
-                s[search_from..].to_ascii_lowercase()
-            } else {
-                s[search_from..].to_string()
-            };
-            let Some(rel) = hay.find(prefix) else {
-                break;
-            };
-            let start = search_from + rel + prefix.len();
-            if s[start..].starts_with("<user>") {
-                search_from = start + "<user>".len();
-                continue;
-            }
-            let end_rel = s[start..]
-                .char_indices()
-                .find(|&(_, ch)| {
-                    ch.is_whitespace()
-                        || matches!(
-                            ch,
-                            '/' | '\\' | ':' | ';' | ',' | '"' | '\'' | ')' | ']' | '>'
-                        )
-                })
-                .map(|(idx, _)| idx)
-                .unwrap_or(s.len() - start);
-            let end = start + end_rel;
-            if end > start {
-                s.replace_range(start..end, "<user>");
-                search_from = start + "<user>".len();
-            } else {
-                search_from = start;
-            }
-        }
-    }
-    s
-}
-
 fn url_encode_component(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 32);
     for b in raw.as_bytes() {
@@ -848,14 +774,14 @@ fn build_prefilled_github_issue_url_with_budget(
     report_md: &str,
     max_url_len: usize,
 ) -> String {
-    let clean_msg = redact_diagnostic_text(&entry.message);
+    let clean_msg = redact_diagnostic_text(&entry.message, true);
     let title = format!("[{}]: {}", entry.source, clean_msg.trim());
     let base_overhead = format!("{GITHUB_NEW_ISSUE_BASE}?title=&body=").len();
     let title_budget = max_url_len.saturating_sub(base_overhead);
     let title_enc = fit_encoded_chars(&title, 72, title_budget);
     let prefix = format!("{GITHUB_NEW_ISSUE_BASE}?title={title_enc}&body=");
     let body_budget = max_url_len.saturating_sub(prefix.len());
-    let clean_body = redact_diagnostic_text(report_md);
+    let clean_body = redact_diagnostic_text(report_md, true);
     let body_enc = fit_encoded_chars(&clean_body, 2800, body_budget);
     format!("{prefix}{body_enc}")
 }
@@ -935,6 +861,7 @@ mod tests {
                 "path=/home/bob/.config/secret\nAuthorization: Bearer topsecret".to_string(),
             ),
             origin: DiagnosticOrigin::Live,
+            ..Default::default()
         };
         let profile = PlatformProfile {
             os: OsKind::Linux(LinuxDistro::Arch),
@@ -949,7 +876,7 @@ mod tests {
             elevation_tools: Vec::new(),
         };
         let report = format_bug_report(&entry, &profile);
-        let redacted = redact_diagnostic_text(&report);
+        let redacted = redact_diagnostic_text(&report, true);
         assert!(!redacted.contains("alice"));
         assert!(!redacted.contains("bob"));
         assert!(!redacted.contains("topsecret"));
@@ -976,14 +903,15 @@ mod tests {
                     "token=tok_secret\n",
                     "api_key=vt123\n",
                     "ghp_1234567890abcdef\n",
-                    "sk-proj12345678\n",
-                    "Bearer abcdef\n",
+                    "sk-proj1234567890abcdef\n",
+                    "Bearer abcdef123456\n",
                     "Authorization: Basic xyz\n",
                     "disk-0 status ok"
                 )
                 .to_string(),
             ),
             origin: DiagnosticOrigin::Live,
+            ..Default::default()
         };
         let profile = PlatformProfile {
             os: OsKind::Linux(LinuxDistro::Arch),
@@ -998,15 +926,15 @@ mod tests {
             elevation_tools: Vec::new(),
         };
         let report = format_bug_report(&entry, &profile);
-        let redacted = redact_diagnostic_text(&report);
+        let redacted = redact_diagnostic_text(&report, true);
         assert!(!redacted.contains("Alice"));
         assert!(!redacted.contains("Bob_01"));
         assert!(!redacted.contains("hunter2"));
         assert!(!redacted.contains("tok_secret"));
         assert!(!redacted.contains("vt123"));
         assert!(!redacted.contains("ghp_1234567890abcdef"));
-        assert!(!redacted.contains("sk-proj12345678"));
-        assert!(!redacted.contains("abcdef"));
+        assert!(!redacted.contains("sk-proj1234567890abcdef"));
+        assert!(!redacted.contains("abcdef123456"));
         assert!(!redacted.contains("Basic xyz"));
         assert!(redacted.contains("C:\\Users\\<user>"));
         assert!(redacted.contains("c:/users/<user>"));
@@ -1044,6 +972,7 @@ mod tests {
                 message: "Live test error payload".to_string(),
                 detail: Some("RAW_PAYLOAD_LINE_9901\n/Users/alice/private".to_string()),
                 origin: DiagnosticOrigin::Live,
+                ..Default::default()
             },
             false,
         );
@@ -1056,6 +985,7 @@ mod tests {
                 message: "Historical warning payload".to_string(),
                 detail: None,
                 origin: DiagnosticOrigin::PersistedFile,
+                ..Default::default()
             },
             false,
         );

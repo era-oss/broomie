@@ -124,6 +124,19 @@ pub fn is_cloud_placeholder_metadata(metadata: &std::fs::Metadata) -> bool {
     }
 }
 
+/// Zero-syscall helper evaluating macOS `getattrlistbulk` attributes (`st_flags`, allocated size,
+/// and logical data length) for cloud-only dataless placeholders.
+#[must_use]
+pub fn is_macos_cloud_placeholder_raw(
+    path: &Path,
+    st_flags: u32,
+    alloc_size: u64,
+    data_length: u64,
+) -> bool {
+    is_macos_dataless_flags(st_flags)
+        || (alloc_size == 0 && data_length > 0 && detect_cloud_provider_for_path(path).is_some())
+}
+
 /// Checks via `symlink_metadata` (never following symlinks or opening file contents) whether
 /// `path` is a cloud-only placeholder (`SF_DATALESS` or zero-block file inside a cloud sync root
 /// on macOS; Cloud Filter recall attributes on Windows).
@@ -132,11 +145,13 @@ pub fn is_cloud_placeholder(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
-    is_cloud_placeholder_at(path, &meta)
+    is_cloud_placeholder_metadata_at(path, &meta)
 }
 
+/// Checks already-fetched file `metadata` alongside `path` for cloud-only placeholder status
+/// (`SF_DATALESS` / Windows Cloud Filter attributes, plus the macOS zero-block cloud-root check).
 #[must_use]
-fn is_cloud_placeholder_at(path: &Path, metadata: &std::fs::Metadata) -> bool {
+pub fn is_cloud_placeholder_metadata_at(path: &Path, metadata: &std::fs::Metadata) -> bool {
     if is_cloud_placeholder_metadata(metadata) {
         return true;
     }
@@ -204,7 +219,7 @@ pub fn dehydrate_cloud_file(path: &Path) -> Result<DehydrateOutcome, PlatformErr
             path.display()
         )));
     }
-    if is_cloud_placeholder_at(path, &meta) {
+    if is_cloud_placeholder_metadata_at(path, &meta) {
         return Ok(DehydrateOutcome {
             freed_bytes: 0,
             already_dataless: true,
@@ -671,6 +686,34 @@ mod tests {
             detect_cloud_provider_for_path(Path::new("/home/alice/Projects/broomie")),
             None
         );
+    }
+
+    #[test]
+    fn macos_cloud_placeholder_raw_detects_dataless_and_zero_block_cloud_root() {
+        assert!(is_macos_cloud_placeholder_raw(
+            Path::new("/tmp/local/file.bin"),
+            MACOS_SF_DATALESS,
+            0,
+            0
+        ));
+        assert!(is_macos_cloud_placeholder_raw(
+            Path::new("/Users/alice/OneDrive/invoice.zip"),
+            0,
+            0,
+            5120
+        ));
+        assert!(!is_macos_cloud_placeholder_raw(
+            Path::new("/Users/alice/OneDrive/hydrated.zip"),
+            0,
+            4096,
+            5120
+        ));
+        assert!(!is_macos_cloud_placeholder_raw(
+            Path::new("/Users/alice/Projects/vm.qcow2"),
+            0,
+            0,
+            1024 * 1024
+        ));
     }
 
     #[test]

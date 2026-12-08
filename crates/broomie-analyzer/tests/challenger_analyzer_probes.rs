@@ -148,7 +148,8 @@ fn scan_disk_tree_handles_symlink_loops_and_precancelled_tokens() {
             &LargeOldFilter {
                 min_size_bytes: 0,
                 min_age_days: None,
-                top: 10
+                top: 10,
+                include_cloud_placeholders: false,
             },
             &cancelled
         ),

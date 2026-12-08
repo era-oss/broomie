@@ -11,8 +11,8 @@
 
 use broomie_core::platform::OsKind;
 use broomie_core::{
-    AutoStartMode, BackendMode, DatasetPackKind, ElevationPreference, Language, ScanProfile,
-    ThemeKind,
+    AutoStartMode, BackendMode, DatasetPackKind, ElevationPreference, Language, MacosSigningKind,
+    ScanProfile, ThemeKind,
 };
 use broomie_i18n::{tr, tr_fmt};
 use rune::{Cx, El, Transition, Tx, col, el, icon, row, spacer, text};
@@ -24,10 +24,11 @@ use crate::components::inspector::{
 };
 use crate::components::sidebar::ICON_BRAND;
 use crate::state::{
-    FilePickTarget, FolderPickTarget, GuiAction, GuiState, PermissionEntry, PermissionRequirement,
-    PermissionStatus, SettingsTab, format_autostart_backend, format_autostart_mode,
-    format_deletion_mode_localized, format_os, format_privilege_level_localized,
-    format_runtime_mode_badge, format_scan_profile, theme_i18n_key,
+    FilePickTarget, FolderPickTarget, GuiAction, GuiState, PermissionEntry, PermissionId,
+    PermissionRequirement, PermissionStatus, SettingsTab, format_autostart_backend,
+    format_autostart_mode, format_deletion_mode_localized, format_os,
+    format_privilege_level_localized, format_runtime_mode_badge, format_scan_profile,
+    theme_i18n_key,
 };
 use crate::theme::BroomieTheme;
 use crate::views::update;
@@ -60,7 +61,9 @@ pub fn render<S: GuiHost>(
 
     let tab_items: Vec<HubTabItem<'_>> = SettingsTab::ALL
         .iter()
-        .map(|&tab| {
+        .copied()
+        .filter(|tab| tab.visible_in(state.ui_mode))
+        .map(|tab| {
             let mut item = HubTabItem::new(
                 tab.label(lang),
                 state.settings_tab == tab,
@@ -461,6 +464,30 @@ fn render_appearance_tab<S: GuiHost>(
                     .build(k)
                     .key("settings-ui-mode-picker"),
             ),
+            el().key("settings-ui-mode-summary")
+                .w_full()
+                .min_w(0.0)
+                .shrink()
+                .px(16.0)
+                .pb(8.0)
+                .child(
+                    text(tr(
+                        lang,
+                        if state.ui_mode.is_power() {
+                            "ui_mode.settings_summary_power"
+                        } else {
+                            "ui_mode.settings_summary_standard"
+                        },
+                    ))
+                    .font(k.ty.small)
+                    .color(if state.ui_mode.is_power() {
+                        k.c.warning.fg
+                    } else {
+                        k.c.text_muted
+                    })
+                    .w_full()
+                    .wrap(),
+                ),
             setting_row(
                 theme,
                 "settings-row-vibrancy",
@@ -863,13 +890,16 @@ fn render_cleaning_vault_tab<S: GuiHost>(
         ],
     );
 
-    col()
+    let mut cleaning_col = col()
         .w_full()
         .min_w(0.0)
         .gap(16.0)
         .child(defaults_group)
-        .child(protection_card)
-        .child(vault_group)
+        .child(protection_card);
+    if state.ui_mode.is_power() {
+        cleaning_col = cleaning_col.child(vault_group);
+    }
+    cleaning_col
 }
 
 fn render_smart_care_rules_tab<S: GuiHost>(
@@ -1528,21 +1558,22 @@ fn render_daemon_startup_tab<S: GuiHost>(
     let current_as_mode = state.selected_autostart_mode;
     let as_mode_idx = autostart_modes.iter().position(|&m| m == current_as_mode);
 
-    let mut autostart_rows = vec![
-        setting_row(
-            theme,
-            "settings-autostart-row",
-            tr(lang, "tools.start_with_system"),
-            Some(tr(lang, "settings.start_with_system_desc").to_string()),
-            Switch::new(auto_enabled)
-                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ToggleAutoStart);
-                })
-                .build(k)
-                .label(tr(lang, "tools.start_with_system"))
-                .key("settings-autostart-switch"),
-        ),
-        setting_row(
+    let is_power = state.ui_mode.is_power();
+    let mut autostart_rows = vec![setting_row(
+        theme,
+        "settings-autostart-row",
+        tr(lang, "tools.start_with_system"),
+        Some(tr(lang, "settings.start_with_system_desc").to_string()),
+        Switch::new(auto_enabled)
+            .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleAutoStart);
+            })
+            .build(k)
+            .label(tr(lang, "tools.start_with_system"))
+            .key("settings-autostart-switch"),
+    )];
+    if is_power {
+        autostart_rows.push(setting_row(
             theme,
             "settings-autostart-mode-row",
             tr(lang, "gui.dash.autostart_mode"),
@@ -1555,8 +1586,8 @@ fn render_daemon_startup_tab<S: GuiHost>(
                     }
                 })
                 .build(k),
-        ),
-    ];
+        ));
+    }
 
     if let Some(st) = &state.auto_start_status {
         autostart_rows.push(
@@ -1616,11 +1647,9 @@ fn render_daemon_startup_tab<S: GuiHost>(
         );
     }
 
-    let daemon_tray_group = grouped_section(
-        theme,
-        "settings-daemon-tray",
-        tr(lang, "settings.sec_daemon_tray"),
-        vec![
+    let mut daemon_tray_rows = Vec::new();
+    if is_power {
+        daemon_tray_rows.extend([
             setting_row(
                 theme,
                 "settings-row-daemon-autostart",
@@ -1652,31 +1681,37 @@ fn render_daemon_startup_tab<S: GuiHost>(
                     .build(k)
                     .label(tr(lang, "settings.daemon_embed_sentinel")),
             ),
-            setting_row(
-                theme,
-                "settings-row-tray",
-                tr(lang, "settings.minimize_to_tray"),
-                Some(tr(lang, "settings.minimize_to_tray_desc").to_string()),
-                Switch::new(draft.minimize_to_tray)
-                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ToggleMinimizeToTray);
-                    })
-                    .build(k)
-                    .label(tr(lang, "settings.minimize_to_tray"))
-                    .key("settings-minimize-to-tray"),
-            ),
-            setting_row(
-                theme,
-                "settings-row-tray-popover",
-                tr(lang, "tray.popover.title"),
-                Some(tr(lang, "tray.floating.click_hint").to_string()),
-                Switch::new(state.config.tray_popover_enabled)
-                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ToggleTrayPopoverEnabled);
-                    })
-                    .build(k)
-                    .key("settings-tray-popover-switch"),
-            ),
+        ]);
+    }
+    daemon_tray_rows.extend([
+        setting_row(
+            theme,
+            "settings-row-tray",
+            tr(lang, "settings.minimize_to_tray"),
+            Some(tr(lang, "settings.minimize_to_tray_desc").to_string()),
+            Switch::new(draft.minimize_to_tray)
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleMinimizeToTray);
+                })
+                .build(k)
+                .label(tr(lang, "settings.minimize_to_tray"))
+                .key("settings-minimize-to-tray"),
+        ),
+        setting_row(
+            theme,
+            "settings-row-tray-popover",
+            tr(lang, "tray.popover.title"),
+            Some(tr(lang, "tray.floating.click_hint").to_string()),
+            Switch::new(state.config.tray_popover_enabled)
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleTrayPopoverEnabled);
+                })
+                .build(k)
+                .key("settings-tray-popover-switch"),
+        ),
+    ]);
+    if is_power {
+        daemon_tray_rows.extend([
             setting_row(
                 theme,
                 "settings-row-floating-widget",
@@ -1701,7 +1736,14 @@ fn render_daemon_startup_tab<S: GuiHost>(
                     .build(k)
                     .key("settings-explainer-ai-switch"),
             ),
-        ],
+        ]);
+    }
+
+    let daemon_tray_group = grouped_section(
+        theme,
+        "settings-daemon-tray",
+        tr(lang, "settings.sec_daemon_tray"),
+        daemon_tray_rows,
     );
 
     // Live Daemon Control
@@ -1819,13 +1861,16 @@ fn render_daemon_startup_tab<S: GuiHost>(
         daemon_ctrl_col,
     );
 
-    col()
+    let mut daemon_col = col()
         .w_full()
         .min_w(0.0)
         .gap(16.0)
         .child(autostart_group)
-        .child(daemon_tray_group)
-        .child(daemon_control_card)
+        .child(daemon_tray_group);
+    if is_power {
+        daemon_col = daemon_col.child(daemon_control_card);
+    }
+    daemon_col
 }
 
 fn render_permissions_tab<S: GuiHost>(
@@ -1956,6 +2001,71 @@ fn render_permissions_tab<S: GuiHost>(
                 .wrap()
                 .w_full(),
         );
+    }
+
+    let fda_failed = is_macos
+        && snap
+            .entry(PermissionId::FullDiskAccess)
+            .is_some_and(|e| e.status == PermissionStatus::ActionRequired);
+    if fda_failed || snap.stale_tcc_likely {
+        overview_body = overview_body.child(callout_banner(
+            theme,
+            "settings-permissions-stale-tcc-hint",
+            tr(lang, "gui.perm.full_disk_access"),
+            tr(lang, "permissions.stale_tcc_hint"),
+            k.c.warning.fg,
+            k.c.warning.bg,
+            k.c.warning.border,
+            Vec::new(),
+        ));
+    }
+
+    if is_macos && let Some(sig) = &snap.macos_signing {
+        let (sig_msg, sig_role, show_stabilize) = match &sig.kind {
+            MacosSigningKind::AppleDeveloperId { .. } => (
+                tr(lang, "permissions.signing_stable_dev_id").to_string(),
+                k.c.success,
+                false,
+            ),
+            MacosSigningKind::LocalCertificate { authority, .. } => (
+                tr_fmt(
+                    lang,
+                    "permissions.signing_stable_local",
+                    &[("authority", authority)],
+                ),
+                k.c.success,
+                false,
+            ),
+            MacosSigningKind::AdHoc { .. } | MacosSigningKind::Unsigned => (
+                tr(lang, "permissions.signing_adhoc_warn").to_string(),
+                k.c.warning,
+                true,
+            ),
+        };
+        let mut sig_actions = Vec::new();
+        if show_stabilize {
+            sig_actions.push(
+                Button::new(tr(lang, "permissions.signing_stabilize_btn"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .disabled(state.permissions_busy)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::StabilizeMacosSigning);
+                    })
+                    .build(k)
+                    .key("settings-permissions-stabilize-signing-btn"),
+            );
+        }
+        overview_body = overview_body.child(callout_banner(
+            theme,
+            "settings-permissions-signing-card",
+            tr(lang, "permissions.signing_title"),
+            sig_msg,
+            sig_role.fg,
+            sig_role.bg,
+            sig_role.border,
+            sig_actions,
+        ));
     }
 
     let overview_card = bento_card(

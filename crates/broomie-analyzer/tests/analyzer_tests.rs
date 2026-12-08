@@ -143,6 +143,7 @@ fn large_old_files_filters_by_size_age_and_top() {
             min_size_bytes: 1000,
             min_age_days: Some(10),
             top: 10,
+            include_cloud_placeholders: false,
         },
         &cancel,
     )
@@ -159,6 +160,7 @@ fn large_old_files_filters_by_size_age_and_top() {
             min_size_bytes: 1000,
             min_age_days: None,
             top: 2,
+            include_cloud_placeholders: false,
         },
         &cancel,
     )
@@ -1268,6 +1270,7 @@ fn find_large_old_files_bounded_heap_returns_exact_top_n_with_tie_breaks() {
             min_size_bytes: 1000,
             min_age_days: None,
             top: 0,
+            include_cloud_placeholders: false,
         },
         &cancel,
     )
@@ -1280,6 +1283,7 @@ fn find_large_old_files_bounded_heap_returns_exact_top_n_with_tie_breaks() {
             min_size_bytes: 1000,
             min_age_days: None,
             top: 4,
+            include_cloud_placeholders: false,
         },
         &cancel,
     )
@@ -1536,4 +1540,118 @@ fn compact_disk_tree_for_ipc_bounds_huge_trees_and_preserves_exact_totals() {
     assert_eq!(flat.apparent_bytes, flat_expected_app);
     assert_eq!(flat.file_count, flat_expected_files);
     assert_eq!(flat.children[0].size_bytes, 35_000);
+}
+
+#[test]
+fn find_large_old_files_excludes_cloud_placeholders_by_default_and_includes_when_opted_in() {
+    use broomie_analyzer::LargeFileEntry;
+    use chrono::Utc;
+
+    // Legacy JSON without `include_cloud_placeholders` defaults to `false`.
+    let legacy_filter: LargeOldFilter =
+        serde_json::from_str(r#"{"min_size_bytes":100,"min_age_days":null,"top":10}"#)
+            .expect("legacy filter json");
+    assert!(!legacy_filter.include_cloud_placeholders);
+
+    // `local_bytes()` returns 0 for cloud placeholders, allocated_bytes when non-zero, and
+    // falls back to size_bytes for legacy deserialized entries without allocated_bytes.
+    let cloud_entry = LargeFileEntry {
+        path: std::path::PathBuf::from("/Users/alice/OneDrive/2001-4000.zip"),
+        size_bytes: 4 * 1024 * 1024 * 1024,
+        allocated_bytes: 0,
+        is_cloud_placeholder: true,
+        cloud_provider: Some("OneDrive".to_string()),
+        age_days: 30,
+        modified_at: Utc::now(),
+    };
+    assert_eq!(cloud_entry.local_bytes(), 0);
+
+    let local_entry = LargeFileEntry {
+        path: std::path::PathBuf::from("/Users/alice/Downloads/ubuntu.iso"),
+        size_bytes: 10_000,
+        allocated_bytes: 8_192,
+        is_cloud_placeholder: false,
+        cloud_provider: None,
+        age_days: 5,
+        modified_at: Utc::now(),
+    };
+    assert_eq!(local_entry.local_bytes(), 8_192);
+
+    let legacy_entry = LargeFileEntry {
+        path: std::path::PathBuf::from("/Users/alice/Downloads/legacy.bin"),
+        size_bytes: 12_345,
+        allocated_bytes: 0,
+        is_cloud_placeholder: false,
+        cloud_provider: None,
+        age_days: 1,
+        modified_at: Utc::now(),
+    };
+    assert_eq!(legacy_entry.local_bytes(), 12_345);
+
+    let tmp = tempdir().unwrap();
+    let local_file = tmp.path().join("local_blob.bin");
+    write_bytes(&local_file, &vec![0xAB; 65_536]);
+
+    let cancel = CancellationToken::new();
+    let local_results = find_large_old_files(
+        tmp.path(),
+        &LargeOldFilter {
+            min_size_bytes: 1024,
+            min_age_days: None,
+            top: 10,
+            include_cloud_placeholders: false,
+        },
+        &cancel,
+    )
+    .expect("scan local file");
+    assert_eq!(local_results.len(), 1);
+    assert_eq!(local_results[0].path, local_file);
+    assert!(!local_results[0].is_cloud_placeholder);
+    assert!(local_results[0].cloud_provider.is_none());
+    assert_eq!(
+        local_results[0].local_bytes(),
+        local_results[0].allocated_bytes
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        let onedrive = tmp.path().join("OneDrive");
+        std::fs::create_dir_all(&onedrive).unwrap();
+        let placeholder = onedrive.join("cloud_only.zip");
+        let f = File::create(&placeholder).unwrap();
+        f.set_len(50 * 1024 * 1024).unwrap();
+
+        let excluded = find_large_old_files(
+            tmp.path(),
+            &LargeOldFilter {
+                min_size_bytes: 1024,
+                min_age_days: None,
+                top: 10,
+                include_cloud_placeholders: false,
+            },
+            &cancel,
+        )
+        .expect("scan excluding placeholders");
+        assert!(excluded.iter().all(|e| e.path != placeholder));
+
+        let included = find_large_old_files(
+            tmp.path(),
+            &LargeOldFilter {
+                min_size_bytes: 1024,
+                min_age_days: None,
+                top: 10,
+                include_cloud_placeholders: true,
+            },
+            &cancel,
+        )
+        .expect("scan including placeholders");
+        let cloud = included
+            .iter()
+            .find(|e| e.path == placeholder)
+            .expect("placeholder included when opted in");
+        assert!(cloud.is_cloud_placeholder);
+        assert_eq!(cloud.allocated_bytes, 0);
+        assert_eq!(cloud.local_bytes(), 0);
+        assert_eq!(cloud.cloud_provider.as_deref(), Some("OneDrive"));
+    }
 }

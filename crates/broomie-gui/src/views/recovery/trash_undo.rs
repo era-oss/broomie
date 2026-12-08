@@ -4,15 +4,20 @@ use std::path::PathBuf;
 use broomie_core::Language;
 use broomie_core::platform::OsKind;
 use broomie_core::recovery::DestinationCheck;
-use broomie_i18n::{tr, tr_fmt};
-use rune::{Align, El, Tx, col, el, row, spacer, text};
+use broomie_i18n::{tr, tr_args, tr_fmt};
+use rune::{Align, El, Tx, col, el, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Cell, Checkbox, ControlSize, Table, TableColumn, TableStyle, TextInput,
+    Button, ButtonVariant, Cell, Checkbox, ControlSize, RollingText, Table, TableColumn,
+    TableStyle, TextInput,
 };
 
 use super::safe_destination_flow_strip;
+use crate::components::filter_bar::{
+    FilterToolbar, filter_count_label, filter_search_input, list_selection_header,
+};
 use crate::components::inspector::{
-    bento_card, callout_banner, empty_state, kv_row, neutral_badge, status_pill,
+    StickyActionDock, apply_card_surface, bento_card, callout_banner, empty_state, kv_row,
+    neutral_badge, status_pill,
 };
 use crate::state::{
     FilePickTarget, FolderPickTarget, GuiAction, GuiState, PermissionId, RecoveryInspectorTarget,
@@ -26,6 +31,7 @@ pub(super) fn render_trash_undo<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
+    reduced_motion: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -141,84 +147,62 @@ pub(super) fn render_trash_undo<S: GuiHost>(
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| tr(lang, "recovery.trash.original_path").to_string());
 
-    let trash_controls = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .flex_wrap()
-        .center_y()
-        .child(
-            el().w(240.0).shrink().min_w(160.0).child(
-                TextInput::new(&state.widgets.recovery_trash_search_edit)
-                    .placeholder(tr(lang, "recovery.trash.search_placeholder"))
-                    .width(None)
-                    .on_edit(|s: &mut S| &mut s.gui_mut().widgets.recovery_trash_search_edit)
-                    .on_change(move |s: &mut S, tx: &mut Tx| {
-                        let val = s.gui().widgets.recovery_trash_search_edit.text.clone();
-                        dispatch(s, tx, GuiAction::SetRecoveryTrashSearch(val));
-                    })
-                    .build(k)
-                    .key("recovery-trash-search"),
+    let trash_controls = FilterToolbar::new(
+        "recovery-trash-filter-toolbar",
+        tr(lang, "gui.filter.title"),
+    )
+    .leading(filter_search_input(
+        theme,
+        "recovery-trash-search",
+        tr(lang, "recovery.trash.search_placeholder"),
+        &state.widgets.recovery_trash_search_edit,
+        |s: &mut S| &mut s.gui_mut().widgets.recovery_trash_search_edit,
+        move |s: &mut S, tx: &mut Tx| {
+            let val = s.gui().widgets.recovery_trash_search_edit.text.clone();
+            dispatch(s, tx, GuiAction::SetRecoveryTrashSearch(val));
+        },
+    ))
+    .trailing(filter_count_label(
+        theme,
+        lang,
+        filtered_count,
+        rec.trash_items.len().max(filtered_count),
+    ))
+    .build(theme);
+
+    let all_trash_selected = !rec.trash_items.is_empty()
+        && rec
+            .trash_items
+            .iter()
+            .all(|t| rec.selected_trash_ids.contains(&t.id));
+    let selected_trash_bytes: u64 = rec
+        .trash_items
+        .iter()
+        .filter(|t| rec.selected_trash_ids.contains(&t.id))
+        .fold(0u64, |acc, t| acc.saturating_add(t.size_bytes));
+    let trash_sel_header = list_selection_header(
+        theme,
+        "recovery-trash-selection-bar",
+        all_trash_selected,
+        tr(lang, "gui.cleaner.select_all"),
+        "recovery-trash-select-all-btn",
+        GuiAction::SelectAllTrashItems,
+        vec![(
+            "recovery-trash-clear-sel-btn".to_string(),
+            tr(lang, "gui.filter.clear_short").to_string(),
+            GuiAction::ClearTrashSelection,
+        )],
+        format!(
+            "{} · {}",
+            tr_args(
+                lang,
+                "gui.cleaner.selected",
+                &[&rec.selected_trash_ids.len().to_string()],
             ),
-        )
-        .child(
-            Button::new(tr(lang, "gui.cleaner.select_all"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SelectAllTrashItems);
-                })
-                .build(k),
-        )
-        .child(
-            Button::new(tr(lang, "key.clear"))
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ClearTrashSelection);
-                })
-                .build(k),
-        )
-        .child(spacer())
-        .child(neutral_badge(
-            theme,
-            tr_fmt(lang, "gui.rec_trash.dest", &[("dest_label", &dest_label)]),
-        ))
-        .child(
-            Button::new(tr(lang, "picker.choose_folder"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::PickFolder(FolderPickTarget::RecoveryTrashDest),
-                    );
-                })
-                .build(k),
-        )
-        .child(
-            Button::new(tr(lang, "gui.rec_trash.reset_path"))
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .disabled(rec.trash_restore_dest.is_none())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetRecoveryTrashRestoreDest(None));
-                })
-                .build(k)
-                .key("recovery-trash-dest-reset-btn"),
-        )
-        .child(
-            Button::new(tr(lang, "recovery.trash.restore_selected"))
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Small)
-                .disabled(rec.selected_trash_ids.is_empty())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::RequestRestoreSelectedTrash);
-                })
-                .build(k)
-                .key("recovery-trash-restore-btn"),
-        );
+            format_bytes(selected_trash_bytes),
+        ),
+        dispatch,
+    );
 
     let trash_table_el = if filtered_count == 0 {
         let empty_desc = if rec.trash_permission_notices.is_empty() {
@@ -342,12 +326,16 @@ pub(super) fn render_trash_undo<S: GuiHost>(
         .build(host, k);
 
         let table_h = (filtered_count as f32 * 36.0 + 36.0).clamp(160.0, 380.0);
-        el().w_full()
-            .h(table_h)
-            .min_h(0.0)
-            .radius(k.radius.sm)
-            .border(1.0, k.c.border_weak)
-            .child(table.h_full())
+        apply_card_surface(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .clip_rounded(k.radius.md)
+                .child(trash_sel_header)
+                .child(el().w_full().h(table_h).min_h(0.0).child(table.h_full())),
+            theme,
+            k.radius.md,
+        )
     };
 
     let pending_check = DestinationCheck::Unknown {
@@ -497,7 +485,72 @@ pub(super) fn render_trash_undo<S: GuiHost>(
         ));
     }
 
-    root_col.child(undo_card).child(trash_card)
+    let trash_dock = StickyActionDock::new("recovery-trash-action-dock")
+        .leading(neutral_badge(
+            theme,
+            tr_fmt(lang, "gui.rec_trash.dest", &[("dest_label", &dest_label)]),
+        ))
+        .leading(
+            RollingText::new(
+                "recovery-trash-dock-bytes",
+                format_bytes(selected_trash_bytes),
+            )
+            .font(theme.ty_kpi)
+            .color(k.c.text_accent)
+            .duration(0.38)
+            .reduced_motion(reduced_motion)
+            .build(k),
+        )
+        .center(
+            row()
+                .shrink()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(
+                    Button::new(tr(lang, "picker.choose_folder"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::PickFolder(FolderPickTarget::RecoveryTrashDest),
+                            );
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new(tr(lang, "gui.rec_trash.reset_path"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .disabled(rec.trash_restore_dest.is_none())
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetRecoveryTrashRestoreDest(None));
+                        })
+                        .build(k)
+                        .key("recovery-trash-dest-reset-btn"),
+                ),
+        )
+        .trailing(
+            Button::new(tr(lang, "recovery.trash.restore_selected"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Regular)
+                .disabled(rec.selected_trash_ids.is_empty())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RequestRestoreSelectedTrash);
+                })
+                .build(k)
+                .key("recovery-trash-restore-btn"),
+        )
+        .build(theme)
+        .role("region");
+
+    root_col
+        .child(undo_card)
+        .child(trash_card)
+        .child(el().w_full().h(76.0).a11y_hidden())
+        .child(trash_dock)
 }
 
 /// Dedicated Opt-In Zero-Copy CoW Recovery Vault tab (promoted from Trash & Undo).

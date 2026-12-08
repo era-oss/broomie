@@ -10,10 +10,11 @@ use broomie_core::platform::{
     ElevationPlan, PrivilegeLevel, SysProcessBackend, is_cloud_placeholder,
 };
 use broomie_core::{
-    BroomieError, CleanupPlan, CoreBackend, CoreCommand, CoreEvent, DEFAULT_UPDATE_REPO,
-    DaemonUpdatePrepOutcome, RealCoreBackend, SafetyError, SafetyGuard, ScriptFormat,
-    UpdatePackage, clean_items_to_script_actions, emit_script, ensure_daemon_pid_stopped,
-    force_stop_running_daemon, global_diagnostics, is_daemon_busy_error_message,
+    BackgroundJobInfo, BreadcrumbKind, BroomieError, CleanupPlan, CoreBackend, CoreCommand,
+    CoreEvent, DEFAULT_UPDATE_REPO, DaemonControl, DaemonStatusInfo, DaemonUpdatePrepOutcome,
+    RealCoreBackend, SafetyError, SafetyGuard, ScriptFormat, UpdatePackage,
+    clean_items_to_script_actions, emit_script, ensure_daemon_pid_stopped,
+    force_stop_running_daemon, global_diagnostics, is_daemon_busy_error_message, record_breadcrumb,
     resolve_daemon_endpoint, verify_cleanup_plan,
 };
 use crossterm::cursor::{Hide, Show};
@@ -38,7 +39,9 @@ use crate::i18n::{tr, tr_fmt, tr_pick};
 use crate::views;
 
 use super::clipboard::{ClipboardResult, PersistentClipboard};
-use super::state::{AppState, BusyOp, FocusPane, StatusLevel, TabId, TuiEffect};
+use super::state::{
+    AppState, BusyOp, FocusPane, LogsJobsOverlayTab, StatusLevel, TabId, TuiEffect,
+};
 
 static PANIC_HOOK_ONCE: Once = Once::new();
 pub(super) static GUARD_PANIC_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -78,21 +81,61 @@ pub fn render_app(frame: &mut Frame<'_>, state: &mut AppState) {
     state.view_action_areas.clear();
     state.dashboard_action_areas.clear();
     state.disk_breadcrumb_areas.clear();
+    state.bottom_progress_area = Rect::default();
+
+    let show_bottom_progress = state.has_visible_bottom_progress();
 
     if tier.is_rail() {
+        if show_bottom_progress {
+            let vertical = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Min(4),
+                    Constraint::Length(1),
+                    Constraint::Length(2),
+                ])
+                .split(full);
+            let main_cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Length(22), Constraint::Min(20)])
+                .split(vertical[0]);
+
+            mini_hud::render_left_rail(frame, main_cols[0], state);
+            state.content_area = main_cols[1];
+            render_active_tab(frame, main_cols[1], state);
+            mini_hud::render_bottom_progress_bar(frame, vertical[1], state);
+            mini_hud::render_footer(frame, vertical[2], state);
+        } else {
+            let vertical = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(4), Constraint::Length(2)])
+                .split(full);
+            let main_cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Length(22), Constraint::Min(20)])
+                .split(vertical[0]);
+
+            mini_hud::render_left_rail(frame, main_cols[0], state);
+            state.content_area = main_cols[1];
+            render_active_tab(frame, main_cols[1], state);
+            mini_hud::render_footer(frame, vertical[1], state);
+        }
+    } else if show_bottom_progress {
         let vertical = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Min(4), Constraint::Length(2)])
+            .constraints([
+                Constraint::Length(2),
+                Constraint::Min(4),
+                Constraint::Length(1),
+                Constraint::Length(2),
+            ])
             .split(full);
-        let main_cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(22), Constraint::Min(20)])
-            .split(vertical[0]);
 
-        mini_hud::render_left_rail(frame, main_cols[0], state);
-        state.content_area = main_cols[1];
-        render_active_tab(frame, main_cols[1], state);
-        mini_hud::render_footer(frame, vertical[1], state);
+        mini_hud::render_top_header(frame, vertical[0], state);
+        state.content_area = vertical[1];
+        render_active_tab(frame, vertical[1], state);
+        mini_hud::render_bottom_progress_bar(frame, vertical[2], state);
+        mini_hud::render_footer(frame, vertical[3], state);
     } else {
         let vertical = Layout::default()
             .direction(Direction::Vertical)
@@ -114,6 +157,7 @@ pub fn render_app(frame: &mut Frame<'_>, state: &mut AppState) {
     let modal_open = state.show_help
         || state.command_palette.is_some()
         || state.prompt_modal.is_some()
+        || state.running_apps_modal.is_some()
         || state.elevation_modal.is_some()
         || state.confirm_modal.is_some();
     if !modal_open {
@@ -429,7 +473,7 @@ pub async fn suspend_for_elevation(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum TaskKind {
+pub enum TaskKind {
     DetectPlatform,
     Resources,
     HardwareHealth,
@@ -972,7 +1016,7 @@ impl TaskKind {
         )
     }
 
-    fn busy_op(self) -> Option<BusyOp> {
+    pub fn busy_op(self) -> Option<BusyOp> {
         match self {
             Self::CleanerScan => Some(BusyOp::CleanerScan),
             Self::ExternalVolumeScan => Some(BusyOp::ExternalVolumeScan),
@@ -1179,11 +1223,18 @@ pub(super) enum TaggedCoreMsg {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SpawnOutcome {
+    Spawned,
+    AlreadyRunning,
+}
+
 pub(super) struct TaskTracker {
     root_cancel: CancellationToken,
     slots: HashMap<TaskKind, (u64, CancellationToken)>,
     contexts: HashMap<(TaskKind, u64), (&'static str, &'static str)>,
     in_flight: HashSet<(TaskKind, u64)>,
+    active_dedup_keys: HashMap<&'static str, (TaskKind, u64)>,
     resource_in_flight: bool,
 }
 
@@ -1194,8 +1245,31 @@ impl TaskTracker {
             slots: HashMap::new(),
             contexts: HashMap::new(),
             in_flight: HashSet::new(),
+            active_dedup_keys: HashMap::new(),
             resource_in_flight: false,
         }
+    }
+
+    pub(super) fn is_kind_in_flight(&self, kind: TaskKind) -> bool {
+        self.in_flight.iter().any(|(k, _)| *k == kind)
+    }
+
+    pub(super) fn is_dedup_key_in_flight(&self, key: &str) -> bool {
+        self.active_dedup_keys.contains_key(key)
+    }
+
+    pub(super) fn cancel_kind(&mut self, kind: TaskKind) -> bool {
+        let was_in_flight = self.is_kind_in_flight(kind);
+        if let Some((_, tok)) = self.slots.get(&kind) {
+            tok.cancel();
+        }
+        self.in_flight.retain(|(k, _)| *k != kind);
+        self.contexts.retain(|(k, _), _| *k != kind);
+        self.active_dedup_keys.retain(|_, (k, _)| *k != kind);
+        if kind == TaskKind::Resources {
+            self.resource_in_flight = false;
+        }
+        was_in_flight
     }
 
     pub(super) fn spawn(
@@ -1203,23 +1277,34 @@ impl TaskTracker {
         backend: Arc<dyn CoreBackend>,
         cmd: CoreCommand,
         tagged_tx: mpsc::Sender<TaggedCoreMsg>,
-    ) {
+    ) -> SpawnOutcome {
         let kind = TaskKind::from_command(&cmd);
         if kind == TaskKind::Resources && self.resource_in_flight {
-            return;
+            return SpawnOutcome::AlreadyRunning;
         }
-        if kind.is_cancellable_scan()
-            && let Some((_, prev_cancel)) = self.slots.get(&kind)
+        let dedup_key = broomie_core::scan_dedup_key(&cmd);
+        let is_dedup_scan = dedup_key.is_some() || kind.is_cancellable_scan();
+        if is_dedup_scan && self.is_kind_in_flight(kind) {
+            return SpawnOutcome::AlreadyRunning;
+        }
+        if let Some(key) = dedup_key
+            && self.is_dedup_key_in_flight(key)
         {
-            prev_cancel.cancel();
+            return SpawnOutcome::AlreadyRunning;
         }
         let (cmd_module, cmd_feature) = cmd.feature_context();
+        if kind != TaskKind::Resources {
+            record_breadcrumb(BreadcrumbKind::Cmd, cmd_feature);
+        }
         let next_gen = self.slots.get(&kind).map_or(1, |(g, _)| g + 1);
         let child_cancel = self.root_cancel.child_token();
         self.slots.insert(kind, (next_gen, child_cancel.clone()));
         self.contexts
             .insert((kind, next_gen), (cmd_module, cmd_feature));
         self.in_flight.insert((kind, next_gen));
+        if let Some(key) = dedup_key {
+            self.active_dedup_keys.insert(key, (kind, next_gen));
+        }
         if kind == TaskKind::Resources {
             self.resource_in_flight = true;
         }
@@ -1306,6 +1391,7 @@ impl TaskTracker {
                 tracing::debug!(%send_err, "tagged done channel closed");
             }
         });
+        SpawnOutcome::Spawned
     }
 
     fn context(&self, kind: TaskKind, generation: u64) -> (&'static str, &'static str) {
@@ -1337,12 +1423,16 @@ impl TaskTracker {
         self.in_flight.retain(|(k, _)| *k == TaskKind::UpdateApply);
         self.contexts
             .retain(|(k, _), _| *k == TaskKind::UpdateApply);
+        self.active_dedup_keys
+            .retain(|_, (k, _)| *k == TaskKind::UpdateApply);
         self.resource_in_flight = false;
     }
 
     fn mark_done(&mut self, kind: TaskKind, generation: u64) {
         self.in_flight.remove(&(kind, generation));
         self.contexts.remove(&(kind, generation));
+        self.active_dedup_keys
+            .retain(|_, &mut (k, g)| !(k == kind && g == generation));
         if kind == TaskKind::Resources
             && self
                 .slots
@@ -1362,6 +1452,14 @@ impl TaskTracker {
             .iter()
             .filter(|(k, _)| k.busy_op().is_some())
             .count()
+    }
+}
+
+impl Drop for TaskTracker {
+    fn drop(&mut self) {
+        self.active_dedup_keys.clear();
+        self.in_flight.clear();
+        self.contexts.clear();
     }
 }
 
@@ -1465,7 +1563,7 @@ fn clear_task_pending_flags(state: &mut AppState, kind: TaskKind) {
         TaskKind::RecoveryDestCheck => {
             state.recovery_pending_export = false;
         }
-        TaskKind::RecoveryScan => {
+        TaskKind::RecoveryScan | TaskKind::ScanLostPartition => {
             state.recovery_scan_progress = None;
         }
         TaskKind::RecoveryImage => {
@@ -1473,6 +1571,13 @@ fn clear_task_pending_flags(state: &mut AppState, kind: TaskKind) {
         }
         TaskKind::CreateDdrescueImage => {
             state.ddrescue_progress = None;
+        }
+        TaskKind::RecoveryTrash => {
+            state.pending_quick_undo = false;
+            state.pending_quick_undo_restore_ids = None;
+        }
+        TaskKind::VerifyMachineBundle => {
+            state.pending_verify_bundle_path = None;
         }
         TaskKind::UpdateCheck => {
             state.update_force_after_check = false;
@@ -1506,7 +1611,7 @@ pub(super) fn apply_tagged_core_msg(
                 | CoreEvent::SlimApplied(_) => {}
                 CoreEvent::Error(msg) => {
                     if let Some(op) = kind.busy_op() {
-                        state.finish_busy(op);
+                        state.finish_busy_with_outcome(op, false, true);
                     }
                     clear_task_pending_flags(state, kind);
                     if kind == TaskKind::InspectCollectorBasketRisks
@@ -1567,6 +1672,7 @@ pub(super) fn apply_tagged_core_msg(
         TaggedCoreMsg::Done { kind, generation } => {
             let was_busy = state.is_busy;
             let was_submitting = state.elevation_modal.as_ref().is_some_and(|m| m.submitting);
+            let was_visible_progress = state.has_visible_bottom_progress();
             tracker.mark_done(kind, generation);
             if tracker.is_current(kind, generation) {
                 if let Some(op) = kind.busy_op()
@@ -1600,13 +1706,121 @@ pub(super) fn apply_tagged_core_msg(
                 state.clear_busy();
             }
             let is_submitting = state.elevation_modal.as_ref().is_some_and(|m| m.submitting);
-            was_busy != state.is_busy || was_submitting != is_submitting
+            was_busy != state.is_busy
+                || was_submitting != is_submitting
+                || was_visible_progress != state.has_visible_bottom_progress()
         }
     }
 }
 
-const FAST_UI_TICK: Duration = Duration::from_millis(150);
-const IDLE_UI_TICK: Duration = Duration::from_millis(750);
+pub(super) const FAST_UI_TICK: Duration = Duration::from_millis(150);
+pub(super) const IDLE_UI_TICK: Duration = Duration::from_millis(750);
+const DAEMON_JOBS_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+pub(super) struct DaemonJobsPollResult {
+    pub(super) status_info: Option<DaemonStatusInfo>,
+    pub(super) jobs: Option<Vec<BackgroundJobInfo>>,
+}
+
+/// Returns `true` when the background daemon jobs snapshot should be polled periodically:
+/// either at least one detached daemon job is currently `Running`, or the Jobs overlay tab is open.
+pub(super) fn should_poll_daemon_jobs(state: &AppState) -> bool {
+    state.has_running_daemon_jobs()
+        || (state.show_logs_jobs_overlay && state.logs_jobs_tab == LogsJobsOverlayTab::Jobs)
+}
+
+pub(super) async fn poll_daemon_jobs_once(dc: &dyn DaemonControl) -> DaemonJobsPollResult {
+    let (status_res, jobs_res) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(2), dc.daemon_status()),
+        tokio::time::timeout(Duration::from_secs(2), dc.list_background_jobs()),
+    );
+    DaemonJobsPollResult {
+        status_info: status_res.ok().and_then(Result::ok),
+        jobs: jobs_res.ok().and_then(Result::ok),
+    }
+}
+
+pub(super) fn apply_daemon_jobs_poll_result(
+    state: &mut AppState,
+    result: DaemonJobsPollResult,
+) -> bool {
+    let mut changed = false;
+    if let Some(info) = result.status_info
+        && state.daemon_status_info.as_ref() != Some(&info)
+    {
+        state.daemon_status_info = Some(info);
+        changed = true;
+    }
+    if let Some(jobs) = result.jobs
+        && state.apply_daemon_jobs_snapshot(jobs)
+    {
+        changed = true;
+    }
+    changed
+}
+
+fn spawn_daemon_jobs_poll_unconditional(
+    backend: &Arc<dyn CoreBackend>,
+    daemon_jobs_in_flight: &mut bool,
+    poll_tx: &mpsc::Sender<DaemonJobsPollResult>,
+) -> bool {
+    if *daemon_jobs_in_flight {
+        return false;
+    }
+    let Some(dc) = backend.daemon_control() else {
+        return false;
+    };
+    *daemon_jobs_in_flight = true;
+    let tx = poll_tx.clone();
+    tokio::spawn(async move {
+        let res = poll_daemon_jobs_once(dc.as_ref()).await;
+        drop(tx.send(res).await);
+    });
+    true
+}
+
+pub(super) fn maybe_spawn_daemon_jobs_poll(
+    backend: &Arc<dyn CoreBackend>,
+    state: &AppState,
+    daemon_jobs_in_flight: &mut bool,
+    poll_tx: &mpsc::Sender<DaemonJobsPollResult>,
+) -> bool {
+    if !should_poll_daemon_jobs(state) {
+        return false;
+    }
+    spawn_daemon_jobs_poll_unconditional(backend, daemon_jobs_in_flight, poll_tx)
+}
+
+pub(super) fn dispatch_core_command_in_tui(
+    tracker: &mut TaskTracker,
+    state: &mut AppState,
+    backend: &Arc<dyn CoreBackend>,
+    cmd: CoreCommand,
+    core_tx: &mpsc::Sender<TaggedCoreMsg>,
+) -> SpawnOutcome {
+    let kind = TaskKind::from_command(&cmd);
+    if let Some(key) = broomie_core::scan_dedup_key(&cmd)
+        && state.has_running_daemon_job_for_key(key)
+    {
+        if let Some(op) = kind.busy_op()
+            && !tracker.has_in_flight_busy_op(op)
+        {
+            state.clear_unspawned_busy_op(op);
+        }
+        return SpawnOutcome::AlreadyRunning;
+    }
+    let outcome = tracker.spawn(backend.clone(), cmd, core_tx.clone());
+    if outcome == SpawnOutcome::Spawned {
+        if let Some(op) = kind.busy_op() {
+            state.upsert_active_task(op, kind, None, None, None);
+        }
+    } else if let Some(op) = kind.busy_op()
+        && !tracker.has_in_flight_busy_op(op)
+    {
+        state.clear_unspawned_busy_op(op);
+    }
+    outcome
+}
 
 enum AsyncElevationProbeMsg {
     PasswordlessProbe {
@@ -1619,12 +1833,19 @@ enum AsyncElevationProbeMsg {
     },
     PermissionsProbed(crate::app::SystemPermissionsSnapshot),
     PermissionsGranted(crate::app::SystemPermissionsSnapshot),
+    SigningStabilized(Result<broomie_core::macos_signing::StabilizeSigningReport, String>),
 }
 
-/// Returns the UI tick interval for [`run_tui`]: fast (`150ms`) while busy or toast
-/// animations are active, and relaxed (`750ms`) when completely idle.
+/// Returns the UI tick interval for [`run_tui`]: fast (`150ms`) while busy, detached daemon
+/// jobs, or toast/completion animations are active, and relaxed (`750ms`) when completely idle.
 pub fn tui_ui_tick_interval(state: &AppState) -> Duration {
-    if state.is_busy || !state.toasts.is_empty() {
+    if state.is_busy
+        || !state.active_tasks.is_empty()
+        || state.has_running_daemon_jobs()
+        || !state.toasts.is_empty()
+        || state.active_undo_banner.is_some()
+        || state.last_completed_job.is_some()
+    {
         FAST_UI_TICK
     } else {
         IDLE_UI_TICK
@@ -1657,14 +1878,17 @@ pub async fn run_tui(
     )
     .with_runtime_info(backend.runtime_info())
     .with_read_only(backend.is_read_only());
+    record_breadcrumb(BreadcrumbKind::Lifecycle, "tui.startup");
 
     let (core_tx, mut core_rx) = mpsc::channel::<TaggedCoreMsg>(128);
     let (input_tx, mut input_rx) = mpsc::channel::<CrosstermEvent>(128);
     let (clip_tx, mut clip_rx) = mpsc::channel::<ClipboardResult>(16);
     let (elev_probe_tx, mut elev_probe_rx) = mpsc::channel::<AsyncElevationProbeMsg>(16);
+    let (daemon_poll_tx, mut daemon_poll_rx) = mpsc::channel::<DaemonJobsPollResult>(4);
     let cancel = CancellationToken::new();
     let mut tracker = TaskTracker::new(cancel.clone());
     let clipboard_worker = PersistentClipboard::spawn(clip_tx)?;
+    let mut daemon_jobs_in_flight = false;
 
     // Background crossterm event reader thread (stopped & joined whenever suspending for elevation)
     let mut input_reader = Some(InputReaderHandle::spawn(input_tx.clone())?);
@@ -1695,21 +1919,27 @@ pub async fn run_tui(
         );
     }
     let mut pending_effects: VecDeque<TuiEffect> = VecDeque::new();
+    let mut startup_daemon_refreshed = false;
     for effect in state.effects_for_tab_entry() {
         match effect {
             TuiEffect::DispatchCore(cmd) => {
-                tracker.spawn(backend.clone(), cmd, core_tx.clone());
+                dispatch_core_command_in_tui(&mut tracker, &mut state, &backend, cmd, &core_tx);
             }
             TuiEffect::SilentRefreshDaemonJobs => {
                 refresh_daemon_jobs_silently(&backend, &mut state).await;
+                startup_daemon_refreshed = true;
             }
             other => pending_effects.push_back(other),
         }
+    }
+    if !startup_daemon_refreshed {
+        spawn_daemon_jobs_poll_unconditional(&backend, &mut daemon_jobs_in_flight, &daemon_poll_tx);
     }
 
     let mut resource_tick = tokio::time::interval(Duration::from_secs(2));
     resource_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut next_ui_tick = tokio::time::Instant::now() + tui_ui_tick_interval(&state);
+    let mut next_daemon_poll = tokio::time::Instant::now() + DAEMON_JOBS_POLL_INTERVAL;
 
     let mut last_diag_id = global_diagnostics().latest_id();
     let mut running = true;
@@ -1722,7 +1952,7 @@ pub async fn run_tui(
                     break;
                 }
                 TuiEffect::DispatchCore(cmd) => {
-                    tracker.spawn(backend.clone(), cmd, core_tx.clone());
+                    dispatch_core_command_in_tui(&mut tracker, &mut state, &backend, cmd, &core_tx);
                 }
                 TuiEffect::CopyClipboard(cmd_str) => {
                     clipboard_worker.copy_async(cmd_str);
@@ -1942,8 +2172,9 @@ pub async fn run_tui(
                         }
                         match jobs_res {
                             Ok(Ok(jobs)) => {
-                                state.daemon_background_jobs = jobs;
-                                state.mark_dirty_and_clamp_selections();
+                                state.apply_daemon_jobs_snapshot(jobs);
+                                next_daemon_poll =
+                                    tokio::time::Instant::now() + DAEMON_JOBS_POLL_INTERVAL;
                                 let msg = tr_pick(
                                     state.language,
                                     &format!(
@@ -1978,8 +2209,12 @@ pub async fn run_tui(
                     }
                 }
                 TuiEffect::SilentRefreshDaemonJobs => {
-                    if refresh_daemon_jobs_silently(&backend, &mut state).await {
-                        needs_redraw = true;
+                    if spawn_daemon_jobs_poll_unconditional(
+                        &backend,
+                        &mut daemon_jobs_in_flight,
+                        &daemon_poll_tx,
+                    ) {
+                        next_daemon_poll = tokio::time::Instant::now() + DAEMON_JOBS_POLL_INTERVAL;
                     }
                 }
                 TuiEffect::PrepareAndApplyForceUpdate {
@@ -2003,9 +2238,13 @@ pub async fn run_tui(
                     if let Some(dc) = backend.daemon_control() {
                         match dc.cancel_background_job(job_id.clone()).await {
                             Ok(cancelled) => {
-                                if let Ok(jobs) = dc.list_background_jobs().await {
-                                    state.daemon_background_jobs = jobs;
+                                if let Ok(jobs) = dc.list_background_jobs().await
+                                    && state.apply_daemon_jobs_snapshot(jobs)
+                                {
+                                    needs_redraw = true;
                                 }
+                                next_daemon_poll =
+                                    tokio::time::Instant::now() + DAEMON_JOBS_POLL_INTERVAL;
                                 let msg = if cancelled {
                                     format!("Cancelled daemon job {job_id}")
                                 } else {
@@ -2017,6 +2256,14 @@ pub async fn run_tui(
                                 state.set_banner(StatusLevel::Error, err.to_string());
                             }
                         }
+                    }
+                }
+                TuiEffect::CancelActiveTask(kind) => {
+                    let cancelled = tracker.cancel_kind(kind);
+                    clear_task_pending_flags(&mut state, kind);
+                    state.cancel_active_task_by_kind(kind);
+                    if cancelled {
+                        needs_redraw = true;
                     }
                 }
                 TuiEffect::ShutdownDaemon { graceful } => {
@@ -2112,6 +2359,20 @@ pub async fn run_tui(
                         }
                     });
                 }
+                TuiEffect::StabilizeMacosSigning => {
+                    let tx = elev_probe_tx.clone();
+                    tokio::spawn(async move {
+                        let res = tokio::task::spawn_blocking(
+                            super::permissions::stabilize_macos_signing_for_tui,
+                        )
+                        .await
+                        .unwrap_or_else(|e| Err(format!("signing join error: {e}")));
+                        drop(
+                            tx.send(AsyncElevationProbeMsg::SigningStabilized(res))
+                                .await,
+                        );
+                    });
+                }
                 TuiEffect::RunElevated { item, plan } => {
                     // Stop & join stdin reader before entering cooked mode for sudo/elevation
                     if let Some(mut reader) = input_reader.take() {
@@ -2146,6 +2407,9 @@ pub async fn run_tui(
                     }
                     let kind = TaskKind::from_command(&cmd);
                     let (cmd_module, cmd_feature) = cmd.feature_context();
+                    if kind != TaskKind::Resources {
+                        record_breadcrumb(BreadcrumbKind::Cmd, cmd_feature);
+                    }
                     let child_cancel = cancel.child_token();
                     let (local_tx, mut local_rx) = mpsc::channel::<CoreEvent>(64);
                     guard.suspend()?;
@@ -2230,6 +2494,9 @@ pub async fn run_tui(
         if next_ui_tick > desired_tick {
             next_ui_tick = desired_tick;
         }
+        let daemon_poll_due = !daemon_jobs_in_flight
+            && should_poll_daemon_jobs(&state)
+            && backend.daemon_control().is_some();
 
         tokio::select! {
             biased;
@@ -2291,6 +2558,25 @@ pub async fn run_tui(
                         state.system_permissions = snap;
                         state.mark_dirty_and_clamp_selections();
                     }
+                    AsyncElevationProbeMsg::SigningStabilized(res) => {
+                        state.signing_stabilizing = false;
+                        match res {
+                            Ok(report) => {
+                                state.last_signing_report = Some(report);
+                                state.set_banner(
+                                    StatusLevel::Success,
+                                    tr(state.language, "permissions.signing_stabilized_ok"),
+                                );
+                                pending_effects.push_back(TuiEffect::ProbeSystemPermissions {
+                                    probe_user_folders: false,
+                                });
+                            }
+                            Err(err) => {
+                                state.set_banner(StatusLevel::Error, err);
+                            }
+                        }
+                        state.mark_dirty_and_clamp_selections();
+                    }
                 }
             }
             core_opt = core_rx.recv() => {
@@ -2312,7 +2598,16 @@ pub async fn run_tui(
                     needs_redraw = true;
                 }
                 for cmd in crate::app::take_post_event_commands(&mut state) {
-                    tracker.spawn(backend.clone(), cmd, core_tx.clone());
+                    dispatch_core_command_in_tui(&mut tracker, &mut state, &backend, cmd, &core_tx);
+                }
+            }
+            Some(poll_res) = daemon_poll_rx.recv() => {
+                daemon_jobs_in_flight = false;
+                next_daemon_poll = tokio::time::Instant::now() + DAEMON_JOBS_POLL_INTERVAL;
+                if backend.daemon_control().is_some()
+                    && apply_daemon_jobs_poll_result(&mut state, poll_res)
+                {
+                    needs_redraw = true;
                 }
             }
             Some(clip_res) = clip_rx.recv() => {
@@ -2321,6 +2616,15 @@ pub async fn run_tui(
             }
             _ = resource_tick.tick() => {
                 tracker.spawn(backend.clone(), CoreCommand::SampleResources, core_tx.clone());
+            }
+            _ = tokio::time::sleep_until(next_daemon_poll), if daemon_poll_due => {
+                maybe_spawn_daemon_jobs_poll(
+                    &backend,
+                    &state,
+                    &mut daemon_jobs_in_flight,
+                    &daemon_poll_tx,
+                );
+                next_daemon_poll = tokio::time::Instant::now() + DAEMON_JOBS_POLL_INTERVAL;
             }
             _ = tokio::time::sleep_until(next_ui_tick) => {
                 let new_diags = global_diagnostics().entries_since(last_diag_id);
@@ -2331,10 +2635,17 @@ pub async fn run_tui(
                     }
                     needs_redraw = true;
                 }
-                if state.prune_expired_toasts(Instant::now()) {
+                let now = Instant::now();
+                if state.prune_expired_toasts(now) {
                     needs_redraw = true;
                 }
-                if state.is_busy {
+                if state.prune_expired_completed_job(now) {
+                    needs_redraw = true;
+                }
+                if state.is_busy
+                    || !state.active_tasks.is_empty()
+                    || state.has_running_daemon_jobs()
+                {
                     state.throbber_state.calc_next();
                     needs_redraw = true;
                 }
@@ -2430,19 +2741,8 @@ async fn refresh_daemon_jobs_silently(
     let Some(dc) = backend.daemon_control() else {
         return false;
     };
-    let mut changed = false;
-    if let Ok(Ok(info)) = tokio::time::timeout(Duration::from_secs(2), dc.daemon_status()).await {
-        state.daemon_status_info = Some(info);
-        changed = true;
-    }
-    if let Ok(Ok(jobs)) =
-        tokio::time::timeout(Duration::from_secs(2), dc.list_background_jobs()).await
-    {
-        state.daemon_background_jobs = jobs;
-        state.mark_dirty_and_clamp_selections();
-        changed = true;
-    }
-    changed
+    let result = poll_daemon_jobs_once(dc.as_ref()).await;
+    apply_daemon_jobs_poll_result(state, result)
 }
 
 pub(super) async fn prepare_force_update_backend(

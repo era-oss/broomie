@@ -490,8 +490,13 @@ pub async fn run_clean(
         } else {
             String::new()
         };
+        let trash_elev_suffix = if elevated_count > 0 && mode == DeletionMode::Trash {
+            " (Elevated system items cannot move to Trash and will be permanently removed.)"
+        } else {
+            ""
+        };
         let prompt = format!(
-            "Proceed to clean {} item(s) ({}){} using {mode:?} mode?",
+            "Proceed to clean {} item(s) ({}){} using {mode:?} mode?{trash_elev_suffix}",
             selected_items.len(),
             format_bytes(total_bytes),
             elev_note
@@ -508,6 +513,8 @@ pub async fn run_clean(
         && elevated_count > 0
         && wants_elevation
     {
+        let allow_permanent_for_elevated =
+            !args.yes && mode == DeletionMode::Trash && elevated_count > 0;
         let clean_events = execute_elevated_clean(
             backend,
             password_policy,
@@ -516,6 +523,7 @@ pub async fn run_clean(
             elevated_count,
             args.elevate,
             args.password_stdin,
+            allow_permanent_for_elevated,
             &profile_info,
         )
         .await?;
@@ -556,6 +564,7 @@ async fn execute_elevated_clean(
     elevated_count: usize,
     elevate_flag: bool,
     password_stdin_flag: bool,
+    allow_permanent_for_elevated: bool,
     profile: &PlatformProfile,
 ) -> miette::Result<Vec<CoreEvent>> {
     if !profile.supports_password_elevation() {
@@ -575,6 +584,7 @@ async fn execute_elevated_clean(
                 mode,
                 allow_active: false,
                 credential: ElevationCredential::NativePrompt,
+                allow_permanent_for_elevated,
             },
         )
         .await;
@@ -593,6 +603,7 @@ async fn execute_elevated_clean(
                 mode,
                 allow_active: false,
                 credential: ElevationCredential::Password(pwd),
+                allow_permanent_for_elevated,
             },
         )
         .await
@@ -607,6 +618,7 @@ async fn execute_elevated_clean(
                 mode,
                 allow_active: false,
                 credential: ElevationCredential::Password(ElevationPassword::new(String::new())),
+                allow_permanent_for_elevated,
             },
         )
         .await
@@ -636,6 +648,7 @@ async fn execute_elevated_clean(
                     mode,
                     allow_active: false,
                     credential: ElevationCredential::Password(pwd),
+                    allow_permanent_for_elevated,
                 },
             )
             .await

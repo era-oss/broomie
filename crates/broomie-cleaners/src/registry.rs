@@ -7,6 +7,7 @@ use broomie_platform::{
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 
 use crate::browser::ServiceWorkerCacheCleaner;
 use crate::cloud::CloudDehydrationCleaner;
@@ -265,24 +266,38 @@ async fn run_scan_phase(
                 return Err(CleanerError::Cancelled);
             }
             let meta = module.meta();
-            match module.scan(ctx, cancel).await {
-                Ok(items) => Ok((idx, items)),
-                Err(CleanerError::Cancelled) => Err(CleanerError::Cancelled),
-                Err(err) => {
-                    tracing::warn!(
-                        module = %meta.id,
-                        cleaner = %meta.name,
-                        category = ?meta.category,
-                        error = %err,
-                        "cleaner module scan failed"
-                    );
-                    Err(CleanerError::ModuleScanFailed {
-                        module_id: meta.id,
-                        module_name: meta.name,
-                        message: err.to_string(),
-                    })
+            let scan_span = tracing::info_span!("cleaner_scan", module = %meta.id);
+            async move {
+                match module.scan(ctx, cancel).await {
+                    Ok(items) => Ok((idx, items)),
+                    Err(CleanerError::Cancelled) => Err(CleanerError::Cancelled),
+                    Err(err) => {
+                        let (io_kind, os_errno) = match &err {
+                            CleanerError::Io(io_err) => {
+                                (Some(io_err.kind()), io_err.raw_os_error())
+                            }
+                            _ => (None, None),
+                        };
+                        tracing::warn!(
+                            module = %meta.id,
+                            cleaner = %meta.name,
+                            category = ?meta.category,
+                            ?io_kind,
+                            os_errno,
+                            error_code = "CLEANER_SCAN",
+                            error = %err,
+                            "cleaner module scan failed"
+                        );
+                        Err(CleanerError::ModuleScanFailed {
+                            module_id: meta.id,
+                            module_name: meta.name,
+                            message: err.to_string(),
+                        })
+                    }
                 }
             }
+            .instrument(scan_span)
+            .await
         });
     }
 

@@ -182,6 +182,7 @@ async fn populated_state_with(backend: Arc<dyn CoreBackend>) -> (Arc<dyn CoreBac
                 min_size_bytes: 1024,
                 min_age_days: Some(30),
                 top: 10,
+                include_cloud_placeholders: false,
             },
         },
         CoreCommand::FindDuplicates {

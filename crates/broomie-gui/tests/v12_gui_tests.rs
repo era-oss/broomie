@@ -71,6 +71,7 @@ async fn dashboard_agent_cost_mini_widget_and_bloat_jump_to_usage_cost() {
     let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
     let adapter = GuiAdapter::new(Arc::clone(&backend));
     let mut state = adapter.initial_state();
+    state.ui_mode = broomie_gui::state::GuiUiMode::Power;
     adapter
         .refresh_section(&mut state, GuiSection::Dashboard)
         .await
