@@ -5,34 +5,50 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.0.0](https://github.com/era-oss/broomie/releases/tag/v1.0.0) - 2026-12-07
-
-Broomie **`v1.0.0 GA`** consolidates Milestones 1–5 (`v0.10.0` through `v0.14.0`) with full security & safety audit probes, supply-chain integrity verification, reproducible `--release` performance benchmarks, EN/VI documentation, deterministic manpage/completions, and cross-OS packaging.
+## [1.1.0](https://github.com/era-oss/broomie/releases/tag/v1.1.0) - 2026-12-08
 
 ### Added
 
-- **v0.10.0 — SafetyGuard Performance, Auditable Scripts & Recovery Foundations:**
-  - `SafetyGuard` single-walk `openat(..., O_NOFOLLOW | O_CLOEXEC)` validation (`>= 5.0x` 50k-file speedup), `--emit-script` (`.sh`/`.ps1`), SIMD/Aho-Corasick double-buffered carver (`>= 4.0x` speedup), and `60fps` virtualized GUI/TUI table rendering.
-- **v0.11.0 — Space Lens 3.0, Media Dupes 2.0 & 6-Hub IA:**
-  - 6-Hub GUI navigation (`Overview`, `Clean`, `Storage`, `Recovery`, `Live`, `System` with `Clean` & `Recovery` strictly separated), 10-tab + `Logs`/`Jobs` overlay TUI, Space Lens 3.0 (4 views: `Treemap`, `Sunburst`, `MillerColumns`, `FlatFiles` + `Allocated`/`Apparent` basis + Volume Space Reconciler + `ncdu2` Zstd snapshots), 5-second irreversible countdown undo bar, and Media Dupes 2.0 (zero auto-select for similars, difference badges, adaptive selection learning).
-- **v0.12.0 — AI Command Center 2.0, `broomie secret-run` & Signed Proposals:**
-  - Incremental `ccusage` JSONL token/prompt-cache/5h-burn-rate/USD telemetry (`< 50ms` incremental / `< 5ms` stat hit on 500+ MiB logs), MCP Supply-Chain Security 2.0 & Behavioral Firewall, Agent Flight Recorder (`flight_vault` CoW checkpoints & `rewind`), Git Worktree CoW Reflink (`worktree-create`, `worktree-dedupe`, `worktree-prune`), `broomie secret-run` OS Keychain injection, and `SignedCleanupProposal` (`broomie://plan/<hash>`) verification/application (`broomie plan verify/apply`).
-- **v0.13.0 — Opt-In `broomie-helper`, Ambient Tray, Network Time Machine, Uninstaller 2.0 & `.bqv` Quarantine:**
-  - New `broomie-helper` crate (13-crate workspace) with peer-authenticated Unix socket / Windows Named Pipe IPC, strictly 4 typed RPCs + `Ping`, and Linux CO-RE eBPF with automatic `UserSpaceFallback`.
-  - Prewarmed Ambient Tray Live Popover (`< 80ms`), Floating Mini-Widget, and 15-second Screen Cleaning Mode overlay.
-  - Network Time Machine (`SCHEMA_V11` 30-day rollups), pure-Rust offline `.mmdb` GeoIP/ASN reader, 6,000+ service/port catalog, Anomaly Alerts + Silent Mode, bounded `.pcap` export/inspect, sustained Trigger Rules, Cgroup/Bundle App Groups, ProBalance-Lite, Reversible App Sleep (`broomie sleep`), File Locksmith (`broomie monitor --locks`), Uninstaller 2.0 (300+ blueprints, 4-tier BCU confidence, batch queue, `--reset`, `--force`), `Winapp2.ini` safety linter, Deep Dev & Media Hygiene Pack (`broomie hygiene-deep`), local PUP scanner, and ChaCha20-Poly1305 `.bqv` Quarantine Vault (`broomie quarantine`).
-- **v0.14.0 — Pro Data Recovery Suite (Stages A/B/C) & Homelab Extensions:**
-  - Strictly `O_RDONLY` recovery Stages A/B/C: 7-filesystem-family metadata undelete (`NTFS`, `FAT`/`exFAT`, `ext2–4` HTree/JBD2, `HFS+`, `APFS`, `Btrfs`, `XFS`), pure-Rust in-RAM LUKS2/BitLocker/FileVault unlock (`broomie recover unlock`, `ZeroizeOnDrop`), reference-free ACR camera video stitcher (`broomie recover acr-stitch`), Virtual Software RAID 0/1/5/6 (`GF(2^8)` Reed-Solomon)/10/`mdadm` v1.2/Synology SHR (`broomie recover raid-scan`), GNU `ddrescue -m`/destination-only `--fill-mode`/thermal pause (`> 55°C` / `<= 48°C`), streaming `untrunc` (`repair-mp4`), MACB `mactime` timelines, 4 MiB unallocated keyword/regex search, `BNSRLB01` NSRL Bloom filter, and `snapper diff`/rollback.
-  - DriveDx SMART storytelling, SSD TRIM/healthy-only benchmark, pure-Rust PDF 1.4 RMA diagnostic bundles, and Emergency Pre-Failure Evacuation (`broomie smart`).
-  - Homelab extensions: read-only `broomie analyze ssh://`, non-shell cascading `broomie upgrade --remote`, opt-in localhost-default Prometheus `/metrics` (`broomie status --prometheus`), ECMP multi-flow traceroute (`broomie network ecmp`), Bluetooth peripheral batteries, and per-process Energy Impact (`PowerScore`).
-- **v1.0.0 GA — Feature Freeze, Audits, Benchmarks, Docs & Cross-OS Packaging:**
-  - Workspace bumped to `1.0.0` across all 13 crates (`broomie --version` → `broomie 1.0.0`, `broomie-mcp` `serverInfo.version` → `"1.0.0"`), **41 strictly read-only MCP tools**, deterministic pure-Rust `broomie manpage` + `packaging/man/broomie.1`, and `v100_security_audit`, `v100_supply_chain_audit`, `v100_ia_antiscope_audit`, and `v100_packaging_and_docs_audit` gates.
-  - Reproducible `--release` benchmark harness (`scripts/bench/run_v100_benchmarks.sh`) across 9 canonical SLAs, offline supply-chain audit (`scripts/audit/supply_chain_audit.sh`), full EN & VI documentation (`docs/` & `docs/vi/`), and Linux/macOS/Windows packaging (`AUR`, `AppImage`, `Flatpak`, `.deb`, `.rpm`, `Homebrew`, `WinGet`, `Scoop`, `.msi`).
+- **workspace:** Overhaul GUI/TUI UX, macOS signing, elevated safety, and deps ([cf890c4](https://github.com/era-oss/broomie/commit/cf890c4eb4a4204d461705448b7766e7e74ab8bd))
 
 ### Fixed
 
-- **ci,cross-platform:** Harden Windows Btrfs/blocker test parity, macOS `git-optimize` isolation, and `#[cfg(unix)]` daemon test gating ([1971e6d](https://github.com/era-oss/broomie/commit/1971e6d), [97c7d87](https://github.com/era-oss/broomie/commit/97c7d87), [d73f6de](https://github.com/era-oss/broomie/commit/d73f6de), [fc1250c](https://github.com/era-oss/broomie/commit/fc1250c))
+- **core,cleaners:** Fix macOS dmg/signing checks, codex tmp symlink safety, and persisted log parsing ([15e1bb5](https://github.com/era-oss/broomie/commit/15e1bb5ed90c47b5e8e3e4e6560f68e8d04ca6d9))
+- **core,cleaners,gui:** Handle mise shim Go modcache cleanup safely and fix macOS clippy ([917ae37](https://github.com/era-oss/broomie/commit/917ae3729db433e909c924f714fdfc0aade95c4a))
+## [1.0.0](https://github.com/era-oss/broomie/releases/tag/v1.0.0) - 2026-12-07
 
+### Fixed
+
+- **ci:** Resolve Windows and macOS clippy lints in platform, helper, and monitor ([a64ffb7](https://github.com/era-oss/broomie/commit/a64ffb7c971cdae0378536cb7e10d0cce5671bec))
+- **ci:** Resolve remaining Windows and macOS clippy lints across cleaners, analyzer, and monitor ([34d360f](https://github.com/era-oss/broomie/commit/34d360f2d36e33009e80021117f5ee06956da046))
+- **ci:** Fix MIB_TCP6ROW initializer on Windows and lock_report binding on macOS ([8365ff8](https://github.com/era-oss/broomie/commit/8365ff8478f7fe5ac6130a11bd45da9bca2d0e81))
+- **ci:** Resolve remaining Windows cfg(unix) clippy lints in core and recovery ([af8245f](https://github.com/era-oss/broomie/commit/af8245f41790a2fb516cb191d74d16550838199f))
+- **ci:** Resolve macOS APFS path and single-disk parity issues ([ea88d0b](https://github.com/era-oss/broomie/commit/ea88d0b077fad6ada8f124b43335038b11d15040))
+- **ci:** Ungate cross-platform check_destination import in challenger_v14_recovery_probes ([b280099](https://github.com/era-oss/broomie/commit/b280099e7000f31cc2f33f460d77848c2111d55f))
+- **ci:** Canonicalize existing prefix of uncreated ephemeral cache roots ([c0d7297](https://github.com/era-oss/broomie/commit/c0d7297e21482caa7926b25945cb7300206ec912))
+- **ci:** Gate unix-only test imports under cfg(unix) for Windows clippy ([65ffbe5](https://github.com/era-oss/broomie/commit/65ffbe58b74f3c7a10f9933d72c150de449f6c5f))
+- **ci:** Differentiate debug vs release tray popover render budgets ([6872d9e](https://github.com/era-oss/broomie/commit/6872d9ebdf64a5f753a483440159b76e2210bdfc))
+- **cleaners:** Fall back to serial walk on jwalk rayon busy timeouts ([eb25729](https://github.com/era-oss/broomie/commit/eb25729db9fd8a902e48514e78aa90191935d972))
+- **ci:** Remove trailing return in windows cfg block in port_expansions ([69fe32b](https://github.com/era-oss/broomie/commit/69fe32bd25ab4978675d2b0bdeeae98b810a632f))
+- **ci:** Gate unix-only test helpers and imports for Windows clippy ([5ec3f19](https://github.com/era-oss/broomie/commit/5ec3f19b59333b462a36416dbe393e8a276f68d1))
+- **ci:** Make wipe-free cancellation deterministic and raise bundle probe timeout ([802e696](https://github.com/era-oss/broomie/commit/802e69632240abc54e480a2aca714a1b5a513f83))
+- **ci:** Fix Windows Clippy unused imports in main_tests and TempDir type in v14_core_and_safety_tests ([e3c0ee9](https://github.com/era-oss/broomie/commit/e3c0ee9b39e913686a9c7a781a6dd99089c1eda9))
+- **monitor:** Verify live OS PID identity on macOS ProBalance and isolate synthetic test PIDs ([4f13104](https://github.com/era-oss/broomie/commit/4f13104338915a000b9d92b6313ddc4098d41b82))
+- **ci:** Eliminate cfg-only unused_mut in Windows security and safety tests ([38117b0](https://github.com/era-oss/broomie/commit/38117b0a63c9a8eeabb5903c865d4b5d3965b853))
+- **platform:** Add proc_pidpath identity fallback and align probalance test expectations ([9784601](https://github.com/era-oss/broomie/commit/97846013af30b244c18f29859a40549701c5812b))
+- **ci:** Use imported SafetyError in v0_11_0_core for Windows clippy ([f0df01b](https://github.com/era-oss/broomie/commit/f0df01b89a997d7875b20228fcbbbe6186084521))
+- **windows:** Resolve MSVC stack limit and cross-platform test compatibility ([ff61788](https://github.com/era-oss/broomie/commit/ff61788dd0eb23518dd0c0101fb67f547830168d))
+- **windows:** Query fallback compressed size, enlarge layout thread stack, and avoid admin DISM in daemon test ([648fd7d](https://github.com/era-oss/broomie/commit/648fd7d0c89a7877af3c61421d6d5294be273ee2))
+
+### CI
+
+- Raise matrix job timeout from 35 to 55 minutes for Windows test and cache saving ([c15dd1d](https://github.com/era-oss/broomie/commit/c15dd1dfc2d32bcaf1c705df3dab184f6c3afe0e))
+
+### Testing
+
+- **platform:** Cover live_process_name_matches across all OS targets ([d2894e1](https://github.com/era-oss/broomie/commit/d2894e11bb9355c1a39a3403adf895ba900c1ba2))
+- **core:** Allow v14 SmartFailureTransitionAlert before health and SMART events ([5c654a2](https://github.com/era-oss/broomie/commit/5c654a277468c4339b12f7f8b57c9a6fa4c0fe8e))
+- **monitor:** Tolerate debug-mode shared-runner jitter in 500MiB usage test ([c4cdb52](https://github.com/era-oss/broomie/commit/c4cdb527aa6174e76325c5b9c87f998c681c4e0f))
 ## [0.9.1](https://github.com/era-oss/broomie/releases/tag/v0.9.1) - 2026-12-06
 
 ### Fixed
@@ -41,7 +57,6 @@ Broomie **`v1.0.0 GA`** consolidates Milestones 1–5 (`v0.10.0` through `v0.14.
 - **ci,cleaners:** Avoid let_underscore_must_use on Windows in is_same_device_dir ([d73f6de](https://github.com/era-oss/broomie/commit/d73f6de45c5517e789416e6246efbacee9f51b25))
 - **ci,tests:** Gate unix-only daemon_tests imports under cfg(unix) ([97c7d87](https://github.com/era-oss/broomie/commit/97c7d87dd2e8ef439af41487bc2f8c4de54ce5b9))
 - **ci,cross-platform:** Fix Windows Btrfs/blocker test parity and isolate macOS git-optimize test ([1971e6d](https://github.com/era-oss/broomie/commit/1971e6d2ec084dfdbd921bc8ddad74c4e0d2cec5))
-
 ## [0.9.0](https://github.com/era-oss/broomie/releases/tag/v0.9.0) - 2026-12-05
 
 ### Added

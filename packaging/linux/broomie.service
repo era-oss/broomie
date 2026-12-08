@@ -1,5 +1,5 @@
 [Unit]
-Description=Broomie Background Telemetry & Hygiene Daemon (v1.0.0)
+Description=Broomie Background Telemetry & Hygiene Daemon (v1.1.0)
 Documentation=https://github.com/era-oss/broomie
 After=default.target
 

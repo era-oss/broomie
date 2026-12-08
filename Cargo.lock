@@ -589,7 +589,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-analyzer"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "aho-corasick",
  "blake3",
@@ -617,7 +617,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-cleaners"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "async-trait",
  "broomie-platform",
@@ -643,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-cli"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "broomie-core",
  "broomie-mcp",
@@ -665,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -702,7 +702,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-gui"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "broomie-core",
  "broomie-i18n",
@@ -724,7 +724,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-helper"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "broomie-platform",
  "libc",
@@ -741,14 +741,14 @@ dependencies = [
 
 [[package]]
 name = "broomie-i18n"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "broomie-mcp"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "broomie-core",
  "serde",
@@ -762,7 +762,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-monitor"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "broomie-platform",
  "broomie-storage",
@@ -785,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-platform"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "directories",
  "libc",
@@ -802,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-recovery"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "aho-corasick",
  "blake3",
@@ -829,7 +829,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-storage"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "broomie-platform",
  "chrono",
@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-tui"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "arboard",
  "broomie-core",

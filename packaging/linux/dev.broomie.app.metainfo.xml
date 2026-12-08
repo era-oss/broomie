@@ -50,6 +50,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.1.0" date="2026-12-08">
+      <description>
+        <p>Broomie v1.1.0 release.</p>
+      </description>
+    </release>
     <release version="1.0.0" date="2026-12-07">
       <description>
         <p>Broomie v1.0.0 GA release with 6-Hub GUI, 10-tab TUI, 41 read-only MCP tools, opt-in broomie-helper, Pro Recovery Stages A/B/C, and cross-OS packaging.</p>
