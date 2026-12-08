@@ -37,6 +37,14 @@ const DIAGNOSTICS_STATE_FILENAME: &str = "diagnostics_state.json";
 const WINIT_MACOS_WINDOW_DELEGATE_TARGET: &str = "winit::platform_impl::macos::window_delegate";
 const WINIT_INVALID_DISPLAY_ID_MSG: &str = "got screen with invalid display ID";
 
+fn is_routine_session_banner(level: DiagnosticLevel, source: &str, message: &str) -> bool {
+    let msg = message.trim();
+    level == DiagnosticLevel::Info
+        && source.starts_with("broomie")
+        && msg.starts_with("broomie-")
+        && msg.ends_with(" session started")
+}
+
 /// Returns `true` for known benign upstream third-party warnings (never `ERROR`, never
 /// `broomie*` sources) that should be suppressed from live diagnostics, persisted `broomie.log`,
 /// and UI logs.
@@ -215,6 +223,23 @@ pub fn classify_clean_outcome_error(error_msg: &str) -> (DiagnosticCategory, &'s
     }
 }
 
+fn extract_error_code_from_detail(detail: Option<&str>) -> Option<&str> {
+    let detail = detail?;
+    for line in detail.lines() {
+        if let Some(code) = line.split_whitespace().find_map(|tok| {
+            let raw_val = tok.strip_prefix("error_code=")?;
+            let val = raw_val
+                .trim()
+                .trim_end_matches([',', ';'])
+                .trim_matches(['"', '\'']);
+            (!val.is_empty()).then_some(val)
+        }) {
+            return Some(code);
+        }
+    }
+    None
+}
+
 /// Infers a [`DiagnosticCategory`] deterministically from event source, message, detail, and OS errno.
 #[must_use]
 pub fn infer_diagnostic_category(
@@ -225,14 +250,62 @@ pub fn infer_diagnostic_category(
 ) -> DiagnosticCategory {
     let text_has =
         |needle: &str| message.contains(needle) || detail.is_some_and(|d| d.contains(needle));
-    let text_has_ci = |needle: &str| {
-        contains_ascii_ignore_case(message, needle)
-            || detail.is_some_and(|d| contains_ascii_ignore_case(d, needle))
-    };
+    let is_tcc_signal = os_errno == Some(1)
+        || text_has("TCC")
+        || text_has("Full Disk Access")
+        || text_has("Operation not permitted");
 
-    if text_has("Cloud-only")
+    if let Some(code) = extract_error_code_from_detail(detail) {
+        if code == ELEVATED_TRASH_UNSUPPORTED_ERROR_CODE {
+            return DiagnosticCategory::Elevation;
+        }
+        if code.starts_with("IPC_") {
+            return DiagnosticCategory::Ipc;
+        }
+        if code.starts_with("DAEMON_") {
+            return DiagnosticCategory::Daemon;
+        }
+        if code.starts_with("FS_WALK_") {
+            return DiagnosticCategory::FsWalk;
+        }
+        if code.starts_with("UPDATE_") {
+            return DiagnosticCategory::Update;
+        }
+        if code.starts_with("DB_") {
+            return DiagnosticCategory::Database;
+        }
+        if code == "FS_EPERM" {
+            if is_tcc_signal {
+                return DiagnosticCategory::TccPermission;
+            }
+            if source.contains("fs_util") {
+                return DiagnosticCategory::FsWalk;
+            }
+            return DiagnosticCategory::Cleaner;
+        }
+        if code == "FS_IO" {
+            if source.contains("fs_util") {
+                return DiagnosticCategory::FsWalk;
+            }
+            if source.contains("storage") {
+                return DiagnosticCategory::Database;
+            }
+            if source.contains("recovery") {
+                return DiagnosticCategory::Recovery;
+            }
+            if source.contains("daemon") {
+                return DiagnosticCategory::Daemon;
+            }
+            return DiagnosticCategory::Cleaner;
+        }
+        if code.starts_with("CLEAN") {
+            return DiagnosticCategory::Cleaner;
+        }
+    }
+
+    if message.contains("Cloud-only")
         || text_has("SF_DATALESS")
-        || text_has_ci("dataless")
+        || contains_ascii_ignore_case(message, "dataless")
         || source.contains("::cloud")
     {
         return DiagnosticCategory::CloudPlaceholder;
@@ -240,38 +313,14 @@ pub fn infer_diagnostic_category(
     if source.contains("daemon::client")
         || source.contains("daemon::protocol")
         || text_has("NDJSON")
-        || detail.is_some_and(|d| d.contains("IPC_"))
     {
         return DiagnosticCategory::Ipc;
     }
     if source.contains("daemon") {
         return DiagnosticCategory::Daemon;
     }
-    if os_errno == Some(1)
-        || text_has("TCC")
-        || text_has("Full Disk Access")
-        || text_has("Operation not permitted")
-    {
+    if is_tcc_signal {
         return DiagnosticCategory::TccPermission;
-    }
-    if source.contains("fs_util")
-        || text_has("jwalk")
-        || detail.is_some_and(|d| d.contains("FS_WALK_"))
-    {
-        return DiagnosticCategory::FsWalk;
-    }
-    if source.contains("update") || source.contains("macos_signing") {
-        return DiagnosticCategory::Update;
-    }
-    if source.contains("storage")
-        || text_has("schema version")
-        || text_has("SQLite")
-        || detail.is_some_and(|d| d.contains("DB_SCHEMA"))
-    {
-        return DiagnosticCategory::Database;
-    }
-    if source.contains("recovery") {
-        return DiagnosticCategory::Recovery;
     }
     if source.contains("elevation")
         || source.contains("touchid")
@@ -280,6 +329,18 @@ pub fn infer_diagnostic_category(
         || text_has(ELEVATED_TRASH_UNSUPPORTED_ERROR_CODE)
     {
         return DiagnosticCategory::Elevation;
+    }
+    if source.contains("fs_util") || message.contains("jwalk") {
+        return DiagnosticCategory::FsWalk;
+    }
+    if source.contains("update") || source.contains("macos_signing") {
+        return DiagnosticCategory::Update;
+    }
+    if source.contains("storage") {
+        return DiagnosticCategory::Database;
+    }
+    if source.contains("recovery") {
+        return DiagnosticCategory::Recovery;
     }
     if source.contains("security")
         || source.contains("firewall")
@@ -290,6 +351,15 @@ pub fn infer_diagnostic_category(
     }
     if source.contains("clean") || source.contains("safety") {
         return DiagnosticCategory::Cleaner;
+    }
+    if text_has("jwalk") {
+        return DiagnosticCategory::FsWalk;
+    }
+    if text_has("schema version") || text_has("SQLite") {
+        return DiagnosticCategory::Database;
+    }
+    if detail.is_some_and(|d| contains_ascii_ignore_case(d, "dataless")) {
+        return DiagnosticCategory::CloudPlaceholder;
     }
     DiagnosticCategory::General
 }
@@ -1538,6 +1608,9 @@ pub fn read_recent_log_file_after(
                 }
             }
             pending = Some(line_parsed.entry);
+        } else if is_new_log_record_boundary(raw_line) {
+            flush_pending(&mut pending, &mut parsed);
+            in_pem_private_key = false;
         } else if let Some(ref mut prev) = pending {
             let clean = strip_ansi_codes(raw_line);
             let trimmed_end = clean.trim_end();
@@ -1903,7 +1976,9 @@ where
             }
         };
 
-        if is_benign_upstream_diagnostic(level, meta.target(), &message) {
+        if is_benign_upstream_diagnostic(level, meta.target(), &message)
+            || is_routine_session_banner(level, meta.target(), &message)
+        {
             return;
         }
 
@@ -3125,6 +3200,35 @@ fn split_message_and_kv_fields(body: &str) -> (&str, Vec<(String, String)>) {
     (message, pairs)
 }
 
+fn starts_with_rfc3339_timestamp(token: &str) -> bool {
+    let b = token.as_bytes();
+    b.len() >= 19
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && b[10] == b'T'
+        && b[11..13].iter().all(u8::is_ascii_digit)
+        && b[13] == b':'
+        && b[14..16].iter().all(u8::is_ascii_digit)
+        && b[16] == b':'
+        && b[17..19].iter().all(u8::is_ascii_digit)
+}
+
+fn is_new_log_record_boundary(raw_line: &str) -> bool {
+    let clean = strip_ansi_codes(raw_line);
+    let has_leading_ws = clean.starts_with(char::is_whitespace);
+    let trimmed = clean.trim_start();
+    let Some((first, _)) = split_next_token(trimmed) else {
+        return false;
+    };
+    if DateTime::parse_from_rfc3339(first).is_ok() || starts_with_rfc3339_timestamp(first) {
+        return true;
+    }
+    !has_leading_ws && matches!(first, "ERROR" | "WARN" | "INFO" | "DEBUG" | "TRACE")
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
@@ -4153,5 +4257,213 @@ rel=\\Users\\frank\\Docs";
 
         let redacted_kv = redact_diagnostic_text(r#"password="part1\"part2_secret""#, false);
         assert_eq!(redacted_kv.trim_end(), "[REDACTED SECRET LINE]");
+    }
+
+    #[test]
+    fn persisted_log_parser_stops_continuation_on_debug_lines_and_categorizes_fs_io_as_cleaner() {
+        let tmp = TempDir::new().expect("tempdir");
+        let log_path = tmp.path().join("broomie.log");
+        std::fs::write(
+            &log_path,
+            "2026-12-08T09:00:00Z  INFO broomie::commands::daemon: crates/broomie-cli/src/commands/daemon.rs:243: broomie-daemon session started session_id=daemon-3113499-dabcec version=1.0.0 build_id=core:1.0.0-p1-test schema=11 target=linux arch=x86_64\n\
+             2026-12-08T09:05:08.708791Z  WARN broomie_core::safety: crates/broomie-core/src/safety.rs:4027: clean target I/O failure path=/home/dev/target/debug/incremental/broomie_gui-abc io_kind=DirectoryNotEmpty os_errno=39 error_code=\"FS_IO\" source=Directory not empty (os error 39)\n\
+             2026-12-08T09:32:30.387721Z DEBUG broomie_core::daemon::server: crates/broomie-core/src/daemon/server.rs:970: periodic daemon SQLite maintenance completed pruned=0\n\
+             \tdebug continuation detail that must never bleed into earlier WARN\n\
+             2026-12-08T10:02:30.352295Z DEBUG broomie_core::daemon::server: crates/broomie-core/src/daemon/server.rs:970: periodic daemon SQLite maintenance completed pruned=0\n\
+             2026-12-08T10:32:30.344292Z TRACE broomie_core::daemon::server: trace heartbeat SQLite ok\n\
+             2026-12-08T11:05:00Z  WARN broomie_core::safety: crates/broomie-core/src/safety.rs:4027: clean target I/O failure path=/tmp/SQLite/cache.db io_kind=Other os_errno=5 error_code=\"FS_IO\"\n",
+        )
+        .expect("write log");
+
+        let entries = read_recent_log_file_after(&log_path, 50, None);
+        // 2 WARNs + 1 INFO session banner = 3 entries (DEBUG/TRACE lines dropped cleanly)
+        assert_eq!(entries.len(), 3);
+
+        let newer_warn = &entries[0];
+        assert_eq!(newer_warn.level, DiagnosticLevel::Warn);
+        assert_eq!(newer_warn.category, DiagnosticCategory::Cleaner);
+        assert_eq!(newer_warn.error_code.as_deref(), Some("FS_IO"));
+
+        let older_warn = &entries[1];
+        assert_eq!(older_warn.level, DiagnosticLevel::Warn);
+        assert_eq!(
+            older_warn.session_id.as_deref(),
+            Some("daemon-3113499-dabcec")
+        );
+        assert_eq!(older_warn.error_code.as_deref(), Some("FS_IO"));
+        assert_eq!(older_warn.os_errno, Some(39));
+        assert_eq!(older_warn.category, DiagnosticCategory::Cleaner);
+        assert_ne!(older_warn.category, DiagnosticCategory::Database);
+
+        let detail = older_warn.detail.as_deref().expect("warn detail");
+        assert!(detail.contains("io_kind=DirectoryNotEmpty"));
+        assert!(!detail.contains("SQLite"));
+        assert!(!detail.contains("DEBUG"));
+        assert!(!detail.contains("TRACE"));
+        assert!(!detail.contains("must never bleed"));
+
+        // Explicit error_code and source precedence over incidental keywords in detail
+        assert_eq!(
+            infer_diagnostic_category(
+                "broomie_core::safety",
+                "clean target I/O failure",
+                Some("path=/tmp/SQLite/cache.db\nerror_code=\"FS_IO\""),
+                Some(39),
+            ),
+            DiagnosticCategory::Cleaner
+        );
+        assert_eq!(
+            infer_diagnostic_category(
+                "broomie_cleaners::fs_util",
+                "walk failed",
+                Some("path=/tmp/SQLite\nerror_code=\"FS_WALK_IO\""),
+                Some(5),
+            ),
+            DiagnosticCategory::FsWalk
+        );
+        assert_eq!(
+            infer_diagnostic_category(
+                "broomie_core::daemon::server",
+                "frame error",
+                Some("detail=SQLite\nerror_code=\"IPC_READ\""),
+                Some(13),
+            ),
+            DiagnosticCategory::Ipc
+        );
+        assert_eq!(
+            infer_diagnostic_category(
+                "broomie_core::engine",
+                "db open failed",
+                Some("error_code=\"DB_OPEN_IO\""),
+                Some(5),
+            ),
+            DiagnosticCategory::Database
+        );
+        assert_eq!(
+            infer_diagnostic_category(
+                "broomie_core::update",
+                "check failed",
+                Some("error_code=\"UPDATE_CHECK\""),
+                None,
+            ),
+            DiagnosticCategory::Update
+        );
+    }
+
+    #[test]
+    fn tracing_layer_skips_routine_session_started_banners_while_preserving_log_attribution() {
+        #[derive(Clone, Default)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("lock").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let buf = SharedBuf::default();
+        let store = Arc::new(DiagnosticLogStore::new(32));
+        let fmt_layer = SuppressBenignUpstreamLayer::new(
+            tracing_subscriber::fmt::layer()
+                .with_writer(buf.clone())
+                .with_ansi(false),
+        )
+        .with_filter(tracing_subscriber::EnvFilter::new("info"));
+
+        let subscriber = tracing_subscriber::registry()
+            .with(fmt_layer)
+            .with(TracingDiagnosticLayer::with_store(store.clone()));
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(
+                target: "broomie::commands::daemon",
+                session_id = "daemon-999-abc123",
+                version = "1.0.0",
+                build_id = "core:1.0.0-test",
+                schema = 11i64,
+                target = "linux",
+                arch = "x86_64",
+                "broomie-daemon session started"
+            );
+            tracing::info!(
+                target: "broomie_cli",
+                session_id = "tui-888-def456",
+                version = "1.0.0",
+                schema = 11i64,
+                "broomie-tui session started"
+            );
+            tracing::info!(
+                target: "broomie_core::clean",
+                "real info event"
+            );
+            tracing::warn!(
+                target: "broomie_core::safety",
+                error_code = "FS_IO",
+                "real warning event"
+            );
+        });
+
+        let snap = store.snapshot();
+        assert_eq!(snap.len(), 2);
+        assert!(
+            !snap.iter().any(|e| e.message.contains("session started")),
+            "routine session started banners must not enter live DiagnosticLogStore: {snap:?}"
+        );
+        assert!(snap.iter().any(|e| e.message == "real info event"));
+        assert!(snap.iter().any(|e| e.message == "real warning event"));
+
+        let tmp = TempDir::new().expect("tempdir");
+        let log_path = tmp.path().join("broomie.log");
+        let log_text = String::from_utf8(buf.0.lock().expect("lock").clone()).expect("utf8");
+        assert!(
+            log_text.contains("broomie-daemon session started"),
+            "session banner must still be written to broomie.log: {log_text}"
+        );
+        std::fs::write(&log_path, &log_text).expect("write log");
+
+        let parsed = read_recent_log_file_after(&log_path, 50, None);
+        let warn_only: Vec<_> = parsed
+            .into_iter()
+            .filter(|e| e.level >= DiagnosticLevel::Warn)
+            .collect();
+        assert_eq!(warn_only.len(), 1);
+        assert_eq!(warn_only[0].message, "real warning event");
+        assert_eq!(warn_only[0].session_id.as_deref(), Some("tui-888-def456"));
+        assert_eq!(warn_only[0].app_version.as_deref(), Some("1.0.0"));
+        assert_eq!(warn_only[0].schema_version, Some(11));
+    }
+
+    #[test]
+    fn extract_error_code_from_detail_handles_first_token_and_trailing_punctuation() {
+        assert_eq!(
+            extract_error_code_from_detail(Some(r#"error_code="FS_IO", source=SQLite"#)),
+            Some("FS_IO")
+        );
+        assert_eq!(
+            extract_error_code_from_detail(Some(r#"error_code="FS_IO"; detail=other"#)),
+            Some("FS_IO")
+        );
+        assert_eq!(
+            extract_error_code_from_detail(Some("path=/tmp/SQLite error_code='IPC_READ', errno=5")),
+            Some("IPC_READ")
+        );
+        assert_eq!(
+            infer_diagnostic_category(
+                "broomie_core::safety",
+                "clean target I/O failure",
+                Some(r#"error_code="FS_IO", source=SQLite"#),
+                Some(39),
+            ),
+            DiagnosticCategory::Cleaner
+        );
     }
 }

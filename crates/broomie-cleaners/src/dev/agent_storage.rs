@@ -42,7 +42,8 @@ use crate::fs_util::{
     serial_walk_dir,
 };
 use crate::traits::{
-    CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
+    CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, ProjectActivityStatus,
+    RiskLevel, ScanContext,
 };
 
 /// Minimum `state.vscdb` size (100 MiB) to flag for SQLite `VACUUM`.
@@ -2248,7 +2249,10 @@ fn scan_codex_opencode_aider(
                 } else {
                     modified_age_days(now, meta.modified().ok())
                 };
-                let is_selected_by_default = !is_running && age_days >= spec.min_auto_age_days;
+                let has_active_lock =
+                    *template == "~/.codex/tmp" && has_active_codex_arg0_lock(&target_path);
+                let is_selected_by_default =
+                    !is_running && !has_active_lock && age_days >= spec.min_auto_age_days;
 
                 entries.push(AgentStorageEntry {
                     id: make_item_id("agent.storage", &target_path.to_string_lossy()),
@@ -2374,13 +2378,25 @@ fn convert_entries_to_clean_items(
             )
         };
 
-        let selected_by_default = active_pids.is_empty() && base_selected;
+        let has_active_lock =
+            entry.kind == AgentStorageKind::CodexLogs && has_active_codex_arg0_lock(&entry.path);
+        let activity = if has_active_lock {
+            Some(ProjectActivityStatus::Active {
+                pids: active_pids.clone(),
+            })
+        } else {
+            None
+        };
+        let selected_by_default = active_pids.is_empty() && !has_active_lock && base_selected;
         let mut notes = entry.safe_action_hint.clone();
         if !active_pids.is_empty() {
             notes.push_str(&format!(
                 "; Active process guard: running process(es) detected (PIDs: {:?})",
                 active_pids
             ));
+        }
+        if has_active_lock {
+            notes.push_str("; Active process guard: Codex arg0 lock is currently held");
         }
 
         items.push(CleanItem {
@@ -2397,7 +2413,7 @@ fn convert_entries_to_clean_items(
             selected_by_default,
             requires_elevation: None,
             active_pids,
-            activity: None,
+            activity,
             guard_process_names,
             guard_app_label,
             notes: Some(notes),
@@ -2508,6 +2524,77 @@ fn kind_label(kind: AgentStorageKind) -> &'static str {
     }
 }
 
+fn has_active_codex_arg0_lock(root: &Path) -> bool {
+    let is_codex_tmp = root.file_name().is_some_and(|n| n == "tmp")
+        && root
+            .parent()
+            .and_then(|p| p.file_name())
+            .is_some_and(|n| n == ".codex");
+    if !is_codex_tmp || !is_real_dir(root) {
+        return false;
+    }
+
+    let arg0_parents = match std::fs::read_dir(root) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    for parent_entry in arg0_parents {
+        let Ok(parent_entry) = parent_entry else {
+            return true;
+        };
+        let parent_path = parent_entry.path();
+        let Some(parent_name) = parent_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !parent_name.starts_with("arg0-") || !is_real_dir(&parent_path) {
+            continue;
+        }
+        let shim_dirs = match std::fs::read_dir(&parent_path) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return true,
+        };
+        for shim_entry in shim_dirs {
+            let Ok(shim_entry) = shim_entry else {
+                return true;
+            };
+            let shim_path = shim_entry.path();
+            let Some(shim_name) = shim_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !shim_name.starts_with("codex-arg0") || !is_real_dir(&shim_path) {
+                continue;
+            }
+            let lock_path = shim_path.join(".lock");
+            let meta = match std::fs::symlink_metadata(&lock_path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return true,
+            };
+            if crate::fs_util::is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+                continue;
+            }
+            match File::open(&lock_path) {
+                Ok(file) => match file.try_lock() {
+                    Ok(()) => {
+                        drop(file.unlock());
+                    }
+                    Err(std::fs::TryLockError::WouldBlock | std::fs::TryLockError::Error(_)) => {
+                        return true;
+                    }
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                #[cfg(windows)]
+                Err(err) if matches!(err.raw_os_error(), Some(32 | 33)) => return true,
+                Err(_) => return true,
+            }
+        }
+    }
+
+    false
+}
+
 fn modified_age_days(now: SystemTime, mtime: Option<SystemTime>) -> u64 {
     let Some(t) = mtime else {
         return 0;
@@ -2541,4 +2628,68 @@ fn latest_dir_age_days(dir: &Path, now: SystemTime) -> u64 {
         }
     }
     modified_age_days(now, latest)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_active_codex_arg0_lock_distinguishes_unlocked_locked_missing_and_unreadable() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let codex_tmp = tmp.path().join(".codex/tmp");
+        let shim_dir = codex_tmp.join("arg0-linux/codex-arg0probe1");
+        std::fs::create_dir_all(&shim_dir).expect("mkdir shim_dir");
+
+        // Missing `.lock` -> not active.
+        assert!(!has_active_codex_arg0_lock(&codex_tmp));
+
+        // Unlocked `.lock` -> not active.
+        let lock_path = shim_dir.join(".lock");
+        std::fs::write(&lock_path, b"").expect("write lock");
+        assert!(!has_active_codex_arg0_lock(&codex_tmp));
+
+        // Actively locked `.lock` -> active.
+        let held = File::open(&lock_path).expect("open lock");
+        held.lock().expect("acquire exclusive lock");
+        assert!(has_active_codex_arg0_lock(&codex_tmp));
+        drop(held);
+        assert!(!has_active_codex_arg0_lock(&codex_tmp));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
+            // Symlinked `.lock` must be ignored (not opened).
+            let real_file = tmp.path().join("outside-target");
+            std::fs::write(&real_file, b"keep").expect("write outside");
+            std::fs::remove_file(&lock_path).expect("rm lock");
+            symlink(&real_file, &lock_path).expect("symlink lock");
+            assert!(!has_active_codex_arg0_lock(&codex_tmp));
+            std::fs::remove_file(&lock_path).expect("rm symlink lock");
+
+            // Unreadable `.lock` (`PermissionDenied`) must fail closed when non-root.
+            if nix::unistd::geteuid().as_raw() != 0 {
+                std::fs::write(&lock_path, b"").expect("rewrite lock");
+                std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o000))
+                    .expect("chmod 000 lock");
+                let active = has_active_codex_arg0_lock(&codex_tmp);
+                std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o644))
+                    .expect("restore lock perms");
+                assert!(active, "PermissionDenied on .lock must fail closed");
+
+                let arg0_parent = codex_tmp.join("arg0-linux");
+                std::fs::set_permissions(&arg0_parent, std::fs::Permissions::from_mode(0o000))
+                    .expect("chmod 000 arg0_parent");
+                let dir_active = has_active_codex_arg0_lock(&codex_tmp);
+                std::fs::set_permissions(&arg0_parent, std::fs::Permissions::from_mode(0o755))
+                    .expect("restore arg0_parent perms");
+                assert!(
+                    dir_active,
+                    "PermissionDenied on arg0 parent dir must fail closed"
+                );
+            }
+        }
+    }
 }

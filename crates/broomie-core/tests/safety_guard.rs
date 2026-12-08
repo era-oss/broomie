@@ -3758,3 +3758,365 @@ fn safety_guard_50k_file_deletion_achieves_at_least_5x_speedup_vs_canonicalize_d
         "expected >= 5.0x speedup over per-child canonicalize + double-walk baseline; baseline={baseline_elapsed:?}, fast={fast_elapsed:?}, speedup={speedup:.2}x"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn smart_care_and_safety_guard_clean_codex_tmp_arg0_symlinks_safely_and_respect_active_lock()
+{
+    use std::os::unix::fs::symlink;
+
+    use broomie_core::cleaners::{
+        agent_storage_to_clean_items_with_inspector, scan_agent_storage_with_inspector,
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let ssh_dir = home.join(".ssh");
+    std::fs::create_dir_all(&ssh_dir).expect("mkdir .ssh");
+    let ssh_key = ssh_dir.join("id_ed25519");
+    std::fs::write(&ssh_key, b"KEEP-SSH-KEY").expect("write ssh key");
+
+    let codex_arg0_dir = home.join(".codex/tmp/arg0-linux/codex-arg0MoHciy");
+    std::fs::create_dir_all(&codex_arg0_dir).expect("mkdir codex arg0");
+    let lock_path = codex_arg0_dir.join(".lock");
+    std::fs::write(&lock_path, b"").expect("write lock");
+
+    let sys_target = ["/usr/bin/env", "/bin/sh"]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.exists())
+        .expect("unix host must have /usr/bin/env or /bin/sh")
+        .to_path_buf();
+    let sys_target_bytes = std::fs::read(&sys_target).expect("read system binary");
+
+    for name in ["apply_patch", "applypatch", "codex-linux-sandbox"] {
+        symlink(&sys_target, codex_arg0_dir.join(name)).expect("symlink codex arg0 shim");
+    }
+
+    let paths = StandardPaths::for_home(home.clone());
+    let profile = fake_user_profile();
+    let inspector = MockProcessBackend::default();
+    let cancel = CancellationToken::new();
+
+    // 1. When `.lock` is actively locked, AgentStorageCleaner marks ~/.codex/tmp as active so
+    //    Smart Care skips it safely without deleting an in-use arg0 shim directory.
+    let active_lock = std::fs::File::open(&lock_path).expect("open lock");
+    active_lock.lock().expect("acquire exclusive lock");
+    let locked_report = scan_agent_storage_with_inspector(&paths, &inspector, &cancel);
+    let locked_items = agent_storage_to_clean_items_with_inspector(&locked_report, &inspector);
+    let locked_codex_tmp = locked_items
+        .iter()
+        .find(|i| i.path == home.join(".codex/tmp"))
+        .expect("codex tmp item while locked");
+    assert!(!locked_codex_tmp.selected_by_default);
+    assert!(matches!(
+        locked_codex_tmp.activity,
+        Some(ProjectActivityStatus::Active { .. })
+    ));
+    let (safe_when_locked, _) =
+        broomie_core::filter_smart_care_safe_items(std::slice::from_ref(locked_codex_tmp));
+    assert!(
+        safe_when_locked.is_empty(),
+        "locked ~/.codex/tmp must be excluded from Smart Care safe items"
+    );
+    drop(active_lock);
+
+    // 2. Once unlocked (Codex exited leaving stale ~/.codex/tmp/arg0-*), Smart Care ApplySmartCareSafe
+    //    and Permanent/Shred cleanups must succeed without `protected entry encountered during cleanup`,
+    //    and MUST NEVER modify or delete the symlink target under /usr/bin or /bin.
+    let db = StorageDb::open_in_memory().expect("db");
+    let backend =
+        RealCoreBackend::with_context(profile, paths.clone(), BroomieConfig::default(), Some(db))
+            .expect("backend");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+    backend
+        .execute(
+            CoreCommand::ApplySmartCareSafe {
+                items: vec![{
+                    let report = scan_agent_storage_with_inspector(&paths, &inspector, &cancel);
+                    agent_storage_to_clean_items_with_inspector(&report, &inspector)
+                        .into_iter()
+                        .find(|i| i.path == home.join(".codex/tmp"))
+                        .expect("codex tmp item when unlocked")
+                }],
+                dry_run: false,
+            },
+            tx,
+            cancel.clone(),
+        )
+        .await
+        .expect("ApplySmartCareSafe must clean stale ~/.codex/tmp without safety violation");
+
+    let mut applied = None;
+    while let Some(ev) = rx.recv().await {
+        if let CoreEvent::SmartCareApplied(res) = ev {
+            applied = Some(res);
+            break;
+        }
+    }
+    let applied = applied.expect("SmartCareApplied event");
+    assert_eq!(applied.clean_summary.failed_count, 0);
+    if applied.clean_summary.succeeded_count == 1 {
+        assert!(!home.join(".codex/tmp").exists());
+        #[cfg(target_os = "linux")]
+        if let Ok(items) = trash::os_limited::list() {
+            let matching: Vec<_> = items
+                .into_iter()
+                .filter(|t| t.original_path() == home.join(".codex/tmp"))
+                .collect();
+            if !matching.is_empty()
+                && let Err(err) = trash::os_limited::purge_all(matching)
+            {
+                eprintln!("cleanup trash warning: {err}");
+            }
+        }
+    }
+
+    // Also test Permanent and Shred directly via SafetyGuard.
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    for (idx, mode) in [DeletionMode::Permanent, DeletionMode::Shred]
+        .into_iter()
+        .enumerate()
+    {
+        let shim_dir = home.join(format!(".codex/tmp/arg0-linux/codex-arg0mode{idx}"));
+        std::fs::create_dir_all(&shim_dir).expect("mkdir shim_dir");
+        std::fs::write(shim_dir.join(".lock"), b"").expect("write lock");
+        symlink(&sys_target, shim_dir.join("apply_patch")).expect("symlink apply_patch");
+
+        let item = make_file_item(
+            &format!("codex-tmp-{idx}"),
+            home.join(".codex/tmp"),
+            Some(home.join(".codex")),
+            128,
+        );
+        let summary = guard
+            .execute_clean(&[item], mode, false, &inspector, None, &cancel)
+            .unwrap_or_else(|e| panic!("SafetyGuard {mode:?} failed on codex tmp symlink: {e:?}"));
+        assert_eq!(summary.succeeded_count, 1);
+        assert!(!home.join(".codex/tmp").exists());
+    }
+
+    // Security invariants preserved:
+    // (a) Target executable in /usr/bin or /bin was NEVER deleted or modified.
+    assert_eq!(
+        std::fs::read(&sys_target).expect("read system binary"),
+        sys_target_bytes
+    );
+
+    // (b) Nested symlink to a system directory (/usr) or sensitive file (/etc/passwd, ~/.ssh) is STILL rejected.
+    for (idx, bad_target) in [
+        Path::new("/usr"),
+        Path::new("/etc/passwd"),
+        ssh_key.as_path(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bad_dir = home.join(format!(".cache/bad-nested-{idx}"));
+        std::fs::create_dir_all(&bad_dir).expect("mkdir bad_dir");
+        symlink(bad_target, bad_dir.join("bad_link")).expect("symlink bad_target");
+        let err = guard
+            .execute_clean(
+                &[make_file_item(
+                    &format!("bad-{idx}"),
+                    bad_dir,
+                    Some(home.join(".cache")),
+                    16,
+                )],
+                DeletionMode::Permanent,
+                false,
+                &inspector,
+                None,
+                &cancel,
+            )
+            .expect_err("nested symlink to system dir, /etc/passwd, or ~/.ssh must remain blocked");
+        assert!(matches!(
+            err,
+            BroomieError::SafetyViolation(SafetyError::ProtectedPath { .. })
+        ));
+    }
+    assert!(ssh_key.exists());
+}
+
+#[test]
+fn safety_guard_skips_actively_modified_directory_on_persistent_directory_not_empty() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cache_root = home.join(".cache");
+    let target_dir = cache_root.join("target/debug/incremental/broomie_gui-active");
+    std::fs::create_dir_all(&target_dir).expect("mkdir target_dir");
+    std::fs::write(target_dir.join("seed.bin"), b"seed").expect("write seed");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_writer = Arc::clone(&stop);
+    let writer_dir = target_dir.clone();
+    let writer = std::thread::spawn(move || {
+        let mut seq = 0u64;
+        while !stop_writer.load(Ordering::Relaxed) {
+            let p = writer_dir.join(format!("concurrent_{seq}.tmp"));
+            if let Err(err) = std::fs::write(&p, b"busy") {
+                eprintln!("writer probe error (expected if directory removed): {err}");
+            }
+            seq += 1;
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    });
+
+    // Give the writer thread a head start so it creates entries mid-clean.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+
+    let paths = StandardPaths::for_home(home);
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+    let diag_store = Arc::new(broomie_core::DiagnosticLogStore::new(32));
+    let subscriber = tracing_subscriber::registry().with(
+        broomie_core::TracingDiagnosticLayer::with_store(Arc::clone(&diag_store)),
+    );
+
+    let summary = tracing::subscriber::with_default(subscriber, || {
+        guard.execute_clean(
+            &[make_file_item(
+                "active-incremental",
+                target_dir.clone(),
+                Some(cache_root),
+                64,
+            )],
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        )
+    })
+    .expect("DirectoryNotEmpty from active concurrent writer must skip cleanly, not error");
+
+    stop.store(true, Ordering::Relaxed);
+    writer.join().expect("join writer");
+
+    assert_eq!(summary.failed_count, 0);
+    assert_eq!(summary.skipped_count + summary.succeeded_count, 1);
+    assert!(
+        diag_store.snapshot().is_empty(),
+        "DirectoryNotEmpty skip must not emit noisy WARN/ERROR diagnostics: {:?}",
+        diag_store.snapshot()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn nested_intermediate_hop_symlinks_to_etc_localtime_and_ssh_chains_are_strictly_blocked() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cache_root = home.join(".cache");
+    let ssh_dir = home.join(".ssh");
+    let ext_dir = tmp.path().join("ext");
+    std::fs::create_dir_all(&cache_root).expect("mkdir cache");
+    std::fs::create_dir_all(&ssh_dir).expect("mkdir ssh");
+    std::fs::create_dir_all(&ext_dir).expect("mkdir ext");
+
+    let sys_target = ["/usr/bin/env", "/bin/sh"]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.is_file())
+        .expect("unix host must provide /usr/bin/env or /bin/sh")
+        .to_path_buf();
+    let sys_parent = sys_target.parent().expect("sys_target parent");
+    let sys_leaf = sys_target.file_name().expect("sys_target file_name");
+
+    // 1. Protected-prefix symlink chains through `~/.ssh/*` into `/usr/bin/*`:
+    //    - `~/.ssh/link_to_sys` -> `/usr/bin/env`
+    //    - `~/.ssh/dir_to_sys` -> `/usr/bin`
+    let ssh_file_link = ssh_dir.join("link_to_sys");
+    let ssh_dir_link = ssh_dir.join("dir_to_sys");
+    symlink(&sys_target, &ssh_file_link).expect("symlink ssh -> sys_target");
+    symlink(sys_parent, &ssh_dir_link).expect("symlink ssh -> sys_parent");
+
+    let paths = StandardPaths::for_home(home);
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+    let cancel = CancellationToken::new();
+
+    // Multi-hop external relay `ext/mid_ssh_link` -> `~/.ssh/link_to_sys` and
+    // `ext/alias_ssh` -> `~/.ssh`.
+    let ext_mid_ssh = ext_dir.join("mid_ssh_link");
+    let ext_alias_ssh = ext_dir.join("alias_ssh");
+    symlink(&ssh_file_link, &ext_mid_ssh).expect("symlink ext -> ssh_file_link");
+    symlink(&ssh_dir, &ext_alias_ssh).expect("symlink ext -> ssh_dir");
+
+    let mut cases: Vec<(&str, PathBuf)> = vec![
+        ("ssh-file-hop", ssh_file_link.clone()),
+        ("ssh-dir-hop", ssh_dir_link.join(sys_leaf)),
+        ("relative-ssh-hop", PathBuf::from("../../.ssh/link_to_sys")),
+        ("ext-mid-ssh-hop", ext_mid_ssh),
+        (
+            "ext-alias-ssh-dir-hop",
+            ext_alias_ssh.join("dir_to_sys").join(sys_leaf),
+        ),
+        ("enotdir-under-toolchain", sys_target.join("child")),
+    ];
+
+    let localtime = Path::new("/etc/localtime");
+    if localtime.symlink_metadata().is_ok() {
+        let ext_mid_localtime = ext_dir.join("mid_localtime");
+        symlink(localtime, &ext_mid_localtime).expect("symlink ext -> /etc/localtime");
+        cases.push(("etc-localtime-direct-hop", localtime.to_path_buf()));
+        cases.push(("etc-localtime-multi-hop", ext_mid_localtime));
+    }
+
+    for (case_name, link_target) in cases {
+        for mode in [
+            DeletionMode::DryRun,
+            DeletionMode::Trash,
+            DeletionMode::Permanent,
+            DeletionMode::Shred,
+        ] {
+            let dir = cache_root.join(format!("case-{case_name}-{mode:?}"));
+            std::fs::create_dir_all(&dir).expect("mkdir case dir");
+            symlink(&link_target, dir.join("nested")).expect("symlink nested");
+
+            let res = guard.execute_clean(
+                &[make_file_item(
+                    &format!("{case_name}-{mode:?}"),
+                    dir.clone(),
+                    Some(cache_root.clone()),
+                    16,
+                )],
+                mode,
+                false,
+                &inspector,
+                None,
+                &cancel,
+            );
+            match mode {
+                DeletionMode::DryRun => {
+                    let sum = res.expect("DryRun on non-protected dir reports without mutating");
+                    assert_eq!(sum.succeeded_count, 1);
+                }
+                DeletionMode::Trash | DeletionMode::Permanent | DeletionMode::Shred => {
+                    assert!(
+                        matches!(
+                            res,
+                            Err(BroomieError::SafetyViolation(
+                                SafetyError::ProtectedPath { .. }
+                            ))
+                        ),
+                        "case {case_name} in {mode:?} must fail with ProtectedPath, got {res:?}"
+                    );
+                }
+            }
+            assert!(
+                dir.join("nested").symlink_metadata().is_ok(),
+                "rejected symlink must remain untouched for {case_name} in {mode:?}"
+            );
+        }
+    }
+
+    assert!(ssh_file_link.symlink_metadata().is_ok());
+    assert!(ssh_dir_link.symlink_metadata().is_ok());
+}

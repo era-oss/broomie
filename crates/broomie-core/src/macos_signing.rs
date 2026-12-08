@@ -973,10 +973,10 @@ mod platform_macos {
 
         // Save public-only certificate (never private key) for optional trust setup / diagnostics.
         let public_cer = public_cert_storage_path(&paths);
-        if let Some(parent) = public_cer.parent() {
-            if let Err(err) = std::fs::create_dir_all(parent) {
-                tracing::debug!(%err, path = %parent.display(), "failed creating signing dir");
-            }
+        if let Some(parent) = public_cer.parent()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            tracing::debug!(%err, path = %parent.display(), "failed creating signing dir");
         }
         if let Err(err) = std::fs::copy(&crt_path, &public_cer) {
             tracing::debug!(%err, path = %public_cer.display(), "failed saving public cert copy");
@@ -1263,10 +1263,10 @@ mod platform_macos {
             std::fs::copy(target, &staged_bin)?;
             std::fs::set_permissions(&staged_bin, std::fs::Permissions::from_mode(0o755))?;
             sign_standalone_binary_locally(&staged_bin, &ident, &identity)?;
-            if let Some(backup) = atomic_swap_file_from_path(&staged_bin, target)? {
-                if let Err(err) = std::fs::remove_file(&backup) {
-                    tracing::debug!(%err, path = %backup.display(), "failed removing backup after stabilization");
-                }
+            if let Some(backup) = atomic_swap_file_from_path(&staged_bin, target)?
+                && let Err(err) = std::fs::remove_file(&backup)
+            {
+                tracing::debug!(%err, path = %backup.display(), "failed removing backup after stabilization");
             }
             verify_standalone_signature(target)?;
             false

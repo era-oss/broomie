@@ -2069,7 +2069,7 @@ where
                 .to_string(),
         ));
     }
-    if norm_bundle_lower.starts_with("/volumes/") && is_macos_mount_readonly(bundle) {
+    if norm_bundle_lower.starts_with("/volumes/") && is_live_readonly_macos_volume(bundle) {
         return Err(BroomieError::Other(
             "cannot self-update Broomie.app while running from a read-only disk image; drag Broomie.app into /Applications first"
                 .to_string(),
