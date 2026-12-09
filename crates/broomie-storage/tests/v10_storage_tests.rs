@@ -123,7 +123,7 @@ fn make_proposal(
 #[test]
 fn agent_usage_offsets_batch_upsert_get_list_and_update() {
     let db = ok(StorageDb::open_in_memory(), "open in-memory db");
-    assert_eq!(LATEST_SCHEMA_VERSION, 12);
+    assert_eq!(LATEST_SCHEMA_VERSION, 13);
 
     // Empty batch is a safe no-op.
     ok(db.upsert_agent_usage_offsets_batch(&[]), "empty batch");

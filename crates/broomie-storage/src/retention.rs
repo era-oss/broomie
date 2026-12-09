@@ -2,13 +2,14 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::{Connection, ErrorCode, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
+use crate::audit::ensure_chain_state_row;
 use crate::connection::is_missing_table_error;
 use crate::error::StorageError;
 use crate::install_traces::format_utc_rfc3339;
-use crate::migrations::{AUTO_VACUUM_INCREMENTAL, read_auto_vacuum};
+use crate::migrations::{AUTO_VACUUM_INCREMENTAL, read_auto_vacuum, table_columns};
 use crate::{
     agent_flights, app_sleep, cleanup_proposals, disk_snapshots, media_cache, network_rollups,
     quarantine, recovery, smart_samples, snapshots,
@@ -290,11 +291,103 @@ fn delete_by_cutoff(conn: &Connection, sql: &str, cutoff_ms: i64) -> Result<usiz
 }
 
 fn prune_audit_logs_before(conn: &Connection, cutoff_ms: i64) -> Result<usize, StorageError> {
-    delete_by_cutoff(
-        conn,
-        "DELETE FROM audit_logs WHERE timestamp_ms < ?1",
-        cutoff_ms,
-    )
+    let cols = table_columns(conn, "audit_logs")?;
+    if cols.is_empty() {
+        return Ok(0);
+    }
+    if !cols.contains("entry_hash") {
+        return delete_by_cutoff(
+            conn,
+            "DELETE FROM audit_logs WHERE timestamp_ms < ?1",
+            cutoff_ms,
+        );
+    }
+
+    let first_kept_id: Option<i64> = conn.query_row(
+        "SELECT MIN(id) FROM audit_logs WHERE timestamp_ms >= ?1",
+        params![cutoff_ms],
+        |row| row.get(0),
+    )?;
+
+    let (max_deleted_id, hashed_deleted_count, last_hashed): (
+        Option<i64>,
+        i64,
+        Option<(i64, String)>,
+    ) = if let Some(kept_id) = first_kept_id {
+        let max_id: Option<i64> = conn.query_row(
+            "SELECT MAX(id) FROM audit_logs WHERE id < ?1",
+            params![kept_id],
+            |row| row.get(0),
+        )?;
+        if max_id.is_none() {
+            return Ok(0);
+        }
+        let hashed_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM audit_logs WHERE id < ?1 AND entry_hash IS NOT NULL",
+            params![kept_id],
+            |row| row.get(0),
+        )?;
+        let last_hashed_row = conn
+            .query_row(
+                "SELECT id, entry_hash FROM audit_logs
+                 WHERE id < ?1 AND entry_hash IS NOT NULL
+                 ORDER BY id DESC LIMIT 1",
+                params![kept_id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        (max_id, hashed_count, last_hashed_row)
+    } else {
+        let max_id: Option<i64> =
+            conn.query_row("SELECT MAX(id) FROM audit_logs", [], |row| row.get(0))?;
+        if max_id.is_none() {
+            return Ok(0);
+        }
+        let hashed_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM audit_logs WHERE entry_hash IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        let last_hashed_row = conn
+            .query_row(
+                "SELECT id, entry_hash FROM audit_logs
+                 WHERE entry_hash IS NOT NULL
+                 ORDER BY id DESC LIMIT 1",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        (max_id, hashed_count, last_hashed_row)
+    };
+
+    let state_cols = table_columns(conn, "audit_chain_state")?;
+    if !state_cols.is_empty() {
+        ensure_chain_state_row(conn)?;
+        if let Some((last_id, last_hash)) = last_hashed {
+            conn.execute(
+                "UPDATE audit_chain_state
+                 SET anchor_after_id = MAX(anchor_after_id, ?1),
+                     anchor_hash = ?2,
+                     pruned_hashed_rows = pruned_hashed_rows + ?3
+                 WHERE id = 1",
+                params![last_id, last_hash, hashed_deleted_count],
+            )?;
+        } else if let Some(max_id) = max_deleted_id {
+            conn.execute(
+                "UPDATE audit_chain_state
+                 SET anchor_after_id = MAX(anchor_after_id, ?1)
+                 WHERE id = 1",
+                params![max_id],
+            )?;
+        }
+    }
+
+    let deleted = if let Some(kept_id) = first_kept_id {
+        conn.execute("DELETE FROM audit_logs WHERE id < ?1", params![kept_id])?
+    } else {
+        conn.execute("DELETE FROM audit_logs", [])?
+    };
+    Ok(deleted)
 }
 
 fn prune_acknowledged_sentinel_events_before(

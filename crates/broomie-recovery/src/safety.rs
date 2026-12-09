@@ -452,7 +452,28 @@ pub fn write_state_file_atomic(target_path: &Path, data: &[u8]) -> Result<(), Re
             path: target_path.to_path_buf(),
             reason: "state file has no parent directory".to_string(),
         })?;
-    std::fs::create_dir_all(parent)?;
+    let dir_to_prepare = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let safe_parent = canonicalize_safe_restore_prefix(dir_to_prepare)?;
+    create_dir_all_nofollow(&safe_parent)?;
+    if let Ok(meta) = fs::symlink_metadata(target_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(RecoveryError::UnsafeTargetPath {
+            path: target_path.to_path_buf(),
+            reason: "refusing to overwrite symlink state file".to_string(),
+        });
+    }
+    let file_name = target_path
+        .file_name()
+        .ok_or_else(|| RecoveryError::UnsafeTargetPath {
+            path: target_path.to_path_buf(),
+            reason: "state file has no filename".to_string(),
+        })?;
+    let safe_target = safe_parent.join(file_name);
 
     let mut builder = Builder::new();
     builder.prefix(".broomie-map-");
@@ -462,12 +483,12 @@ pub fn write_state_file_atomic(target_path: &Path, data: &[u8]) -> Result<(), Re
         builder.permissions(std::fs::Permissions::from_mode(0o600));
     }
 
-    let mut tmp = builder.tempfile_in(parent)?;
+    let mut tmp = builder.tempfile_in(&safe_parent)?;
     tmp.as_file_mut().write_all(data)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(target_path)
+    tmp.persist(&safe_target)
         .map_err(|e| RecoveryError::Io(e.error))?;
-    sync_dir_best_effort(parent);
+    sync_dir_best_effort(&safe_parent);
     Ok(())
 }
 
@@ -570,11 +591,10 @@ where
     out
 }
 
-fn sync_dir_best_effort(dir: &Path) {
+pub(crate) fn sync_dir_best_effort(dir: &Path) {
     #[cfg(unix)]
     {
-        use std::fs::OpenOptions;
-        if let Ok(f) = OpenOptions::new().read(true).open(dir)
+        if let Ok(f) = open_dir_readonly_nofollow(dir)
             && let Err(err) = f.sync_all()
         {
             tracing::debug!(dir = %dir.display(), error = %err, "directory sync skipped");
@@ -584,6 +604,33 @@ fn sync_dir_best_effort(dir: &Path) {
     {
         let _ = dir;
     }
+}
+
+/// Opens an existing directory read-only without following symlinks (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW` on Unix).
+pub(crate) fn open_dir_readonly_nofollow(path: &Path) -> Result<File, RecoveryError> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(RecoveryError::UnsafeTargetPath {
+            path: path.to_path_buf(),
+            reason: "target directory must be a non-symlink directory".to_string(),
+        });
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        opts.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    Ok(opts.open(path)?)
 }
 
 /// Opens a regular file read-only with `O_NOFOLLOW` on Unix to prevent symlink swaps.

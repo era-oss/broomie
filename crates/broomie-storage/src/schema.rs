@@ -1,6 +1,6 @@
-/// Consolidated baseline SQLite schema (v12, upgraded from v11 `BASELINE_SCHEMA_V11`) covering
+/// Consolidated baseline SQLite schema (v13, upgraded from v12 `BASELINE_SCHEMA_V12`) covering
 /// all Broomie storage tables, FTS5 recovery candidate index + triggers, and indexes.
-pub(crate) const BASELINE_SCHEMA_V12: &str = r#"
+pub(crate) const BASELINE_SCHEMA_V13: &str = r#"
 -- Migration metadata
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version     INTEGER PRIMARY KEY,
@@ -18,12 +18,25 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     deletion_mode  TEXT NOT NULL,
     risk_level     TEXT NOT NULL,
     outcome        TEXT NOT NULL,
-    error_msg      TEXT
+    error_msg      TEXT,
+    prev_hash      TEXT,
+    entry_hash     TEXT,
+    snapshot_ref   TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_audit_logs_ts
     ON audit_logs (timestamp_ms DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp_outcome
     ON audit_logs (outcome, timestamp_ms DESC, id DESC);
+
+-- Tamper-evident audit ledger chain anchor and head state
+CREATE TABLE IF NOT EXISTS audit_chain_state (
+    id                 INTEGER PRIMARY KEY CHECK (id = 1),
+    anchor_after_id    INTEGER NOT NULL DEFAULT 0,
+    anchor_hash        TEXT NOT NULL,
+    pruned_hashed_rows INTEGER NOT NULL DEFAULT 0,
+    head_id            INTEGER NOT NULL DEFAULT 0,
+    head_hash          TEXT NOT NULL
+);
 
 -- Junk Radar directory growth and process write telemetry
 CREATE TABLE IF NOT EXISTS dir_snapshots (
@@ -384,10 +397,11 @@ CREATE INDEX IF NOT EXISTS idx_quarantine_entries_status_ts
 
 /// Current SQLite schema version supported by this build.
 ///
-/// Uses strictly monotonic numbering (`12`), above pre-squash `v0.1.0`..`v0.8.0` (`1..=7`),
-/// `v0.9.0` (`1`), `v0.9.x` (`8`), `v0.11.0` (`9`), `v0.12.0` (`10`), and `v1.0.0` (`11`),
-/// so older builds fail closed rather than re-applying legacy migrations onto a newer database.
-pub const LATEST_SCHEMA_VERSION: i64 = 12;
+/// Uses strictly monotonic numbering (`13`), above pre-squash `v0.1.0`..`v0.8.0` (`1..=7`),
+/// `v0.9.0` (`1`), `v0.9.x` (`8`), `v0.11.0` (`9`), `v0.12.0` (`10`), `v1.0.0` (`11`),
+/// and `v1.1.0` (`12`), so older builds fail closed rather than re-applying legacy migrations
+/// onto a newer database.
+pub const LATEST_SCHEMA_VERSION: i64 = 13;
 
 /// Highest pre-squash incremental schema version (`v0.1.0`..`v0.8.0`) recognized during upgrades.
 pub const LEGACY_MAX_SCHEMA_VERSION: i64 = 7;
@@ -445,6 +459,47 @@ pub(crate) const BASELINE_TABLES: &[TableSpec] = &[
             ColumnSpec {
                 name: "error_msg",
                 alter_definition: Some("TEXT"),
+            },
+            ColumnSpec {
+                name: "prev_hash",
+                alter_definition: Some("TEXT"),
+            },
+            ColumnSpec {
+                name: "entry_hash",
+                alter_definition: Some("TEXT"),
+            },
+            ColumnSpec {
+                name: "snapshot_ref",
+                alter_definition: Some("TEXT"),
+            },
+        ],
+    },
+    TableSpec {
+        name: "audit_chain_state",
+        columns: &[
+            ColumnSpec {
+                name: "id",
+                alter_definition: None,
+            },
+            ColumnSpec {
+                name: "anchor_after_id",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "anchor_hash",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "pruned_hashed_rows",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "head_id",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "head_hash",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
             },
         ],
     },

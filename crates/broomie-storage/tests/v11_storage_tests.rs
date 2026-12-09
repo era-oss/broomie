@@ -382,7 +382,7 @@ CREATE INDEX IF NOT EXISTS idx_signed_proposals_created
 #[test]
 fn network_flow_rollups_batch_insert_and_query_filters() {
     let db = ok(StorageDb::open_in_memory(), "open in-memory db");
-    assert_eq!(LATEST_SCHEMA_VERSION, 12);
+    assert_eq!(LATEST_SCHEMA_VERSION, 13);
 
     assert_eq!(
         ok(db.insert_network_flow_rollups_batch(&[]), "empty batch"),
