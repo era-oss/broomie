@@ -6,18 +6,20 @@
 
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use aho_corasick::{AhoCorasick, MatchKind};
+use broomie_platform::http::{HttpClientError, HttpRequestOptions, SsrfPolicy, stream_to_writer};
 use broomie_platform::{
     StandardPaths, collect_mount_points_under, dir_device_id, is_container_or_vm_storage_path,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use zeroize::Zeroizing;
+use tokio_util::sync::CancellationToken;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::AnalyzerError;
 
@@ -25,6 +27,9 @@ use crate::error::AnalyzerError;
 const MAX_INSPECT_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// Bounded max directory walk depth when searching for stale `.env` backups.
 const MAX_ENV_WALK_DEPTH: usize = 3;
+const LIVE_SECRET_HTTP_TIMEOUT: Duration = Duration::from_secs(3);
+const LIVE_SECRET_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const LIVE_SECRET_MAX_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Severity level for a secret hygiene finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2545,7 +2550,7 @@ pub struct SecretAuditOptions {
     pub max_files: usize,
     #[serde(default)]
     pub cel_filter: Option<String>,
-    /// Opt-in live token verification via `curl -K -` (`false` strictly by default).
+    /// Opt-in live token verification via pure-Rust HTTPS (`false` strictly by default).
     #[serde(default)]
     pub verify_live: bool,
 }
@@ -3101,171 +3106,180 @@ fn eval_cel_node(node: &CelNode, finding: &SecretHygieneFinding) -> bool {
     }
 }
 
-/// Verifies a single raw token via `curl -K -` (passing all HTTP headers via stdin pipe so no
-/// secret ever appears in CLI arguments or process listings).
-///
-/// Never logs or includes `raw_token` in the returned [`LiveSecretVerificationResult`].
-pub fn verify_live_secret_curl(rule_id: &str, raw_token: &str) -> LiveSecretVerificationResult {
+struct LiveSecretEndpointSpec {
+    url: &'static str,
+    headers: Vec<(&'static str, Zeroizing<String>)>,
+    user_agent: Option<&'static str>,
+}
+
+fn build_live_secret_http_options(
+    rule_id: &str,
+    raw_token: &str,
+) -> Result<HttpRequestOptions, LiveSecretVerificationResult> {
     let redacted_preview = redact_secret(raw_token);
-    if raw_token
-        .bytes()
-        .any(|b| b == 0 || b == b'\n' || b == b'\r' || b == b'"' || b == b'\\')
+    if raw_token.is_empty()
+        || raw_token
+            .bytes()
+            .any(|b| !(0x20..0x7f).contains(&b) || b == b'"' || b == b'\\')
     {
-        return LiveSecretVerificationResult {
+        return Err(LiveSecretVerificationResult {
             rule_id: rule_id.to_string(),
             redacted_preview,
             status: LiveVerificationStatus::UnsupportedRule,
             http_status: None,
-            detail: "token contains characters unsafe for curl config stdin".to_string(),
-        };
+            detail: "token contains unsafe control, non-ASCII, or quote/escape characters"
+                .to_string(),
+        });
     }
 
-    let endpoint_and_header: Option<(&'static str, Zeroizing<String>, Option<&'static str>)> =
-        match rule_id {
-            "github_classic_pat"
-            | "github_fine_grained_pat"
-            | "github_oauth_token"
-            | "github_app_token" => Some((
-                "https://api.github.com/user",
-                Zeroizing::new(format!("Authorization: Bearer {raw_token}")),
-                Some("User-Agent: broomie-secret-audit"),
-            )),
-            "anthropic_api_key" => Some((
-                "https://api.anthropic.com/v1/models",
-                Zeroizing::new(format!("x-api-key: {raw_token}")),
-                Some("anthropic-version: 2023-06-01"),
-            )),
-            "openai_project_key" => Some((
-                "https://api.openai.com/v1/models",
-                Zeroizing::new(format!("Authorization: Bearer {raw_token}")),
-                None,
-            )),
-            "openrouter_api_key" => Some((
-                "https://openrouter.ai/api/v1/auth/key",
-                Zeroizing::new(format!("Authorization: Bearer {raw_token}")),
-                None,
-            )),
-            "gitlab_pat" => Some((
-                "https://gitlab.com/api/v4/user",
-                Zeroizing::new(format!("PRIVATE-TOKEN: {raw_token}")),
-                None,
-            )),
-            "huggingface_token" => Some((
-                "https://huggingface.co/api/whoami-v2",
-                Zeroizing::new(format!("Authorization: Bearer {raw_token}")),
-                None,
-            )),
-            "slack_bot_token" | "slack_user_token" => Some((
-                "https://slack.com/api/auth.test",
-                Zeroizing::new(format!("Authorization: Bearer {raw_token}")),
-                None,
-            )),
-            _ => None,
-        };
+    let endpoint_spec: Option<LiveSecretEndpointSpec> = match rule_id {
+        "github_classic_pat"
+        | "github_fine_grained_pat"
+        | "github_oauth_token"
+        | "github_app_token" => Some(LiveSecretEndpointSpec {
+            url: "https://api.github.com/user",
+            headers: vec![(
+                "Authorization",
+                Zeroizing::new(format!("Bearer {raw_token}")),
+            )],
+            user_agent: Some("broomie-secret-audit"),
+        }),
+        "anthropic_api_key" => Some(LiveSecretEndpointSpec {
+            url: "https://api.anthropic.com/v1/models",
+            headers: vec![
+                ("x-api-key", Zeroizing::new(raw_token.to_string())),
+                (
+                    "anthropic-version",
+                    Zeroizing::new("2023-06-01".to_string()),
+                ),
+            ],
+            user_agent: None,
+        }),
+        "openai_project_key" => Some(LiveSecretEndpointSpec {
+            url: "https://api.openai.com/v1/models",
+            headers: vec![(
+                "Authorization",
+                Zeroizing::new(format!("Bearer {raw_token}")),
+            )],
+            user_agent: None,
+        }),
+        "openrouter_api_key" => Some(LiveSecretEndpointSpec {
+            url: "https://openrouter.ai/api/v1/auth/key",
+            headers: vec![(
+                "Authorization",
+                Zeroizing::new(format!("Bearer {raw_token}")),
+            )],
+            user_agent: None,
+        }),
+        "gitlab_pat" => Some(LiveSecretEndpointSpec {
+            url: "https://gitlab.com/api/v4/user",
+            headers: vec![("PRIVATE-TOKEN", Zeroizing::new(raw_token.to_string()))],
+            user_agent: None,
+        }),
+        "huggingface_token" => Some(LiveSecretEndpointSpec {
+            url: "https://huggingface.co/api/whoami-v2",
+            headers: vec![(
+                "Authorization",
+                Zeroizing::new(format!("Bearer {raw_token}")),
+            )],
+            user_agent: None,
+        }),
+        "slack_bot_token" | "slack_user_token" => Some(LiveSecretEndpointSpec {
+            url: "https://slack.com/api/auth.test",
+            headers: vec![(
+                "Authorization",
+                Zeroizing::new(format!("Bearer {raw_token}")),
+            )],
+            user_agent: None,
+        }),
+        _ => None,
+    };
 
-    let Some((url, auth_header, extra_header)) = endpoint_and_header else {
-        return LiveSecretVerificationResult {
+    let Some(spec) = endpoint_spec else {
+        return Err(LiveSecretVerificationResult {
             rule_id: rule_id.to_string(),
             redacted_preview,
             status: LiveVerificationStatus::UnsupportedRule,
             http_status: None,
             detail: format!("live verification is not implemented for rule `{rule_id}`"),
-        };
+        });
     };
 
-    let mut cfg = Zeroizing::new(format!(
-        "url = \"{url}\"\nmax-time = 3\nconnect-timeout = 3\nproto = \"=https\"\nproto-redir = \"=https\"\nmax-redirs = 0\nsilent\noutput = \"/dev/null\"\nwrite-out = \"%{{http_code}}\"\nheader = \"{}\"\n",
-        auth_header.as_str()
-    ));
-    if let Some(eh) = extra_header {
-        cfg.push_str(&format!("header = \"{eh}\"\n"));
+    let mut opts = HttpRequestOptions::get(spec.url);
+    opts.headers = spec
+        .headers
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    opts.timeout = LIVE_SECRET_HTTP_TIMEOUT;
+    opts.connect_timeout = Some(LIVE_SECRET_CONNECT_TIMEOUT);
+    opts.max_response_bytes = LIVE_SECRET_MAX_RESPONSE_BYTES;
+    opts.max_redirects = 0;
+    opts.https_only = true;
+    opts.ssrf_policy = SsrfPolicy::public_only();
+    opts.user_agent = spec.user_agent.map(str::to_string);
+    Ok(opts)
+}
+
+fn execute_live_secret_http_probe(
+    rule_id: &str,
+    redacted_preview: String,
+    mut opts: HttpRequestOptions,
+    cancel: &CancellationToken,
+) -> LiveSecretVerificationResult {
+    let mut sink = io::sink();
+    let probe_result = stream_to_writer(&opts, &mut sink, cancel);
+    for (_, mut value) in opts.headers.drain(..) {
+        value.zeroize();
     }
 
-    let Ok(mut child) = Command::new("curl")
-        .args(["-K", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return LiveSecretVerificationResult {
-            rule_id: rule_id.to_string(),
-            redacted_preview,
-            status: LiveVerificationStatus::NetworkOrTimeoutError,
-            http_status: None,
-            detail: "failed to spawn `curl` for live verification".to_string(),
-        };
-    };
-
-    if let Some(mut stdin) = child.stdin.take() {
-        drop(stdin.write_all(cfg.as_bytes()));
-    }
-    drop(cfg);
-
-    let stdout_pipe = child.stdout.take();
-    let stdout_thread = stdout_pipe.map(|pipe| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            drop(pipe.take(1024).read_to_end(&mut buf));
-            buf
-        })
-    });
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let timed_out = loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break false,
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                drop(child.kill());
-                drop(child.wait());
-                break true;
-            }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
-            Err(_) => {
-                drop(child.kill());
-                drop(child.wait());
-                break true;
-            }
-        }
-    };
-    let out_bytes = stdout_thread
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    if timed_out && out_bytes.is_empty() {
-        return LiveSecretVerificationResult {
-            rule_id: rule_id.to_string(),
-            redacted_preview,
-            status: LiveVerificationStatus::NetworkOrTimeoutError,
-            http_status: None,
-            detail: "curl live verification timed out".to_string(),
-        };
-    }
-
-    let stdout_str = String::from_utf8_lossy(&out_bytes);
-    let code = stdout_str.trim().parse::<u16>().ok();
-    match code {
-        Some(200..=299) => LiveSecretVerificationResult {
+    match probe_result {
+        Ok(summary) => LiveSecretVerificationResult {
             rule_id: rule_id.to_string(),
             redacted_preview,
             status: LiveVerificationStatus::Active,
-            http_status: code,
-            detail: format!("HTTP {} (credential appears active)", code.unwrap_or(200)),
+            http_status: Some(summary.status),
+            detail: format!("HTTP {} (credential appears active)", summary.status),
         },
-        Some(401 | 403) => LiveSecretVerificationResult {
+        Err(HttpClientError::HttpStatus {
+            status: code @ (401 | 403),
+            ..
+        }) => LiveSecretVerificationResult {
             rule_id: rule_id.to_string(),
             redacted_preview,
             status: LiveVerificationStatus::RevokedOrInvalid,
-            http_status: code,
-            detail: format!("HTTP {} (revoked or invalid)", code.unwrap_or(401)),
+            http_status: Some(code),
+            detail: format!("HTTP {code} (revoked or invalid)"),
         },
-        Some(c) => LiveSecretVerificationResult {
+        Err(HttpClientError::HttpStatus { status, .. }) => LiveSecretVerificationResult {
             rule_id: rule_id.to_string(),
             redacted_preview,
             status: LiveVerificationStatus::NetworkOrTimeoutError,
-            http_status: Some(c),
-            detail: format!("HTTP {c} (inconclusive live probe)"),
+            http_status: Some(status),
+            detail: format!("HTTP {status} (inconclusive live probe)"),
         },
-        None => LiveSecretVerificationResult {
+        Err(HttpClientError::Timeout(_)) => LiveSecretVerificationResult {
+            rule_id: rule_id.to_string(),
+            redacted_preview,
+            status: LiveVerificationStatus::NetworkOrTimeoutError,
+            http_status: None,
+            detail: "live verification request timed out".to_string(),
+        },
+        Err(HttpClientError::SsrfBlocked { .. }) => LiveSecretVerificationResult {
+            rule_id: rule_id.to_string(),
+            redacted_preview,
+            status: LiveVerificationStatus::NetworkOrTimeoutError,
+            http_status: None,
+            detail: "live verification blocked by SSRF policy".to_string(),
+        },
+        Err(HttpClientError::Cancelled) => LiveSecretVerificationResult {
+            rule_id: rule_id.to_string(),
+            redacted_preview,
+            status: LiveVerificationStatus::NetworkOrTimeoutError,
+            http_status: None,
+            detail: "live verification cancelled".to_string(),
+        },
+        Err(_) => LiveSecretVerificationResult {
             rule_id: rule_id.to_string(),
             redacted_preview,
             status: LiveVerificationStatus::NetworkOrTimeoutError,
@@ -3273,6 +3287,26 @@ pub fn verify_live_secret_curl(rule_id: &str, raw_token: &str) -> LiveSecretVeri
             detail: "network error or timeout during live probe".to_string(),
         },
     }
+}
+
+/// Verifies a single raw token via pure-Rust SSRF-protected streaming HTTPS
+/// (`broomie_platform::http`).
+///
+/// Never logs or includes `raw_token` in the returned [`LiveSecretVerificationResult`].
+pub fn verify_live_secret(rule_id: &str, raw_token: &str) -> LiveSecretVerificationResult {
+    let redacted_preview = redact_secret(raw_token);
+    let opts = match build_live_secret_http_options(rule_id, raw_token) {
+        Ok(opts) => opts,
+        Err(err_res) => return err_res,
+    };
+    execute_live_secret_http_probe(rule_id, redacted_preview, opts, &CancellationToken::new())
+}
+
+/// Backwards-compatible alias for [`verify_live_secret`].
+///
+/// Uses the pure-Rust `broomie_platform::http` streaming HTTPS client (no `curl` subprocess).
+pub fn verify_live_secret_curl(rule_id: &str, raw_token: &str) -> LiveSecretVerificationResult {
+    verify_live_secret(rule_id, raw_token)
 }
 
 /// Audits developer secret hygiene with CEL-style filtering and optional `verify_live`
@@ -3286,7 +3320,7 @@ pub fn audit_secret_hygiene_with_options(
 }
 
 /// Advanced Secret Hygiene 2.0 audit supporting [`SecretFilterExpr`] filtering and strictly
-/// opt-in `verify_live` (`curl -K -` via stdin).
+/// opt-in `verify_live` via pure-Rust SSRF-protected HTTPS.
 pub fn audit_secret_hygiene_advanced(
     paths: &StandardPaths,
     extra_project_roots: &[PathBuf],
@@ -3340,7 +3374,7 @@ pub fn audit_secret_hygiene_advanced(
                 if !seen_redacted.insert((rule_id, red)) {
                     continue;
                 }
-                let res = verify_live_secret_curl(rule_id, tok.as_str());
+                let res = verify_live_secret(rule_id, tok.as_str());
                 live_verifications.push(res);
             }
         }
@@ -3445,5 +3479,273 @@ mod tests {
         assert!(!is_uvx_pkg_version_pinned("pkg"));
         assert!(is_remote_cleartext_http("http://0.0.0.0:8080/mcp"));
         assert!(!is_remote_cleartext_http("http://127.0.0.1:8080/mcp"));
+    }
+
+    #[test]
+    fn live_secret_http_options_enforce_https_ssrf_redirects_and_all_supported_rules() {
+        let cases = [
+            (
+                "github_classic_pat",
+                "ghp_1234567890abcdef",
+                "https://api.github.com/user",
+                "Authorization",
+                "Bearer ghp_1234567890abcdef",
+                Some("broomie-secret-audit"),
+            ),
+            (
+                "github_fine_grained_pat",
+                "github_pat_abc123",
+                "https://api.github.com/user",
+                "Authorization",
+                "Bearer github_pat_abc123",
+                Some("broomie-secret-audit"),
+            ),
+            (
+                "github_oauth_token",
+                "gho_abc123",
+                "https://api.github.com/user",
+                "Authorization",
+                "Bearer gho_abc123",
+                Some("broomie-secret-audit"),
+            ),
+            (
+                "github_app_token",
+                "ghs_abc123",
+                "https://api.github.com/user",
+                "Authorization",
+                "Bearer ghs_abc123",
+                Some("broomie-secret-audit"),
+            ),
+            (
+                "anthropic_api_key",
+                "sk-ant-api03-test",
+                "https://api.anthropic.com/v1/models",
+                "x-api-key",
+                "sk-ant-api03-test",
+                None,
+            ),
+            (
+                "openai_project_key",
+                "sk-proj-test",
+                "https://api.openai.com/v1/models",
+                "Authorization",
+                "Bearer sk-proj-test",
+                None,
+            ),
+            (
+                "openrouter_api_key",
+                "sk-or-v1-test",
+                "https://openrouter.ai/api/v1/auth/key",
+                "Authorization",
+                "Bearer sk-or-v1-test",
+                None,
+            ),
+            (
+                "gitlab_pat",
+                "glpat-test",
+                "https://gitlab.com/api/v4/user",
+                "PRIVATE-TOKEN",
+                "glpat-test",
+                None,
+            ),
+            (
+                "huggingface_token",
+                "hf_test123",
+                "https://huggingface.co/api/whoami-v2",
+                "Authorization",
+                "Bearer hf_test123",
+                None,
+            ),
+            (
+                "slack_bot_token",
+                "xoxb-test",
+                "https://slack.com/api/auth.test",
+                "Authorization",
+                "Bearer xoxb-test",
+                None,
+            ),
+            (
+                "slack_user_token",
+                "xoxp-test",
+                "https://slack.com/api/auth.test",
+                "Authorization",
+                "Bearer xoxp-test",
+                None,
+            ),
+        ];
+
+        for (rule_id, token, expected_url, hdr_name, hdr_val, expected_ua) in cases {
+            let Ok(opts) = build_live_secret_http_options(rule_id, token) else {
+                panic!("expected valid HTTP options for {rule_id}");
+            };
+            assert_eq!(opts.url, expected_url);
+            assert!(opts.https_only);
+            assert_eq!(opts.max_redirects, 0);
+            assert_eq!(opts.ssrf_policy, SsrfPolicy::public_only());
+            assert_eq!(opts.timeout, LIVE_SECRET_HTTP_TIMEOUT);
+            assert_eq!(opts.connect_timeout, Some(LIVE_SECRET_CONNECT_TIMEOUT));
+            assert_eq!(opts.max_response_bytes, LIVE_SECRET_MAX_RESPONSE_BYTES);
+            assert_eq!(opts.user_agent.as_deref(), expected_ua);
+            assert!(
+                opts.headers
+                    .iter()
+                    .any(|(k, v)| k == hdr_name && v == hdr_val),
+                "missing expected auth header `{hdr_name}` for {rule_id}"
+            );
+        }
+
+        let unknown = verify_live_secret("unknown_rule", "tok_1234567890");
+        assert_eq!(unknown.status, LiveVerificationStatus::UnsupportedRule);
+        assert!(!unknown.detail.contains("tok_1234567890"));
+
+        let empty = verify_live_secret("github_classic_pat", "");
+        assert_eq!(empty.status, LiveVerificationStatus::UnsupportedRule);
+    }
+
+    #[test]
+    fn live_secret_http_probe_blocks_ssrf_streams_statuses_and_enforces_limits() {
+        use broomie_platform::http::IpCidr;
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{IpAddr, TcpListener};
+
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+            panic!("bind loopback");
+        };
+        let Ok(addr) = listener.local_addr() else {
+            panic!("local_addr");
+        };
+
+        // 1. Default SsrfPolicy::public_only() blocks loopback before connect.
+        let mut ssrf_opts = HttpRequestOptions::get(format!("http://{addr}/user"));
+        ssrf_opts.https_only = false;
+        ssrf_opts.ssrf_policy = SsrfPolicy::public_only();
+        let ssrf_res = execute_live_secret_http_probe(
+            "github_classic_pat",
+            "ghp_...cdef".to_string(),
+            ssrf_opts,
+            &CancellationToken::new(),
+        );
+        assert_eq!(
+            ssrf_res.status,
+            LiveVerificationStatus::NetworkOrTimeoutError
+        );
+        assert_eq!(ssrf_res.http_status, None);
+        assert!(ssrf_res.detail.contains("SSRF"));
+
+        // 2. Local loopback test server verifying 200, 401, 403, 302 (no redirect), and size cap.
+        let handle = std::thread::spawn(move || {
+            for idx in 0..5 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let Ok(cloned) = stream.try_clone() else {
+                    break;
+                };
+                let mut reader = BufReader::new(cloned);
+                let mut header_lines = Vec::new();
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    header_lines.push(line.clone());
+                    line.clear();
+                }
+                assert!(
+                    header_lines.iter().any(|h| h
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer ghp_supersecret")),
+                    "expected bearer header on request {idx}: {header_lines:?}"
+                );
+                let resp = match idx {
+                    0 => b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{\"ok\":true}".to_vec(),
+                    1 => b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope".to_vec(),
+                    2 => b"HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\nConnection: close\r\n\r\nforb".to_vec(),
+                    3 => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{addr}/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .into_bytes(),
+                    _ => b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n".to_vec(),
+                };
+                drop(stream.write_all(&resp));
+                drop(stream.flush());
+            }
+        });
+
+        let cidr = match addr.ip() {
+            IpAddr::V4(v4) => match IpCidr::new_v4(v4, 32) {
+                Ok(c) => c,
+                Err(e) => panic!("cidr: {e}"),
+            },
+            IpAddr::V6(v6) => match IpCidr::new_v6(v6, 128) {
+                Ok(c) => c,
+                Err(e) => panic!("cidr: {e}"),
+            },
+        };
+        let make_local_opts = |max_bytes: u64| {
+            let mut opts = HttpRequestOptions::get(format!("http://{addr}/user"));
+            opts.https_only = false;
+            opts.max_redirects = 0;
+            opts.max_response_bytes = max_bytes;
+            opts.ssrf_policy = SsrfPolicy::with_allowed_private_cidrs(vec![cidr]);
+            opts.headers = vec![(
+                "Authorization".to_string(),
+                "Bearer ghp_supersecret_token_never_leaked".to_string(),
+            )];
+            opts
+        };
+
+        let active = execute_live_secret_http_probe(
+            "github_classic_pat",
+            "ghp_...aked".to_string(),
+            make_local_opts(1024),
+            &CancellationToken::new(),
+        );
+        assert_eq!(active.status, LiveVerificationStatus::Active);
+        assert_eq!(active.http_status, Some(200));
+        assert!(!active.detail.contains("supersecret"));
+
+        let rev_401 = execute_live_secret_http_probe(
+            "github_classic_pat",
+            "ghp_...aked".to_string(),
+            make_local_opts(1024),
+            &CancellationToken::new(),
+        );
+        assert_eq!(rev_401.status, LiveVerificationStatus::RevokedOrInvalid);
+        assert_eq!(rev_401.http_status, Some(401));
+
+        let rev_403 = execute_live_secret_http_probe(
+            "github_classic_pat",
+            "ghp_...aked".to_string(),
+            make_local_opts(1024),
+            &CancellationToken::new(),
+        );
+        assert_eq!(rev_403.status, LiveVerificationStatus::RevokedOrInvalid);
+        assert_eq!(rev_403.http_status, Some(403));
+
+        // 302 redirect is NOT followed when max_redirects == 0.
+        let redir = execute_live_secret_http_probe(
+            "github_classic_pat",
+            "ghp_...aked".to_string(),
+            make_local_opts(1024),
+            &CancellationToken::new(),
+        );
+        assert_eq!(redir.status, LiveVerificationStatus::NetworkOrTimeoutError);
+        assert_eq!(redir.http_status, Some(302));
+
+        // Over-limit 200 response triggers ResponseTooLarge -> NetworkOrTimeoutError.
+        let too_big = execute_live_secret_http_probe(
+            "github_classic_pat",
+            "ghp_...aked".to_string(),
+            make_local_opts(256),
+            &CancellationToken::new(),
+        );
+        assert_eq!(
+            too_big.status,
+            LiveVerificationStatus::NetworkOrTimeoutError
+        );
+        assert_eq!(too_big.http_status, None);
+
+        drop(handle.join());
     }
 }

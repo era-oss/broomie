@@ -4209,10 +4209,12 @@ fn go_modcache_mise_shim_error_falls_back_to_safe_readonly_cleanup() {
     let f1 = pkg_dir.join("go.mod");
     let f2 = nested_dir.join("module.zip");
     std::fs::write(&f1, b"module github.com/example/pkg\n").expect("write go.mod");
-    std::fs::write(&f2, b"zip-payload-bytes-1234").expect("write zip");
+    std::fs::write(&f2, vec![b'z'; 8 * 1024]).expect("write zip");
     let expected_bytes =
-        u64::try_from(b"module github.com/example/pkg\n".len() + b"zip-payload-bytes-1234".len())
-            .expect("u64");
+        broomie_core::cleaners::fs_util::measure_path(&mod_root, &CancellationToken::new())
+            .expect("measure mod_root")
+            .0;
+    assert!(expected_bytes > 0);
 
     // Mark files 0o444 and every directory under pkg/mod 0o555 (bottom-up).
     for f in [&f1, &f2] {

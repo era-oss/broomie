@@ -9117,8 +9117,17 @@ mod tests {
         std::fs::create_dir_all(&cache_dir).expect("mkdir");
         let dead_blob = cache_dir.join("stale.bin");
         let keep_blob = cache_dir.join("live.bin");
-        std::fs::write(&dead_blob, vec![1u8; 300]).expect("write dead");
-        std::fs::write(&keep_blob, vec![2u8; 100]).expect("write keep");
+        std::fs::write(&dead_blob, vec![1u8; 16 * 1024]).expect("write dead");
+        std::fs::write(&keep_blob, vec![2u8; 4 * 1024]).expect("write keep");
+        let expected_freed =
+            broomie_cleaners::fs_util::measure_path(&dead_blob, &CancellationToken::new())
+                .expect("measure dead_blob")
+                .0;
+        let expected_kept =
+            broomie_cleaners::fs_util::measure_path(&keep_blob, &CancellationToken::new())
+                .expect("measure keep_blob")
+                .0;
+        assert!(expected_freed > 0);
 
         let paths = StandardPaths::for_home(home);
         let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
@@ -9130,7 +9139,7 @@ mod tests {
             label: "Allowlisted Cache Prune".to_string(),
             path: cache_dir.clone(),
             allowed_root: None,
-            size_bytes: 400,
+            size_bytes: expected_freed + expected_kept,
             file_count: 2,
             category: CleanerCategory::DevGlobal,
             risk: RiskLevel::Safe,
@@ -9166,8 +9175,8 @@ mod tests {
             )
             .expect("cli prune batch succeeds");
         assert_eq!(summary.succeeded_count, 1);
-        assert_eq!(summary.freed_bytes, 300);
-        assert_eq!(summary.outcomes[0].size_bytes, 300);
+        assert_eq!(summary.freed_bytes, expected_freed);
+        assert_eq!(summary.outcomes[0].size_bytes, expected_freed);
         assert!(!dead_blob.exists());
         assert!(keep_blob.exists());
     }

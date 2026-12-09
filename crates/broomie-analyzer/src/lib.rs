@@ -217,7 +217,8 @@ pub use secret_hygiene::{
     SecretHygieneFinding, SecretHygieneReport, SecretSeverity, WindowsWeakDaclEntry,
     audit_agent_config_content, audit_secret_hygiene, audit_secret_hygiene_advanced,
     audit_secret_hygiene_with_options, audit_secret_hygiene_with_roots, inspect_windows_dacl_bytes,
-    redact_secret, scan_text_redacted_tokens, token_efficiency_score, verify_live_secret_curl,
+    redact_secret, scan_text_redacted_tokens, token_efficiency_score, verify_live_secret,
+    verify_live_secret_curl,
 };
 pub use space_lens::{
     AgeMatrixCell, ApfsContainerAccounting, ApfsLocalSnapshotEntry, BasketAddOutcome, BasketItem,
