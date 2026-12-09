@@ -22,8 +22,8 @@ use crate::app::{
 };
 use crate::components::widgets::{
     checkbox_span_with, compute_viewport_window, display_width, format_bytes, fractional_bar,
-    glyphs, render_inline_search_bar, render_scrollable_paragraph, render_subview_strip,
-    render_windowed_list, render_windowed_table, truncate_display,
+    glyphs, render_inline_search_bar, render_subview_strip, render_windowed_list,
+    render_windowed_table, truncate_display,
 };
 use crate::i18n::{tr, tr_fmt, tr_pick};
 use crate::theme::ThemePalette;
@@ -1774,9 +1774,7 @@ fn render_tree_inspector(
         }
     }
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn disk_node_color_tag(
@@ -3077,9 +3075,7 @@ fn render_large_inspector(
         )),
     ]);
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn basket_status_badge(
@@ -3337,9 +3333,7 @@ fn render_basket_inspector(
             )));
         }
     }
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn render_insights_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -3504,9 +3498,7 @@ fn render_insights_inspector(
     append_btrfs_compsize_lines(&mut lines, state, &palette);
     append_cloud_storage_lines(&mut lines, state, &palette);
     append_remote_ssh_lines(&mut lines, state, &palette);
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn render_duplicates(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {

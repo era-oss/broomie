@@ -763,31 +763,31 @@ pub struct AnalyzeArgs {
     /// Target directory, file path, or remote `ssh://[user@]host[:port]/path` URI to analyze (defaults to current working directory)
     pub path: Option<PathBuf>,
     /// Maximum number of top entries and large files to display
-    #[arg(long, default_value_t = 20)]
+    #[arg(long, default_value_t = 20, conflicts_with = "detach")]
     pub top: usize,
     /// Minimum size threshold for large files (e.g., 100M, 1G, 512K)
-    #[arg(long, default_value = "100M", value_parser = parse_human_size)]
+    #[arg(long, default_value = "100M", value_parser = parse_human_size, conflicts_with = "detach")]
     pub large: u64,
     /// Optional minimum file age in days
-    #[arg(long)]
+    #[arg(long, conflicts_with = "detach")]
     pub age_days: Option<u64>,
     /// Byte accounting basis (`allocated` physical blocks on disk vs `apparent` logical file size)
-    #[arg(long, value_enum, default_value_t = DiskSizeBasisArg::Allocated)]
+    #[arg(long, value_enum, default_value_t = DiskSizeBasisArg::Allocated, conflicts_with = "detach")]
     pub basis: DiskSizeBasisArg,
     /// Display global flat top-N largest files across the full scanned tree
-    #[arg(long)]
+    #[arg(long, conflicts_with = "detach")]
     pub flat: bool,
     /// Display aggregated file extension breakdown across the full scanned tree
-    #[arg(long)]
+    #[arg(long, conflicts_with = "detach")]
     pub extensions: bool,
     /// Display Year×Month file modification age matrix and MIME/category histogram
-    #[arg(long)]
+    #[arg(long, conflicts_with = "detach")]
     pub age_matrix: bool,
     /// Inspect OS/APFS volume space breakdown (purgeable, local snapshots, container siblings, hidden)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "detach")]
     pub breakdown: bool,
     /// Display visual category, age bucket, or relative size tags alongside top entries
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, conflicts_with = "detach")]
     pub color_by: Option<DiskColorModeArg>,
     /// Save a persistent disk tree snapshot with an optional label
     #[arg(long, value_name = "LABEL")]
@@ -1283,28 +1283,28 @@ pub enum UninstallTraceSubcommand {
 #[derive(Debug, Args)]
 pub struct StatusArgs {
     /// Output machine-readable JSON (or NDJSON stream when combined with --watch)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "prometheus")]
     pub json: bool,
     /// Continuously sample and stream telemetry at a fixed interval
-    #[arg(long)]
+    #[arg(long, conflicts_with = "prometheus")]
     pub watch: bool,
-    /// Sampling interval in seconds when --watch is enabled (clamped to 1..=3600)
+    /// Sampling interval in seconds when --watch or --prometheus is enabled (clamped to 1..=3600)
     #[arg(long, default_value_t = 2)]
     pub interval: u64,
     /// Optional maximum number of ticks to emit in --watch mode
-    #[arg(long)]
+    #[arg(long, conflicts_with = "prometheus")]
     pub count: Option<usize>,
     /// Include live per-process and per-host network bandwidth telemetry
-    #[arg(long)]
+    #[arg(long, conflicts_with = "prometheus")]
     pub bandwidth: bool,
     /// Opt-in packet-capable probe when sampling bandwidth (falls back safely if unavailable)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "prometheus")]
     pub packet_probe: bool,
     /// Include deep platform sensors (Apple Silicon power/thermals, Linux PSI, GPU/VRAM)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "prometheus")]
     pub sensors: bool,
     /// Include OS boot-time Gantt profiler breakdown
-    #[arg(long)]
+    #[arg(long, conflicts_with = "prometheus")]
     pub boot: bool,
     /// Run a foreground read-only OpenMetrics / Prometheus `/metrics` HTTP server (e.g. `:9100` or `127.0.0.1:9100`)
     #[arg(long, value_name = "ADDR", num_args = 0..=1)]
@@ -1487,16 +1487,21 @@ pub enum AuditSubcommand {
     /// Audit developer secret and credential hygiene (strictly redacted; never prints raw secrets)
     Secrets {
         /// Maximum number of files to inspect
-        #[arg(long, default_value_t = 500, value_name = "N")]
+        #[arg(
+            long,
+            default_value_t = 500,
+            value_name = "N",
+            conflicts_with = "fix_ssh"
+        )]
         max_files: usize,
         /// Remediate weak private SSH key permissions to 0600 inside ~/.ssh
         #[arg(long, value_name = "PATH")]
         fix_ssh: Option<PathBuf>,
         /// Filter findings using a CEL-style expression (e.g., "severity == 'High' && path.contains('cursor')")
-        #[arg(long, value_name = "CEL_EXPR")]
+        #[arg(long, value_name = "CEL_EXPR", conflicts_with = "fix_ssh")]
         filter: Option<String>,
         /// Opt-in live token verification for supported provider prefixes (disabled by default)
-        #[arg(long, default_value_t = false)]
+        #[arg(long, conflicts_with = "fix_ssh")]
         verify_live: bool,
         /// Simulate SSH permission fix without modifying file mode
         #[arg(long)]

@@ -339,14 +339,15 @@ pub async fn run_uninstall(
     let summary = summary.ok_or_else(|| miette!("backend did not emit CleanCompleted event"))?;
 
     if args.json {
-        return write_json(
+        write_json(
             out,
             &UninstallOutput {
-                summary,
+                summary: summary.clone(),
                 official_warning,
                 config_refs,
             },
-        );
+        )?;
+        return ensure_clean_did_not_fail_all(&summary);
     }
 
     if let Some(ref warning) = official_warning {
@@ -403,7 +404,7 @@ pub async fn run_uninstall(
         }
     }
 
-    Ok(())
+    ensure_clean_did_not_fail_all(&summary)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

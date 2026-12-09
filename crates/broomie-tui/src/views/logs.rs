@@ -9,8 +9,7 @@ use crate::action::Action;
 use crate::app::{AppState, FocusPane, LogFilter, LogSessionFilter};
 use crate::components::widgets::{
     compute_viewport_window, format_os_label, format_privilege_label, glyphs,
-    render_inline_search_bar, render_scrollable_paragraph, render_subview_strip,
-    render_windowed_table,
+    render_inline_search_bar, render_subview_strip, render_windowed_table,
 };
 use crate::i18n::{tr, tr_fmt};
 
@@ -657,14 +656,7 @@ fn render_detail_pane(
             }
         }
 
-        let max_scroll = render_scrollable_paragraph(
-            frame,
-            detail_inner,
-            lines,
-            &mut state.inspector_scroll,
-            None,
-        );
-        state.inspector_max_scroll = Some(max_scroll);
+        super::render_inspector_paragraph(frame, detail_inner, lines, state, None);
     } else {
         frame.render_widget(
             Paragraph::new(tr(state.language, "logs.no_selection"))

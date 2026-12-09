@@ -28,8 +28,8 @@ use crate::components::widgets::{
     format_default_autostart_backend_label, format_optimization_category_label,
     format_optimization_risk_label, format_optimization_severity_tag, format_profile_label,
     format_remnant_kind_label, format_startup_backend_label, glyphs, icon_set_name,
-    render_filter_and_sort_strip, render_inline_search_bar, render_scrollable_paragraph,
-    render_subview_strip, render_windowed_list, render_windowed_table, truncate_display,
+    render_filter_and_sort_strip, render_inline_search_bar, render_subview_strip,
+    render_windowed_list, render_windowed_table, truncate_display,
 };
 use crate::i18n::{language_name, tr, tr_fmt, tr_pick};
 use crate::theme::theme_name;
@@ -1246,9 +1246,7 @@ fn render_remnants_pane(
         }
     }
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn render_startup(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -2068,9 +2066,7 @@ fn render_optimize_inspector(
         )));
         lines.push(Line::from(""));
         append_optimize_extra_sections(&mut lines, state, &palette);
-        let max_scroll =
-            render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-        state.inspector_max_scroll = Some(max_scroll);
+        super::render_inspector_paragraph(frame, inner, lines, state, None);
         return;
     };
 
@@ -2281,9 +2277,7 @@ fn render_optimize_inspector(
     lines.push(Line::from(""));
     append_optimize_extra_sections(&mut lines, state, &palette);
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn format_trust_status(status: TrustStatus, lang: Language) -> &'static str {
@@ -2543,9 +2537,7 @@ fn render_persistence_inspector(
             tr(state.language, "cleaner.no_selection"),
             palette.muted_style(),
         )));
-        let max_scroll =
-            render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-        state.inspector_max_scroll = Some(max_scroll);
+        super::render_inspector_paragraph(frame, inner, lines, state, None);
         return;
     };
 
@@ -2599,9 +2591,7 @@ fn render_persistence_inspector(
         lines.push(Line::from(vt.detail.clone()));
     }
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn format_secret_severity(sev: SecretSeverity) -> &'static str {
@@ -2833,9 +2823,7 @@ fn render_secrets_inspector(
             tr(state.language, "cleaner.no_selection"),
             palette.muted_style(),
         )));
-        let max_scroll =
-            render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-        state.inspector_max_scroll = Some(max_scroll);
+        super::render_inspector_paragraph(frame, inner, lines, state, None);
         return;
     };
 
@@ -2870,9 +2858,7 @@ fn render_secrets_inspector(
         )));
     }
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn format_permission_category(cat: PermissionCategory) -> &'static str {
@@ -3222,9 +3208,7 @@ fn render_privacy_inspector(
         )));
     }
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn render_upgrades(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -3866,9 +3850,7 @@ fn render_upgrades_inspector(
         )));
     }
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn format_upgrade_filter_label(filter: &UpgradeManagerFilter, lang: Language) -> String {
@@ -4549,9 +4531,7 @@ fn render_orphans_inspector(
         )));
     }
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn render_extensions(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -4847,9 +4827,7 @@ fn render_extensions_inspector(
         )));
     }
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn render_permissions(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -5129,9 +5107,7 @@ fn render_permissions_inspector(
         }
     }
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn semver_diff_badge(

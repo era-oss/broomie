@@ -1375,6 +1375,26 @@ impl PartialEq for ConfirmAction {
                     unlocked_session_id: ub,
                 },
             ) => sa == sb && oa == ob && opa == opb && ua == ub,
+            (
+                Self::CleanExplicitItems {
+                    items: ia,
+                    mode: ma,
+                },
+                Self::CleanExplicitItems {
+                    items: ib,
+                    mode: mb,
+                },
+            ) => ma == mb && clean_items_eq(ia, ib),
+            (
+                Self::CleanHiddenSpaceInsight {
+                    insight_id: ia,
+                    action: aa,
+                },
+                Self::CleanHiddenSpaceInsight {
+                    insight_id: ib,
+                    action: ab,
+                },
+            ) => ia == ib && aa == ab,
             _ => false,
         }
     }
@@ -3828,6 +3848,9 @@ pub enum TuiEffect {
     ResolveElevationAfterConfirm(Box<ElevationModal>),
     GrantSystemPermission(PermissionId),
     StabilizeMacosSigning,
+    InspectDevCacheSweepSteps {
+        stale_days: u64,
+    },
     Quit,
 }
 
@@ -4797,6 +4820,7 @@ pub struct AppState {
     pub hygiene_timer_statuses: HashMap<String, TimerStatus>,
     pub hygiene_last_runs: HashMap<String, String>,
     pub dev_sweep_steps: Vec<broomie_core::DevCacheSweepStepInfo>,
+    pub(super) dev_sweep_refresh_needed: Option<u64>,
     pub last_hygiene_summary: Option<(String, CleanSummary)>,
     pub touchid_status: Option<TouchIdStatus>,
     pub last_touchid_detail: Option<String>,
@@ -4859,6 +4883,7 @@ pub struct AppState {
     pub logs_action_areas: Vec<(Action, Rect)>,
     pub view_action_areas: Vec<(Action, Rect)>,
     pub list_body_area: Rect,
+    pub inspector_area: Rect,
     pub content_area: Rect,
 
     pub cleaner_list_state: ListState,
@@ -5399,6 +5424,7 @@ impl AppState {
             hygiene_timer_statuses: HashMap::new(),
             hygiene_last_runs: HashMap::new(),
             dev_sweep_steps: Vec::new(),
+            dev_sweep_refresh_needed: None,
             last_hygiene_summary: None,
             touchid_status: None,
             last_touchid_detail: None,
@@ -5458,6 +5484,7 @@ impl AppState {
             logs_action_areas: Vec::new(),
             view_action_areas: Vec::new(),
             list_body_area: Rect::default(),
+            inspector_area: Rect::default(),
             content_area: Rect::default(),
             cleaner_list_state: ListState::default(),
             cleaner_os_traces_list_state: ListState::default(),
@@ -10574,6 +10601,26 @@ pub fn take_post_event_commands(state: &mut AppState) -> Vec<CoreCommand> {
         cmds.push(retry_cmd);
     }
     cmds
+}
+
+pub(super) fn take_post_event_dev_sweep_refresh(state: &mut AppState) -> Option<u64> {
+    state.dev_sweep_refresh_needed.take()
+}
+
+impl AppState {
+    pub(crate) fn effective_dev_sweep_stale_days(&self) -> u64 {
+        self.hygiene_profiles_list()
+            .into_iter()
+            .find(|p| p.is_dev_cache_sweep())
+            .map(|p| p.effective_stale_days(self.config.idle_days))
+            .unwrap_or(broomie_core::DEFAULT_DEV_CACHE_SWEEP_STALE_DAYS)
+    }
+
+    pub(crate) fn refresh_dev_sweep_steps_effect(&self) -> TuiEffect {
+        TuiEffect::InspectDevCacheSweepSteps {
+            stale_days: self.effective_dev_sweep_stale_days(),
+        }
+    }
 }
 
 /// Parses `:443` or `port:443` filter queries into a TCP/UDP port number.

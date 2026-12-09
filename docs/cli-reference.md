@@ -10,18 +10,20 @@ Invoking `broomie` with no subcommand launches the interactive **10-tab + `Logs`
 broomie [--standalone] [COMMAND]
 ```
 
-| Flag / Pattern | Behavior |
+> **Top-Level Global vs. Subcommand Flags:** `--standalone` is the **only** top-level global flag on `broomie` (accepted before or after a subcommand). The shared convention flags below (`--json`, `--dry-run`, `-y`/`--yes`, etc.) are declared per-subcommand (or subcommand-group global on `touchid`, `smart`, `network`, `quarantine`, `sleep`, `triggers`, `hygiene-deep`, and `agents flight`) and must appear **after** the subcommand (for example `broomie scan --json`, not `broomie --json scan`).
+
+| Flag / Pattern | Scope & Behavior |
 | :--- | :--- |
-| `--standalone` | Bypass the background daemon and run directly in-process for this invocation. |
-| `--json` | Emit machine-readable JSON (or NDJSON with `--watch` / `sentinel run`). Suppresses CLI update notices on stderr. |
-| `--dry-run` | Simulate cleanup, recovery export, upgrade, helper install, or hygiene action without mutating disk or spawning destructive tools. |
-| `-y`, `--yes` | Skip interactive confirmation prompts (required for non-TTY destructive commands unless `--dry-run` is set). |
-| `--elevate` | Include admin-required items and prompt locally for elevation (`pkexec`/`sudo`/`osascript`/UAC). |
-| `--password-stdin` | Read admin password from stdin (requires `-y` unless `--dry-run`). |
-| `--emit-script <PATH>` | Write an auditable `.sh` or `.ps1` script without executing deletions (`clean`, `dupes`). |
-| `--detach` | Offload long-running scans/imaging (`scan`, `analyze`, `dupes`, `recover scan`, `recover image`, `recover ddrescue`) to the background daemon and return a `job-N` ID immediately. |
+| `--standalone` | *(Top-level global)* Bypass the background daemon and run directly in-process for this invocation. |
+| `--json` | *(Subcommand convention)* Emit machine-readable JSON (or NDJSON with `status --watch` / `sentinel run`). Suppresses CLI update notices on stderr. |
+| `--dry-run` | *(Subcommand convention)* Simulate cleanup, recovery export, upgrade, helper install, or hygiene action without mutating disk or spawning destructive tools. |
+| `-y`, `--yes` | *(Subcommand convention)* Skip interactive confirmation prompts (required for non-TTY destructive commands unless `--dry-run` is set). |
+| `--elevate` | *(Subcommand convention)* Include admin-required items and prompt locally for elevation (`pkexec`/`sudo`/`osascript`/UAC). Note: `clean --elevate -y` without `--permanent`/`--shred` still fails closed on elevated items in Trash mode. |
+| `--password-stdin` | *(Subcommand convention)* Read admin password from stdin (requires `-y` unless `--dry-run`). |
+| `--emit-script <PATH>` | *(Subcommand convention)* Write an auditable `.sh` or `.ps1` script without executing deletions (`clean`, `dupes`). |
+| `--detach` | *(Subcommand convention)* Offload long-running scans/imaging (`scan`, `analyze`, `dupes`, `recover scan`, `recover image`, `recover ddrescue`) to the background daemon and return a `job-N` ID immediately. |
 | `-h`, `--help` | Print command help. |
-| `-V`, `--version` | Print `broomie 1.0.0`. |
+| `-V`, `--version` | Print `broomie` version (`broomie 1.1.0`). |
 
 ### Environment Variables
 
@@ -34,7 +36,7 @@ broomie [--standalone] [COMMAND]
 | `BROOMIE_NO_UPDATE_CHECK` | Disable background GitHub release update checks and stderr update notices when truthy. |
 | `RUST_LOG` | Control `tracing` log verbosity written to `broomie.log` or stderr. |
 
-> **Pre-Runtime Commands:** `broomie completions`, `broomie manpage`, and `broomie secret-run` execute before Tokio/daemon initialization and never emit update notices or write `telemetry.db`.
+> **Pre-Runtime Commands:** `broomie completions`, `broomie manpage`, and `broomie secret-run` execute before daemon/telemetry/tracing initialization and never emit update notices or write `telemetry.db` (`secret-run` builds only a lightweight `current_thread` Tokio runtime for signal forwarding).
 
 ---
 
@@ -53,10 +55,10 @@ View trailing space-reclaimed analytics across cleaning sessions.
 ### `broomie hygiene`
 Manage scheduled auto-hygiene profiles (`daily-safe`, `weekly-dev`, `dev-cache-sweep`, `privacy-safe`).
 - `broomie hygiene list [--json]`
-- `broomie hygiene run [PROFILE] [--profile <NAME>] [--dry-run] [--json]`
-- `broomie hygiene install-timer [--profile <NAME>] [--interval-hours <H>] [--stale-days <D>] [--json]`
-- `broomie hygiene uninstall-timer [--profile <NAME>] [--json]`
-- `broomie hygiene status [--profile <NAME>] [--json]`
+- `broomie hygiene run [PROFILE] [--profile <NAME>] [--dry-run] [--json]` *(defaults to `daily-safe`)*
+- `broomie hygiene install-timer [--profile <NAME>] [--interval-hours <H>] [--stale-days <D>] [--json]` *(defaults to `daily-safe`)*
+- `broomie hygiene uninstall-timer [--profile <NAME>] [--json]` *(defaults to `daily-safe`)*
+- `broomie hygiene status [--profile <NAME>] [--json]` *(defaults to `dev-cache-sweep`)*
 
 ### `broomie rules`
 Import CleanerML XML definitions, community TOML packs, or `Winapp2.ini` packs.
@@ -69,10 +71,10 @@ Import CleanerML XML definitions, community TOML packs, or `Winapp2.ini` packs.
 - `broomie clean [--dry-run] [--permanent | --shred] [--only <ID,...>] [--profile quick|dev|deep] [-y] [--elevate] [--password-stdin] [--external <PATH>] [--report-file <PATH>] [--apply-plan <FILE> [--verify-sha256 <HEX>]] [--emit-script <PATH>] [--json]`
 
 ### `broomie plan`
-Generate, verify, or apply deterministic cleanup plans and `broomie://plan/<hash>` proposals.
-- `broomie plan [--profile quick|dev|deep] [--mode dry-run|trash|permanent|shred] [--out <FILE>] [--json]`
-- `broomie plan verify <TARGET> [--file <FILE>] [--json]` — Verify a `broomie://plan/<hash>` URI, BLAKE3 hash, or proposal JSON file.
-- `broomie plan apply <TARGET> [--dry-run] [-y] [--json]` — Verify fail-closed and apply with explicit human confirmation.
+Generate deterministic `CleanupPlan` payloads (consumed by `broomie clean --apply-plan`) or verify/apply `SignedCleanupProposal` handoffs (`broomie://plan/<hash>` or proposal JSON files).
+- `broomie plan [--profile quick|dev|deep] [--mode dry-run|trash|permanent|shred] [--out <FILE>] [--json]` — Generate a deterministic `CleanupPlan` JSON (apply with `broomie clean --apply-plan <FILE>`).
+- `broomie plan verify <TARGET> [--file <FILE>] [--json]` — Verify a `SignedCleanupProposal` JSON file, BLAKE3 hash, or locally persisted `broomie://plan/<hash>` URI.
+- `broomie plan apply <TARGET> [--dry-run] [-y] [--json]` — Verify a `SignedCleanupProposal` fail-closed and apply with explicit human confirmation (non-persisted MCP proposals must be passed via saved proposal JSON file rather than URI).
 
 ### `broomie installers`
 Scan or clean downloaded OS installer packages (`.dmg`, `.pkg`, `.deb`, `.AppImage`, `.msi`, etc.).
@@ -111,15 +113,15 @@ Deep developer and media hygiene pack.
 Analyze disk usage trees, volume space breakdown, snapshots, `ncdu2`, Btrfs, Linux packages, or remote SSH targets.
 - `broomie analyze [PATH_OR_SSH_URI] [OPTIONS]`
   - Accepts local paths or `ssh://[user@]host[:port]/remote/path` (non-shell `ssh -o BatchMode=yes -o ConnectTimeout=10 -o ClearAllForwardings=yes`, strict host-key checking).
-  - `--top <N>` (default `20`), `--large <SIZE>` (default `100M`), `--age-days <DAYS>`, `--basis <allocated|apparent>` (default `allocated`), `--flat`, `--extensions`, `--age-matrix`, `--breakdown`, `--color-by <type|age|size>`.
+  - `--top <N>` (default `20`), `--large <SIZE>` (default `100M`), `--age-days <DAYS>`, `--basis <allocated|apparent>` (default `allocated`), `--flat`, `--extensions`, `--age-matrix`, `--breakdown`, `--color-by <type|age|size>` *(renders bracketed text tags)*.
   - Snapshots: `--save-snapshot [LABEL]`, `--list-snapshots`, `--diff <BEFORE_ID> [--after <AFTER_ID>]`, `--delete-snapshot <ID>`.
   - `ncdu` export/import: `--export-ncdu <PATH> [--snapshot <ID>]`, `--export-ncdu2 <PATH>`, `--import-ncdu2 <PATH>`.
   - Linux specifics: `--btrfs-compsize`, `--btrfs-qgroups`, `--packages [--max-files <N>]`.
-  - Execution: `--detach`, `--json`.
+  - Execution: `--detach` *(cannot be combined with snapshot, `ncdu`, `--packages`, `--btrfs-*`, or view/filter flags)*, `--json`.
 
 ### `broomie dupes`
 Find exact BLAKE3 duplicates, perceptual media duplicates, broken files, bad extensions, empty directories, and broken symlinks.
-- `broomie dupes [PATH] [--min-size <SIZE>] [--empty] [--broken-symlinks] [--media [--max-distance <N>] [--include-video]] [--broken-files] [--bad-extensions] [--clean] [--action <trash|reflink|hardlink|extent-dedupe>] [--dry-run] [-y] [--detach] [--emit-script <PATH>] [--json]`
+- `broomie dupes [PATH] [--min-size <SIZE>] [--empty] [--broken-symlinks] [--media [--max-distance <N>] [--include-video]] [--broken-files] [--bad-extensions] [--clean] [--action <trash|reflink|hardlink|extent-dedupe>] [--dry-run] [-y] [--detach] [--emit-script <PATH>] [--json]` *(`--mode` is accepted as an alias for `--action`)*
 
 ---
 
@@ -127,7 +129,7 @@ Find exact BLAKE3 duplicates, perceptual media duplicates, broken files, bad ext
 
 ### `broomie status` & `broomie telemetry`
 - `broomie status [--json] [--watch [--interval <SECS>] [--count <N>]] [--bandwidth [--packet-probe]] [--sensors] [--boot] [--prometheus [ADDR]]`
-  - `--prometheus [ADDR]`: Run a foreground read-only OpenMetrics `/metrics` HTTP server (`:9100` or `9100` normalizes strictly to `127.0.0.1:9100`).
+  - `--prometheus [ADDR]`: Run a foreground read-only OpenMetrics `/metrics` HTTP server (`:9100` or `9100` normalizes strictly to `127.0.0.1:9100`). Accepts `--interval`, and conflicts with `--json`, `--watch`, `--count`, `--bandwidth`, `--packet-probe`, `--sensors`, and `--boot`.
 - `broomie telemetry bandwidth [--packet-probe] [--json]`
 - `broomie telemetry sensors [--json]` — Apple Silicon rootless sensors, Linux PSI, GPU/VRAM, NPU.
 - `broomie telemetry boot [--json]` — OS boot-time Gantt phases and critical path.
@@ -170,7 +172,7 @@ Network Time Machine rollups, anomaly detection, bounded `.pcap` capture/inspect
 
 ### `broomie audit`
 - `broomie audit persistence [--all] [--vt-lookup <SHA256>] [--json]`
-- `broomie audit secrets [--max-files 500] [--fix-ssh <PATH>] [--filter <CEL_EXPR>] [--verify-live] [--dry-run] [-y] [--json]`
+- `broomie audit secrets [--max-files 500] [--fix-ssh <PATH>] [--filter <CEL_EXPR>] [--verify-live] [--dry-run] [-y] [--json]` *(`--fix-ssh` conflicts with `--max-files`, `--filter`, and `--verify-live`)*
 - `broomie audit mcp [--probe-live] [--pin <SERVER_ID>] [--project-root <DIR>...] [--json]`
 - `broomie audit permissions [--json]`
 
@@ -201,6 +203,7 @@ Local PUP/adware hotspot scanner and encrypted `.bqv` ChaCha20-Poly1305 quaranti
 - `broomie update [--check | --apply] [--force] [-y] [--repo era-oss/broomie] [--json]`
 - `broomie touchid [status|enable|disable] [--dry-run] [--elevate] [--password-stdin] [-y] [--json]` *(macOS)*
 - `broomie slim [PATH] [--apply] [--dry-run] [--password-stdin] [-y] [--json]` *(macOS Apple Silicon)*
+- `broomie permissions {status [--path <PATH>] | stabilize-signing [--path <PATH>] [--trust-codesign] [--reset-tcc] [-y]} [--json]` *(macOS TCC permissions & persistent code-signing stabilization)*
 
 ---
 
@@ -230,7 +233,7 @@ All 17 recovery subcommands operate strictly `O_RDONLY` on source media:
 | `snapshots browse` | `<SNAPSHOT_ID> [REL_PATH] [--json]` |
 | `snapshots restore` | `<SNAPSHOT_ID> <REL_PATHS...> --dest <DIR> [--conflict rename\|skip] [--dry-run] [-y] [--json]` |
 | `drives` | `[--inspect <PATH>] [--unlocked-session <ID>] [--json]` |
-| `scan` | `<SOURCE> [--mode unused\|full] [--types image,doc,archive,audio,video,db,other] [--resume <ID>] [--allow-failing-drive] [--unlocked-session <ID>] [--detach] [--json]` |
+| `scan` | `<SOURCE> [--mode unused\|full] [--types image,doc,archive,audio,video,db,other] [--resume <ID>] [--allow-failing-drive] [--unlocked-session <ID>] [--detach] [--json]` *(aliases: `document`, `database`)* |
 | `export` | `<SESSION_ID> --dest <DIR> [--ids <ID,...>] [--conflict rename\|skip] [--allow-unknown-dest] [--unlocked-session <ID>] [--dry-run] [-y] [--json]` |
 | `image` / `ddrescue` | `<SOURCE> --out <IMG> [--map <MAP>] [--ddrescue] [--domain-map <MAPFILE>] [--allocated-only] [--fill-mode <MARKER>] [--thermal-pause <C>] [--thermal-resume <C>] [--retries <N>] [--skip-size <B>] [--block-size <B>] [--allow-unknown-dest] [--force] [--dry-run] [-y] [--detach] [--json]` |
 | `partitions` | `<SOURCE> [--scan-partition <INDEX>] [--mode unused\|full] [--unlocked-session <ID>] [--json]` |
@@ -241,7 +244,7 @@ All 17 recovery subcommands operate strictly `O_RDONLY` on source media:
 | `snapper` | `{diff [--config root] <PRE> <POST> | rollback [--config root] <ID> [--dry-run] [-y]} [--json]` |
 | `unlock` | `<SOURCE> [--kind luks2\|bitlocker\|filevault] (--passphrase-stdin \| --recovery-key-stdin) [--offset <B>] [--length <B>] [--scan [--mode unused\|full]] [--json]` |
 | `acr-stitch` | `<SOURCE> --out <DIR> [--include-lrv] [--allow-unknown-dest] [--max-gap-bytes 16M] [--fps 30] [--unlocked-session <ID>] [--dry-run] [-y] [--json]` |
-| `raid-scan` | `--level <raid0\|raid1\|raid5\|raid6\|raid10> --disk <PATH_OR_MISSING>... [--layout <LAYOUT>] [--chunk-size 64K] [--sector-size 512] [--data-offset 0] [--raid10-copies 2] [--mode unused\|full] [--types ...] [--inspect-only] [--unlocked-session <ID>] [--json]` |
+| `raid-scan` | `--level <raid0\|raid1\|raid5\|raid6\|raid10> --disk <PATH_OR_MISSING>... [--layout <LAYOUT>] [--chunk-size 64K] [--sector-size 512] [--data-offset 0] [--raid10-copies 2] [--mode unused\|full] [--types ...] [--inspect-only] [--unlocked-session <ID>] [--json]` *(`--level` aliases `0\|1\|5\|6\|10`; `--disk` accepts `none`/`-` for missing slots)* |
 
 ---
 

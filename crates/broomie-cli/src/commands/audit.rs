@@ -248,6 +248,11 @@ async fn run_audit_secrets(
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     if let Some(raw_path) = fix_ssh {
+        if filter.is_some() || verify_live {
+            return Err(miette!(
+                "--fix-ssh cannot be combined with --max-files, --filter, or --verify-live"
+            ));
+        }
         let path = resolve_cwd_path(raw_path)?;
         if !dry_run && !yes {
             let prompt = format!(

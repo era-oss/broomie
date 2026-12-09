@@ -18,7 +18,7 @@ use broomie_core::{
     read_recent_log_file_after, record_breadcrumb, redact_diagnostic_text, resolve_daemon_endpoint,
     save_diagnostic_report_to_dir, verify_cleanup_plan,
 };
-use broomie_i18n::{next_language, tr, tr_fmt};
+use broomie_i18n::{next_language, tr, tr_fmt, tr_pick};
 use rune::{FileDialogOptions, Tx};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -3729,20 +3729,43 @@ fn apply_v13_sync_action(gui: &mut GuiState, action: &GuiAction) {
             gui.status_message = tr(lang, key).to_string();
         }
         GuiAction::KillProcessPid(pid) => {
+            let modal_title = tr_pick(
+                lang,
+                "Confirm Process Termination",
+                "Xác nhận kết thúc tiến trình",
+            )
+            .to_string();
             if gui.backend_read_only {
                 let msg = tr(lang, "gui.cleaner.read_only_blocked").to_string();
                 gui.status_message = msg.clone();
-                gui.push_toast(
-                    GuiToastLevel::Warn,
-                    tr(lang, "gui.modal.confirm_reap_title"),
-                    msg,
-                    None,
-                );
+                gui.push_toast(GuiToastLevel::Warn, modal_title, msg, None);
             } else {
                 let action = broomie_core::monitor::ReapAction::GracefulKill { pid: *pid };
+                let message = match resolve_process_display_name(gui, *pid) {
+                    Some(name) => tr_pick(
+                        lang,
+                        &format!(
+                            "Send graceful termination signal (SIGTERM) to process {name} (PID {pid})?"
+                        ),
+                        &format!(
+                            "Gửi tín hiệu kết thúc êm dịu (SIGTERM) tới tiến trình {name} (PID {pid})?"
+                        ),
+                    )
+                    .to_string(),
+                    None => tr_pick(
+                        lang,
+                        &format!(
+                            "Send graceful termination signal (SIGTERM) to process PID {pid}?"
+                        ),
+                        &format!(
+                            "Gửi tín hiệu kết thúc êm dịu (SIGTERM) tới tiến trình PID {pid}?"
+                        ),
+                    )
+                    .to_string(),
+                };
                 gui.confirm_modal = Some(GuiConfirmModal {
-                    title: tr(lang, "gui.modal.confirm_reap_title").to_string(),
-                    message: format!("Execute agent signal action ({action:?})?"),
+                    title: modal_title,
+                    message,
                     is_danger: true,
                     requires_checkbox: false,
                     danger_acknowledged: false,
@@ -10451,37 +10474,44 @@ fn dispatch_live_v14(s: &mut RuneAppState, action: GuiAction) {
             }
         }
         GuiAction::ExportMacbTimelineCsv(out_path) => {
-            let lang = s.gui.active_lang();
             if let (Some(csv), Some(rep)) = (
                 s.gui.recovery.macb_csv.clone(),
                 s.gui.recovery.macb_timeline.as_ref(),
             ) {
                 let count_s = rep.total_events.to_string();
                 let path_s = out_path.display().to_string();
-                match std::fs::write(&out_path, csv) {
-                    Ok(()) => {
-                        let msg = tr_fmt(
-                            lang,
-                            "forensics.macb_exported",
-                            &[("count", &count_s), ("path", &path_s)],
-                        );
-                        s.gui.status_message = msg.clone();
-                        s.gui.push_toast(
-                            GuiToastLevel::Success,
-                            tr(lang, "forensics.macb_title"),
-                            msg,
-                            None,
-                        );
-                    }
-                    Err(err) => {
-                        s.gui.push_toast(
-                            GuiToastLevel::Error,
-                            tr(lang, "forensics.macb_title"),
-                            err.to_string(),
-                            Some(path_s),
-                        );
-                    }
-                }
+                let handle = s.app_handle.clone();
+                s.rt_handle.spawn_blocking(move || {
+                    let write_res = std::fs::write(&out_path, csv);
+                    handle.update(move |st: &mut RuneAppState, tx_upd: &mut Tx| {
+                        let lang = st.gui.active_lang();
+                        match write_res {
+                            Ok(()) => {
+                                let msg = tr_fmt(
+                                    lang,
+                                    "forensics.macb_exported",
+                                    &[("count", &count_s), ("path", &path_s)],
+                                );
+                                st.gui.status_message = msg.clone();
+                                st.gui.push_toast(
+                                    GuiToastLevel::Success,
+                                    tr(lang, "forensics.macb_title"),
+                                    msg,
+                                    None,
+                                );
+                            }
+                            Err(err) => {
+                                st.gui.push_toast(
+                                    GuiToastLevel::Error,
+                                    tr(lang, "forensics.macb_title"),
+                                    err.to_string(),
+                                    Some(path_s),
+                                );
+                            }
+                        }
+                        schedule_toast_prune(&st.gui, tx_upd);
+                    });
+                });
             }
         }
         GuiAction::SearchUnallocatedKeywords => {
@@ -12795,4 +12825,38 @@ fn spawn_permissions_task(s: &mut RuneAppState, op: PermissionsTaskOp) {
             schedule_toast_prune(&app.gui, tx);
         });
     });
+}
+
+fn find_agent_node_name(nodes: &[broomie_core::monitor::AgentNode], pid: u32) -> Option<String> {
+    for node in nodes {
+        if node.pid == pid {
+            return Some(node.name.clone());
+        }
+        if let Some(found) = find_agent_node_name(&node.children, pid) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn resolve_process_display_name(gui: &GuiState, pid: u32) -> Option<String> {
+    if let Some(res) = &gui.resources
+        && let Some(proc_entry) = res.top_processes.iter().find(|p| p.pid == pid)
+    {
+        return Some(proc_entry.name.clone());
+    }
+    if let Some(app) = gui.aggregated_apps.iter().find(|g| g.pids.contains(&pid)) {
+        return Some(app.display_name.clone());
+    }
+    if let Some(bw) = &gui.process_bandwidth
+        && let Some(entry) = bw.processes.iter().find(|p| p.pid == pid)
+    {
+        return Some(entry.process_name.clone());
+    }
+    if let Some(tree) = &gui.agents
+        && let Some(name) = find_agent_node_name(&tree.roots, pid)
+    {
+        return Some(name);
+    }
+    None
 }

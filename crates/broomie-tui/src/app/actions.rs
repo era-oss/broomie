@@ -4649,7 +4649,7 @@ impl AppState {
                     let prof = &profiles[self.hygiene_profile_selected];
                     let name = prof.name.clone();
                     if prof.is_dev_cache_sweep() {
-                        self.refresh_dev_sweep_steps();
+                        effects.push(self.refresh_dev_sweep_steps_effect());
                     }
                     self.set_banner(StatusLevel::Info, format!("Hygiene Profile: {name}"));
                     effects.push(TuiEffect::DispatchCore(CoreCommand::HygieneTimerStatus {
@@ -4710,7 +4710,7 @@ impl AppState {
                 self.active_tab = TabId::SystemSettings;
                 self.tools_subview = ToolsSubView::Optimize;
                 self.last_system_subview = ToolsSubView::Optimize;
-                if let Some(prof) = self.select_dev_cache_sweep_profile() {
+                if let Some(prof) = self.select_dev_cache_sweep_profile(&mut effects) {
                     effects.extend(self.toggle_hygiene_profile_timer(&prof));
                 }
             }
@@ -4718,7 +4718,7 @@ impl AppState {
                 self.active_tab = TabId::SystemSettings;
                 self.tools_subview = ToolsSubView::Optimize;
                 self.last_system_subview = ToolsSubView::Optimize;
-                if let Some(prof) = self.select_dev_cache_sweep_profile() {
+                if let Some(prof) = self.select_dev_cache_sweep_profile(&mut effects) {
                     effects.extend(self.prompt_run_hygiene_profile(&prof, dry_run));
                 }
             }
@@ -5248,6 +5248,7 @@ impl AppState {
                 if self.show_help
                     || self.command_palette.is_some()
                     || self.prompt_modal.is_some()
+                    || self.running_apps_modal.is_some()
                     || self.elevation_modal.is_some()
                     || self.confirm_modal.is_some()
                 {
@@ -5440,11 +5441,30 @@ impl AppState {
                 }
             }
             Action::MouseScroll(delta) => {
-                if self.elevation_modal.is_some() || self.confirm_modal.is_some() {
+                if self.is_scroll_modal_blocked() {
                     self.maybe_flush_pending_update_popup();
                     return effects;
                 }
                 self.move_selection(delta as isize);
+            }
+            Action::MouseScrollAt { delta, col, row } => {
+                if self.is_scroll_modal_blocked() {
+                    self.maybe_flush_pending_update_popup();
+                    return effects;
+                }
+                let step = delta as isize;
+                if self.show_help || self.uninstall_review.is_some() {
+                    self.move_selection(step);
+                } else if rect_contains(self.inspector_area, col, row) {
+                    self.scroll_inspector(step);
+                } else if rect_contains(self.hygiene_body_area, col, row) {
+                    let len = self.hygiene_display_len();
+                    if len > 0 {
+                        self.hygiene_selected = shift_index(self.hygiene_selected, step, len);
+                    }
+                } else if rect_contains(self.list_body_area, col, row) {
+                    self.move_master_selection(step);
+                }
             }
             // v0.13.0 actions
             Action::ToggleMonitorPresetMode => {
@@ -7944,12 +7964,38 @@ impl AppState {
         }
     }
 
+    fn is_scroll_modal_blocked(&self) -> bool {
+        self.command_palette.is_some()
+            || self.prompt_modal.is_some()
+            || self.running_apps_modal.is_some()
+            || self.elevation_modal.is_some()
+            || self.confirm_modal.is_some()
+    }
+
+    fn scroll_inspector(&mut self, delta: isize) {
+        if delta < 0 {
+            let step = delta.unsigned_abs().min(u16::MAX as usize) as u16;
+            self.inspector_scroll = self.inspector_scroll.saturating_sub(step);
+        } else {
+            let step = (delta as usize).min(u16::MAX as usize) as u16;
+            let next = self.inspector_scroll.saturating_add(step);
+            self.inspector_scroll = match self.inspector_max_scroll {
+                Some(max) => next.min(max),
+                None => next,
+            };
+        }
+    }
+
     fn move_selection(&mut self, delta: isize) {
         if self.show_help {
             if delta < 0 {
-                self.help_scroll = self.help_scroll.saturating_sub(delta.unsigned_abs() as u16);
+                self.help_scroll = self
+                    .help_scroll
+                    .saturating_sub(delta.unsigned_abs().min(u16::MAX as usize) as u16);
             } else {
-                let next = self.help_scroll.saturating_add(delta as u16);
+                let next = self
+                    .help_scroll
+                    .saturating_add((delta as usize).min(u16::MAX as usize) as u16);
                 self.help_scroll = match self.help_max_scroll {
                     Some(max) => next.min(max),
                     None => next,
@@ -7985,20 +8031,14 @@ impl AppState {
                 self.hygiene_selected = shift_index(self.hygiene_selected, delta, len);
                 return;
             } else {
-                if delta < 0 {
-                    self.inspector_scroll = self
-                        .inspector_scroll
-                        .saturating_sub(delta.unsigned_abs() as u16);
-                } else {
-                    let next = self.inspector_scroll.saturating_add(delta as u16);
-                    self.inspector_scroll = match self.inspector_max_scroll {
-                        Some(max) => next.min(max),
-                        None => next,
-                    };
-                }
+                self.scroll_inspector(delta);
                 return;
             }
         }
+        self.move_master_selection(delta);
+    }
+
+    fn move_master_selection(&mut self, delta: isize) {
         self.inspector_scroll = 0;
         self.inspector_max_scroll = None;
 
@@ -11713,8 +11753,7 @@ impl AppState {
                 effects
             }
             ToolsSubView::Optimize => {
-                let mut effects = Vec::new();
-                self.refresh_dev_sweep_steps();
+                let mut effects = vec![self.refresh_dev_sweep_steps_effect()];
                 if matches!(self.profile.os, OsKind::MacOs { .. }) && self.touchid_status.is_none()
                 {
                     effects.push(TuiEffect::DispatchCore(CoreCommand::GetTouchIdStatus));
@@ -12972,18 +13011,11 @@ impl AppState {
         }
     }
 
-    pub(crate) fn refresh_dev_sweep_steps(&mut self) {
-        let stale_days = self
-            .hygiene_profiles_list()
-            .into_iter()
-            .find(|p| p.is_dev_cache_sweep())
-            .map(|p| p.effective_stale_days(self.config.idle_days))
-            .unwrap_or(broomie_core::DEFAULT_DEV_CACHE_SWEEP_STALE_DAYS);
-        self.dev_sweep_steps = broomie_core::inspect_dev_cache_sweep_steps(stale_days);
-    }
-
-    fn select_dev_cache_sweep_profile(&mut self) -> Option<broomie_core::config::HygieneProfile> {
-        self.refresh_dev_sweep_steps();
+    fn select_dev_cache_sweep_profile(
+        &mut self,
+        effects: &mut Vec<TuiEffect>,
+    ) -> Option<broomie_core::config::HygieneProfile> {
+        effects.push(self.refresh_dev_sweep_steps_effect());
         let profiles = self.hygiene_profiles_list();
         let idx = profiles.iter().position(|p| p.is_dev_cache_sweep())?;
         self.hygiene_profile_selected = idx;

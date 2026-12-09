@@ -423,7 +423,7 @@ pub async fn run_clean(
     let items_for_report = args.report_file.as_ref().map(|_| selected_items.clone());
 
     let wants_elevation = args.elevate || args.password_stdin || has_only;
-    let allow_elevated_dry_run = args.elevate || args.password_stdin;
+    let allow_elevated_dry_run = wants_elevation;
 
     if let Some(ref raw_script_path) = args.emit_script {
         let script_path = resolve_cwd_path(raw_script_path.clone())?;

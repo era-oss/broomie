@@ -17,7 +17,7 @@ Broomie separates **untrusted AI inspection**, **credential-isolated execution**
   - `openWorldHint: false`
   - `inputSchema.additionalProperties: false`
 - **Fail-Closed Validation**: Unknown fields, unknown tool names, or disallowed parameters (such as `deletion_mode: "permanent"` or `"shred"`, or unsupported `verify_live` flags) return JSON-RPC `-32602` (`InvalidParams`) or explicit error results without mutating state.
-- **`initialize` Version**: Reports `serverInfo.name == "broomie-mcp"` and `serverInfo.version == "1.0.0"`.
+- **`initialize` Version**: Reports `serverInfo.name == "broomie"` and `serverInfo.version == "1.1.0"`.
 
 ### Client Configuration Example (`.mcp.json` / Claude / Cursor / Zed)
 
@@ -43,10 +43,10 @@ Broomie separates **untrusted AI inspection**, **credential-isolated execution**
 | 5 | `broomie_sample_process_bandwidth` | Health & Telemetry | Zero-driver per-process & per-host bandwidth (`top`: `1..=100`, default `15`). |
 | 6 | `broomie_sample_deep_sensors` | Health & Telemetry | Apple Silicon rootless sensors, Linux PSI stalls, GPU/VRAM & NPU telemetry. |
 | 7 | `broomie_profile_boot_time` | Health & Telemetry | Firmware/loader/kernel/userspace boot phases, slowest services & critical path. |
-| 8 | `broomie_scan_junk` | Cleaning & Rules | Read-only junk scan (`profile`: `quick\|dev\|deep`; `limit`: `1..=1000`, `offset`: `>= 0`). |
+| 8 | `broomie_scan_junk` | Cleaning & Rules | Read-only junk scan (`profile`: `quick\|dev\|deep\|privacy`; `limit`: `1..=1000`, `offset`: `>= 0`). |
 | 9 | `broomie_junk_report` | Cleaning & Rules | Junk Radar top disk writers & hot-directory growth (`since`: `24h\|7d\|30d`). |
 | 10 | `broomie_plan_cleanup` | Cleaning & Rules | Deterministic SHA-256 `CleanupPlan` (`profile`: `quick\|deep\|dev\|privacy`; `deletion_mode`: `trash\|dry_run` only). |
-| 11 | `broomie_propose_cleanup_plan` | Cleaning & Rules | Read-only `SignedCleanupProposal` + `broomie://plan/<hash>` URI (`trash\|dry_run` only, `persist: false`, never creates `proposal.key`). |
+| 11 | `broomie_propose_cleanup_plan` | Cleaning & Rules | Read-only `SignedCleanupProposal` (`profile`: `quick\|dev\|deep\|privacy`, `trash\|dry_run` only, `persisted: false`, `uri_resolvable: false`, `handoff_mode: "file"`, never creates `proposal.key`). |
 | 12 | `broomie_lint_cleanerml` | Cleaning & Rules | Static CleanerML XML parser & safety linter (`xml` <= `256 KiB`, zero disk writes). |
 | 13 | `scan_optimizations` | Cleaning & Rules | Host-specific system/storage optimization findings with root cause, evidence & impact. |
 | 14 | `find_large_files` | Disk & Cloud | Large & optionally old files (`min_size_mb`, `min_age_days`, `top`: `1..=200`). |
@@ -100,12 +100,11 @@ broomie secret-run --service broomie.mcp.github --key GITHUB_TOKEN --env GITHUB_
 
 AI assistants can propose safe cleanups without ever gaining delete authority:
 
-1. **AI proposes (read-only)**: Calls `broomie_propose_cleanup_plan` (only `trash` or `dry_run` permitted; `persist: false`). Broomie returns the `SignedCleanupProposal` JSON and a `broomie://plan/<hash>` URI.
+1. **AI proposes (read-only)**: Calls `broomie_propose_cleanup_plan` (only `trash` or `dry_run` permitted; `persisted: false`, `uri_resolvable: false`, `handoff_mode: "file"`). Because MCP never writes to `telemetry.db`, the returned `broomie://plan/<hash>` URI is **not resolvable by the CLI**—callers must save the returned JSON object verbatim to `<proposal.json>` using the explicit `verify_command_hint` / `apply_command_hint` file handoff contract.
 2. **Human inspects & verifies**:
    ```bash
    broomie plan verify proposal.json
-   # or, when persisted via local CLI `broomie plan`:
-   broomie plan verify broomie://plan/<hash>
+   # Note: `broomie plan verify broomie://plan/<hash>` only resolves proposals persisted locally via CLI `broomie plan --propose`, not unpersisted MCP proposals.
    ```
    Broomie checks canonical payload integrity (`blake3::hash`), optional local device keyed-MAC (`blake3::keyed_hash` with `proposal.key` via `constant_time_eq_bytes`), expiry TTL, and per-item `SafetyGuard` risks.
    - Tampered payloads (`HashMismatch`), bad MACs (`SignatureMismatch`), or expired TTLs (`Expired`) **fail closed**.

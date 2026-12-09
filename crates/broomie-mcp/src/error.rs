@@ -22,4 +22,8 @@ pub enum McpError {
     /// Expected `CoreEvent` was not emitted by the backend.
     #[error("backend did not emit expected event: {0}")]
     MissingEvent(&'static str),
+
+    /// Tool execution exceeded the configured per-tool timeout.
+    #[error("tool '{tool}' timed out after {timeout_secs}s")]
+    Timeout { tool: String, timeout_secs: u64 },
 }

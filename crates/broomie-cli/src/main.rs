@@ -143,7 +143,9 @@ async fn async_main(cli: Cli) -> miette::Result<()> {
         &cli.command,
         Some(Commands::Daemon(d)) if matches!(d.command, DaemonSubcommand::Run { .. })
     );
-    let frontend = if is_tui {
+    let frontend = if is_mcp {
+        "mcp"
+    } else if is_tui {
         "tui"
     } else if is_daemon_run {
         "daemon"

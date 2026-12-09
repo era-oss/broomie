@@ -336,6 +336,7 @@ pub enum Action {
     PromptVerifyMachineBundle,
     MouseClick(u16, u16),
     MouseScroll(i16),
+    MouseScrollAt { delta: i16, col: u16, row: u16 },
     InputEvent(KeyEvent),
     Noop,
 }
@@ -1603,8 +1604,16 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
 pub fn map_mouse_event(mouse: MouseEvent) -> Action {
     match mouse.kind {
         MouseEventKind::Down(_) => Action::MouseClick(mouse.column, mouse.row),
-        MouseEventKind::ScrollUp => Action::MouseScroll(-1),
-        MouseEventKind::ScrollDown => Action::MouseScroll(1),
+        MouseEventKind::ScrollUp => Action::MouseScrollAt {
+            delta: -1,
+            col: mouse.column,
+            row: mouse.row,
+        },
+        MouseEventKind::ScrollDown => Action::MouseScrollAt {
+            delta: 1,
+            col: mouse.column,
+            row: mouse.row,
+        },
         _ => Action::Noop,
     }
 }

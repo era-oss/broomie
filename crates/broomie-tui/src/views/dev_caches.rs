@@ -18,8 +18,8 @@ use crate::components::widgets::{
     FilterPillSpec, SortBarSpec, activity_badge, checkbox_span_with, compute_viewport_window,
     display_width, format_bytes, format_category_label, format_elevation_tool_label,
     format_method_label, fractional_bar, render_filter_and_sort_strip, render_inline_search_bar,
-    render_scrollable_paragraph, render_sort_options_strip, render_subview_strip,
-    render_windowed_list, risk_badge, truncate_display,
+    render_sort_options_strip, render_subview_strip, render_windowed_list, risk_badge,
+    truncate_display,
 };
 use crate::i18n::{tr, tr_pick};
 use crate::theme::ThemePalette;
@@ -626,9 +626,7 @@ fn render_inspector_pane(
         ]));
     }
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn render_dev_ecosystem_strip(
@@ -1025,9 +1023,7 @@ fn render_ai_models_inspector(
         }
     }
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn format_agent_storage_kind(kind: AgentStorageKind, lang: Language) -> &'static str {
@@ -1268,9 +1264,7 @@ fn render_agent_storage_inspector(
         }
     }
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn render_git_hygiene_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -1666,9 +1660,7 @@ fn render_git_hygiene_inspector(
         }
     }
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn format_xcode_kind(kind: XcodeArtifactKind, lang: Language) -> &'static str {
@@ -2158,7 +2150,5 @@ fn render_dev_infra_inspector(
         }
     }
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }

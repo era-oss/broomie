@@ -30,6 +30,84 @@ fn write_mock_secret_tool(bin_dir: &Path, expected_secret: &str) {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn real_compiled_secret_run_forwards_sigint_as_sigint_not_sigterm() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("clean-home");
+    let mock_bin = tmp.path().join("mock-bin");
+    std::fs::create_dir_all(&mock_bin).expect("mkdir mock-bin");
+    write_mock_secret_tool(&mock_bin, "sk-ant-sigint-test-12345");
+
+    let orig_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut path_parts = vec![mock_bin];
+    path_parts.extend(std::env::split_paths(&orig_path));
+    let combined_path = std::env::join_paths(path_parts).expect("join PATH");
+
+    let ready_file = tmp.path().join("ready");
+    let signal_file = tmp.path().join("signal");
+    let broomie_bin = env!("CARGO_BIN_EXE_broomie");
+    let child_cmd = format!(
+        "trap 'printf INT > \"{}\"; exit 130' INT; \
+         trap 'printf TERM > \"{}\"; exit 143' TERM; \
+         printf READY > \"{}\"; \
+         while [ ! -f \"{}\" ]; do sleep 0.05; done",
+        signal_file.display(),
+        signal_file.display(),
+        ready_file.display(),
+        signal_file.display(),
+    );
+
+    let child = Command::new(broomie_bin)
+        .env("PATH", &combined_path)
+        .env("BROOMIE_HOME", &home)
+        .env("HOME", &home)
+        .args([
+            "secret-run",
+            "--service",
+            "broomie.mcp.chal",
+            "--key",
+            "CHAL_KEY",
+            "--",
+            "/bin/sh",
+            "-c",
+            &child_cmd,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn broomie secret-run");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !ready_file.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "child did not install signal trap in time"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let kill_status = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .expect("run kill -INT");
+    assert!(kill_status.success(), "kill -INT must succeed");
+
+    let output = child.wait_with_output().expect("wait secret-run child");
+    assert_eq!(
+        output.status.code(),
+        Some(130),
+        "expected child exit 130 from SIGINT handler; stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let recorded = std::fs::read_to_string(&signal_file).expect("read recorded signal");
+    assert_eq!(
+        recorded, "INT",
+        "secret-run must forward SIGINT as SIGINT, not SIGTERM"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn real_compiled_secret_run_zero_leak_no_xdg_writes_raw_stdio_and_exit_codes() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let home = tmp.path().join("clean-home");

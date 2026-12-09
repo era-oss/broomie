@@ -15,8 +15,8 @@ use ratatui::widgets::{Block, BorderType, Borders, Cell, ListItem, Paragraph, Ro
 use crate::app::{AppState, FocusPane, RecoverySubView};
 use crate::components::widgets::{
     LayoutTier, checkbox_span_with, compute_viewport_window, format_bytes, glyphs,
-    render_inline_search_bar, render_scrollable_paragraph, render_subview_strip,
-    render_windowed_list, render_windowed_table, truncate_display, wrapped_line_count,
+    render_inline_search_bar, render_subview_strip, render_windowed_list, render_windowed_table,
+    truncate_display, wrapped_line_count,
 };
 use crate::i18n::{tr, tr_fmt, tr_pick};
 use crate::theme::ThemePalette;
@@ -761,11 +761,7 @@ fn render_trash_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
         )));
     }
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    if focused {
-        state.inspector_max_scroll = Some(max_scroll);
-    }
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn render_snapshots(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -1036,11 +1032,7 @@ fn render_snapshot_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
         append_snapper_lines(&mut lines, state, &palette);
     }
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    if focused {
-        state.inspector_max_scroll = Some(max_scroll);
-    }
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn render_deep_scan(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -1675,11 +1667,7 @@ fn render_deep_scan_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut App
     append_mp4_repair_lines(&mut lines, state, &palette);
     append_stage_abc_forensics_lines(&mut lines, state, &palette);
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    if focused {
-        state.inspector_max_scroll = Some(max_scroll);
-    }
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn render_sessions_imaging(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -1956,11 +1944,7 @@ fn render_imaging_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppSt
     append_mp4_repair_lines(&mut lines, state, &palette);
     append_acr_stitch_lines(&mut lines, state, &palette);
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    if focused {
-        state.inspector_max_scroll = Some(max_scroll);
-    }
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn ddrescue_phase_strip(
@@ -2556,11 +2540,7 @@ fn render_partitions_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut Ap
     append_virtual_raid_lines(&mut lines, state, &palette);
     append_encrypted_unlock_lines(&mut lines, state, &palette);
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    if focused {
-        state.inspector_max_scroll = Some(max_scroll);
-    }
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn append_mp4_repair_lines(
@@ -3311,11 +3291,7 @@ fn render_vault_inspector(
         )));
     }
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    if focused {
-        state.inspector_max_scroll = Some(max_scroll);
-    }
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn render_quarantine(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -3566,9 +3542,5 @@ fn render_quarantine_inspector(
         )));
     }
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    if focused {
-        state.inspector_max_scroll = Some(max_scroll);
-    }
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }

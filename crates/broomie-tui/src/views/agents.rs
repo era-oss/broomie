@@ -11,8 +11,7 @@ use tui_tree_widget::{Tree, TreeItem};
 use crate::app::{AgentsSubView, AppState, FocusPane, agent_node_or_descendant_matches};
 use crate::components::widgets::{
     agent_state_badge, format_agent_role_label, format_bytes, format_compact_bytes,
-    format_pids_label, format_ports_label, glyphs, render_inline_search_bar,
-    render_scrollable_paragraph, render_subview_strip,
+    format_pids_label, format_ports_label, glyphs, render_inline_search_bar, render_subview_strip,
 };
 use crate::i18n::{tr, tr_fmt, tr_pick};
 use crate::theme::ThemePalette;
@@ -450,14 +449,7 @@ fn render_inspector_pane(
             );
             lines.push(Line::from(Span::styled(empty_msg, palette.muted_style())));
         }
-        let max_scroll = render_scrollable_paragraph(
-            frame,
-            detail_inner,
-            lines,
-            &mut state.inspector_scroll,
-            None,
-        );
-        state.inspector_max_scroll = Some(max_scroll);
+        super::render_inspector_paragraph(frame, detail_inner, lines, state, None);
         return;
     }
     if let Some((_, node)) = flat.get(state.agent_selected.min(flat.len().saturating_sub(1))) {
@@ -695,14 +687,7 @@ fn render_inspector_pane(
             )));
         }
 
-        let max_scroll = render_scrollable_paragraph(
-            frame,
-            detail_inner,
-            lines,
-            &mut state.inspector_scroll,
-            None,
-        );
-        state.inspector_max_scroll = Some(max_scroll);
+        super::render_inspector_paragraph(frame, detail_inner, lines, state, None);
     } else {
         frame.render_widget(
             Paragraph::new(tr(state.language, "agents.empty"))
@@ -1061,9 +1046,7 @@ fn render_usage_inspector(
             tr(lang, "agent_usage.empty"),
             palette.muted_style(),
         )));
-        let max_scroll =
-            render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-        state.inspector_max_scroll = Some(max_scroll);
+        super::render_inspector_paragraph(frame, inner, lines, state, None);
         return;
     };
     lines.extend([
@@ -1136,9 +1119,7 @@ fn render_usage_inspector(
             )));
         }
     }
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn render_mcp_security(
@@ -1381,9 +1362,7 @@ fn render_mcp_inspector(
             tr(lang, "mcp_sec.empty"),
             palette.muted_style(),
         )));
-        let max_scroll =
-            render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-        state.inspector_max_scroll = Some(max_scroll);
+        super::render_inspector_paragraph(frame, inner, lines, state, None);
         return;
     };
     if !report.findings.is_empty() {
@@ -1458,9 +1437,7 @@ fn render_mcp_inspector(
             palette.muted_style(),
         )));
     }
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn render_flight_recorder(
@@ -1787,9 +1764,7 @@ fn render_flight_inspector(
             palette.muted_style(),
         )));
     }
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn render_proposals(
@@ -1998,7 +1973,5 @@ fn render_proposals_inspector(
         };
         lines.push(Line::from(Span::styled(format!(" {verdict} "), style)));
     }
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
