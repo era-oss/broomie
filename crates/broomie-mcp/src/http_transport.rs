@@ -1,0 +1,1494 @@
+//! Opt-in MCP Spec `2025-06-18` **Streamable HTTP** transport built solely on
+//! `tokio::net::TcpListener` with pure-Rust HTTP/1.1 and SSE framing (zero web-framework crates).
+//!
+//! Mandatory fail-closed security controls:
+//! - Refuses startup if `--bearer-token-env` is unset or resolves to an empty token.
+//! - Constant-time Bearer token verification (`401 Unauthorized` on missing/wrong token).
+//! - Strict `Origin` header validation (DNS-rebinding protection; rejects disallowed origins with `403 Forbidden`).
+//! - Strict `Host` header validation (`403 Forbidden` on DNS-rebinding mismatch).
+//! - Bounded header/body size caps (`431`/`413`) and connection concurrency semaphore.
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use broomie_core::platform::crypto_sign::{encode_hex, generate_keypair};
+use broomie_core::{CoreBackend, constant_time_eq_bytes};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
+
+use crate::error::McpError;
+use crate::protocol::{JsonRpcResponse, MCP_PROTOCOL_VERSION, error_codes};
+use crate::resources::read_resource;
+use crate::server::{
+    McpServerOptions, ParsedRequest, RequestIdKey, TokenBucketRateLimiter, parse_and_route,
+    rate_limit_error_line, resource_outcome_to_rpc_response, tool_outcome_to_rpc_response,
+};
+use crate::tools::{McpProgressSink, call_tool_rpc_cancellable_with_options_and_progress};
+
+/// Default loopback bind address for opt-in Streamable HTTP MCP.
+pub const DEFAULT_STREAMABLE_HTTP_BIND: &str = "127.0.0.1:8787";
+/// Default environment variable holding the required Bearer token.
+pub const DEFAULT_BEARER_TOKEN_ENV: &str = "BROOMIE_MCP_TOKEN";
+/// Maximum incoming HTTP request body size (1 MiB).
+pub const DEFAULT_MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
+/// Maximum HTTP request header block size (16 KiB).
+pub const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+/// Default concurrent TCP connection limit.
+pub const DEFAULT_MAX_HTTP_CONNECTIONS: usize = 64;
+/// Maximum retained concurrent MCP HTTP sessions.
+pub const MAX_ACTIVE_MCP_SESSIONS: usize = 256;
+/// HTTP header carrying the MCP session identifier (`2025-06-18`).
+pub const MCP_SESSION_ID_HEADER: &str = "Mcp-Session-Id";
+/// HTTP header carrying the negotiated MCP protocol version (`2025-06-18`).
+pub const MCP_PROTOCOL_VERSION_HEADER: &str = "MCP-Protocol-Version";
+
+const CONNECTION_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECTION_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const SSE_CHANNEL_CAPACITY: usize = 128;
+
+/// Configuration for the opt-in Streamable HTTP MCP server.
+#[derive(Clone)]
+pub struct StreamableHttpConfig {
+    pub bind_addr: SocketAddr,
+    bearer_token: Zeroizing<String>,
+    pub allowed_origins: Vec<String>,
+    pub max_body_bytes: usize,
+    pub max_connections: usize,
+    pub server_options: McpServerOptions,
+}
+
+impl fmt::Debug for StreamableHttpConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamableHttpConfig")
+            .field("bind_addr", &self.bind_addr)
+            .field("bearer_token", &"[REDACTED]")
+            .field("allowed_origins", &self.allowed_origins)
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("max_connections", &self.max_connections)
+            .field("server_options", &self.server_options)
+            .finish()
+    }
+}
+
+impl StreamableHttpConfig {
+    /// Resolves the required Bearer token from `bearer_token_env`, failing closed if unset/empty.
+    pub fn from_env(
+        bind_addr: SocketAddr,
+        bearer_token_env: &str,
+        allowed_origins: Vec<String>,
+    ) -> Result<Self, McpError> {
+        let env_name = bearer_token_env.trim();
+        if env_name.is_empty() {
+            return Err(McpError::InvalidParams(
+                "Streamable HTTP MCP refuses startup: --bearer-token-env must be a non-empty environment variable name".to_string(),
+            ));
+        }
+        let raw_token = std::env::var(env_name).map_err(|_| {
+            McpError::InvalidParams(format!(
+                "Streamable HTTP MCP refuses startup: required bearer token environment variable '{env_name}' is not set"
+            ))
+        })?;
+        let token = Zeroizing::new(raw_token);
+        if token.trim().is_empty() {
+            return Err(McpError::InvalidParams(format!(
+                "Streamable HTTP MCP refuses startup: bearer token environment variable '{env_name}' is empty"
+            )));
+        }
+        Self::with_token(bind_addr, token.trim().to_string(), allowed_origins)
+    }
+
+    /// Constructs a [`StreamableHttpConfig`] with an explicit Bearer token (fails closed if empty).
+    pub fn with_token(
+        bind_addr: SocketAddr,
+        bearer_token: impl Into<String>,
+        allowed_origins: Vec<String>,
+    ) -> Result<Self, McpError> {
+        let token = Zeroizing::new(bearer_token.into());
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return Err(McpError::InvalidParams(
+                "Streamable HTTP MCP refuses startup: bearer token must not be empty".to_string(),
+            ));
+        }
+        let normalized_token = Zeroizing::new(trimmed.to_string());
+        let mut normalized_origins = Vec::with_capacity(allowed_origins.len());
+        for raw in allowed_origins {
+            let norm = normalize_origin_value(&raw).ok_or_else(|| {
+                McpError::InvalidParams(format!(
+                    "invalid --allowed-origin value '{raw}': expected scheme://host[:port]"
+                ))
+            })?;
+            if !normalized_origins.contains(&norm) {
+                normalized_origins.push(norm);
+            }
+        }
+        Ok(Self {
+            bind_addr,
+            bearer_token: normalized_token,
+            allowed_origins: normalized_origins,
+            max_body_bytes: DEFAULT_MAX_HTTP_BODY_BYTES,
+            max_connections: DEFAULT_MAX_HTTP_CONNECTIONS,
+            server_options: McpServerOptions::from_env(),
+        })
+    }
+
+    fn bearer_token_bytes(&self) -> &[u8] {
+        self.bearer_token.as_bytes()
+    }
+}
+
+struct SessionState {
+    rate_limiter: Mutex<TokenBucketRateLimiter>,
+    in_flight: Mutex<HashMap<RequestIdKey, Vec<(u64, CancellationToken)>>>,
+    sse_tx: broadcast::Sender<String>,
+    cancel: CancellationToken,
+    last_seen: Mutex<Instant>,
+}
+
+struct SessionStore {
+    sessions: Mutex<HashMap<String, Arc<SessionState>>>,
+    order: Mutex<VecDeque<String>>,
+    next_inv_id: AtomicU64,
+}
+
+impl SessionStore {
+    fn new() -> Self {
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+            order: Mutex::new(VecDeque::new()),
+            next_inv_id: AtomicU64::new(1),
+        }
+    }
+
+    fn create_session(
+        &self,
+        options: &McpServerOptions,
+    ) -> Result<(String, Arc<SessionState>), McpError> {
+        let keypair = generate_keypair().map_err(|err| {
+            McpError::Core(broomie_core::BroomieError::Other(format!(
+                "failed to generate CSPRNG session ID: {err}"
+            )))
+        })?;
+        let session_id = encode_hex(&**keypair.seed_bytes());
+        let (sse_tx, _) = broadcast::channel(SSE_CHANNEL_CAPACITY);
+        let state = Arc::new(SessionState {
+            rate_limiter: Mutex::new(TokenBucketRateLimiter::new(options.rate_limit)),
+            in_flight: Mutex::new(HashMap::new()),
+            sse_tx,
+            cancel: CancellationToken::new(),
+            last_seen: Mutex::new(Instant::now()),
+        });
+
+        if let (Ok(mut map), Ok(mut order)) = (self.sessions.lock(), self.order.lock()) {
+            while map.len() >= MAX_ACTIVE_MCP_SESSIONS {
+                let Some(evict_id) = order.pop_front() else {
+                    break;
+                };
+                if let Some(evicted) = map.remove(&evict_id) {
+                    evicted.cancel.cancel();
+                }
+            }
+            map.insert(session_id.clone(), Arc::clone(&state));
+            order.push_back(session_id.clone());
+        }
+        Ok((session_id, state))
+    }
+
+    fn get(&self, session_id: &str) -> Option<Arc<SessionState>> {
+        let guard = self.sessions.lock().ok()?;
+        let sess = guard.get(session_id).cloned();
+        if let Some(ref s) = sess
+            && let Ok(mut ts) = s.last_seen.lock()
+        {
+            *ts = Instant::now();
+        }
+        sess
+    }
+
+    fn remove(&self, session_id: &str) -> bool {
+        let removed = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(session_id));
+        if let Ok(mut order) = self.order.lock() {
+            order.retain(|id| id != session_id);
+        }
+        if let Some(sess) = removed {
+            sess.cancel.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn next_invocation_id(&self) -> u64 {
+        self.next_inv_id.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+/// Binds the TCP listener for the Streamable HTTP MCP server after verifying configuration.
+pub async fn bind_streamable_http_listener(
+    config: &StreamableHttpConfig,
+) -> Result<TcpListener, McpError> {
+    if config.bearer_token.trim().is_empty() {
+        return Err(McpError::InvalidParams(
+            "Streamable HTTP MCP refuses startup: bearer token is empty".to_string(),
+        ));
+    }
+    TcpListener::bind(config.bind_addr)
+        .await
+        .map_err(McpError::Io)
+}
+
+/// Runs the Streamable HTTP MCP server on `config.bind_addr` until process shutdown signal.
+pub async fn run_streamable_http_server(
+    backend: Arc<dyn CoreBackend>,
+    config: StreamableHttpConfig,
+) -> Result<(), McpError> {
+    let listener = bind_streamable_http_listener(&config).await?;
+    let shutdown = CancellationToken::new();
+    let ctrl_c_token = shutdown.clone();
+    tokio::spawn(async move {
+        drop(tokio::signal::ctrl_c().await);
+        ctrl_c_token.cancel();
+    });
+    serve_streamable_http_on_listener(listener, backend, config, shutdown).await
+}
+
+/// Serves MCP Spec `2025-06-18` Streamable HTTP requests on a pre-bound `listener`.
+pub async fn serve_streamable_http_on_listener(
+    listener: TcpListener,
+    backend: Arc<dyn CoreBackend>,
+    config: StreamableHttpConfig,
+    shutdown: CancellationToken,
+) -> Result<(), McpError> {
+    let sessions = Arc::new(SessionStore::new());
+    let conn_sem = Arc::new(Semaphore::new(config.max_connections.max(1)));
+    let config = Arc::new(config);
+    let mut active = tokio::task::JoinSet::new();
+
+    loop {
+        while active.try_join_next().is_some() {}
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {
+                break;
+            }
+            accept_res = listener.accept() => {
+                match accept_res {
+                    Ok((mut stream, _peer)) => {
+                        let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                            drop(
+                                tokio::time::timeout(
+                                    Duration::from_millis(200),
+                                    write_simple_response(
+                                        &mut stream,
+                                        "503 Service Unavailable",
+                                        "application/json",
+                                        "",
+                                        br#"{"error":"connection limit exceeded"}"#,
+                                    ),
+                                ).await,
+                            );
+                            continue;
+                        };
+                        let backend = Arc::clone(&backend);
+                        let config = Arc::clone(&config);
+                        let sessions = Arc::clone(&sessions);
+                        let conn_shutdown = shutdown.child_token();
+                        active.spawn(async move {
+                            let _permit = permit;
+                            handle_http_connection(
+                                stream,
+                                backend,
+                                config,
+                                sessions,
+                                conn_shutdown,
+                            ).await;
+                        });
+                    }
+                    Err(err) => {
+                        tracing::debug!(%err, "streamable HTTP MCP accept error");
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            }
+        }
+    }
+
+    shutdown.cancel();
+    if tokio::time::timeout(Duration::from_secs(2), async {
+        while active.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        active.abort_all();
+        while active.join_next().await.is_some() {}
+    }
+    Ok(())
+}
+
+struct ParsedHttpHead {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    leftover: Vec<u8>,
+}
+
+enum HeadReadOutcome {
+    Ready(ParsedHttpHead),
+    HeadersTooLarge,
+    Malformed(&'static str),
+    IoClosed,
+}
+
+async fn read_http_head(stream: &mut TcpStream) -> HeadReadOutcome {
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+    let header_end = loop {
+        if let Some(pos) = find_double_crlf(&buf) {
+            break pos;
+        }
+        if buf.len() >= MAX_HTTP_HEADER_BYTES {
+            return HeadReadOutcome::HeadersTooLarge;
+        }
+        match tokio::time::timeout(CONNECTION_READ_TIMEOUT, stream.read(&mut chunk)).await {
+            Ok(Ok(0)) => return HeadReadOutcome::IoClosed,
+            Ok(Ok(n)) => {
+                if buf.len().saturating_add(n) > MAX_HTTP_HEADER_BYTES {
+                    return HeadReadOutcome::HeadersTooLarge;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Ok(Err(_)) | Err(_) => return HeadReadOutcome::IoClosed,
+        }
+    };
+
+    let head_bytes = &buf[..header_end];
+    let leftover = buf[header_end + 4..].to_vec();
+    let Ok(head_str) = std::str::from_utf8(head_bytes) else {
+        return HeadReadOutcome::Malformed("invalid UTF-8 in HTTP headers");
+    };
+
+    let mut lines = head_str.split("\r\n");
+    let Some(req_line) = lines.next() else {
+        return HeadReadOutcome::Malformed("empty HTTP request line");
+    };
+    let mut parts = req_line.split_whitespace();
+    let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return HeadReadOutcome::Malformed("malformed HTTP request line");
+    };
+    if parts.next().is_some() || !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+        return HeadReadOutcome::Malformed("unsupported HTTP version or extra tokens");
+    }
+
+    let path = target.split('?').next().unwrap_or(target).to_string();
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            return HeadReadOutcome::Malformed("malformed HTTP header line");
+        };
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() || trimmed_name.bytes().any(|b| b.is_ascii_whitespace()) {
+            return HeadReadOutcome::Malformed("invalid HTTP header name");
+        }
+        headers.push((trimmed_name.to_ascii_lowercase(), val.trim().to_string()));
+    }
+
+    HeadReadOutcome::Ready(ParsedHttpHead {
+        method: method.to_ascii_uppercase(),
+        path,
+        headers,
+        leftover,
+    })
+}
+
+fn find_double_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn header_values<'a>(headers: &'a [(String, String)], name_lower: &str) -> Vec<&'a str> {
+    headers
+        .iter()
+        .filter(|(k, _)| k == name_lower)
+        .map(|(_, v)| v.as_str())
+        .collect()
+}
+
+fn single_header<'a>(headers: &'a [(String, String)], name_lower: &str) -> Option<&'a str> {
+    let vals = header_values(headers, name_lower);
+    if vals.len() == 1 { Some(vals[0]) } else { None }
+}
+
+fn normalize_origin_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "*" || trimmed.eq_ignore_ascii_case("null") {
+        return None;
+    }
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if scheme_lower != "http" && scheme_lower != "https" {
+        return None;
+    }
+    if rest.is_empty()
+        || rest.contains('/')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('@')
+        || rest
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    let (host_lower, port_opt) = parse_host_and_optional_port(rest)?;
+    if let Some(port) = port_opt {
+        Some(format!("{scheme_lower}://{host_lower}:{port}"))
+    } else {
+        Some(format!("{scheme_lower}://{host_lower}"))
+    }
+}
+
+fn parse_host_and_optional_port(authority: &str) -> Option<(String, Option<u16>)> {
+    let trimmed = authority.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('@')
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        let (inside, after_close) = after_open.split_once(']')?;
+        let ip: IpAddr = inside.parse().ok()?;
+        let port = if let Some(port_str) = after_close.strip_prefix(':') {
+            let p: u16 = port_str.parse().ok()?;
+            if p == 0 {
+                return None;
+            }
+            Some(p)
+        } else if after_close.is_empty() {
+            None
+        } else {
+            return None;
+        };
+        return Some((format!("[{ip}]"), port));
+    }
+
+    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        if host.contains(':') || host.is_empty() {
+            return None;
+        }
+        let p: u16 = port_str.parse().ok()?;
+        if p == 0 {
+            return None;
+        }
+        Some((host.to_ascii_lowercase(), Some(p)))
+    } else {
+        Some((trimmed.to_ascii_lowercase(), None))
+    }
+}
+
+fn is_loopback_host(host_lower: &str) -> bool {
+    matches!(host_lower, "localhost" | "127.0.0.1" | "[::1]")
+}
+
+fn validate_host_header(headers: &[(String, String)], config: &StreamableHttpConfig) -> bool {
+    let hosts = header_values(headers, "host");
+    if hosts.len() != 1 {
+        return false;
+    }
+    let Some((host_lower, _port)) = parse_host_and_optional_port(hosts[0]) else {
+        return false;
+    };
+    if config.bind_addr.ip().is_loopback() {
+        return is_loopback_host(&host_lower);
+    }
+    let bound_host = match config.bind_addr.ip() {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    is_loopback_host(&host_lower) || host_lower == bound_host
+}
+
+fn validate_origin_header(headers: &[(String, String)], config: &StreamableHttpConfig) -> bool {
+    let origins = header_values(headers, "origin");
+    if origins.is_empty() {
+        return true;
+    }
+    if origins.len() > 1 {
+        return false;
+    }
+    let Some(norm) = normalize_origin_value(origins[0]) else {
+        return false;
+    };
+    if !config.allowed_origins.is_empty() {
+        return config
+            .allowed_origins
+            .iter()
+            .any(|allowed| allowed == &norm);
+    }
+    let Some((_scheme, authority)) = norm.split_once("://") else {
+        return false;
+    };
+    let Some((host_lower, _port)) = parse_host_and_optional_port(authority) else {
+        return false;
+    };
+    is_loopback_host(&host_lower)
+}
+
+fn verify_bearer_auth(headers: &[(String, String)], config: &StreamableHttpConfig) -> bool {
+    let auths = header_values(headers, "authorization");
+    if auths.len() != 1 {
+        return false;
+    }
+    let raw = auths[0].trim();
+    let Some((scheme, token)) = raw.split_once(' ') else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return false;
+    }
+    let provided = token.trim();
+    !provided.is_empty() && constant_time_eq_bytes(provided.as_bytes(), config.bearer_token_bytes())
+}
+
+enum BodyReadOutcome {
+    Bytes(Vec<u8>),
+    TooLarge,
+    BadRequest(&'static str),
+    IoError,
+}
+
+async fn read_request_body(
+    stream: &mut TcpStream,
+    headers: &[(String, String)],
+    leftover: Vec<u8>,
+    max_body_bytes: usize,
+) -> BodyReadOutcome {
+    let content_lengths = header_values(headers, "content-length");
+    let transfer_encodings = header_values(headers, "transfer-encoding");
+
+    if !content_lengths.is_empty() && !transfer_encodings.is_empty() {
+        return BodyReadOutcome::BadRequest(
+            "conflicting Content-Length and Transfer-Encoding headers",
+        );
+    }
+
+    if !transfer_encodings.is_empty() {
+        let is_chunked = transfer_encodings.len() == 1
+            && transfer_encodings[0].trim().eq_ignore_ascii_case("chunked");
+        if !is_chunked {
+            return BodyReadOutcome::BadRequest("unsupported Transfer-Encoding");
+        }
+        return read_chunked_body(stream, leftover, max_body_bytes).await;
+    }
+
+    if content_lengths.is_empty() {
+        return if leftover.is_empty() {
+            BodyReadOutcome::Bytes(Vec::new())
+        } else {
+            BodyReadOutcome::BadRequest("unexpected body without Content-Length")
+        };
+    }
+
+    let mut expected_len: Option<usize> = None;
+    for raw_len in content_lengths {
+        let Ok(parsed) = raw_len.trim().parse::<usize>() else {
+            return BodyReadOutcome::BadRequest("invalid Content-Length");
+        };
+        if let Some(prev) = expected_len {
+            if prev != parsed {
+                return BodyReadOutcome::BadRequest("conflicting Content-Length headers");
+            }
+        } else {
+            expected_len = Some(parsed);
+        }
+    }
+    let len = expected_len.unwrap_or(0);
+    if len > max_body_bytes {
+        return BodyReadOutcome::TooLarge;
+    }
+    if leftover.len() >= len {
+        return BodyReadOutcome::Bytes(leftover[..len].to_vec());
+    }
+
+    let mut body = Vec::with_capacity(len);
+    body.extend_from_slice(&leftover);
+    let mut chunk = [0u8; 4096];
+    while body.len() < len {
+        let to_read = (len - body.len()).min(chunk.len());
+        match tokio::time::timeout(CONNECTION_READ_TIMEOUT, stream.read(&mut chunk[..to_read]))
+            .await
+        {
+            Ok(Ok(0)) => return BodyReadOutcome::BadRequest("truncated HTTP request body"),
+            Ok(Ok(n)) => body.extend_from_slice(&chunk[..n]),
+            Ok(Err(_)) | Err(_) => return BodyReadOutcome::IoError,
+        }
+    }
+    BodyReadOutcome::Bytes(body)
+}
+
+async fn read_chunked_body(
+    stream: &mut TcpStream,
+    mut buf: Vec<u8>,
+    max_body_bytes: usize,
+) -> BodyReadOutcome {
+    let mut decoded = Vec::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        while !buf.windows(2).any(|w| w == b"\r\n") {
+            if buf.len() > MAX_HTTP_HEADER_BYTES {
+                return BodyReadOutcome::BadRequest("chunk header too large");
+            }
+            match tokio::time::timeout(CONNECTION_READ_TIMEOUT, stream.read(&mut tmp)).await {
+                Ok(Ok(0)) => return BodyReadOutcome::BadRequest("truncated chunked body"),
+                Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+                Ok(Err(_)) | Err(_) => return BodyReadOutcome::IoError,
+            }
+        }
+        let Some(crlf_pos) = buf.windows(2).position(|w| w == b"\r\n") else {
+            return BodyReadOutcome::BadRequest("missing chunk size CRLF");
+        };
+        let Ok(size_line) = std::str::from_utf8(&buf[..crlf_pos]) else {
+            return BodyReadOutcome::BadRequest("invalid UTF-8 in chunk size");
+        };
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
+            return BodyReadOutcome::BadRequest("invalid hex chunk size");
+        };
+        buf.drain(..crlf_pos + 2);
+        if chunk_len == 0 {
+            return BodyReadOutcome::Bytes(decoded);
+        }
+        if decoded.len().saturating_add(chunk_len) > max_body_bytes {
+            return BodyReadOutcome::TooLarge;
+        }
+        let needed = chunk_len + 2;
+        while buf.len() < needed {
+            match tokio::time::timeout(CONNECTION_READ_TIMEOUT, stream.read(&mut tmp)).await {
+                Ok(Ok(0)) => return BodyReadOutcome::BadRequest("truncated chunk payload"),
+                Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+                Ok(Err(_)) | Err(_) => return BodyReadOutcome::IoError,
+            }
+        }
+        if &buf[chunk_len..chunk_len + 2] != b"\r\n" {
+            return BodyReadOutcome::BadRequest("missing CRLF after chunk payload");
+        }
+        decoded.extend_from_slice(&buf[..chunk_len]);
+        buf.drain(..needed);
+    }
+}
+
+async fn write_simple_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    extra_headers: &str,
+    body: &[u8],
+) -> Result<(), std::io::Error> {
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n{extra_headers}\r\n",
+        body.len()
+    );
+    tokio::time::timeout(CONNECTION_WRITE_TIMEOUT, async {
+        stream.write_all(header.as_bytes()).await?;
+        if !body.is_empty() {
+            stream.write_all(body).await?;
+        }
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP response write timeout"))?
+}
+
+fn accepts_media_type(headers: &[(String, String)], media: &str) -> bool {
+    let vals = header_values(headers, "accept");
+    if vals.is_empty() {
+        return false;
+    }
+    vals.iter().any(|v| v.to_ascii_lowercase().contains(media))
+}
+
+fn accepts_json_or_default(headers: &[(String, String)]) -> bool {
+    let vals = header_values(headers, "accept");
+    if vals.is_empty() {
+        return true;
+    }
+    vals.iter().any(|v| {
+        let lower = v.to_ascii_lowercase();
+        lower.contains("application/json") || lower.contains("*/*")
+    })
+}
+
+fn accepts_sse(headers: &[(String, String)]) -> bool {
+    let vals = header_values(headers, "accept");
+    if vals.is_empty() {
+        return true;
+    }
+    vals.iter().any(|v| {
+        let lower = v.to_ascii_lowercase();
+        lower.contains("text/event-stream") || lower.contains("*/*")
+    })
+}
+
+async fn handle_http_connection(
+    mut stream: TcpStream,
+    backend: Arc<dyn CoreBackend>,
+    config: Arc<StreamableHttpConfig>,
+    sessions: Arc<SessionStore>,
+    shutdown: CancellationToken,
+) {
+    let head = match read_http_head(&mut stream).await {
+        HeadReadOutcome::Ready(head) => head,
+        HeadReadOutcome::HeadersTooLarge => {
+            drop(
+                write_simple_response(
+                    &mut stream,
+                    "431 Request Header Fields Too Large",
+                    "application/json",
+                    "",
+                    br#"{"error":"request headers exceeded 16 KiB limit"}"#,
+                )
+                .await,
+            );
+            return;
+        }
+        HeadReadOutcome::Malformed(msg) => {
+            let body = json!({ "error": msg }).to_string();
+            drop(
+                write_simple_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    "",
+                    body.as_bytes(),
+                )
+                .await,
+            );
+            return;
+        }
+        HeadReadOutcome::IoClosed => return,
+    };
+
+    if !validate_host_header(&head.headers, &config) {
+        drop(
+            write_simple_response(
+                &mut stream,
+                "403 Forbidden",
+                "application/json",
+                "",
+                br#"{"error":"invalid or disallowed Host header"}"#,
+            )
+            .await,
+        );
+        return;
+    }
+
+    if !validate_origin_header(&head.headers, &config) {
+        drop(
+            write_simple_response(
+                &mut stream,
+                "403 Forbidden",
+                "application/json",
+                "",
+                br#"{"error":"Origin header rejected by DNS-rebinding policy"}"#,
+            )
+            .await,
+        );
+        return;
+    }
+
+    if head.path == "/healthz" {
+        if head.method != "GET" && head.method != "HEAD" {
+            drop(
+                write_simple_response(
+                    &mut stream,
+                    "405 Method Not Allowed",
+                    "application/json",
+                    "Allow: GET, HEAD\r\n",
+                    br#"{"error":"method not allowed"}"#,
+                )
+                .await,
+            );
+            return;
+        }
+        let body = br#"{"status":"ok","transport":"streamable-http"}"#;
+        let payload = if head.method == "HEAD" {
+            &[][..]
+        } else {
+            &body[..]
+        };
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        drop(
+            tokio::time::timeout(CONNECTION_WRITE_TIMEOUT, async {
+                stream.write_all(header.as_bytes()).await?;
+                if !payload.is_empty() {
+                    stream.write_all(payload).await?;
+                }
+                stream.flush().await
+            })
+            .await,
+        );
+        return;
+    }
+
+    if head.path != "/mcp" {
+        drop(
+            write_simple_response(
+                &mut stream,
+                "404 Not Found",
+                "application/json",
+                "",
+                br#"{"error":"not found"}"#,
+            )
+            .await,
+        );
+        return;
+    }
+
+    // Fail-closed constant-time Bearer token authentication on /mcp.
+    if !verify_bearer_auth(&head.headers, &config) {
+        drop(
+            write_simple_response(
+                &mut stream,
+                "401 Unauthorized",
+                "application/json",
+                "WWW-Authenticate: Bearer realm=\"broomie-mcp\"\r\n",
+                br#"{"error":"unauthorized"}"#,
+            )
+            .await,
+        );
+        return;
+    }
+
+    match head.method.as_str() {
+        "POST" => {
+            handle_post_mcp(stream, head, backend, config, sessions, shutdown).await;
+        }
+        "GET" => {
+            handle_get_mcp(stream, head, sessions, shutdown).await;
+        }
+        "DELETE" => {
+            handle_delete_mcp(stream, head, sessions).await;
+        }
+        _ => {
+            drop(
+                write_simple_response(
+                    &mut stream,
+                    "405 Method Not Allowed",
+                    "application/json",
+                    "Allow: GET, POST, DELETE\r\n",
+                    br#"{"error":"method not allowed"}"#,
+                )
+                .await,
+            );
+        }
+    }
+}
+
+async fn handle_delete_mcp(
+    mut stream: TcpStream,
+    head: ParsedHttpHead,
+    sessions: Arc<SessionStore>,
+) {
+    let Some(session_id) = single_header(&head.headers, "mcp-session-id")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        drop(
+            write_simple_response(
+                &mut stream,
+                "400 Bad Request",
+                "application/json",
+                "",
+                br#"{"error":"missing Mcp-Session-Id header"}"#,
+            )
+            .await,
+        );
+        return;
+    };
+
+    if !sessions.remove(session_id) {
+        drop(
+            write_simple_response(
+                &mut stream,
+                "404 Not Found",
+                "application/json",
+                "",
+                br#"{"error":"session not found or already closed"}"#,
+            )
+            .await,
+        );
+        return;
+    }
+
+    let body = json!({ "closed": true, "session_id": session_id }).to_string();
+    drop(
+        write_simple_response(
+            &mut stream,
+            "200 OK",
+            "application/json",
+            "",
+            body.as_bytes(),
+        )
+        .await,
+    );
+}
+
+async fn handle_get_mcp(
+    mut stream: TcpStream,
+    head: ParsedHttpHead,
+    sessions: Arc<SessionStore>,
+    shutdown: CancellationToken,
+) {
+    if !accepts_sse(&head.headers) {
+        drop(
+            write_simple_response(
+                &mut stream,
+                "406 Not Acceptable",
+                "application/json",
+                "",
+                br#"{"error":"Accept header must include text/event-stream"}"#,
+            )
+            .await,
+        );
+        return;
+    }
+
+    let Some(session_id) = single_header(&head.headers, "mcp-session-id")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        drop(
+            write_simple_response(
+                &mut stream,
+                "400 Bad Request",
+                "application/json",
+                "",
+                br#"{"error":"missing Mcp-Session-Id header"}"#,
+            )
+            .await,
+        );
+        return;
+    };
+
+    let Some(session) = sessions.get(session_id) else {
+        drop(
+            write_simple_response(
+                &mut stream,
+                "404 Not Found",
+                "application/json",
+                "",
+                br#"{"error":"unknown or expired Mcp-Session-Id"}"#,
+            )
+            .await,
+        );
+        return;
+    };
+
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n{MCP_SESSION_ID_HEADER}: {session_id}\r\n{MCP_PROTOCOL_VERSION_HEADER}: {MCP_PROTOCOL_VERSION}\r\n\r\n: connected\n\n"
+    );
+    if tokio::time::timeout(CONNECTION_WRITE_TIMEOUT, async {
+        stream.write_all(header.as_bytes()).await?;
+        stream.flush().await
+    })
+    .await
+    .is_err()
+    {
+        return;
+    }
+
+    let mut rx = session.sse_tx.subscribe();
+    let mut keepalive = tokio::time::interval(SSE_KEEPALIVE_INTERVAL);
+    keepalive.tick().await;
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            _ = session.cancel.cancelled() => break,
+            _ = keepalive.tick() => {
+                if stream.write_all(b": keepalive\n\n").await.is_err()
+                    || stream.flush().await.is_err()
+                {
+                    break;
+                }
+            }
+            msg = rx.recv() => {
+                match msg {
+                    Ok(payload) => {
+                        let frame = format!("event: message\ndata: {payload}\n\n");
+                        if stream.write_all(frame.as_bytes()).await.is_err()
+                            || stream.flush().await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+async fn handle_post_mcp(
+    mut stream: TcpStream,
+    head: ParsedHttpHead,
+    backend: Arc<dyn CoreBackend>,
+    config: Arc<StreamableHttpConfig>,
+    sessions: Arc<SessionStore>,
+    shutdown: CancellationToken,
+) {
+    let body_bytes = match read_request_body(
+        &mut stream,
+        &head.headers,
+        head.leftover,
+        config.max_body_bytes,
+    )
+    .await
+    {
+        BodyReadOutcome::Bytes(b) => b,
+        BodyReadOutcome::TooLarge => {
+            drop(
+                write_simple_response(
+                    &mut stream,
+                    "413 Payload Too Large",
+                    "application/json",
+                    "",
+                    br#"{"error":"request body exceeded maximum size limit"}"#,
+                )
+                .await,
+            );
+            return;
+        }
+        BodyReadOutcome::BadRequest(msg) => {
+            let body = json!({ "error": msg }).to_string();
+            drop(
+                write_simple_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    "",
+                    body.as_bytes(),
+                )
+                .await,
+            );
+            return;
+        }
+        BodyReadOutcome::IoError => return,
+    };
+
+    let Ok(body_str) = String::from_utf8(body_bytes) else {
+        let err_line = JsonRpcResponse::error(
+            Value::Null,
+            error_codes::PARSE_ERROR,
+            "Parse error: invalid UTF-8",
+            None,
+        )
+        .to_json_line()
+        .unwrap_or_default();
+        drop(
+            write_simple_response(
+                &mut stream,
+                "400 Bad Request",
+                "application/json",
+                "",
+                err_line.as_bytes(),
+            )
+            .await,
+        );
+        return;
+    };
+
+    if body_str.trim().is_empty() {
+        drop(
+            write_simple_response(
+                &mut stream,
+                "400 Bad Request",
+                "application/json",
+                "",
+                br#"{"error":"empty JSON-RPC request body"}"#,
+            )
+            .await,
+        );
+        return;
+    }
+
+    let parsed_json = serde_json::from_str::<Value>(&body_str).ok();
+    let is_initialize = parsed_json
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(|obj| obj.get("method"))
+        .and_then(Value::as_str)
+        == Some("initialize");
+
+    let provided_session_id = single_header(&head.headers, "mcp-session-id")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let (session_id, session) = if is_initialize && provided_session_id.is_none() {
+        match sessions.create_session(&config.server_options) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let err_body = json!({ "error": err.to_string() }).to_string();
+                drop(
+                    write_simple_response(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        "application/json",
+                        "",
+                        err_body.as_bytes(),
+                    )
+                    .await,
+                );
+                return;
+            }
+        }
+    } else {
+        let Some(sid) = provided_session_id else {
+            drop(
+                write_simple_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    "",
+                    br#"{"error":"missing Mcp-Session-Id header"}"#,
+                )
+                .await,
+            );
+            return;
+        };
+        let Some(sess) = sessions.get(&sid) else {
+            drop(
+                write_simple_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "application/json",
+                    "",
+                    br#"{"error":"unknown or expired Mcp-Session-Id"}"#,
+                )
+                .await,
+            );
+            return;
+        };
+        (sid, sess)
+    };
+
+    let sse_requested = accepts_media_type(&head.headers, "text/event-stream");
+    let json_accepted = accepts_json_or_default(&head.headers);
+    let session_headers = format!(
+        "{MCP_SESSION_ID_HEADER}: {session_id}\r\n{MCP_PROTOCOL_VERSION_HEADER}: {MCP_PROTOCOL_VERSION}\r\n"
+    );
+
+    match parse_and_route(&body_str) {
+        ParsedRequest::ImmediateResponse(resp_line) => {
+            if sse_requested && !json_accepted {
+                let sse_body = format!("event: message\ndata: {resp_line}\n\n");
+                drop(
+                    write_simple_response(
+                        &mut stream,
+                        "200 OK",
+                        "text/event-stream",
+                        &session_headers,
+                        sse_body.as_bytes(),
+                    )
+                    .await,
+                );
+            } else {
+                drop(
+                    write_simple_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        &session_headers,
+                        resp_line.as_bytes(),
+                    )
+                    .await,
+                );
+            }
+        }
+        ParsedRequest::NoopNotification => {
+            drop(
+                write_simple_response(
+                    &mut stream,
+                    "202 Accepted",
+                    "application/json",
+                    &session_headers,
+                    b"",
+                )
+                .await,
+            );
+        }
+        ParsedRequest::CancelNotification(maybe_key) => {
+            if let Some(key) = maybe_key
+                && let Ok(guard) = session.in_flight.lock()
+                && let Some(entries) = guard.get(&key)
+            {
+                for (_, tok) in entries {
+                    tok.cancel();
+                }
+            }
+            drop(
+                write_simple_response(
+                    &mut stream,
+                    "202 Accepted",
+                    "application/json",
+                    &session_headers,
+                    b"",
+                )
+                .await,
+            );
+        }
+        ParsedRequest::ToolCall {
+            id,
+            id_key,
+            name,
+            arguments,
+            progress_token,
+        } => {
+            let rate_res = session
+                .rate_limiter
+                .lock()
+                .map(|mut rl| rl.try_acquire())
+                .unwrap_or(Ok(()));
+            if let Err(retry_after_ms) = rate_res {
+                let resp_line = rate_limit_error_line(id, retry_after_ms).unwrap_or_default();
+                drop(
+                    write_simple_response(
+                        &mut stream,
+                        "429 Too Many Requests",
+                        "application/json",
+                        &session_headers,
+                        resp_line.as_bytes(),
+                    )
+                    .await,
+                );
+                return;
+            }
+
+            let inv_id = sessions.next_invocation_id();
+            let req_cancel = shutdown.child_token();
+            let sess_cancel = session.cancel.child_token();
+            let combined_cancel = CancellationToken::new();
+            let c1 = combined_cancel.clone();
+            let c2 = combined_cancel.clone();
+            let watch_sess = tokio::spawn(async move {
+                tokio::select! {
+                    _ = req_cancel.cancelled() => c1.cancel(),
+                    _ = sess_cancel.cancelled() => c1.cancel(),
+                    _ = c2.cancelled() => {}
+                }
+            });
+
+            if let Ok(mut guard) = session.in_flight.lock() {
+                guard
+                    .entry(id_key.clone())
+                    .or_default()
+                    .push((inv_id, combined_cancel.clone()));
+            }
+
+            let use_sse_stream = sse_requested && (!json_accepted || progress_token.is_some());
+            let (prog_tx, mut prog_rx) = mpsc::channel::<String>(32);
+            let progress = progress_token.map(|tok| McpProgressSink::new(prog_tx, tok));
+            let exec_opts = config.server_options.execution.clone();
+
+            if use_sse_stream {
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{session_headers}\r\n"
+                );
+                if stream.write_all(header.as_bytes()).await.is_err() {
+                    combined_cancel.cancel();
+                    remove_session_in_flight(&session, &id_key, inv_id);
+                    watch_sess.abort();
+                    return;
+                }
+
+                let task_cancel = combined_cancel.clone();
+                let mut tool_fut = Box::pin(call_tool_rpc_cancellable_with_options_and_progress(
+                    &name,
+                    arguments,
+                    &backend,
+                    task_cancel,
+                    &exec_opts,
+                    progress,
+                ));
+
+                let mut tool_done = false;
+                let mut final_line = String::new();
+                while !tool_done {
+                    tokio::select! {
+                        maybe_prog = prog_rx.recv() => {
+                            if let Some(prog_line) = maybe_prog {
+                                let sse_evt = format!("event: message\ndata: {prog_line}\n\n");
+                                drop(stream.write_all(sse_evt.as_bytes()).await);
+                            }
+                        }
+                        outcome = &mut tool_fut => {
+                            final_line = tool_outcome_to_rpc_response(id.clone(), outcome)
+                                .to_json_line()
+                                .unwrap_or_default();
+                            tool_done = true;
+                        }
+                    }
+                }
+                while let Ok(prog_line) = prog_rx.try_recv() {
+                    let sse_evt = format!("event: message\ndata: {prog_line}\n\n");
+                    drop(stream.write_all(sse_evt.as_bytes()).await);
+                }
+                let final_evt = format!("event: message\ndata: {final_line}\n\n");
+                drop(stream.write_all(final_evt.as_bytes()).await);
+                drop(stream.flush().await);
+            } else {
+                let sse_tx = session.sse_tx.clone();
+                let fwd = tokio::spawn(async move {
+                    while let Some(prog_line) = prog_rx.recv().await {
+                        drop(sse_tx.send(prog_line));
+                    }
+                });
+                let outcome = Box::pin(call_tool_rpc_cancellable_with_options_and_progress(
+                    &name,
+                    arguments,
+                    &backend,
+                    combined_cancel.clone(),
+                    &exec_opts,
+                    progress,
+                ))
+                .await;
+                fwd.abort();
+                let resp_line = tool_outcome_to_rpc_response(id, outcome)
+                    .to_json_line()
+                    .unwrap_or_default();
+                drop(
+                    write_simple_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        &session_headers,
+                        resp_line.as_bytes(),
+                    )
+                    .await,
+                );
+            }
+
+            combined_cancel.cancel();
+            watch_sess.abort();
+            remove_session_in_flight(&session, &id_key, inv_id);
+        }
+        ParsedRequest::ResourceRead { id, id_key, uri } => {
+            let rate_res = session
+                .rate_limiter
+                .lock()
+                .map(|mut rl| rl.try_acquire())
+                .unwrap_or(Ok(()));
+            if let Err(retry_after_ms) = rate_res {
+                let resp_line = rate_limit_error_line(id, retry_after_ms).unwrap_or_default();
+                drop(
+                    write_simple_response(
+                        &mut stream,
+                        "429 Too Many Requests",
+                        "application/json",
+                        &session_headers,
+                        resp_line.as_bytes(),
+                    )
+                    .await,
+                );
+                return;
+            }
+
+            let inv_id = sessions.next_invocation_id();
+            let req_cancel = shutdown.child_token();
+            let sess_cancel = session.cancel.child_token();
+            let combined_cancel = CancellationToken::new();
+            let c1 = combined_cancel.clone();
+            let c2 = combined_cancel.clone();
+            let watch_sess = tokio::spawn(async move {
+                tokio::select! {
+                    _ = req_cancel.cancelled() => c1.cancel(),
+                    _ = sess_cancel.cancelled() => c1.cancel(),
+                    _ = c2.cancelled() => {}
+                }
+            });
+
+            if let Ok(mut guard) = session.in_flight.lock() {
+                guard
+                    .entry(id_key.clone())
+                    .or_default()
+                    .push((inv_id, combined_cancel.clone()));
+            }
+
+            let outcome = Box::pin(read_resource(
+                &uri,
+                &backend,
+                combined_cancel.clone(),
+                &config.server_options.execution,
+            ))
+            .await;
+            combined_cancel.cancel();
+            watch_sess.abort();
+            remove_session_in_flight(&session, &id_key, inv_id);
+
+            let resp_line = resource_outcome_to_rpc_response(id, outcome)
+                .to_json_line()
+                .unwrap_or_default();
+            if sse_requested && !json_accepted {
+                let sse_body = format!("event: message\ndata: {resp_line}\n\n");
+                drop(
+                    write_simple_response(
+                        &mut stream,
+                        "200 OK",
+                        "text/event-stream",
+                        &session_headers,
+                        sse_body.as_bytes(),
+                    )
+                    .await,
+                );
+            } else {
+                drop(
+                    write_simple_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        &session_headers,
+                        resp_line.as_bytes(),
+                    )
+                    .await,
+                );
+            }
+        }
+    }
+}
+
+fn remove_session_in_flight(session: &SessionState, id_key: &RequestIdKey, inv_id: u64) {
+    if let Ok(mut guard) = session.in_flight.lock()
+        && let Some(entries) = guard.get_mut(id_key)
+    {
+        entries.retain(|(id, _)| *id != inv_id);
+        if entries.is_empty() {
+            guard.remove(id_key);
+        }
+    }
+}

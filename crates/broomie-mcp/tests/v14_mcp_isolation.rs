@@ -65,7 +65,7 @@ fn snapshot_tree_no_shm_wal(root: &Path) -> Vec<(PathBuf, bool, Vec<u8>)> {
 #[tokio::test]
 async fn v14_all_41_tools_remain_strictly_read_only_and_isolated() {
     let tools = list_tools();
-    assert_eq!(tools.len(), 59, "expected strictly 59 canonical MCP tools");
+    assert_eq!(tools.len(), 60, "expected strictly 60 canonical MCP tools");
 
     for tool in &tools {
         assert!(tool.annotations.read_only_hint, "{}", tool.name);

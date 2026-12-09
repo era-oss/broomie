@@ -85,9 +85,14 @@ Import CleanerML XML definitions, community TOML packs, or `Winapp2.ini` packs.
 - `broomie rules import-winapp2 <INI_FILE> [--sha256 <HEX>] [--dry-run] [-y]` — Transpile & strictly lint `Winapp2.ini` (blocks broad user-folder globs, UNC paths, `CurDir`, and `RegKey#` registry cleaners).
 - `broomie rules repo sync <SOURCE> [--pubkey <HEX>] [--dry-run]` — Manual opt-in sync of signed community rule pack repositories (verifies SHA-256 + Ed25519/Minisign signature fail-closed and hard-caps every imported rule at `Caution`).
 
-### `broomie policy` & `broomie ci-clean`
+### `broomie policy`, `broomie envelope` & `broomie ci-clean`
 - `broomie policy validate <PATH> [--repo-root <DIR>]` — Validate a secret-free `policy.toml` or sandboxed `.broomie.toml` file (exits `3` when invalid; rejects secrets, `HighRisk`, `..`, absolute/tilde/env paths, and symlink escapes).
 - `broomie policy diff <PATH> [--repo-root <DIR>]` — Diff a policy file against the active `BroomieConfig` (exits `3` when validation fails).
+- `broomie envelope list` — List locally signed Two-Tier policy envelopes, Ed25519 verification/expiry/revocation status, and today's reclaimed bytes.
+- `broomie envelope sign --id <ID> --categories <C1,C2> --max-gb-per-day <N> [--expires-days <D>] [--require-snapshot]` — Sign a bounded local policy envelope with the user's Ed25519 key (strictly `Safe` + Trash/PreMutationGuard reversible).
+- `broomie envelope verify <PATH>` — Verify a signed policy envelope JSON file against the local trusted Ed25519 public key (exits `3` when invalid/expired/revoked).
+- `broomie envelope dry-run <ID>` — Simulate policy envelope evaluation in read-only mode enforcing all 6 hard invariants (Ed25519 signature/expiry/revocation, `Safe` + category allowlist, Trash/snapshot reversibility, daily budget cap, active PID/open-FD/CWD + dirty/unpushed Git guards, and audit tagging).
+- `broomie envelope revoke <ID>` — Revoke a policy envelope by ID so bounded autonomous execution is immediately blocked.
 - `broomie ci-clean --target-free-gb <N> [--dry-run] [--github-summary] [--category <CAT>...]` — Deterministic early-stop CI runner cache reclaim until free disk space reaches `--target-free-gb`; appends formatted Markdown to `$GITHUB_STEP_SUMMARY` when `--github-summary` and the env var are set (or prints Markdown cleanly).
 
 ### `broomie scan` & `broomie clean`
@@ -313,7 +318,7 @@ All 22 recovery subcommands operate strictly `O_RDONLY` on source media (`unlock
 
 ## MCP, Secret Wrapper, Helper, Daemon & Shell Tooling
 
-- `broomie mcp` — Run the 59-tool strictly read-only MCP stdio JSON-RPC 2.0 server.
+- `broomie mcp [--transport stdio|streamable-http] [--bind 127.0.0.1:8787] [--bearer-token-env BROOMIE_MCP_TOKEN] [--allowed-origin <ORIGIN>...]` — Run the 60-tool strictly read-only MCP server over stdio (default) or opt-in authenticated Streamable HTTP (`2025-06-18`) + SSE.
 - `broomie secret-run --service <S> --key <K> [--env <VAR>] -- <COMMAND> [ARGS...]` — Pre-runtime OS Keychain secret injection via child `Command::env`.
 - `broomie helper {status | install [--dry-run] [-y] | uninstall [--dry-run] [-y]}` — Manage the opt-in minimal-privilege `broomie-helper` service.
 - `broomie daemon {run [--idle-timeout <S> | --no-idle-exit] [--embed-sentinel] [--headless] | start [--idle-timeout <S> | --no-idle-exit] [--embed-sentinel] [--headless] | stop [--force] | status | jobs | attach <JOB_ID> | cancel <JOB_ID> | schema}` *(note: `daemon attach --json` streams NDJSON one event per line immediately)*

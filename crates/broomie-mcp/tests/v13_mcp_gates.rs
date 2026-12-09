@@ -16,8 +16,8 @@ use broomie_mcp::{
     TOOL_GGUF_VRAM_ADVISOR, TOOL_HELPER_STATUS, TOOL_JUNK_REPORT, TOOL_LINT_CLEANERML,
     TOOL_LIST_AGENTS, TOOL_LIST_AI_MODELS, TOOL_LIST_APPS, TOOL_LIST_AUDIT_LOGS,
     TOOL_LIST_BROWSER_EXTENSIONS, TOOL_LIST_GIT_WORKTREES, TOOL_LIST_INSTALL_TRACES,
-    TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_LIST_VAULT_ENTRIES, TOOL_MCP_FIREWALL,
-    TOOL_MCP_SECURITY_AUDIT, TOOL_NETWORK_TIMELINE_SUMMARY, TOOL_NIX_GCROOTS,
+    TOOL_LIST_POLICY_ENVELOPES, TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_LIST_VAULT_ENTRIES,
+    TOOL_MCP_FIREWALL, TOOL_MCP_SECURITY_AUDIT, TOOL_NETWORK_TIMELINE_SUMMARY, TOOL_NIX_GCROOTS,
     TOOL_PACKAGE_DISK_OWNERSHIP, TOOL_PLAN_CLEANUP, TOOL_PLAN_UNIVERSAL_UPGRADE,
     TOOL_POLICY_VALIDATE, TOOL_POOL_HEALTH, TOOL_PROFILE_BOOT_TIME, TOOL_PROPOSE_CLEANUP_PLAN,
     TOOL_QUARANTINE_LIST, TOOL_SAMPLE_DEEP_SENSORS, TOOL_SAMPLE_PROCESS_BANDWIDTH,
@@ -72,7 +72,7 @@ fn snapshot_tree_no_shm_wal(root: &Path) -> Vec<(PathBuf, bool, Vec<u8>)> {
 #[tokio::test]
 async fn v13_all_41_tools_are_strictly_read_only_and_isolated_from_mutators() {
     let tools = list_tools();
-    assert_eq!(tools.len(), 59, "expected exactly 59 canonical MCP tools");
+    assert_eq!(tools.len(), 60, "expected exactly 60 canonical MCP tools");
 
     for tool in &tools {
         assert!(tool.annotations.read_only_hint, "{}", tool.name);
@@ -466,9 +466,10 @@ async fn v13_all_41_tools_round_trip_cleanly_on_mock_backend() {
             json!({ "path": policy_path.to_string_lossy() }),
         ),
         (TOOL_NIX_GCROOTS, json!({})),
+        (TOOL_LIST_POLICY_ENVELOPES, json!({})),
     ];
 
-    assert_eq!(all_41_calls.len(), 59);
+    assert_eq!(all_41_calls.len(), 60);
     for (idx, (name, args)) in all_41_calls.into_iter().enumerate() {
         let resp = rpc(
             &backend,

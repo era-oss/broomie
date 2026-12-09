@@ -64,6 +64,9 @@ use crate::llm::{LlmModelDescriptor, LlmProbeResult};
 use crate::optimizer::{OptimizationApplyResult, OptimizationRecommendation, OptimizationReport};
 use crate::plan::CleanupPlan;
 use crate::policy_code::{PolicyDiffReport, PolicyValidationReport};
+use crate::policy_envelope::{
+    PolicyEnvelopeDraft, PolicyEnvelopeEvalReport, PolicyEnvelopeListReport, SignedPolicyEnvelope,
+};
 use crate::proposal::{SignedCleanupProposal, VerifiedProposalInspection};
 use crate::remote_upgrade::{RemoteUpgradePlan, RemoteUpgradeReport};
 use crate::slim::{SlimCandidate, SlimExecutionOutcome};
@@ -984,6 +987,15 @@ pub enum CoreCommand {
         repo_root: Option<PathBuf>,
     },
     RunCiClean(CiCleanRequest),
+    // M5 Track E commands
+    InspectPolicyEnvelopes,
+    SignPolicyEnvelope(PolicyEnvelopeDraft),
+    EvaluatePolicyEnvelopeDryRun {
+        envelope_id: String,
+    },
+    RevokePolicyEnvelope {
+        envelope_id: String,
+    },
 }
 
 /// Asynchronous events emitted by a [`CoreBackend`] in response to [`CoreCommand`].
@@ -1384,6 +1396,13 @@ pub enum CoreEvent {
     PolicyCodeValidated(Box<PolicyValidationReport>),
     PolicyCodeDiffed(Box<PolicyDiffReport>),
     CiCleanCompleted(Box<CiCleanReport>),
+    // M5 Track E events
+    PolicyEnvelopesListed(Box<PolicyEnvelopeListReport>),
+    PolicyEnvelopeSigned(Box<SignedPolicyEnvelope>),
+    PolicyEnvelopeDryRunReady(Box<PolicyEnvelopeEvalReport>),
+    PolicyEnvelopeRevoked {
+        envelope_id: String,
+    },
     Error(String),
     SystemPermissionsProbed(broomie_platform::permissions::SystemPermissionsSnapshot),
 }

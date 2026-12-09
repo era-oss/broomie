@@ -167,8 +167,8 @@ pub enum Commands {
     Vault(VaultArgs),
     /// Data recovery: 1-click Undo, OS Trash, Snapshots, Deep Scan, Disk Imaging, and Sessions
     Recover(RecoverArgs),
-    /// Run the read-only MCP server over stdio (JSON-RPC 2.0)
-    Mcp,
+    /// Run the read-only MCP server over stdio or opt-in authenticated Streamable HTTP (JSON-RPC 2.0)
+    Mcp(McpServeArgs),
     /// Execute a command with an OS Keychain secret injected into its environment
     SecretRun(SecretRunArgs),
     /// Manage the opt-in minimal-privilege broomie-helper service
@@ -195,6 +195,8 @@ pub enum Commands {
     Pools(PoolsArgs),
     /// Validate or diff secret-free Policy-as-Code (`policy.toml` / `.broomie.toml`) files
     Policy(PolicyArgs),
+    /// Manage Ed25519-signed Two-Tier local Policy Envelopes for bounded autonomous daemon cleanup
+    Envelope(EnvelopeArgs),
     /// Deterministically reclaim CI runner caches until free space reaches `--target-free-gb`
     #[command(name = "ci-clean")]
     CiClean(CiCleanArgs),
@@ -3496,10 +3498,87 @@ pub enum PoolsSubcommand {
     Status,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum McpTransportArg {
+    /// Newline-delimited JSON-RPC 2.0 over stdin/stdout (default)
+    #[default]
+    Stdio,
+    /// Opt-in MCP Spec 2025-06-18 Streamable HTTP + SSE (requires --bearer-token-env)
+    StreamableHttp,
+}
+
+#[derive(Debug, Args)]
+pub struct McpServeArgs {
+    /// MCP server transport (`stdio` or opt-in `streamable-http`)
+    #[arg(long, value_enum, default_value_t = McpTransportArg::Stdio)]
+    pub transport: McpTransportArg,
+    /// Bind address for `--transport streamable-http`
+    #[arg(long, default_value = "127.0.0.1:8787", value_name = "HOST:PORT")]
+    pub bind: String,
+    /// Environment variable holding the required Bearer token for `--transport streamable-http`
+    #[arg(long, default_value = "BROOMIE_MCP_TOKEN", value_name = "ENV_VAR")]
+    pub bearer_token_env: String,
+    /// Explicit allowed HTTP Origin header value(s) for DNS-rebinding protection (repeatable)
+    #[arg(long = "allowed-origin", value_name = "ORIGIN")]
+    pub allowed_origins: Vec<String>,
+}
+
 #[derive(Debug, Args)]
 pub struct PolicyArgs {
     #[command(subcommand)]
     pub command: PolicySubcommand,
+}
+
+#[derive(Debug, Args)]
+pub struct EnvelopeArgs {
+    #[command(subcommand)]
+    pub command: EnvelopeSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EnvelopeSubcommand {
+    /// List locally signed policy envelopes, Ed25519 verification status, and today's reclaimed bytes
+    List,
+    /// Sign a bounded local policy envelope with the user's Ed25519 key (strictly Safe + reversible)
+    Sign {
+        /// Unique envelope identifier (`[A-Za-z0-9_-]{1,64}`)
+        #[arg(long, value_name = "ID")]
+        id: String,
+        /// Allowed CleanerCategory list (comma-separated or repeatable, e.g. `system,dev_global`)
+        #[arg(long, value_name = "CATS", value_delimiter = ',', required = true)]
+        categories: Vec<String>,
+        /// Maximum daily reclaimed byte budget expressed in GiB (must be > 0)
+        #[arg(long, value_name = "N")]
+        max_gb_per_day: f64,
+        /// Validity window in days from now (1..=365, default 30)
+        #[arg(long, value_name = "D")]
+        expires_days: Option<u32>,
+        /// Require a verified PreMutationGuard snapshot/vault before any autonomous deletion
+        #[arg(long)]
+        require_snapshot: bool,
+        /// Optional human-readable rationale embedded in the signed envelope
+        #[arg(long, value_name = "TEXT")]
+        description: Option<String>,
+    },
+    /// Verify a signed policy envelope JSON file against the local trusted Ed25519 public key
+    Verify {
+        /// Path to the signed policy envelope JSON file
+        #[arg(value_name = "PATH")]
+        path: PathBuf,
+    },
+    /// Simulate policy envelope execution in read-only mode enforcing all 6 hard invariants
+    #[command(name = "dry-run")]
+    DryRun {
+        /// Envelope identifier to evaluate
+        #[arg(value_name = "ID")]
+        id: String,
+    },
+    /// Revoke a policy envelope by ID so autonomous execution is immediately blocked
+    Revoke {
+        /// Envelope identifier to revoke
+        #[arg(value_name = "ID")]
+        id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]

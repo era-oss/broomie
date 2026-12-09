@@ -124,7 +124,7 @@ impl CoreBackend for RecordingReadOnlyBackend {
 #[tokio::test]
 async fn v100_mcp_all_41_tools_have_strict_read_only_annotations_and_schemas() {
     let tools = list_tools();
-    assert_eq!(tools.len(), 59, "expected strictly 59 canonical MCP tools");
+    assert_eq!(tools.len(), 60, "expected strictly 60 canonical MCP tools");
 
     let mut unique_names = BTreeSet::new();
     for tool in &tools {
@@ -175,7 +175,7 @@ async fn v100_mcp_all_41_tools_have_strict_read_only_annotations_and_schemas() {
     let rpc_tools = resp["result"]["tools"]
         .as_array()
         .expect("tools array in tools/list response");
-    assert_eq!(rpc_tools.len(), 59);
+    assert_eq!(rpc_tools.len(), 60);
 
     for tool in rpc_tools {
         let name = tool["name"].as_str().expect("tool name");

@@ -294,12 +294,16 @@ impl CoreCommand {
             | Self::RunFleetStatus { .. }
             | Self::RunFleetProposals { .. } => CommandPolicy::read_only(CommandDomain::Homelab),
             Self::ImportFleetTargets { .. } => CommandPolicy::mutating(CommandDomain::Homelab),
-            Self::ValidatePolicyCode { .. } | Self::DiffPolicyCode { .. } => {
+            Self::ValidatePolicyCode { .. }
+            | Self::DiffPolicyCode { .. }
+            | Self::InspectPolicyEnvelopes
+            | Self::EvaluatePolicyEnvelopeDryRun { .. } => {
                 CommandPolicy::read_only(CommandDomain::System)
             }
-            Self::SyncCommunityRulePack { .. } | Self::RunCiClean(_) => {
-                CommandPolicy::mutating(CommandDomain::System)
-            }
+            Self::SyncCommunityRulePack { .. }
+            | Self::RunCiClean(_)
+            | Self::SignPolicyEnvelope(_)
+            | Self::RevokePolicyEnvelope { .. } => CommandPolicy::mutating(CommandDomain::System),
             Self::PickWindowTarget => CommandPolicy::read_only_interactive(CommandDomain::System),
             Self::StartRecoveryScan { .. } | Self::ScanLostPartition { .. } => {
                 CommandPolicy::read_only_non_retryable_bg(CommandDomain::Recovery)
@@ -1372,6 +1376,22 @@ impl CoreCommand {
                 "System / Policy -> DiffPolicyCode",
             ),
             Self::RunCiClean(_) => ("broomie_core::ci_clean", "System / CI Clean -> RunCiClean"),
+            Self::InspectPolicyEnvelopes => (
+                "broomie_core::policy_envelope",
+                "System / Policy Envelope -> InspectPolicyEnvelopes",
+            ),
+            Self::SignPolicyEnvelope(_) => (
+                "broomie_core::policy_envelope",
+                "System / Policy Envelope -> SignPolicyEnvelope",
+            ),
+            Self::EvaluatePolicyEnvelopeDryRun { .. } => (
+                "broomie_core::policy_envelope",
+                "System / Policy Envelope -> EvaluatePolicyEnvelopeDryRun",
+            ),
+            Self::RevokePolicyEnvelope { .. } => (
+                "broomie_core::policy_envelope",
+                "System / Policy Envelope -> RevokePolicyEnvelope",
+            ),
         }
     }
 }

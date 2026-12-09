@@ -35,8 +35,8 @@ use broomie_core::storage::{
 use broomie_core::{
     AgentFlightSessionSummary, AiModelsVramReport, AutoStartStatus, BroomieError, CleanupPlan,
     CoreBackend, CoreCommand, CoreEvent, DeletionMode, OptimizationReport,
-    PROPOSAL_DEFAULT_TTL_SECS, PolicyValidationReport, ScanProfile, ScanSummary,
-    SignedCleanupProposal, SmartCareReport, build_signed_cleanup_proposal,
+    PROPOSAL_DEFAULT_TTL_SECS, PolicyEnvelopeListReport, PolicyValidationReport, ScanProfile,
+    ScanSummary, SignedCleanupProposal, SmartCareReport, build_signed_cleanup_proposal,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -194,6 +194,7 @@ pub const TOOL_POOL_HEALTH: &str = "broomie_pool_health";
 pub const TOOL_FLEET_STATUS: &str = "broomie_fleet_status";
 pub const TOOL_POLICY_VALIDATE: &str = "broomie_policy_validate";
 pub const TOOL_NIX_GCROOTS: &str = "broomie_nix_gcroots";
+pub const TOOL_LIST_POLICY_ENVELOPES: &str = "broomie_list_policy_envelopes";
 
 // Optional `broomie_`-prefixed aliases accepted by `tools/call` for the 4 legacy unprefixed tools.
 pub const TOOL_ALIAS_FIND_LARGE_FILES: &str = "broomie_find_large_files";
@@ -320,7 +321,7 @@ fn paginated_output_schema(
     object_output_schema(Value::Object(extra_props), &required)
 }
 
-/// Returns the 59 strictly read-only canonical MCP tool descriptors for `tools/list`.
+/// Returns the 60 strictly read-only canonical MCP tool descriptors for `tools/list`.
 pub fn list_tools() -> Vec<ToolDefinition> {
     vec![
         ro_tool(
@@ -1810,6 +1811,28 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 ],
             ),
         ),
+        ro_tool(
+            TOOL_LIST_POLICY_ENVELOPES,
+            "Strictly read-only inspector listing locally signed Two-Tier policy envelopes, Ed25519 verification/expiry/revocation status, allowed categories, daily reclaimed budget cap, and today's reclaimed bytes.",
+            empty_input_schema(),
+            object_output_schema(
+                json!({
+                    "generated_at_utc": { "type": "string" },
+                    "default_mode": { "type": "string" },
+                    "active_autonomous_enabled": { "type": "boolean" },
+                    "trusted_pubkey_hex": { "type": ["string", "null"] },
+                    "reclaimed_today_bytes": { "type": "integer", "minimum": 0 },
+                    "envelopes": { "type": "array" }
+                }),
+                &[
+                    "generated_at_utc",
+                    "default_mode",
+                    "active_autonomous_enabled",
+                    "reclaimed_today_bytes",
+                    "envelopes",
+                ],
+            ),
+        ),
     ]
 }
 
@@ -2110,6 +2133,9 @@ async fn dispatch_tool(
                 arguments, backend, cancel, path_jail,
             )),
             TOOL_NIX_GCROOTS => Box::pin(handle_nix_gcroots(arguments, backend, cancel)),
+            TOOL_LIST_POLICY_ENVELOPES => {
+                Box::pin(handle_list_policy_envelopes(arguments, backend, cancel))
+            }
             other => Box::pin(std::future::ready(Ok(CallToolResult::err_message(
                 format!("Unknown or disallowed tool '{other}'. Only read-only tools are exposed."),
             )))),
@@ -6074,6 +6100,26 @@ async fn handle_nix_gcroots(
         "NixGcRootsInspected",
         |ev| match ev {
             CoreEvent::NixGcRootsInspected(report) => Some(*report),
+            _ => None,
+        },
+    )
+    .await
+}
+
+async fn handle_list_policy_envelopes(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    run_empty_command_json::<PolicyEnvelopeListReport, _>(
+        arguments,
+        backend,
+        cancel,
+        TOOL_LIST_POLICY_ENVELOPES,
+        CoreCommand::InspectPolicyEnvelopes,
+        "PolicyEnvelopesListed",
+        |ev| match ev {
+            CoreEvent::PolicyEnvelopesListed(report) => Some(*report),
             _ => None,
         },
     )

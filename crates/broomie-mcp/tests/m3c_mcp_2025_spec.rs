@@ -35,10 +35,10 @@ use broomie_mcp::{
     TOOL_AUDIT_SECRET_HYGIENE, TOOL_BACKUP_HEALTH, TOOL_CAUSAL_FORENSICS,
     TOOL_FIND_EXACT_DUPLICATES, TOOL_FLEET_STATUS, TOOL_FORECAST_DISK, TOOL_GGUF_VRAM_ADVISOR,
     TOOL_HELPER_STATUS, TOOL_LIST_APPS, TOOL_LIST_AUDIT_LOGS, TOOL_LIST_BROWSER_EXTENSIONS,
-    TOOL_LIST_GIT_WORKTREES, TOOL_MCP_FIREWALL, TOOL_NIX_GCROOTS, TOOL_POLICY_VALIDATE,
-    TOOL_POOL_HEALTH, TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_DISK_TREE, TOOL_SCAN_MEDIA_DUPLICATES,
-    TOOL_SMART_STORY, TOOL_VERIFY_AUDIT_CHAIN, error_codes, handle_json_rpc_line, list_tools,
-    run_reader_writer_with_options,
+    TOOL_LIST_GIT_WORKTREES, TOOL_LIST_POLICY_ENVELOPES, TOOL_MCP_FIREWALL, TOOL_NIX_GCROOTS,
+    TOOL_POLICY_VALIDATE, TOOL_POOL_HEALTH, TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_DISK_TREE,
+    TOOL_SCAN_MEDIA_DUPLICATES, TOOL_SMART_STORY, TOOL_VERIFY_AUDIT_CHAIN, error_codes,
+    handle_json_rpc_line, list_tools, run_reader_writer_with_options,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -141,7 +141,7 @@ async fn tools_emit_output_schema_structured_content_and_support_legacy_aliases(
     let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
 
     let tools = list_tools();
-    assert_eq!(tools.len(), 59);
+    assert_eq!(tools.len(), 60);
     for tool in &tools {
         assert_eq!(
             tool.output_schema["type"], "object",
@@ -184,6 +184,7 @@ async fn tools_emit_output_schema_structured_content_and_support_legacy_aliases(
             json!({ "path": policy_path.to_string_lossy() }),
         ),
         (TOOL_NIX_GCROOTS, json!({})),
+        (TOOL_LIST_POLICY_ENVELOPES, json!({})),
         (TOOL_ALIAS_FIND_LARGE_FILES, json!({ "top": 5 })),
         (TOOL_ALIAS_SCAN_OPTIMIZATIONS, json!({})),
         (TOOL_ALIAS_SCAN_MEDIA_DUPLICATES, json!({})),
@@ -1119,6 +1120,7 @@ async fn real_read_only_backend_resolves_plan_resource_and_all_new_tools_with_ze
             json!({ "path": ro_policy.to_string_lossy() }),
         ),
         (TOOL_NIX_GCROOTS, json!({})),
+        (TOOL_LIST_POLICY_ENVELOPES, json!({})),
     ]
     .into_iter()
     .enumerate()

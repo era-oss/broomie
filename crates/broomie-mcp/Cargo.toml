@@ -21,9 +21,11 @@ tokio = { workspace = true, features = [
   "macros",
   "sync",
   "time",
+  "net",
   "io-util",
   "io-std",
 ] }
+zeroize = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 
