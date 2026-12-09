@@ -986,15 +986,20 @@ fn run_native_prompt(
             stdout: String::new(),
         };
     }
-    if plan.tool == ElevationTool::WindowsUac {
+    let win32_arg_line = if plan.tool == ElevationTool::WindowsUac {
         let arg_refs: Vec<&str> = target_args.iter().map(String::as_str).collect();
-        if let Err(err) = win32_try_join_args(target_prog, &arg_refs) {
-            return ElevationCommandOutput {
-                outcome: ElevationExecOutcome::Failed(err),
-                stdout: String::new(),
-            };
+        match win32_try_join_args(target_prog, &arg_refs) {
+            Ok(line) => Some(line),
+            Err(err) => {
+                return ElevationCommandOutput {
+                    outcome: ElevationExecOutcome::Failed(err),
+                    stdout: String::new(),
+                };
+            }
         }
-    }
+    } else {
+        None
+    };
     if plan.requires_tty && !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
         return ElevationCommandOutput {
             outcome: ElevationExecOutcome::Failed(
@@ -1006,22 +1011,12 @@ fn run_native_prompt(
     }
 
     #[cfg(target_os = "windows")]
-    if plan.tool == ElevationTool::WindowsUac
-        && let Some((target_prog, target_args)) = plan.target_command()
-    {
-        let arg_refs: Vec<&str> = target_args.iter().map(String::as_str).collect();
-        let arg_line = match win32_try_join_args(target_prog, &arg_refs) {
-            Ok(line) => line,
-            Err(err) => {
-                return ElevationCommandOutput {
-                    outcome: ElevationExecOutcome::Failed(err),
-                    stdout: String::new(),
-                };
-            }
-        };
+    if let Some(ref arg_line) = win32_arg_line {
         let _ = capture_stdout;
-        return run_windows_uac_shellexecute(target_prog, &arg_line, timeout, is_cancelled);
+        return run_windows_uac_shellexecute(target_prog, arg_line, timeout, is_cancelled);
     }
+    #[cfg(not(target_os = "windows"))]
+    let _ = win32_arg_line;
 
     let fixed_bin = resolve_fixed_elevation_binary(plan.tool);
     let stdin_cfg = if plan.requires_tty {
@@ -1093,6 +1088,38 @@ fn run_native_prompt(
     ElevationCommandOutput { outcome, stdout }
 }
 
+/// Classifies the exit status of a Windows elevated process AFTER `WaitForSingleObject`
+/// returned `WAIT_OBJECT_0` (meaning the kernel confirmed process termination, so `259` /
+/// `STILL_ACTIVE` is a real process exit code rather than "still running").
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn classify_windows_uac_wait_exit(
+    program: &str,
+    got_code: bool,
+    exit_code: u32,
+) -> ElevationCommandOutput {
+    if !got_code {
+        return ElevationCommandOutput {
+            outcome: ElevationExecOutcome::Failed(
+                "failed reading elevated process exit code".to_string(),
+            ),
+            stdout: String::new(),
+        };
+    }
+    if exit_code == 0 {
+        ElevationCommandOutput {
+            outcome: ElevationExecOutcome::Succeeded,
+            stdout: String::new(),
+        }
+    } else {
+        ElevationCommandOutput {
+            outcome: ElevationExecOutcome::Failed(format!(
+                "elevated `{program}` exited with code {exit_code}"
+            )),
+            stdout: String::new(),
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn run_windows_uac_shellexecute(
     program: &str,
@@ -1101,8 +1128,12 @@ fn run_windows_uac_shellexecute(
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> ElevationCommandOutput {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE, WAIT_OBJECT_0};
-    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_CANCELLED, GetLastError, WAIT_FAILED, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
+    };
     use windows_sys::Win32::UI::Shell::{
         SEE_MASK_NO_CONSOLE, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
     };
@@ -1137,32 +1168,61 @@ fn run_windows_uac_shellexecute(
     // SAFETY: `sei` points to live NUL-terminated UTF-16 strings for `ShellExecuteExW`.
     if unsafe { ShellExecuteExW(&mut sei) } == 0 {
         let err = std::io::Error::last_os_error();
+        // SAFETY: `GetLastError` reads thread-local Win32 error code with no preconditions.
+        let win_err = unsafe { GetLastError() };
+        let reason = if win_err == ERROR_CANCELLED {
+            "UAC prompt was cancelled by the user".to_string()
+        } else {
+            format!("ShellExecuteExW(runas) failed: {err}")
+        };
         return ElevationCommandOutput {
-            outcome: ElevationExecOutcome::Failed(format!("ShellExecuteExW(runas) failed: {err}")),
+            outcome: ElevationExecOutcome::Failed(reason),
             stdout: String::new(),
         };
     }
 
     if sei.hProcess.is_null() {
         return ElevationCommandOutput {
-            outcome: ElevationExecOutcome::Succeeded,
+            outcome: ElevationExecOutcome::Failed(
+                "ShellExecuteExW(runas) returned no waitable process handle".to_string(),
+            ),
             stdout: String::new(),
         };
     }
 
+    // Best-effort job attachment so accessible non-UIPI child trees terminate together on abort.
+    let job_guard = crate::process::WindowsJobGuard::new().ok().filter(|job| {
+        // SAFETY: `sei.hProcess` is a live kernel process handle returned by `ShellExecuteExW`.
+        unsafe { job.assign_raw_handle(sei.hProcess) }.is_ok()
+    });
+
     let started = Instant::now();
     loop {
         if is_cancelled() {
-            // SAFETY: `sei.hProcess` was returned by `ShellExecuteExW`.
-            unsafe { CloseHandle(sei.hProcess) };
+            // SAFETY: `sei.hProcess` was returned by `ShellExecuteExW`; terminate before closing.
+            unsafe {
+                let _ = TerminateProcess(sei.hProcess, 1);
+                let _ = WaitForSingleObject(sei.hProcess, 50);
+                CloseHandle(sei.hProcess);
+            }
+            if let Some(ref job) = job_guard {
+                drop(job.terminate(1));
+            }
             return ElevationCommandOutput {
                 outcome: ElevationExecOutcome::Failed("cancelled".to_string()),
                 stdout: String::new(),
             };
         }
         if started.elapsed() >= timeout {
-            // SAFETY: `sei.hProcess` was returned by `ShellExecuteExW`.
-            unsafe { CloseHandle(sei.hProcess) };
+            // SAFETY: `sei.hProcess` was returned by `ShellExecuteExW`; terminate before closing.
+            unsafe {
+                let _ = TerminateProcess(sei.hProcess, 1);
+                let _ = WaitForSingleObject(sei.hProcess, 50);
+                CloseHandle(sei.hProcess);
+            }
+            if let Some(ref job) = job_guard {
+                drop(job.terminate(1));
+            }
             return ElevationCommandOutput {
                 outcome: ElevationExecOutcome::Failed(format!(
                     "timed out after {}s",
@@ -1176,35 +1236,27 @@ fn run_windows_uac_shellexecute(
         if wait_rc == WAIT_OBJECT_0 {
             break;
         }
+        if wait_rc == WAIT_FAILED {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: `sei.hProcess` must be closed on failure.
+            unsafe { CloseHandle(sei.hProcess) };
+            return ElevationCommandOutput {
+                outcome: ElevationExecOutcome::Failed(format!(
+                    "WaitForSingleObject on elevated process failed: {err}"
+                )),
+                stdout: String::new(),
+            };
+        }
     }
 
     let mut exit_code: u32 = 1;
-    // SAFETY: `sei.hProcess` has signaled completion.
+    // SAFETY: `sei.hProcess` has signaled completion via `WAIT_OBJECT_0`.
     let got_code = unsafe { GetExitCodeProcess(sei.hProcess, &mut exit_code) };
     // SAFETY: `sei.hProcess` must be closed once finished.
     unsafe { CloseHandle(sei.hProcess) };
+    drop(job_guard);
 
-    if got_code == 0 || exit_code == STILL_ACTIVE as u32 {
-        return ElevationCommandOutput {
-            outcome: ElevationExecOutcome::Failed(
-                "failed reading elevated process exit code".to_string(),
-            ),
-            stdout: String::new(),
-        };
-    }
-    if exit_code == 0 {
-        ElevationCommandOutput {
-            outcome: ElevationExecOutcome::Succeeded,
-            stdout: String::new(),
-        }
-    } else {
-        ElevationCommandOutput {
-            outcome: ElevationExecOutcome::Failed(format!(
-                "elevated `{program}` exited with code {exit_code}"
-            )),
-            stdout: String::new(),
-        }
-    }
+    classify_windows_uac_wait_exit(program, got_code != 0, exit_code)
 }
 
 fn wait_child_with_bounded_pipes(
@@ -2662,5 +2714,23 @@ mod tests {
                 "expected fail-closed missing target_program error, got {out:?}"
             );
         }
+    }
+
+    #[test]
+    fn classify_windows_uac_wait_exit_treats_259_as_real_exit_code_after_wait_object_0() {
+        let ok = classify_windows_uac_wait_exit("clean.exe", true, 0);
+        assert_eq!(ok.outcome, ElevationExecOutcome::Succeeded);
+
+        let code_259 = classify_windows_uac_wait_exit("clean.exe", true, 259);
+        assert!(
+            matches!(code_259.outcome, ElevationExecOutcome::Failed(ref msg) if msg.contains("259")),
+            "exit code 259 after WAIT_OBJECT_0 must report exit code 259, got {code_259:?}"
+        );
+
+        let missing = classify_windows_uac_wait_exit("clean.exe", false, 0);
+        assert!(
+            matches!(missing.outcome, ElevationExecOutcome::Failed(ref msg) if msg.contains("failed reading")),
+            "GetExitCodeProcess failure should still report read failure, got {missing:?}"
+        );
     }
 }

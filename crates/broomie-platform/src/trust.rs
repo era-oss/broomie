@@ -1523,9 +1523,7 @@ fn detect_fs_and_ssd(path: &Path) -> (Option<String>, Option<bool>) {
             }
         }
         let is_ssd = best_dev.as_deref().and_then(|dev| {
-            let base = dev.rsplit('/').next()?;
-            let disk = base.trim_end_matches(|c: char| c.is_ascii_digit());
-            let disk = disk.strip_suffix('p').unwrap_or(disk);
+            let disk = crate::fs_probe::resolve_linux_base_block_device(dev)?;
             let rot =
                 std::fs::read_to_string(format!("/sys/block/{disk}/queue/rotational")).ok()?;
             match rot.trim() {

@@ -1,13 +1,6 @@
 //! Shared English (`En`) and Vietnamese (`Vi`) localization strings for `broomie` TUI and GUI.
 
-use serde::{Deserialize, Serialize};
-
-/// User interface localization language.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Language {
-    En,
-    Vi,
-}
+pub use broomie_platform::{Language, detect_system_language};
 
 /// Resolves a localized string given optional English and Vietnamese candidates.
 ///
@@ -119,18 +112,12 @@ pub fn tr_pick<'a>(lang: Language, en: &'a str, vi: &'a str) -> &'a str {
 
 /// Cycles to the next UI [`Language`].
 pub fn next_language(current: Language) -> Language {
-    match current {
-        Language::En => Language::Vi,
-        Language::Vi => Language::En,
-    }
+    current.next()
 }
 
 /// Human-readable label for a [`Language`].
 pub fn language_name(lang: Language) -> &'static str {
-    match lang {
-        Language::En => "English (EN)",
-        Language::Vi => "Tiếng Việt (VI)",
-    }
+    lang.display_name()
 }
 
 macro_rules! i18n_opt_vi {

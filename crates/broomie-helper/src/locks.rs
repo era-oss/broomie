@@ -76,12 +76,12 @@ pub fn inspect_system_locks(
 
     #[cfg(target_os = "macos")]
     {
-        Ok(inspect_macos_locks(&targets))
+        inspect_macos_locks(&targets)
     }
 
     #[cfg(target_os = "windows")]
     {
-        Ok(inspect_windows_locks(&targets))
+        inspect_windows_locks(&targets)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
@@ -314,14 +314,19 @@ pub fn build_macos_lsof_args(targets: &[PathBuf]) -> Vec<std::ffi::OsString> {
         std::ffi::OsString::from("-n"),
         std::ffi::OsString::from("-P"),
     ];
-    let mut dirs = Vec::new();
-    let mut files = Vec::new();
+    let mut dirs: Vec<&PathBuf> = Vec::new();
+    let mut files: Vec<&PathBuf> = Vec::new();
     for target in targets {
         if target.is_dir() {
-            dirs.push(target);
-        } else {
+            if !dirs.contains(&target) {
+                dirs.push(target);
+            }
+        } else if !files.contains(&target) {
             files.push(target);
         }
+    }
+    if dirs.is_empty() && files.is_empty() {
+        return Vec::new();
     }
     for dir in dirs {
         args.push(std::ffi::OsString::from("+D"));
@@ -330,49 +335,95 @@ pub fn build_macos_lsof_args(targets: &[PathBuf]) -> Vec<std::ffi::OsString> {
     if !files.is_empty() {
         args.push(std::ffi::OsString::from("--"));
         for file in files {
-            args.push(file.as_os_str().to_os_string());
+            let s = file.to_string_lossy();
+            if s.starts_with('-') || s.starts_with('+') {
+                args.push(PathBuf::from(".").join(file).into_os_string());
+            } else {
+                args.push(file.as_os_str().to_os_string());
+            }
         }
     }
     args
 }
 
+/// Interprets bounded `lsof` execution exit codes without silently discarding errors.
+pub fn interpret_helper_macos_lsof_output(
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> Result<Vec<SystemFileLock>, (HelperRejectCode, String)> {
+    match exit_code {
+        Some(0) => Ok(parse_lsof_lock_output(stdout)),
+        Some(1) => {
+            if stderr.trim().is_empty() || !stdout.trim().is_empty() {
+                Ok(parse_lsof_lock_output(stdout))
+            } else {
+                Err((
+                    HelperRejectCode::InternalError,
+                    format!("lsof lock inspection failed: {}", stderr.trim()),
+                ))
+            }
+        }
+        other => Err((
+            HelperRejectCode::InternalError,
+            format!(
+                "lsof lock inspection exited with status {other:?}: {}",
+                stderr.trim()
+            ),
+        )),
+    }
+}
+
 #[cfg(target_os = "macos")]
-fn inspect_macos_locks(targets: &[PathBuf]) -> Vec<SystemFileLock> {
+fn inspect_macos_locks(
+    targets: &[PathBuf],
+) -> Result<Vec<SystemFileLock>, (HelperRejectCode, String)> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
     let args = build_macos_lsof_args(targets);
+    if args.is_empty() {
+        return Ok(Vec::new());
+    }
     let arg_refs: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsString::as_os_str).collect();
-    let Ok(out) = broomie_platform::run_command_bounded_os(
+    let out = broomie_platform::run_command_bounded_os(
         "lsof",
         &arg_refs,
         &[],
         std::time::Duration::from_secs(2),
         512 * 1024,
-    ) else {
-        return Vec::new();
-    };
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let exit_ok =
-        out.status.success() || (out.status.code() == Some(1) && stderr.trim().is_empty());
-    if !exit_ok {
-        tracing::warn!(
-            status = ?out.status.code(),
-            stderr = %stderr.trim(),
-            "lsof lock inspection exited with warning/error"
-        );
-    }
-    parse_lsof_lock_output(&String::from_utf8_lossy(&out.stdout))
+    )
+    .map_err(|err| {
+        (
+            HelperRejectCode::InternalError,
+            format!("lsof lock inspection failed: {err}"),
+        )
+    })?;
+    let locks = interpret_helper_macos_lsof_output(
+        out.status.code(),
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    )?;
+    Ok(locks
         .into_iter()
         .filter(|lock| path_matches_canonical_targets(&lock.path, targets))
         .take(1024)
-        .collect()
+        .collect())
 }
 
 #[cfg(target_os = "windows")]
-fn inspect_windows_locks(targets: &[PathBuf]) -> Vec<SystemFileLock> {
+fn inspect_windows_locks(
+    targets: &[PathBuf],
+) -> Result<Vec<SystemFileLock>, (HelperRejectCode, String)> {
     let backend = broomie_platform::SysProcessBackend::new();
-    let Ok(report) = broomie_platform::inspect_file_locks_userspace(targets, &backend) else {
-        return Vec::new();
-    };
-    report
+    let report =
+        broomie_platform::inspect_file_locks_userspace(targets, &backend).map_err(|err| {
+            (
+                HelperRejectCode::InternalError,
+                format!("windows lock inspection failed: {err}"),
+            )
+        })?;
+    Ok(report
         .holders
         .into_iter()
         .take(1024)
@@ -388,7 +439,7 @@ fn inspect_windows_locks(targets: &[PathBuf]) -> Vec<SystemFileLock> {
                 _ => LockAccessMode::Unknown,
             },
         })
-        .collect()
+        .collect())
 }
 
 /// Parses `lsof -F pcn` or `lsof -F pcfanl` output into [`SystemFileLock`] entries.
@@ -469,6 +520,22 @@ mod tests {
         let sep_pos = strs.iter().position(|s| s == "--").expect("-- present");
         assert!(sep_pos > d_pos + 1, "-- must follow +D <dir>: {strs:?}");
         assert_eq!(strs.get(sep_pos + 1), Some(&file.display().to_string()));
+        assert!(build_macos_lsof_args(&[]).is_empty());
+    }
+
+    #[test]
+    fn interpret_helper_macos_lsof_output_propagates_errors_and_accepts_empty_exit_1() {
+        assert!(
+            interpret_helper_macos_lsof_output(Some(1), "", "")
+                .expect("exit 1 with empty stderr means no locks")
+                .is_empty()
+        );
+        let err = interpret_helper_macos_lsof_output(Some(1), "", "lsof: permission denied")
+            .expect_err("exit 1 with stderr and empty stdout must error");
+        assert_eq!(err.0, HelperRejectCode::InternalError);
+        let err2 = interpret_helper_macos_lsof_output(None, "", "killed")
+            .expect_err("terminated by signal must error");
+        assert_eq!(err2.0, HelperRejectCode::InternalError);
     }
 
     #[cfg(target_os = "linux")]
