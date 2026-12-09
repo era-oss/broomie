@@ -24,10 +24,10 @@ struct PcapExportOutput {
 /// Dispatches `broomie network <timeline|anomalies|pcap-export|pcap-inspect|ecmp>`.
 pub async fn run_network(
     args: NetworkArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    let json = args.json;
     match args.command {
         NetworkSubcommand::Timeline {
             since,

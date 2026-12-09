@@ -16,24 +16,22 @@ use crate::output::{format_bytes, pad_display, write_json};
 /// Dispatches `broomie vault <protect|list|restore|prune>`.
 pub async fn run_vault(
     args: VaultArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     match args.command {
-        VaultSubcommand::Protect {
-            path,
-            watched_root,
-            json,
-        } => run_vault_protect(path, watched_root, json, backend, out).await,
-        VaultSubcommand::List { limit, json } => run_vault_list(limit, json, backend, out).await,
+        VaultSubcommand::Protect { path, watched_root } => {
+            run_vault_protect(path, watched_root, json, backend, out).await
+        }
+        VaultSubcommand::List { limit } => run_vault_list(limit, json, backend, out).await,
         VaultSubcommand::Restore {
             entry_id,
             dest,
             conflict,
             dry_run,
             yes,
-            json,
         } => {
             run_vault_restore(
                 entry_id,
@@ -48,9 +46,7 @@ pub async fn run_vault(
             )
             .await
         }
-        VaultSubcommand::Prune { yes, json } => {
-            run_vault_prune(yes, json, backend, confirm, out).await
-        }
+        VaultSubcommand::Prune { yes } => run_vault_prune(yes, json, backend, confirm, out).await,
     }
 }
 

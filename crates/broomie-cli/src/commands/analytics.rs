@@ -12,6 +12,7 @@ use crate::output::{format_bytes, pad_display, write_json};
 /// Runs `broomie analytics [--days N] [--json]`.
 pub async fn run_analytics(
     args: AnalyticsArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
@@ -28,7 +29,7 @@ pub async fn run_analytics(
         })
         .ok_or_else(|| miette!("backend did not emit SpaceReclaimedAnalyticsReady event"))?;
 
-    if args.json {
+    if json {
         return write_json(out, &analytics);
     }
 

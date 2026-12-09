@@ -17,11 +17,12 @@ const GANTT_BAR_WIDTH: usize = 32;
 /// Runs `broomie telemetry <bandwidth|sensors|boot>`.
 pub async fn run_telemetry(
     args: TelemetryArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     match args.command {
-        TelemetrySubcommand::Bandwidth { packet_probe, json } => {
+        TelemetrySubcommand::Bandwidth { packet_probe } => {
             let events = run_command(
                 backend,
                 CoreCommand::SampleProcessBandwidth {
@@ -42,7 +43,7 @@ pub async fn run_telemetry(
             }
             write_bandwidth_human(out, &snap)
         }
-        TelemetrySubcommand::Sensors { json } => {
+        TelemetrySubcommand::Sensors => {
             let events = run_command(backend, CoreCommand::SampleDeepSensors).await?;
             let snap = events
                 .into_iter()
@@ -57,7 +58,7 @@ pub async fn run_telemetry(
             }
             write_deep_sensors_human(out, &snap)
         }
-        TelemetrySubcommand::Boot { json } => {
+        TelemetrySubcommand::Boot => {
             let events = run_command(backend, CoreCommand::ProfileBootTime).await?;
             let report = events
                 .into_iter()

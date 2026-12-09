@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use broomie_core::analyzer::{
@@ -8,24 +8,29 @@ use broomie_core::analyzer::{
     DiskTreeScanExtras, DuplicateReport, ExtensionBreakdownEntry, FileAgeBucket,
     FileVisualCategory, FlatFileEntry, HiddenSpaceInsight, HygieneScanReport, LargeFileEntry,
     LargeOldFilter, MediaDuplicateReport, MediaItem, MediaKind, MimeHistogramEntry,
-    PackageOwnershipReport, RemoteSshScanReport, RemoteSshTarget, VolumeSpaceBreakdown,
-    ZeroLossDedupeReport, build_age_matrix_and_mime_histogram, build_flat_file_index,
-    classify_file_age_bucket, classify_file_visual_category, compute_group_media_diff_badges,
-    format_btrfs_binary_bytes, import_ncdu_binary, probe_btrfs_qgroups,
+    PackageOwnershipReport, RemoteSshScanReport, RemoteSshTarget, SmartSelectStrategy,
+    VolumeSpaceBreakdown, ZeroLossDedupeReport, build_age_matrix_and_mime_histogram,
+    build_flat_file_index, classify_file_age_bucket, classify_file_visual_category,
+    compute_group_media_diff_badges, format_btrfs_binary_bytes, import_ncdu_binary,
+    probe_btrfs_qgroups, select_media_similars,
 };
+use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
 use broomie_core::storage::DiskSnapshotSummary;
 use broomie_core::{
-    CoreBackend, CoreCommand, CoreEvent, SafetyError, SafetyGuard, ScriptAction, ScriptFormat,
-    emit_script, escape_posix_arg, escape_powershell_arg,
+    CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode, SafetyError, SafetyGuard,
+    ScriptAction, ScriptFormat, emit_script, escape_posix_arg, escape_powershell_arg,
 };
 use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
 
-use crate::cli::{AnalyzeArgs, DupesArgs};
+use crate::cli::{AnalyzeArgs, DedupeActionArg, DupesArgs};
 use crate::commands::daemon::submit_detached_job;
-use crate::commands::scan_clean::{script_format_for_path, write_file_atomic};
+use crate::commands::scan_clean::{
+    ensure_clean_did_not_fail_all, evaluate_dry_run_with_safety, extract_clean_summary,
+    script_format_for_path, write_clean_human, write_file_atomic,
+};
 use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
-use crate::output::{format_bytes, pad_display, write_json};
+use crate::output::{CliExitError, format_bytes, pad_display, write_json};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ColoredDiskEntry {
@@ -113,7 +118,38 @@ pub struct DupesOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dedupe_execution: Option<ZeroLossDedupeBatchOutput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_clean: Option<CleanSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emitted_script: Option<PathBuf>,
+}
+
+fn resolve_analyze_depth(depth: Option<usize>) -> Option<usize> {
+    match depth {
+        None => Some(3),
+        Some(0) => None,
+        Some(n) => Some(n),
+    }
+}
+
+fn parse_media_strategy_name(raw: Option<&str>) -> SmartSelectStrategy {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("lowest_resolution" | "lowest-resolution" | "lowestresolution") => {
+            SmartSelectStrategy::LowestResolution
+        }
+        Some("smallest_size" | "smallest-size" | "smallestsize") => {
+            SmartSelectStrategy::SmallestSize
+        }
+        Some("oldest_modified" | "oldest-modified" | "oldestmodified") => {
+            SmartSelectStrategy::OldestModified
+        }
+        Some("newest_modified" | "newest-modified" | "newestmodified") => {
+            SmartSelectStrategy::NewestModified
+        }
+        Some("path_priority" | "path-priority" | "pathpriority") => {
+            SmartSelectStrategy::PathPriority
+        }
+        _ => SmartSelectStrategy::LowestResolution,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,6 +179,7 @@ fn extract_ssh_target_uri(path: &Option<PathBuf>) -> Option<&str> {
 
 pub async fn run_analyze_detached(
     args: AnalyzeArgs,
+    json: bool,
     standalone: bool,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
@@ -173,19 +210,20 @@ pub async fn run_analyze_detached(
         let cmd = CoreCommand::ScanRemoteDiskSsh {
             target_uri: target_uri.to_string(),
         };
-        return submit_detached_job(standalone, label, cmd, args.json, out).await;
+        return submit_detached_job(standalone, label, cmd, json, out).await;
     }
     let root = resolve_target_path(args.path)?;
     let label = format!("analyze {}", root.display());
     let cmd = CoreCommand::ScanDisk {
         root,
-        max_depth: Some(3),
+        max_depth: resolve_analyze_depth(args.depth),
     };
-    submit_detached_job(standalone, label, cmd, args.json, out).await
+    submit_detached_job(standalone, label, cmd, json, out).await
 }
 
 pub async fn run_analyze(
     args: AnalyzeArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     standalone: bool,
     out: &mut dyn Write,
@@ -206,7 +244,7 @@ pub async fn run_analyze(
     }
 
     if args.detach {
-        return run_analyze_detached(args, standalone, out).await;
+        return run_analyze_detached(args, json, standalone, out).await;
     }
 
     if let Some(target_uri) = extract_ssh_target_uri(&args.path).map(ToString::to_string) {
@@ -237,7 +275,7 @@ pub async fn run_analyze(
             age_matrix: views.age_matrix,
             mime_histogram: views.mime_histogram,
         };
-        if args.json {
+        if json {
             return write_json(out, &ssh_output);
         }
         return write_remote_ssh_human(out, &ssh_output, args.top, basis);
@@ -260,7 +298,7 @@ pub async fn run_analyze(
                 _ => None,
             })
             .ok_or_else(|| miette!("backend did not emit PackageOwnershipReady event"))?;
-        if args.json {
+        if json {
             return write_json(out, &report);
         }
         return write_package_ownership_human(out, &report);
@@ -269,12 +307,13 @@ pub async fn run_analyze(
     if let Some(label_opt) = args.save_snapshot {
         let root = resolve_target_path(args.path)?;
         let label = label_opt.and_then(|s| (!s.trim().is_empty()).then_some(s));
+        let snapshot_depth = args.depth.and_then(|d| (d > 0).then_some(d));
         let events = run_command(
             backend,
             CoreCommand::SaveDiskSnapshot {
                 root,
                 label,
-                max_depth: None,
+                max_depth: snapshot_depth,
             },
         )
         .await?;
@@ -285,7 +324,7 @@ pub async fn run_analyze(
                 _ => None,
             })
             .ok_or_else(|| miette!("backend did not emit DiskSnapshotSaved event"))?;
-        if args.json {
+        if json {
             return write_json(out, &summary);
         }
         return write_snapshot_saved_human(out, &summary);
@@ -308,7 +347,7 @@ pub async fn run_analyze(
                 _ => None,
             })
             .ok_or_else(|| miette!("backend did not emit DiskSnapshotsReady event"))?;
-        if args.json {
+        if json {
             return write_json(out, &snapshots);
         }
         return write_snapshots_list_human(out, &snapshots);
@@ -333,7 +372,7 @@ pub async fn run_analyze(
                 _ => None,
             })
             .ok_or_else(|| miette!("backend did not emit DiskSnapshotDiffReady event"))?;
-        if args.json {
+        if json {
             return write_json(out, &diff);
         }
         return write_snapshot_diff_human(out, &diff);
@@ -349,14 +388,20 @@ pub async fn run_analyze(
             })
             .ok_or_else(|| miette!("backend did not emit DiskSnapshotDeleted event"))?;
         let payload = DiskSnapshotDeletedOutput { id, deleted };
-        if args.json {
+        if !payload.deleted {
+            if !json {
+                writeln!(out, "Disk snapshot '{}' was not found.", payload.id).into_diagnostic()?;
+            }
+            return Err(CliExitError::not_found(
+                "snapshot_not_found",
+                format!("disk snapshot '{}' was not found", payload.id),
+            )
+            .into());
+        }
+        if json {
             return write_json(out, &payload);
         }
-        if payload.deleted {
-            writeln!(out, "Deleted disk snapshot '{}'.", payload.id).into_diagnostic()?;
-        } else {
-            writeln!(out, "Disk snapshot '{}' was not found.", payload.id).into_diagnostic()?;
-        }
+        writeln!(out, "Deleted disk snapshot '{}'.", payload.id).into_diagnostic()?;
         return Ok(());
     }
 
@@ -390,7 +435,7 @@ pub async fn run_analyze(
             out_path,
             bytes_written,
         };
-        if args.json {
+        if json {
             return write_json(out, &payload);
         }
         writeln!(
@@ -425,7 +470,7 @@ pub async fn run_analyze(
             out_path,
             bytes_written,
         };
-        if args.json {
+        if json {
             return write_json(out, &payload);
         }
         writeln!(
@@ -459,7 +504,7 @@ pub async fn run_analyze(
                 backend,
                 CoreCommand::ScanDisk {
                     root: root.clone(),
-                    max_depth: Some(3),
+                    max_depth: resolve_analyze_depth(args.depth),
                 },
             )
             .await?;
@@ -587,7 +632,7 @@ pub async fn run_analyze(
         btrfs_qgroups,
     };
 
-    if args.json {
+    if json {
         return write_json(out, &output);
     }
 
@@ -844,6 +889,7 @@ fn build_colored_entries(
 
 pub async fn run_dupes_detached(
     args: DupesArgs,
+    json: bool,
     standalone: bool,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
@@ -891,18 +937,19 @@ pub async fn run_dupes_detached(
             },
         )
     };
-    submit_detached_job(standalone, label, cmd, args.json, out).await
+    submit_detached_job(standalone, label, cmd, json, out).await
 }
 
 pub async fn run_dupes(
     args: DupesArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     standalone: bool,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     if args.detach {
-        return run_dupes_detached(args, standalone, out).await;
+        return run_dupes_detached(args, json, standalone, out).await;
     }
 
     let effective_action: Option<DedupeAction> = args
@@ -914,11 +961,29 @@ pub async fn run_dupes(
     let run_media = args.media;
     let run_broken = args.broken_files || args.bad_extensions;
     let run_exact = (!run_media && !run_broken) || args.empty || args.broken_symlinks;
+    let media_clean_requested =
+        run_media && (args.clean || matches!(args.action, Some(DedupeActionArg::Trash)));
 
-    if (effective_action.is_some() || args.emit_script.is_some()) && !run_exact {
-        return Err(miette!(
-            "--clean/--action/--emit-script only applies to exact duplicate groups (omit --media/--broken-files/--bad-extensions)"
-        ));
+    if args.emit_script.is_some() && !run_exact {
+        return Err(CliExitError::usage(
+            "invalid_dupes_flags",
+            "--emit-script only applies to exact duplicate groups (omit --media/--broken-files/--bad-extensions)",
+        )
+        .into());
+    }
+
+    if let Some(action) = effective_action
+        && !run_exact
+    {
+        if run_media && action == DedupeAction::Trash {
+            // Allowed via explicit opt-in `--media --clean` (zero auto-selection when omitted).
+        } else {
+            return Err(CliExitError::usage(
+                "invalid_dupes_flags",
+                "--clean/--action only applies to exact duplicate groups or `--media --clean` (Trash mode)",
+            )
+            .into());
+        }
     }
 
     let (min_size_bytes, duplicates, hygiene) = if run_exact {
@@ -1012,7 +1077,9 @@ pub async fn run_dupes(
             emit_dupes_dedupe_script(format, action_for_script, duplicates.as_ref(), &guard)?;
         write_file_atomic(&script_path, script_text.as_bytes())?;
         (None, Some(script_path))
-    } else if let (Some(action), Some(dup_report)) = (effective_action, &duplicates) {
+    } else if let (Some(action), Some(dup_report)) =
+        (effective_action.filter(|_| run_exact), &duplicates)
+    {
         let eligible_groups: Vec<(&PathBuf, Vec<PathBuf>)> = dup_report
             .groups
             .iter()
@@ -1052,7 +1119,7 @@ pub async fn run_dupes(
                 DedupeAction::ExtentDedupe => "zero-loss extent dedupe",
             };
             if !confirm.confirm_action(&prompt, action_label)? {
-                return Err(miette!("duplicate cleanup aborted by user"));
+                return Err(CliExitError::cancelled("duplicate cleanup aborted by user").into());
             }
         }
 
@@ -1108,6 +1175,93 @@ pub async fn run_dupes(
         (None, None)
     };
 
+    let media_clean = if media_clean_requested && let Some(ref media_report) = media_duplicates {
+        let cfg = backend.config();
+        let strategy = args
+            .strategy
+            .map(SmartSelectStrategy::from)
+            .unwrap_or_else(|| {
+                parse_media_strategy_name(
+                    cfg.media_selection_learning.preferred_strategy.as_deref(),
+                )
+            });
+        let custom_priority = (!cfg.media_selection_learning.path_priority.is_empty())
+            .then_some(cfg.media_selection_learning.path_priority.as_slice());
+        let selected_paths = select_media_similars(&media_report.groups, strategy, custom_priority);
+
+        let mut size_by_path = std::collections::HashMap::with_capacity(selected_paths.len());
+        for group in &media_report.groups {
+            for item in &group.items {
+                size_by_path.insert(
+                    item.path.clone(),
+                    (item.size_bytes, group.group_key.as_str()),
+                );
+            }
+        }
+
+        let media_items: Vec<CleanItem> = selected_paths
+            .into_iter()
+            .map(|path| {
+                let (size_bytes, group_key) =
+                    size_by_path.get(&path).copied().unwrap_or((0, "media"));
+                CleanItem {
+                    id: format!("dupes.media:{}:{}", group_key, path.display()),
+                    cleaner_id: "analyzer.media_dedupe".to_string(),
+                    label: format!("Media similar ({strategy:?}): {}", path.display()),
+                    allowed_root: path.parent().map(Path::to_path_buf),
+                    path,
+                    size_bytes,
+                    file_count: 1,
+                    category: CleanerCategory::Disk,
+                    risk: RiskLevel::Moderate,
+                    method: CleanMethod::FileDelete,
+                    selected_by_default: true,
+                    requires_elevation: None,
+                    active_pids: Vec::new(),
+                    activity: None,
+                    guard_process_names: Vec::new(),
+                    guard_app_label: None,
+                    notes: Some(format!("Selected via {strategy:?}")),
+                }
+            })
+            .collect();
+
+        if !args.dry_run && !args.yes && !media_items.is_empty() {
+            let total_bytes: u64 = media_items
+                .iter()
+                .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+            let prompt = format!(
+                "Move {} selected similar media file(s) ({}) to Trash (strategy: {:?})?",
+                media_items.len(),
+                format_bytes(total_bytes),
+                strategy
+            );
+            if !confirm.confirm_destructive(&prompt, DeletionMode::Trash)? {
+                return Err(
+                    CliExitError::cancelled("media duplicate cleanup aborted by user").into(),
+                );
+            }
+        }
+
+        let summary = if args.dry_run {
+            evaluate_dry_run_with_safety(backend, media_items, false)?.summary
+        } else {
+            let clean_events = run_command(
+                backend,
+                CoreCommand::CleanItems {
+                    items: media_items,
+                    mode: DeletionMode::Trash,
+                    allow_active: false,
+                },
+            )
+            .await?;
+            extract_clean_summary(clean_events)?
+        };
+        Some(summary)
+    } else {
+        None
+    };
+
     let output = DupesOutput {
         root,
         min_size_bytes,
@@ -1116,10 +1270,11 @@ pub async fn run_dupes(
         media_duplicates,
         broken_files,
         dedupe_execution,
+        media_clean,
         emitted_script,
     };
 
-    if args.json {
+    if json {
         write_json(out, &output)?;
     } else {
         write_dupes_human(
@@ -1144,6 +1299,10 @@ pub async fn run_dupes(
             batch.skipped_unsupported_count,
             batch.failed_count
         ));
+    }
+
+    if let Some(ref summary) = output.media_clean {
+        ensure_clean_did_not_fail_all(summary)?;
     }
 
     Ok(())
@@ -1618,6 +1777,15 @@ fn write_dupes_human(
         }
         wrote_section = true;
         write_dedupe_batch_human(out, batch)?;
+    }
+
+    if let Some(summary) = &output.media_clean {
+        if wrote_section {
+            writeln!(out).into_diagnostic()?;
+        }
+        wrote_section = true;
+        writeln!(out, "== Media Duplicate Cleanup ==").into_diagnostic()?;
+        write_clean_human(out, summary)?;
     }
 
     if let Some(script_path) = &output.emitted_script {

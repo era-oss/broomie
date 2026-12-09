@@ -14,6 +14,18 @@ Invoking \fBbroomie\fR with no subcommand launches the interactive terminal user
 \fB\-\-standalone\fR
 Bypass the background daemon and run directly in\-process
 .TP
+\fB\-\-json\fR
+Output machine\-readable JSON
+.TP
+\fB\-q\fR, \fB\-\-quiet\fR
+Suppress non\-essential stderr notices and informational banners
+.TP
+\fB\-v\fR, \fB\-\-verbose\fR
+Increase diagnostic verbosity on stderr (\-v, \-vv, \-vvv)
+.TP
+\fB\-\-no\-color\fR
+Disable ANSI color output (also honors non\-empty NO_COLOR env var)
+.TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help
 .TP
@@ -36,9 +48,6 @@ Simulate Smart Care apply without deleting any files
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt when \-\-apply is used
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie analytics\fR
@@ -47,9 +56,6 @@ View trailing space\-reclaimed analytics across cleaning sessions
 .TP
 \fB\-\-days\fR \fIDAYS\fR
 Trailing lookback window in days
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie hygiene\fR
@@ -58,11 +64,6 @@ List, run, or schedule opt\-in auto\-hygiene profiles
 .TP
 \fBbroomie hygiene list\fR
 List configured auto\-hygiene profiles
-.RS
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
-.RE
 .TP
 \fBbroomie hygiene run\fR
 Run an auto\-hygiene profile (safe, non\-elevated, non\-active items only)
@@ -77,8 +78,8 @@ Hygiene profile name to run (defaults to "daily\-safe")
 \fB\-\-dry\-run\fR
 Simulate hygiene cleanup without deleting any files
 .TP
-\fB\-\-json\fR
-Output machine\-readable JSON
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
 .RE
 .TP
 \fBbroomie hygiene install\-timer\fR
@@ -94,8 +95,11 @@ Timer interval in hours (defaults to the profile's configured interval_hours)
 \fB\-\-stale\-days\fR \fISTALE_DAYS\fR
 Optional staleness threshold (days) for dev\-cache\-sweep project caches
 .TP
-\fB\-\-json\fR
-Output machine\-readable JSON
+\fB\-\-dry\-run\fR
+Preview timer installation without writing OS units or saving config
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
 .RE
 .TP
 \fBbroomie hygiene uninstall\-timer\fR
@@ -105,8 +109,11 @@ Uninstall the OS background timer and disable the schedule for an auto\-hygiene 
 \fB\-\-profile\fR \fIPROFILE\fR
 Hygiene profile name (defaults to "daily\-safe")
 .TP
-\fB\-\-json\fR
-Output machine\-readable JSON
+\fB\-\-dry\-run\fR
+Preview timer removal without modifying OS units or config
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
 .RE
 .TP
 \fBbroomie hygiene status\fR
@@ -115,9 +122,6 @@ Inspect configured schedule, OS timer state, and included steps for a hygiene pr
 .TP
 \fB\-\-profile\fR \fIPROFILE\fR
 Hygiene profile name (defaults to "dev\-cache\-sweep")
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .RE
 .TP
@@ -131,9 +135,6 @@ Import and statically lint a CleanerML (.xml) rule definition file (preview only
 .TP
 \fIXML_FILE\fR
 Path to CleanerML XML file
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie rules install\fR
@@ -148,9 +149,6 @@ Validate rule pack without writing to the user rules directory
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie rules import\-winapp2\fR
@@ -168,19 +166,11 @@ Transpile and lint rules without installing to Broomie's data directory
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt when installing
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .RE
 .TP
 \fBbroomie doctor\fR
 Inspect detected OS, distro, arch, privilege, package managers, toolchains, and paths
-.RS
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
-.RE
 .TP
 \fBbroomie scan\fR
 Scan for reclaimable caches and junk files without deleting anything
@@ -191,9 +181,6 @@ Scan profile scope
 .TP
 \fB\-\-detach\fR
 Submit the scan to the background daemon as a detached job and return immediately
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie clean\fR
@@ -224,8 +211,11 @@ Include admin\-required items and authenticate for elevated cleaning
 \fB\-\-password\-stdin\fR
 Read the admin password from stdin (requires \-y/\-\-yes unless \-\-dry\-run)
 .TP
-\fB\-\-json\fR
-Output machine\-readable JSON
+\fB\-\-paths\-from\fR \fIFILE|\-\fR
+Read target file/directory paths from FILE (or `\-` for stdin) and route each through SafetyGuard
+.TP
+\fB\-0\fR, \fB\-\-null\fR
+Expect NUL\-delimited (`\\0`) entries when reading \-\-paths\-from
 .TP
 \fB\-\-external\fR \fIEXTERNAL\fR
 Scan and clean OS metadata debris on an explicit external volume or directory
@@ -264,19 +254,11 @@ Simulate cleaning without deleting any files
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip confirmation prompt when \-\-clean is used interactively
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .RS
 .TP
 \fBbroomie dev models\fR
 Inspect local AI/LLM models, orphan blobs, and cross\-runtime duplicates
-.RS
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
-.RE
 .TP
 \fBbroomie dev agent\-storage\fR
 Inspect or safely clean AI coding agent storage bloat (Cursor, Claude, Cline, Roo, Codex, Aider)
@@ -290,29 +272,30 @@ Simulate cleaning without modifying files or databases
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt when \-\-clean is used
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie dev git\fR
-Inspect Git repositories for .git/objects bloat and orphaned worktrees
+Inspect Git repositories for .git/objects bloat and orphaned worktrees, optionally running safe GC optimization
 .RS
 .TP
 \fB\-\-root\fR \fIDIR\fR
 Root directory(ies) to scan for Git repositories (defaults to $HOME)
 .TP
-\fB\-\-json\fR
-Output machine\-readable JSON
+\fB\-\-optimize\fR
+Optimize bloated/scanned Git repositories with allowlisted `git gc` / `repack` / `lfs prune`
+.TP
+\fB\-\-preset\fR \fIPRESET\fR
+Git optimization preset when \-\-optimize is set
+.TP
+\fB\-\-dry\-run\fR
+Simulate Git optimization without running `git gc`/`repack`
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt when \-\-optimize is used
 .RE
 .TP
 \fBbroomie dev infra\fR
 Inspect developer infrastructure (Xcode, Android/Gradle, toolchains, containers, VM disks)
-.RS
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
-.RE
 .TP
 \fBbroomie dev worktree\-dedupe\fR
 CoW\-reflink deduplicate identical dependency files (node_modules, .venv, target) across sibling Git worktrees
@@ -326,9 +309,6 @@ Simulate deduplication without modifying files
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie dev worktree\-create\fR
@@ -352,9 +332,6 @@ Check out an existing branch instead of creating a new branch (`\-b`)
 .TP
 \fB\-\-no\-cow\fR
 Skip CoW\-seeding dependency directories (node_modules, .venv, target)
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie dev worktree\-prune\fR
@@ -369,14 +346,16 @@ Simulate pruning without removing worktrees
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .RE
 .TP
 \fBbroomie audit\fR
 Run security and privacy audits (persistence, secret hygiene, app permissions)
+.RS
+.TP
+\fB\-\-fail\-on\-findings\fR
+Exit with code 3 when security/privacy audit findings are present
+.RE
 .RS
 .TP
 \fBbroomie audit persistence\fR
@@ -388,9 +367,6 @@ Include VerifiedOs system binaries in the output (hidden by default)
 .TP
 \fB\-\-vt\-lookup\fR \fISHA256\fR
 Opt\-in VirusTotal v3 SHA\-256 reputation lookup (requires virustotal_api_key in config)
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie audit secrets\fR
@@ -414,9 +390,6 @@ Simulate SSH permission fix without modifying file mode
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt when \-\-fix\-ssh is used
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie audit mcp\fR
@@ -431,18 +404,10 @@ Approve and pin the current manifest/entrypoint BLAKE3 baseline for SERVER_ID
 .TP
 \fB\-\-project\-root\fR \fIDIR\fR
 Optional project root directory(ies) to scan for .mcp.json and skill files
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie audit permissions\fR
 Audit cross\-platform application privacy permissions (Flatpak, TCC, ConsentStore)
-.RS
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
-.RE
 .RE
 .TP
 \fBbroomie scrub\fR
@@ -452,6 +417,12 @@ Inspect or losslessly scrub embedded metadata (EXIF/XMP/PDF) from files
 \fIPATHS\fR
 File path(s) to inspect or scrub embedded metadata from (JPEG, PNG, WebP, PDF)
 .TP
+\fB\-\-paths\-from\fR \fIFILE|\-\fR
+Read target file paths from FILE (or `\-` for stdin)
+.TP
+\fB\-0\fR, \fB\-\-null\fR
+Expect NUL\-delimited (`\\0`) entries when reading \-\-paths\-from
+.TP
 \fB\-\-inspect\fR
 Inspect embedded metadata only without modifying files
 .TP
@@ -460,9 +431,6 @@ Simulate metadata scrubbing without modifying files
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt when scrubbing files
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie sanitize\fR
@@ -475,9 +443,6 @@ Probe backing volume/device for SSD wear\-leveling, CoW filesystem, and NIST SP 
 .TP
 \fIPATH\fR
 Target file or directory path on the volume to probe
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .RE
 .TP
@@ -493,9 +458,6 @@ Intended deletion mode recorded in the signed cleanup plan
 .TP
 \fB\-\-out\fR \fIFILE\fR
 Atomically write the verified CleanupPlan JSON to FILE
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .RS
 .TP
@@ -508,9 +470,6 @@ Proposal URI (`broomie://plan/<hash>`), BLAKE3 hash, or path to a proposal JSON 
 .TP
 \fB\-\-file\fR \fIFILE\fR
 Optional explicit proposal JSON file when verifying a `broomie://plan/<hash>` URI
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie plan apply\fR
@@ -525,9 +484,6 @@ Simulate applying the proposal without deleting any files
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .RE
 .TP
@@ -543,9 +499,6 @@ Simulate cleaning without deleting any files
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip confirmation prompt when \-\-clean is used interactively
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie touchid\fR
@@ -563,9 +516,6 @@ Read the admin password from stdin (requires \-y/\-\-yes unless \-\-dry\-run)
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .RS
 .TP
@@ -597,9 +547,6 @@ Read the admin password from stdin (requires \-y/\-\-yes when \-\-apply is used 
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt when \-\-apply is used
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie permissions\fR
@@ -612,9 +559,6 @@ Inspect current macOS code\-signing identity and TCC update\-persistence status
 .TP
 \fB\-\-path\fR \fIPATH\fR
 Optional path to a .app bundle or executable (defaults to active Broomie.app or executable)
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie permissions stabilize\-signing\fR
@@ -632,9 +576,6 @@ Reset stale macOS TCC grants (`tccutil reset All <bundle\-id>`) after signing fo
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .RE
 .TP
@@ -711,11 +652,11 @@ Inspect Linux package\-manager disk ownership (packaged vs unpackaged buckets)
 \fB\-\-max\-files\fR \fIN\fR
 Maximum number of files to inspect when \-\-packages is set
 .TP
+\fB\-\-depth\fR \fIN\fR
+Directory traversal depth limit for live tree scans/snapshots (default: 3; pass 0 for unlimited)
+.TP
 \fB\-\-detach\fR
 Submit the disk scan to the background daemon as a detached job and return immediately
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie dupes\fR
@@ -743,6 +684,9 @@ Maximum perceptual dHash Hamming distance when \-\-media is set (default: 6)
 \fB\-\-include\-video\fR
 Also scan video files using external ffmpeg CLI in PATH when \-\-media is set
 .TP
+\fB\-\-strategy\fR \fISTRATEGY\fR
+Explicit keeper\-preservation strategy when cleaning perceptual media duplicates (\-\-media \-\-clean)
+.TP
 \fB\-\-broken\-files\fR
 Scan for structurally broken PNG, JPEG, ZIP, and PDF files
 .TP
@@ -750,7 +694,7 @@ Scan for structurally broken PNG, JPEG, ZIP, and PDF files
 Scan for files whose extension disagrees with their magic\-byte signature
 .TP
 \fB\-\-clean\fR
-Clean discovered duplicate groups (defaults to \-\-action trash unless \-\-action is set)
+Clean discovered duplicate groups (explicit opt\-in; preserves at least one keeper per group)
 .TP
 \fB\-\-action\fR \fIACTION\fR
 Deduplication strategy for exact duplicate groups (trash, reflink, hardlink, or extent\-dedupe; implies \-\-clean)
@@ -766,9 +710,6 @@ Submit the scan to the background daemon as a detached job and return immediatel
 .TP
 \fB\-\-emit\-script\fR \fIPATH\fR
 Emit an auditable .sh or .ps1 deduplication script to PATH without executing any deletion
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie monitor\fR
@@ -777,18 +718,10 @@ Launch the TUI directly on the live Resource Monitor tab, or inspect file locks 
 .TP
 \fB\-\-locks\fR \fIPATH\fR
 Inspect processes holding open handles or locks on the specified path(s) instead of launching the TUI
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON (applies when \-\-locks is used)
 .RE
 .TP
 \fBbroomie network\fR
 Network Time Machine timeline, anomaly alerts, and bounded PCAP capture/inspection
-.RS
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
-.RE
 .RS
 .TP
 \fBbroomie network timeline\fR
@@ -855,11 +788,6 @@ Per\-probe timeout in milliseconds (50..=30000)
 Local PUP/adware hotspot scanner and encrypted ChaCha20\-Poly1305 quarantine vault
 .RS
 .TP
-\fB\-\-json\fR
-Output machine\-readable JSON
-.RE
-.RS
-.TP
 \fBbroomie quarantine list\fR
 List entries stored in the encrypted ChaCha20\-Poly1305 quarantine vault
 .RS
@@ -877,6 +805,29 @@ Run the local offline PUP/adware hotspot scanner (~/Downloads, extensions, persi
 .TP
 \fIPATH\fR
 Optional custom root path(s) to include in hotspot scanning
+.RE
+.TP
+\fBbroomie quarantine add\fR
+Encrypt and quarantine an explicit file into the ChaCha20\-Poly1305 vault
+.RS
+.TP
+\fIPATH\fR
+Target file path to quarantine
+.TP
+\fB\-\-reason\fR \fIREASON\fR
+Quarantine reason label recorded in vault metadata
+.TP
+\fB\-\-rule\fR \fIRULE\fR
+Rule identifier associated with this quarantine action
+.TP
+\fB\-\-severity\fR \fISEVERITY\fR
+Severity label (Low, Medium, High, Critical)
+.TP
+\fB\-\-dry\-run\fR
+Preview quarantine without moving or encrypting the file
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
 .RE
 .TP
 \fBbroomie quarantine restore\fR
@@ -920,9 +871,6 @@ Simulate app sleep/wake without sending OS pause/resume signals
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .RS
 .TP
@@ -957,11 +905,6 @@ Application group ID
 .TP
 \fBbroomie triggers\fR
 Declarative telemetry trigger rules (list, evaluate, add, remove)
-.RS
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
-.RE
 .RS
 .TP
 \fBbroomie triggers list\fR
@@ -1003,6 +946,12 @@ Minimum cooldown window in seconds between trigger firings
 .TP
 \fB\-\-disabled\fR
 Store rule disabled initially
+.TP
+\fB\-\-dry\-run\fR
+Preview saving the trigger rule without mutating storage
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
 .RE
 .TP
 \fBbroomie triggers remove\fR
@@ -1011,16 +960,17 @@ Remove a trigger rule by ID
 .TP
 \fIID\fR
 Trigger rule ID
+.TP
+\fB\-\-dry\-run\fR
+Preview removal without deleting the rule
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
 .RE
 .RE
 .TP
 \fBbroomie hygiene\-deep\fR
 Deep dev & media hygiene pack (filename sanitization, corrupted video/ELF scan, free\-space wipe)
-.RS
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
-.RE
 .RS
 .TP
 \fBbroomie hygiene\-deep sanitize\-names\fR
@@ -1085,9 +1035,6 @@ Show only anomalous agents (TrueZombie, OrphanedHelper, Runaway)
 .TP
 \fB\-\-duplicates\fR
 Highlight duplicate MCP server storm alerts prominently
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie agents reap\fR
@@ -1111,9 +1058,6 @@ Allow targeting a PID that is not in the detected coding\-agent snapshot
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie agents usage\fR
@@ -1125,18 +1069,10 @@ Output only the compact single\-line status summary
 .TP
 \fB\-\-harness\fR \fIID\fR
 Filter usage report to a single coding\-agent harness ID (e.g. claude, codex)
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie agents flight\fR
 Inspect or rewind high\-autonomy Agent Flight Recorder sessions
-.RS
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
-.RE
 .RS
 .TP
 \fBbroomie agents flight list\fR
@@ -1183,11 +1119,9 @@ Capture Junk Radar directory snapshots or manage the background timer
 .TP
 \fBbroomie radar snapshot\fR
 Capture a snapshot of hot directories into telemetry.db
-.RS
 .TP
-\fB\-\-json\fR
-Output machine\-readable JSON
-.RE
+\fBbroomie radar status\fR
+Inspect OS Junk Radar background timer status
 .TP
 \fBbroomie radar install\-timer\fR
 Install or uninstall the OS background Junk Radar snapshot timer
@@ -1199,8 +1133,11 @@ Snapshot interval in minutes
 \fB\-\-uninstall\fR
 Uninstall the background timer instead of installing it
 .TP
-\fB\-\-json\fR
-Output machine\-readable JSON
+\fB\-\-dry\-run\fR
+Preview timer installation/removal without modifying OS units
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
 .RE
 .RE
 .TP
@@ -1214,18 +1151,10 @@ Run the opt\-in Sentinel Trash\-Watcher in the foreground (read\-only: never aut
 .TP
 \fB\-\-no\-notify\fR
 Disable desktop notifications when uninstalled or trashed apps are detected
-.TP
-\fB\-\-json\fR
-Output detected events as newline\-delimited JSON
 .RE
 .TP
 \fBbroomie sentinel status\fR
 Show Sentinel background service status and active watch directories
-.RS
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
-.RE
 .TP
 \fBbroomie sentinel events\fR
 List recently recorded Sentinel uninstalled\-app remnant events
@@ -1233,25 +1162,36 @@ List recently recorded Sentinel uninstalled\-app remnant events
 .TP
 \fB\-\-limit\fR \fILIMIT\fR
 Maximum number of recent events to display
+.RE
 .TP
-\fB\-\-json\fR
-Output machine\-readable JSON
+\fBbroomie sentinel ack\fR
+Acknowledge and clear a recorded Sentinel uninstalled\-app remnant event by ID
+.RS
+.TP
+\fIID\fR
+Sentinel event ID to acknowledge
 .RE
 .TP
 \fBbroomie sentinel install\fR
 Install the opt\-in OS background service for Sentinel (`broomie sentinel run`)
 .RS
 .TP
-\fB\-\-json\fR
-Output machine\-readable JSON
+\fB\-\-dry\-run\fR
+Preview service installation without modifying OS units
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
 .RE
 .TP
 \fBbroomie sentinel uninstall\fR
 Uninstall the OS background service for Sentinel
 .RS
 .TP
-\fB\-\-json\fR
-Output machine\-readable JSON
+\fB\-\-dry\-run\fR
+Preview service removal without modifying OS units
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
 .RE
 .TP
 \fBbroomie sentinel clean\fR
@@ -1266,9 +1206,6 @@ Simulate cleanup without moving files to Trash
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .RE
 .TP
@@ -1278,11 +1215,6 @@ List, enable, or disable OS startup apps and user services
 .TP
 \fBbroomie startup list\fR
 List startup applications and user background services
-.RS
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
-.RE
 .TP
 \fBbroomie startup enable\fR
 Enable a startup entry by ID
@@ -1291,8 +1223,11 @@ Enable a startup entry by ID
 \fIID\fR
 Startup entry ID
 .TP
-\fB\-\-json\fR
-Output machine\-readable JSON
+\fB\-\-dry\-run\fR
+Preview enabling the startup entry without modifying OS config
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
 .RE
 .TP
 \fBbroomie startup disable\fR
@@ -1302,8 +1237,11 @@ Disable a startup entry by ID
 \fIID\fR
 Startup entry ID
 .TP
-\fB\-\-json\fR
-Output machine\-readable JSON
+\fB\-\-dry\-run\fR
+Preview disabling the startup entry without modifying OS config
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
 .RE
 .RE
 .TP
@@ -1313,11 +1251,6 @@ Configure or inspect Broomie launch on OS login (Start with System)
 .TP
 \fBbroomie autostart status\fR
 Inspect current OS login auto\-start configuration
-.RS
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
-.RE
 .TP
 \fBbroomie autostart enable\fR
 Enable Broomie to start automatically on OS login
@@ -1326,16 +1259,22 @@ Enable Broomie to start automatically on OS login
 \fB\-\-mode\fR \fIMODE\fR
 Launch target mode
 .TP
-\fB\-\-json\fR
-Output machine\-readable JSON
+\fB\-\-dry\-run\fR
+Preview autostart enable without modifying OS login entries
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
 .RE
 .TP
 \fBbroomie autostart disable\fR
 Disable Broomie OS login auto\-start
 .RS
 .TP
-\fB\-\-json\fR
-Output machine\-readable JSON
+\fB\-\-dry\-run\fR
+Preview autostart disable without modifying OS login entries
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
 .RE
 .RE
 .TP
@@ -1366,9 +1305,6 @@ Simulate uninstallation without deleting files or running package uninstallers
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .RS
 .TP
@@ -1388,9 +1324,6 @@ Optional root directory(ies) to trace (repeatable; defaults to OS app/config roo
 .TP
 \fB\-\-out\fR \fIBASELINE_JSON\fR
 Write the captured InstallSnapshot JSON to a file for later `diff \-\-baseline`
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie uninstall trace diff\fR
@@ -1402,9 +1335,6 @@ Application name to associate with the install trace
 .TP
 \fB\-\-baseline\fR \fIFILE\fR
 Path to baseline InstallSnapshot JSON file created by `uninstall trace start \-\-out`
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie uninstall trace list\fR
@@ -1413,9 +1343,6 @@ List saved install traces
 .TP
 \fB\-\-limit\fR \fILIMIT\fR
 Maximum number of install traces to display
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie uninstall trace delete\fR
@@ -1424,9 +1351,6 @@ Delete a saved install trace by ID
 .TP
 \fIID\fR
 Install trace ID
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .RE
 .RE
@@ -1434,9 +1358,6 @@ Output machine\-readable JSON
 \fBbroomie status\fR
 Show live system health, resource telemetry, hardware status, and top networked processes
 .RS
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON (or NDJSON stream when combined with \-\-watch)
 .TP
 \fB\-\-watch\fR
 Continuously sample and stream telemetry at a fixed interval
@@ -1473,35 +1394,17 @@ Sample live per\-process and per\-host network bandwidth
 .TP
 \fB\-\-packet\-probe\fR
 Opt\-in packet\-capable probe (Linux CAP_NET_RAW; falls back safely when unavailable)
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie telemetry sensors\fR
 Sample deep platform sensors (Apple Silicon power/thermals, Linux PSI, GPU/VRAM)
-.RS
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
-.RE
 .TP
 \fBbroomie telemetry boot\fR
 Profile OS boot phases and slowest startup services
-.RS
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
-.RE
 .RE
 .TP
 \fBbroomie smart\fR
 Sample predictive S.M.A.R.T. drive health, Backblaze counters, and longitudinal trends
-.RS
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
-.RE
 .RS
 .TP
 \fBbroomie smart story\fR
@@ -1567,11 +1470,6 @@ Inspect cloud sync storage or dehydrate aged local cloud copies without deleting
 .TP
 \fBbroomie cloud summary\fR
 Show read\-only local hydrated storage and placeholder summary across cloud providers
-.RS
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
-.RE
 .TP
 \fBbroomie cloud dehydrate\fR
 Evict local SSD blocks of aged hydrated cloud files without deleting authoritative cloud copies
@@ -1582,9 +1480,6 @@ Simulate cloud dehydration without evicting local file blocks
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .RE
 .TP
@@ -1594,11 +1489,6 @@ Inspect per\-domain browser storage, cookies, and login allowlist suggestions
 .TP
 \fBbroomie privacy domains\fR
 Inspect per\-domain cookies, history, and local/IndexedDB/ServiceWorker storage across browsers
-.RS
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
-.RE
 .TP
 \fBbroomie privacy traces\fR
 Scan and optionally clean OS activity traces (recently\-used.xbel, MRUs, jump lists)
@@ -1612,9 +1502,6 @@ Simulate cleaning without moving files to Trash
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt when \-\-clean is used
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .RE
 .TP
@@ -1624,11 +1511,6 @@ Inspect installed browser extensions and permission risk flags
 .TP
 \fBbroomie extensions list\fR
 List installed browser extensions with version, size, enabled state, and high\-risk permission flags
-.RS
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
-.RE
 .RE
 .TP
 \fBbroomie update\fR
@@ -1649,17 +1531,14 @@ Skip interactive confirmation prompt when \-\-apply is used
 .TP
 \fB\-\-repo\fR \fIREPO\fR
 GitHub repository slug (`owner/repo`) to check for releases
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie outdated\fR
 Check installed package managers for outdated packages
 .RS
 .TP
-\fB\-\-json\fR
-Output machine\-readable JSON
+\fB\-\-exit\-code\fR
+Exit with code 3 when outdated packages are detected
 .RE
 .TP
 \fBbroomie upgrade\fR
@@ -1698,9 +1577,6 @@ Optional non\-shell pre\-upgrade hook command to run on each remote host before 
 .TP
 \fB\-\-post\-hook\fR \fIHOOK\fR
 Optional non\-shell post\-upgrade hook command to run on each remote host after upgrading
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie bundle\fR
@@ -1713,9 +1589,6 @@ Export installed package managers and Sparkle apps into a declarative MachineBun
 .TP
 \fB\-\-out\fR \fIFILE\fR
 Optional output file path for the MachineBundle JSON
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie bundle diff\fR
@@ -1724,9 +1597,6 @@ Diff the current machine's installed packages against a baseline MachineBundle J
 .TP
 \fIBASELINE_FILE\fR
 Path to baseline MachineBundle JSON file
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie bundle verify\fR
@@ -1735,19 +1605,11 @@ Verify live machine packages and Sparkle apps against a baseline MachineBundle J
 .TP
 \fIBASELINE_JSON\fR
 Path to baseline MachineBundle JSON file
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .RE
 .TP
 \fBbroomie optimize\fR
 Scan for host\-specific system optimizations or apply a recommendation
-.RS
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON when scanning recommendations
-.RE
 .RS
 .TP
 \fBbroomie optimize apply\fR
@@ -1768,9 +1630,6 @@ Read the admin password from stdin (requires \-y/\-\-yes unless \-\-dry\-run)
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie optimize wsl\-compact\fR
@@ -1785,9 +1644,6 @@ Target specific WSL distro names (repeatable; compacts all detected distros when
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .RE
 .TP
@@ -1797,9 +1653,6 @@ Show recent cleaning and optimization audit history
 .TP
 \fB\-\-limit\fR \fILIMIT\fR
 Maximum number of audit log entries to display (clamped to 1..=500)
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie vault\fR
@@ -1815,9 +1668,6 @@ File path to snapshot into the vault
 .TP
 \fB\-\-watched\-root\fR \fIDIR\fR
 Optional watched root directory containing PATH
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie vault list\fR
@@ -1826,9 +1676,6 @@ List protected recovery vault entries
 .TP
 \fB\-\-limit\fR \fILIMIT\fR
 Maximum number of vault entries to display
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie vault restore\fR
@@ -1849,9 +1696,6 @@ Preview restore without writing files
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie vault prune\fR
@@ -1860,9 +1704,6 @@ Prune expired and over\-quota recovery vault snapshots
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .RE
 .TP
@@ -1882,9 +1723,6 @@ Preview restore operations without writing files
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie recover trash\fR
@@ -1911,9 +1749,6 @@ Preview restore operations without writing files
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt when restoring
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie recover snapshots\fR
@@ -1922,11 +1757,6 @@ List, browse, or restore from read\-only filesystem/OS snapshots
 .TP
 \fBbroomie recover snapshots list\fR
 List discovered read\-only snapshots (Snapper, Timeshift, ZFS, APFS, VSS)
-.RS
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
-.RE
 .TP
 \fBbroomie recover snapshots browse\fR
 Browse entries inside a read\-only snapshot
@@ -1937,9 +1767,6 @@ Snapshot identifier (e.g. snapper:42)
 .TP
 \fIREL_PATH\fR
 Relative path inside the snapshot (defaults to root)
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie recover snapshots restore\fR
@@ -1963,9 +1790,6 @@ Preview restore operations without writing files
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .RE
 .TP
@@ -1979,8 +1803,23 @@ Inspect a specific block device or .img file (partitions, encryption, sector\-0 
 \fB\-\-unlocked\-session\fR \fISESSION_ID\fR
 Optional in\-RAM unlocked/RAID session ID when inspecting an unlocked volume
 .TP
-\fB\-\-json\fR
-Output machine\-readable JSON
+\fB\-\-unlock\-passphrase\-stdin\fR
+Unlock an encrypted SOURCE inline in RAM using passphrase from stdin before running
+.TP
+\fB\-\-unlock\-recovery\-key\-stdin\fR
+Unlock an encrypted SOURCE inline in RAM using recovery key from stdin before running
+.TP
+\fB\-\-unlock\-key\-file\fR \fIFILE\fR
+Unlock an encrypted SOURCE inline in RAM using passphrase/key read from a local secret file
+.TP
+\fB\-\-unlock\-kind\fR \fIUNLOCK_KIND\fR
+Encrypted container kind hint for inline unlock (luks2, bitlocker, filevault)
+.TP
+\fB\-\-unlock\-offset\fR \fIBYTES\fR
+Optional partition byte offset for inline encrypted volume unlock
+.TP
+\fB\-\-unlock\-length\fR \fIBYTES\fR
+Optional partition byte length for inline encrypted volume unlock
 .RE
 .TP
 \fBbroomie recover scan\fR
@@ -2002,14 +1841,32 @@ Resume an existing recovery session ID
 \fB\-\-allow\-failing\-drive\fR
 Explicitly allow scanning a drive whose S.M.A.R.T. health is Failing (recommended: image drive first)
 .TP
+\fB\-\-nsrl\-bloom\fR
+Skip known\-good OS files matching an installed NSRL Bloom filter (`BNSRLB01`)
+.TP
 \fB\-\-unlocked\-session\fR \fISESSION_ID\fR
 Optional in\-RAM unlocked/RAID session ID
 .TP
 \fB\-\-detach\fR
 Submit the scan to the background daemon as a detached job and return immediately
 .TP
-\fB\-\-json\fR
-Output machine\-readable JSON
+\fB\-\-unlock\-passphrase\-stdin\fR
+Unlock an encrypted SOURCE inline in RAM using passphrase from stdin before running
+.TP
+\fB\-\-unlock\-recovery\-key\-stdin\fR
+Unlock an encrypted SOURCE inline in RAM using recovery key from stdin before running
+.TP
+\fB\-\-unlock\-key\-file\fR \fIFILE\fR
+Unlock an encrypted SOURCE inline in RAM using passphrase/key read from a local secret file
+.TP
+\fB\-\-unlock\-kind\fR \fIUNLOCK_KIND\fR
+Encrypted container kind hint for inline unlock (luks2, bitlocker, filevault)
+.TP
+\fB\-\-unlock\-offset\fR \fIBYTES\fR
+Optional partition byte offset for inline encrypted volume unlock
+.TP
+\fB\-\-unlock\-length\fR \fIBYTES\fR
+Optional partition byte length for inline encrypted volume unlock
 .RE
 .TP
 \fBbroomie recover export\fR
@@ -2039,9 +1896,6 @@ Preview export without writing files
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie recover image\fR
@@ -2098,9 +1952,6 @@ Skip interactive confirmation prompt
 .TP
 \fB\-\-detach\fR
 Submit the disk imaging job to the background daemon and return immediately
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie recover partitions\fR
@@ -2119,8 +1970,23 @@ Scan mode when \-\-scan\-partition is specified
 \fB\-\-unlocked\-session\fR \fISESSION_ID\fR
 Optional in\-RAM unlocked/RAID session ID
 .TP
-\fB\-\-json\fR
-Output machine\-readable JSON
+\fB\-\-unlock\-passphrase\-stdin\fR
+Unlock an encrypted SOURCE inline in RAM using passphrase from stdin before running
+.TP
+\fB\-\-unlock\-recovery\-key\-stdin\fR
+Unlock an encrypted SOURCE inline in RAM using recovery key from stdin before running
+.TP
+\fB\-\-unlock\-key\-file\fR \fIFILE\fR
+Unlock an encrypted SOURCE inline in RAM using passphrase/key read from a local secret file
+.TP
+\fB\-\-unlock\-kind\fR \fIUNLOCK_KIND\fR
+Encrypted container kind hint for inline unlock (luks2, bitlocker, filevault)
+.TP
+\fB\-\-unlock\-offset\fR \fIBYTES\fR
+Optional partition byte offset for inline encrypted volume unlock
+.TP
+\fB\-\-unlock\-length\fR \fIBYTES\fR
+Optional partition byte length for inline encrypted volume unlock
 .RE
 .TP
 \fBbroomie recover sessions\fR
@@ -2133,9 +1999,6 @@ List saved recovery sessions
 .TP
 \fB\-\-limit\fR \fILIMIT\fR
 Maximum number of sessions to display
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie recover sessions show\fR
@@ -2148,11 +2011,17 @@ Recovery session ID
 \fB\-\-category\fR \fICATEGORY\fR
 Filter candidates by media category
 .TP
+\fB\-\-recoverability\fR \fILEVEL\fR
+Filter candidates by recoverability badge (e.g. high, partial, overwritten, trim)
+.TP
+\fB\-\-search\fR \fIQUERY\fR
+Filter candidates by substring query matching name, path, or extension
+.TP
 \fB\-\-limit\fR \fILIMIT\fR
 Maximum number of candidates to display
 .TP
-\fB\-\-json\fR
-Output machine\-readable JSON
+\fB\-\-offset\fR \fIOFFSET\fR
+Zero\-based pagination offset into filtered session candidates
 .RE
 .TP
 \fBbroomie recover sessions delete\fR
@@ -2167,9 +2036,6 @@ Preview session deletion without modifying saved sessions
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .RE
 .TP
@@ -2194,9 +2060,6 @@ Simulate MP4 repair without writing output file
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie recover ddrescue\fR
@@ -2253,9 +2116,6 @@ Skip interactive confirmation prompt
 .TP
 \fB\-\-detach\fR
 Submit the disk imaging job to the background daemon and return immediately
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie recover macb\fR
@@ -2277,8 +2137,23 @@ Optional in\-RAM unlocked/RAID session ID when SOURCE is an encrypted/RAID volum
 \fB\-\-allow\-failing\-drive\fR
 Explicitly allow scanning a failing S.M.A.R.T. drive when SOURCE is a device path
 .TP
-\fB\-\-json\fR
-Output machine\-readable JSON
+\fB\-\-unlock\-passphrase\-stdin\fR
+Unlock an encrypted SOURCE inline in RAM using passphrase from stdin before running
+.TP
+\fB\-\-unlock\-recovery\-key\-stdin\fR
+Unlock an encrypted SOURCE inline in RAM using recovery key from stdin before running
+.TP
+\fB\-\-unlock\-key\-file\fR \fIFILE\fR
+Unlock an encrypted SOURCE inline in RAM using passphrase/key read from a local secret file
+.TP
+\fB\-\-unlock\-kind\fR \fIUNLOCK_KIND\fR
+Encrypted container kind hint for inline unlock (luks2, bitlocker, filevault)
+.TP
+\fB\-\-unlock\-offset\fR \fIBYTES\fR
+Optional partition byte offset for inline encrypted volume unlock
+.TP
+\fB\-\-unlock\-length\fR \fIBYTES\fR
+Optional partition byte length for inline encrypted volume unlock
 .RE
 .TP
 \fBbroomie recover search\fR
@@ -2309,8 +2184,23 @@ Search the entire raw source instead of restricting to unallocated extents
 \fB\-\-unlocked\-session\fR \fISESSION_ID\fR
 Optional in\-RAM unlocked/RAID session ID
 .TP
-\fB\-\-json\fR
-Output machine\-readable JSON
+\fB\-\-unlock\-passphrase\-stdin\fR
+Unlock an encrypted SOURCE inline in RAM using passphrase from stdin before running
+.TP
+\fB\-\-unlock\-recovery\-key\-stdin\fR
+Unlock an encrypted SOURCE inline in RAM using recovery key from stdin before running
+.TP
+\fB\-\-unlock\-key\-file\fR \fIFILE\fR
+Unlock an encrypted SOURCE inline in RAM using passphrase/key read from a local secret file
+.TP
+\fB\-\-unlock\-kind\fR \fIUNLOCK_KIND\fR
+Encrypted container kind hint for inline unlock (luks2, bitlocker, filevault)
+.TP
+\fB\-\-unlock\-offset\fR \fIBYTES\fR
+Optional partition byte offset for inline encrypted volume unlock
+.TP
+\fB\-\-unlock\-length\fR \fIBYTES\fR
+Optional partition byte length for inline encrypted volume unlock
 .RE
 .TP
 \fBbroomie recover snapper\fR
@@ -2329,9 +2219,6 @@ Pre\-change snapshot ID
 .TP
 \fIPOST_ID\fR
 Post\-change snapshot ID
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie recover snapper rollback\fR
@@ -2349,9 +2236,6 @@ Preview rollback command without modifying system snapshots
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .RE
 .TP
@@ -2371,6 +2255,9 @@ Read passphrase from stdin (never passed via CLI arguments)
 \fB\-\-recovery\-key\-stdin\fR
 Read recovery password/key from stdin (never passed via CLI arguments)
 .TP
+\fB\-\-key\-file\fR \fIFILE\fR
+Read passphrase or recovery key from a local file (never passed as CLI text)
+.TP
 \fB\-\-offset\fR \fIBYTES\fR
 Optional byte offset of the encrypted partition within SOURCE
 .TP
@@ -2383,8 +2270,115 @@ Immediately run a read\-only recovery scan on the in\-RAM unlocked volume and cl
 \fB\-\-mode\fR \fIMODE\fR
 Scan mode when \-\-scan is enabled
 .TP
-\fB\-\-json\fR
-Output machine\-readable JSON
+\fB\-\-nsrl\-bloom\fR
+Skip known\-good OS files matching an installed NSRL Bloom filter during \-\-scan
+.TP
+\fB\-\-exec\-partitions\fR
+Search partitions on the in\-RAM unlocked volume before closing
+.TP
+\fB\-\-exec\-search\fR \fIPATTERN\fR
+Search unallocated/raw keywords on the in\-RAM unlocked volume before closing
+.TP
+\fB\-\-exec\-regex\fR
+Interpret \-\-exec\-search patterns as regular expressions
+.TP
+\fB\-\-exec\-ignore\-case\fR
+Perform case\-insensitive \-\-exec\-search matching
+.TP
+\fB\-\-exec\-macb\fR
+Build a MACB timeline on the in\-RAM unlocked volume before closing
+.TP
+\fB\-\-exec\-hex\fR
+Read a sector/offset hex slice from the in\-RAM unlocked volume before closing
+.TP
+\fB\-\-hex\-offset\fR \fIHEX_OFFSET\fR
+Byte offset for \-\-exec\-hex (default: 0)
+.TP
+\fB\-\-hex\-length\fR \fIHEX_LENGTH\fR
+Byte length for \-\-exec\-hex (default: 256)
+.RE
+.TP
+\fBbroomie recover lock\fR
+Close an in\-RAM unlocked recovery volume session ID
+.RS
+.TP
+\fISESSION_ID\fR
+Unlocked recovery session ID
+.RE
+.TP
+\fBbroomie recover hex\fR
+Read bounded read\-only hex bytes from a recovery source device, disk image, or unlocked:// URI
+.RS
+.TP
+\fISOURCE\fR
+Read\-only source block device, disk image, or unlocked:// / raid:// URI
+.TP
+\fB\-\-offset\fR \fIOFFSET\fR
+Byte offset to read from (supports human sizes like 512, 4K, 1M)
+.TP
+\fB\-\-length\fR \fILENGTH\fR
+Maximum number of bytes to read
+.TP
+\fB\-\-unlocked\-session\fR \fISESSION_ID\fR
+Optional in\-RAM unlocked/RAID session ID
+.TP
+\fB\-\-unlock\-passphrase\-stdin\fR
+Unlock an encrypted SOURCE inline in RAM using passphrase from stdin before running
+.TP
+\fB\-\-unlock\-recovery\-key\-stdin\fR
+Unlock an encrypted SOURCE inline in RAM using recovery key from stdin before running
+.TP
+\fB\-\-unlock\-key\-file\fR \fIFILE\fR
+Unlock an encrypted SOURCE inline in RAM using passphrase/key read from a local secret file
+.TP
+\fB\-\-unlock\-kind\fR \fIUNLOCK_KIND\fR
+Encrypted container kind hint for inline unlock (luks2, bitlocker, filevault)
+.TP
+\fB\-\-unlock\-offset\fR \fIBYTES\fR
+Optional partition byte offset for inline encrypted volume unlock
+.TP
+\fB\-\-unlock\-length\fR \fIBYTES\fR
+Optional partition byte length for inline encrypted volume unlock
+.RE
+.TP
+\fBbroomie recover check\-dest\fR
+Check whether a destination directory resides on a physically separate drive from SOURCE
+.RS
+.TP
+\fISOURCE\fR
+Read\-only source block device, disk image, or unlocked:// URI
+.TP
+\fIDEST_DIR\fR
+Candidate destination directory to verify drive isolation for
+.TP
+\fB\-\-unlocked\-session\fR \fISESSION_ID\fR
+Optional in\-RAM unlocked/RAID session ID
+.TP
+\fB\-\-unlock\-passphrase\-stdin\fR
+Unlock an encrypted SOURCE inline in RAM using passphrase from stdin before running
+.TP
+\fB\-\-unlock\-recovery\-key\-stdin\fR
+Unlock an encrypted SOURCE inline in RAM using recovery key from stdin before running
+.TP
+\fB\-\-unlock\-key\-file\fR \fIFILE\fR
+Unlock an encrypted SOURCE inline in RAM using passphrase/key read from a local secret file
+.TP
+\fB\-\-unlock\-kind\fR \fIUNLOCK_KIND\fR
+Encrypted container kind hint for inline unlock (luks2, bitlocker, filevault)
+.TP
+\fB\-\-unlock\-offset\fR \fIBYTES\fR
+Optional partition byte offset for inline encrypted volume unlock
+.TP
+\fB\-\-unlock\-length\fR \fIBYTES\fR
+Optional partition byte length for inline encrypted volume unlock
+.RE
+.TP
+\fBbroomie recover reload\-rules\fR
+Reload external custom file\-carving signatures (embedded defaults plus optional user TOML rules)
+.RS
+.TP
+\fB\-\-path\fR \fIFILE\fR
+Optional path to user external carving rules TOML file
 .RE
 .TP
 \fBbroomie recover acr\-stitch\fR
@@ -2417,9 +2411,6 @@ Preview stitched streams without writing output files
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie recover raid\-scan\fR
@@ -2458,9 +2449,6 @@ Inspect RAID geometry and parity health only without scanning filesystems
 .TP
 \fB\-\-unlocked\-session\fR \fISESSION_ID\fR
 Optional explicit in\-RAM RAID session ID
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .RE
 .TP
@@ -2497,9 +2485,6 @@ Preview the rendered service template/plan without modifying system files
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie helper uninstall\fR
@@ -2511,18 +2496,10 @@ Preview uninstall actions without modifying system files
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie helper status\fR
 Inspect broomie\-helper opt\-in status, endpoint, protocol version, and eBPF capability mode
-.RS
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
-.RE
 .RE
 .TP
 \fBbroomie daemon\fR
@@ -2561,9 +2538,6 @@ Embed the Sentinel Trash\-Watcher loop inside the daemon (implies persistent)
 .TP
 \fB\-\-headless\fR
 Run persistently in headless server/homelab mode (keeps fast loop ticking with 0 clients)
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie daemon stop\fR
@@ -2572,36 +2546,20 @@ Stop the running background daemon
 .TP
 \fB\-\-force\fR
 Force shutdown even if background jobs or mutating tasks are active
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie daemon status\fR
 Inspect background daemon status and runtime diagnostics
-.RS
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
-.RE
 .TP
 \fBbroomie daemon jobs\fR
 List active and recently finished background jobs
-.RS
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
-.RE
 .TP
 \fBbroomie daemon attach\fR
-Attach to a background job and stream its progress/result (Ctrl+C detaches cleanly)
+Attach to a background job and stream its progress/result (NDJSON with \-\-json; Ctrl+C detaches cleanly)
 .RS
 .TP
 \fIJOB_ID\fR
 Background job ID (e.g., job\-1)
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie daemon cancel\fR
@@ -2610,17 +2568,227 @@ Cancel a running background job by ID
 .TP
 \fIJOB_ID\fR
 Background job ID (e.g., job\-1)
-.TP
-\fB\-\-json\fR
-Output machine\-readable JSON
 .RE
 .TP
 \fBbroomie daemon schema\fR
 Print the self\-describing JSON Schema for the daemon NDJSON IPC protocol
+.RE
+.TP
+\fBbroomie config\fR
+Configure, validate, reset, or manage Broomie settings and whitelist paths
 .RS
 .TP
-\fB\-\-json\fR
-Output machine\-readable JSON (always JSON)
+\fBbroomie config show\fR
+Display the effective Broomie configuration (keychain & webhook secrets always redacted)
+.TP
+\fBbroomie config get\fR
+Get a single configuration key value (supports dot notation)
+.RS
+.TP
+\fIKEY\fR
+Configuration key or dot path (e.g. idle_days, probalance_policy.enabled)
+.RE
+.TP
+\fBbroomie config set\fR
+Update a configuration key and persist via SaveConfig
+.RS
+.TP
+\fIKEY\fR
+Configuration key or dot path
+.TP
+\fIVALUE\fR
+New value (JSON literal or plain string)
+.TP
+\fB\-\-dry\-run\fR
+Preview configuration change without saving to config.toml
+.RE
+.TP
+\fBbroomie config reset\fR
+Reset configuration to built\-in defaults via SaveConfig
+.RS
+.TP
+\fB\-\-dry\-run\fR
+Preview reset without overwriting config.toml
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
+.RE
+.TP
+\fBbroomie config validate\fR
+Validate config.toml syntax, policy invariants, and SafetyGuard whitelist file integrity
+.TP
+\fBbroomie config whitelist\fR
+Inspect or manage SafetyGuard path/domain whitelist entries
+.RS
+.TP
+\fBbroomie config whitelist list\fR
+List configured path whitelist lines, domains, and config excludes
+.TP
+\fBbroomie config whitelist add\fR
+Add a protected path/glob (or \-\-domain) to the SafetyGuard whitelist
+.RS
+.TP
+\fIENTRY\fR
+Path/glob pattern (or domain when \-\-domain is set)
+.TP
+\fB\-\-domain\fR
+Target browser privacy whitelist_domains in config instead of the path whitelist file
+.TP
+\fB\-\-dry\-run\fR
+Preview change without writing files
+.RE
+.TP
+\fBbroomie config whitelist remove\fR
+Remove a path/glob (or \-\-domain) from the SafetyGuard whitelist
+.RS
+.TP
+\fIENTRY\fR
+Path/glob pattern (or domain when \-\-domain is set)
+.TP
+\fB\-\-domain\fR
+Target browser privacy whitelist_domains in config instead of the path whitelist file
+.TP
+\fB\-\-dry\-run\fR
+Preview change without writing files
+.RE
+.TP
+\fBbroomie config whitelist clear\fR
+Clear all entries from the path whitelist file (or \-\-domain whitelist_domains)
+.RS
+.TP
+\fB\-\-domain\fR
+Clear whitelist_domains in config instead of the path whitelist file
+.TP
+\fB\-\-dry\-run\fR
+Preview change without writing files
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
+.RE
+.RE
+.RE
+.TP
+\fBbroomie diagnostics\fR
+List, clear, or export redacted diagnostic log bundles
+.RS
+.TP
+\fBbroomie diagnostics list\fR
+List recent live and persisted diagnostic log entries
+.RS
+.TP
+\fB\-\-limit\fR \fILIMIT\fR
+Maximum number of diagnostic entries to display
+.TP
+\fB\-\-level\fR \fILEVEL\fR
+Filter by severity level (error, warn, info)
+.RE
+.TP
+\fBbroomie diagnostics clear\fR
+Clear in\-memory and persisted diagnostic log history
+.RS
+.TP
+\fB\-\-dry\-run\fR
+Preview clearing logs without modifying diagnostic state
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
+.RE
+.TP
+\fBbroomie diagnostics bundle\fR
+Export a redacted Markdown diagnostic bundle report
+.RS
+.TP
+\fB\-\-out\fR \fIPATH\fR
+Output file path or directory (defaults to <state_dir>/reports/diagnostic\-report\-*.md)
+.TP
+\fB\-\-limit\fR \fILIMIT\fR
+Maximum number of log entries to include in the bundle
+.RE
+.RE
+.TP
+\fBbroomie datasets\fR
+List or install optional offline datasets (GeoIP MMDB, Winapp2.ini, NSRL Bloom)
+.RS
+.TP
+\fBbroomie datasets list\fR
+List installation status of optional offline datasets
+.TP
+\fBbroomie datasets install\fR
+Validate and install an optional offline dataset pack from a local file or HTTPS URL
+.RS
+.TP
+\fIPACK\fR
+Dataset pack identifier
+.TP
+\fB\-\-path\fR \fIFILE\fR
+Local source file path for the dataset pack
+.TP
+\fB\-\-url\fR \fIHTTPS_URL\fR
+HTTPS download URL for the dataset pack (requires \-\-sha256)
+.TP
+\fB\-\-sha256\fR \fIHEX\fR
+Expected 64\-hex SHA\-256 digest (mandatory with \-\-url)
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
+.RE
+.RE
+.TP
+\fBbroomie probalance\fR
+Evaluate or apply a ProBalance\-Lite adaptive CPU/nice restraint pass
+.RS
+.TP
+\fB\-\-dry\-run\fR
+Evaluate ProBalance candidates without changing process nice values
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt when applying priority restraint
+.RE
+.TP
+\fBbroomie forensics\fR
+Build a Causal Disk & Bandwidth Forensics correlation graph
+.RS
+.TP
+\fB\-\-since\fR \fISINCE\fR
+Lookback window (e.g., 24h, 7d)
+.RE
+.TP
+\fBbroomie explain\fR
+Explain a process, persistence entry, or cleaner rule in plain English
+.RS
+.TP
+\fIKIND\fR
+Entity category (process, persistence, cleaner)
+.TP
+\fIIDENTIFIER\fR
+Process executable name, persistence label/path, or cleaner ID
+.TP
+\fB\-\-detail\fR \fIDETAIL\fR
+Optional extra command line or detail context
+.TP
+\fB\-\-ai\fR
+Allow opt\-in local Ollama / BYOK AI fallback when enabled in config
+.RE
+.TP
+\fBbroomie disk\fR
+Space Lens disk utilities and registered custom action hooks
+.RS
+.TP
+\fBbroomie disk hook\fR
+Execute a registered shell\-free custom disk action hook against TARGET
+.RS
+.TP
+\fINAME\fR
+Registered hook ID or label from config.custom_disk_hooks
+.TP
+\fITARGET\fR
+Target path passed as %p/%f/%d placeholders (defaults to current working directory)
+.TP
+\fB\-\-dry\-run\fR
+Preview the resolved argv without executing the hook command
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
 .RE
 .RE
 .TP
@@ -2634,7 +2802,30 @@ Target shell for completion script generation
 .TP
 \fBbroomie manpage\fR
 Generate a deterministic man(1) roff manual page
+.SH "EXIT STATUS"
+When \fB\-\-json\fR is active and a command fails, \fBbroomie\fR writes a JSON error envelope \fB{"error":"...","code":"...","exit_code":N}\fR to stderr and exits with one of the following semantic codes:
+.TP
+\fB0\fR
+Command succeeded (or dry\-run/check completed with no blocking findings).
+.TP
+\fB1\fR
+Runtime, I/O, safety, elevation, or daemon communication failure.
+.TP
+\fB2\fR
+CLI usage error, argument parse error, or missing required interactive confirmation flags.
+.TP
+\fB3\fR
+Check, audit, bundle verification, config validation, or outdated check found actionable findings/drift.
+.TP
+\fB4\fR
+Operation was explicitly cancelled by the user or confirmation was declined.
+.TP
+\fB5\fR
+Target entity, snapshot, job ID, session, or file was not found.
 .SH ENVIRONMENT
+.TP
+\fBNO_COLOR\fR
+When set to a non\-empty value, disables ANSI colors on stdout/stderr (equivalent to \fB\-\-no\-color\fR).
 .TP
 \fBBROOMIE_HOME\fR
 Overrides the base directory used to resolve Broomie configuration, data, cache, and state paths.

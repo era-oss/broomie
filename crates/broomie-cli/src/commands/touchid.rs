@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use broomie_core::platform::{
-    ElevationCredential, ElevationExecOutcome, ElevationPassword, ElevationPlan, ElevationRunner,
-    OsKind, PlatformProfile, PrivilegeLevel,
+    ElevationCredential, ElevationExecOutcome, ElevationPlan, ElevationRunner, OsKind,
+    PlatformProfile, PrivilegeLevel,
 };
 use broomie_core::{
     CoreBackend, TouchIdStatus, build_touchid_elevation_plan, inspect_touchid_status_at,
@@ -15,12 +15,14 @@ use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{TouchIdAction, TouchIdArgs};
-use crate::commands::{ConfirmPolicy, PasswordPolicy};
-use crate::output::write_json;
+use crate::commands::{
+    ConfirmPolicy, ElevationAttempt, ElevationRetryConfig, ElevationRetryOutcome, PasswordPolicy,
+    execute_with_elevation_retries,
+};
+use crate::output::{CliExitError, write_json};
 
 const DEFAULT_SUDO_LOCAL_PATH: &str = "/etc/pam.d/sudo_local";
 const DEFAULT_LEGACY_SUDO_PATH: &str = "/etc/pam.d/sudo";
-const MAX_AUTH_ATTEMPTS: usize = 3;
 const ELEVATION_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +50,7 @@ pub struct TouchIdActionOutput {
 /// Runs `broomie touchid [status|enable|disable]`.
 pub async fn run_touchid(
     args: TouchIdArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     password_policy: &PasswordPolicy,
@@ -56,6 +59,7 @@ pub async fn run_touchid(
 ) -> miette::Result<()> {
     run_touchid_at(
         args,
+        json,
         backend,
         confirm,
         password_policy,
@@ -71,6 +75,7 @@ pub async fn run_touchid(
 #[allow(clippy::too_many_arguments)]
 pub async fn run_touchid_at(
     args: TouchIdArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     password_policy: &PasswordPolicy,
@@ -96,7 +101,7 @@ pub async fn run_touchid_at(
                 status,
                 note,
             };
-            if args.json {
+            if json {
                 return write_json(out, &output);
             }
             write_status_human(out, &output)
@@ -127,7 +132,7 @@ pub async fn run_touchid_at(
                         profile.os
                     ),
                 };
-                if args.json {
+                if json {
                     return write_json(out, &output);
                 }
                 return write_action_human(out, &output);
@@ -172,7 +177,7 @@ pub async fn run_touchid_at(
                         sudo_local_path.display()
                     ),
                 };
-                if args.json {
+                if json {
                     return write_json(out, &output);
                 }
                 return write_action_human(out, &output);
@@ -185,7 +190,10 @@ pub async fn run_touchid_at(
                     target_command
                 );
                 if !confirm.confirm_action(&prompt, &format!("touchid {action_name}"))? {
-                    return Err(miette!("touchid {action_name} aborted by user"));
+                    return Err(CliExitError::cancelled(format!(
+                        "touchid {action_name} aborted by user"
+                    ))
+                    .into());
                 }
             }
 
@@ -227,7 +235,7 @@ pub async fn run_touchid_at(
                     sudo_local_path.display()
                 ),
             };
-            if args.json {
+            if json {
                 return write_json(out, &output);
             }
             write_action_human(out, &output)
@@ -256,120 +264,54 @@ async fn execute_elevated_touchid_plan(
     password_stdin_flag: bool,
     action_name: &str,
 ) -> miette::Result<()> {
-    if !profile.supports_password_elevation() {
-        let outcome = run_plan_blocking(
-            Arc::clone(runner),
-            plan.clone(),
-            ElevationCredential::NativePrompt,
-        )
-        .await?;
-        return match outcome {
-            ElevationExecOutcome::Succeeded => Ok(()),
-            ElevationExecOutcome::AuthFailed(msg) => {
-                Err(miette!("elevation authentication failed: {msg}"))
-            }
-            ElevationExecOutcome::Failed(msg) => {
-                Err(miette!("failed to {action_name} Touch ID: {msg}"))
-            }
-        };
-    }
-
-    if password_stdin_flag {
-        let stdin_policy = match password_policy {
-            PasswordPolicy::Interactive => PasswordPolicy::Stdin,
-            other => other.clone(),
-        };
-        let pwd = stdin_policy.read_stdin_password()?;
-        let outcome = run_plan_blocking(
-            Arc::clone(runner),
-            plan.clone(),
-            ElevationCredential::Password(pwd),
-        )
-        .await?;
-        return match outcome {
-            ElevationExecOutcome::Succeeded => Ok(()),
-            ElevationExecOutcome::AuthFailed(msg) => {
-                Err(miette!("elevation authentication failed: {msg}"))
-            }
-            ElevationExecOutcome::Failed(msg) => {
-                Err(miette!("failed to {action_name} Touch ID: {msg}"))
-            }
-        };
-    }
-
     let runner_probe = Arc::clone(runner);
-    let has_pwless =
-        tokio::task::spawn_blocking(move || runner_probe.has_cached_or_nopasswd_sudo())
+    let has_pwless = profile.supports_password_elevation()
+        && !password_stdin_flag
+        && tokio::task::spawn_blocking(move || runner_probe.has_cached_or_nopasswd_sudo())
             .await
             .into_diagnostic()?;
-    if has_pwless {
-        match run_plan_blocking(
-            Arc::clone(runner),
-            plan.clone(),
-            ElevationCredential::Password(ElevationPassword::new(String::new())),
-        )
-        .await?
-        {
-            ElevationExecOutcome::Succeeded => return Ok(()),
-            ElevationExecOutcome::AuthFailed(_) => {
-                // Fall through to interactive prompt.
-            }
-            ElevationExecOutcome::Failed(msg) => {
-                return Err(miette!("failed to {action_name} Touch ID: {msg}"));
-            }
-        }
-    }
 
-    if password_policy.is_interactive() {
-        let prompt = format!("[sudo] Admin password for Touch ID ({action_name}): ");
-        for attempt in 0..MAX_AUTH_ATTEMPTS {
-            let policy = password_policy.clone();
-            let prompt_owned = prompt.clone();
-            let pwd = tokio::task::spawn_blocking(move || policy.prompt_password(&prompt_owned))
-                .await
-                .into_diagnostic()??;
-
-            match run_plan_blocking(
-                Arc::clone(runner),
-                plan.clone(),
-                ElevationCredential::Password(pwd),
-            )
-            .await?
-            {
-                ElevationExecOutcome::Succeeded => return Ok(()),
-                ElevationExecOutcome::AuthFailed(msg) => {
-                    if attempt + 1 < MAX_AUTH_ATTEMPTS {
-                        let mut err = std::io::stderr();
-                        if writeln!(err, "Authentication failed ({msg}); please try again.")
-                            .is_err()
-                        {
-                            // Non-fatal stderr notice failure; continue retry loop.
-                        }
-                    } else {
-                        return Err(miette!(
-                            "elevation authentication failed after {MAX_AUTH_ATTEMPTS} attempts: {msg}"
-                        ));
+    let interactive_prompt = format!("[sudo] Admin password for Touch ID ({action_name}): ");
+    let outcome = execute_with_elevation_retries(
+        ElevationRetryConfig {
+            profile,
+            password_policy,
+            password_stdin: password_stdin_flag,
+            passwordless_available: has_pwless,
+            native_notice: None,
+            interactive_prompt: &interactive_prompt,
+        },
+        |credential| {
+            let runner = Arc::clone(runner);
+            let plan = plan.clone();
+            async move {
+                let exec = run_plan_blocking(runner, plan, credential).await?;
+                Ok(match exec {
+                    ElevationExecOutcome::Succeeded => ElevationAttempt::Done(()),
+                    ElevationExecOutcome::AuthFailed(msg) => ElevationAttempt::AuthFailed(msg),
+                    ElevationExecOutcome::Failed(msg) => {
+                        ElevationAttempt::Failed(miette!("failed to {action_name} Touch ID: {msg}"))
                     }
-                }
-                ElevationExecOutcome::Failed(msg) => {
-                    return Err(miette!("failed to {action_name} Touch ID: {msg}"));
-                }
+                })
+            }
+        },
+    )
+    .await?;
+
+    match outcome {
+        ElevationRetryOutcome::Completed(()) => Ok(()),
+        ElevationRetryOutcome::NonInteractive => {
+            if elevate_flag {
+                Err(miette!(
+                    "--elevate requires an interactive terminal or --password-stdin"
+                ))
+            } else {
+                Err(miette!(
+                    "touchid {action_name} requires administrator privileges; run in an interactive terminal or use --password-stdin -y"
+                ))
             }
         }
-        return Err(miette!(
-            "elevation authentication failed after {MAX_AUTH_ATTEMPTS} attempts"
-        ));
     }
-
-    if elevate_flag {
-        return Err(miette!(
-            "--elevate requires an interactive terminal or --password-stdin"
-        ));
-    }
-
-    Err(miette!(
-        "touchid {action_name} requires administrator privileges; run in an interactive terminal or use --password-stdin -y"
-    ))
 }
 
 fn render_line_diff(before: &str, after: &str, path: &Path) -> String {

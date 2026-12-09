@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use crate::cli::{AuditArgs, AuditSubcommand};
 use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
-use crate::output::{pad_display, write_json};
+use crate::output::{CliExitError, pad_display, write_json};
 
 #[derive(Debug, Serialize)]
 struct PersistenceAuditJsonOutput<'a> {
@@ -31,19 +31,19 @@ struct SshKeyPermissionsOutput {
     detail: String,
 }
 
-/// Dispatches `broomie audit` subcommands (`persistence`, `secrets`, `permissions`).
+/// Dispatches `broomie audit` subcommands (`persistence`, `secrets`, `mcp`, `permissions`).
 pub async fn run_audit(
     args: AuditArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
+    let fail_on_findings = args.fail_on_findings;
     match args.command {
-        AuditSubcommand::Persistence {
-            all,
-            vt_lookup,
-            json,
-        } => run_audit_persistence(all, vt_lookup, json, backend, out).await,
+        AuditSubcommand::Persistence { all, vt_lookup } => {
+            run_audit_persistence(all, vt_lookup, fail_on_findings, json, backend, out).await
+        }
         AuditSubcommand::Secrets {
             max_files,
             fix_ssh,
@@ -51,7 +51,6 @@ pub async fn run_audit(
             verify_live,
             dry_run,
             yes,
-            json,
         } => {
             run_audit_secrets(
                 max_files,
@@ -60,6 +59,7 @@ pub async fn run_audit(
                 verify_live,
                 dry_run,
                 yes,
+                fail_on_findings,
                 json,
                 backend,
                 confirm,
@@ -71,15 +71,28 @@ pub async fn run_audit(
             probe_live,
             pin,
             project_roots,
-            json,
-        } => run_audit_mcp(probe_live, pin, project_roots, json, backend, out).await,
-        AuditSubcommand::Permissions { json } => run_audit_permissions(json, backend, out).await,
+        } => {
+            run_audit_mcp(
+                probe_live,
+                pin,
+                project_roots,
+                fail_on_findings,
+                json,
+                backend,
+                out,
+            )
+            .await
+        }
+        AuditSubcommand::Permissions => {
+            run_audit_permissions(fail_on_findings, json, backend, out).await
+        }
     }
 }
 
 async fn run_audit_persistence(
     all: bool,
     vt_lookup: Option<String>,
+    fail_on_findings: bool,
     json: bool,
     backend: &Arc<dyn CoreBackend>,
     out: &mut dyn Write,
@@ -114,16 +127,28 @@ async fn run_audit_persistence(
         .ok_or_else(|| miette!("backend did not emit PersistenceAuditReady event"))?;
 
     if json {
-        return write_json(
+        write_json(
             out,
             &PersistenceAuditJsonOutput {
                 report: &report,
                 virustotal: verdict.as_ref(),
             },
-        );
+        )?;
+    } else {
+        write_persistence_human(out, &report, verdict.as_ref(), all)?;
     }
 
-    write_persistence_human(out, &report, verdict.as_ref(), all)
+    if fail_on_findings && (report.unsigned_count > 0 || report.invalid_sig_count > 0) {
+        return Err(CliExitError::findings(
+            "audit_persistence_findings",
+            format!(
+                "persistence audit detected {} unsigned and {} invalid-signature entry(ies)",
+                report.unsigned_count, report.invalid_sig_count
+            ),
+        )
+        .into());
+    }
+    Ok(())
 }
 
 pub(crate) fn format_persistence_category(category: PersistenceCategory) -> &'static str {
@@ -242,6 +267,7 @@ async fn run_audit_secrets(
     verify_live: bool,
     dry_run: bool,
     yes: bool,
+    fail_on_findings: bool,
     json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
@@ -260,7 +286,9 @@ async fn run_audit_secrets(
                 path.display()
             );
             if !confirm.confirm_action(&prompt, "ssh key permission fix")? {
-                return Err(miette!("ssh key permission fix aborted by user"));
+                return Err(
+                    CliExitError::cancelled("ssh key permission fix aborted by user").into(),
+                );
             }
         }
         let events =
@@ -311,9 +339,22 @@ async fn run_audit_secrets(
         .ok_or_else(|| miette!("backend did not emit SecretHygieneReady event"))?;
 
     if json {
-        return write_json(out, &report);
+        write_json(out, &report)?;
+    } else {
+        write_secret_hygiene_human(out, &report)?;
     }
-    write_secret_hygiene_human(out, &report)
+
+    if fail_on_findings && !report.findings.is_empty() {
+        return Err(CliExitError::findings(
+            "audit_secret_findings",
+            format!(
+                "secret hygiene audit detected {} finding(s)",
+                report.findings.len()
+            ),
+        )
+        .into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -326,6 +367,7 @@ async fn run_audit_mcp(
     probe_live: bool,
     pin: Option<String>,
     project_roots: Vec<PathBuf>,
+    fail_on_findings: bool,
     json: bool,
     backend: &Arc<dyn CoreBackend>,
     out: &mut dyn Write,
@@ -385,9 +427,23 @@ async fn run_audit_mcp(
         .ok_or_else(|| miette!("backend did not emit McpSecurityAuditReady event"))?;
 
     if json {
-        return write_json(out, &report);
+        write_json(out, &report)?;
+    } else {
+        write_mcp_security_human(out, &report)?;
     }
-    write_mcp_security_human(out, &report)
+
+    if fail_on_findings && (!report.findings.is_empty() || !report.toxic_flows.is_empty()) {
+        return Err(CliExitError::findings(
+            "audit_mcp_findings",
+            format!(
+                "MCP security audit detected {} finding(s) and {} toxic flow(s)",
+                report.findings.len(),
+                report.toxic_flows.len()
+            ),
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn write_mcp_security_human(out: &mut dyn Write, report: &McpSecurityReport) -> miette::Result<()> {
@@ -524,6 +580,7 @@ pub(crate) fn write_secret_hygiene_human(
 }
 
 async fn run_audit_permissions(
+    fail_on_findings: bool,
     json: bool,
     backend: &Arc<dyn CoreBackend>,
     out: &mut dyn Write,
@@ -538,9 +595,20 @@ async fn run_audit_permissions(
         .ok_or_else(|| miette!("backend did not emit PrivacyPermissionsReady event"))?;
 
     if json {
-        return write_json(out, &report);
+        write_json(out, &report)?;
+    } else {
+        write_privacy_permissions_human(out, &report)?;
     }
-    write_privacy_permissions_human(out, &report)
+
+    let granted_count = report.entries.iter().filter(|e| e.granted).count();
+    if fail_on_findings && granted_count > 0 {
+        return Err(CliExitError::findings(
+            "audit_permissions_findings",
+            format!("privacy permissions audit found {granted_count} granted permission(s)"),
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn write_privacy_permissions_human(

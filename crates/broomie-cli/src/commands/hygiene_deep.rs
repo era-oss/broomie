@@ -27,11 +27,11 @@ struct SanitizeNamesOutput {
 /// Dispatches `broomie hygiene-deep <sanitize-names|scan-media-elf|wipe-free>`.
 pub async fn run_hygiene_deep(
     args: HygieneDeepArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    let json = args.json;
     match args.command {
         HygieneDeepSubcommand::SanitizeNames {
             path,

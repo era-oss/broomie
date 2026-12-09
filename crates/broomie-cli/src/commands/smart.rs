@@ -32,11 +32,11 @@ pub struct RmaBundleExportOutput {
 /// Dispatches `broomie smart [story | trim-bench | rma-bundle | evacuate]`.
 pub async fn run_smart(
     args: SmartArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    let json = args.json;
     match args.command {
         None => run_smart_predictive(json, backend, out).await,
         Some(SmartSubcommand::Story { device }) => {

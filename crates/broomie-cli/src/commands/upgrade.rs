@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::{BundleArgs, BundleSubcommand, UpgradeArgs};
 use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
-use crate::output::{pad_display, write_json};
+use crate::output::{CliExitError, pad_display, write_json};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpgradeOutput {
@@ -41,12 +41,13 @@ pub struct BundleExportOutput {
 /// Runs `broomie upgrade [--apply] [--dry-run] [-y] [--manager ...] [--exclude-manager ...] [--pin ...] [--min-age-days N] [--snapshot] [--remote ... --pre-hook ... --post-hook ...] [--json]`.
 pub async fn run_upgrade(
     args: UpgradeArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     if !args.remote.is_empty() {
-        return run_remote_upgrade(args, backend, confirm, out).await;
+        return run_remote_upgrade(args, json, backend, confirm, out).await;
     }
 
     let has_policy_override = !args.manager.is_empty()
@@ -77,7 +78,7 @@ pub async fn run_upgrade(
         .ok_or_else(|| miette!("backend did not emit UniversalUpgradePlanReady event"))?;
 
     if !args.apply {
-        if args.json {
+        if json {
             return write_json(
                 out,
                 &UpgradeOutput {
@@ -89,7 +90,7 @@ pub async fn run_upgrade(
         return write_upgrade_plan_human(out, &plan, false);
     }
 
-    if !args.json {
+    if !json {
         write_upgrade_plan_human(out, &plan, true)?;
     }
 
@@ -104,7 +105,7 @@ pub async fn run_upgrade(
             }
         );
         if !confirm.confirm_action(&prompt, "universal upgrade")? {
-            return Err(miette!("universal upgrade aborted by user"));
+            return Err(CliExitError::cancelled("universal upgrade aborted by user").into());
         }
     }
 
@@ -124,7 +125,7 @@ pub async fn run_upgrade(
         })
         .ok_or_else(|| miette!("backend did not emit UniversalUpgradeApplied event"))?;
 
-    if args.json {
+    if json {
         write_json(
             out,
             &UpgradeOutput {
@@ -151,6 +152,7 @@ pub async fn run_upgrade(
 
 async fn run_remote_upgrade(
     args: UpgradeArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
@@ -183,13 +185,13 @@ async fn run_remote_upgrade(
         .ok_or_else(|| miette!("backend did not emit RemoteUpgradePlanReady event"))?;
 
     if !args.apply {
-        if args.json {
+        if json {
             return write_json(out, &RemoteUpgradeOutput { plan, report: None });
         }
         return write_remote_upgrade_plan_human(out, &plan, false);
     }
 
-    if !args.json {
+    if !json {
         write_remote_upgrade_plan_human(out, &plan, true)?;
     }
 
@@ -199,7 +201,7 @@ async fn run_remote_upgrade(
             plan.hosts.len()
         );
         if !confirm.confirm_action(&prompt, "remote upgrade")? {
-            return Err(miette!("remote upgrade aborted by user"));
+            return Err(CliExitError::cancelled("remote upgrade aborted by user").into());
         }
     }
 
@@ -222,7 +224,7 @@ async fn run_remote_upgrade(
         })
         .ok_or_else(|| miette!("backend did not emit RemoteUpgradeApplied event"))?;
 
-    if args.json {
+    if json {
         write_json(
             out,
             &RemoteUpgradeOutput {
@@ -499,14 +501,12 @@ fn write_upgrade_apply_human(
 /// Runs `broomie bundle <export|diff>`.
 pub async fn run_bundle(
     args: BundleArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     match args.command {
-        BundleSubcommand::Export {
-            out: out_file,
-            json,
-        } => {
+        BundleSubcommand::Export { out: out_file } => {
             let out_path = out_file.map(resolve_cwd_path).transpose()?;
             let events =
                 run_command(backend, CoreCommand::ExportMachineBundle { out_path }).await?;
@@ -525,7 +525,7 @@ pub async fn run_bundle(
             }
             write_bundle_export_human(out, &bundle, saved_path.as_deref())
         }
-        BundleSubcommand::Diff { baseline, json } => {
+        BundleSubcommand::Diff { baseline } => {
             let baseline_path = resolve_cwd_path(baseline)?;
             let events =
                 run_command(backend, CoreCommand::DiffMachineBundles { baseline_path }).await?;
@@ -542,7 +542,7 @@ pub async fn run_bundle(
             }
             write_bundle_diff_human(out, &diff)
         }
-        BundleSubcommand::Verify { baseline, json } => {
+        BundleSubcommand::Verify { baseline } => {
             let baseline_path = resolve_cwd_path(baseline)?;
             let events =
                 run_command(backend, CoreCommand::VerifyMachineBundle { baseline_path }).await?;
@@ -555,9 +555,24 @@ pub async fn run_bundle(
                 .ok_or_else(|| miette!("backend did not emit MachineBundleVerified event"))?;
 
             if json {
-                return write_json(out, &diff);
+                write_json(out, &diff)?;
+            } else {
+                write_bundle_verify_human(out, &diff)?;
             }
-            write_bundle_verify_human(out, &diff)
+
+            if !diff.added.is_empty() || !diff.removed.is_empty() || !diff.changed.is_empty() {
+                return Err(CliExitError::findings(
+                    "bundle_drift",
+                    format!(
+                        "machine bundle drift detected: {} added, {} removed, {} changed",
+                        diff.added.len(),
+                        diff.removed.len(),
+                        diff.changed.len()
+                    ),
+                )
+                .into());
+            }
+            Ok(())
         }
     }
 }

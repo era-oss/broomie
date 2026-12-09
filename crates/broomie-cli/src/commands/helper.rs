@@ -6,17 +6,18 @@ use miette::{IntoDiagnostic, miette};
 
 use crate::cli::{HelperArgs, HelperSubcommand};
 use crate::commands::{ConfirmPolicy, run_command};
-use crate::output::write_json;
+use crate::output::{CliExitError, write_json};
 
 /// Dispatches `broomie helper {install, uninstall, status}`.
 pub async fn run_helper(
     args: HelperArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     match args.command {
-        HelperSubcommand::Status { json } => {
+        HelperSubcommand::Status => {
             let events = run_command(backend, CoreCommand::GetHelperStatus).await?;
             let status = extract_helper_status(events)?;
             if json {
@@ -24,7 +25,7 @@ pub async fn run_helper(
             }
             write_helper_status_human(out, &status, false)
         }
-        HelperSubcommand::Install { dry_run, yes, json } => {
+        HelperSubcommand::Install { dry_run, yes } => {
             if !dry_run
                 && !yes
                 && !confirm.confirm_action(
@@ -32,7 +33,7 @@ pub async fn run_helper(
                     "helper install",
                 )?
             {
-                return Err(miette!("helper install aborted by user"));
+                return Err(CliExitError::cancelled("helper install aborted by user").into());
             }
             let events =
                 run_command(backend, CoreCommand::InstallHelperService { dry_run }).await?;
@@ -42,7 +43,7 @@ pub async fn run_helper(
             }
             write_helper_status_human(out, &status, dry_run)
         }
-        HelperSubcommand::Uninstall { dry_run, yes, json } => {
+        HelperSubcommand::Uninstall { dry_run, yes } => {
             if !dry_run
                 && !yes
                 && !confirm.confirm_action(
@@ -50,7 +51,7 @@ pub async fn run_helper(
                     "helper uninstall",
                 )?
             {
-                return Err(miette!("helper uninstall aborted by user"));
+                return Err(CliExitError::cancelled("helper uninstall aborted by user").into());
             }
             let events =
                 run_command(backend, CoreCommand::UninstallHelperService { dry_run }).await?;

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::{CareArgs, HygieneArgs, HygieneSubcommand};
 use crate::commands::{ConfirmPolicy, run_command};
-use crate::output::{format_bytes, pad_display, truncate, write_json};
+use crate::output::{CliExitError, format_bytes, pad_display, truncate, write_json};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CareApplyOutput {
@@ -33,6 +33,7 @@ pub struct HygieneRunOutput {
 /// Runs `broomie care [--apply] [--check-context] [--dry-run] [-y] [--json]`.
 pub async fn run_care(
     args: CareArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
@@ -46,7 +47,7 @@ pub async fn run_care(
         )
         .await?;
         let evaluation = extract_smart_care_context(events)?;
-        if args.json {
+        if json {
             return write_json(out, &evaluation);
         }
         return write_care_context_human(out, &evaluation);
@@ -56,7 +57,7 @@ pub async fn run_care(
     let report = extract_smart_care_report(scan_events)?;
 
     if !args.apply {
-        if args.json {
+        if json {
             return write_json(out, &report);
         }
         return write_care_scan_human(out, &report);
@@ -69,7 +70,7 @@ pub async fn run_care(
             format_bytes(report.safe_reclaimable_bytes)
         );
         if !confirm.confirm_destructive(&prompt, DeletionMode::Trash)? {
-            return Err(miette!("smart care apply aborted by user"));
+            return Err(CliExitError::cancelled("smart care apply aborted by user").into());
         }
     }
 
@@ -87,7 +88,7 @@ pub async fn run_care(
         result,
     };
 
-    if args.json {
+    if json {
         return write_json(out, &output);
     }
 
@@ -106,11 +107,13 @@ pub struct HygieneStatusOutput {
 /// Runs `broomie hygiene <list|run|install-timer|uninstall-timer|status>`.
 pub async fn run_hygiene(
     args: HygieneArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     match args.command {
-        HygieneSubcommand::List { json } => {
+        HygieneSubcommand::List => {
             let profiles = backend.config().hygiene_profiles;
             if json {
                 return write_json(out, &profiles);
@@ -121,11 +124,20 @@ pub async fn run_hygiene(
             profile_arg,
             profile,
             dry_run,
-            json,
+            yes,
         } => {
             let profile_name = profile
                 .or(profile_arg)
                 .unwrap_or_else(|| "daily-safe".to_string());
+            if !dry_run
+                && !yes
+                && !confirm.confirm_optional_non_tty(
+                    &format!("Run auto-hygiene profile '{profile_name}'?"),
+                    "hygiene run",
+                )?
+            {
+                return Err(CliExitError::cancelled("hygiene run aborted by user").into());
+            }
             let events = run_command(
                 backend,
                 CoreCommand::RunHygieneProfile {
@@ -148,7 +160,8 @@ pub async fn run_hygiene(
             profile,
             interval_hours,
             stale_days,
-            json,
+            dry_run,
+            yes,
         } => {
             let profiles = backend.config().hygiene_profiles;
             let matched = profiles.iter().find(|p| p.name == profile).ok_or_else(|| {
@@ -163,6 +176,36 @@ pub async fn run_hygiene(
                 )
             })?;
             let hours = interval_hours.unwrap_or(matched.interval_hours).max(1);
+            if dry_run {
+                let events = run_command(
+                    backend,
+                    CoreCommand::HygieneTimerStatus {
+                        profile_name: profile.clone(),
+                    },
+                )
+                .await?;
+                let mut status = extract_hygiene_timer_updated(events)?;
+                status.installed = true;
+                status.interval_minutes = Some(hours.saturating_mul(60));
+                status.detail = format!(
+                    "Dry-run preview: would install {}h timer for profile '{profile}' — {}",
+                    hours, status.detail
+                );
+                if json {
+                    return write_json(out, &status);
+                }
+                return write_hygiene_timer_human(out, &profile, &status);
+            }
+            if !yes
+                && !confirm.confirm_optional_non_tty(
+                    &format!("Install auto-hygiene background timer ({hours}h) for '{profile}'?"),
+                    "hygiene install-timer",
+                )?
+            {
+                return Err(
+                    CliExitError::cancelled("hygiene timer install aborted by user").into(),
+                );
+            }
             let events = run_command(
                 backend,
                 CoreCommand::SetHygieneSchedule {
@@ -179,7 +222,41 @@ pub async fn run_hygiene(
             }
             write_hygiene_timer_human(out, &profile, &status)
         }
-        HygieneSubcommand::UninstallTimer { profile, json } => {
+        HygieneSubcommand::UninstallTimer {
+            profile,
+            dry_run,
+            yes,
+        } => {
+            if dry_run {
+                let events = run_command(
+                    backend,
+                    CoreCommand::HygieneTimerStatus {
+                        profile_name: profile.clone(),
+                    },
+                )
+                .await?;
+                let mut status = extract_hygiene_timer_updated(events)?;
+                status.installed = false;
+                status.active = Some(false);
+                status.detail = format!(
+                    "Dry-run preview: would uninstall timer for profile '{profile}' — {}",
+                    status.detail
+                );
+                if json {
+                    return write_json(out, &status);
+                }
+                return write_hygiene_timer_human(out, &profile, &status);
+            }
+            if !yes
+                && !confirm.confirm_optional_non_tty(
+                    &format!("Uninstall auto-hygiene background timer for '{profile}'?"),
+                    "hygiene uninstall-timer",
+                )?
+            {
+                return Err(
+                    CliExitError::cancelled("hygiene timer uninstall aborted by user").into(),
+                );
+            }
             let events = run_command(
                 backend,
                 CoreCommand::UninstallHygieneTimer {
@@ -193,7 +270,7 @@ pub async fn run_hygiene(
             }
             write_hygiene_timer_human(out, &profile, &status)
         }
-        HygieneSubcommand::Status { profile, json } => {
+        HygieneSubcommand::Status { profile } => {
             let cfg = backend.config();
             let matched = cfg
                 .hygiene_profiles

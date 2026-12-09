@@ -225,8 +225,49 @@ unless \\fB\\-\\-permanent\\fR or \\fB\\-\\-shred\\fR is explicitly specified.",
     render_options_section(&cmd, &mut out);
     render_commands_section(&cmd, &mut out);
 
+    push_line(&mut out, ".SH \"EXIT STATUS\"");
+    push_line(
+        &mut out,
+        "When \\fB\\-\\-json\\fR is active and a command fails, \\fBbroomie\\fR writes a JSON error envelope \
+\\fB{\"error\":\"...\",\"code\":\"...\",\"exit_code\":N}\\fR to stderr and exits with one of the following semantic codes:",
+    );
+    for (code, desc) in [
+        (
+            "0",
+            "Command succeeded (or dry\\-run/check completed with no blocking findings).",
+        ),
+        (
+            "1",
+            "Runtime, I/O, safety, elevation, or daemon communication failure.",
+        ),
+        (
+            "2",
+            "CLI usage error, argument parse error, or missing required interactive confirmation flags.",
+        ),
+        (
+            "3",
+            "Check, audit, bundle verification, config validation, or outdated check found actionable findings/drift.",
+        ),
+        (
+            "4",
+            "Operation was explicitly cancelled by the user or confirmation was declined.",
+        ),
+        (
+            "5",
+            "Target entity, snapshot, job ID, session, or file was not found.",
+        ),
+    ] {
+        push_line(&mut out, ".TP");
+        push_line(&mut out, &format!(r"\fB{code}\fR"));
+        push_line(&mut out, desc);
+    }
+
     push_line(&mut out, ".SH ENVIRONMENT");
     for (var, desc) in [
+        (
+            "NO_COLOR",
+            "When set to a non\\-empty value, disables ANSI colors on stdout/stderr (equivalent to \\fB\\-\\-no\\-color\\fR).",
+        ),
         (
             "BROOMIE_HOME",
             "Overrides the base directory used to resolve Broomie configuration, data, cache, and state paths.",

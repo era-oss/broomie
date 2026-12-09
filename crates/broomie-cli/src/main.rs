@@ -3,6 +3,7 @@ mod commands;
 mod output;
 
 use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -12,22 +13,34 @@ use broomie_core::{
     DEFAULT_LOG_ROTATE_BYTES, RealCoreBackend, SuppressBenignUpstreamLayer, TracingDiagnosticLayer,
     init_process_session, rotate_log_file_if_oversized,
 };
-use clap::{CommandFactory, Parser};
+use clap::{ColorChoice, CommandFactory, FromArgMatches};
 use miette::IntoDiagnostic;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
 use crate::cli::{Cli, Commands, DaemonSubcommand, RecoverSubcommand};
-use crate::commands::{execute_cli, execute_detached_scan};
+use crate::commands::{command_supports_update_notice, execute_cli, execute_detached_scan};
+use crate::output::{
+    CliExitCode, CliRuntimeOptions, classify_error_report, effective_no_color,
+    write_json_error_envelope,
+};
 
-fn init_tracing(paths: Option<&StandardPaths>, stderr_only: bool) {
+fn init_tracing(paths: Option<&StandardPaths>, stderr_only: bool, opts: CliRuntimeOptions) {
     let diag_layer = TracingDiagnosticLayer::global();
 
     if !stderr_only
         && let Some(p) = paths
         && let Some(file) = try_open_log_file(&p.broomie_log_file())
     {
-        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+        let level_default = match (opts.quiet, opts.verbose) {
+            (true, _) => "error",
+            (false, 0) => "info",
+            (false, 1) => "info",
+            (false, 2) => "debug",
+            (false, _) => "trace",
+        };
+        let filter =
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level_default));
         let fmt_layer = SuppressBenignUpstreamLayer::new(
             tracing_subscriber::fmt::layer()
                 .with_writer(Mutex::new(file))
@@ -48,10 +61,19 @@ fn init_tracing(paths: Option<&StandardPaths>, stderr_only: bool) {
     }
 
     // Fallback to stderr only (never stdout, preserving --json, TUI, and MCP stdio).
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+    let level_default = match (opts.quiet, opts.verbose) {
+        (true, _) => "error",
+        (false, 0) => "warn",
+        (false, 1) => "info",
+        (false, 2) => "debug",
+        (false, _) => "trace",
+    };
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level_default));
     let fmt_layer = SuppressBenignUpstreamLayer::new(
         tracing_subscriber::fmt::layer()
             .with_writer(std::io::stderr)
+            .with_ansi(!opts.no_color)
             .with_file(true)
             .with_line_number(true),
     )
@@ -84,27 +106,115 @@ fn try_open_log_file(log_path: &Path) -> Option<std::fs::File> {
         .ok()
 }
 
-fn main() -> miette::Result<()> {
+fn raw_args_flags() -> (bool, bool) {
+    let mut json = false;
+    let mut no_color = false;
+    for arg in std::env::args_os().skip(1) {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--json" {
+            json = true;
+        } else if arg == "--no-color" {
+            no_color = true;
+        }
+    }
+    (json, effective_no_color(no_color))
+}
+
+fn exit_with_report(report: miette::Report, json: bool) -> ! {
+    let (code, err_code, message) = classify_error_report(&report);
+    let mut stderr = std::io::stderr();
+    if json {
+        drop(write_json_error_envelope(
+            &mut stderr,
+            code,
+            err_code,
+            &message,
+        ));
+    } else {
+        drop(writeln!(stderr, "Error: {report:?}"));
+    }
+    drop(stderr.flush());
+    std::process::exit(code.as_i32());
+}
+
+fn main() {
     init_startup_exe();
-    let cli = Cli::parse();
+    let (pre_json, pre_no_color) = raw_args_flags();
+
+    let mut cmd = Cli::command();
+    if pre_no_color {
+        cmd = cmd.color(ColorChoice::Never);
+    }
+    let cli = match cmd.try_get_matches() {
+        Ok(matches) => match Cli::from_arg_matches(&matches) {
+            Ok(cli) => cli,
+            Err(err) => {
+                if pre_json {
+                    let mut stderr = std::io::stderr();
+                    drop(write_json_error_envelope(
+                        &mut stderr,
+                        CliExitCode::Usage,
+                        "usage_error",
+                        &err.to_string(),
+                    ));
+                    std::process::exit(CliExitCode::Usage.as_i32());
+                }
+                err.exit();
+            }
+        },
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                err.exit();
+            }
+            if pre_json {
+                let mut stderr = std::io::stderr();
+                drop(write_json_error_envelope(
+                    &mut stderr,
+                    CliExitCode::Usage,
+                    "usage_error",
+                    &err.to_string(),
+                ));
+                std::process::exit(CliExitCode::Usage.as_i32());
+            }
+            err.exit();
+        }
+    };
+
+    let json = cli.json;
+    let runtime_opts = CliRuntimeOptions {
+        json: cli.json,
+        quiet: cli.quiet,
+        verbose: cli.verbose,
+        no_color: effective_no_color(cli.no_color),
+    };
 
     if let Some(Commands::Completions(args)) = cli.command {
         let mut cmd = Cli::command();
         let mut stdout = std::io::stdout();
         clap_complete::generate(args.shell, &mut cmd, "broomie", &mut stdout);
-        return Ok(());
+        return;
     }
 
     if let Some(Commands::Manpage) = cli.command {
         let mut stdout = std::io::stdout();
-        commands::manpage::write_manpage(&mut stdout)?;
-        return Ok(());
+        if let Err(err) = commands::manpage::write_manpage(&mut stdout) {
+            exit_with_report(err, json);
+        }
+        return;
     }
 
     if let Some(Commands::SecretRun(args)) = cli.command {
-        let status = commands::secret_run::run_secret_run(args)?;
+        let status = match commands::secret_run::run_secret_run(args) {
+            Ok(status) => status,
+            Err(err) => exit_with_report(err, json),
+        };
         if status.success() {
-            return Ok(());
+            return;
         }
         #[cfg(unix)]
         {
@@ -122,20 +232,26 @@ fn main() -> miette::Result<()> {
 
     let is_tui = cli.command.is_none()
         || matches!(&cli.command, Some(Commands::Monitor(m)) if m.locks.is_empty());
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .into_diagnostic()?;
-    let res = rt.block_on(async_main(cli));
+        .into_diagnostic()
+    {
+        Ok(rt) => rt,
+        Err(err) => exit_with_report(err, json),
+    };
+    let res = rt.block_on(async_main(cli, runtime_opts));
     if is_tui {
         // After the TUI restores the terminal and exits, do not hang process exit on
         // cancelled background `spawn_blocking` scans or HTTP update checks.
         rt.shutdown_timeout(std::time::Duration::from_millis(200));
     }
-    res
+    if let Err(err) = res {
+        exit_with_report(err, json);
+    }
 }
 
-async fn async_main(cli: Cli) -> miette::Result<()> {
+async fn async_main(cli: Cli, opts: CliRuntimeOptions) -> miette::Result<()> {
     let is_mcp = matches!(cli.command, Some(Commands::Mcp));
     let is_tui = cli.command.is_none()
         || matches!(&cli.command, Some(Commands::Monitor(m)) if m.locks.is_empty());
@@ -159,7 +275,7 @@ async fn async_main(cli: Cli) -> miette::Result<()> {
     } else {
         StandardPaths::resolve().ok()
     };
-    init_tracing(paths.as_ref(), is_mcp);
+    init_tracing(paths.as_ref(), is_mcp, opts);
     if !is_mcp && !is_daemon_run {
         if is_tui {
             tracing::info!(
@@ -193,7 +309,7 @@ async fn async_main(cli: Cli) -> miette::Result<()> {
 
     let mut stdout = std::io::stdout();
 
-    let notify_eligible = commands::command_supports_update_notice(&cli.command);
+    let notify_eligible = command_supports_update_notice(&cli);
 
     if is_mcp {
         let backend: Arc<dyn broomie_core::CoreBackend> =
@@ -202,7 +318,7 @@ async fn async_main(cli: Cli) -> miette::Result<()> {
     }
 
     if let Some(Commands::Daemon(daemon_args)) = cli.command {
-        commands::daemon::run_daemon_command(daemon_args, &mut stdout).await?;
+        commands::daemon::run_daemon_command(daemon_args, opts.json, &mut stdout).await?;
         if notify_eligible && let Some(ref p) = paths {
             commands::status::maybe_emit_cli_update_notice(true, p, &PlatformProfile::detect())
                 .await;
@@ -240,7 +356,7 @@ async fn async_main(cli: Cli) -> miette::Result<()> {
         || matches!(&cli.command, Some(Commands::Helper(_)))
         || matches!(
             &cli.command,
-            Some(Commands::Recover(r)) if matches!(&r.command, RecoverSubcommand::Unlock(_))
+            Some(Commands::Recover(r)) if r.command.uses_unlock_credential()
         );
     let backend = connect_or_fallback(force_standalone, client_kind)
         .await

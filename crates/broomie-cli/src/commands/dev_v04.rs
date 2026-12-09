@@ -5,7 +5,8 @@ use std::sync::Arc;
 use broomie_core::analyzer::WorktreeReflinkReport;
 use broomie_core::cleaners::dev::git_hygiene::{
     AgentWorktreeCreateOutcome, AgentWorktreeCreateRequest, AgentWorktreePrunePlan,
-    create_agent_worktree_plan, execute_create_agent_worktree, prune_stale_agent_worktrees_plan,
+    GitOptimizeSummary, GitRepoOptimizePreset, GitRepoOptimizeRequest, create_agent_worktree_plan,
+    execute_create_agent_worktree, prune_stale_agent_worktrees_plan,
 };
 use broomie_core::cleaners::{
     AgentStorageReport, AiModelInventory, CleanItem, GitHygieneReport, agent_storage_to_clean_items,
@@ -18,37 +19,45 @@ use miette::{IntoDiagnostic, miette};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
-use crate::cli::DevSubcommand;
+use crate::cli::{DevSubcommand, GitOptimizePresetArg};
 use crate::commands::scan_clean::{
     ensure_clean_did_not_fail_all, evaluate_dry_run_with_safety, extract_clean_summary,
     write_clean_human,
 };
 use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
-use crate::output::{format_bytes, pad_display, truncate, write_json};
+use crate::output::{CliExitError, format_bytes, pad_display, truncate, write_json};
 
 /// Dispatches `broomie dev` v0.4.0 subcommands (`models`, `agent-storage`, `git`, `infra`).
 pub async fn run_dev_subcommand(
     sub: DevSubcommand,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     match sub {
-        DevSubcommand::Models { json } => run_dev_models(json, backend, out).await,
+        DevSubcommand::Models => run_dev_models(json, backend, out).await,
         DevSubcommand::AgentStorage {
             clean,
             dry_run,
             yes,
-            json,
         } => run_dev_agent_storage(clean, dry_run, yes, json, backend, confirm, out).await,
-        DevSubcommand::Git { root, json } => run_dev_git(root, json, backend, out).await,
-        DevSubcommand::Infra { json } => run_dev_infra(json, backend, out).await,
-        DevSubcommand::WorktreeDedupe {
-            repo,
+        DevSubcommand::Git {
+            root,
+            optimize,
+            preset,
             dry_run,
             yes,
-            json,
-        } => run_dev_worktree_dedupe(repo, dry_run, yes, json, backend, confirm, out).await,
+        } => {
+            run_dev_git(
+                root, optimize, preset, dry_run, yes, json, backend, confirm, out,
+            )
+            .await
+        }
+        DevSubcommand::Infra => run_dev_infra(json, backend, out).await,
+        DevSubcommand::WorktreeDedupe { repo, dry_run, yes } => {
+            run_dev_worktree_dedupe(repo, dry_run, yes, json, backend, confirm, out).await
+        }
         DevSubcommand::WorktreeCreate {
             repo,
             branch,
@@ -56,17 +65,13 @@ pub async fn run_dev_subcommand(
             base,
             existing_branch,
             no_cow,
-            json,
         } => {
             run_dev_worktree_create(repo, branch, path, base, existing_branch, no_cow, json, out)
                 .await
         }
-        DevSubcommand::WorktreePrune {
-            repo,
-            dry_run,
-            yes,
-            json,
-        } => run_dev_worktree_prune(repo, dry_run, yes, json, backend, confirm, out).await,
+        DevSubcommand::WorktreePrune { repo, dry_run, yes } => {
+            run_dev_worktree_prune(repo, dry_run, yes, json, backend, confirm, out).await
+        }
     }
 }
 
@@ -306,10 +311,16 @@ fn write_agent_storage_human(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_dev_git(
     roots: Vec<PathBuf>,
+    optimize: bool,
+    preset: GitOptimizePresetArg,
+    dry_run: bool,
+    yes: bool,
     json: bool,
     backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     let resolved_roots = roots
@@ -332,10 +343,91 @@ async fn run_dev_git(
         })
         .ok_or_else(|| miette!("backend did not emit GitHygieneReady event"))?;
 
-    if json {
-        return write_json(out, &report);
+    if !optimize {
+        if json {
+            return write_json(out, &report);
+        }
+        return write_git_hygiene_human(out, &report);
     }
-    write_git_hygiene_human(out, &report)
+
+    let mapped_preset: GitRepoOptimizePreset = preset.into();
+    let targets: Vec<GitRepoOptimizeRequest> = report
+        .repos
+        .iter()
+        .map(|repo| GitRepoOptimizeRequest {
+            repo_root: repo.repo_root.clone(),
+            preset: mapped_preset,
+        })
+        .collect();
+
+    if !dry_run && !yes && !targets.is_empty() {
+        let prompt = format!(
+            "Optimize {} Git repository(ies) using {:?} preset?",
+            targets.len(),
+            mapped_preset
+        );
+        if !confirm.confirm_action(&prompt, "dev git optimize")? {
+            return Err(CliExitError::cancelled("git optimize aborted by user").into());
+        }
+    }
+
+    let opt_events =
+        run_command(backend, CoreCommand::OptimizeGitRepos { targets, dry_run }).await?;
+    let summary = opt_events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::GitReposOptimized(s) => Some(s),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit GitReposOptimized event"))?;
+
+    if json {
+        return write_json(out, &summary);
+    }
+    write_git_optimize_human(out, &summary)
+}
+
+fn write_git_optimize_human(
+    out: &mut dyn Write,
+    summary: &GitOptimizeSummary,
+) -> miette::Result<()> {
+    let mode_tag = if summary.dry_run { " [DRY-RUN]" } else { "" };
+    writeln!(
+        out,
+        "Git Repository Optimization{mode_tag}: attempted={}, succeeded={}, skipped={}, failed={}, before={}, after={}, reclaimed={}",
+        summary.attempted,
+        summary.succeeded,
+        summary.skipped,
+        summary.failed,
+        format_bytes(summary.total_before_bytes),
+        format_bytes(summary.total_after_bytes),
+        format_bytes(summary.total_reclaimed_bytes),
+    )
+    .into_diagnostic()?;
+
+    for o in &summary.outcomes {
+        let status = if let Some(ref reason) = o.skipped_reason {
+            format!("skipped: {reason}")
+        } else if let Some(ref err) = o.error {
+            format!("failed: {err}")
+        } else if o.succeeded {
+            format!("reclaimed {}", format_bytes(o.reclaimed_bytes))
+        } else {
+            "unchanged".to_string()
+        };
+        writeln!(
+            out,
+            "  - {} ({:?}) [{}]",
+            o.repo_root.display(),
+            o.preset,
+            status
+        )
+        .into_diagnostic()?;
+        for cmd in &o.commands_run {
+            writeln!(out, "      git {cmd}").into_diagnostic()?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn write_git_hygiene_human(

@@ -627,14 +627,22 @@ fn binary_daemon_e2e_start_detach_jobs_attach_and_stop() {
         "daemon attach failed: {}",
         String::from_utf8_lossy(&attach_out.stderr)
     );
-    let attach_val: Value = serde_json::from_slice(&attach_out.stdout).expect("valid attach json");
+    let attach_lines: Vec<Value> = String::from_utf8_lossy(&attach_out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("valid attach ndjson line"))
+        .collect();
+    let attach_val = attach_lines
+        .last()
+        .expect("attach must emit final summary NDJSON line");
+    assert_eq!(attach_val["type"], "summary");
     assert_eq!(attach_val["detached"], false);
     assert_eq!(attach_val["job"]["job_id"], job_id);
     assert_eq!(attach_val["job"]["state"], "completed");
-    let events = attach_val["events"].as_array().expect("events array");
     assert!(
-        events.iter().any(|ev| ev.get("DuplicatesReady").is_some()),
-        "expected DuplicatesReady in attached job events: {events:?}"
+        attach_lines.iter().any(|line| {
+            line["type"] == "event" && line["event"].get("DuplicatesReady").is_some()
+        }),
+        "expected DuplicatesReady in attached NDJSON stream: {attach_lines:?}"
     );
 
     // 6. Stop daemon via `broomie daemon stop --json`

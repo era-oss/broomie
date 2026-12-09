@@ -439,7 +439,11 @@ fn init_tracing_stderr_only_never_creates_log_file() {
     let dir = tempfile::tempdir().expect("tempdir");
     let home = dir.path().join("isolated-home");
     let paths = StandardPaths::for_home(home.clone());
-    super::init_tracing(Some(&paths), true);
+    super::init_tracing(
+        Some(&paths),
+        true,
+        crate::output::CliRuntimeOptions::default(),
+    );
     assert!(
         !paths.broomie_log_file().exists(),
         "stderr_only mode must never create broomie.log"
@@ -1871,6 +1875,7 @@ async fn touchid_status_and_enable_dry_run_and_macos_flow() {
     let mut out_mac_dry = Vec::new();
     crate::commands::touchid::run_touchid_at(
         dry_args,
+        true,
         &mac_backend,
         &ConfirmPolicy::RefuseNonInteractive,
         &PasswordPolicy::NonInteractive,
@@ -1917,6 +1922,7 @@ async fn touchid_status_and_enable_dry_run_and_macos_flow() {
     let mut out_mac_apply = Vec::new();
     crate::commands::touchid::run_touchid_at(
         apply_args,
+        true,
         &mac_backend,
         &ConfirmPolicy::RefuseNonInteractive,
         &PasswordPolicy::from_stdin("hunter2\n"),
@@ -3287,9 +3293,11 @@ async fn m3_sentinel_run_parses_prints_banner_and_stops_on_cancel() {
     let cancel = CancellationToken::new();
     cancel.cancel();
     let mut out = Vec::new();
-    crate::commands::sentinel::run_sentinel_with_cancel(s_args, &backend, cancel, false, &mut out)
-        .await
-        .expect("sentinel run exits cleanly on cancel");
+    crate::commands::sentinel::run_sentinel_with_cancel(
+        s_args, false, &backend, cancel, false, &mut out,
+    )
+    .await
+    .expect("sentinel run exits cleanly on cancel");
 
     let banner = String::from_utf8(out).expect("utf8");
     assert!(banner.contains("strictly read-only"));
@@ -3353,6 +3361,7 @@ async fn cli_update_check_apply_conflict_and_confirmation_cancellation() {
     };
     let err_cancel = crate::commands::status::run_update_with_handlers(
         args_cancel,
+        false,
         &backend,
         &ConfirmPolicy::AlwaysNo,
         Some(PathBuf::from("/tmp/broomie-bin")),
@@ -3380,6 +3389,7 @@ async fn cli_update_check_apply_conflict_and_confirmation_cancellation() {
     };
     let err_non_int = crate::commands::status::run_update_with_handlers(
         args_non_int,
+        false,
         &backend,
         &ConfirmPolicy::RefuseNonInteractive,
         Some(PathBuf::from("/tmp/broomie-bin")),
@@ -3400,6 +3410,7 @@ async fn cli_update_check_apply_conflict_and_confirmation_cancellation() {
     };
     crate::commands::status::run_update_with_handlers(
         args_yes_human,
+        false,
         &backend,
         &ConfirmPolicy::RefuseNonInteractive,
         Some(PathBuf::from("/tmp/broomie-bin")),
@@ -3436,6 +3447,7 @@ async fn cli_update_check_apply_conflict_and_confirmation_cancellation() {
     };
     crate::commands::status::run_update_with_handlers(
         args_yes_json,
+        true,
         &backend,
         &ConfirmPolicy::RefuseNonInteractive,
         Some(PathBuf::from("/tmp/broomie-bin")),
@@ -3621,6 +3633,7 @@ async fn cli_update_apply_refuses_busy_daemon_and_force_overrides() {
     let mut out1 = Vec::new();
     let err = crate::commands::status::run_update_with_handlers(
         args_no_force,
+        false,
         &backend,
         &ConfirmPolicy::RefuseNonInteractive,
         Some(PathBuf::from("/tmp/broomie-bin")),
@@ -3646,6 +3659,7 @@ async fn cli_update_apply_refuses_busy_daemon_and_force_overrides() {
     let mut out2 = Vec::new();
     crate::commands::status::run_update_with_handlers(
         args_force,
+        false,
         &backend,
         &ConfirmPolicy::RefuseNonInteractive,
         Some(PathBuf::from("/tmp/broomie-bin")),
@@ -3846,6 +3860,7 @@ async fn cli_connected_daemon_update_waits_for_exit_and_terminates_stubborn_daem
     let mut out = Vec::new();
     let res = crate::commands::status::run_update_with_handlers(
         args_force,
+        false,
         &backend,
         &ConfirmPolicy::RefuseNonInteractive,
         Some(PathBuf::from("/tmp/broomie-bin")),
@@ -3988,6 +4003,7 @@ async fn cli_slim_password_stdin_retry_and_outcome_status() {
     let mut out_retry = Vec::new();
     crate::commands::slim::run_slim_with_owner_override(
         args_retry,
+        true,
         &mac_backend,
         &ConfirmPolicy::AlwaysYes,
         &PasswordPolicy::scripted(["wrong-pass", "hunter2"]),
@@ -4017,6 +4033,7 @@ async fn cli_slim_password_stdin_retry_and_outcome_status() {
     let mut out_fail3 = Vec::new();
     let err_fail3 = crate::commands::slim::run_slim_with_owner_override(
         args_fail3,
+        false,
         &mac_backend,
         &ConfirmPolicy::AlwaysYes,
         &PasswordPolicy::scripted(["bad1", "bad2", "bad3"]),
@@ -4048,6 +4065,7 @@ async fn cli_slim_password_stdin_retry_and_outcome_status() {
     let mut out_stdin = Vec::new();
     crate::commands::slim::run_slim_with_owner_override(
         args_stdin,
+        true,
         &mac_backend,
         &ConfirmPolicy::RefuseNonInteractive,
         &PasswordPolicy::from_stdin("hunter2\n"),
@@ -4660,7 +4678,7 @@ async fn cli_update_force_flag_and_stderr_notice_guards() {
     ] {
         let parsed = Cli::try_parse_from(&argv).expect("parse excluded argv");
         assert!(
-            !crate::commands::command_supports_update_notice(&parsed.command),
+            !crate::commands::command_supports_update_notice(&parsed),
             "must NOT emit update notice for {argv:?}"
         );
     }
@@ -4672,7 +4690,7 @@ async fn cli_update_force_flag_and_stderr_notice_guards() {
     ] {
         let parsed = Cli::try_parse_from(&argv).expect("parse eligible argv");
         assert!(
-            crate::commands::command_supports_update_notice(&parsed.command),
+            crate::commands::command_supports_update_notice(&parsed),
             "expected eligible CLI notice for {argv:?}"
         );
     }
@@ -4967,7 +4985,7 @@ fn recover_clap_parsing_and_update_notice_eligibility() {
         };
         assert!(matches!(parsed.command, Some(Commands::Recover(_))));
         assert_eq!(
-            crate::commands::command_supports_update_notice(&parsed.command),
+            crate::commands::command_supports_update_notice(&parsed),
             expected_notice,
             "unexpected update notice eligibility for `{}`",
             argv.join(" ")
@@ -5653,6 +5671,7 @@ async fn touchid_pam_read_error_fails_closed_without_executing_elevation() {
         let mut out = Vec::new();
         let err = crate::commands::touchid::run_touchid_at(
             args,
+            true,
             &mac_backend,
             &ConfirmPolicy::AlwaysYes,
             &PasswordPolicy::from_stdin("hunter2\n"),
@@ -5698,6 +5717,7 @@ async fn touchid_pam_read_error_fails_closed_without_executing_elevation() {
             let mut out = Vec::new();
             let err = crate::commands::touchid::run_touchid_at(
                 args,
+                true,
                 &mac_backend,
                 &ConfirmPolicy::AlwaysYes,
                 &PasswordPolicy::from_stdin("hunter2\n"),
@@ -5879,6 +5899,7 @@ async fn fail_closed_exit_codes_when_all_mutating_items_fail() {
     let mut out_slim = Vec::new();
     let err_slim = crate::commands::slim::run_slim_with_owner_override(
         slim_args,
+        true,
         &mac_backend,
         &ConfirmPolicy::AlwaysYes,
         &PasswordPolicy::from_stdin("hunter2\n"),
@@ -7445,7 +7466,7 @@ fn command_supports_update_notice_handles_v0_4_0_json_flags() {
     ] {
         let cli = Cli::try_parse_from(&args).expect("parse");
         assert!(
-            !crate::commands::command_supports_update_notice(&cli.command),
+            !crate::commands::command_supports_update_notice(&cli),
             "expected update notice disabled for {args:?}"
         );
     }
@@ -7465,7 +7486,7 @@ fn command_supports_update_notice_handles_v0_4_0_json_flags() {
     ] {
         let cli = Cli::try_parse_from(&args).expect("parse");
         assert!(
-            crate::commands::command_supports_update_notice(&cli.command),
+            crate::commands::command_supports_update_notice(&cli),
             "expected update notice enabled for {args:?}"
         );
     }
@@ -8140,7 +8161,7 @@ fn command_supports_update_notice_handles_v0_5_0_json_flags() {
     ] {
         let cli = Cli::try_parse_from(&args).expect("parse");
         assert!(
-            !crate::commands::command_supports_update_notice(&cli.command),
+            !crate::commands::command_supports_update_notice(&cli),
             "expected update notice disabled for {args:?}"
         );
     }
@@ -8156,7 +8177,7 @@ fn command_supports_update_notice_handles_v0_5_0_json_flags() {
     ] {
         let cli = Cli::try_parse_from(&args).expect("parse");
         assert!(
-            crate::commands::command_supports_update_notice(&cli.command),
+            crate::commands::command_supports_update_notice(&cli),
             "expected update notice enabled for {args:?}"
         );
     }
@@ -8203,7 +8224,7 @@ fn command_supports_update_notice_handles_v0_6_0_json_flags() {
     ] {
         let cli = Cli::try_parse_from(&args).expect("parse");
         assert!(
-            !crate::commands::command_supports_update_notice(&cli.command),
+            !crate::commands::command_supports_update_notice(&cli),
             "expected update notice disabled for {args:?}"
         );
     }
@@ -8245,7 +8266,7 @@ fn command_supports_update_notice_handles_v0_6_0_json_flags() {
     ] {
         let cli = Cli::try_parse_from(&args).expect("parse");
         assert!(
-            crate::commands::command_supports_update_notice(&cli.command),
+            crate::commands::command_supports_update_notice(&cli),
             "expected update notice enabled for {args:?}"
         );
     }
@@ -9329,6 +9350,7 @@ fn cli_v11_analyze_dupes_and_wsl_compact_flags_parse_cleanly() {
         "--json",
     ])
     .expect("parse analyze v11 flags");
+    assert!(analyze_cli.json);
     match analyze_cli.command.expect("command") {
         Commands::Analyze(args) => {
             assert_eq!(args.basis, DiskSizeBasisArg::Apparent);
@@ -9337,7 +9359,6 @@ fn cli_v11_analyze_dupes_and_wsl_compact_flags_parse_cleanly() {
             assert!(args.age_matrix);
             assert!(args.btrfs_compsize);
             assert!(args.btrfs_qgroups);
-            assert!(args.json);
         }
         other => panic!("unexpected command: {other:?}"),
     }
@@ -9422,13 +9443,13 @@ fn cli_v11_analyze_dupes_and_wsl_compact_flags_parse_cleanly() {
         "--json",
     ])
     .expect("parse optimize wsl-compact");
+    assert!(wsl_cli.json);
     match wsl_cli.command.expect("command") {
         Commands::Optimize(args) => match args.command.expect("subcommand") {
             OptimizeSubcommand::WslCompact(sub) => {
                 assert!(sub.prune_docker);
                 assert_eq!(sub.distros, vec!["Ubuntu".to_string()]);
                 assert!(sub.yes);
-                assert!(sub.json);
             }
             other => panic!("unexpected subcommand: {other:?}"),
         },
@@ -9484,7 +9505,7 @@ async fn cli_v11_analyze_import_ncdu2_and_wsl_compact_execution() {
     ])
     .expect("parse import-ncdu2");
     if let Some(crate::cli::Commands::Analyze(args)) = cli.command {
-        crate::commands::analyze::run_analyze(args, &backend, true, &mut out)
+        crate::commands::analyze::run_analyze(args, cli.json, &backend, true, &mut out)
             .await
             .expect("run analyze import-ncdu2");
     }
@@ -9508,6 +9529,7 @@ async fn cli_v11_analyze_import_ncdu2_and_wsl_compact_execution() {
     if let Some(crate::cli::Commands::Optimize(args)) = wsl_cli.command {
         crate::commands::optimize::run(
             args,
+            wsl_cli.json,
             &backend,
             &crate::commands::ConfirmPolicy::AlwaysYes,
             &crate::commands::PasswordPolicy::NonInteractive,
@@ -9544,7 +9566,7 @@ fn cli_v12_secret_run_validation_zero_leak_and_stdio_passthrough() {
         "--stdio",
     ])
     .expect("parse secret-run with --env");
-    assert!(!command_supports_update_notice(&cli_with_env.command));
+    assert!(!command_supports_update_notice(&cli_with_env));
     match cli_with_env.command {
         Some(Commands::SecretRun(ref a)) => {
             assert_eq!(a.service, "broomie.mcp.github");
@@ -9704,7 +9726,7 @@ async fn cli_v12_plan_backward_compat_and_verify_apply() {
     ])
     .expect("parse legacy plan");
     assert!(!crate::commands::command_supports_update_notice(
-        &cli_legacy.command
+        &cli_legacy
     ));
     let mut out_legacy = Vec::new();
     execute_cli(cli_legacy, mock.clone(), &mut out_legacy)
@@ -9864,7 +9886,7 @@ async fn cli_v12_agents_usage_flight_audit_helper_and_worktree_commands() {
     let cli_statusline =
         Cli::try_parse_from(["broomie", "agents", "usage", "--statusline"]).expect("parse");
     assert!(!crate::commands::command_supports_update_notice(
-        &cli_statusline.command
+        &cli_statusline
     ));
     let mut out_sl = Vec::new();
     execute_cli(cli_statusline, backend.clone(), &mut out_sl)
@@ -9884,7 +9906,7 @@ async fn cli_v12_agents_usage_flight_audit_helper_and_worktree_commands() {
     ])
     .expect("parse");
     assert!(!crate::commands::command_supports_update_notice(
-        &cli_usage_harness.command
+        &cli_usage_harness
     ));
     let mut out_uh = Vec::new();
     execute_cli(cli_usage_harness, backend.clone(), &mut out_uh)
@@ -9898,7 +9920,7 @@ async fn cli_v12_agents_usage_flight_audit_helper_and_worktree_commands() {
     let cli_flight_default =
         Cli::try_parse_from(["broomie", "agents", "flight", "--json"]).expect("parse");
     assert!(!crate::commands::command_supports_update_notice(
-        &cli_flight_default.command
+        &cli_flight_default
     ));
     let mut out_fl = Vec::new();
     execute_cli(cli_flight_default, backend.clone(), &mut out_fl)
@@ -10085,7 +10107,7 @@ async fn cli_v12_agents_usage_flight_audit_helper_and_worktree_commands() {
     ])
     .expect("parse worktree-create");
     assert!(crate::commands::command_supports_update_notice(
-        &cli_wt_create.command
+        &cli_wt_create
     ));
 
     let cli_wt_prune = Cli::try_parse_from([
@@ -10098,7 +10120,7 @@ async fn cli_v12_agents_usage_flight_audit_helper_and_worktree_commands() {
     ])
     .expect("parse worktree-prune");
     assert!(crate::commands::command_supports_update_notice(
-        &cli_wt_prune.command
+        &cli_wt_prune
     ));
 }
 
@@ -10133,15 +10155,13 @@ async fn v13_monitor_locks_and_update_notice_gating() {
     let backend = mock_backend();
 
     let cli_tui = Cli::try_parse_from(["broomie", "monitor"]).expect("parse monitor tui");
-    assert!(!crate::commands::command_supports_update_notice(
-        &cli_tui.command
-    ));
+    assert!(!crate::commands::command_supports_update_notice(&cli_tui));
 
     let cli_locks_human =
         Cli::try_parse_from(["broomie", "monitor", "--locks", "/tmp/sample.lock"])
             .expect("parse monitor locks");
     assert!(crate::commands::command_supports_update_notice(
-        &cli_locks_human.command
+        &cli_locks_human
     ));
     let mut out_human = Vec::new();
     execute_cli(cli_locks_human, backend.clone(), &mut out_human)
@@ -10161,7 +10181,7 @@ async fn v13_monitor_locks_and_update_notice_gating() {
     ])
     .expect("parse monitor locks json");
     assert!(!crate::commands::command_supports_update_notice(
-        &cli_locks_json.command
+        &cli_locks_json
     ));
     let mut out_json = Vec::new();
     execute_cli(cli_locks_json, backend, &mut out_json)
@@ -10187,7 +10207,7 @@ async fn v13_clean_and_dupes_emit_script_sh_and_ps1() {
     ])
     .expect("parse clean emit-script sh");
     assert!(!crate::commands::command_supports_update_notice(
-        &cli_clean_sh.command
+        &cli_clean_sh
     ));
     let mut out_sh = Vec::new();
     execute_cli_with_confirm(
@@ -10280,9 +10300,7 @@ async fn v13_rules_import_winapp2_and_bundle_verify() {
         "--json",
     ])
     .expect("parse winapp2 dry");
-    assert!(!crate::commands::command_supports_update_notice(
-        &cli_dry.command
-    ));
+    assert!(!crate::commands::command_supports_update_notice(&cli_dry));
     let mut out_dry = Vec::new();
     execute_cli_with_confirm(
         cli_dry,
@@ -10309,9 +10327,7 @@ async fn v13_rules_import_winapp2_and_bundle_verify() {
         ini_path.to_str().expect("utf8"),
     ])
     .expect("parse winapp2 no-y");
-    assert!(crate::commands::command_supports_update_notice(
-        &cli_no_y.command
-    ));
+    assert!(crate::commands::command_supports_update_notice(&cli_no_y));
     let mut out_refuse = Vec::new();
     let err = execute_cli_with_confirm(
         cli_no_y,
@@ -10349,7 +10365,7 @@ async fn v13_rules_import_winapp2_and_bundle_verify() {
     ])
     .expect("parse bundle verify json");
     assert!(!crate::commands::command_supports_update_notice(
-        &cli_verify_json.command
+        &cli_verify_json
     ));
     let mut out_ver = Vec::new();
     execute_cli(cli_verify_json, backend.clone(), &mut out_ver)
@@ -10366,7 +10382,7 @@ async fn v13_rules_import_winapp2_and_bundle_verify() {
     ])
     .expect("parse bundle verify human");
     assert!(crate::commands::command_supports_update_notice(
-        &cli_verify_human.command
+        &cli_verify_human
     ));
     let mut out_ver_h = Vec::new();
     execute_cli(cli_verify_human, backend, &mut out_ver_h)
@@ -10414,9 +10430,7 @@ async fn v13_network_quarantine_sleep_triggers_and_hygiene_deep() {
         ],
     ] {
         let cli = Cli::try_parse_from(&argv).expect("parse network");
-        assert!(!crate::commands::command_supports_update_notice(
-            &cli.command
-        ));
+        assert!(!crate::commands::command_supports_update_notice(&cli));
         let mut out = Vec::new();
         execute_cli(cli, backend.clone(), &mut out)
             .await
@@ -11420,7 +11434,7 @@ async fn manpage_command_is_deterministic_and_documents_all_sections_and_subcomm
     let backend = mock_backend();
     let cli_a = Cli::try_parse_from(["broomie", "manpage"]).expect("parse manpage");
     assert!(
-        !crate::commands::command_supports_update_notice(&cli_a.command),
+        !crate::commands::command_supports_update_notice(&cli_a),
         "broomie manpage must never emit update notices"
     );
     let mut out_a = Vec::new();
@@ -11625,14 +11639,12 @@ async fn cli04_agents_usage_harness_filter_clears_global_fields_and_suppresses_s
         "--json",
     ])
     .expect("parse agents usage harness statusline json");
-    assert!(!crate::commands::command_supports_update_notice(
-        &cli.command
-    ));
+    assert!(!crate::commands::command_supports_update_notice(&cli));
 
     let cli_sl_human = Cli::try_parse_from(["broomie", "agents", "usage", "--statusline"])
         .expect("parse agents usage statusline");
     assert!(
-        !crate::commands::command_supports_update_notice(&cli_sl_human.command),
+        !crate::commands::command_supports_update_notice(&cli_sl_human),
         "--statusline must suppress stderr update notices even without --json"
     );
 
@@ -11796,10 +11808,10 @@ async fn permissions_status_and_stabilize_signing_cli_and_formatting() {
 
     let status_cli = Cli::try_parse_from(["broomie", "permissions", "status", "--json"])
         .expect("parse permissions status --json");
-    assert!(!command_supports_update_notice(&status_cli.command));
+    assert!(!command_supports_update_notice(&status_cli));
     let status_human_cli = Cli::try_parse_from(["broomie", "permissions", "status"])
         .expect("parse permissions status");
-    assert!(command_supports_update_notice(&status_human_cli.command));
+    assert!(command_supports_update_notice(&status_human_cli));
 
     let stabilize_cli = Cli::try_parse_from([
         "broomie",
@@ -11820,7 +11832,6 @@ async fn permissions_status_and_stabilize_signing_cli_and_formatting() {
                 trust_codesign,
                 reset_tcc,
                 yes,
-                json,
             } => {
                 assert_eq!(
                     path.as_deref(),
@@ -11829,7 +11840,7 @@ async fn permissions_status_and_stabilize_signing_cli_and_formatting() {
                 assert!(*trust_codesign);
                 assert!(*reset_tcc);
                 assert!(*yes);
-                assert!(*json);
+                assert!(stabilize_cli.json);
             }
             PermissionsSubcommand::Status { .. } => {
                 panic!("unexpected permissions subcommand: Status")
@@ -12202,4 +12213,878 @@ fn cli_manpage_renders_value_placeholders_and_subcommand_globals() {
         !man.contains(r"\fBbroomie help\fR"),
         "synthetic clap help subcommand should not pollute manpage"
     );
+    assert!(
+        man.contains(".SH \"EXIT STATUS\"") && man.contains("NO_COLOR"),
+        "manpage must document EXIT STATUS codes and NO_COLOR"
+    );
+}
+
+#[derive(Default)]
+struct M1cBackendOverrides {
+    cfg: Option<BroomieConfig>,
+    outdated_nonempty: bool,
+    audit_findings: bool,
+    bundle_drift: bool,
+    media_clean_dupe_paths: Option<(PathBuf, PathBuf)>,
+}
+
+struct M1cCaptureBackend {
+    paths: StandardPaths,
+    inner: MockCoreBackend,
+    recorded: Arc<Mutex<Vec<CoreCommand>>>,
+    overrides: M1cBackendOverrides,
+}
+
+impl M1cCaptureBackend {
+    fn new(temp_home: &std::path::Path, overrides: M1cBackendOverrides) -> Self {
+        let paths = StandardPaths::for_home(temp_home.to_path_buf());
+        Self {
+            paths,
+            inner: MockCoreBackend::new(),
+            recorded: Arc::new(Mutex::new(Vec::new())),
+            overrides,
+        }
+    }
+
+    fn take_commands(&self) -> Vec<CoreCommand> {
+        let mut guard = self.recorded.lock().expect("lock recorded commands");
+        std::mem::take(&mut *guard)
+    }
+}
+
+impl CoreBackend for M1cCaptureBackend {
+    fn execute<'life0, 'async_trait>(
+        &'life0 self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+    >
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.recorded.lock().expect("record cmd").push(cmd.clone());
+        match cmd {
+            CoreCommand::ScanOutdatedPackages if self.overrides.outdated_nonempty => {
+                Box::pin(async move {
+                    let report = broomie_core::analyzer::OutdatedReport {
+                        packages: vec![broomie_core::analyzer::OutdatedPackage {
+                            manager: "cargo".to_string(),
+                            name: "demo-tool".to_string(),
+                            current_version: "1.0.0".to_string(),
+                            latest_version: "1.1.0".to_string(),
+                            update_command: "cargo install demo-tool".to_string(),
+                        }],
+                        checked_managers: vec!["cargo".to_string()],
+                        duration_ms: 5,
+                    };
+                    drop(events.send(CoreEvent::OutdatedPackagesReady(report)).await);
+                    Ok(())
+                })
+            }
+            CoreCommand::AuditSecretHygiene { .. } if self.overrides.audit_findings => {
+                Box::pin(async move {
+                    let report = broomie_core::analyzer::SecretHygieneReport {
+                        findings: vec![broomie_core::analyzer::SecretHygieneFinding {
+                            id: "sec-1".to_string(),
+                            kind: broomie_core::analyzer::SecretFindingKind::ShellHistoryToken,
+                            severity: broomie_core::analyzer::SecretSeverity::High,
+                            rule_id: "generic.api_key".to_string(),
+                            path: PathBuf::from("/tmp/example.env"),
+                            line_number: Some(1),
+                            redacted_preview: "API_KEY=demo****".to_string(),
+                            remediation: "Rotate credential".to_string(),
+                            can_fix_permissions: false,
+                        }],
+                        scanned_files: 1,
+                        high_count: 1,
+                        medium_count: 0,
+                        low_count: 0,
+                    };
+                    drop(
+                        events
+                            .send(CoreEvent::SecretHygieneReady(Box::new(report)))
+                            .await,
+                    );
+                    Ok(())
+                })
+            }
+            CoreCommand::VerifyMachineBundle { .. } if self.overrides.bundle_drift => {
+                Box::pin(async move {
+                    let report = broomie_core::analyzer::MachineBundleDiff {
+                        added: vec![broomie_core::analyzer::BundlePackageEntry {
+                            manager: "cargo".to_string(),
+                            name: "extra-cli".to_string(),
+                            version: "0.1.0".to_string(),
+                        }],
+                        removed: Vec::new(),
+                        changed: Vec::new(),
+                        unchanged_count: 2,
+                    };
+                    drop(
+                        events
+                            .send(CoreEvent::MachineBundleVerified(Box::new(report)))
+                            .await,
+                    );
+                    Ok(())
+                })
+            }
+            CoreCommand::FindMediaDuplicates { .. }
+                if self.overrides.media_clean_dupe_paths.is_some() =>
+            {
+                let (keeper, dup) = self
+                    .overrides
+                    .media_clean_dupe_paths
+                    .clone()
+                    .expect("media paths");
+                Box::pin(async move {
+                    let report = broomie_core::analyzer::MediaDuplicateReport {
+                        scanned_images: 2,
+                        scanned_audio: 0,
+                        scanned_video: 0,
+                        cache_hits: 0,
+                        video_skipped_no_ffmpeg: false,
+                        groups: vec![broomie_core::analyzer::MediaDuplicateGroup {
+                            kind: broomie_core::analyzer::MediaKind::Image,
+                            group_key: "dhash:1010".to_string(),
+                            max_hamming_distance: 2,
+                            items: vec![
+                                broomie_core::analyzer::MediaItem {
+                                    path: keeper,
+                                    kind: broomie_core::analyzer::MediaKind::Image,
+                                    size_bytes: 4096,
+                                    width: Some(1920),
+                                    height: Some(1080),
+                                    bitrate: None,
+                                    duration_ms: None,
+                                    is_lossless: false,
+                                    dhash: Some(0x1010),
+                                    audio_key: None,
+                                    is_recommended_keep: true,
+                                    exif_taken_at: None,
+                                    acoustic_fp: None,
+                                },
+                                broomie_core::analyzer::MediaItem {
+                                    path: dup,
+                                    kind: broomie_core::analyzer::MediaKind::Image,
+                                    size_bytes: 1024,
+                                    width: Some(800),
+                                    height: Some(600),
+                                    bitrate: None,
+                                    duration_ms: None,
+                                    is_lossless: false,
+                                    dhash: Some(0x1011),
+                                    audio_key: None,
+                                    is_recommended_keep: false,
+                                    exif_taken_at: None,
+                                    acoustic_fp: None,
+                                },
+                            ],
+                            wasted_bytes: 1024,
+                        }],
+                        total_wasted_bytes: 1024,
+                    };
+                    drop(events.send(CoreEvent::MediaDuplicatesReady(report)).await);
+                    Ok(())
+                })
+            }
+            CoreCommand::AcknowledgeSentinelEvent { id: 42 } => Box::pin(async move {
+                drop(
+                    events
+                        .send(CoreEvent::SentinelEventAcknowledged { id: 42 })
+                        .await,
+                );
+                Ok(())
+            }),
+            other => self.inner.execute(other, events, cancel),
+        }
+    }
+
+    fn profile(&self) -> PlatformProfile {
+        self.inner.profile()
+    }
+
+    fn config(&self) -> BroomieConfig {
+        self.overrides
+            .cfg
+            .clone()
+            .unwrap_or_else(|| self.inner.config())
+    }
+
+    fn paths(&self) -> StandardPaths {
+        self.paths.clone()
+    }
+}
+
+#[test]
+fn cli_m1c_global_flags_before_and_after_subcommands_and_headless_daemon() {
+    let before = Cli::try_parse_from([
+        "broomie",
+        "--standalone",
+        "--json",
+        "-q",
+        "--no-color",
+        "doctor",
+    ])
+    .expect("parse global flags before subcommand");
+    assert!(before.standalone);
+    assert!(before.json);
+    assert!(before.quiet);
+    assert!(before.no_color);
+    assert!(matches!(before.command, Some(Commands::Doctor(_))));
+
+    let after = Cli::try_parse_from([
+        "broomie",
+        "doctor",
+        "--standalone",
+        "--json",
+        "-vv",
+        "--no-color",
+    ])
+    .expect("parse global flags after subcommand");
+    assert!(after.standalone);
+    assert!(after.json);
+    assert_eq!(after.verbose, 2);
+    assert!(after.no_color);
+
+    assert!(
+        Cli::try_parse_from(["broomie", "-q", "-v", "doctor"]).is_err(),
+        "global --quiet must conflict with --verbose"
+    );
+
+    assert!(
+        Cli::try_parse_from(["broomie", "status", "--prometheus", "--json"]).is_err(),
+        "status --prometheus must conflict with --json at parse time when passed to status"
+    );
+
+    let daemon_run = Cli::try_parse_from(["broomie", "daemon", "run", "--headless"])
+        .expect("parse daemon run --headless");
+    assert!(matches!(
+        daemon_run.command,
+        Some(Commands::Daemon(crate::cli::DaemonArgs {
+            command: crate::cli::DaemonSubcommand::Run { headless: true, .. }
+        }))
+    ));
+
+    let daemon_start = Cli::try_parse_from(["broomie", "daemon", "start", "--headless", "--json"])
+        .expect("parse daemon start --headless --json");
+    assert!(daemon_start.json);
+    assert!(matches!(
+        daemon_start.command,
+        Some(Commands::Daemon(crate::cli::DaemonArgs {
+            command: crate::cli::DaemonSubcommand::Start { headless: true, .. }
+        }))
+    ));
+}
+
+#[tokio::test]
+async fn cli_m1c_config_commands_redact_secrets_and_validate_semantics() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = BroomieConfig {
+        virustotal_api_key: Some("vt-secret-raw-token".to_string()),
+        explainer_byok_api_key: Some("sk-byok-raw-secret".to_string()),
+        alert_sinks: vec![
+            broomie_core::monitor::AlertSinkConfig::Telegram {
+                bot_token: "123:telegram-raw-bot-token".to_string(),
+                chat_id: "99".to_string(),
+                api_base_url: None,
+                disable_notification: false,
+            },
+            broomie_core::monitor::AlertSinkConfig::GenericWebhook {
+                url: "https://example.invalid/hook".to_string(),
+                headers: vec![(
+                    "Authorization".to_string(),
+                    "Bearer raw-hdr-secret".to_string(),
+                )],
+            },
+        ],
+        ..Default::default()
+    };
+    let backend_impl = Arc::new(M1cCaptureBackend::new(
+        dir.path(),
+        M1cBackendOverrides {
+            cfg: Some(cfg),
+            ..Default::default()
+        },
+    ));
+    let backend: Arc<dyn CoreBackend> = backend_impl.clone();
+
+    let mut show_out = Vec::new();
+    let show_cli =
+        Cli::try_parse_from(["broomie", "--json", "config", "show"]).expect("parse show");
+    execute_cli(show_cli, backend.clone(), &mut show_out)
+        .await
+        .expect("config show");
+    let show_s = String::from_utf8(show_out).expect("utf8");
+    assert!(!show_s.contains("vt-secret-raw-token"));
+    assert!(!show_s.contains("sk-byok-raw-secret"));
+    assert!(!show_s.contains("telegram-raw-bot-token"));
+    assert!(!show_s.contains("raw-hdr-secret"));
+    assert!(show_s.contains("[REDACTED]"));
+
+    let mut get_out = Vec::new();
+    let get_cli = Cli::try_parse_from(["broomie", "--json", "config", "get", "virustotal_api_key"])
+        .expect("parse get secret");
+    execute_cli(get_cli, backend.clone(), &mut get_out)
+        .await
+        .expect("config get");
+    let get_val: serde_json::Value = serde_json::from_slice(&get_out).expect("get json");
+    assert_eq!(get_val["redacted"], true);
+    assert_eq!(get_val["value"], "[REDACTED]");
+
+    let mut dry_set_out = Vec::new();
+    let dry_set = Cli::try_parse_from([
+        "broomie",
+        "--json",
+        "config",
+        "set",
+        "idle_days",
+        "21",
+        "--dry-run",
+    ])
+    .expect("parse set --dry-run");
+    execute_cli(dry_set, backend.clone(), &mut dry_set_out)
+        .await
+        .expect("config set --dry-run");
+    assert!(
+        !backend_impl
+            .take_commands()
+            .iter()
+            .any(|c| matches!(c, CoreCommand::SaveConfig(_))),
+        "config set --dry-run must not dispatch SaveConfig"
+    );
+
+    let mut set_out = Vec::new();
+    let live_set = Cli::try_parse_from(["broomie", "--json", "config", "set", "idle_days", "21"])
+        .expect("parse set");
+    execute_cli(live_set, backend.clone(), &mut set_out)
+        .await
+        .expect("config set");
+    let cmds = backend_impl.take_commands();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, CoreCommand::SaveConfig(saved) if saved.idle_days == 21)),
+        "config set must dispatch SaveConfig with updated idle_days=21"
+    );
+
+    for wl_args in [
+        vec![
+            "broomie",
+            "config",
+            "whitelist",
+            "add",
+            "/tmp/broomie-safe/*",
+            "--json",
+        ],
+        vec!["broomie", "config", "whitelist", "list", "--json"],
+        vec![
+            "broomie",
+            "config",
+            "whitelist",
+            "remove",
+            "/tmp/broomie-safe/*",
+            "--json",
+        ],
+        vec!["broomie", "config", "whitelist", "clear", "-y", "--json"],
+    ] {
+        let cli = Cli::try_parse_from(&wl_args).expect("parse whitelist");
+        let mut out = Vec::new();
+        execute_cli(cli, backend.clone(), &mut out)
+            .await
+            .expect("whitelist op");
+        let _: serde_json::Value = serde_json::from_slice(&out).expect("valid json");
+    }
+
+    // Write invalid config.toml (`radar_interval_minutes = 0`) and verify exit code 3 (`Findings`).
+    let cfg_path = backend_impl.paths.broomie_config_path();
+    std::fs::create_dir_all(cfg_path.parent().expect("parent")).expect("mkdir");
+    std::fs::write(
+        &cfg_path,
+        "radar_interval_minutes = 0\nrunaway_rss_mb = 0\n",
+    )
+    .expect("write invalid config");
+    let val_cli =
+        Cli::try_parse_from(["broomie", "--json", "config", "validate"]).expect("parse validate");
+    let mut val_out = Vec::new();
+    let val_err = execute_cli(val_cli, backend, &mut val_out)
+        .await
+        .expect_err("invalid config must return Findings exit error");
+    let (code, err_code, _) = crate::output::classify_error_report(&val_err);
+    assert_eq!(code, crate::output::CliExitCode::Findings);
+    assert_eq!(err_code, "config_invalid");
+}
+
+#[tokio::test]
+async fn cli_m1c_diagnostics_datasets_probalance_forensics_explain_disk_and_hooks() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let target_file = dir.path().join("sample.dat");
+    std::fs::write(&target_file, b"hello").expect("write sample");
+
+    let mut cfg = BroomieConfig::default();
+    cfg.custom_disk_hooks
+        .push(broomie_core::CustomDiskActionHook {
+            id: "open-echo".to_string(),
+            label: "Echo Target".to_string(),
+            command_template: "echo %p".to_string(),
+            dry_run_supported: true,
+        });
+
+    let backend_impl = Arc::new(M1cCaptureBackend::new(
+        dir.path(),
+        M1cBackendOverrides {
+            cfg: Some(cfg),
+            ..Default::default()
+        },
+    ));
+    let backend: Arc<dyn CoreBackend> = backend_impl.clone();
+
+    let bundle_path = dir.path().join("diag-bundle.md");
+    for argv in [
+        vec!["broomie", "diagnostics", "list", "--limit", "10", "--json"],
+        vec!["broomie", "diagnostics", "clear", "--dry-run", "--json"],
+        vec![
+            "broomie",
+            "diagnostics",
+            "bundle",
+            "--out",
+            bundle_path.to_str().expect("utf8"),
+            "--json",
+        ],
+        vec!["broomie", "datasets", "list", "--json"],
+        vec!["broomie", "probalance", "--dry-run", "--json"],
+        vec!["broomie", "forensics", "--since", "48h", "--json"],
+        vec![
+            "broomie", "explain", "process", "systemd", "--detail", "init", "--json",
+        ],
+        vec![
+            "broomie",
+            "disk",
+            "hook",
+            "open-echo",
+            target_file.to_str().expect("utf8"),
+            "--dry-run",
+            "--json",
+        ],
+        vec!["broomie", "radar", "status", "--json"],
+        vec!["broomie", "sentinel", "ack", "42", "--json"],
+        vec![
+            "broomie",
+            "quarantine",
+            "add",
+            target_file.to_str().expect("utf8"),
+            "-y",
+            "--json",
+        ],
+        vec![
+            "broomie",
+            "dev",
+            "git",
+            "--root",
+            dir.path().to_str().expect("utf8"),
+            "--optimize",
+            "--preset",
+            "lfs-prune",
+            "--dry-run",
+            "--json",
+        ],
+    ] {
+        let cli = Cli::try_parse_from(&argv).unwrap_or_else(|e| panic!("parse {argv:?}: {e}"));
+        let mut out = Vec::new();
+        execute_cli_with_policies(
+            cli,
+            backend.clone(),
+            &ConfirmPolicy::AlwaysYes,
+            &PasswordPolicy::NonInteractive,
+            &mut out,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("exec {argv:?}: {e}"));
+        let _: serde_json::Value =
+            serde_json::from_slice(&out).unwrap_or_else(|e| panic!("json {argv:?}: {e}"));
+    }
+    assert!(
+        bundle_path.exists(),
+        "diagnostics bundle file must be written"
+    );
+
+    let missing_hook =
+        Cli::try_parse_from(["broomie", "disk", "hook", "no-such-hook", "--dry-run"])
+            .expect("parse missing hook");
+    let mut err_out = Vec::new();
+    let err = execute_cli(missing_hook, backend.clone(), &mut err_out)
+        .await
+        .expect_err("missing disk hook must error");
+    let (code, err_code, _) = crate::output::classify_error_report(&err);
+    assert_eq!(code, crate::output::CliExitCode::NotFound);
+    assert_eq!(err_code, "disk_hook_not_found");
+
+    // Verify datasets install --url without --sha256 fails with Usage (exit 2).
+    let ds_bad = Cli::try_parse_from([
+        "broomie",
+        "datasets",
+        "install",
+        "nsrl-bloom-filter",
+        "--url",
+        "https://example.invalid/nsrl.bin",
+        "-y",
+    ])
+    .expect("parse datasets missing sha256");
+    let mut ds_out = Vec::new();
+    let ds_err = execute_cli(ds_bad, backend, &mut ds_out)
+        .await
+        .expect_err("datasets install --url requires --sha256");
+    let (code, _, _) = crate::output::classify_error_report(&ds_err);
+    assert_eq!(code, crate::output::CliExitCode::Usage);
+}
+
+#[tokio::test]
+async fn cli_m1c_analyze_depth_dupes_media_clean_and_semantic_exit_codes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let scan_dir = dir.path().join("tree");
+    std::fs::create_dir_all(&scan_dir).expect("mkdir tree");
+    let keeper = scan_dir.join("keeper.jpg");
+    let dup = scan_dir.join("dup.jpg");
+    std::fs::write(&keeper, vec![1u8; 2048]).expect("write keeper");
+    std::fs::write(&dup, vec![2u8; 512]).expect("write dup");
+
+    let backend_impl = Arc::new(M1cCaptureBackend::new(
+        dir.path(),
+        M1cBackendOverrides {
+            outdated_nonempty: true,
+            audit_findings: true,
+            bundle_drift: true,
+            media_clean_dupe_paths: Some((keeper.clone(), dup.clone())),
+            ..Default::default()
+        },
+    ));
+    let backend: Arc<dyn CoreBackend> = backend_impl.clone();
+
+    // 1. analyze --depth 0 (unlimited -> None) and --depth 7 (-> Some(7))
+    for (flag, expected) in [("0", None), ("7", Some(7))] {
+        let cli = Cli::try_parse_from([
+            "broomie",
+            "analyze",
+            scan_dir.to_str().expect("utf8"),
+            "--depth",
+            flag,
+            "--json",
+        ])
+        .expect("parse analyze --depth");
+        let mut out = Vec::new();
+        execute_cli(cli, backend.clone(), &mut out)
+            .await
+            .expect("analyze --depth");
+        let cmds = backend_impl.take_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                CoreCommand::ScanDisk { max_depth, .. } if *max_depth == expected
+            )),
+            "expected max_depth={expected:?} in commands: {cmds:?}"
+        );
+    }
+
+    // 2. dupes --media without --clean must keep 0 auto-selections (never emits CleanItems)
+    let media_preview = Cli::try_parse_from([
+        "broomie",
+        "dupes",
+        scan_dir.to_str().expect("utf8"),
+        "--media",
+        "--json",
+    ])
+    .expect("parse dupes --media preview");
+    let mut preview_out = Vec::new();
+    execute_cli(media_preview, backend.clone(), &mut preview_out)
+        .await
+        .expect("dupes --media preview");
+    assert!(
+        !backend_impl
+            .take_commands()
+            .iter()
+            .any(|c| matches!(c, CoreCommand::CleanItems { .. })),
+        "dupes --media without --clean must never clean"
+    );
+
+    // 3. dupes --media --clean --strategy smallest-size --dry-run -y executes opt-in safe selection
+    let media_clean = Cli::try_parse_from([
+        "broomie",
+        "dupes",
+        scan_dir.to_str().expect("utf8"),
+        "--media",
+        "--clean",
+        "--strategy",
+        "smallest-size",
+        "--dry-run",
+        "-y",
+        "--json",
+    ])
+    .expect("parse dupes --media --clean");
+    let mut clean_out = Vec::new();
+    execute_cli(media_clean, backend.clone(), &mut clean_out)
+        .await
+        .expect("dupes --media --clean --dry-run");
+    let clean_json: serde_json::Value =
+        serde_json::from_slice(&clean_out).expect("media clean json");
+    assert_eq!(
+        clean_json["media_clean"]["succeeded_count"], 1,
+        "explicit --media --clean must apply safe non-keeper preview: {clean_json:?}"
+    );
+    assert!(
+        clean_json["media_clean"]["outcomes"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|o| o["item_id"]
+                .as_str()
+                .is_some_and(|id| id.contains("dup.jpg")))),
+        "expected non-keeper dup.jpg in media_clean outcomes: {clean_json:?}"
+    );
+
+    // 4. Exit code 3 checks: outdated --exit-code, audit --fail-on-findings, bundle verify drift
+    let outdated_cli =
+        Cli::try_parse_from(["broomie", "outdated", "--exit-code", "--json"]).expect("parse");
+    let mut out = Vec::new();
+    let outdated_err = execute_cli(outdated_cli, backend.clone(), &mut out)
+        .await
+        .expect_err("outdated --exit-code must error with Findings");
+    assert_eq!(
+        crate::output::classify_error_report(&outdated_err).0,
+        crate::output::CliExitCode::Findings
+    );
+
+    let audit_cli = Cli::try_parse_from([
+        "broomie",
+        "audit",
+        "--fail-on-findings",
+        "secrets",
+        "--json",
+    ])
+    .expect("parse audit");
+    out.clear();
+    let audit_err = execute_cli(audit_cli, backend.clone(), &mut out)
+        .await
+        .expect_err("audit --fail-on-findings must error with Findings");
+    assert_eq!(
+        crate::output::classify_error_report(&audit_err).0,
+        crate::output::CliExitCode::Findings
+    );
+
+    let bundle_file = dir.path().join("baseline.json");
+    let dummy_bundle = serde_json::json!({
+        "schema_version": 1,
+        "exported_at": "2026-01-01T00:00:00Z",
+        "os": "linux",
+        "arch": "x86_64",
+        "hostname": "test",
+        "managers": [],
+        "packages": [],
+        "apps": []
+    });
+    std::fs::write(
+        &bundle_file,
+        serde_json::to_string(&dummy_bundle).expect("json"),
+    )
+    .expect("write baseline");
+    let bundle_cli = Cli::try_parse_from([
+        "broomie",
+        "bundle",
+        "verify",
+        bundle_file.to_str().expect("utf8"),
+        "--json",
+    ])
+    .expect("parse bundle verify");
+    out.clear();
+    let bundle_err = execute_cli(bundle_cli, backend, &mut out)
+        .await
+        .expect_err("bundle verify drift must error with Findings");
+    assert_eq!(
+        crate::output::classify_error_report(&bundle_err).0,
+        crate::output::CliExitCode::Findings
+    );
+}
+
+#[tokio::test]
+async fn cli_m1c_recover_additions_inline_unlock_and_paths_from_support() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let img_path = dir.path().join("disk.img");
+    std::fs::write(&img_path, vec![0xAAu8; 4096]).expect("write img");
+    let dest_dir = dir.path().join("dest");
+    std::fs::create_dir_all(&dest_dir).expect("mkdir dest");
+    let key_file = dir.path().join("unlock.key");
+    std::fs::write(&key_file, "secret-recovery-key\n").expect("write key file");
+
+    let backend_impl = Arc::new(M1cCaptureBackend::new(
+        dir.path(),
+        M1cBackendOverrides::default(),
+    ));
+    let backend: Arc<dyn CoreBackend> = backend_impl.clone();
+
+    // Test uses_unlock_credential + key-file unlock + --exec-* + lock/hex/check-dest/reload-rules/--nsrl-bloom
+    let unlock_cli = Cli::try_parse_from([
+        "broomie",
+        "recover",
+        "unlock",
+        img_path.to_str().expect("utf8"),
+        "--key-file",
+        key_file.to_str().expect("utf8"),
+        "--scan",
+        "--nsrl-bloom",
+        "--exec-partitions",
+        "--exec-search",
+        "NEEDLE",
+        "--exec-macb",
+        "--exec-hex",
+        "--hex-offset",
+        "16",
+        "--hex-length",
+        "64",
+        "--json",
+    ])
+    .expect("parse unlock with --key-file and --exec-*");
+    assert!(matches!(
+        &unlock_cli.command,
+        Some(Commands::Recover(r)) if r.command.uses_unlock_credential()
+    ));
+    let mut out = Vec::new();
+    execute_cli_with_policies(
+        unlock_cli,
+        backend.clone(),
+        &ConfirmPolicy::AlwaysYes,
+        &PasswordPolicy::NonInteractive,
+        &mut out,
+    )
+    .await
+    .expect("run recover unlock --key-file --exec-*");
+    let unlock_val: serde_json::Value = serde_json::from_slice(&out).expect("unlock json");
+    assert_eq!(unlock_val["session_closed"], true);
+    let cmds = backend_impl.take_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            CoreCommand::StartRecoveryScan {
+                nsrl_skip_known_good: Some(true),
+                ..
+            }
+        )),
+        "recover unlock --scan --nsrl-bloom must set nsrl_skip_known_good=Some(true)"
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, CoreCommand::CloseUnlockedVolume { .. })),
+        "recover unlock must close unlocked volume on exit"
+    );
+
+    // Symlink key-file must be refused cleanly
+    #[cfg(unix)]
+    {
+        let link_key = dir.path().join("link.key");
+        std::os::unix::fs::symlink(&key_file, &link_key).expect("symlink");
+        let link_cli = Cli::try_parse_from([
+            "broomie",
+            "recover",
+            "hex",
+            img_path.to_str().expect("utf8"),
+            "--unlock-key-file",
+            link_key.to_str().expect("utf8"),
+        ])
+        .expect("parse hex inline unlock symlink");
+        let mut link_out = Vec::new();
+        assert!(
+            execute_cli_with_policies(
+                link_cli,
+                backend.clone(),
+                &ConfirmPolicy::AlwaysYes,
+                &PasswordPolicy::NonInteractive,
+                &mut link_out,
+            )
+            .await
+            .is_err(),
+            "symlinked --unlock-key-file must be rejected"
+        );
+    }
+
+    for argv in [
+        vec!["broomie", "recover", "lock", "unlock-1", "--json"],
+        vec![
+            "broomie",
+            "recover",
+            "hex",
+            img_path.to_str().expect("utf8"),
+            "--offset",
+            "0",
+            "--length",
+            "32",
+            "--json",
+        ],
+        vec![
+            "broomie",
+            "recover",
+            "check-dest",
+            img_path.to_str().expect("utf8"),
+            dest_dir.to_str().expect("utf8"),
+            "--json",
+        ],
+        vec!["broomie", "recover", "reload-rules", "--json"],
+    ] {
+        let cli = Cli::try_parse_from(&argv).expect("parse recover addition");
+        out.clear();
+        execute_cli(cli, backend.clone(), &mut out)
+            .await
+            .unwrap_or_else(|e| panic!("exec {argv:?}: {e}"));
+        let _: serde_json::Value = serde_json::from_slice(&out).expect("json");
+    }
+
+    // parse_paths_from_bytes tests (line-delimited & NUL-delimited)
+    let lines = crate::commands::parse_paths_from_bytes(b" /tmp/a \n\n/tmp/b\r\n", false)
+        .expect("parse newline paths");
+    assert_eq!(
+        lines,
+        vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]
+    );
+    let nulled = crate::commands::parse_paths_from_bytes(b"/tmp/a b\0/tmp/c\0\0", true)
+        .expect("parse nul paths");
+    assert_eq!(
+        nulled,
+        vec![PathBuf::from("/tmp/a b"), PathBuf::from("/tmp/c")]
+    );
+
+    // Missing startup ID fails fast with NotFound (exit 5), while non-TTY mutating gates fail with Usage (exit 2)
+    let startup_missing = Cli::try_parse_from(["broomie", "startup", "enable", "foo.service"])
+        .expect("parse startup enable");
+    out.clear();
+    let startup_err = execute_cli_with_policies(
+        startup_missing,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &PasswordPolicy::NonInteractive,
+        &mut out,
+    )
+    .await
+    .expect_err("missing startup entry must fail with NotFound");
+    assert_eq!(
+        crate::output::classify_error_report(&startup_err).0,
+        crate::output::CliExitCode::NotFound
+    );
+
+    for argv in [
+        vec!["broomie", "autostart", "enable"],
+        vec!["broomie", "hygiene", "install-timer"],
+        vec!["broomie", "triggers", "remove", "rule-1"],
+    ] {
+        let cli = Cli::try_parse_from(&argv).expect("parse confirm gate");
+        out.clear();
+        let err = execute_cli_with_policies(
+            cli,
+            backend.clone(),
+            &ConfirmPolicy::RefuseNonInteractive,
+            &PasswordPolicy::NonInteractive,
+            &mut out,
+        )
+        .await
+        .expect_err("non-TTY mutating command without -y/--dry-run must error");
+        assert_eq!(
+            crate::output::classify_error_report(&err).0,
+            crate::output::CliExitCode::Usage
+        );
+    }
 }

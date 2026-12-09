@@ -12,13 +12,13 @@ use crate::output::{format_bytes, pad_display, write_json};
 /// Dispatches `broomie sleep <list|sleep|wake>`.
 pub async fn run_sleep(
     args: SleepArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     let dry_run = args.dry_run;
     let yes = args.yes;
-    let json = args.json;
 
     match args.command {
         SleepSubcommand::List => run_sleep_list(json, backend, out).await,

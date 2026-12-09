@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::cli::{RulesArgs, RulesSubcommand};
 use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
-use crate::output::{pad_display, write_json};
+use crate::output::{CliExitError, pad_display, write_json};
 
 #[derive(Debug, Clone, Serialize)]
 struct CommunityRuleInstalledOutput {
@@ -22,26 +22,25 @@ struct CommunityRuleInstalledOutput {
 /// Dispatches `broomie rules <import-cleanerml|install>`.
 pub async fn run_rules(
     args: RulesArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     match args.command {
-        RulesSubcommand::ImportCleanerml { xml_file, json } => {
+        RulesSubcommand::ImportCleanerml { xml_file } => {
             run_import_cleanerml(xml_file, json, backend, out).await
         }
         RulesSubcommand::Install {
             toml_file,
             dry_run,
             yes,
-            json,
         } => run_install_rule(toml_file, dry_run, yes, json, backend, confirm, out).await,
         RulesSubcommand::ImportWinapp2 {
             ini_file,
             sha256,
             dry_run,
             yes,
-            json,
         } => run_import_winapp2(ini_file, sha256, dry_run, yes, json, backend, confirm, out).await,
     }
 }
@@ -104,7 +103,7 @@ async fn run_install_rule(
     if !dry_run && !yes {
         let prompt = format!("Validate and install community rule pack `{filename}`?");
         if !confirm.confirm_action(&prompt, "community rule install")? {
-            return Err(miette!("community rule install aborted by user"));
+            return Err(CliExitError::cancelled("community rule install aborted by user").into());
         }
     }
 
@@ -180,7 +179,7 @@ async fn run_import_winapp2(
         let prompt =
             format!("Transpile, lint, and install Winapp2.ini rule pack `{source_label}`?");
         if !confirm.confirm_action(&prompt, "winapp2 import")? {
-            return Err(miette!("winapp2 import aborted by user"));
+            return Err(CliExitError::cancelled("winapp2 import aborted by user").into());
         }
     }
 
