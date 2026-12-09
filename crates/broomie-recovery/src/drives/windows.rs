@@ -16,7 +16,7 @@ use crate::model::PartitionScheme;
 use crate::model::{DestinationCheck, DriveEntry, RecoveryError};
 
 #[cfg(target_os = "windows")]
-pub fn open_readonly_device(path: &Path) -> std::io::Result<std::fs::File> {
+fn open_readonly_raw_handle(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
@@ -64,6 +64,15 @@ pub fn open_readonly_device(path: &Path) -> std::io::Result<std::fs::File> {
 
     // SAFETY: `handle` was just created by `CreateFileW` and ownership transfers to `File`.
     Ok(unsafe { std::fs::File::from_raw_handle(handle as std::os::windows::io::RawHandle) })
+}
+
+#[cfg(target_os = "windows")]
+pub fn open_readonly_device(path: &Path) -> std::io::Result<std::fs::File> {
+    open_readonly_device_with_vss_fallback(
+        path,
+        open_readonly_raw_handle,
+        query_vss_shadows_readonly,
+    )
 }
 
 #[cfg(target_os = "windows")]
@@ -720,6 +729,216 @@ pub(crate) fn parse_volume_disk_extents_bytes(
         set.insert(disk_num);
     }
     Some(set)
+}
+
+/// Extracts a normalized Windows drive letter root (e.g. `"C:"`) from raw volume paths such as
+/// `\\.\C:`, `\\?\C:`, `C:`, or `C:\`. Returns `None` for physical drives or shadow copy paths.
+#[must_use]
+pub fn parse_windows_drive_letter_path(path: &Path) -> Option<String> {
+    let raw = path.to_string_lossy();
+    let trimmed = raw
+        .strip_prefix(r"\\.\")
+        .or_else(|| raw.strip_prefix(r"\\?\"))
+        .unwrap_or(raw.as_ref())
+        .trim_end_matches(['\\', '/']);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
+/// Validates and normalizes a Windows VSS shadow copy device path
+/// (`\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy<N>`).
+#[must_use]
+pub fn is_valid_vss_shadow_device_path(candidate: &str) -> bool {
+    let trimmed = candidate.trim().trim_end_matches('\\');
+    const PREFIX: &str = r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy";
+    if trimmed.len() <= PREFIX.len() || !trimmed[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+        return false;
+    }
+    let suffix = &trimmed[PREFIX.len()..];
+    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn shadow_copy_number(path: &str) -> u64 {
+    const PREFIX_LEN: usize = r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy".len();
+    path.trim()
+        .trim_end_matches('\\')
+        .get(PREFIX_LEN..)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Parses read-only `vssadmin list shadows` stdout into validated VSS shadow copy paths
+/// (`\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy<N>`), optionally filtered by `volume_letter`
+/// (e.g. `"C:"`), sorted newest (highest shadow index) first.
+#[must_use]
+pub fn parse_vss_shadow_copy_paths(output: &str, volume_letter: Option<&str>) -> Vec<String> {
+    let target_vol = volume_letter
+        .and_then(|v| parse_windows_drive_letter_path(Path::new(v)))
+        .map(|v| format!("({v})"));
+
+    let mut current_vol_matches = target_vol.is_none();
+    let mut paths: Vec<String> = Vec::new();
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(ref want) = target_vol {
+            if line.to_ascii_lowercase().starts_with("original volume:") {
+                current_vol_matches = line
+                    .to_ascii_uppercase()
+                    .contains(&want.to_ascii_uppercase());
+                continue;
+            }
+            if line
+                .to_ascii_lowercase()
+                .starts_with("contents of shadow copy set")
+            {
+                current_vol_matches = false;
+                continue;
+            }
+        }
+        if !current_vol_matches {
+            continue;
+        }
+        if let Some(pos) = line.find(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy") {
+            let candidate = line[pos..].trim().trim_end_matches(['\\', '"', '\'']);
+            if is_valid_vss_shadow_device_path(candidate)
+                && !paths.iter().any(|p| p.eq_ignore_ascii_case(candidate))
+            {
+                paths.push(candidate.to_string());
+            }
+        }
+    }
+
+    paths.sort_by_key(|p| std::cmp::Reverse(shadow_copy_number(p)));
+    paths
+}
+
+/// Parses read-only WMI/CIM JSON output from `Get-CimInstance Win32_ShadowCopy | Select-Object
+/// DeviceObject,VolumeName | ConvertTo-Json` into validated VSS shadow copy paths, sorted newest
+/// first.
+#[must_use]
+pub fn parse_vss_cim_shadow_copies_json(
+    json_str: &str,
+    volume_letter: Option<&str>,
+) -> Vec<String> {
+    let trimmed = json_str.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return Vec::new();
+    };
+    let items: Vec<&serde_json::Value> = match &val {
+        serde_json::Value::Array(arr) => arr.iter().collect(),
+        serde_json::Value::Object(_) => vec![&val],
+        _ => return Vec::new(),
+    };
+    let want_vol = volume_letter.and_then(|v| parse_windows_drive_letter_path(Path::new(v)));
+    let mut out = Vec::new();
+    for item in items {
+        let Some(dev) = item.get("DeviceObject").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if let Some(ref want) = want_vol
+            && let Some(vol_name) = item.get("VolumeName").and_then(|v| v.as_str())
+        {
+            let upper = vol_name.to_ascii_uppercase();
+            if !upper.contains(&want.to_ascii_uppercase()) && !upper.starts_with(r"\\?\VOLUME{") {
+                continue;
+            }
+        }
+        let normalized = dev.trim().trim_end_matches('\\');
+        if is_valid_vss_shadow_device_path(normalized)
+            && !out
+                .iter()
+                .any(|p: &String| p.eq_ignore_ascii_case(normalized))
+        {
+            out.push(normalized.to_string());
+        }
+    }
+    out.sort_by_key(|p| std::cmp::Reverse(shadow_copy_number(p)));
+    out
+}
+
+/// Returns `true` when an `std::io::Error` represents Windows `ERROR_ACCESS_DENIED` (`5`),
+/// `ERROR_SHARING_VIOLATION` (`32`), or `ErrorKind::PermissionDenied`.
+#[must_use]
+pub fn is_windows_lock_or_access_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32))
+}
+
+/// Attempts to open `path` strictly read-only via `open_fn`. If `open_fn` fails with
+/// `ERROR_ACCESS_DENIED` (`5`) or `ERROR_SHARING_VIOLATION` (`32`) on a Windows drive-letter
+/// volume path (`\\.\C:`), queries existing read-only VSS shadow copy paths via `query_vss` and
+/// opens the newest available shadow copy read-only (`O_RDONLY` / `GENERIC_READ`).
+pub fn open_readonly_device_with_vss_fallback<T, FOpen, FQuery>(
+    path: &Path,
+    mut open_fn: FOpen,
+    mut query_vss: FQuery,
+) -> std::io::Result<T>
+where
+    FOpen: FnMut(&Path) -> std::io::Result<T>,
+    FQuery: FnMut(&str) -> Vec<String>,
+{
+    match open_fn(path) {
+        Ok(handle) => Ok(handle),
+        Err(orig_err) => {
+            if !is_windows_lock_or_access_error(&orig_err) {
+                return Err(orig_err);
+            }
+            let Some(vol_letter) = parse_windows_drive_letter_path(path) else {
+                return Err(orig_err);
+            };
+            let shadows = query_vss(&vol_letter);
+            for shadow_path in shadows {
+                if !is_valid_vss_shadow_device_path(&shadow_path) {
+                    continue;
+                }
+                if let Ok(handle) = open_fn(Path::new(&shadow_path)) {
+                    return Ok(handle);
+                }
+            }
+            Err(orig_err)
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn query_vss_shadows_readonly(vol_letter: &str) -> Vec<String> {
+    use std::process::Command;
+    // Strictly read-only query of existing shadow copies (never creates/deletes snapshots).
+    if let Ok(out) = Command::new("vssadmin")
+        .args(["list", "shadows", &format!("/for={vol_letter}")])
+        .output()
+        && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let parsed = parse_vss_shadow_copy_paths(&stdout, Some(vol_letter));
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    if let Ok(out) = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-CimInstance Win32_ShadowCopy | Select-Object DeviceObject,VolumeName | ConvertTo-Json -Compress",
+        ])
+        .output()
+        && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        return parse_vss_cim_shadow_copies_json(&stdout, Some(vol_letter));
+    }
+    Vec::new()
 }
 
 #[cfg(test)]

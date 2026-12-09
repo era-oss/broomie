@@ -1783,6 +1783,8 @@ pub enum VirtualRaidLayout {
     Raid10Near,
     /// RAID-10 far copy layout.
     Raid10Far,
+    /// RAID-10 offset copy layout (`mdadm` `0x10000` layout flag).
+    Raid10Offset,
 }
 
 /// Specification of a single member disk/image slot in a Virtual RAID array.

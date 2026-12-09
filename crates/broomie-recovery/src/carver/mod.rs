@@ -29,7 +29,9 @@ pub use crate::carver::formats::{
     supported_carving_formats,
 };
 pub use crate::carver::metadata_naming::extract_metadata_filename;
-use crate::carver::validation::{CandidateEnd, ValidationScratch, validate_candidate_in_window};
+use crate::carver::validation::{
+    CandidateEnd, ValidationScratch, try_validate_bifragment_extents, validate_candidate_in_window,
+};
 use crate::drives::check_destination;
 use crate::fs_meta::{FreeExtentMap, compute_recoverability};
 use crate::io_engine::{AlignedBounceBuffer, ReadAt, ResilientReader, stream_extents_to_writer};
@@ -46,6 +48,26 @@ use crate::safety::{
 
 pub const CARVE_WINDOW_BYTES: usize = 8 * 1024 * 1024;
 pub const CARVE_OVERLAP_BYTES: usize = 65_536;
+
+/// Additional options controlling Tier 4 file carving behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CarveOptions {
+    /// When `true`, disables sector/cluster alignment filtering so headers at arbitrary byte
+    /// offsets (e.g., shifted partitions or unaligned raw dumps) are scanned and validated.
+    pub unaligned_mode: bool,
+    /// When `true`, attempts bi-fragment continuation recovery across free-extent boundaries
+    /// for fragmented JPEG, MP4 (`IsoBmff`), and PDF files.
+    pub bi_fragment_recovery: bool,
+}
+
+impl Default for CarveOptions {
+    fn default() -> Self {
+        Self {
+            unaligned_mode: false,
+            bi_fragment_recovery: true,
+        }
+    }
+}
 
 /// Output returned by [`carve_source`].
 pub struct CarveOutput {
@@ -110,6 +132,41 @@ where
     P: FnMut(RecoveryScanProgress),
     C: FnMut(&RecoveryCandidate),
 {
+    carve_source_with_options(
+        reader,
+        sector_size,
+        config,
+        free_map,
+        existing_offsets,
+        next_candidate_id,
+        start_offset,
+        CarveOptions::default(),
+        cancel,
+        on_progress,
+        on_candidate,
+    )
+}
+
+/// Resumable carving entry point with explicit [`CarveOptions`] (including opt-in
+/// `unaligned_mode` for shifted/non-sector-aligned partitions and `bi_fragment_recovery`).
+#[allow(clippy::too_many_arguments)]
+pub fn carve_source_with_options<P, C>(
+    reader: &dyn ReadAt,
+    sector_size: u32,
+    config: &RecoveryScanConfig,
+    free_map: Option<&FreeExtentMap>,
+    existing_offsets: &HashSet<u64>,
+    next_candidate_id: &mut u64,
+    start_offset: u64,
+    options: CarveOptions,
+    cancel: &CancellationToken,
+    on_progress: P,
+    on_candidate: C,
+) -> Result<CarveOutput, RecoveryError>
+where
+    P: FnMut(RecoveryScanProgress),
+    C: FnMut(&RecoveryCandidate),
+{
     carve_source_with_prefilter(
         reader,
         sector_size,
@@ -118,8 +175,45 @@ where
         existing_offsets,
         next_candidate_id,
         start_offset,
+        options,
         default_external_matcher(),
         &DEFAULT_COMBINED_PREFILTER,
+        cancel,
+        on_progress,
+        on_candidate,
+    )
+}
+
+/// Convenience wrapper enabling unaligned byte-offset header scanning mode (`unaligned_mode =
+/// true`) for shifted partitions and raw images.
+#[allow(clippy::too_many_arguments)]
+pub fn carve_source_unaligned<P, C>(
+    reader: &dyn ReadAt,
+    sector_size: u32,
+    config: &RecoveryScanConfig,
+    free_map: Option<&FreeExtentMap>,
+    existing_offsets: &HashSet<u64>,
+    next_candidate_id: &mut u64,
+    cancel: &CancellationToken,
+    on_progress: P,
+    on_candidate: C,
+) -> Result<CarveOutput, RecoveryError>
+where
+    P: FnMut(RecoveryScanProgress),
+    C: FnMut(&RecoveryCandidate),
+{
+    carve_source_with_options(
+        reader,
+        sector_size,
+        config,
+        free_map,
+        existing_offsets,
+        next_candidate_id,
+        0,
+        CarveOptions {
+            unaligned_mode: true,
+            bi_fragment_recovery: true,
+        },
         cancel,
         on_progress,
         on_candidate,
@@ -155,6 +249,7 @@ where
         existing_offsets,
         next_candidate_id,
         start_offset,
+        CarveOptions::default(),
         external_matcher,
         combined,
         cancel,
@@ -172,6 +267,7 @@ fn carve_source_with_prefilter<P, C>(
     existing_offsets: &HashSet<u64>,
     next_candidate_id: &mut u64,
     start_offset: u64,
+    options: CarveOptions,
     external_matcher: &ExternalCarvingMatcher,
     prefilter: &CombinedPrefilter,
     cancel: &CancellationToken,
@@ -250,6 +346,7 @@ where
     let mut ctx = CarveScanCtx {
         reader,
         config,
+        options,
         free_map,
         external_matcher,
         prefilter,
@@ -617,6 +714,7 @@ static DEFAULT_COMBINED_PREFILTER: LazyLock<CombinedPrefilter> =
 struct CarveScanCtx<'a, P, C> {
     reader: &'a dyn ReadAt,
     config: &'a RecoveryScanConfig,
+    options: CarveOptions,
     free_map: Option<&'a FreeExtentMap>,
     external_matcher: &'a ExternalCarvingMatcher,
     prefilter: &'a CombinedPrefilter,
@@ -651,7 +749,7 @@ where
     let mut resilient = ResilientReader::new(ctx.reader, sector_size)?;
     let mut buf = AlignedBounceBuffer::new(CARVE_WINDOW_BYTES, sec_align as usize);
 
-    for area in ranges {
+    for (area_idx, area) in ranges.iter().enumerate() {
         if cancel.is_cancelled() {
             ctx.cancelled = true;
             break;
@@ -692,10 +790,12 @@ where
             }
 
             let window = &buf.as_slice()[..read_n];
+            let remaining_ranges = &ranges[area_idx + 1..];
             let (scanned_idx, next_jump) = scan_window_simd(
                 window,
                 cursor,
                 area_end,
+                remaining_ranges,
                 jump_to,
                 |s, l| resilient.overlaps_bad_range(s, l),
                 ctx,
@@ -950,10 +1050,12 @@ where
 
                 let read_n = resp.read_n;
                 let window = &resp.buf.as_slice()[..read_n];
+                let remaining_ranges = &ranges[area_idx + 1..];
                 let (scanned_idx, next_jump) = scan_window_simd(
                     window,
                     cursor,
                     area_end,
+                    remaining_ranges,
                     jump_to,
                     |s, l| range_overlaps_btree(&local_bad_ranges, s, l),
                     ctx,
@@ -1043,6 +1145,7 @@ fn scan_window_simd<P, C, B>(
     window: &[u8],
     cursor: u64,
     area_end: u64,
+    remaining_ranges: &[Extent],
     mut jump_to: u64,
     overlaps_bad: B,
     ctx: &mut CarveScanCtx<'_, P, C>,
@@ -1170,7 +1273,7 @@ where
         if cand_start < ctx.start_offset
             || cand_start < jump_to
             || ctx.seen_starts.contains(&cand_start)
-            || ctx.cluster_tracker.rejects_offset(cand_start)
+            || (!ctx.options.unaligned_mode && ctx.cluster_tracker.rejects_offset(cand_start))
         {
             continue;
         }
@@ -1262,6 +1365,74 @@ where
                     {
                         ctx.reached_cap = true;
                         return (idx, jump_to);
+                    }
+                } else if ctx.options.bi_fragment_recovery
+                    && !remaining_ranges.is_empty()
+                    && matches!(format, FormatId::Jpeg | FormatId::IsoBmff | FormatId::Pdf)
+                    && let Some((bi_extents, bi_outcome)) = try_validate_bifragment_extents(
+                        ctx.reader,
+                        format,
+                        cand_start,
+                        area_end,
+                        ctx.max_file_size.min(spec.max_size),
+                        remaining_ranges,
+                        cancel,
+                    )
+                {
+                    let total_len: u64 = bi_extents.iter().map(|e| e.length).sum();
+                    if total_len >= spec.min_size
+                        && !bi_extents.iter().any(|e| overlaps_bad(e.offset, e.length))
+                        && ctx.config.categories.contains(bi_outcome.category)
+                    {
+                        if bi_outcome.level == ValidationLevel::Validated
+                            && !ctx.options.unaligned_mode
+                        {
+                            ctx.cluster_tracker.record_validated(cand_start);
+                        }
+                        let recoverability = if let Some(fm) = ctx.free_map {
+                            compute_recoverability(&bi_extents, Some(fm), ctx.reader, None)
+                        } else {
+                            Recoverability::Unverified
+                        };
+                        let id = *ctx.next_candidate_id;
+                        *ctx.next_candidate_id += 1;
+                        ctx.seen_starts.insert(cand_start);
+                        let frag1_len = bi_extents[0].length;
+                        let original_name = try_extract_candidate_name(
+                            ctx.reader,
+                            cand_start,
+                            total_len,
+                            bi_outcome.extension,
+                            &window[start_in_win..],
+                            id,
+                        );
+                        let candidate = RecoveryCandidate {
+                            id,
+                            tier: RecoveryTier::RawCarving,
+                            kind: format!("{} (Fragmented)", bi_outcome.kind),
+                            category: bi_outcome.category,
+                            extension: bi_outcome.extension.to_string(),
+                            original_name,
+                            virtual_path: None,
+                            offset: cand_start,
+                            extents: bi_extents,
+                            size_bytes: total_len,
+                            validation: bi_outcome.level,
+                            recoverability,
+                            timestamps: RecoveryTimestamps::default(),
+                            resident_data: None,
+                        };
+                        (ctx.on_candidate)(&candidate);
+                        ctx.candidates.push(candidate);
+                        jump_to = cand_start.saturating_add(frag1_len);
+                        if ctx
+                            .config
+                            .max_candidates
+                            .is_some_and(|cap| ctx.candidates.len() >= cap)
+                        {
+                            ctx.reached_cap = true;
+                            return (idx, jump_to);
+                        }
                     }
                 } else if matches!(outcome.end, CandidateEnd::Invalid) {
                     ctx.rejected_builtin_starts.insert((cand_start, format));

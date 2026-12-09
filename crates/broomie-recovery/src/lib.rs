@@ -48,13 +48,18 @@ pub use aead::{
     encrypt_chacha20_poly1305, fill_os_csprng,
 };
 pub use carver::{
-    CompiledExternalRule, EMBEDDED_CARVING_RULES_TOML, ExternalCarvingMatcher,
-    MAX_EXTERNAL_HEADER_OFFSET, carve_source, carve_source_from_offset,
-    carve_source_with_external_matcher, export_candidates, extract_metadata_filename,
-    load_external_carving_rules, loaded_external_carving_rule_count, parse_external_carving_rules,
-    supported_carving_format_count, supported_carving_formats,
+    CarveOptions, CompiledExternalRule, EMBEDDED_CARVING_RULES_TOML, ExternalCarvingMatcher,
+    MAX_EXTERNAL_HEADER_OFFSET, carve_source, carve_source_from_offset, carve_source_unaligned,
+    carve_source_with_external_matcher, carve_source_with_options, export_candidates,
+    extract_metadata_filename, load_external_carving_rules, loaded_external_carving_rule_count,
+    parse_external_carving_rules, supported_carving_format_count, supported_carving_formats,
 };
-pub use crypto_unlock::{UnlockedVolumeReadAt, unlock_encrypted_source_in_ram};
+pub use crypto_unlock::{
+    ExtendedContainerKind, UnlockedVolumeReadAt, VeraCryptUnlockOptions,
+    elephant_diffuser_decrypt_sector, elephant_diffuser_encrypt_sector, unlock_corestorage_in_ram,
+    unlock_encrypted_source_in_ram, unlock_extended_container_in_ram, unlock_luks1_in_ram,
+    unlock_veracrypt_in_ram,
+};
 pub use drives::{
     check_destination, enforce_smart_recovery_gate, evaluate_smartctl_json_status, inspect_source,
     is_raw_block_device_path, list_drives, open_source_readonly, probe_source_smart_status,
@@ -118,9 +123,13 @@ pub use vault::{
     vault_restore_entry,
 };
 pub use virtual_raid::{
-    MDADM_V12_MAGIC, MDADM_V12_OFFSET, MdadmV12Superblock, ShrSliceBand, SynologyShrLayer,
-    SynologyShrMember, VirtualRaidIoCursor, VirtualRaidReader, compute_raid6_pq_into,
+    Lvm2LogicalVolume, Lvm2LogicalVolumeReader, Lvm2PvLabel, Lvm2Segment, Lvm2SegmentType,
+    Lvm2StripeLeg, Lvm2VgMetadata, Lvm2VgPhysicalVolume, MDADM_V12_MAGIC, MDADM_V12_OFFSET,
+    MdadmSuperblockVersion, MdadmV12Superblock, ShrSliceBand, SynologyShrLayer, SynologyShrMember,
+    VirtualRaidIoCursor, VirtualRaidReader, compute_raid6_pq_into, parse_lvm2_mda_ascii,
+    parse_lvm2_pv_label, parse_mdadm_superblock_from_reader, parse_mdadm_v1_superblock_slice,
     parse_mdadm_v12_superblock, parse_mdadm_v12_superblock_from_reader,
+    parse_mdadm_v090_superblock, read_lvm2_mda_text,
 };
 
 use drives::detect_encryption_from_header;

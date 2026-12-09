@@ -1,5 +1,6 @@
-//! Pure-Rust strictly read-only in-RAM volume decryption for **LUKS2**, **BitLocker**, and
-//! **APFS FileVault** containers.
+//! Pure-Rust strictly read-only in-RAM volume decryption for **LUKS1**, **LUKS2**, **VeraCrypt**,
+//! **BitLocker** (including **Elephant Diffuser**), **APFS FileVault**, and **Apple CoreStorage**
+//! containers.
 //!
 //! # Security & Safety Invariants
 //! - **Zero disk writes:** Operates exclusively over `Arc<dyn ReadAt>` (`O_RDONLY` / in-memory).
@@ -9,9 +10,6 @@
 //!   parallelism (`<= 16`), iterations (`<= 64`), PBKDF2 iterations (`<= 10_000_000`), and LUKS
 //!   AFsplitter stripes (`1..=16_384`), rejecting out-of-bounds headers with
 //!   [`RecoveryError::InvalidFormat`].
-//! - **Legacy Elephant Diffuser rejection:** BitLocker volumes using legacy AES-CBC with Elephant
-//!   Diffuser (`0x8000` / `0x8001`) are explicitly rejected with
-//!   [`RecoveryError::UnsupportedFilesystem`].
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -38,20 +36,40 @@ const BITLOCKER_STRETCH_ITERATIONS: u64 = 1_048_576;
 const MAX_LUKS2_HEADER_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_KEYSLOT_AREA_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Extended container format classification for in-RAM read-only unlock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExtendedContainerKind {
+    /// Linux LUKS1 container (`LUKS\xba\xbe` v1).
+    Luks1,
+    /// Linux LUKS2 container (`LUKS\xba\xbe` v2).
+    Luks2,
+    /// VeraCrypt encrypted volume (512-byte encrypted header).
+    VeraCrypt,
+    /// Microsoft BitLocker volume (`-FVE-FS-`, including legacy Elephant Diffuser).
+    BitLocker,
+    /// Apple APFS FileVault (`NXSB` encrypted volume).
+    FileVault,
+    /// Apple CoreStorage (`CS` LVG/LVF encrypted volume).
+    CoreStorage,
+}
+
 #[derive(Clone, Copy)]
 enum VolumeCipherMode {
     AesXts { iv_tweak: u64 },
     AesCbcPlain64 { iv_tweak: u64 },
     AesCbcEssivSha256 { iv_tweak: u64, essiv_key: [u8; 32] },
     AesCbcBitlocker,
+    AesCbcBitlockerElephant { diffuser_key: [u8; 32] },
 }
 
 /// Strictly read-only random-access reader decrypting sectors on demand in RAM from an underlying
-/// encrypted container (`LUKS2`, `BitLocker`, or `FileVault`) with zero disk persistence.
+/// encrypted container (`LUKS1`, `LUKS2`, `VeraCrypt`, `BitLocker`, `FileVault`, or `CoreStorage`)
+/// with zero disk persistence.
 pub struct UnlockedVolumeReadAt {
     inner: Arc<dyn ReadAt>,
     data_offset: u64,
     info: UnlockVolumeInfo,
+    extended_kind: ExtendedContainerKind,
     cipher_mode: VolumeCipherMode,
     volume_key: Zeroizing<Vec<u8>>,
     /// Optional plaintext boot-sector / header overlay (e.g. BitLocker `VOLUME_HEADER_BLOCK` at
@@ -73,8 +91,10 @@ impl std::fmt::Debug for UnlockedVolumeReadAt {
 impl Drop for UnlockedVolumeReadAt {
     fn drop(&mut self) {
         self.volume_key.zeroize();
-        if let VolumeCipherMode::AesCbcEssivSha256 { essiv_key, .. } = &mut self.cipher_mode {
-            essiv_key.zeroize();
+        match &mut self.cipher_mode {
+            VolumeCipherMode::AesCbcEssivSha256 { essiv_key, .. } => essiv_key.zeroize(),
+            VolumeCipherMode::AesCbcBitlockerElephant { diffuser_key } => diffuser_key.zeroize(),
+            _ => {}
         }
     }
 }
@@ -84,6 +104,12 @@ impl UnlockedVolumeReadAt {
     #[must_use]
     pub fn info(&self) -> &UnlockVolumeInfo {
         &self.info
+    }
+
+    /// Returns the exact extended container format that was unlocked.
+    #[must_use]
+    pub const fn extended_kind(&self) -> ExtendedContainerKind {
+        self.extended_kind
     }
 
     fn decrypt_sector(&self, sector_idx: u64, sector_buf: &mut [u8]) -> std::io::Result<()> {
@@ -124,6 +150,21 @@ impl UnlockedVolumeReadAt {
                 })?;
                 fvek_aes.encrypt_block(&mut iv);
                 aes_cbc_decrypt_in_place(&self.volume_key, &iv, sector_buf).map_err(|e| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
+                })
+            }
+            VolumeCipherMode::AesCbcBitlockerElephant { diffuser_key } => {
+                let byte_off = sector_idx.saturating_mul(u64::from(self.info.sector_size));
+                let mut iv = [0u8; 16];
+                iv[..8].copy_from_slice(&byte_off.to_le_bytes());
+                let fvek_aes = AesKey::new(&self.volume_key).map_err(|e| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
+                })?;
+                fvek_aes.encrypt_block(&mut iv);
+                aes_cbc_decrypt_in_place(&self.volume_key, &iv, sector_buf).map_err(|e| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
+                })?;
+                elephant_diffuser_decrypt_sector(diffuser_key, byte_off, sector_buf).map_err(|e| {
                     std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
                 })
             }
@@ -199,9 +240,9 @@ impl ReadAt for UnlockedVolumeReadAt {
     }
 }
 
-/// Unlocks an encrypted **LUKS2**, **BitLocker**, or **APFS FileVault** container strictly
-/// read-only in RAM and returns an [`UnlockedVolumeReadAt`] composable with
-/// [`crate::scan_source_reader`].
+/// Unlocks an encrypted **LUKS1**, **LUKS2**, **BitLocker** (including Elephant Diffuser),
+/// **APFS FileVault**, or **Apple CoreStorage** container strictly read-only in RAM and returns an
+/// [`UnlockedVolumeReadAt`] composable with [`crate::scan_source_reader`].
 pub fn unlock_encrypted_source_in_ram(
     reader: Arc<dyn ReadAt>,
     cred: &UnlockCredential,
@@ -212,12 +253,13 @@ pub fn unlock_encrypted_source_in_ram(
 
     if head.len() >= 8 && &head[0..6] == b"LUKS\xba\xbe" {
         let ver = u16::from_be_bytes([head[6], head[7]]);
-        if ver != 2 {
-            return Err(RecoveryError::UnsupportedFilesystem(format!(
-                "LUKS version {ver} is unsupported; only LUKS2 is supported for in-RAM unlock"
-            )));
-        }
-        return unlock_luks2(reader, cred);
+        return match ver {
+            1 => unlock_luks1_in_ram(reader, cred),
+            2 => unlock_luks2(reader, cred),
+            _ => Err(RecoveryError::UnsupportedFilesystem(format!(
+                "LUKS version {ver} is unsupported; only LUKS1 and LUKS2 are supported for in-RAM unlock"
+            ))),
+        };
     }
 
     if head.len() >= 11 && &head[3..11] == b"-FVE-FS-" {
@@ -228,10 +270,35 @@ pub fn unlock_encrypted_source_in_ram(
         return unlock_filevault_apfs(reader, cred);
     }
 
+    if head.len() >= 0x60 && &head[0x58..0x5A] == b"CS" {
+        return unlock_corestorage_in_ram(reader, cred);
+    }
+
     Err(RecoveryError::InvalidFormat(
-        "unrecognized encrypted volume header (expected LUKS2, BitLocker -FVE-FS-, or APFS FileVault NXSB)"
+        "unrecognized encrypted volume header (expected LUKS1/LUKS2, BitLocker -FVE-FS-, APFS FileVault NXSB, or Apple CoreStorage CS)"
             .to_string(),
     ))
+}
+
+/// Unlocks any supported encrypted container including headerless **VeraCrypt** volumes (when
+/// `kind_hint` is `Some(ExtendedContainerKind::VeraCrypt)`).
+pub fn unlock_extended_container_in_ram(
+    reader: Arc<dyn ReadAt>,
+    cred: &UnlockCredential,
+    kind_hint: Option<ExtendedContainerKind>,
+    veracrypt_opts: VeraCryptUnlockOptions,
+) -> Result<UnlockedVolumeReadAt, RecoveryError> {
+    match kind_hint {
+        Some(ExtendedContainerKind::Luks1) => unlock_luks1_in_ram(reader, cred),
+        Some(ExtendedContainerKind::Luks2) => unlock_luks2(reader, cred),
+        Some(ExtendedContainerKind::VeraCrypt) => {
+            unlock_veracrypt_in_ram(reader, cred, veracrypt_opts)
+        }
+        Some(ExtendedContainerKind::BitLocker) => unlock_bitlocker(reader, cred),
+        Some(ExtendedContainerKind::FileVault) => unlock_filevault_apfs(reader, cred),
+        Some(ExtendedContainerKind::CoreStorage) => unlock_corestorage_in_ram(reader, cred),
+        None => unlock_encrypted_source_in_ram(reader, cred),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -608,6 +675,7 @@ fn unlock_luks2(
                     inner: reader,
                     data_offset: seg.offset,
                     info,
+                    extended_kind: ExtendedContainerKind::Luks2,
                     cipher_mode: vol_mode,
                     volume_key: candidate_vk,
                     plaintext_ranges: Vec::new(),
@@ -697,9 +765,11 @@ fn decrypt_with_mode(
             aes.encrypt_block(&mut iv);
             aes_cbc_decrypt_in_place(key, &iv, sector_buf)
         }
-        VolumeCipherMode::AesCbcBitlocker => Err(RecoveryError::InvalidFormat(
-            "unexpected BitLocker mode inside LUKS2".to_string(),
-        )),
+        VolumeCipherMode::AesCbcBitlocker | VolumeCipherMode::AesCbcBitlockerElephant { .. } => {
+            Err(RecoveryError::InvalidFormat(
+                "unexpected BitLocker mode inside LUKS keyslot".to_string(),
+            ))
+        }
     }
 }
 
@@ -784,13 +854,6 @@ fn unlock_bitlocker(
         u32::from_le_bytes([meta_buf[72], meta_buf[73], meta_buf[74], meta_buf[75]]) as usize;
     let alg = u16::from_le_bytes([meta_buf[100], meta_buf[101]]);
     let guid_str = format_uuid(&meta_buf[80..96]);
-
-    // Explicitly reject legacy BitLocker AES-CBC + Elephant Diffuser (0x8000, 0x8001, 0x0000, 0x0001).
-    if is_bitlocker_diffuser_algorithm(alg) {
-        return Err(RecoveryError::UnsupportedFilesystem(format!(
-            "BitLocker legacy AES-CBC with Elephant Diffuser (algorithm 0x{alg:04X}) is unsupported for in-RAM decryption; only AES-CBC (without Diffuser) and AES-XTS are supported"
-        )));
-    }
 
     let entries_start = 64usize
         .checked_add(header_size)
@@ -884,13 +947,40 @@ fn unlock_bitlocker(
             RecoveryError::InvalidFormat("invalid decrypted BitLocker FVEK structure".to_string())
         })?;
     let eff_alg = if fvek_alg != 0 { fvek_alg } else { alg };
-    if is_bitlocker_diffuser_algorithm(eff_alg) {
-        return Err(RecoveryError::UnsupportedFilesystem(format!(
-            "BitLocker legacy AES-CBC with Elephant Diffuser (algorithm 0x{eff_alg:04X}) is unsupported"
-        )));
-    }
 
     let (cipher_name, cipher_mode, volume_key) = match eff_alg & 0x0FFF {
+        0x0000 => {
+            if raw_key.len() < 64 {
+                return Err(RecoveryError::InvalidFormat(
+                    "short AES-CBC-128 + Elephant Diffuser FVEK (expected 64 bytes)".to_string(),
+                ));
+            }
+            let mut diff_key = [0u8; 32];
+            diff_key.copy_from_slice(&raw_key[32..64]);
+            (
+                "aes-cbc-128-elephant-bitlocker".to_string(),
+                VolumeCipherMode::AesCbcBitlockerElephant {
+                    diffuser_key: diff_key,
+                },
+                Zeroizing::new(raw_key[..16].to_vec()),
+            )
+        }
+        0x0001 => {
+            if raw_key.len() < 64 {
+                return Err(RecoveryError::InvalidFormat(
+                    "short AES-CBC-256 + Elephant Diffuser FVEK (expected 64 bytes)".to_string(),
+                ));
+            }
+            let mut diff_key = [0u8; 32];
+            diff_key.copy_from_slice(&raw_key[32..64]);
+            (
+                "aes-cbc-256-elephant-bitlocker".to_string(),
+                VolumeCipherMode::AesCbcBitlockerElephant {
+                    diffuser_key: diff_key,
+                },
+                Zeroizing::new(raw_key[..32].to_vec()),
+            )
+        }
         0x0002 => {
             if raw_key.len() < 16 {
                 return Err(RecoveryError::InvalidFormat(
@@ -964,6 +1054,7 @@ fn unlock_bitlocker(
         inner: reader,
         data_offset: 0,
         info,
+        extended_kind: ExtendedContainerKind::BitLocker,
         cipher_mode,
         volume_key,
         plaintext_ranges: Vec::new(),
@@ -971,8 +1062,109 @@ fn unlock_bitlocker(
     })
 }
 
-const fn is_bitlocker_diffuser_algorithm(alg: u16) -> bool {
-    matches!(alg, 0x8000 | 0x8001 | 0x0000 | 0x0001)
+/// Applies the Microsoft BitLocker Elephant Diffuser encryption transform (`tweak_iv` XOR +
+/// Diffuser B 5 cycles + Diffuser A 3 cycles) to a single sector buffer in place.
+pub fn elephant_diffuser_encrypt_sector(
+    tweak_key: &[u8],
+    byte_off: u64,
+    sector: &mut [u8],
+) -> Result<(), RecoveryError> {
+    if sector.len() < 24 || !sector.len().is_multiple_of(4) {
+        return Err(RecoveryError::InvalidFormat(
+            "BitLocker Elephant Diffuser requires >= 24 byte 4-byte-aligned sector".to_string(),
+        ));
+    }
+    let tweak_aes = AesKey::new(tweak_key)?;
+    let mut tweak_iv = [0u8; 16];
+    tweak_iv[..8].copy_from_slice(&byte_off.to_le_bytes());
+    tweak_aes.encrypt_block(&mut tweak_iv);
+
+    for (i, b) in sector.iter_mut().enumerate() {
+        *b ^= tweak_iv[i & 15];
+    }
+
+    let n = sector.len() / 4;
+    let mut words: Zeroizing<Vec<u32>> = Zeroizing::new(
+        sector
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect(),
+    );
+
+    const RB: [u32; 4] = [0, 10, 0, 25];
+    const RA: [u32; 4] = [9, 0, 13, 0];
+
+    for i in (0..(5 * n)).rev() {
+        let cur = i % n;
+        let i2 = (cur + n - 2) % n;
+        let i5 = (cur + n - 5) % n;
+        words[cur] = words[cur].wrapping_add(words[i2] ^ words[i5].rotate_left(RB[i & 3]));
+    }
+    for i in (0..(3 * n)).rev() {
+        let cur = i % n;
+        let i2 = (cur + n - 2) % n;
+        let i5 = (cur + n - 5) % n;
+        words[cur] = words[cur].wrapping_add(words[i2] ^ words[i5].rotate_left(RA[i & 3]));
+    }
+
+    for (idx, w) in words.iter().enumerate() {
+        sector[idx * 4..idx * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    Ok(())
+}
+
+/// Applies the inverse Microsoft BitLocker Elephant Diffuser decryption transform (Diffuser A
+/// 3 cycles -> Diffuser B 5 cycles -> `tweak_iv` XOR) to a single sector buffer in place.
+pub fn elephant_diffuser_decrypt_sector(
+    tweak_key: &[u8],
+    byte_off: u64,
+    sector: &mut [u8],
+) -> Result<(), RecoveryError> {
+    if sector.len() < 24 || !sector.len().is_multiple_of(4) {
+        return Err(RecoveryError::InvalidFormat(
+            "BitLocker Elephant Diffuser requires >= 24 byte 4-byte-aligned sector".to_string(),
+        ));
+    }
+    let tweak_aes = AesKey::new(tweak_key)?;
+    let mut tweak_iv = [0u8; 16];
+    tweak_iv[..8].copy_from_slice(&byte_off.to_le_bytes());
+    tweak_aes.encrypt_block(&mut tweak_iv);
+
+    let n = sector.len() / 4;
+    let mut words: Zeroizing<Vec<u32>> = Zeroizing::new(
+        sector
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect(),
+    );
+
+    const RA: [u32; 4] = [9, 0, 13, 0];
+    const RB: [u32; 4] = [0, 10, 0, 25];
+
+    for i in 0..(3 * n) {
+        let cur = i % n;
+        let i2 = (cur + n - 2) % n;
+        let i5 = (cur + n - 5) % n;
+        words[cur] = words[cur].wrapping_sub(words[i2] ^ words[i5].rotate_left(RA[i & 3]));
+    }
+    for i in 0..(5 * n) {
+        let cur = i % n;
+        let i2 = (cur + n - 2) % n;
+        let i5 = (cur + n - 5) % n;
+        words[cur] = words[cur].wrapping_sub(words[i2] ^ words[i5].rotate_left(RB[i & 3]));
+    }
+
+    for (idx, w) in words.iter().enumerate() {
+        sector[idx * 4..idx * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    for (i, b) in sector.iter_mut().enumerate() {
+        *b ^= tweak_iv[i & 15];
+    }
+    Ok(())
 }
 
 fn derive_bitlocker_initial_hash(
@@ -1413,11 +1605,888 @@ fn unlock_filevault_apfs(
         inner: reader,
         data_offset: 0,
         info,
+        extended_kind: ExtendedContainerKind::FileVault,
         cipher_mode: VolumeCipherMode::AesXts { iv_tweak: 0 },
         volume_key: xts_key,
         plaintext_ranges,
         relocated_header: None,
     })
+}
+
+// ---------------------------------------------------------------------------
+// 3b. LUKS1, VeraCrypt & Apple CoreStorage Unlockers
+// ---------------------------------------------------------------------------
+
+/// Options controlling headerless VeraCrypt trial decryption.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VeraCryptUnlockOptions {
+    /// Personal Iterations Multiplier (PIM). When `None` or `0`, defaults to `500_000`
+    /// PBKDF2-HMAC-SHA512 iterations; when `Some(p)` (`p > 0`), uses `15_000 + p * 1_000`.
+    pub pim: Option<u32>,
+    /// Optional explicit PBKDF2 iteration override (capped at `MAX_PBKDF2_ITERATIONS`).
+    pub custom_iterations: Option<u64>,
+    /// Byte offset of the 512-byte encrypted VeraCrypt header (default `0`).
+    pub header_offset: u64,
+}
+
+/// Unlocks a **LUKS1** container (`LUKS\xba\xbe` version `1`) strictly read-only in RAM.
+pub fn unlock_luks1_in_ram(
+    reader: Arc<dyn ReadAt>,
+    cred: &UnlockCredential,
+) -> Result<UnlockedVolumeReadAt, RecoveryError> {
+    let total_len = reader.len()?;
+    let mut hdr = [0u8; 592];
+    if reader.read_exact_or_eof(0, &mut hdr)? < 592 {
+        return Err(RecoveryError::InvalidFormat(
+            "source too small for 592-byte LUKS1 header".to_string(),
+        ));
+    }
+    if &hdr[0..6] != b"LUKS\xba\xbe" || u16::from_be_bytes([hdr[6], hdr[7]]) != 1 {
+        return Err(RecoveryError::InvalidFormat(
+            "invalid LUKS1 header magic or version".to_string(),
+        ));
+    }
+
+    let cstr = |s: &[u8]| -> String {
+        let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
+        String::from_utf8_lossy(&s[..end]).trim().to_string()
+    };
+    let cipher_name = cstr(&hdr[8..40]);
+    let cipher_mode = cstr(&hdr[40..72]);
+    let hash_spec = cstr(&hdr[72..104]);
+    let payload_sectors = u64::from(u32::from_be_bytes([hdr[104], hdr[105], hdr[106], hdr[107]]));
+    let key_bytes = u32::from_be_bytes([hdr[108], hdr[109], hdr[110], hdr[111]]) as usize;
+    let mk_digest = &hdr[112..132];
+    let mk_digest_salt = &hdr[132..164];
+    let mk_digest_iter = u64::from(u32::from_be_bytes([hdr[164], hdr[165], hdr[166], hdr[167]]));
+    let uuid = cstr(&hdr[168..208]);
+
+    if !matches!(key_bytes, 16 | 24 | 32 | 64) {
+        return Err(RecoveryError::InvalidFormat(format!(
+            "unsupported LUKS1 key_bytes {key_bytes}"
+        )));
+    }
+    if mk_digest_iter == 0 || mk_digest_iter > MAX_PBKDF2_ITERATIONS {
+        return Err(RecoveryError::InvalidFormat(format!(
+            "LUKS1 mk_digest_iter {mk_digest_iter} out of bounds"
+        )));
+    }
+    if !cipher_name.eq_ignore_ascii_case("aes") {
+        return Err(RecoveryError::UnsupportedFilesystem(format!(
+            "unsupported LUKS1 cipher '{cipher_name}'"
+        )));
+    }
+
+    let full_cipher = format!("{cipher_name}-{cipher_mode}");
+    let pass = Zeroizing::new(credential_bytes(cred));
+    let mut saw_active = false;
+
+    for slot_idx in 0..8usize {
+        let off = 208 + slot_idx * 48;
+        let active = u32::from_be_bytes([hdr[off], hdr[off + 1], hdr[off + 2], hdr[off + 3]]);
+        if active != 0x00AC_71F3 {
+            continue;
+        }
+        saw_active = true;
+        let iters = u64::from(u32::from_be_bytes([
+            hdr[off + 4],
+            hdr[off + 5],
+            hdr[off + 6],
+            hdr[off + 7],
+        ]));
+        let salt = &hdr[off + 8..off + 40];
+        let km_sectors = u64::from(u32::from_be_bytes([
+            hdr[off + 40],
+            hdr[off + 41],
+            hdr[off + 42],
+            hdr[off + 43],
+        ]));
+        let stripes =
+            u32::from_be_bytes([hdr[off + 44], hdr[off + 45], hdr[off + 46], hdr[off + 47]])
+                as usize;
+
+        if iters == 0 || iters > MAX_PBKDF2_ITERATIONS {
+            return Err(RecoveryError::InvalidFormat(format!(
+                "LUKS1 keyslot {slot_idx} iterations {iters} out of bounds"
+            )));
+        }
+        if stripes == 0 || stripes > MAX_AF_STRIPES {
+            return Err(RecoveryError::InvalidFormat(format!(
+                "LUKS1 keyslot {slot_idx} stripes {stripes} out of bounds"
+            )));
+        }
+
+        let split_len = key_bytes.checked_mul(stripes).ok_or_else(|| {
+            RecoveryError::InvalidFormat("LUKS1 AF split length overflow".to_string())
+        })?;
+        let area_bytes = split_len.div_ceil(512).saturating_mul(512);
+        let km_off = km_sectors.saturating_mul(512);
+        if area_bytes as u64 > MAX_KEYSLOT_AREA_BYTES
+            || km_off.saturating_add(split_len as u64) > total_len
+        {
+            continue;
+        }
+
+        let mut derived = Zeroizing::new(vec![0u8; key_bytes]);
+        pbkdf2_by_name(&hash_spec, &pass, salt, iters, &mut derived)?;
+
+        let mut split_buf = Zeroizing::new(vec![0u8; area_bytes]);
+        let got = reader.read_exact_or_eof(km_off, &mut split_buf)?;
+        if got < split_len {
+            continue;
+        }
+
+        let slot_mode = parse_luks_cipher_mode(&full_cipher, &derived, 0)?;
+        for (sec_idx, chunk) in split_buf.as_chunks_mut::<512>().0.iter_mut().enumerate() {
+            decrypt_with_mode(&slot_mode, &derived, sec_idx as u64, chunk)?;
+        }
+        let candidate_mk =
+            af_merge_with_hash(&split_buf[..split_len], key_bytes, stripes, &hash_spec)?;
+        split_buf.zeroize();
+        derived.zeroize();
+
+        let mut digest_actual = Zeroizing::new([0u8; 20]);
+        pbkdf2_by_name(
+            &hash_spec,
+            &candidate_mk,
+            mk_digest_salt,
+            mk_digest_iter,
+            &mut *digest_actual,
+        )?;
+        if constant_time_eq(&*digest_actual, mk_digest) {
+            let data_offset = payload_sectors.saturating_mul(512);
+            let vol_mode = parse_luks_cipher_mode(&full_cipher, &candidate_mk, 0)?;
+            let key_bits = u16::try_from(key_bytes.saturating_mul(8)).unwrap_or(256);
+            let info = UnlockVolumeInfo {
+                session_id: None,
+                container_kind: EncryptedContainerKind::Luks2,
+                cipher: full_cipher,
+                key_bits,
+                sector_size: 512,
+                volume_size_bytes: total_len.saturating_sub(data_offset),
+                volume_uuid: if uuid.is_empty() { None } else { Some(uuid) },
+                label: None,
+                read_only: true,
+                warnings: vec!["Unlocked LUKS1 container in RAM.".to_string()],
+            };
+            return Ok(UnlockedVolumeReadAt {
+                inner: reader,
+                data_offset,
+                info,
+                extended_kind: ExtendedContainerKind::Luks1,
+                cipher_mode: vol_mode,
+                volume_key: candidate_mk,
+                plaintext_ranges: Vec::new(),
+                relocated_header: None,
+            });
+        }
+    }
+
+    if !saw_active {
+        return Err(RecoveryError::InvalidFormat(
+            "LUKS1 header has no active keyslots".to_string(),
+        ));
+    }
+    Err(RecoveryError::PermissionDenied {
+        path: std::path::PathBuf::from("LUKS1"),
+        hint: "Invalid LUKS1 passphrase or keyfile.".to_string(),
+    })
+}
+
+/// Applies VeraCrypt XTS header encryption/decryption over bytes `64..512` (data unit `0`,
+/// starting at AES block index `4` after the 64-byte plaintext salt).
+pub fn veracrypt_xts_crypt_header(
+    header_key_64: &[u8],
+    header_512: &mut [u8; 512],
+    encrypt: bool,
+) -> Result<(), RecoveryError> {
+    if header_key_64.len() != 64 {
+        return Err(RecoveryError::InvalidFormat(
+            "VeraCrypt header XTS requires 64-byte key".to_string(),
+        ));
+    }
+    let aes1 = AesKey::new(&header_key_64[..32])?;
+    let aes2 = AesKey::new(&header_key_64[32..64])?;
+    let mut tweak = [0u8; 16];
+    aes2.encrypt_block(&mut tweak);
+    for _ in 0..4 {
+        gf128_mul_alpha(&mut tweak);
+    }
+
+    for off in (64..512).step_by(16) {
+        let mut blk = [0u8; 16];
+        for j in 0..16 {
+            blk[j] = header_512[off + j] ^ tweak[j];
+        }
+        if encrypt {
+            aes1.encrypt_block(&mut blk);
+        } else {
+            aes1.decrypt_block(&mut blk);
+        }
+        for j in 0..16 {
+            header_512[off + j] = blk[j] ^ tweak[j];
+        }
+        gf128_mul_alpha(&mut tweak);
+    }
+    Ok(())
+}
+
+/// Unlocks a **VeraCrypt** volume via 512-byte encrypted header trial decryption (PBKDF2-HMAC-SHA512
+/// + PIM + AES-256-XTS) strictly read-only in RAM.
+pub fn unlock_veracrypt_in_ram(
+    reader: Arc<dyn ReadAt>,
+    cred: &UnlockCredential,
+    opts: VeraCryptUnlockOptions,
+) -> Result<UnlockedVolumeReadAt, RecoveryError> {
+    let total_len = reader.len()?;
+    if opts.header_offset.saturating_add(512) > total_len {
+        return Err(RecoveryError::InvalidFormat(
+            "source too small for 512-byte VeraCrypt header".to_string(),
+        ));
+    }
+    let mut hdr = Zeroizing::new([0u8; 512]);
+    if reader.read_exact_or_eof(opts.header_offset, &mut *hdr)? < 512 {
+        return Err(RecoveryError::InvalidFormat(
+            "truncated VeraCrypt header".to_string(),
+        ));
+    }
+
+    let iterations = opts.custom_iterations.unwrap_or_else(|| match opts.pim {
+        Some(p) if p > 0 => 15_000u64.saturating_add(u64::from(p).saturating_mul(1_000)),
+        _ => 500_000,
+    });
+    if iterations == 0 || iterations > MAX_PBKDF2_ITERATIONS {
+        return Err(RecoveryError::InvalidFormat(format!(
+            "VeraCrypt PBKDF2 iterations {iterations} out of bounds"
+        )));
+    }
+
+    let salt = hdr[0..64].to_vec();
+    let pass = Zeroizing::new(credential_bytes(cred));
+    let mut header_key = Zeroizing::new([0u8; 64]);
+    pbkdf2_hmac_sha512(&pass, &salt, iterations, &mut *header_key)?;
+
+    veracrypt_xts_crypt_header(&*header_key, &mut hdr, false)?;
+    header_key.zeroize();
+
+    if &hdr[64..68] != b"VERA" {
+        return Err(RecoveryError::PermissionDenied {
+            path: std::path::PathBuf::from("VeraCrypt"),
+            hint: "VeraCrypt header trial decryption failed (wrong passphrase/PIM or non-VeraCrypt header)."
+                .to_string(),
+        });
+    }
+
+    let expected_key_crc = u32::from_be_bytes([hdr[72], hdr[73], hdr[74], hdr[75]]);
+    let actual_key_crc = crc32fast::hash(&hdr[256..512]);
+    let expected_hdr_crc = u32::from_be_bytes([hdr[252], hdr[253], hdr[254], hdr[255]]);
+    let actual_hdr_crc = crc32fast::hash(&hdr[64..252]);
+    if expected_key_crc != actual_key_crc || expected_hdr_crc != actual_hdr_crc {
+        return Err(RecoveryError::InvalidFormat(
+            "VeraCrypt decrypted header CRC-32 verification failed".to_string(),
+        ));
+    }
+
+    let volume_size = u64::from_be_bytes(arr8(&*hdr, 100));
+    let enc_area_start = u64::from_be_bytes(arr8(&*hdr, 108));
+    let enc_area_len = u64::from_be_bytes(arr8(&*hdr, 116));
+    let raw_sec = u32::from_be_bytes([hdr[128], hdr[129], hdr[130], hdr[131]]);
+    let sector_size = if raw_sec >= 512 && raw_sec.is_power_of_two() && raw_sec <= 4096 {
+        raw_sec
+    } else {
+        512
+    };
+
+    let data_len = if enc_area_len > 0 {
+        enc_area_len
+    } else if volume_size > 0 {
+        volume_size
+    } else {
+        total_len.saturating_sub(enc_area_start)
+    };
+    let iv_tweak = enc_area_start / u64::from(sector_size);
+    let master_key = Zeroizing::new(hdr[256..320].to_vec());
+
+    let info = UnlockVolumeInfo {
+        session_id: None,
+        container_kind: EncryptedContainerKind::Luks2,
+        cipher: "veracrypt-aes-xts-256".to_string(),
+        key_bits: 512,
+        sector_size,
+        volume_size_bytes: data_len.min(total_len.saturating_sub(enc_area_start)),
+        volume_uuid: None,
+        label: None,
+        read_only: true,
+        warnings: vec!["Unlocked VeraCrypt volume in RAM via trial header decryption.".to_string()],
+    };
+
+    Ok(UnlockedVolumeReadAt {
+        inner: reader,
+        data_offset: enc_area_start,
+        info,
+        extended_kind: ExtendedContainerKind::VeraCrypt,
+        cipher_mode: VolumeCipherMode::AesXts { iv_tweak },
+        volume_key: master_key,
+        plaintext_ranges: Vec::new(),
+        relocated_header: None,
+    })
+}
+
+/// Unlocks an **Apple CoreStorage** encrypted Logical Volume (`"CS"` PV header at `0x58` -> LVG/LVF
+/// XML plist metadata + PBKDF2-HMAC-SHA256 + RFC 3394 KEK/VEK unwrap + AES-XTS) in RAM.
+pub fn unlock_corestorage_in_ram(
+    reader: Arc<dyn ReadAt>,
+    cred: &UnlockCredential,
+) -> Result<UnlockedVolumeReadAt, RecoveryError> {
+    let total_len = reader.len()?;
+    let mut pv_hdr = [0u8; 512];
+    if reader.read_exact_or_eof(0, &mut pv_hdr)? < 512 || &pv_hdr[0x58..0x5A] != b"CS" {
+        return Err(RecoveryError::InvalidFormat(
+            "invalid Apple CoreStorage PV header (missing 'CS' magic at 0x58)".to_string(),
+        ));
+    }
+
+    let raw_bs = u32::from_le_bytes([pv_hdr[60], pv_hdr[61], pv_hdr[62], pv_hdr[63]]);
+    let block_size = if raw_bs >= 512 && raw_bs.is_power_of_two() && raw_bs <= 65536 {
+        u64::from(raw_bs)
+    } else {
+        4096
+    };
+
+    let mut plist_text: Option<String> = None;
+    for slot in 0..4usize {
+        let off_ptr = 96 + slot * 8;
+        let blk_idx = u64::from_le_bytes(arr8(&pv_hdr, off_ptr));
+        if blk_idx == 0 {
+            continue;
+        }
+        let byte_off = blk_idx.saturating_mul(block_size);
+        if byte_off >= total_len {
+            continue;
+        }
+        let read_len = usize::try_from((total_len - byte_off).min(256 * 1024)).unwrap_or(0);
+        if read_len < 32 {
+            continue;
+        }
+        let mut buf = vec![0u8; read_len];
+        if reader.read_exact_or_eof(byte_off, &mut buf)? < 32 {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&buf);
+        if text.contains("<plist") && text.contains("WrappedVolumeKey") {
+            let end_idx = text
+                .find("</plist>")
+                .map_or(text.len(), |p| p + "</plist>".len());
+            plist_text = Some(text[..end_idx].to_string());
+            break;
+        }
+    }
+
+    let plist = plist_text.ok_or_else(|| {
+        RecoveryError::InvalidFormat(
+            "Apple CoreStorage metadata plist with LVF EncryptionContext not found".to_string(),
+        )
+    })?;
+
+    let salt_b64 = extract_plist_tag_value(&plist, "Salt", "data").ok_or_else(|| {
+        RecoveryError::InvalidFormat("CoreStorage metadata missing PBKDF2 Salt".to_string())
+    })?;
+    let wrapped_kek_b64 =
+        extract_plist_tag_value(&plist, "WrappedKEK", "data").ok_or_else(|| {
+            RecoveryError::InvalidFormat("CoreStorage metadata missing WrappedKEK".to_string())
+        })?;
+    let wrapped_vk_b64 =
+        extract_plist_tag_value(&plist, "WrappedVolumeKey", "data").ok_or_else(|| {
+            RecoveryError::InvalidFormat(
+                "CoreStorage metadata missing WrappedVolumeKey".to_string(),
+            )
+        })?;
+    let iter_str = extract_plist_tag_value(&plist, "Iterations", "integer").ok_or_else(|| {
+        RecoveryError::InvalidFormat("CoreStorage metadata missing PBKDF2 Iterations".to_string())
+    })?;
+    let iterations = iter_str.trim().parse::<u64>().map_err(|_| {
+        RecoveryError::InvalidFormat("invalid CoreStorage PBKDF2 Iterations".to_string())
+    })?;
+
+    let salt = decode_base64(salt_b64.trim())?;
+    let wrapped_kek = decode_base64(wrapped_kek_b64.trim())?;
+    let wrapped_vk = decode_base64(wrapped_vk_b64.trim())?;
+    let lv_offset = extract_plist_tag_value(&plist, "ExtentOffset", "integer")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(block_size);
+    let lv_size = extract_plist_tag_value(&plist, "ExtentSize", "integer")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or_else(|| total_len.saturating_sub(lv_offset));
+    let lv_uuid = extract_plist_tag_value(&plist, "VolumeUUID", "string");
+
+    let pass = Zeroizing::new(credential_bytes(cred));
+    let mut pass_kek = Zeroizing::new([0u8; 16]);
+    pbkdf2_hmac_sha256(&pass, &salt, iterations, &mut *pass_kek)?;
+
+    let kek =
+        aes_key_unwrap(&*pass_kek, &wrapped_kek).map_err(|_| RecoveryError::PermissionDenied {
+            path: std::path::PathBuf::from("CoreStorage"),
+            hint: "Invalid CoreStorage passphrase or recovery key (KEK unwrap failed).".to_string(),
+        })?;
+    let raw_vk = aes_key_unwrap(&kek, &wrapped_vk).map_err(|_| {
+        RecoveryError::InvalidFormat("CoreStorage LVF WrappedVolumeKey unwrap failed".to_string())
+    })?;
+
+    let xts_key = if raw_vk.len() >= 32 {
+        Zeroizing::new(raw_vk[..32].to_vec())
+    } else if raw_vk.len() >= 16 {
+        let mut combined = Zeroizing::new(vec![0u8; 32]);
+        combined[..16].copy_from_slice(&raw_vk[..16]);
+        let tweak_hash = sha256_bytes(lv_uuid.as_deref().unwrap_or("CoreStorage").as_bytes());
+        combined[16..32].copy_from_slice(&tweak_hash[..16]);
+        combined
+    } else {
+        return Err(RecoveryError::InvalidFormat(
+            "CoreStorage unwrapped volume key too short".to_string(),
+        ));
+    };
+
+    let info = UnlockVolumeInfo {
+        session_id: None,
+        container_kind: EncryptedContainerKind::FileVault,
+        cipher: "corestorage-aes-xts-128".to_string(),
+        key_bits: 256,
+        sector_size: 512,
+        volume_size_bytes: lv_size.min(total_len.saturating_sub(lv_offset)),
+        volume_uuid: lv_uuid,
+        label: None,
+        read_only: true,
+        warnings: vec!["Unlocked Apple CoreStorage LVF volume in RAM.".to_string()],
+    };
+
+    Ok(UnlockedVolumeReadAt {
+        inner: reader,
+        data_offset: lv_offset,
+        info,
+        extended_kind: ExtendedContainerKind::CoreStorage,
+        cipher_mode: VolumeCipherMode::AesXts { iv_tweak: 0 },
+        volume_key: xts_key,
+        plaintext_ranges: Vec::new(),
+        relocated_header: None,
+    })
+}
+
+fn extract_plist_tag_value(plist: &str, key_name: &str, value_tag: &str) -> Option<String> {
+    let key_marker = format!("<key>{key_name}</key>");
+    let key_pos = plist.find(&key_marker)?;
+    let after_key = &plist[key_pos + key_marker.len()..];
+    let open_tag = format!("<{value_tag}>");
+    let close_tag = format!("</{value_tag}>");
+    let open_pos = after_key.find(&open_tag)?;
+    let val_start = open_pos + open_tag.len();
+    let close_pos = after_key[val_start..].find(&close_tag)?;
+    Some(after_key[val_start..val_start + close_pos].to_string())
+}
+
+fn pbkdf2_by_name(
+    hash_name: &str,
+    password: &[u8],
+    salt: &[u8],
+    iterations: u64,
+    out: &mut [u8],
+) -> Result<(), RecoveryError> {
+    match hash_name.to_ascii_lowercase().as_str() {
+        "sha256" => pbkdf2_hmac_sha256(password, salt, iterations, out),
+        "sha512" => pbkdf2_hmac_sha512(password, salt, iterations, out),
+        "sha1" => pbkdf2_hmac_sha1(password, salt, iterations, out),
+        other => Err(RecoveryError::UnsupportedFilesystem(format!(
+            "unsupported PBKDF2 hash '{other}'"
+        ))),
+    }
+}
+
+fn af_merge_with_hash(
+    split_buf: &[u8],
+    key_size: usize,
+    stripes: usize,
+    hash_name: &str,
+) -> Result<Zeroizing<Vec<u8>>, RecoveryError> {
+    if hash_name.eq_ignore_ascii_case("sha256") {
+        return af_merge(split_buf, key_size, stripes);
+    }
+    if stripes == 0 || stripes > MAX_AF_STRIPES {
+        return Err(RecoveryError::InvalidFormat(format!(
+            "AF stripes {stripes} outside safe range 1..={MAX_AF_STRIPES}"
+        )));
+    }
+    let expected = key_size
+        .checked_mul(stripes)
+        .ok_or_else(|| RecoveryError::InvalidFormat("AF merge size overflow".to_string()))?;
+    if split_buf.len() != expected {
+        return Err(RecoveryError::InvalidFormat(
+            "AF split buffer length mismatch".to_string(),
+        ));
+    }
+    let mut acc = Zeroizing::new(vec![0u8; key_size]);
+    for stripe in 0..stripes {
+        let s_off = stripe * key_size;
+        for j in 0..key_size {
+            acc[j] ^= split_buf[s_off + j];
+        }
+        if stripe + 1 < stripes {
+            af_diffuse_by_hash(&mut acc, hash_name)?;
+        }
+    }
+    Ok(acc)
+}
+
+fn af_diffuse_by_hash(buf: &mut [u8], hash_name: &str) -> Result<(), RecoveryError> {
+    let digest_len = if hash_name.eq_ignore_ascii_case("sha512") {
+        64
+    } else if hash_name.eq_ignore_ascii_case("sha1") {
+        20
+    } else {
+        32
+    };
+    let blocks = buf.len().div_ceil(digest_len);
+    let mut out = Zeroizing::new(Vec::with_capacity(buf.len()));
+    for iv in 0..blocks {
+        let rem = (buf.len() - iv * digest_len).min(digest_len);
+        let mut msg = Zeroizing::new(Vec::with_capacity(4 + rem));
+        msg.extend_from_slice(&(iv as u32).to_be_bytes());
+        msg.extend_from_slice(&buf[iv * digest_len..iv * digest_len + rem]);
+        if digest_len == 64 {
+            let d = Zeroizing::new(sha512_bytes(&msg));
+            out.extend_from_slice(&d[..rem]);
+        } else if digest_len == 20 {
+            let d = Zeroizing::new(sha1_bytes(&msg));
+            out.extend_from_slice(&d[..rem]);
+        } else {
+            let d = Zeroizing::new(sha256_bytes(&msg));
+            out.extend_from_slice(&d[..rem]);
+        }
+    }
+    buf.copy_from_slice(&out);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust SHA-512 & SHA-1 + PBKDF2-HMAC-SHA512 / PBKDF2-HMAC-SHA1
+// ---------------------------------------------------------------------------
+
+const SHA512_K: [u64; 80] = [
+    0x428a2f98d728ae22,
+    0x7137449123ef65cd,
+    0xb5c0fbcfec4d3b2f,
+    0xe9b5dba58189dbbc,
+    0x3956c25bf348b538,
+    0x59f111f1b605d019,
+    0x923f82a4af194f9b,
+    0xab1c5ed5da6d8118,
+    0xd807aa98a3030242,
+    0x12835b0145706fbe,
+    0x243185be4ee4b28c,
+    0x550c7dc3d5ffb4e2,
+    0x72be5d74f27b896f,
+    0x80deb1fe3b1696b1,
+    0x9bdc06a725c71235,
+    0xc19bf174cf692694,
+    0xe49b69c19ef14ad2,
+    0xefbe4786384f25e3,
+    0x0fc19dc68b8cd5b5,
+    0x240ca1cc77ac9c65,
+    0x2de92c6f592b0275,
+    0x4a7484aa6ea6e483,
+    0x5cb0a9dcbd41fbd4,
+    0x76f988da831153b5,
+    0x983e5152ee66dfab,
+    0xa831c66d2db43210,
+    0xb00327c898fb213f,
+    0xbf597fc7beef0ee4,
+    0xc6e00bf33da88fc2,
+    0xd5a79147930aa725,
+    0x06ca6351e003826f,
+    0x142929670a0e6e70,
+    0x27b70a8546d22ffc,
+    0x2e1b21385c26c926,
+    0x4d2c6dfc5ac42aed,
+    0x53380d139d95b3df,
+    0x650a73548baf63de,
+    0x766a0abb3c77b2a8,
+    0x81c2c92e47edaee6,
+    0x92722c851482353b,
+    0xa2bfe8a14cf10364,
+    0xa81a664bbc423001,
+    0xc24b8b70d0f89791,
+    0xc76c51a30654be30,
+    0xd192e819d6ef5218,
+    0xd69906245565a910,
+    0xf40e35855771202a,
+    0x106aa07032bbd1b8,
+    0x19a4c116b8d2d0c8,
+    0x1e376c085141ab53,
+    0x2748774cdf8eeb99,
+    0x34b0bcb5e19b48a8,
+    0x391c0cb3c5c95a63,
+    0x4ed8aa4ae3418acb,
+    0x5b9cca4f7763e373,
+    0x682e6ff3d6b2b8a3,
+    0x748f82ee5defb2fc,
+    0x78a5636f43172f60,
+    0x84c87814a1f0ab72,
+    0x8cc702081a6439ec,
+    0x90befffa23631e28,
+    0xa4506cebde82bde9,
+    0xbef9a3f7b2c67915,
+    0xc67178f2e372532b,
+    0xca273eceea26619c,
+    0xd186b8c721c0c207,
+    0xeada7dd6cde0eb1e,
+    0xf57d4f7fee6ed178,
+    0x06f067aa72176fba,
+    0x0a637dc5a2c898a6,
+    0x113f9804bef90dae,
+    0x1b710b35131c471b,
+    0x28db77f523047d84,
+    0x32caab7b40c72493,
+    0x3c9ebe0a15c9bebc,
+    0x431d67c49c100d4c,
+    0x4cc5d4becb3e42b6,
+    0x597f299cfc657e2a,
+    0x5fcb6fab3ad6faec,
+    0x6c44198c4a475817,
+];
+
+fn sha512_bytes(input: &[u8]) -> [u8; 64] {
+    let mut h: [u64; 8] = [
+        0x6a09e667f3bcc908,
+        0xbb67ae8584caa73b,
+        0x3c6ef372fe94f82b,
+        0xa54ff53a5f1d36f1,
+        0x510e527fade682d1,
+        0x9b05688c2b3e6c1f,
+        0x1f83d9abfb41bd6b,
+        0x5be0cd19137e2179,
+    ];
+    let mut padded = Zeroizing::new(Vec::with_capacity(input.len() + 128));
+    padded.extend_from_slice(input);
+    padded.push(0x80);
+    while (padded.len() % 128) != 112 {
+        padded.push(0);
+    }
+    let bit_len = (input.len() as u128).saturating_mul(8);
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u64; 80];
+    for blk in padded.as_chunks::<128>().0 {
+        for (i, wi) in w.iter_mut().enumerate().take(16) {
+            *wi = u64::from_be_bytes(arr8(blk, i * 8));
+        }
+        for i in 16..80 {
+            let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
+            let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..80 {
+            let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA512_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    w.zeroize();
+    let mut out = [0u8; 64];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 8..i * 8 + 8].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn hmac_sha512(key: &[u8], msg1: &[u8], msg2: &[u8]) -> [u8; 64] {
+    let mut k_block = Zeroizing::new([0u8; 128]);
+    if key.len() > 128 {
+        let d = Zeroizing::new(sha512_bytes(key));
+        k_block[..64].copy_from_slice(&*d);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner_buf = Zeroizing::new(Vec::with_capacity(128 + msg1.len() + msg2.len()));
+    for &b in k_block.iter() {
+        inner_buf.push(b ^ 0x36);
+    }
+    inner_buf.extend_from_slice(msg1);
+    inner_buf.extend_from_slice(msg2);
+    let inner_digest = Zeroizing::new(sha512_bytes(&inner_buf));
+
+    let mut outer_buf = Zeroizing::new(Vec::with_capacity(192));
+    for &b in k_block.iter() {
+        outer_buf.push(b ^ 0x5C);
+    }
+    outer_buf.extend_from_slice(&*inner_digest);
+    sha512_bytes(&outer_buf)
+}
+
+/// RFC 8018 PBKDF2-HMAC-SHA512 with strict DoS bound `iterations <= 10_000_000`.
+pub fn pbkdf2_hmac_sha512(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u64,
+    out: &mut [u8],
+) -> Result<(), RecoveryError> {
+    if iterations == 0 || iterations > MAX_PBKDF2_ITERATIONS {
+        return Err(RecoveryError::InvalidFormat(format!(
+            "PBKDF2-SHA512 iterations {iterations} outside safe range 1..={MAX_PBKDF2_ITERATIONS}"
+        )));
+    }
+    let mut block_idx = 1u32;
+    let mut written = 0usize;
+    let mut u = Zeroizing::new([0u8; 64]);
+    let mut t = Zeroizing::new([0u8; 64]);
+    while written < out.len() {
+        *u = hmac_sha512(password, salt, &block_idx.to_be_bytes());
+        *t = *u;
+        for _ in 1..iterations {
+            *u = hmac_sha512(password, &*u, &[]);
+            for j in 0..64 {
+                t[j] ^= u[j];
+            }
+        }
+        let take = (out.len() - written).min(64);
+        out[written..written + take].copy_from_slice(&t[..take]);
+        written += take;
+        block_idx = block_idx.saturating_add(1);
+    }
+    Ok(())
+}
+
+fn sha1_bytes(input: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let mut padded = Zeroizing::new(Vec::with_capacity(input.len() + 64));
+    padded.extend_from_slice(input);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    let bit_len = (input.len() as u64).saturating_mul(8);
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 80];
+    for blk in padded.as_chunks::<64>().0 {
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([blk[i * 4], blk[i * 4 + 1], blk[i * 4 + 2], blk[i * 4 + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    w.zeroize();
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn hmac_sha1(key: &[u8], msg1: &[u8], msg2: &[u8]) -> [u8; 20] {
+    let mut k_block = Zeroizing::new([0u8; 64]);
+    if key.len() > 64 {
+        let d = Zeroizing::new(sha1_bytes(key));
+        k_block[..20].copy_from_slice(&*d);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner_buf = Zeroizing::new(Vec::with_capacity(64 + msg1.len() + msg2.len()));
+    for &b in k_block.iter() {
+        inner_buf.push(b ^ 0x36);
+    }
+    inner_buf.extend_from_slice(msg1);
+    inner_buf.extend_from_slice(msg2);
+    let inner_digest = Zeroizing::new(sha1_bytes(&inner_buf));
+
+    let mut outer_buf = Zeroizing::new(Vec::with_capacity(84));
+    for &b in k_block.iter() {
+        outer_buf.push(b ^ 0x5C);
+    }
+    outer_buf.extend_from_slice(&*inner_digest);
+    sha1_bytes(&outer_buf)
+}
+
+fn pbkdf2_hmac_sha1(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u64,
+    out: &mut [u8],
+) -> Result<(), RecoveryError> {
+    if iterations == 0 || iterations > MAX_PBKDF2_ITERATIONS {
+        return Err(RecoveryError::InvalidFormat(format!(
+            "PBKDF2-SHA1 iterations {iterations} outside safe range 1..={MAX_PBKDF2_ITERATIONS}"
+        )));
+    }
+    let mut block_idx = 1u32;
+    let mut written = 0usize;
+    let mut u = Zeroizing::new([0u8; 20]);
+    let mut t = Zeroizing::new([0u8; 20]);
+    while written < out.len() {
+        *u = hmac_sha1(password, salt, &block_idx.to_be_bytes());
+        *t = *u;
+        for _ in 1..iterations {
+            *u = hmac_sha1(password, &*u, &[]);
+            for j in 0..20 {
+                t[j] ^= u[j];
+            }
+        }
+        let take = (out.len() - written).min(20);
+        out[written..written + take].copy_from_slice(&t[..take]);
+        written += take;
+        block_idx = block_idx.saturating_add(1);
+    }
+    Ok(())
 }
 
 struct ApfsKeybagEntry {

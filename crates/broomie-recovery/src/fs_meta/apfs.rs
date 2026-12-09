@@ -19,15 +19,31 @@ use crate::model::{
 use crate::safety::portable_name;
 
 const MAX_APFS_BTREE_NODES: usize = 200_000;
+const MAX_APFS_CHECKPOINTS: usize = 64;
 const APFS_ROOT_DIR_INO: u64 = 2;
 
 const OBJ_TYPE_MASK: u32 = 0x0000_FFFF;
+const OBJ_TYPE_NX_SUPERBLOCK: u32 = 0x0001;
 const OBJ_TYPE_BTREE: u32 = 0x0002;
 const OBJ_TYPE_BTREE_NODE: u32 = 0x0003;
 const OBJ_TYPE_SPACEMAN: u32 = 0x0005;
 const OBJ_TYPE_OMAP: u32 = 0x000B;
 const OBJ_TYPE_CHECKPOINT_MAP: u32 = 0x000C;
 const OBJ_TYPE_APSB: u32 = 0x000D;
+
+/// Historical `NXSB` container superblock entry discovered inside the APFS checkpoint descriptor
+/// ring (`nx_xp_desc_base`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApfsCheckpointEntry {
+    /// Transaction ID (`o_xid`) of this checkpoint.
+    pub xid: u64,
+    /// Physical block address of the `NXSB` superblock block.
+    pub superblock_paddr: u64,
+    /// Container OMAP OID recorded in this checkpoint's `NXSB`.
+    pub omap_oid: u64,
+    /// File system volume OIDs listed in this checkpoint's `NXSB`.
+    pub fs_oids: Vec<u64>,
+}
 
 const BTNODE_ROOT: u16 = 0x0001;
 const BTNODE_LEAF: u16 = 0x0002;
@@ -83,43 +99,27 @@ pub fn scan_apfs(
         ));
     }
 
+    let head_xid = u64::from_le_bytes(arr8(&nx_buf, 16));
     let nx_xp_desc_blocks =
         u32::from_le_bytes([nx_buf[104], nx_buf[105], nx_buf[106], nx_buf[107]]);
     let nx_xp_desc_base = u64::from_le_bytes(arr8(&nx_buf, 112));
     let nx_spaceman_oid = u64::from_le_bytes(arr8(&nx_buf, 152));
     let nx_omap_oid = u64::from_le_bytes(arr8(&nx_buf, 160));
-    let max_fs = u32::from_le_bytes([nx_buf[184], nx_buf[185], nx_buf[186], nx_buf[187]]).min(100);
-
-    let mut fs_oids = Vec::new();
-    for i in 0..max_fs as usize {
-        let off = 188 + i * 8;
-        if off + 8 > n {
-            break;
-        }
-        let oid = u64::from_le_bytes(arr8(&nx_buf, off));
-        if oid != 0 {
-            fs_oids.push(oid);
-        }
-    }
+    let fs_oids = parse_nx_fs_oids(&nx_buf[..n]);
 
     let mut warnings = Vec::new();
     let mut metadata_blocks: HashSet<u64> = HashSet::new();
     metadata_blocks.insert(0);
 
-    // Parse container OMAP to map volume OIDs -> physical APSB blocks.
-    let container_omap = if nx_omap_oid != 0 && nx_omap_oid < block_count {
-        metadata_blocks.insert(nx_omap_oid);
-        parse_omap(
-            reader,
-            block_size,
-            block_count,
-            nx_omap_oid,
-            &mut metadata_blocks,
-            cancel,
-        )
-    } else {
-        HashMap::new()
-    };
+    // Collect checkpoint descriptor ring (historical NXSB superblocks + CHECKPOINT_MAP mappings).
+    let (checkpoints, cp_maps_by_xid) = collect_apfs_checkpoint_ring(
+        reader,
+        block_size,
+        block_count,
+        nx_xp_desc_base,
+        nx_xp_desc_blocks,
+        &mut metadata_blocks,
+    );
 
     let mut dir_nodes = vec![DirNodeInput {
         id: APFS_ROOT_DIR_INO,
@@ -128,12 +128,235 @@ pub fn scan_apfs(
         is_root: true,
     }];
     let mut candidates = Vec::new();
+    let mut seen_file_keys: HashSet<(u64, u64, u64)> = HashSet::new();
 
-    for fs_oid in fs_oids {
+    // 1. Scan head superblock (block 0) first so live/current files take precedence.
+    scan_apfs_superblock_volumes(
+        reader,
+        block_size,
+        block_count,
+        nx_omap_oid,
+        &fs_oids,
+        cp_maps_by_xid.get(&head_xid),
+        None,
+        &mut metadata_blocks,
+        &mut dir_nodes,
+        &mut candidates,
+        &mut seen_file_keys,
+        next_candidate_id,
+        cancel,
+        &mut warnings,
+    );
+
+    // 2. Traverse historical NXSB checkpoints (newest to oldest) to recover files deleted before
+    //    the head transaction.
+    for cp in checkpoints {
         if cancel.is_cancelled() {
             break;
         }
-        let apsb_paddr = container_omap.get(&fs_oid).copied().unwrap_or(fs_oid);
+        if cp.xid == head_xid && cp.superblock_paddr == 0 {
+            continue;
+        }
+        scan_apfs_superblock_volumes(
+            reader,
+            block_size,
+            block_count,
+            cp.omap_oid,
+            &cp.fs_oids,
+            cp_maps_by_xid.get(&cp.xid),
+            Some(cp.xid),
+            &mut metadata_blocks,
+            &mut dir_nodes,
+            &mut candidates,
+            &mut seen_file_keys,
+            next_candidate_id,
+            cancel,
+            &mut warnings,
+        );
+    }
+
+    let free_map = build_apfs_free_map(
+        reader,
+        block_size,
+        block_count,
+        source_len,
+        nx_xp_desc_base,
+        nx_xp_desc_blocks,
+        nx_spaceman_oid,
+        &metadata_blocks,
+    );
+
+    Ok(FsMetadataScan {
+        filesystem: FilesystemKind::Apfs,
+        free_map: Some(free_map),
+        candidates,
+        dir_nodes,
+        warnings,
+    })
+}
+
+/// Discovers historical `NXSB` container superblocks inside the APFS checkpoint descriptor ring
+/// (`nx_xp_desc_base`), sorted from newest `xid` to oldest.
+pub fn discover_apfs_checkpoints(
+    reader: &dyn ReadAt,
+) -> Result<Vec<ApfsCheckpointEntry>, RecoveryError> {
+    let mut nx_buf = [0u8; 4096];
+    let n = reader.read_exact_or_eof(0, &mut nx_buf)?;
+    if n < 1024 || &nx_buf[32..36] != b"NXSB" {
+        return Err(RecoveryError::InvalidFormat(
+            "invalid APFS NXSB container superblock".to_string(),
+        ));
+    }
+    let block_size = u64::from(u32::from_le_bytes([
+        nx_buf[36], nx_buf[37], nx_buf[38], nx_buf[39],
+    ]));
+    let block_count = u64::from_le_bytes(arr8(&nx_buf, 40));
+    if block_size < 512 || !block_size.is_power_of_two() || block_size > 65536 || block_count == 0 {
+        return Err(RecoveryError::InvalidFormat(
+            "invalid APFS container block geometry".to_string(),
+        ));
+    }
+    let nx_xp_desc_blocks =
+        u32::from_le_bytes([nx_buf[104], nx_buf[105], nx_buf[106], nx_buf[107]]);
+    let nx_xp_desc_base = u64::from_le_bytes(arr8(&nx_buf, 112));
+    let mut meta = HashSet::new();
+    let (cps, _) = collect_apfs_checkpoint_ring(
+        reader,
+        block_size,
+        block_count,
+        nx_xp_desc_base,
+        nx_xp_desc_blocks,
+        &mut meta,
+    );
+    Ok(cps)
+}
+
+fn parse_nx_fs_oids(nx_buf: &[u8]) -> Vec<u64> {
+    if nx_buf.len() < 188 {
+        return Vec::new();
+    }
+    let max_fs = u32::from_le_bytes([nx_buf[184], nx_buf[185], nx_buf[186], nx_buf[187]]).min(100);
+    let mut fs_oids = Vec::new();
+    for i in 0..max_fs as usize {
+        let off = 188 + i * 8;
+        if off + 8 > nx_buf.len() {
+            break;
+        }
+        let oid = u64::from_le_bytes(arr8(nx_buf, off));
+        if oid != 0 {
+            fs_oids.push(oid);
+        }
+    }
+    fs_oids
+}
+
+fn collect_apfs_checkpoint_ring(
+    reader: &dyn ReadAt,
+    block_size: u64,
+    block_count: u64,
+    xp_desc_base: u64,
+    xp_desc_blocks: u32,
+    metadata_blocks: &mut HashSet<u64>,
+) -> (Vec<ApfsCheckpointEntry>, HashMap<u64, HashMap<u64, u64>>) {
+    let mut checkpoints = Vec::new();
+    let mut cp_maps_by_xid: HashMap<u64, HashMap<u64, u64>> = HashMap::new();
+
+    if xp_desc_base == 0 || (xp_desc_blocks & 0x8000_0000) != 0 {
+        return (checkpoints, cp_maps_by_xid);
+    }
+    let cnt = u64::from(xp_desc_blocks & 0x7FFF_FFFF).min(4096);
+    if cnt == 0 || xp_desc_base.saturating_add(cnt) > block_count {
+        return (checkpoints, cp_maps_by_xid);
+    }
+
+    let mut buf = vec![0u8; block_size as usize];
+    for i in 0..cnt {
+        let pblk = xp_desc_base.saturating_add(i);
+        let got = reader
+            .read_exact_or_eof(pblk.saturating_mul(block_size), &mut buf)
+            .unwrap_or(0);
+        if got < 40 {
+            continue;
+        }
+        let o_xid = u64::from_le_bytes(arr8(&buf, 16));
+        let o_type = u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]) & OBJ_TYPE_MASK;
+        if o_type == OBJ_TYPE_CHECKPOINT_MAP {
+            metadata_blocks.insert(pblk);
+            let cpm_count = u32::from_le_bytes([buf[36], buf[37], buf[38], buf[39]]) as usize;
+            let max_entries = (got - 40) / 40;
+            let entry_map = cp_maps_by_xid.entry(o_xid).or_default();
+            for m in 0..cpm_count.min(max_entries) {
+                let off = 40 + m * 40;
+                let cpm_oid = u64::from_le_bytes(arr8(&buf, off + 24));
+                let cpm_paddr = u64::from_le_bytes(arr8(&buf, off + 32));
+                if cpm_oid != 0 && cpm_paddr != 0 && cpm_paddr < block_count {
+                    entry_map.insert(cpm_oid, cpm_paddr);
+                }
+            }
+        } else if o_type == OBJ_TYPE_NX_SUPERBLOCK
+            && got >= 200
+            && &buf[32..36] == b"NXSB"
+            && checkpoints.len() < MAX_APFS_CHECKPOINTS
+        {
+            metadata_blocks.insert(pblk);
+            let omap_oid = u64::from_le_bytes(arr8(&buf, 160));
+            let fs_oids = parse_nx_fs_oids(&buf[..got]);
+            checkpoints.push(ApfsCheckpointEntry {
+                xid: o_xid,
+                superblock_paddr: pblk,
+                omap_oid,
+                fs_oids,
+            });
+        }
+    }
+
+    checkpoints.sort_by_key(|a| std::cmp::Reverse(a.xid));
+    (checkpoints, cp_maps_by_xid)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_apfs_superblock_volumes(
+    reader: &dyn ReadAt,
+    block_size: u64,
+    block_count: u64,
+    nx_omap_oid: u64,
+    fs_oids: &[u64],
+    cp_map: Option<&HashMap<u64, u64>>,
+    historical_xid: Option<u64>,
+    metadata_blocks: &mut HashSet<u64>,
+    dir_nodes: &mut Vec<DirNodeInput>,
+    candidates: &mut Vec<RecoveryCandidate>,
+    seen_file_keys: &mut HashSet<(u64, u64, u64)>,
+    next_candidate_id: &mut u64,
+    cancel: &CancellationToken,
+    warnings: &mut Vec<String>,
+) {
+    let omap_paddr = cp_map
+        .and_then(|m| m.get(&nx_omap_oid).copied())
+        .unwrap_or(nx_omap_oid);
+    let container_omap = if omap_paddr != 0 && omap_paddr < block_count {
+        metadata_blocks.insert(omap_paddr);
+        parse_omap(
+            reader,
+            block_size,
+            block_count,
+            omap_paddr,
+            metadata_blocks,
+            cancel,
+        )
+    } else {
+        HashMap::new()
+    };
+
+    for &fs_oid in fs_oids {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let apsb_paddr = container_omap
+            .get(&fs_oid)
+            .copied()
+            .or_else(|| cp_map.and_then(|m| m.get(&fs_oid).copied()))
+            .unwrap_or(fs_oid);
         if apsb_paddr == 0 || apsb_paddr >= block_count {
             continue;
         }
@@ -157,15 +380,18 @@ pub fn scan_apfs(
 
         let vol_omap_oid = u64::from_le_bytes(arr8(&apsb_buf, 120));
         let root_tree_oid = u64::from_le_bytes(arr8(&apsb_buf, 128));
+        let vol_omap_paddr = cp_map
+            .and_then(|m| m.get(&vol_omap_oid).copied())
+            .unwrap_or(vol_omap_oid);
 
-        let vol_omap = if vol_omap_oid != 0 && vol_omap_oid < block_count {
-            metadata_blocks.insert(vol_omap_oid);
+        let vol_omap = if vol_omap_paddr != 0 && vol_omap_paddr < block_count {
+            metadata_blocks.insert(vol_omap_paddr);
             parse_omap(
                 reader,
                 block_size,
                 block_count,
-                vol_omap_oid,
-                &mut metadata_blocks,
+                vol_omap_paddr,
+                metadata_blocks,
                 cancel,
             )
         } else {
@@ -176,6 +402,7 @@ pub fn scan_apfs(
             .get(&root_tree_oid)
             .copied()
             .or_else(|| container_omap.get(&root_tree_oid).copied())
+            .or_else(|| cp_map.and_then(|m| m.get(&root_tree_oid).copied()))
             .unwrap_or(root_tree_oid);
         if root_tree_paddr == 0 || root_tree_paddr >= block_count {
             continue;
@@ -191,15 +418,15 @@ pub fn scan_apfs(
             block_count,
             root_tree_paddr,
             &vol_omap,
-            &mut metadata_blocks,
+            metadata_blocks,
             cancel,
             &mut inodes,
             &mut dir_recs,
             &mut file_extents,
-            &mut warnings,
+            warnings,
         );
 
-        // Merge directory records into inode names and dir_nodes.
+        let mut local_dir_nodes = dir_nodes.clone();
         let mut parent_names: HashMap<u64, (u64, String)> = HashMap::new();
         for (parent_ino, child_ino, name, drec_flags) in dir_recs {
             let is_dir_flag = (drec_flags & 0x000F) == 4;
@@ -207,12 +434,16 @@ pub fn scan_apfs(
                 .get(&child_ino)
                 .is_some_and(|ino| (ino.mode & 0xF000) == 0x4000);
             if (is_dir_flag || is_dir_inode) && child_ino != APFS_ROOT_DIR_INO {
-                dir_nodes.push(DirNodeInput {
+                let node = DirNodeInput {
                     id: child_ino,
                     parent_id: parent_ino,
                     name: name.clone(),
                     is_root: false,
-                });
+                };
+                if historical_xid.is_none() {
+                    dir_nodes.push(node.clone());
+                }
+                local_dir_nodes.push(node);
             }
             parent_names.entry(child_ino).or_insert((parent_ino, name));
         }
@@ -222,22 +453,30 @@ pub fn scan_apfs(
                 && ino.inode_id != APFS_ROOT_DIR_INO
                 && let Some(ref name) = ino.name
             {
-                dir_nodes.push(DirNodeInput {
+                let node = DirNodeInput {
                     id: ino.inode_id,
                     parent_id: ino.parent_id,
                     name: name.clone(),
                     is_root: false,
-                });
+                };
+                if historical_xid.is_none() {
+                    dir_nodes.push(node.clone());
+                }
+                local_dir_nodes.push(node);
             }
         }
 
-        let dir_paths = resolve_parent_paths(&dir_nodes);
+        let dir_paths = resolve_parent_paths(&local_dir_nodes);
 
         let mut sorted_inodes: Vec<&ApfsInode> = inodes.values().collect();
         sorted_inodes.sort_by_key(|i| i.inode_id);
 
         for ino in sorted_inodes {
             if (ino.mode & 0xF000) == 0x4000 {
+                continue;
+            }
+            let dedup_key = (fs_oid, ino.inode_id, ino.private_id);
+            if !seen_file_keys.insert(dedup_key) {
                 continue;
             }
             let Some(raw_exts) = file_extents.get(&ino.private_id) else {
@@ -304,10 +543,15 @@ pub fn scan_apfs(
             let id = *next_candidate_id;
             *next_candidate_id += 1;
 
+            let kind = match historical_xid {
+                Some(xid) => format!("APFS Checkpoint (xid {xid}) Deleted File"),
+                None => "APFS Metadata File".to_string(),
+            };
+
             candidates.push(RecoveryCandidate {
                 id,
                 tier: RecoveryTier::FilesystemMetadata,
-                kind: "APFS Metadata File".to_string(),
+                kind,
                 category,
                 extension: if ext.is_empty() {
                     "bin".to_string()
@@ -326,25 +570,6 @@ pub fn scan_apfs(
             });
         }
     }
-
-    let free_map = build_apfs_free_map(
-        reader,
-        block_size,
-        block_count,
-        source_len,
-        nx_xp_desc_base,
-        nx_xp_desc_blocks,
-        nx_spaceman_oid,
-        &metadata_blocks,
-    );
-
-    Ok(FsMetadataScan {
-        filesystem: FilesystemKind::Apfs,
-        free_map: Some(free_map),
-        candidates,
-        dir_nodes,
-        warnings,
-    })
 }
 
 fn parse_omap(

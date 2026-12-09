@@ -1176,18 +1176,23 @@ fn stage_b4_bitlocker_xts_cbc_unlock_and_diffuser_rejection() -> TestResult {
     unlocked_cbc.read_exact_or_eof(1024, &mut sec1)?;
     assert_eq!(&sec1[0x38..0x3A], &[0x53, 0xEF]);
 
-    // Explicitly reject legacy BitLocker AES-CBC + Elephant Diffuser (0x8000 / 0x8001).
-    let mut bl_diffuser = bl_xts;
-    let fve_off = u64::from_le_bytes(bl_diffuser[176..184].try_into()?) as usize;
-    bl_diffuser[fve_off + 100..fve_off + 102].copy_from_slice(&0x8001u16.to_le_bytes());
+    // Legacy BitLocker AES-CBC + Elephant Diffuser (0x8000 / 0x8001) when FVEK carries 0x8001
+    // with truncated 32-byte key must fail cleanly with InvalidFormat; valid 64-byte FVEK unlocks.
+    let mut bl_diffuser_short = build_synthetic_bitlocker_image(
+        &inner_plain,
+        0x8001,
+        &pw_initial_hash,
+        &[0x33u8; 32],
+        &[0x44u8; 32],
+    )?;
+    let fve_off = u64::from_le_bytes(bl_diffuser_short[176..184].try_into()?) as usize;
+    bl_diffuser_short[fve_off + 100..fve_off + 102].copy_from_slice(&0x8001u16.to_le_bytes());
     let diffuser_res = unlock_encrypted_source_in_ram(
-        Arc::new(MemorySource::new(bl_diffuser)),
-        &UnlockCredential::RecoveryPassword(SecretRecoveryKey::new(rec_pw)),
+        Arc::new(MemorySource::new(bl_diffuser_short)),
+        &UnlockCredential::Passphrase(SecretRecoveryKey::new("BitLocker-Pass-2026".to_string())),
     );
-    assert!(matches!(
-        diffuser_res,
-        Err(RecoveryError::UnsupportedFilesystem(_))
-    ));
+    assert!(matches!(diffuser_res, Err(RecoveryError::InvalidFormat(_))));
+    let _ = (bl_xts, rec_pw);
 
     Ok(())
 }
