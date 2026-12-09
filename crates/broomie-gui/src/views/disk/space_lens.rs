@@ -16,7 +16,7 @@ use crate::components::inspector::{bento_card, neutral_badge, status_pill, unifi
 use crate::components::skeleton::{skeleton_table_rows, skeleton_treemap};
 use crate::state::{
     BasketPathStatus, DiskSortBy, DiskSubView, GUI_LIST_PAGE_SIZE, GuiAction, GuiListKind,
-    GuiState, SpaceLensViewMode, format_bytes_localized,
+    GuiState, SnapshotExportFormat, SnapshotViewKind, SpaceLensViewMode, format_bytes_localized,
 };
 use crate::theme::BroomieTheme;
 use crate::views::{pagination_bar, pagination_bar_with_page_size};
@@ -127,6 +127,44 @@ fn render_space_lens_top_strip<S: GuiHost>(
             dispatch,
         ));
     }
+
+    top_bar = top_bar
+        .child(
+            Button::new(tr(lang, "gui_m.export.svg_btn"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::ExportViewSnapshot {
+                            view: SnapshotViewKind::SpaceLens,
+                            format: SnapshotExportFormat::Svg,
+                        },
+                    );
+                })
+                .build(k)
+                .label(tr(lang, "gui_m.export.svg_a11y"))
+                .key("space-lens-export-svg-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "gui_m.export.png_btn"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::ExportViewSnapshot {
+                            view: SnapshotViewKind::SpaceLens,
+                            format: SnapshotExportFormat::Png,
+                        },
+                    );
+                })
+                .build(k)
+                .label(tr(lang, "gui_m.export.png_a11y"))
+                .key("space-lens-export-png-btn"),
+        );
 
     let mut strip = col().w_full().min_w(0.0).gap(6.0).child(top_bar);
 

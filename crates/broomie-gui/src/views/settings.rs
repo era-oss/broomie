@@ -130,9 +130,13 @@ pub fn render<S: GuiHost>(
     );
 
     let active_body = match state.settings_tab {
-        SettingsTab::Appearance => {
-            render_appearance_tab(state, theme, cx.system_dark(), reduced_motion, dispatch)
-        }
+        SettingsTab::Appearance => render_appearance_tab(
+            state,
+            theme,
+            cx.system_dark(),
+            cx.is_reduced_motion(),
+            dispatch,
+        ),
         SettingsTab::CleaningVault => render_cleaning_vault_tab(state, theme, dispatch),
         SettingsTab::SmartCareRules => render_smart_care_rules_tab(state, theme, dispatch),
         SettingsTab::DaemonStartup => render_daemon_startup_tab(state, theme, dispatch),
@@ -519,12 +523,105 @@ fn render_appearance_tab<S: GuiHost>(
         ],
     );
 
+    let font_scale_labels = ["0.9×", "1.0×", "1.1×", "1.2×", "1.3×"];
+    let font_scale_idx = crate::state::font_scale_preset_index(state.ui_font_scale);
+    let is_default_font_scale =
+        (state.ui_font_scale - crate::state::FONT_SCALE_DEFAULT).abs() <= 0.005;
+    let can_dec_font = state.ui_font_scale > crate::state::FONT_SCALE_MIN + 0.01;
+    let can_inc_font = state.ui_font_scale < crate::state::FONT_SCALE_MAX - 0.01;
+
+    let font_scale_controls = row()
+        .key("settings-font-scale-controls")
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            Button::new("−")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Mini)
+                .disabled(!can_dec_font)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::StepUiFontScale(-1));
+                })
+                .build(k)
+                .label(tr(lang, "gui_m.settings.font_scale_decrease"))
+                .key("settings-font-scale-dec-btn"),
+        )
+        .child(
+            SegmentedControl::new(&font_scale_labels, font_scale_idx)
+                .fit()
+                .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
+                    if let Some(&scale) = crate::state::FONT_SCALE_PRESETS.get(idx) {
+                        dispatch(s, tx, GuiAction::SetUiFontScale(scale));
+                    }
+                })
+                .build(k)
+                .key("settings-font-scale-picker"),
+        )
+        .child(
+            Button::new("+")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Mini)
+                .disabled(!can_inc_font)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::StepUiFontScale(1));
+                })
+                .build(k)
+                .label(tr(lang, "gui_m.settings.font_scale_increase"))
+                .key("settings-font-scale-inc-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "settings.reset"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .disabled(is_default_font_scale)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ResetUiFontScale);
+                })
+                .build(k)
+                .label(tr(lang, "gui_m.settings.font_scale_reset"))
+                .key("settings-font-scale-reset-btn"),
+        );
+
+    let accessibility_group = grouped_section(
+        theme,
+        "settings-accessibility",
+        tr(lang, "gui_m.settings.accessibility_section"),
+        vec![
+            setting_row(
+                theme,
+                "settings-row-font-scale",
+                format!(
+                    "{} ({})",
+                    tr(lang, "gui_m.settings.font_scale"),
+                    crate::state::format_font_scale_label(state.ui_font_scale)
+                ),
+                Some(tr(lang, "gui_m.settings.font_scale_desc").to_string()),
+                font_scale_controls,
+            ),
+            setting_row(
+                theme,
+                "settings-row-reduced-motion",
+                tr(lang, "gui_m.settings.reduced_motion"),
+                Some(tr(lang, "gui_m.settings.reduced_motion_desc").to_string()),
+                Switch::new(state.effective_reduced_motion(reduced_motion))
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleUiReducedMotion);
+                    })
+                    .build(k)
+                    .label(tr(lang, "gui_m.settings.reduced_motion"))
+                    .key("settings-reduced-motion-switch"),
+            ),
+        ],
+    );
+
     col()
         .w_full()
         .min_w(0.0)
         .gap(16.0)
         .child(theme_card)
         .child(prefs_group)
+        .child(accessibility_group)
 }
 
 fn render_cleaning_vault_tab<S: GuiHost>(

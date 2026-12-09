@@ -1190,6 +1190,21 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
         GuiAction::ToggleSlimCandidate(path) => {
             gui.toggle_slim_selection(path);
         }
+        GuiAction::SetUiFontScale(scale) => {
+            gui.set_ui_font_scale(*scale);
+        }
+        GuiAction::StepUiFontScale(delta) => {
+            gui.step_ui_font_scale(*delta);
+        }
+        GuiAction::ResetUiFontScale => {
+            gui.reset_ui_font_scale();
+        }
+        GuiAction::SetUiReducedMotion(enabled) => {
+            gui.set_ui_reduced_motion(*enabled);
+        }
+        GuiAction::ToggleUiReducedMotion => {
+            gui.toggle_ui_reduced_motion();
+        }
         GuiAction::SetThemePreview(theme) => {
             gui.settings_draft.theme = *theme;
             gui.settings_dirty = true;

@@ -352,6 +352,7 @@ pub enum Action {
     RefreshBackupAudit,
     DedupeAiWeightsCow,
     EvaluateAgentQuotas,
+    ExportViewSvg,
     MouseClick(u16, u16),
     MouseScroll(i16),
     MouseScrollAt { delta: i16, col: u16, row: u16 },
@@ -786,7 +787,16 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         }
         KeyCode::Char('v') if is_disk => Action::InspectVolumeSpaceBreakdown,
         KeyCode::Char('B') if is_disk => Action::BasketConfirmClean,
+        KeyCode::Char('X') if is_disk && state.disk_subview == DiskSubView::Tree => {
+            Action::ExportViewSvg
+        }
         KeyCode::Char('X') if is_disk => Action::BasketClear,
+        KeyCode::Char('X')
+            if state.active_tab == TabId::Dashboard
+                || (state.active_tab == TabId::Monitor && !in_radar) =>
+        {
+            Action::ExportViewSvg
+        }
         KeyCode::Char('m') if is_disk && state.disk_subview == DiskSubView::LargeOld => {
             Action::CycleLargeThreshold
         }

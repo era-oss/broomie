@@ -122,6 +122,20 @@ impl AppState {
                 let next = self.ui_mode().toggle();
                 effects.extend(self.apply_ui_mode_change(next, None));
             }
+            Action::ExportViewSvg => {
+                let lang = self.language;
+                match crate::export::save_tui_view_svg(self) {
+                    Ok(path) => {
+                        let path_str = path.display().to_string();
+                        let msg = tr_fmt(lang, "tui_m.export.svg_saved", &[("path", &path_str)]);
+                        self.set_banner(StatusLevel::Success, msg);
+                    }
+                    Err(err) => {
+                        let msg = tr_fmt(lang, "tui_m.export.svg_failed", &[("err", &err)]);
+                        self.set_banner(StatusLevel::Error, msg);
+                    }
+                }
+            }
             Action::CycleTheme => {
                 self.theme_kind = next_theme(self.theme_kind);
                 self.config.theme = self.theme_kind;

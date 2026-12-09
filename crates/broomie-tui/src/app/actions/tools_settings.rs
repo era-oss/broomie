@@ -49,6 +49,9 @@ impl AppState {
                 self.config.icon_set = self.icon_set;
                 self.config_dirty = true;
             }
+            46 => {
+                self.toggle_reduced_motion();
+            }
             4 => {
                 self.config.default_profile = match self.config.default_profile {
                     ScanProfile::Quick => ScanProfile::Dev,

@@ -48,23 +48,40 @@ use tray_poll::{
 
 const EMBEDDED_APP_PNG: &[u8] = include_bytes!("../../../../assets/icons/broomie-256.png");
 
-type ThemeCacheEntry = ((ThemeKind, bool), Arc<BroomieTheme>);
+type ThemeCacheEntry = ((ThemeKind, bool, u16), Arc<BroomieTheme>);
 
 pub(super) fn resolve_cached_theme(kind: ThemeKind, system_dark: bool) -> Arc<BroomieTheme> {
+    resolve_cached_theme_scaled(kind, system_dark, crate::state::FONT_SCALE_DEFAULT)
+}
+
+pub(super) fn resolve_cached_theme_scaled(
+    kind: ThemeKind,
+    system_dark: bool,
+    font_scale: f32,
+) -> Arc<BroomieTheme> {
+    let clamped = crate::state::clamp_font_scale(font_scale);
+    let scale_key = (clamped * 100.0).round() as u16;
     thread_local! {
         static CACHE: std::cell::RefCell<Vec<ThemeCacheEntry>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some((_, theme)) = cache.iter().find(|(key, _)| *key == (kind, system_dark)) {
+        if let Some((_, theme)) = cache
+            .iter()
+            .find(|(key, _)| *key == (kind, system_dark, scale_key))
+        {
             return Arc::clone(theme);
         }
-        let theme = Arc::new(BroomieTheme::resolve(kind, system_dark));
-        if cache.len() >= 16 {
+        let theme = Arc::new(BroomieTheme::resolve_with_font_scale(
+            kind,
+            system_dark,
+            clamped,
+        ));
+        if cache.len() >= 24 {
             cache.clear();
         }
-        cache.push(((kind, system_dark), Arc::clone(&theme)));
+        cache.push(((kind, system_dark, scale_key), Arc::clone(&theme)));
         theme
     })
 }
@@ -147,6 +164,10 @@ fn render_shell<S: GuiHost>(
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let gui = host.gui();
+    let reduced_motion = gui.effective_reduced_motion(cx.is_reduced_motion());
+    if reduced_motion {
+        cx.reduced_motion(true);
+    }
     let active_theme_kind = if gui.settings_dirty {
         gui.settings_draft.theme
     } else {
@@ -157,12 +178,13 @@ fn render_shell<S: GuiHost>(
     } else {
         gui.config.lang
     };
-    let theme_arc = resolve_cached_theme(active_theme_kind, cx.system_dark());
+    let theme_arc =
+        resolve_cached_theme_scaled(active_theme_kind, cx.system_dark(), gui.ui_font_scale);
     let theme = &*theme_arc;
     let k = &theme.kit;
 
     let mut layer = Vec::new();
-    let sidebar_el = render_sidebar(gui, theme, active_lang, cx.is_reduced_motion(), dispatch);
+    let sidebar_el = render_sidebar(gui, theme, active_lang, reduced_motion, dispatch);
     let toolbar = build_toolbar(gui, theme, active_lang, dispatch);
     let content_el = views::render_active_section(host, gui, theme, cx, &mut layer, dispatch);
 
@@ -174,9 +196,7 @@ fn render_shell<S: GuiHost>(
         .min_w(0.0)
         .fill(k.c.bg_base);
 
-    if let Some(hub_bar) =
-        render_hub_subbar(gui, theme, active_lang, cx.is_reduced_motion(), dispatch)
-    {
+    if let Some(hub_bar) = render_hub_subbar(gui, theme, active_lang, reduced_motion, dispatch) {
         main_pane = main_pane.child(hub_bar);
     }
 
@@ -343,18 +363,13 @@ fn render_shell<S: GuiHost>(
                 main_pane = main_pane.child(render_pinned_disk_dock(
                     gui,
                     theme,
-                    cx.is_reduced_motion(),
+                    reduced_motion,
                     dispatch,
                 ));
             }
             DiskSubView::LargeOld => {
                 main_pane = main_pane.child(el().w_full().min_w(0.0).px(20.0).pb(12.0).child(
-                    views::disk::render_sticky_large_old_dock(
-                        gui,
-                        theme,
-                        cx.is_reduced_motion(),
-                        dispatch,
-                    ),
+                    views::disk::render_sticky_large_old_dock(gui, theme, reduced_motion, dispatch),
                 ));
             }
             _ => {}
@@ -365,7 +380,7 @@ fn render_shell<S: GuiHost>(
         gui,
         theme,
         active_lang,
-        cx.is_reduced_motion(),
+        reduced_motion,
         dispatch,
     ) {
         main_pane = main_pane.child(progress_bar);
@@ -398,7 +413,7 @@ fn render_shell<S: GuiHost>(
         )
         .pane_motion(PaneMotion::new().spring(Spring::new(0.28, 0.0)))
         .sidebar_peek(SidebarPeek::new())
-        .reduced_motion(cx.is_reduced_motion());
+        .reduced_motion(reduced_motion);
 
     if gui.section.supports_inspector() {
         let inspector_el = render_inspector(gui, theme, active_lang, dispatch);
@@ -415,7 +430,7 @@ fn render_shell<S: GuiHost>(
         gui,
         theme,
         active_lang,
-        cx.is_reduced_motion(),
+        reduced_motion,
         OverlayMenuState {
             popup_menu,
             field_menu,
@@ -476,7 +491,7 @@ fn render_shell<S: GuiHost>(
     }
 
     if let Some(toast_overlay) =
-        render_toast_stack(gui, theme, active_lang, cx.is_reduced_motion(), dispatch)
+        render_toast_stack(gui, theme, active_lang, reduced_motion, dispatch)
     {
         layer.push(toast_overlay);
     }

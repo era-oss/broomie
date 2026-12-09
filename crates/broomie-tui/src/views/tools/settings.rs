@@ -868,6 +868,10 @@ pub(super) fn render_setting_item_by_id(
                 ),
             )
         }
+        46 => simple_row(
+            tr(lang, "tui_m.settings.reduced_motion"),
+            on_off(state.effective_reduced_motion()),
+        ),
         _ => simple_row("?", String::new()),
     }
 }

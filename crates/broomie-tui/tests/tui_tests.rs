@@ -11784,8 +11784,8 @@ async fn wave3_datasets_git_opt_wsl_sanitize_media_elf_secret_adv_bundle_verify_
     let (_backend, mut state) = populated_mock_state().await;
     state.config.ui_mode = broomie_core::UiMode::Power;
 
-    // 1. Settings 46 coverage + DatasetPacks auto-dispatch
-    assert_eq!(broomie_tui::app::SETTINGS_COUNT, 46);
+    // 1. Settings 47 coverage + DatasetPacks auto-dispatch
+    assert_eq!(broomie_tui::app::SETTINGS_COUNT, 47);
     state.apply_action(Action::SelectTab(TabId::SystemSettings));
     let set_eff = state.apply_action(Action::SelectToolsSubView(ToolsSubView::Settings));
     assert!(
