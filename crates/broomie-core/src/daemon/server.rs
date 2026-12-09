@@ -1367,8 +1367,10 @@ async fn handle_client_connection(
         drop(write_half.shutdown().await);
     });
 
+    let mut foreground_tasks = tokio::task::JoinSet::new();
     let mut loop_err: Option<BroomieError> = None;
     loop {
+        while foreground_tasks.try_join_next().is_some() {}
         let next = tokio::select! {
             _ = conn_shutdown.cancelled() => break,
             res = read_frame::<_, ClientFrame>(&mut reader) => match res {
@@ -1453,7 +1455,7 @@ async fn handle_client_connection(
                 let cmd_feature = cmd.feature_context().1;
                 let req_span = tracing::info_span!("daemon_req", req_id, cmd = cmd_feature);
 
-                tokio::spawn(
+                foreground_tasks.spawn(
                     async move {
                         let _req_permit = req_permit;
                         let mutating = is_mutating_command(&cmd);
@@ -1577,7 +1579,7 @@ async fn handle_client_connection(
                 let req_out = out_tx.clone();
                 let req_map = Arc::clone(&in_flight);
 
-                tokio::spawn(async move {
+                foreground_tasks.spawn(async move {
                     let _req_permit = req_permit;
                     stream_attached_job(&req_state, req_id, &job_id, &req_out, &req_cancel).await;
                     req_map.lock().await.remove(&req_id);
@@ -1609,19 +1611,16 @@ async fn handle_client_connection(
             }
             ClientFrame::DaemonShutdown {
                 req_id,
-                graceful,
+                graceful: _,
                 force,
             } => {
                 let busy_jobs = state.jobs.active_jobs();
                 let busy_mutating = state.active_mutating_tasks.load(Ordering::SeqCst);
-                let (accepted, reason) = if !force
-                    && graceful
-                    && (busy_jobs > 0 || busy_mutating > 0)
-                {
+                let (accepted, reason) = if !force && (busy_jobs > 0 || busy_mutating > 0) {
                     (
                         false,
                         format!(
-                            "refusing graceful shutdown while {busy_jobs} background job(s) and {busy_mutating} mutating task(s) are active"
+                            "refusing shutdown while {busy_jobs} background job(s) and {busy_mutating} mutating task(s) are active"
                         ),
                     )
                 } else {
@@ -1655,6 +1654,15 @@ async fn handle_client_connection(
         }
     }
     conn_shutdown.cancel();
+    if tokio::time::timeout(Duration::from_secs(4), async {
+        while foreground_tasks.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        foreground_tasks.abort_all();
+        while foreground_tasks.join_next().await.is_some() {}
+    }
     drop(out_tx);
     drop(writer_handle.await);
     match loop_err {
@@ -2720,5 +2728,99 @@ mod tests {
             .await
             .expect("job-3 must start executing");
         release_notify.notify_waiters();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_graceful_non_force_shutdown_refused_while_mutating_task_active() {
+        let tmp = TempDir::new().expect("tempdir");
+        let state = test_server_state(&tmp, 8, 8, 8);
+        state.active_mutating_tasks.store(1, Ordering::SeqCst);
+
+        let (srv_sock, cli_sock) = tokio::net::UnixStream::pair().expect("pair");
+        let server_state = Arc::clone(&state);
+        let server_handle = tokio::spawn(async move {
+            handle_client_connection(DaemonStream::Unix(srv_sock), server_state).await
+        });
+
+        let (read_half, mut write_half) = tokio::io::split(cli_sock);
+        let mut reader = BufReader::new(read_half);
+
+        write_frame(
+            &mut write_half,
+            &ClientFrame::Hello {
+                protocol_version: DAEMON_PROTOCOL_VERSION,
+                binary_version: "0.1.0".to_string(),
+                build_id: build_id().to_string(),
+                client_kind: ClientKind::Cli,
+                storage_schema_version: None,
+            },
+        )
+        .await
+        .expect("send hello");
+
+        let welcome = read_frame::<_, ServerFrame>(&mut reader)
+            .await
+            .expect("read welcome")
+            .expect("welcome present");
+        assert!(matches!(welcome, ServerFrame::Welcome { .. }));
+
+        write_frame(
+            &mut write_half,
+            &ClientFrame::DaemonShutdown {
+                req_id: 1,
+                graceful: false,
+                force: false,
+            },
+        )
+        .await
+        .expect("send non-graceful non-force shutdown");
+
+        let ack1 = read_frame::<_, ServerFrame>(&mut reader)
+            .await
+            .expect("read ack1")
+            .expect("ack1 present");
+        assert!(
+            matches!(
+                ack1,
+                ServerFrame::ShutdownAck {
+                    req_id: 1,
+                    accepted: false,
+                    ..
+                }
+            ),
+            "graceful=false, force=false must be refused while busy: {ack1:?}"
+        );
+        assert!(!state.shutdown.is_cancelled());
+
+        write_frame(
+            &mut write_half,
+            &ClientFrame::DaemonShutdown {
+                req_id: 2,
+                graceful: false,
+                force: true,
+            },
+        )
+        .await
+        .expect("send forced shutdown");
+
+        let ack2 = read_frame::<_, ServerFrame>(&mut reader)
+            .await
+            .expect("read ack2")
+            .expect("ack2 present");
+        assert!(
+            matches!(
+                ack2,
+                ServerFrame::ShutdownAck {
+                    req_id: 2,
+                    accepted: true,
+                    ..
+                }
+            ),
+            "force=true must accept shutdown: {ack2:?}"
+        );
+        assert!(state.shutdown.is_cancelled());
+        drop(write_half);
+        drop(server_handle.await);
     }
 }

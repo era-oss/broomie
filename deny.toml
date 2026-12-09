@@ -23,6 +23,7 @@ allow = [
   "BSL-1.0",
   "Unlicense",
   "0BSD",
+  "CDLA-Permissive-2.0",
 ]
 
 [bans]

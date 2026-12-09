@@ -122,7 +122,11 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 thiserror = "2.0.21"
 miette = "7.6.0"
 
-# Security
+# Security & pure-Rust HTTP/TLS
+ureq = { version = "3.6.0", default-features = false, features = [
+  "rustls",
+  "platform-verifier",
+] }
 zeroize = "1.9.2"
 
 # TUI & CLI

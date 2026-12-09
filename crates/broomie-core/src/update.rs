@@ -6,8 +6,13 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+#[cfg(any(target_os = "macos", test))]
+use std::process::Command;
+#[cfg(target_os = "macos")]
+use std::process::Stdio;
+use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::time::Instant;
 
 use broomie_platform::{OsKind, PlatformProfile, StandardPaths};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -1051,129 +1056,61 @@ pub fn interpret_github_http_response(
     }
 }
 
-fn run_curl_conditional_github_api(
+fn format_http_headers(headers: &[(String, String)]) -> String {
+    let mut out = String::from("HTTP/1.1 200 OK\r\n");
+    for (k, v) in headers {
+        out.push_str(k);
+        out.push_str(": ");
+        out.push_str(v);
+        out.push_str("\r\n");
+    }
+    out
+}
+
+fn map_http_err(err: broomie_platform::http::HttpClientError) -> BroomieError {
+    match err {
+        broomie_platform::http::HttpClientError::Cancelled => BroomieError::Cancelled,
+        broomie_platform::http::HttpClientError::Io(io_err) => BroomieError::Io(io_err),
+        other => BroomieError::CommandFailed {
+            program: "http".to_string(),
+            reason: other.to_string(),
+        },
+    }
+}
+
+fn run_http_conditional_github_api(
     url: &str,
     if_none_match: Option<&str>,
     timeout: Duration,
 ) -> Result<(u16, String, String), BroomieError> {
-    let hdr_file = tempfile::NamedTempFile::new()?;
-    let hdr_path = hdr_file.path().to_string_lossy().into_owned();
-    let mut args = vec![
-        "-sS".to_string(),
-        "-L".to_string(),
-        "--proto".to_string(),
-        "=https".to_string(),
-        "--proto-redir".to_string(),
-        "=https".to_string(),
-        "--connect-timeout".to_string(),
-        "10".to_string(),
-        "--retry".to_string(),
-        "2".to_string(),
-        "--retry-delay".to_string(),
-        "1".to_string(),
-        "--globoff".to_string(),
-        "--max-time".to_string(),
-        "15".to_string(),
-        "-D".to_string(),
-        hdr_path,
-        "-w".to_string(),
-        "\n%{http_code}".to_string(),
-        "-H".to_string(),
-        "Accept: application/vnd.github+json".to_string(),
-        "-H".to_string(),
-        "X-GitHub-Api-Version: 2022-11-28".to_string(),
-        "-H".to_string(),
-        "User-Agent: broomie".to_string(),
+    let mut headers = vec![
+        (
+            "Accept".to_string(),
+            "application/vnd.github+json".to_string(),
+        ),
+        ("X-GitHub-Api-Version".to_string(), "2022-11-28".to_string()),
     ];
     if let Some(etag) = sanitize_etag_header(if_none_match) {
-        args.push("-H".to_string());
-        args.push(format!("If-None-Match: {etag}"));
+        headers.push(("If-None-Match".to_string(), etag));
     } else {
-        args.push("-H".to_string());
-        args.push("Cache-Control: no-cache".to_string());
-    }
-    args.push("--".to_string());
-    args.push(url.to_string());
-
-    let mut child = Command::new("curl")
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| BroomieError::CommandFailed {
-            program: "curl".to_string(),
-            reason: e.to_string(),
-        })?;
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let started = Instant::now();
-
-    let (status, stdout_bytes, stderr_bytes, overflowed) = std::thread::scope(|scope| {
-        let out_h = scope.spawn(move || read_bounded_bytes(stdout_pipe, GITHUB_API_MAX_BYTES));
-        let err_h = scope.spawn(move || read_bounded_bytes(stderr_pipe, 64 * 1024));
-        let wait_res = loop {
-            if started.elapsed() >= timeout {
-                if let Err(err) = child.kill() {
-                    tracing::debug!(%err, "failed killing timed-out curl release check");
-                }
-                if let Err(err) = child.wait() {
-                    tracing::debug!(%err, "failed reaping timed-out curl release check");
-                }
-                break Err(BroomieError::CommandFailed {
-                    program: "curl".to_string(),
-                    reason: format!("timed out after {}s", timeout.as_secs()),
-                });
-            }
-            match child.try_wait() {
-                Ok(Some(st)) => break Ok(st),
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-                Err(e) => {
-                    break Err(BroomieError::CommandFailed {
-                        program: "curl".to_string(),
-                        reason: e.to_string(),
-                    });
-                }
-            }
-        };
-        let (out, over) = out_h.join().unwrap_or_default();
-        let (err, _) = err_h.join().unwrap_or_default();
-        (wait_res, out, err, over)
-    });
-
-    let status = status?;
-    if overflowed {
-        return Err(BroomieError::CommandFailed {
-            program: "curl".to_string(),
-            reason: format!("output exceeded {GITHUB_API_MAX_BYTES} byte limit"),
-        });
-    }
-    if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
-        return Err(BroomieError::CommandFailed {
-            program: "curl".to_string(),
-            reason: if stderr.is_empty() {
-                format!("exited with status {status}")
-            } else {
-                stderr
-            },
-        });
+        headers.push(("Cache-Control".to_string(), "no-cache".to_string()));
     }
 
-    let raw_out = String::from_utf8_lossy(&stdout_bytes);
-    let trimmed_out = raw_out.trim_end_matches(['\r', '\n']);
-    let (body, code_str) = match trimmed_out.rsplit_once('\n') {
-        Some((b, c)) => (b.to_string(), c.trim()),
-        None => (String::new(), trimmed_out.trim()),
-    };
-    let http_code = code_str.parse::<u16>().map_err(|_| {
-        BroomieError::Other(format!(
-            "unexpected HTTP status line from curl release check: `{code_str}`"
-        ))
-    })?;
-    let raw_headers = std::fs::read_to_string(hdr_file.path()).unwrap_or_default();
-    Ok((http_code, raw_headers, body))
+    let mut opts = broomie_platform::http::HttpRequestOptions::get(url);
+    opts.headers = headers;
+    opts.timeout = timeout.min(Duration::from_secs(15));
+    opts.connect_timeout = Some(Duration::from_secs(10));
+    opts.max_response_bytes = GITHUB_API_MAX_BYTES as u64;
+    opts.max_redirects = 5;
+    opts.https_only = true;
+    opts.ssrf_policy = broomie_platform::http::SsrfPolicy::public_only();
+    opts.user_agent = Some("broomie".to_string());
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let resp = broomie_platform::http::execute(&opts, &cancel).map_err(map_http_err)?;
+    let raw_headers = format_http_headers(&resp.headers);
+    let body = String::from_utf8_lossy(&resp.body).into_owned();
+    Ok((resp.status, raw_headers, body))
 }
 
 fn fetch_github_release_conditional(
@@ -1193,7 +1130,7 @@ fn fetch_github_release_conditional(
         ))
     })?;
     let (http_code, raw_headers, body) =
-        match run_curl_conditional_github_api(&url, if_none_match, GITHUB_API_TIMEOUT) {
+        match run_http_conditional_github_api(&url, if_none_match, GITHUB_API_TIMEOUT) {
             Ok(res) => res,
             Err(err) => {
                 let os_errno = if let BroomieError::Io(ref io_err) = err {
@@ -1520,6 +1457,7 @@ pub(crate) fn validate_https_url(url: &str, label: &str) -> Result<(), BroomieEr
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn run_bounded_binary_command(
     program: &str,
     args: &[&str],
@@ -1596,6 +1534,7 @@ pub(crate) fn run_bounded_binary_command(
     Ok(stdout_bytes)
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn read_bounded_bytes(pipe: Option<impl Read>, max_bytes: usize) -> (Vec<u8>, bool) {
     let Some(mut reader) = pipe else {
         return (Vec::new(), false);
@@ -2087,49 +2026,50 @@ pub fn apply_github_release_update_for_package(
         .or_else(|| asset_url.rsplit('/').next().filter(|s| !s.is_empty()))
         .ok_or_else(|| BroomieError::Other("update check result missing asset name".to_string()))?;
 
-    let checksum_bytes = run_bounded_binary_command(
-        "curl",
-        &[
-            "-fsSL",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--globoff",
-            "--max-time",
-            "30",
-            "-H",
-            "User-Agent: broomie",
-            sha256_url,
-        ],
-        Duration::from_secs(35),
-        1024 * 1024,
-    )?;
-    let checksum_text = String::from_utf8_lossy(&checksum_bytes);
+    let cancel = tokio_util::sync::CancellationToken::new();
+
+    let mut sha_opts = broomie_platform::http::HttpRequestOptions::get(sha256_url);
+    sha_opts.timeout = Duration::from_secs(30);
+    sha_opts.connect_timeout = Some(Duration::from_secs(10));
+    sha_opts.max_response_bytes = 1024 * 1024;
+    sha_opts.max_redirects = 5;
+    sha_opts.https_only = true;
+    sha_opts.ssrf_policy = broomie_platform::http::SsrfPolicy::public_only();
+    sha_opts.user_agent = Some("broomie".to_string());
+
+    let checksum_resp =
+        broomie_platform::http::execute(&sha_opts, &cancel).map_err(map_http_err)?;
+    if !(200..300).contains(&checksum_resp.status) {
+        return Err(BroomieError::CommandFailed {
+            program: "http".to_string(),
+            reason: format!("checksum fetch returned HTTP {}", checksum_resp.status),
+        });
+    }
+    let checksum_text = String::from_utf8_lossy(&checksum_resp.body);
     let expected_sha256 = parse_sha256_checksum(&checksum_text, asset_name).ok_or_else(|| {
         BroomieError::Other(format!(
             "checksum document at `{sha256_url}` did not contain a valid SHA-256 digest for `{asset_name}`"
         ))
     })?;
 
-    let archive_bytes = run_bounded_binary_command(
-        "curl",
-        &[
-            "-fsSL",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--globoff",
-            "--max-time",
-            "115",
-            "-H",
-            "User-Agent: broomie",
-            asset_url,
-        ],
-        UPDATE_DOWNLOAD_TIMEOUT,
-        MAX_UPDATE_ARCHIVE_BYTES,
-    )?;
+    let mut asset_opts = broomie_platform::http::HttpRequestOptions::get(asset_url);
+    asset_opts.timeout = UPDATE_DOWNLOAD_TIMEOUT;
+    asset_opts.connect_timeout = Some(Duration::from_secs(15));
+    asset_opts.max_response_bytes = MAX_UPDATE_ARCHIVE_BYTES as u64;
+    asset_opts.max_redirects = 5;
+    asset_opts.https_only = true;
+    asset_opts.ssrf_policy = broomie_platform::http::SsrfPolicy::public_only();
+    asset_opts.user_agent = Some("broomie".to_string());
+
+    let archive_resp =
+        broomie_platform::http::execute(&asset_opts, &cancel).map_err(map_http_err)?;
+    if !(200..300).contains(&archive_resp.status) {
+        return Err(BroomieError::CommandFailed {
+            program: "http".to_string(),
+            reason: format!("archive download returned HTTP {}", archive_resp.status),
+        });
+    }
+    let archive_bytes = archive_resp.body;
 
     if !verify_sha256_bytes(&archive_bytes, &expected_sha256) {
         let actual = sha256_hex(&archive_bytes);

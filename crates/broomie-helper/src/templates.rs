@@ -6,6 +6,7 @@ use crate::peer_auth::{
     DEFAULT_LINUX_HELPER_SOCKET, DEFAULT_MACOS_HELPER_SOCKET, DEFAULT_WINDOWS_HELPER_PIPE,
     build_helper_pipe_sddl,
 };
+use crate::protocol::HelperError;
 
 /// Canonical systemd unit name for the opt-in `broomie-helper` service.
 pub const SYSTEMD_HELPER_UNIT_NAME: &str = "broomie-helper.service";
@@ -144,28 +145,43 @@ pub fn render_macos_sm_app_service_plan(
     }
 }
 
+fn validate_windows_service_bin_path(helper_bin: &Path) -> Result<String, HelperError> {
+    let raw = helper_bin.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || raw.len() != trimmed.len() {
+        return Err(HelperError::InvalidEndpoint(
+            "helper binary path must be non-empty without leading/trailing whitespace".to_string(),
+        ));
+    }
+    if raw.chars().any(char::is_control)
+        || raw.contains(['"', ';', '&', '|', '`', '$', '<', '>', '%', '^'])
+    {
+        return Err(HelperError::InvalidEndpoint(format!(
+            "helper binary path contains disallowed shell/quoting characters: {raw}"
+        )));
+    }
+    Ok(raw.into_owned())
+}
+
 /// Renders a minimal-privilege Windows Service (`BroomieHelper`) installation plan.
 pub fn render_windows_service_install_plan(
     helper_bin: &Path,
     user_sid: &str,
-) -> WindowsHelperServicePlan {
-    let pipe_sddl = build_helper_pipe_sddl(user_sid)
-        .unwrap_or_else(|_| "D:P(A;;GA;;;SY)(A;;GA;;;LS)".to_string());
+) -> Result<WindowsHelperServicePlan, HelperError> {
+    let helper_bin_str = validate_windows_service_bin_path(helper_bin)?;
+    let pipe_sddl = build_helper_pipe_sddl(user_sid)?;
     let bin_path = format!(
-        "\"{}\" --allowed-sid {} --socket {}",
-        helper_bin.display(),
-        user_sid,
-        DEFAULT_WINDOWS_HELPER_PIPE
+        "\"{helper_bin_str}\" --allowed-sid {user_sid} --socket {DEFAULT_WINDOWS_HELPER_PIPE}",
     );
     let required_privileges = vec![
         "SeIncreaseBasePriorityPrivilege".to_string(),
         "SeBackupPrivilege".to_string(),
     ];
     let priv_arg = required_privileges.join("/");
-    WindowsHelperServicePlan {
+    Ok(WindowsHelperServicePlan {
         service_name: WINDOWS_HELPER_SERVICE_NAME.to_string(),
         display_name: "Broomie Minimal-Privilege Helper".to_string(),
-        binary_path: helper_bin.display().to_string(),
+        binary_path: helper_bin_str,
         service_account: r"NT AUTHORITY\LocalService".to_string(),
         required_privileges,
         pipe_name: DEFAULT_WINDOWS_HELPER_PIPE.to_string(),
@@ -185,7 +201,7 @@ pub fn render_windows_service_install_plan(
             WINDOWS_HELPER_SERVICE_NAME.to_string(),
             priv_arg,
         ],
-    }
+    })
 }
 
 fn escape_systemd_arg(raw: &str) -> String {
@@ -203,4 +219,30 @@ fn escape_xml(raw: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_service_plan_rejects_invalid_sid_and_unsafe_bin_path() {
+        let valid_bin = Path::new(r"C:\Program Files (x86)\Broomie\broomie-helper.exe");
+        assert!(render_windows_service_install_plan(valid_bin, "S-1-5-21-1-2-3-1001").is_ok());
+
+        for bad_sid in [
+            "S-1-5-18 & calc.exe",
+            "S-1-5-18\" binPath=evil",
+            "S-1-5",
+            "not-a-sid",
+        ] {
+            assert!(
+                render_windows_service_install_plan(valid_bin, bad_sid).is_err(),
+                "invalid SID `{bad_sid}` must error instead of falling back or interpolating"
+            );
+        }
+
+        let bad_bin = Path::new(r#"C:\Program Files\Broomie\helper.exe" & calc.exe"#);
+        assert!(render_windows_service_install_plan(bad_bin, "S-1-5-32-544").is_err());
+    }
 }

@@ -301,9 +301,12 @@ impl ElevationPlan {
     /// Returns the unprivileged target `(program, args)` for this plan, with backwards-compatible
     /// fallback for deserialized `sudo`/`pkexec` plans missing `target_program`.
     pub fn target_command(&self) -> Option<(&str, &[String])> {
-        if !self.target_program.is_empty() {
+        if !self.target_program.trim().is_empty() {
             Some((&self.target_program, &self.target_args))
-        } else if (self.command == "sudo" || self.command == "pkexec") && !self.args.is_empty() {
+        } else if matches!(self.tool, ElevationTool::Sudo | ElevationTool::Pkexec)
+            && (self.command == "sudo" || self.command == "pkexec")
+            && !self.args.is_empty()
+        {
             Some((&self.args[0], &self.args[1..]))
         } else {
             None
@@ -969,21 +972,27 @@ fn run_native_prompt(
             stdout: String::new(),
         };
     }
-    if let Some((target_prog, target_args)) = plan.target_command() {
-        if let Err(err) = validate_target_program(target_prog) {
+    let Some((target_prog, target_args)) = plan.target_command() else {
+        return ElevationCommandOutput {
+            outcome: ElevationExecOutcome::Failed(
+                "elevation plan is missing target_program".to_string(),
+            ),
+            stdout: String::new(),
+        };
+    };
+    if let Err(err) = validate_target_program(target_prog) {
+        return ElevationCommandOutput {
+            outcome: ElevationExecOutcome::Failed(err),
+            stdout: String::new(),
+        };
+    }
+    if plan.tool == ElevationTool::WindowsUac {
+        let arg_refs: Vec<&str> = target_args.iter().map(String::as_str).collect();
+        if let Err(err) = win32_try_join_args(target_prog, &arg_refs) {
             return ElevationCommandOutput {
                 outcome: ElevationExecOutcome::Failed(err),
                 stdout: String::new(),
             };
-        }
-        if plan.tool == ElevationTool::WindowsUac {
-            let arg_refs: Vec<&str> = target_args.iter().map(String::as_str).collect();
-            if let Err(err) = win32_try_join_args(target_prog, &arg_refs) {
-                return ElevationCommandOutput {
-                    outcome: ElevationExecOutcome::Failed(err),
-                    stdout: String::new(),
-                };
-            }
         }
     }
     if plan.requires_tty && !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
@@ -2612,5 +2621,46 @@ mod tests {
             resolve_fixed_elevation_binary(ElevationTool::Osascript),
             PathBuf::from("/usr/bin/osascript")
         );
+    }
+
+    #[test]
+    fn native_prompt_fails_closed_when_target_program_empty_on_osascript_or_powershell() {
+        let sys = SystemElevationRunner;
+        let cases = [
+            ElevationPlan {
+                tool: ElevationTool::Osascript,
+                command: "osascript".to_string(),
+                args: vec!["-e".to_string(), "do shell script \"id\"".to_string()],
+                description: "empty target on osascript".to_string(),
+                requires_tty: false,
+                target_program: String::new(),
+                target_args: Vec::new(),
+                supports_password_stdin: false,
+            },
+            ElevationPlan {
+                tool: ElevationTool::WindowsUac,
+                command: "powershell".to_string(),
+                args: vec!["-Command".to_string(), "whoami".to_string()],
+                description: "whitespace target on powershell".to_string(),
+                requires_tty: false,
+                target_program: "   ".to_string(),
+                target_args: Vec::new(),
+                supports_password_stdin: false,
+            },
+        ];
+
+        for plan in cases {
+            assert_eq!(plan.target_command(), None);
+            let out = sys.execute(
+                &plan,
+                &ElevationCredential::NativePrompt,
+                Duration::from_secs(1),
+                &|| false,
+            );
+            assert!(
+                matches!(out, ElevationExecOutcome::Failed(ref msg) if msg.contains("target_program")),
+                "expected fail-closed missing target_program error, got {out:?}"
+            );
+        }
     }
 }

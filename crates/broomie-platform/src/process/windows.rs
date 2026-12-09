@@ -261,6 +261,15 @@ mod native {
                         .to_string(),
                 })
             }
+            SignalKind::SigInt => {
+                if send_console_ctrl_break(pid) || request_graceful_close(pid)? {
+                    return Ok(());
+                }
+                Err(PlatformError::SignalFailed {
+                    pid,
+                    reason: "console CTRL_BREAK_EVENT and graceful WM_CLOSE rejected".to_string(),
+                })
+            }
             SignalKind::SigKill => {
                 // SAFETY: OpenProcess returns null on failure and a valid handle on success.
                 let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
@@ -684,7 +693,7 @@ mod native {
             SignalKind::SigChld => Err(PlatformError::Unsupported(
                 "SIGCHLD is a POSIX-only signal".to_string(),
             )),
-            SignalKind::SigTerm => {
+            SignalKind::SigTerm | SignalKind::SigInt => {
                 // First try direct console group `CTRL_BREAK_EVENT` under `CONSOLE_SIGNAL_LOCK`
                 // with a real `PHANDLER_ROUTINE` returning TRUE for `CTRL_BREAK_EVENT`.
                 let direct_ok = {

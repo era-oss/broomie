@@ -91,6 +91,7 @@ const MAX_BASKET_RISK_SAMPLES: usize = 10;
 struct DescendantExemptionPolicy {
     allow_ephemeral_git: bool,
     allow_ephemeral_env: bool,
+    allow_package_cache_env: bool,
     allow_user_confirmed_project_markers: bool,
 }
 
@@ -435,6 +436,7 @@ impl SafetyGuard {
     fn descendant_policy_for_automated_root(&self, root: &Path) -> DescendantExemptionPolicy {
         let mut allow_ephemeral_git = false;
         let mut allow_ephemeral_env = false;
+        let mut allow_package_cache_env = false;
         let lex = lexical_normalize(root);
         let canon = std::fs::canonicalize(root).ok();
 
@@ -453,6 +455,9 @@ impl SafetyGuard {
                     {
                         allow_ephemeral_env = true;
                     }
+                    if is_dependency_package_cache_root_segments(suffix) {
+                        allow_package_cache_env = true;
+                    }
                 }
             } else if let Some(home_len) =
                 longest_matching_prefix_len(&segs, &self.home_prefix_segments)
@@ -466,6 +471,9 @@ impl SafetyGuard {
                     if is_ephemeral_env_build_cache_root(&syn, &[]) {
                         allow_ephemeral_env = true;
                     }
+                    if is_dependency_package_cache_root_segments(suffix) {
+                        allow_package_cache_env = true;
+                    }
                 }
             } else {
                 if is_ephemeral_git_cache_root(cand, &self.ephemeral_cache_roots) {
@@ -474,12 +482,16 @@ impl SafetyGuard {
                 if is_ephemeral_env_build_cache_root(cand, &self.ephemeral_cache_roots) {
                     allow_ephemeral_env = true;
                 }
+                if is_dependency_package_cache_root_segments(&segs) {
+                    allow_package_cache_env = true;
+                }
             }
         }
 
         DescendantExemptionPolicy {
             allow_ephemeral_git,
             allow_ephemeral_env,
+            allow_package_cache_env,
             allow_user_confirmed_project_markers: false,
         }
     }
@@ -680,7 +692,7 @@ impl SafetyGuard {
                 if policy.allow_user_confirmed_project_markers {
                     continue;
                 }
-                if !policy.allow_ephemeral_env {
+                if !policy.allow_ephemeral_env && !policy.allow_package_cache_env {
                     return true;
                 }
                 needs_ephemeral_segment_check = true;
@@ -875,15 +887,18 @@ impl SafetyGuard {
                 if policy.allow_user_confirmed_project_markers {
                     continue;
                 }
-                if !policy.allow_ephemeral_env
-                    || idx < base_idx
-                    || (!is_ephemeral_build_cache_env_at(&segments[base_idx..], idx - base_idx)
-                        && !is_ephemeral_build_cache_env_under_roots(
+                let allowed_build_cache = policy.allow_ephemeral_env
+                    && idx >= base_idx
+                    && (is_ephemeral_build_cache_env_at(&segments[base_idx..], idx - base_idx)
+                        || is_ephemeral_build_cache_env_under_roots(
                             &segments,
                             idx,
                             &self.ephemeral_cache_roots,
-                        ))
-                {
+                        ));
+                let allowed_pkg_cache = policy.allow_package_cache_env
+                    && idx >= base_idx
+                    && is_dependency_package_cache_env_at(&segments, idx, base_idx);
+                if !allowed_build_cache && !allowed_pkg_cache {
                     return true;
                 }
             }
@@ -1414,6 +1429,7 @@ impl SafetyGuard {
             DescendantExemptionPolicy {
                 allow_ephemeral_git: true,
                 allow_ephemeral_env: true,
+                allow_package_cache_env: true,
                 allow_user_confirmed_project_markers: true,
             }
         } else {
@@ -1499,6 +1515,7 @@ impl SafetyGuard {
         let marker_policy = DescendantExemptionPolicy {
             allow_ephemeral_git: true,
             allow_ephemeral_env: true,
+            allow_package_cache_env: true,
             allow_user_confirmed_project_markers: true,
         };
         let _whitelist_scope = self.whitelist_scope();
@@ -2736,6 +2753,25 @@ impl SafetyGuard {
             }
             Err(err) => {
                 if let BroomieError::Io(ref io_err) = err {
+                    if is_directory_not_empty_io_err(io_err) {
+                        tracing::debug!(
+                            item_id = %item.id,
+                            cleaner = %item.cleaner_id,
+                            path = %item.path.display(),
+                            mode = audit_mode_label,
+                            %io_err,
+                            "clean target actively modified during deletion; skipping"
+                        );
+                        batch.push_audit_with_mode_label(
+                            item,
+                            item.size_bytes,
+                            audit_mode_label,
+                            "Skipped",
+                            Some(ACTIVE_MODIFICATION_SKIP_REASON.to_string()),
+                        );
+                        batch.push_skipped(item, ACTIVE_MODIFICATION_SKIP_REASON.to_string());
+                        return Ok(());
+                    }
                     tracing::warn!(
                         item_id = %item.id,
                         cleaner = %item.cleaner_id,
@@ -2867,6 +2903,15 @@ impl SafetyGuard {
                 return SafetyError::Io {
                     path: target.to_path_buf(),
                     source: io_err,
+                };
+            }
+            if is_directory_not_empty_trash_err(&e) {
+                return SafetyError::Io {
+                    path: target.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::DirectoryNotEmpty,
+                        e.to_string(),
+                    ),
                 };
             }
             SafetyError::TrashFailed {
@@ -3390,7 +3435,7 @@ impl SafetyGuard {
             if policy.allow_user_confirmed_project_markers {
                 return false;
             }
-            if !policy.allow_ephemeral_env {
+            if !policy.allow_ephemeral_env && !policy.allow_package_cache_env {
                 return true;
             }
             return self.matches_protected_components(child_path, policy);
@@ -3964,7 +4009,8 @@ impl SafetyGuard {
                     reason: "target is an active filesystem mountpoint".to_string(),
                 });
             }
-            const MAX_DIR_REMOVE_ATTEMPTS: usize = 3;
+            const MAX_DIR_REMOVE_ATTEMPTS: usize = 5;
+            const RETRY_BACKOFF_MS: [u64; 4] = [10, 20, 40, 80];
             let open_flags =
                 OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
             for attempt in 0..MAX_DIR_REMOVE_ATTEMPTS {
@@ -4053,7 +4099,8 @@ impl SafetyGuard {
                         if is_directory_not_empty_safety_error(&err)
                             && attempt + 1 < MAX_DIR_REMOVE_ATTEMPTS =>
                     {
-                        std::thread::sleep(Duration::from_millis(10));
+                        let delay_ms = RETRY_BACKOFF_MS.get(attempt).copied().unwrap_or(80);
+                        std::thread::sleep(Duration::from_millis(delay_ms));
                     }
                     Err(err) => return Err(err),
                 }
@@ -4249,7 +4296,8 @@ impl SafetyGuard {
         cleanup_root: Option<&Path>,
         active_swaps: &HashSet<PathBuf>,
     ) -> Result<(), SafetyError> {
-        const MAX_DIR_REMOVE_ATTEMPTS: usize = 3;
+        const MAX_DIR_REMOVE_ATTEMPTS: usize = 5;
+        const RETRY_BACKOFF_MS: [u64; 4] = [10, 20, 40, 80];
         for attempt in 0..MAX_DIR_REMOVE_ATTEMPTS {
             match self.safe_remove_dir_recursive_fallback_once(
                 dir,
@@ -4264,7 +4312,8 @@ impl SafetyGuard {
                     if is_directory_not_empty_safety_error(&err)
                         && attempt + 1 < MAX_DIR_REMOVE_ATTEMPTS =>
                 {
-                    std::thread::sleep(Duration::from_millis(10));
+                    let delay_ms = RETRY_BACKOFF_MS.get(attempt).copied().unwrap_or(80);
+                    std::thread::sleep(Duration::from_millis(delay_ms));
                 }
                 Err(err) => return Err(err),
             }
@@ -4297,6 +4346,9 @@ impl SafetyGuard {
                 reason: "directory target changed to non-directory during recursive removal"
                     .to_string(),
             });
+        }
+        if dir_meta.permissions().readonly() {
+            drop(clear_readonly_if_non_symlink(dir));
         }
 
         let entries = std::fs::read_dir(dir).map_err(|source| SafetyError::Io {
@@ -4814,6 +4866,68 @@ fn is_directory_not_empty_safety_error(err: &SafetyError) -> bool {
     matches!(err, SafetyError::Io { source, .. } if is_directory_not_empty_io_err(source))
 }
 
+fn is_directory_not_empty_trash_err(err: &trash::Error) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("directory not empty")
+        || msg.contains("enotempty")
+        || msg.contains("os error 39")
+        || msg.contains("error_dir_not_empty")
+}
+
+fn is_dependency_package_cache_root_segments(segs: &[String]) -> bool {
+    for (i, seg) in segs.iter().enumerate() {
+        if seg == "node_modules" || seg == ".pnpm-store" {
+            return true;
+        }
+        let next = segs.get(i + 1).map(String::as_str);
+        let third = segs.get(i + 2).map(String::as_str);
+        if seg == "go" && next == Some("pkg") && third == Some("mod") {
+            return true;
+        }
+        if seg == ".cargo" && next == Some("registry") {
+            return true;
+        }
+        if seg == ".bun" && next == Some("install") && third == Some("cache") {
+            return true;
+        }
+        if seg == "pnpm" && next == Some("store") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_dependency_package_cache_env_at(
+    segments: &[String],
+    env_idx: usize,
+    base_idx: usize,
+) -> bool {
+    if env_idx <= base_idx {
+        return false;
+    }
+    for i in base_idx..env_idx {
+        let cur = segments[i].as_str();
+        let next = segments.get(i + 1).map(String::as_str);
+        let third = segments.get(i + 2).map(String::as_str);
+        if (cur == "node_modules" || cur == ".pnpm-store") && i + 1 < env_idx {
+            return true;
+        }
+        if cur == "pnpm" && next == Some("store") && i + 2 < env_idx {
+            return true;
+        }
+        if cur == "go" && next == Some("pkg") && third == Some("mod") && i + 3 < env_idx {
+            return true;
+        }
+        if cur == ".cargo" && next == Some("registry") && i + 2 < env_idx {
+            return true;
+        }
+        if cur == ".bun" && next == Some("install") && third == Some("cache") && i + 3 < env_idx {
+            return true;
+        }
+    }
+    false
+}
+
 fn safety_io_error_code(source: &std::io::Error) -> &'static str {
     if source.raw_os_error() == Some(1) || source.kind() == std::io::ErrorKind::PermissionDenied {
         "FS_EPERM"
@@ -5026,8 +5140,10 @@ fn validate_find_cli_args(
             reason: "`find` command missing validated target path".to_string(),
         });
     }
-    let is_empty_trash_cleaner =
-        item.cleaner_id == "system.common" && item.id.starts_with("system.common:empty_trash:");
+    let is_empty_trash_cleaner = item.cleaner_id == "system.common"
+        && (item.id == "system.common:empty_trash"
+            || item.id.starts_with("system.common:empty_trash:")
+            || item.id.starts_with("system.common:empty_trash_"));
     for raw_p in &leading_paths {
         let p = Path::new(raw_p);
         if p.components().any(|c| matches!(c, Component::ParentDir)) {
@@ -10409,5 +10525,241 @@ $root = if ($env:ProgramData) { $env:ProgramData } else { Join-Path $env:SystemD
             .expect("top-level shred on 0o444 file must succeed");
         assert_eq!(sum.succeeded_count, 1);
         assert!(!ro_probe.exists());
+    }
+
+    #[test]
+    fn find_validator_accepts_system_common_empty_trash_underscore_ids() {
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        let trash_dir = home.join(".Trash");
+        std::fs::create_dir_all(&trash_dir).expect("mkdir trash");
+        let paths = StandardPaths::for_home(home);
+        let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+
+        for id in [
+            "system.common:empty_trash",
+            "system.common:empty_trash:custom",
+            "system.common:empty_trash_macos",
+            "system.common:empty_trash_linux",
+        ] {
+            let item = CleanItem {
+                id: id.to_string(),
+                cleaner_id: "system.common".to_string(),
+                label: "Empty Trash".to_string(),
+                path: trash_dir.clone(),
+                allowed_root: None,
+                size_bytes: 0,
+                file_count: 0,
+                category: CleanerCategory::Disk,
+                risk: RiskLevel::Caution,
+                method: CleanMethod::CliCommand {
+                    program: "find".to_string(),
+                    args: vec![
+                        trash_dir.to_string_lossy().into_owned(),
+                        "-mindepth".to_string(),
+                        "1".to_string(),
+                        "-delete".to_string(),
+                    ],
+                },
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
+                notes: None,
+            };
+            assert!(
+                validate_cli_command(
+                    &guard,
+                    &item,
+                    "find",
+                    &[
+                        trash_dir.to_string_lossy().into_owned(),
+                        "-mindepth".to_string(),
+                        "1".to_string(),
+                        "-delete".to_string(),
+                    ]
+                )
+                .is_ok(),
+                "item id `{id}` must pass system.common empty_trash find validation"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn package_cache_env_fixtures_exempted_under_cache_roots_while_workspace_and_creds_blocked() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        let proj = home.join("proj");
+        let node_modules = proj.join("node_modules");
+        let nm_env = node_modules.join("dotenv/tests/.env");
+        let nm_pnpm_env = node_modules.join(".pnpm/dotenv@16/node_modules/dotenv/.env.test");
+        let bun_cache = home.join(".bun/install/cache");
+        let bun_env = bun_cache.join("dotenv@16/.env");
+        let go_mod = home.join("go/pkg/mod");
+        let go_env = go_mod.join("github.com/joho/godotenv@v1.5.1/.env");
+        let cargo_reg = home.join(".cargo/registry");
+        let cargo_env = cargo_reg.join("src/index/dotenvy-0.15.7/tests/.env");
+        let proj_env = proj.join(".env");
+
+        for p in [
+            &nm_env,
+            &nm_pnpm_env,
+            &bun_env,
+            &go_env,
+            &cargo_env,
+            &proj_env,
+        ] {
+            std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir parent");
+            std::fs::write(p, b"TEST=1").expect("write env");
+        }
+        // Make go/pkg/mod directory hierarchy readonly 0o555 + file 0o444 to verify recursive clean handles it.
+        std::fs::set_permissions(&go_env, std::fs::Permissions::from_mode(0o444)).expect("chmod");
+        std::fs::set_permissions(
+            go_env.parent().expect("go pkg dir"),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .expect("chmod dir");
+
+        let paths = StandardPaths::for_home(home.clone());
+        let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+        let inspector = MockProcessBackend::default();
+
+        // Direct is_protected_path (default policy) stays strict, and workspace .env / parent project clean stay blocked.
+        assert!(guard.is_protected_path(&proj_env));
+        assert!(guard.is_protected_path(&nm_env));
+
+        let proj_item = CleanItem {
+            id: "test:proj".to_string(),
+            cleaner_id: "test".to_string(),
+            label: "Workspace".to_string(),
+            path: proj.clone(),
+            allowed_root: None,
+            size_bytes: 12,
+            file_count: 1,
+            category: CleanerCategory::DevProject,
+            risk: RiskLevel::Caution,
+            method: CleanMethod::FileDelete,
+            selected_by_default: false,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
+            notes: None,
+        };
+        assert!(
+            guard
+                .execute_clean(
+                    &[proj_item],
+                    DeletionMode::Permanent,
+                    false,
+                    &inspector,
+                    None,
+                    &CancellationToken::new(),
+                )
+                .is_err(),
+            "workspace containing .env must stay blocked"
+        );
+
+        // Cleaning .ssh credential hidden inside node_modules MUST stay strictly blocked.
+        let evil_nm = home.join("evil_proj/node_modules");
+        let ssh_inside_nm = evil_nm.join("bad_pkg/.ssh/id_rsa");
+        std::fs::create_dir_all(ssh_inside_nm.parent().expect("ssh parent")).expect("mkdir ssh");
+        std::fs::write(&ssh_inside_nm, b"SECRET_KEY").expect("write key");
+        let evil_item = CleanItem {
+            id: "test:evil_nm".to_string(),
+            cleaner_id: "js.node_modules".to_string(),
+            label: "Evil node_modules".to_string(),
+            path: evil_nm,
+            allowed_root: None,
+            size_bytes: 10,
+            file_count: 1,
+            category: CleanerCategory::DevProject,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::FileDelete,
+            selected_by_default: true,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
+            notes: None,
+        };
+        assert!(
+            guard
+                .execute_clean(
+                    &[evil_item],
+                    DeletionMode::Permanent,
+                    false,
+                    &inspector,
+                    None,
+                    &CancellationToken::new(),
+                )
+                .is_err(),
+            ".ssh inside node_modules must stay protected"
+        );
+
+        // Cleaning the dependency cache roots themselves succeeds despite nested .env test fixtures & 0o555 dirs.
+        let cache_items: Vec<CleanItem> = [
+            ("node_modules", node_modules.clone()),
+            ("bun", bun_cache.clone()),
+            ("go", go_mod.clone()),
+            ("cargo", cargo_reg.clone()),
+        ]
+        .into_iter()
+        .map(|(tag, path)| CleanItem {
+            id: format!("pkg.{tag}"),
+            cleaner_id: format!("dev.{tag}"),
+            label: tag.to_string(),
+            path,
+            allowed_root: None,
+            size_bytes: 16,
+            file_count: 1,
+            category: CleanerCategory::DevGlobal,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::FileDelete,
+            selected_by_default: true,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
+            notes: None,
+        })
+        .collect();
+
+        let sum = guard
+            .execute_clean(
+                &cache_items,
+                DeletionMode::Permanent,
+                false,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+            )
+            .expect("dependency caches with nested .env fixtures must clean cleanly");
+        assert_eq!(sum.succeeded_count, 4);
+        assert!(!node_modules.exists());
+        assert!(!bun_cache.exists());
+        assert!(!go_mod.exists());
+        assert!(!cargo_reg.exists());
+        assert!(proj_env.exists(), "workspace .env must remain untouched");
+    }
+
+    #[test]
+    fn trash_directory_not_empty_classification_matches_errno_39() {
+        let err = trash::Error::Unknown {
+            description: "Directory not empty (os error 39)".to_string(),
+        };
+        assert!(is_directory_not_empty_trash_err(&err));
+        let other = trash::Error::Unknown {
+            description: "Permission denied".to_string(),
+        };
+        assert!(!is_directory_not_empty_trash_err(&other));
     }
 }

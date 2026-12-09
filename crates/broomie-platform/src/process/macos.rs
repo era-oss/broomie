@@ -540,6 +540,7 @@ mod native {
     fn to_nix_signal(signal: SignalKind) -> Signal {
         match signal {
             SignalKind::SigTerm => Signal::SIGTERM,
+            SignalKind::SigInt => Signal::SIGINT,
             SignalKind::SigKill => Signal::SIGKILL,
             SignalKind::SigChld => Signal::SIGCHLD,
             SignalKind::SigStop => Signal::SIGSTOP,

@@ -19,7 +19,9 @@ use broomie_analyzer::{
     scan_config_references, set_startup_enabled,
 };
 use broomie_cleaners::dev::vm_compact::is_valid_vm_instance_name;
-use broomie_cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel, ScanContext};
+use broomie_cleaners::{
+    CleanItem, CleanMethod, CleanerCategory, RiskLevel, ScanContext, merge_whitelist_excludes,
+};
 use broomie_helper::{
     EbpfProbeMode, HelperClient, MACOS_HELPER_LABEL, SYSTEMD_HELPER_UNIT_NAME,
     WINDOWS_HELPER_SERVICE_NAME, WindowsHelperServicePlan, probe_ebpf_support,
@@ -66,7 +68,7 @@ use crate::proposal::{
 };
 use crate::safety::{
     DEFAULT_CLI_TIMEOUT, ELEVATION_TIMEOUT, ELEVATION_VALIDATE_TIMEOUT, SafetyGuard,
-    clean_item_from_remnant, run_bounded_cli_command, run_bounded_cli_command_with_stdin,
+    clean_item_from_remnant, run_bounded_cli_command,
 };
 use crate::slim::{
     SlimExecutionOutcome, build_slim_execution_plan, execute_bundle_slim_with_runner,
@@ -1319,29 +1321,37 @@ impl RealCoreBackend {
 
         let verdict =
             tokio::task::spawn_blocking(move || -> Result<VirusTotalHashVerdict, BroomieError> {
-                let curl_stdin = format!("header = \"x-apikey: {api_key}\"\n");
-                let args = vec![
-                    "--proto".to_string(),
-                    "=https".to_string(),
-                    "--proto-redir".to_string(),
-                    "=https".to_string(),
-                    "-fsS".to_string(),
-                    "--globoff".to_string(),
-                    "--max-time".to_string(),
-                    "15".to_string(),
-                    "--config".to_string(),
-                    "-".to_string(),
-                    url,
-                ];
-                let body = run_bounded_cli_command_with_stdin(
-                    "curl",
-                    &args,
-                    Some(curl_stdin.as_bytes()),
-                    Duration::from_secs(20),
-                    None,
-                    &cancel_bg,
-                )?;
-                parse_virustotal_file_json(&normalized_sha, &body)
+                let mut opts = broomie_platform::http::HttpRequestOptions::get(url);
+                opts.headers = vec![("x-apikey".to_string(), api_key)];
+                opts.timeout = Duration::from_secs(15);
+                opts.connect_timeout = Some(Duration::from_secs(10));
+                opts.max_redirects = 0;
+                opts.https_only = true;
+                opts.ssrf_policy = broomie_platform::http::SsrfPolicy::public_only();
+                opts.max_response_bytes = 2 * 1024 * 1024;
+
+                let resp =
+                    broomie_platform::http::execute(&opts, &cancel_bg).map_err(
+                        |err| match err {
+                            broomie_platform::http::HttpClientError::Cancelled => {
+                                BroomieError::Cancelled
+                            }
+                            broomie_platform::http::HttpClientError::Io(io_err) => {
+                                BroomieError::Io(io_err)
+                            }
+                            other => BroomieError::CommandFailed {
+                                program: "http".to_string(),
+                                reason: other.to_string(),
+                            },
+                        },
+                    )?;
+                if !(200..300).contains(&resp.status) {
+                    return Err(BroomieError::CommandFailed {
+                        program: "http".to_string(),
+                        reason: format!("VirusTotal API returned HTTP {}", resp.status),
+                    });
+                }
+                parse_virustotal_file_json(&normalized_sha, &resp.text_lossy())
             })
             .await
             .map_err(|e| BroomieError::Other(format!("VirusTotal lookup join error: {e}")))??;
@@ -4857,7 +4867,8 @@ fn build_helper_install_plan(
                     let sid = resolve_windows_current_user_sid();
                     #[cfg(not(windows))]
                     let sid = "S-1-5-32-544".to_string();
-                    owned_plan = render_windows_service_install_plan(target_bin, &sid);
+                    owned_plan = render_windows_service_install_plan(target_bin, &sid)
+                        .map_err(|e| BroomieError::Other(e.to_string()))?;
                     &owned_plan
                 }
             };
@@ -4908,30 +4919,34 @@ fn resolve_windows_current_user_sid() -> String {
     "S-1-5-32-544".to_string()
 }
 
-fn render_helper_template_for_os(profile: &PlatformProfile, helper_bin: &Path) -> (String, String) {
+fn render_helper_template_for_os(
+    profile: &PlatformProfile,
+    helper_bin: &Path,
+) -> Result<(String, String), BroomieError> {
     match profile.os {
         OsKind::Linux { .. } => {
             let uid = current_unix_uid_or_zero();
-            (
+            Ok((
                 SYSTEMD_HELPER_UNIT_NAME.to_string(),
                 render_systemd_unit(helper_bin, uid),
-            )
+            ))
         }
         OsKind::MacOs { .. } => {
             let uid = current_unix_uid_or_zero();
             let plan = render_macos_sm_app_service_plan(helper_bin, uid);
-            (MACOS_HELPER_LABEL.to_string(), plan.launchd_plist)
+            Ok((MACOS_HELPER_LABEL.to_string(), plan.launchd_plist))
         }
         OsKind::Windows { .. } => {
             #[cfg(windows)]
             let sid = resolve_windows_current_user_sid();
             #[cfg(not(windows))]
             let sid = "S-1-5-32-544".to_string();
-            let plan = render_windows_service_install_plan(helper_bin, &sid);
-            (
+            let plan = render_windows_service_install_plan(helper_bin, &sid)
+                .map_err(|e| BroomieError::Other(e.to_string()))?;
+            Ok((
                 WINDOWS_HELPER_SERVICE_NAME.to_string(),
                 serde_json::to_string_pretty(&plan).unwrap_or_default(),
-            )
+            ))
         }
     }
 }
@@ -5322,13 +5337,14 @@ impl super::RealCoreBackend {
 
         let cfg = self.read_config();
         let (effective_filter, scan_home_projects) = Self::scan_params(profile, None);
+        let effective_excludes = merge_whitelist_excludes(&self.paths, &cfg.excludes);
         let items = {
             let ctx = ScanContext {
                 profile: &self.profile,
                 paths: &self.paths,
                 inspector: self.inspector.as_ref(),
                 idle_days_threshold: cfg.idle_days,
-                excludes: &cfg.excludes,
+                excludes: &effective_excludes,
                 whitelist_domains: &cfg.whitelist_domains,
                 scan_home_projects,
                 include_recent_projects: false,
@@ -5690,7 +5706,7 @@ impl super::RealCoreBackend {
         let install_target_bin =
             resolve_helper_install_target(&self.profile, binary_path.as_deref());
         let (service_name, rendered_template) =
-            render_helper_template_for_os(&self.profile, &install_target_bin);
+            render_helper_template_for_os(&self.profile, &install_target_bin)?;
         let installed = check_helper_service_installed(&self.profile);
         let local_ebpf = probe_ebpf_support();
 
@@ -5777,7 +5793,7 @@ impl super::RealCoreBackend {
         }
 
         let target_bin = resolve_helper_install_target(&self.profile, resolved_bin.as_deref());
-        let (service_name, rendered) = render_helper_template_for_os(&self.profile, &target_bin);
+        let (service_name, rendered) = render_helper_template_for_os(&self.profile, &target_bin)?;
         let socket_endpoint = resolve_helper_socket_endpoint()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| "/run/broomie-helper/helper.sock".to_string());
@@ -5866,7 +5882,7 @@ impl super::RealCoreBackend {
         let install_target_bin =
             resolve_helper_install_target(&self.profile, resolved_bin.as_deref());
         let (service_name, rendered) =
-            render_helper_template_for_os(&self.profile, &install_target_bin);
+            render_helper_template_for_os(&self.profile, &install_target_bin)?;
         let socket_endpoint = resolve_helper_socket_endpoint()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| "/run/broomie-helper/helper.sock".to_string());
@@ -6952,7 +6968,8 @@ mod tests {
             elevation_tools: vec![ElevationTool::Pkexec],
         };
         let target_unix = Path::new(TRUSTED_UNIX_HELPER_INSTALL_PATH);
-        let (_, unit_txt) = render_helper_template_for_os(&lin_prof, target_unix);
+        let (_, unit_txt) =
+            render_helper_template_for_os(&lin_prof, target_unix).expect("linux helper unit");
         let lin_plan =
             build_helper_install_plan(&lin_prof, &sib_helper, target_unix, &unit_txt, None)
                 .expect("linux install plan");
@@ -6978,7 +6995,8 @@ mod tests {
             toolchains: Vec::new(),
             elevation_tools: vec![ElevationTool::Osascript],
         };
-        let (_, plist_txt) = render_helper_template_for_os(&mac_prof, target_unix);
+        let (_, plist_txt) =
+            render_helper_template_for_os(&mac_prof, target_unix).expect("mac helper plist");
         let mac_plan =
             build_helper_install_plan(&mac_prof, &bundle_helper, target_unix, &plist_txt, None)
                 .expect("mac install plan");
@@ -7003,7 +7021,8 @@ mod tests {
         let win_src = tmp.path().join("broomie-helper.exe");
         std::fs::write(&win_src, b"mz").expect("write win helper");
         let win_dst = PathBuf::from(r"C:\Program Files\Broomie\broomie-helper.exe");
-        let win_svc = render_windows_service_install_plan(&win_dst, "S-1-5-21-100-200-300-1001");
+        let win_svc = render_windows_service_install_plan(&win_dst, "S-1-5-21-100-200-300-1001")
+            .expect("win service plan");
         let win_script =
             build_windows_helper_install_ps_script(&win_src, &win_dst, &win_svc).expect("win ps");
         assert!(win_script.contains("Copy-Item -LiteralPath $src -Destination $dst -Force"));

@@ -605,36 +605,6 @@ fn escape_xml(input: &str) -> String {
     out
 }
 
-fn unescape_xml(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(amp_idx) = rest.find('&') {
-        out.push_str(&rest[..amp_idx]);
-        let after_amp = &rest[amp_idx..];
-        if let Some(stripped) = after_amp.strip_prefix("&lt;") {
-            out.push('<');
-            rest = stripped;
-        } else if let Some(stripped) = after_amp.strip_prefix("&gt;") {
-            out.push('>');
-            rest = stripped;
-        } else if let Some(stripped) = after_amp.strip_prefix("&quot;") {
-            out.push('"');
-            rest = stripped;
-        } else if let Some(stripped) = after_amp.strip_prefix("&apos;") {
-            out.push('\'');
-            rest = stripped;
-        } else if let Some(stripped) = after_amp.strip_prefix("&amp;") {
-            out.push('&');
-            rest = stripped;
-        } else {
-            out.push('&');
-            rest = &after_amp[1..];
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
 fn is_exe_inside_macos_app_bundle(exe: &Path) -> bool {
     let comps: Vec<String> = exe
         .components()
@@ -705,95 +675,49 @@ pub fn build_macos_launch_agent_plist(
     ))
 }
 
-fn skip_plist_ws_and_comments(mut s: &str) -> &str {
-    loop {
-        s = s.trim_start();
-        if let Some(after) = s.strip_prefix("<!--") {
-            if let Some(end) = after.find("-->") {
-                s = &after[end + 3..];
-                continue;
-            }
-            return "";
-        }
-        return s;
-    }
-}
-
-fn extract_plist_bool(content: &str, key: &str) -> Option<bool> {
-    let key_tag = format!("<key>{key}</key>");
-    let start = content.find(&key_tag)? + key_tag.len();
-    let rest = skip_plist_ws_and_comments(&content[start..]);
-    if rest.starts_with("<true/>") || rest.starts_with("<true />") {
-        Some(true)
-    } else if rest.starts_with("<false/>") || rest.starts_with("<false />") {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-fn extract_plist_string(content: &str, key: &str) -> Option<String> {
-    let key_tag = format!("<key>{key}</key>");
-    let start = content.find(&key_tag)? + key_tag.len();
-    let rest = skip_plist_ws_and_comments(&content[start..]);
-    let after_open = rest.strip_prefix("<string>")?;
-    let end = after_open.find("</string>")?;
-    Some(unescape_xml(after_open[..end].trim()))
-}
-
-fn extract_plist_array_strings(content: &str, key: &str) -> Vec<String> {
-    let key_tag = format!("<key>{key}</key>");
-    let Some(start) = content.find(&key_tag) else {
-        return Vec::new();
-    };
-    let rest = skip_plist_ws_and_comments(&content[start + key_tag.len()..]);
-    let Some(after_open) = rest.strip_prefix("<array>") else {
-        return Vec::new();
-    };
-    let Some(arr_close) = after_open.find("</array>") else {
-        return Vec::new();
-    };
-    let mut slice = &after_open[..arr_close];
-    let mut items = Vec::new();
-    while let Some(open) = slice.find("<string>") {
-        let after = &slice[open + "<string>".len()..];
-        let Some(close) = after.find("</string>") else {
-            break;
-        };
-        let val = unescape_xml(after[..close].trim());
-        if !val.is_empty() {
-            items.push(val);
-        }
-        slice = &after[close + "</string>".len()..];
-    }
-    items
-}
-
-/// Parses a macOS LaunchAgent XML `.plist` into `(enabled, mode, command)`.
-pub fn parse_macos_launch_agent_plist(content: &str) -> (bool, AutoStartMode, Option<String>) {
-    let disabled = extract_plist_bool(content, "Disabled").unwrap_or(false);
-    let run_at_load = extract_plist_bool(content, "RunAtLoad").unwrap_or(false);
+/// Parses a macOS LaunchAgent property list (binary `bplist00` or XML) into `(enabled, mode, command)`.
+pub fn parse_macos_launch_agent_plist_bytes(
+    bytes: &[u8],
+) -> Result<(bool, AutoStartMode, Option<String>), broomie_platform::PlistError> {
+    let plist = broomie_platform::parse_plist_bytes(bytes)?;
+    let disabled = plist.get_bool("Disabled").unwrap_or(false);
+    let run_at_load = plist.get_bool("RunAtLoad").unwrap_or(false);
     let enabled = !disabled && run_at_load;
 
-    let program_args = extract_plist_array_strings(content, "ProgramArguments");
+    let program_args = plist
+        .get_string_array("ProgramArguments")
+        .unwrap_or_default();
     let command = if !program_args.is_empty() {
         Some(program_args.join(" "))
     } else {
-        extract_plist_string(content, "Program").filter(|s| !s.is_empty())
+        plist
+            .get_str("Program")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
     };
 
     let mode = if !program_args.is_empty() {
         detect_mode_from_tokens(&program_args)
-    } else if extract_plist_string(content, "ProcessType")
-        .as_deref()
-        .is_some_and(|p| p.eq_ignore_ascii_case("Background"))
+    } else if plist
+        .get_str("ProcessType")
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case("Background"))
     {
         AutoStartMode::Sentinel
     } else {
         AutoStartMode::Gui
     };
 
-    (enabled, mode, command)
+    Ok((enabled, mode, command))
+}
+
+/// Parses a macOS LaunchAgent XML `.plist` into `(enabled, mode, command)`.
+pub fn parse_macos_launch_agent_plist(content: &str) -> (bool, AutoStartMode, Option<String>) {
+    parse_macos_launch_agent_plist_bytes(content.as_bytes()).unwrap_or((
+        false,
+        AutoStartMode::Gui,
+        None,
+    ))
 }
 
 fn quote_windows_arg(arg: &str, force_quote: bool) -> String {
@@ -1019,9 +943,10 @@ pub fn autostart_status_for_os(
         OsKind::MacOs { .. } => {
             let path = macos_launch_agent_plist_path(paths);
             let location = path.display().to_string();
-            match std::fs::read_to_string(&path) {
-                Ok(content) => {
-                    let (enabled, mode, command) = parse_macos_launch_agent_plist(&content);
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let (enabled, mode, command) = parse_macos_launch_agent_plist_bytes(&bytes)
+                        .unwrap_or((false, AutoStartMode::Gui, None));
                     let detail = if enabled {
                         format!("LaunchAgent enabled ({mode:?})")
                     } else {
