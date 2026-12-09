@@ -2033,6 +2033,7 @@ fn headless_v0_5_0_space_lens_upgrade_ddrescue_partitions_and_telemetry() {
             btrfs_audit: None,
             reconciliation: None,
             notes: vec!["APFS container accounting reconciled".to_string()],
+            ..Default::default()
         },
     )));
 
@@ -8750,6 +8751,7 @@ fn vi_localization_covers_btrfs_app_inspector_optimize_confirm_modal_and_hygiene
         }),
         reconciliation: None,
         notes: Vec::new(),
+        ..Default::default()
     });
     let mut disk_rt = new_headless_runtime(disk_gui, (1280.0, 820.0));
     disk_rt.frame(0.0);

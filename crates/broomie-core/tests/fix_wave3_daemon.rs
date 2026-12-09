@@ -1363,6 +1363,7 @@ async fn daemon_ndjson_roundtrips_all_startup_events_and_i128_frames_end_to_end(
             notes: Vec::new(),
             btrfs_audit: None,
             reconciliation: Some(rec),
+            ..Default::default()
         };
         let parsed_vsb = roundtrip_server_frame_ndjson(&ServerFrame::Event {
             req_id: 900,

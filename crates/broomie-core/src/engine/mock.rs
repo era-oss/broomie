@@ -4383,6 +4383,7 @@ impl MockCoreBackend {
                         0,
                         cloud_apparent_bytes,
                     )),
+                    ..Default::default()
                 };
                 RealCoreBackend::emit(
                     &events,

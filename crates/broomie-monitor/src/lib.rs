@@ -11,6 +11,7 @@ mod cmd;
 pub mod context_guard;
 pub mod ecmp;
 pub mod error;
+pub mod forecast;
 pub mod hardware;
 pub mod health;
 pub mod junk_radar;
@@ -18,7 +19,10 @@ pub mod mmdb;
 pub mod network;
 pub mod network_anomalies;
 pub mod network_intel;
+#[cfg(feature = "http-client")]
+pub mod otlp;
 pub mod pcap;
+pub mod pool_care;
 pub mod probalance;
 pub mod prometheus;
 pub mod resources;
@@ -86,6 +90,11 @@ pub use ecmp::{
     run_ecmp_traceroute, run_ecmp_traceroute_with_runner,
 };
 pub use error::MonitorError;
+pub use forecast::{
+    BuyDaysReclaimEstimate, DirGrowthCulprit, DiskForecastPoint, DiskForecastReport,
+    ForecastConfidence, VolumeForecast, compute_disk_forecast,
+    compute_disk_forecast_with_reclaim_map, estimate_buy_days,
+};
 pub use hardware::{
     BatteryHealth, BluetoothBatteryDevice, DiskSmartHealth, HardwareHealthSnapshot,
     SmartAttributeStory, SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartStoryReport,
@@ -134,11 +143,24 @@ pub use network_intel::{
     aggregate_network_timeline_records, build_flow_rollup_records_from_snapshot,
     build_network_timeline_summary,
 };
+#[cfg(feature = "http-client")]
+pub use otlp::{
+    OtlpConfig, OtlpError, OtlpHeader, OtlpPushReceipt, build_otlp_export_payload,
+    build_otlp_http_request, push_otlp_metrics,
+};
 pub use pcap::{
     LINKTYPE_ETHERNET, LINKTYPE_RAW, PCAP_DEFAULT_SNAPLEN, PCAP_MAGIC_LE, PCAP_VERSION_MAJOR,
     PCAP_VERSION_MINOR, PcapCaptureConfig, PcapInspectReport, PcapPacketSummary, PcapWriter,
     build_synthetic_ip_packet, export_bandwidth_snapshot_to_pcap, inspect_pcap_bytes,
     inspect_pcap_file,
+};
+pub use pool_care::{
+    BtrfsDeviceStats, BtrfsFilesystemUsage, BtrfsScrubStatus, PoolCommandRunner, PoolHealthReport,
+    PoolKind, PoolStatus, SnapshotRetentionAdvisory, StoragePoolInfo, SystemPoolCommandRunner,
+    ZfsArcStats, ZfsSnapshotRow, ZpoolListEntry, ZpoolStatusEntry, inspect_storage_pools,
+    inspect_storage_pools_with, inspect_storage_pools_with_at, parse_btrfs_device_stats,
+    parse_btrfs_filesystem_usage_b, parse_btrfs_mounts, parse_btrfs_scrub_status,
+    parse_zfs_arcstats, parse_zfs_list_hp, parse_zpool_list_hp, parse_zpool_status,
 };
 pub use probalance::{
     ProBalancePassReport, ProBalancePolicy, ProBalanceRestraintCandidate,
@@ -146,8 +168,11 @@ pub use probalance::{
     evaluate_probalance_candidates_at, run_probalance_pass,
 };
 pub use prometheus::{
-    MAX_PROMETHEUS_REQUEST_BYTES, PrometheusMetricsSnapshot, normalize_prometheus_bind,
-    render_prometheus_metrics, serve_prometheus_metrics, serve_prometheus_metrics_on_listener,
+    MAX_PROMETHEUS_REQUEST_BYTES, PrometheusExtendedSnapshot, PrometheusMetricsSnapshot,
+    PrometheusServerConfig, PrometheusSnapshotRef, ZeroizingString, normalize_prometheus_bind,
+    render_prometheus_metrics, render_prometheus_metrics_extended, serve_prometheus_metrics,
+    serve_prometheus_metrics_on_listener, serve_prometheus_metrics_on_listener_with_config,
+    serve_prometheus_metrics_with_config,
 };
 pub use resources::{
     DiskStats, EnergyImpactTier, ProcessEnergyImpact, ProcessEnergyInput, ResourceMonitor,

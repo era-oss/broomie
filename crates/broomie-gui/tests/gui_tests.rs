@@ -9663,6 +9663,7 @@ async fn gui_btrfs_volume_breakdown_and_optimize_inspector_cross_platform() {
         }),
         reconciliation: None,
         notes: Vec::new(),
+        ..Default::default()
     });
     state.section = GuiSection::Disk;
 
@@ -9855,6 +9856,7 @@ fn gui_state_btrfs_audit_and_optimize_metadata_cross_platform() {
             }),
             reconciliation: None,
             notes: Vec::new(),
+            ..Default::default()
         },
     )));
     let vb = state
@@ -10281,6 +10283,7 @@ fn v11_space_lens_four_views_sticky_dock_gating_and_media_dupes_render_cleanly()
                 ..Default::default()
             }),
             notes: Vec::new(),
+            ..Default::default()
         },
     )));
 

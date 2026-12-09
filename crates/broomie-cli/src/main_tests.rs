@@ -9246,6 +9246,7 @@ fn cli_analyze_btrfs_audit_and_optimize_paccache_dry_run_helpers() {
             btrfs_audit: Some(btrfs_audit),
             reconciliation: None,
             notes: Vec::new(),
+            ..Default::default()
         }),
         color_by: None,
         colored_entries: Vec::new(),

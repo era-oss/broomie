@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::backups::BackupHealthReport;
 use crate::error::MonitorError;
+use crate::forecast::DiskForecastReport;
 use crate::hardware::{HardwareHealthSnapshot, SmartHealthGrade, SmartPredictiveReport};
 use crate::resources::ResourceSnapshot;
 
@@ -123,11 +124,13 @@ pub enum TriggerMetric {
     PublicIpChanged,
     /// Age in hours of the freshest detected local backup (`> threshold` indicates stale backups).
     BackupStaleHours,
+    /// Predicted days remaining until soonest volume disk exhaustion (`< threshold` warns early).
+    DiskDaysRemaining,
 }
 
 impl TriggerMetric {
-    /// All 10 supported trigger metric variants.
-    pub const ALL: [Self; 10] = [
+    /// All 11 supported trigger metric variants.
+    pub const ALL: [Self; 11] = [
         Self::CpuPercent,
         Self::RamPercent,
         Self::SwapPercent,
@@ -138,6 +141,7 @@ impl TriggerMetric {
         Self::SmartDegraded,
         Self::PublicIpChanged,
         Self::BackupStaleHours,
+        Self::DiskDaysRemaining,
     ];
 
     /// Canonical snake_case identifier persisted in `trigger_rules.metric`.
@@ -153,6 +157,7 @@ impl TriggerMetric {
             Self::SmartDegraded => "smart_degraded",
             Self::PublicIpChanged => "public_ip_changed",
             Self::BackupStaleHours => "backup_stale_hours",
+            Self::DiskDaysRemaining => "disk_days_remaining",
         }
     }
 
@@ -171,6 +176,7 @@ impl TriggerMetric {
             "backup_stale_hours" | "backup_stale" | "backup_age_hours" => {
                 Some(Self::BackupStaleHours)
             }
+            "disk_days_remaining" | "disk_eta_days" | "disk_days" => Some(Self::DiskDaysRemaining),
             _ => None,
         }
     }
@@ -546,6 +552,8 @@ pub struct TriggerEvaluationContext {
     pub public_ip_opt_in: bool,
     /// Age in hours of the freshest detected local backup (`TriggerMetric::BackupStaleHours`).
     pub backup_stale_hours: Option<f64>,
+    /// Minimum predicted days remaining until disk exhaustion (`TriggerMetric::DiskDaysRemaining`).
+    pub disk_days_remaining: Option<f64>,
 }
 
 impl TriggerEvaluationContext {
@@ -617,6 +625,7 @@ impl TriggerEvaluationContext {
             public_ip: None,
             public_ip_opt_in: false,
             backup_stale_hours: None,
+            disk_days_remaining: None,
         }
     }
 
@@ -624,6 +633,13 @@ impl TriggerEvaluationContext {
     #[must_use]
     pub fn with_backup_report(mut self, report: &BackupHealthReport) -> Self {
         self.backup_stale_hours = report.freshest_backup_age_hours;
+        self
+    }
+
+    /// Populates `disk_days_remaining` from a [`DiskForecastReport`].
+    #[must_use]
+    pub fn with_disk_forecast(mut self, report: &DiskForecastReport) -> Self {
+        self.disk_days_remaining = report.min_days_remaining;
         self
     }
 }
@@ -843,6 +859,7 @@ fn extract_metric_value(metric: TriggerMetric, ctx: &TriggerEvaluationContext) -
         TriggerMetric::SmartDegraded => ctx.smart_degraded_count,
         TriggerMetric::PublicIpChanged => None,
         TriggerMetric::BackupStaleHours => ctx.backup_stale_hours,
+        TriggerMetric::DiskDaysRemaining => ctx.disk_days_remaining,
     }
 }
 
@@ -1105,6 +1122,29 @@ mod tests {
         }];
         let ctx = TriggerEvaluationContext::from_snapshots(&res, None, &reports, t0);
         assert_eq!(ctx.max_nvme_temp_celsius, Some(61.0));
+
+        // DiskDaysRemaining evaluation via with_disk_forecast.
+        let disk_rule = sample_rule(
+            "disk-eta-low",
+            TriggerMetric::DiskDaysRemaining,
+            TriggerComparator::Lt,
+            14.0,
+        );
+        let mut eta_eval = TriggerEvaluator::new();
+        let mut eta_ctx = TriggerEvaluationContext {
+            now: t0,
+            disk_days_remaining: Some(10.0),
+            ..Default::default()
+        };
+        assert!(
+            eta_eval
+                .evaluate(std::slice::from_ref(&disk_rule), &eta_ctx)
+                .is_empty()
+        );
+        eta_ctx.now = t0 + Duration::seconds(35);
+        let eta_fired = eta_eval.evaluate(&[disk_rule], &eta_ctx);
+        assert_eq!(eta_fired.len(), 1);
+        assert_eq!(eta_fired[0].metric, TriggerMetric::DiskDaysRemaining);
 
         #[cfg(unix)]
         if Path::new("/bin/sleep").is_file() {

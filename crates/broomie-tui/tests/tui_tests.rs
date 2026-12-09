@@ -10170,6 +10170,7 @@ async fn tui_btrfs_volume_breakdown_and_optimize_dry_run_cross_platform() {
         }),
         reconciliation: None,
         notes: Vec::new(),
+        ..Default::default()
     });
 
     state.language = Language::En;
@@ -10954,6 +10955,7 @@ async fn tui_v11_space_lens_bar_legend_basis_provenance_and_up_rehighlight() {
             100_000, 60_000, 80_000, 20_000, 10_000, 5_000, 1, 5_000, 0,
         )),
         notes: Vec::new(),
+        ..Default::default()
     });
     let (_buf, txt_rec) = draw_to_string(&mut state, 160, 42);
     assert!(

@@ -1,0 +1,513 @@
+{
+  "__inputs": [
+    {
+      "name": "DS_PROMETHEUS",
+      "label": "Prometheus",
+      "description": "Prometheus data source scraping Broomie /metrics",
+      "type": "datasource",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus"
+    }
+  ],
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "Broomie Homelab & Workstation Observability: Health Score, Disk-Full ETA, SMART/ZFS/Btrfs Pools, Linux PSI, GPU/CPU, Backup Freshness, JunkRadar, and AI Agent Spend.",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "liveNow": false,
+  "panels": [
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "max": 100,
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "orange", "value": 45 },
+              { "color": "yellow", "value": 65 },
+              { "color": "green", "value": 85 }
+            ]
+          },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 6, "w": 4, "x": 0, "y": 0 },
+      "id": 1,
+      "options": {
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "showThresholdLabels": false,
+        "showThresholdMarkers": true
+      },
+      "title": "Broomie Health Score",
+      "type": "gauge",
+      "targets": [
+        {
+          "expr": "broomie_health_score",
+          "legendFormat": "Health Score",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "orange", "value": 7 },
+              { "color": "yellow", "value": 21 },
+              { "color": "green", "value": 45 }
+            ]
+          },
+          "unit": "d"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 6, "w": 5, "x": 4, "y": 0 },
+      "id": 2,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        }
+      },
+      "title": "Disk-Full ETA (Days Remaining)",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "broomie_disk_days_remaining",
+          "legendFormat": "{{mount}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 24 },
+              { "color": "red", "value": 48 }
+            ]
+          },
+          "unit": "h"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 6, "w": 5, "x": 9, "y": 0 },
+      "id": 3,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        }
+      },
+      "title": "Backup Freshness (Hours Since Latest)",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "broomie_backup_stale_hours",
+          "legendFormat": "Freshest Backup Age",
+          "refId": "A"
+        },
+        {
+          "expr": "broomie_backup_provider_age_hours",
+          "legendFormat": "{{provider}}",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 6, "w": 5, "x": 14, "y": 0 },
+      "id": 4,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        }
+      },
+      "title": "AI Coding Agent Spend (USD)",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "broomie_agent_spend_usd",
+          "legendFormat": "Total USD",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 6, "w": 5, "x": 19, "y": 0 },
+      "id": 5,
+      "title": "Active Triggers Firing",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "broomie_active_triggers_count",
+          "legendFormat": "Active Alerts",
+          "refId": "A"
+        },
+        {
+          "expr": "broomie_trigger_firing",
+          "legendFormat": "{{rule_name}} ({{metric}})",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "max": 100,
+          "min": 0,
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 6 },
+      "id": 6,
+      "title": "CPU Global & Per-Core Utilization",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "broomie_cpu_usage_percent",
+          "legendFormat": "CPU Total %",
+          "refId": "A"
+        },
+        {
+          "expr": "broomie_cpu_core_usage_percent",
+          "legendFormat": "Core {{core}}",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 6 },
+      "id": 7,
+      "title": "Linux PSI Pressure Stalls (CPU / IO / Memory)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "broomie_psi_stall_percent{window=\"avg10\"}",
+          "legendFormat": "{{resource}} {{kind}} (10s)",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 14 },
+      "id": 8,
+      "title": "GPU Utilization, Temperature & VRAM",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "broomie_gpu_utilization_percent",
+          "legendFormat": "{{card}} Util %",
+          "refId": "A"
+        },
+        {
+          "expr": "broomie_gpu_temperature_celsius",
+          "legendFormat": "{{card}} Temp C",
+          "refId": "B"
+        },
+        {
+          "expr": "100 * broomie_gpu_vram_used_bytes / broomie_gpu_vram_total_bytes",
+          "legendFormat": "{{card}} VRAM %",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 14 },
+      "id": 9,
+      "title": "Per-Disk I/O Throughput & Daily Growth Rate",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "broomie_disk_read_bytes_per_sec",
+          "legendFormat": "Read {{mount}}",
+          "refId": "A"
+        },
+        {
+          "expr": "broomie_disk_write_bytes_per_sec",
+          "legendFormat": "Write {{mount}}",
+          "refId": "B"
+        },
+        {
+          "expr": "broomie_disk_daily_growth_bytes",
+          "legendFormat": "Daily Growth {{mount}}",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 22 },
+      "id": 10,
+      "title": "S.M.A.R.T. Drive Health, Temp & Wear",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "broomie_smart_healthy",
+          "legendFormat": "Healthy {{device}}",
+          "refId": "A"
+        },
+        {
+          "expr": "broomie_smart_temperature_celsius",
+          "legendFormat": "Temp C {{device}}",
+          "refId": "B"
+        },
+        {
+          "expr": "broomie_smart_wear_percent",
+          "legendFormat": "Wear % {{device}}",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 22 },
+      "id": 11,
+      "title": "ZFS & Btrfs Pool Health, Errors, Scrub Age & ARC Hit Ratio",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "broomie_pool_health_status",
+          "legendFormat": "Status {{pool}} ({{kind}})",
+          "refId": "A"
+        },
+        {
+          "expr": "broomie_pool_errors_total",
+          "legendFormat": "Errors {{pool}} ({{kind}})",
+          "refId": "B"
+        },
+        {
+          "expr": "broomie_pool_scrub_age_days",
+          "legendFormat": "Scrub Age Days {{pool}}",
+          "refId": "C"
+        },
+        {
+          "expr": "broomie_zfs_arc_hit_ratio_percent",
+          "legendFormat": "ZFS ARC Hit %",
+          "refId": "D"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 30 },
+      "id": 12,
+      "title": "JunkRadar Top Monitored Directories",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "broomie_junk_radar_dir_bytes",
+          "legendFormat": "{{category}}: {{path}}",
+          "refId": "A"
+        },
+        {
+          "expr": "broomie_junk_radar_total_growth_bytes",
+          "legendFormat": "Net Growth Delta",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 30 },
+      "id": 13,
+      "title": "AI Agent Token Usage & Spend by Harness",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "broomie_agent_tokens_total",
+          "legendFormat": "Tokens ({{kind}})",
+          "refId": "A"
+        },
+        {
+          "expr": "broomie_agent_harness_estimated_usd",
+          "legendFormat": "Spend USD ({{harness}})",
+          "refId": "B"
+        }
+      ]
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": ["broomie", "homelab", "zfs", "btrfs", "psi", "gpu", "ai-agents"],
+  "templating": {
+    "list": [
+      {
+        "current": {
+          "selected": false,
+          "text": "Prometheus",
+          "value": "Prometheus"
+        },
+        "hide": 0,
+        "includeAll": false,
+        "label": "Prometheus",
+        "multi": false,
+        "name": "DS_PROMETHEUS",
+        "options": [],
+        "query": "prometheus",
+        "refresh": 1,
+        "type": "datasource"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "title": "Broomie Homelab & System Telemetry",
+  "uid": "broomie-homelab",
+  "version": 1
+}
