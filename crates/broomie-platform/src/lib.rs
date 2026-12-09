@@ -13,9 +13,12 @@ pub mod error;
 pub mod fs_probe;
 #[cfg(feature = "http-client")]
 pub mod http;
+pub mod i18n;
 pub mod keychain;
 pub mod locks;
+pub mod notifications;
 pub mod paths;
+pub mod permissions;
 pub mod plist;
 pub mod process;
 pub mod trust;
@@ -50,7 +53,8 @@ pub use fs_probe::is_fd_read_only_filesystem;
 pub use fs_probe::{
     ApfsFirmlink, MountedVolumeInfo, collect_mount_points_under, dir_device_id,
     firmlink_twin_exclusions, is_container_or_vm_storage_path, is_read_only_filesystem,
-    list_mounted_volumes, parse_apfs_firmlinks, path_device_id,
+    list_mounted_volumes, parse_apfs_firmlinks, path_device_id, resolve_linux_base_block_device,
+    resolve_linux_base_block_device_in,
 };
 #[cfg(feature = "http-client")]
 pub use http::{
@@ -58,6 +62,7 @@ pub use http::{
     HttpStreamSummary, IpCidr, SsrfPolicy, execute as execute_http,
     stream_to_writer as stream_http_to_writer,
 };
+pub use i18n::{Language, detect_language_from_env, detect_system_language};
 pub use keychain::{
     KeychainBackend, MAX_KEYCHAIN_IDENTIFIER_LEN, MockKeychainBackend, OsKeychainBackend,
     validate_keychain_identifier,
@@ -66,11 +71,30 @@ pub use locks::{
     FileLockHolder, FileLockReport, ProcFdInput, ProcLockEntry, inspect_file_locks_userspace,
     parse_lsof_lock_output, parse_proc_locks, parse_proc_locks_and_fds,
 };
+pub use notifications::{
+    DesktopNotification, NotificationOutcome, NotificationUrgency,
+    is_desktop_notification_supported, send_desktop_notification,
+};
 pub use paths::{StandardPaths, is_real_home_dir};
+pub use permissions::{
+    HelperProbeStatus, MACOS_SETTINGS_ACCESSIBILITY, MACOS_SETTINGS_APP_MANAGEMENT,
+    MACOS_SETTINGS_AUTOMATION, MACOS_SETTINGS_FILES_AND_FOLDERS, MACOS_SETTINGS_FULL_DISK_ACCESS,
+    MacosSignatureProbeInfo, MacosSigningKindSummary, PathProbeOutcome, PermissionEntry,
+    PermissionHostProbe, PermissionId, PermissionRequirement, PermissionStatus,
+    SystemPermissionProbe, SystemPermissionsSnapshot, TouchIdProbeStatus,
+    WindowsPrivilegeProbeStatus, grant_all_missing_permissions, grant_all_missing_permissions_with,
+    grant_single_permission, grant_single_permission_with, inspect_system_permissions_with,
+    inspect_system_permissions_with_lang, inspect_touchid_probe_status,
+    inspect_touchid_probe_status_at, parse_macos_codesign_output, parse_pam_tid_enabled,
+    parse_tcc_allowed_rows, parse_tcc_allowed_rows_for_clients, probe_system_permissions,
+    sqlite_immutable_uri,
+};
 pub use plist::{
     MAX_PLIST_FILE_BYTES, PlistError, PlistValue, encode_bplist00, parse_plist_bytes,
     parse_plist_file, parse_plist_str,
 };
+#[cfg(target_os = "windows")]
+pub use process::WindowsJobGuard;
 pub use process::mock::{MockProcessBackend, RecordedSignal};
 pub use process::{
     AppGroupKind, AppGroupSource, ProcessAppGroupMetadata, ProcessGroupKey, ProcessInfo,
@@ -89,9 +113,11 @@ pub use trust::{
     sha256_bytes, sha256_file_hex, sha256_hex, verify_binary_trust_local,
 };
 pub use window_pick::{
-    PickedWindowTarget, inspect_window_at_pid, parse_hyprland_activewindow_json,
-    parse_macos_frontmost_osascript, parse_sway_tree_focused_json, parse_xprop_net_active_window,
-    parse_xprop_window_pid_and_title, pick_window_target,
+    MacosCgWindowCandidate, PickedWindowTarget, has_xdg_desktop_portal_from_dbus,
+    inspect_window_at_pid, parse_gnome_introspect_windows_dbus, parse_gnome_window_calls_list_dbus,
+    parse_hyprland_activewindow_json, parse_kdotool_window_fields, parse_macos_frontmost_osascript,
+    parse_sway_tree_focused_json, parse_xprop_net_active_window, parse_xprop_window_pid_and_title,
+    pick_window_target, select_macos_cgwindow_at_point,
 };
 pub use zstd_frame::{compress_zstd_frame, decompress_zstd_frame};
 

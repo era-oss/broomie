@@ -132,14 +132,19 @@ impl StandardPaths {
                 .unwrap_or_else(|| data_dir.join("state"));
             let temp_dir = env::temp_dir();
 
-            let mut trash_dirs = Vec::new();
-            if cfg!(target_os = "macos") {
-                trash_dirs.push(home.join(".Trash"));
-            } else if cfg!(target_os = "windows") {
-                trash_dirs.push(windows_recycle_bin_dir(
-                    env::var_os("SystemDrive").as_deref(),
-                ));
-            }
+            #[cfg(target_os = "macos")]
+            let trash_dirs = {
+                let uid = current_effective_uid();
+                let volumes = crate::fs_probe::list_mounted_volumes();
+                collect_macos_trash_dirs(&home, uid, &volumes)
+            };
+            #[cfg(target_os = "windows")]
+            let trash_dirs = {
+                let volumes = crate::fs_probe::list_mounted_volumes();
+                collect_windows_recycle_bin_dirs(env::var_os("SystemDrive").as_deref(), &volumes)
+            };
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            let trash_dirs = Vec::new();
 
             Ok(Self {
                 home,
@@ -325,17 +330,106 @@ fn has_unresolved_var(s: &str) -> bool {
     false
 }
 
-#[cfg(any(not(target_os = "linux"), test))]
-fn windows_recycle_bin_dir(system_drive: Option<&std::ffi::OsStr>) -> PathBuf {
-    let mut base = system_drive
-        .map(|s| s.to_string_lossy().trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| r"C:\".to_string());
+#[cfg(target_os = "macos")]
+fn current_effective_uid() -> u32 {
+    nix::unistd::geteuid().as_raw()
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn collect_macos_trash_dirs(
+    home: &Path,
+    uid: u32,
+    volumes: &[crate::fs_probe::MountedVolumeInfo],
+) -> Vec<PathBuf> {
+    let mut dirs = vec![home.join(".Trash")];
+    let uid_str = uid.to_string();
+
+    for vol in volumes {
+        if vol.is_read_only || vol.is_disk_image {
+            continue;
+        }
+        if !vol.mount_point.starts_with("/Volumes") || vol.mount_point == Path::new("/Volumes") {
+            continue;
+        }
+        let vol_trashes = vol.mount_point.join(".Trashes");
+        let per_user = vol_trashes.join(&uid_str);
+        let chosen = if per_user.is_dir() {
+            per_user
+        } else {
+            vol_trashes
+        };
+        if !dirs.contains(&chosen) {
+            dirs.push(chosen);
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir("/Volumes") {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Ok(meta) = std::fs::symlink_metadata(&path)
+                && !meta.file_type().is_symlink()
+                && meta.is_dir()
+            {
+                let vol_trashes = path.join(".Trashes");
+                let per_user = vol_trashes.join(&uid_str);
+                let chosen = if per_user.is_dir() {
+                    per_user
+                } else {
+                    vol_trashes
+                };
+                if !dirs.contains(&chosen) && (chosen.exists() || path.join(".Trashes").exists()) {
+                    dirs.push(chosen);
+                }
+            }
+        }
+    }
+
+    dirs
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn collect_windows_recycle_bin_dirs(
+    system_drive: Option<&std::ffi::OsStr>,
+    volumes: &[crate::fs_probe::MountedVolumeInfo],
+) -> Vec<PathBuf> {
+    let primary = windows_recycle_bin_dir(system_drive);
+    let mut dirs = vec![primary.clone()];
+    let mut seen_lower = std::collections::HashSet::new();
+    seen_lower.insert(primary.to_string_lossy().to_ascii_lowercase());
+
+    for vol in volumes {
+        if vol.is_read_only || vol.is_disk_image {
+            continue;
+        }
+        let candidate = join_windows_mount_recycle_bin(&vol.mount_point.to_string_lossy());
+        let key = candidate.to_string_lossy().to_ascii_lowercase();
+        if seen_lower.insert(key) {
+            dirs.push(candidate);
+        }
+    }
+
+    dirs
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn join_windows_mount_recycle_bin(mount_point: &str) -> PathBuf {
+    let mut base = mount_point.trim().to_string();
+    if base.is_empty() {
+        base.push_str(r"C:\");
+    }
     if !base.ends_with(['\\', '/']) {
         base.push('\\');
     }
     base.push_str("$Recycle.Bin");
     PathBuf::from(base)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_recycle_bin_dir(system_drive: Option<&std::ffi::OsStr>) -> PathBuf {
+    let drive = system_drive
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    join_windows_mount_recycle_bin(&drive)
 }
 
 #[cfg(test)]
@@ -474,6 +568,101 @@ mod tests {
         assert_eq!(
             windows_recycle_bin_dir(None),
             PathBuf::from(r"C:\$Recycle.Bin")
+        );
+    }
+
+    #[test]
+    fn collects_macos_volumes_trashes_and_windows_multi_volume_recycle_bins() {
+        use crate::fs_probe::MountedVolumeInfo;
+
+        let mac_home = PathBuf::from("/Users/alice");
+        let mac_vols = vec![
+            MountedVolumeInfo {
+                mount_point: PathBuf::from("/"),
+                name: "Macintosh HD".to_string(),
+                filesystem: "apfs".to_string(),
+                total_bytes: 1000,
+                available_bytes: 500,
+                used_bytes: 500,
+                is_read_only: false,
+                is_removable: false,
+                is_disk_image: false,
+            },
+            MountedVolumeInfo {
+                mount_point: PathBuf::from("/Volumes/BackupSSD"),
+                name: "BackupSSD".to_string(),
+                filesystem: "apfs".to_string(),
+                total_bytes: 1000,
+                available_bytes: 500,
+                used_bytes: 500,
+                is_read_only: false,
+                is_removable: true,
+                is_disk_image: false,
+            },
+            MountedVolumeInfo {
+                mount_point: PathBuf::from("/Volumes/BroomieDMG"),
+                name: "BroomieDMG".to_string(),
+                filesystem: "hfs".to_string(),
+                total_bytes: 1000,
+                available_bytes: 0,
+                used_bytes: 1000,
+                is_read_only: true,
+                is_removable: true,
+                is_disk_image: true,
+            },
+        ];
+        let mac_trashes = collect_macos_trash_dirs(&mac_home, 501, &mac_vols);
+        assert!(mac_trashes.contains(&mac_home.join(".Trash")));
+        assert!(mac_trashes.contains(&PathBuf::from("/Volumes/BackupSSD/.Trashes")));
+        assert!(
+            !mac_trashes
+                .iter()
+                .any(|p| p.to_string_lossy().contains("BroomieDMG"))
+        );
+
+        let win_vols = vec![
+            MountedVolumeInfo {
+                mount_point: PathBuf::from(r"C:\"),
+                name: "OS".to_string(),
+                filesystem: "ntfs".to_string(),
+                total_bytes: 1000,
+                available_bytes: 500,
+                used_bytes: 500,
+                is_read_only: false,
+                is_removable: false,
+                is_disk_image: false,
+            },
+            MountedVolumeInfo {
+                mount_point: PathBuf::from(r"D:\"),
+                name: "Games".to_string(),
+                filesystem: "ntfs".to_string(),
+                total_bytes: 1000,
+                available_bytes: 500,
+                used_bytes: 500,
+                is_read_only: false,
+                is_removable: false,
+                is_disk_image: false,
+            },
+            MountedVolumeInfo {
+                mount_point: PathBuf::from(r"E:\"),
+                name: "DVD".to_string(),
+                filesystem: "udf".to_string(),
+                total_bytes: 1000,
+                available_bytes: 0,
+                used_bytes: 1000,
+                is_read_only: true,
+                is_removable: true,
+                is_disk_image: true,
+            },
+        ];
+        let win_bins =
+            collect_windows_recycle_bin_dirs(Some(std::ffi::OsStr::new("C:")), &win_vols);
+        assert_eq!(
+            win_bins,
+            vec![
+                PathBuf::from(r"C:\$Recycle.Bin"),
+                PathBuf::from(r"D:\$Recycle.Bin"),
+            ]
         );
     }
 }

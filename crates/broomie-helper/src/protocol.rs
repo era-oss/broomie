@@ -268,6 +268,7 @@ pub enum SensorKind {
     NvmeMediaErrors,
     FanRpm,
     VoltageMillivolts,
+    PowerWatts,
 }
 
 /// Single read-only hardware/thermal sensor observation.
@@ -282,7 +283,7 @@ pub struct PrivilegedSensorReading {
     pub kind: SensorKind,
     /// Numeric value in the sensor's canonical unit.
     pub value: f64,
-    /// Canonical unit string (`"C"`, `"RPM"`, `"mV"`, `"count"`).
+    /// Canonical unit string (`"C"`, `"RPM"`, `"mV"`, `"W"`, `"count"`).
     pub unit: String,
 }
 

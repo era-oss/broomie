@@ -810,6 +810,7 @@ fn build_macos_lsof_args(targets: &[PathBuf]) -> Vec<std::ffi::OsString> {
     ];
     let mut file_targets: Vec<&PathBuf> = Vec::new();
     let mut seen_dirs: HashSet<&Path> = HashSet::new();
+    let mut seen_files: HashSet<&Path> = HashSet::new();
 
     for target in targets {
         if target.is_dir() {
@@ -822,7 +823,7 @@ fn build_macos_lsof_args(targets: &[PathBuf]) -> Vec<std::ffi::OsString> {
                     args.push(target.as_os_str().to_os_string());
                 }
             }
-        } else {
+        } else if seen_files.insert(target.as_path()) {
             file_targets.push(target);
         }
     }
@@ -830,10 +831,74 @@ fn build_macos_lsof_args(targets: &[PathBuf]) -> Vec<std::ffi::OsString> {
     if !file_targets.is_empty() {
         args.push(OsString::from("--"));
         for file in file_targets {
-            args.push(file.as_os_str().to_os_string());
+            let raw = file.to_string_lossy();
+            if raw.starts_with('-') || raw.starts_with('+') {
+                args.push(Path::new(".").join(file).into_os_string());
+            } else {
+                args.push(file.as_os_str().to_os_string());
+            }
         }
     }
     args
+}
+
+#[cfg(any(target_os = "macos", test))]
+type LsofLockInspectResult = (Vec<FileLockHolder>, Vec<String>, Option<String>);
+
+#[cfg(any(target_os = "macos", test))]
+fn interpret_macos_lsof_result(
+    res: Result<crate::cmd::BoundedCommandOutput, crate::cmd::BoundedCommandError>,
+) -> Result<LsofLockInspectResult, PlatformError> {
+    match res {
+        Ok(out) => {
+            let stdout_str = String::from_utf8_lossy(&out.stdout);
+            let stderr_msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let holders = parse_lsof_lock_output(&stdout_str);
+            let mut notes = Vec::new();
+            let mut partial_warning = None;
+
+            if out.status.success() {
+                if !stderr_msg.is_empty() {
+                    notes.push(format!("lsof reported warnings: {stderr_msg}"));
+                }
+                return Ok((holders, notes, partial_warning));
+            }
+
+            // `lsof` exits 1 with empty stderr when no matching open files exist.
+            if out.status.code() == Some(1) && stderr_msg.is_empty() && holders.is_empty() {
+                return Ok((holders, notes, partial_warning));
+            }
+
+            if holders.is_empty() {
+                let detail = if stderr_msg.is_empty() {
+                    format!("lsof lock inspection exited with status {}", out.status)
+                } else {
+                    format!(
+                        "lsof lock inspection exited with status {}: {stderr_msg}",
+                        out.status
+                    )
+                };
+                return Err(PlatformError::System(detail));
+            }
+
+            let warn = if stderr_msg.is_empty() {
+                format!("lsof exited {} with partial results", out.status)
+            } else {
+                format!("lsof exited {}: {stderr_msg}", out.status)
+            };
+            notes.push(warn.clone());
+            partial_warning = Some(warn);
+            Ok((holders, notes, partial_warning))
+        }
+        Err(crate::cmd::BoundedCommandError::TimedOut) => Err(PlatformError::System(
+            "lsof lock inspection timed out after 3s".to_string(),
+        )),
+        Err(crate::cmd::BoundedCommandError::Cancelled) => Err(PlatformError::System(
+            "lsof lock inspection cancelled".to_string(),
+        )),
+        Err(crate::cmd::BoundedCommandError::Spawn(err))
+        | Err(crate::cmd::BoundedCommandError::Wait(err)) => Err(PlatformError::Io(err)),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -845,6 +910,16 @@ fn inspect_macos_userspace(
     use std::ffi::OsStr;
     use std::time::Duration;
 
+    if expanded_targets.is_empty() {
+        return Ok(FileLockReport {
+            target_paths: requested_targets.to_vec(),
+            holders: Vec::new(),
+            used_helper: false,
+            partial_permission_warning: None,
+            notes: Vec::new(),
+        });
+    }
+
     let procs = inspector.list_processes_light()?;
     let proc_by_pid: HashMap<u32, ProcessInfo> = procs.into_iter().map(|p| (p.pid, p)).collect();
 
@@ -854,33 +929,9 @@ fn inspect_macos_userspace(
         .map(std::ffi::OsString::as_os_str)
         .collect();
 
-    let mut notes = Vec::new();
-    let mut holders = match crate::cmd::run_command_bounded_os(
-        "lsof",
-        &args,
-        &[],
-        Duration::from_secs(3),
-        512 * 1024,
-    ) {
-        Ok(out) => {
-            if !out.status.success() {
-                let stderr_msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                if !stderr_msg.is_empty() {
-                    notes.push(format!(
-                        "lsof lock inspection exited {}: {stderr_msg}",
-                        out.status
-                    ));
-                } else if out.status.code() != Some(1) {
-                    notes.push(format!("lsof lock inspection exited {}", out.status));
-                }
-            }
-            parse_lsof_lock_output(&String::from_utf8_lossy(&out.stdout))
-        }
-        Err(err) => {
-            notes.push(format!("lsof lock inspection unavailable: {err}"));
-            Vec::new()
-        }
-    };
+    let res =
+        crate::cmd::run_command_bounded_os("lsof", &args, &[], Duration::from_secs(3), 512 * 1024);
+    let (mut holders, notes, lsof_warning) = interpret_macos_lsof_result(res)?;
 
     for h in &mut holders {
         if let Some(proc_info) = proc_by_pid.get(&h.pid) {
@@ -889,14 +940,18 @@ fn inspect_macos_userspace(
         }
     }
 
+    let partial_permission_warning = Some(match lsof_warning {
+        Some(w) => format!(
+            "{w}; user-space lsof inspection only reports processes owned by the current user — enable broomie-helper for system-wide locks."
+        ),
+        None => "User-space lsof inspection only reports processes owned by the current user; enable broomie-helper for system-wide locks.".to_string(),
+    });
+
     Ok(FileLockReport {
         target_paths: requested_targets.to_vec(),
         holders,
         used_helper: false,
-        partial_permission_warning: Some(
-            "User-space lsof inspection only reports processes owned by the current user; enable broomie-helper for system-wide locks."
-                .to_string(),
-        ),
+        partial_permission_warning,
         notes,
     })
 }
@@ -1493,5 +1548,39 @@ n/Users/alice/workspace/bundle.js
             "expected self PID {self_pid} to be reported holding held.txt, got {:?}",
             report.holders
         );
+    }
+
+    #[test]
+    fn macos_lsof_error_interpreter_surfaces_timeouts_and_failures() {
+        let timeout_err =
+            interpret_macos_lsof_result(Err(crate::cmd::BoundedCommandError::TimedOut))
+                .expect_err("timed-out lsof must not silently return empty holders");
+        assert!(timeout_err.to_string().contains("timed out"));
+
+        let spawn_err = interpret_macos_lsof_result(Err(crate::cmd::BoundedCommandError::Spawn(
+            std::io::Error::new(std::io::ErrorKind::NotFound, "lsof missing"),
+        )))
+        .expect_err("spawn error must propagate");
+        assert!(spawn_err.to_string().contains("lsof missing"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            let no_matches = interpret_macos_lsof_result(Ok(crate::cmd::BoundedCommandOutput {
+                status: std::process::ExitStatus::from_raw(1 << 8),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            }))
+            .expect("exit 1 with empty stderr means no matches");
+            assert!(no_matches.0.is_empty());
+
+            let fatal_exit = interpret_macos_lsof_result(Ok(crate::cmd::BoundedCommandOutput {
+                status: std::process::ExitStatus::from_raw(2 << 8),
+                stdout: Vec::new(),
+                stderr: b"lsof: illegal option".to_vec(),
+            }))
+            .expect_err("non-1 failure with empty stdout must error");
+            assert!(fatal_exit.to_string().contains("illegal option"));
+        }
     }
 }

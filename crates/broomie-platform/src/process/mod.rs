@@ -9,6 +9,8 @@ pub mod linux {
 pub mod macos;
 pub mod mock;
 pub mod windows;
+#[cfg(target_os = "windows")]
+pub use windows::WindowsJobGuard;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -928,7 +930,7 @@ fn is_unix_realtime_scheduled(_pid: u32) -> bool {
     false
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
 pub(crate) fn live_process_name_matches(expected: &str, observed: &str) -> bool {
     let obs = observed.trim();
     if obs.is_empty() {
@@ -977,7 +979,11 @@ pub fn is_live_process_realtime_scheduled(proc_info: &ProcessInfo) -> bool {
     {
         macos::matches_live_process_identity(proc_info)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::matches_live_process_identity(proc_info)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = proc_info;
         true

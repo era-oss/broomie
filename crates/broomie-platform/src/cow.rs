@@ -1,15 +1,16 @@
 //! Copy-on-write (CoW) file cloning primitive shared across `broomie` crates.
 //!
 //! Attempts OS-native zero-copy extent cloning (`FICLONE` on Linux Btrfs/XFS,
-//! `clonefile` on macOS APFS) and falls back cleanly to a regular buffered copy
-//! with `sync_all()` on unsupported filesystems or Windows.
+//! `fclonefileat` on macOS APFS, and `FSCTL_DUPLICATE_EXTENTS_TO_FILE` on Windows ReFS)
+//! and falls back cleanly to a regular buffered copy with `sync_all()` on unsupported
+//! filesystems.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::Path;
 
 /// Attempts an OS-native zero-copy copy-on-write clone from `src` to `dst`, falling back
-/// gracefully to a regular byte-for-byte copy on unsupported filesystems or Windows.
+/// gracefully to a regular byte-for-byte copy on unsupported filesystems.
 ///
 /// Returns `Ok(true)` when a zero-copy CoW clone succeeded, or `Ok(false)` when regular
 /// copy fallback was used. Rejects symlinks, non-regular source files, and already-existing
@@ -25,7 +26,12 @@ pub fn try_cow_clone_file(src: &Path, dst: &Path) -> std::io::Result<bool> {
         macos_cow_clone_or_copy(src, dst)
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_cow_clone_or_copy(src, dst)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let meta = fs::symlink_metadata(src)?;
         if meta.file_type().is_symlink() {
@@ -33,17 +39,6 @@ pub fn try_cow_clone_file(src: &Path, dst: &Path) -> std::io::Result<bool> {
                 ErrorKind::InvalidInput,
                 format!("refusing to clone symlink {}", src.display()),
             ));
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                return Err(std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    format!("refusing to clone reparse point {}", src.display()),
-                ));
-            }
         }
         if !meta.is_file() {
             return Err(std::io::Error::new(
@@ -87,6 +82,11 @@ fn open_src_regular_nofollow(src: &Path) -> std::io::Result<File> {
 fn open_dst_create_new(dst: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        // ReFS extent duplication and fallback cleanup benefit from read+write on the new handle.
+        opts.read(true);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -103,7 +103,7 @@ fn regular_copy_from_open_file(src_file: &mut File, dst_file: &mut File) -> std:
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn regular_copy_create_new_from_file(src_file: &mut File, dst: &Path) -> std::io::Result<()> {
     let mut dst_file = open_dst_create_new(dst)?;
     if let Err(err) = regular_copy_from_open_file(src_file, &mut dst_file) {
@@ -116,7 +116,7 @@ fn regular_copy_create_new_from_file(src_file: &mut File, dst: &Path) -> std::io
     Ok(())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn regular_copy_create_new(src: &Path, dst: &Path) -> std::io::Result<()> {
     let mut src_file = File::open(src)?;
     if !src_file.metadata()?.is_file() {
@@ -125,7 +125,13 @@ fn regular_copy_create_new(src: &Path, dst: &Path) -> std::io::Result<()> {
             format!("source {} is not a regular file", src.display()),
         ));
     }
-    regular_copy_create_new_from_file(&mut src_file, dst)
+    let mut dst_file = open_dst_create_new(dst)?;
+    if let Err(err) = regular_copy_from_open_file(&mut src_file, &mut dst_file) {
+        drop(dst_file);
+        drop(fs::remove_file(dst));
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -261,6 +267,301 @@ fn macos_cow_clone_or_copy(src: &Path, dst: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RefsCowPlan {
+    unit: u64,
+    aligned_len: u64,
+    chunks: Vec<(u64, u64)>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn plan_refs_duplicate_extents(
+    file_len: u64,
+    cluster_size: u64,
+    integrity_chunk_size: u64,
+) -> Option<RefsCowPlan> {
+    // ReFS requires offsets/byte_count aligned to max(cluster_size, integrity_chunk_size).
+    // Default safely to 64 KiB if OS cluster metadata is zero or unavailable.
+    let raw_unit = cluster_size.max(integrity_chunk_size);
+    let unit = if raw_unit == 0 { 64 * 1024 } else { raw_unit };
+    if file_len == 0 {
+        return Some(RefsCowPlan {
+            unit,
+            aligned_len: 0,
+            chunks: Vec::new(),
+        });
+    }
+    let rem = file_len % unit;
+    let aligned_len = if rem == 0 {
+        file_len
+    } else {
+        file_len.checked_add(unit - rem)?
+    };
+    if i64::try_from(aligned_len).is_err() {
+        return None;
+    }
+
+    // Keep each IOCTL extent batch <= 1 GiB (aligned down to `unit`) to stay well within u32/ReFS limits.
+    const TARGET_MAX_CHUNK: u64 = 1024 * 1024 * 1024;
+    let max_chunk = if unit > TARGET_MAX_CHUNK {
+        unit
+    } else {
+        (TARGET_MAX_CHUNK / unit) * unit
+    };
+
+    let mut chunks = Vec::new();
+    let mut offset = 0u64;
+    while offset < aligned_len {
+        let count = (aligned_len - offset).min(max_chunk);
+        chunks.push((offset, count));
+        offset += count;
+    }
+    Some(RefsCowPlan {
+        unit,
+        aligned_len,
+        chunks,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn windows_cow_clone_or_copy(src: &Path, dst: &Path) -> std::io::Result<bool> {
+    use std::io::{Seek, SeekFrom};
+    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{
+        ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SAME_DEVICE,
+        ERROR_NOT_SUPPORTED, HANDLE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        DUPLICATE_EXTENTS_DATA, FSCTL_DUPLICATE_EXTENTS_TO_FILE, FSCTL_GET_INTEGRITY_INFORMATION,
+        FSCTL_GET_INTEGRITY_INFORMATION_BUFFER, FSCTL_SET_SPARSE,
+    };
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x0200;
+    const FILE_SUPPORTS_BLOCK_REFCOUNTING: u32 = 0x0800_0000;
+    const ERROR_BLOCK_TOO_MANY_REFERENCES: i32 = 342;
+
+    let link_meta = fs::symlink_metadata(src)?;
+    if link_meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("refusing to clone symlink {}", src.display()),
+        ));
+    }
+    if (link_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("refusing to clone reparse point {}", src.display()),
+        ));
+    }
+    if !link_meta.is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("source {} is not a regular file", src.display()),
+        ));
+    }
+
+    let mut src_file = OpenOptions::new().read(true).open(src)?;
+    let src_meta = src_file.metadata()?;
+    if !src_meta.is_file() || (src_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("source {} is not a regular non-reparse file", src.display()),
+        ));
+    }
+    let src_len = src_meta.len();
+    let is_sparse = (src_meta.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE) != 0;
+
+    let mut dst_file = open_dst_create_new(dst)?;
+    let src_handle = src_file.as_raw_handle() as HANDLE;
+    let dst_handle = dst_file.as_raw_handle() as HANDLE;
+
+    let mut fs_flags: u32 = 0;
+    // SAFETY: `dst_handle` is valid and `fs_flags` is a writable `u32`.
+    let vol_ok = unsafe {
+        GetVolumeInformationByHandleW(
+            dst_handle,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut fs_flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let supports_cow = vol_ok != 0 && (fs_flags & FILE_SUPPORTS_BLOCK_REFCOUNTING) != 0;
+
+    if supports_cow {
+        if src_len == 0 {
+            dst_file.sync_all()?;
+            return Ok(true);
+        }
+
+        let mut integrity = FSCTL_GET_INTEGRITY_INFORMATION_BUFFER::default();
+        let mut bytes_returned: u32 = 0;
+        // SAFETY: `src_handle` is valid and `integrity` is writable for `size_of` bytes.
+        let got_integrity = unsafe {
+            DeviceIoControl(
+                src_handle,
+                FSCTL_GET_INTEGRITY_INFORMATION,
+                std::ptr::null(),
+                0,
+                (&mut integrity as *mut FSCTL_GET_INTEGRITY_INFORMATION_BUFFER).cast(),
+                std::mem::size_of::<FSCTL_GET_INTEGRITY_INFORMATION_BUFFER>() as u32,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+            )
+        };
+        let (cluster_size, integrity_chunk) = if got_integrity != 0 {
+            (
+                u64::from(integrity.ClusterSizeInBytes),
+                u64::from(integrity.ChecksumChunkSizeInBytes),
+            )
+        } else {
+            (windows_cluster_size_for_path(dst).unwrap_or(64 * 1024), 0)
+        };
+
+        if let Some(plan) = plan_refs_duplicate_extents(src_len, cluster_size, integrity_chunk) {
+            if is_sparse {
+                let mut returned: u32 = 0;
+                // SAFETY: `dst_handle` is valid for `FSCTL_SET_SPARSE`.
+                let _ = unsafe {
+                    DeviceIoControl(
+                        dst_handle,
+                        FSCTL_SET_SPARSE,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut returned,
+                        std::ptr::null_mut(),
+                    )
+                };
+            }
+
+            if dst_file.set_len(plan.aligned_len).is_ok() {
+                let mut cloned_all = true;
+                for (offset, count) in &plan.chunks {
+                    let mut dup = DUPLICATE_EXTENTS_DATA {
+                        FileHandle: src_handle,
+                        SourceFileOffset: *offset as i64,
+                        TargetFileOffset: *offset as i64,
+                        ByteCount: *count as i64,
+                    };
+                    let mut ret: u32 = 0;
+                    // SAFETY: `dst_handle` and `src_handle` are valid handles; `dup` is initialized
+                    // with cluster-aligned offsets/byte count inside `plan.aligned_len`.
+                    let ok = unsafe {
+                        DeviceIoControl(
+                            dst_handle,
+                            FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+                            (&mut dup as *mut DUPLICATE_EXTENTS_DATA).cast(),
+                            std::mem::size_of::<DUPLICATE_EXTENTS_DATA>() as u32,
+                            std::ptr::null_mut(),
+                            0,
+                            &mut ret,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if ok == 0 {
+                        let err = std::io::Error::last_os_error();
+                        let fallback_code = matches!(
+                            err.raw_os_error(),
+                            Some(code)
+                                if code == ERROR_NOT_SUPPORTED as i32
+                                    || code == ERROR_INVALID_FUNCTION as i32
+                                    || code == ERROR_NOT_SAME_DEVICE as i32
+                                    || code == ERROR_INVALID_PARAMETER as i32
+                                    || code == ERROR_BLOCK_TOO_MANY_REFERENCES
+                        );
+                        if fallback_code {
+                            cloned_all = false;
+                            break;
+                        }
+                        drop(dst_file);
+                        drop(fs::remove_file(dst));
+                        return Err(err);
+                    }
+                }
+
+                if cloned_all {
+                    if let Err(err) = dst_file.set_len(src_len).and_then(|()| dst_file.sync_all()) {
+                        drop(dst_file);
+                        drop(fs::remove_file(dst));
+                        return Err(err);
+                    }
+                    return Ok(true);
+                }
+            }
+
+            // Reset destination before buffered copy fallback.
+            if let Err(err) = dst_file
+                .set_len(0)
+                .and_then(|()| dst_file.seek(SeekFrom::Start(0)).map(|_| ()))
+            {
+                drop(dst_file);
+                drop(fs::remove_file(dst));
+                return Err(err);
+            }
+        }
+    }
+
+    src_file.seek(SeekFrom::Start(0))?;
+    if let Err(err) = regular_copy_from_open_file(&mut src_file, &mut dst_file) {
+        drop(dst_file);
+        if let Err(rm_err) = fs::remove_file(dst) {
+            tracing::debug!(path = %dst.display(), error = %rm_err, "failed removing partial CoW fallback copy");
+        }
+        return Err(err);
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_cluster_size_for_path(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceW, GetVolumePathNameW};
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut vol_buf = vec![0u16; wide.len().saturating_add(16).max(260)];
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `vol_buf` is writable.
+    if unsafe {
+        GetVolumePathNameW(
+            wide.as_ptr(),
+            vol_buf.as_mut_ptr(),
+            u32::try_from(vol_buf.len()).unwrap_or(u32::MAX),
+        )
+    } == 0
+    {
+        return None;
+    }
+    let mut spc: u32 = 0;
+    let mut bps: u32 = 0;
+    let mut free_clusters: u32 = 0;
+    let mut total_clusters: u32 = 0;
+    // SAFETY: `vol_buf` is NUL-terminated and all output pointers are valid `u32` locations.
+    let ok = unsafe {
+        GetDiskFreeSpaceW(
+            vol_buf.as_ptr(),
+            &mut spc,
+            &mut bps,
+            &mut free_clusters,
+            &mut total_clusters,
+        )
+    };
+    if ok != 0 && spc > 0 && bps > 0 {
+        Some(u64::from(spc).saturating_mul(u64::from(bps)))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,5 +616,30 @@ mod tests {
         let err = try_cow_clone_file(&link, &tmp.path().join("cloned.txt"))
             .expect_err("symlink source must be rejected");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn refs_cow_alignment_plan_rounds_up_and_chunks_safely() {
+        let p0 = plan_refs_duplicate_extents(0, 4096, 0).expect("zero len");
+        assert_eq!(p0.aligned_len, 0);
+        assert!(p0.chunks.is_empty());
+
+        let p1 = plan_refs_duplicate_extents(5000, 4096, 0).expect("4k cluster");
+        assert_eq!(p1.unit, 4096);
+        assert_eq!(p1.aligned_len, 8192);
+        assert_eq!(p1.chunks, vec![(0, 8192)]);
+
+        // Integrity chunk size (64 KiB) supersedes 4 KiB cluster size.
+        let p2 = plan_refs_duplicate_extents(70_000, 4096, 65_536).expect("64k integrity");
+        assert_eq!(p2.unit, 65_536);
+        assert_eq!(p2.aligned_len, 131_072);
+        assert_eq!(p2.chunks, vec![(0, 131_072)]);
+
+        // Large (> 1 GiB) file splits cleanly into aligned chunks.
+        let big = (1024 * 1024 * 1024) + 123;
+        let p3 = plan_refs_duplicate_extents(big, 65_536, 0).expect("multi chunk");
+        assert_eq!(p3.chunks.len(), 2);
+        assert_eq!(p3.chunks[0], (0, 1024 * 1024 * 1024));
+        assert_eq!(p3.chunks[1], (1024 * 1024 * 1024, 65_536));
     }
 }

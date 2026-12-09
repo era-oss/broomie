@@ -11,4 +11,5 @@ description = "Shared English and Vietnamese localization strings for broomie TU
 workspace = true
 
 [dependencies]
+broomie-platform = { workspace = true, default-features = false }
 serde = { workspace = true }

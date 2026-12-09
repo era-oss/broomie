@@ -325,28 +325,60 @@ pub fn parse_proc_status_uid(status_text: &str) -> Option<u32> {
 
 #[cfg(target_os = "macos")]
 fn read_target_uid(pid: u32) -> Result<u32, (HelperRejectCode, String)> {
-    let output = std::process::Command::new("ps")
-        .args(["-o", "uid=", "-p", &pid.to_string()])
-        .output()
-        .map_err(|err| {
-            (
-                HelperRejectCode::InternalError,
-                format!("failed to query process UID for PID {pid}: {err}"),
-            )
-        })?;
-    if !output.status.success() {
-        return Err((
+    let raw_pid = i32::try_from(pid).ok().filter(|&p| p > 0).ok_or_else(|| {
+        (
+            HelperRejectCode::PidReuseMismatch,
+            format!("invalid PID {pid} while querying UID"),
+        )
+    })?;
+
+    // SAFETY: `libc::proc_bsdinfo` is a C POD struct valid when zero-initialized.
+    let mut bsd_info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let bsd_size = i32::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).unwrap_or(i32::MAX);
+    // SAFETY: `bsd_info` points to `bsd_size` writable bytes for `PROC_PIDTBSDINFO`.
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            raw_pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut bsd_info as *mut libc::proc_bsdinfo).cast(),
+            bsd_size,
+        )
+    };
+    if ret == bsd_size {
+        return Ok(bsd_info.pbi_uid);
+    }
+
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ESRCH) => Err((
             HelperRejectCode::PidReuseMismatch,
             format!("PID {pid} no longer exists while querying UID"),
-        ));
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    text.trim().parse::<u32>().map_err(|err| {
-        (
+        )),
+        Some(libc::EPERM) | Some(libc::EACCES) => {
+            // Confirm liveness with signal 0 so stale PIDs report `PidReuseMismatch`.
+            // SAFETY: Signal `0` performs an existence/permission check without sending a signal.
+            let alive_rc = unsafe { libc::kill(raw_pid, 0) };
+            let kill_err = std::io::Error::last_os_error();
+            if alive_rc == -1 && kill_err.raw_os_error() == Some(libc::ESRCH) {
+                Err((
+                    HelperRejectCode::PidReuseMismatch,
+                    format!("PID {pid} no longer exists while querying UID"),
+                ))
+            } else {
+                Err((
+                    HelperRejectCode::CrossUidDenied,
+                    format!(
+                        "permission denied querying process UID for PID {pid} via proc_pidinfo: {err}"
+                    ),
+                ))
+            }
+        }
+        _ => Err((
             HelperRejectCode::InternalError,
-            format!("failed to parse UID for PID {pid}: {err}"),
-        )
-    })
+            format!("proc_pidinfo(PROC_PIDTBSDINFO) failed for PID {pid}: {err}"),
+        )),
+    }
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
