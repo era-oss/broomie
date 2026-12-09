@@ -9,15 +9,19 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use broomie_platform::StandardPaths;
+use broomie_platform::crypto_sign::{
+    Ed25519PublicKey, Ed25519Signature, MinisignPublicKey, verify_bytes, verify_minisign_signature,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CleanerError;
 use crate::fs_util::{has_glob_meta, is_protected_cleaner_target};
-use crate::rule_engine::{RuleDefinition, RuleTarget};
+use crate::rule_engine::{RuleCleanMethod, RuleDefinition, RuleTarget};
+use crate::simple_regex::SimpleRegex;
 use crate::traits::{CleanerCategory, RiskLevel};
 
 /// Metadata manifest describing a signed or checksum-verified community rule pack.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommunityRulePackManifest {
     pub id: String,
     pub name: String,
@@ -26,6 +30,219 @@ pub struct CommunityRulePackManifest {
     pub license: String,
     pub rules_count: usize,
     pub sha256: String,
+}
+
+/// Verified community rule pack returned by [`CommunityRulePackManifest::verify_signed_community_rule_pack`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifiedCommunityRulePack {
+    pub manifest: CommunityRulePackManifest,
+    pub rules: Vec<RuleDefinition>,
+    pub warnings: Vec<String>,
+    pub minisign_trusted_comment: Option<String>,
+}
+
+impl CommunityRulePackManifest {
+    /// Verifies SHA-256 integrity and Ed25519 / Minisign signature of `pack_bytes` fail-closed
+    /// against `root_public_key`, parses and lints every rule through Broomie's path-safety
+    /// linter, rejects any `HighRisk` or forbidden-root rule, and hard-caps every imported rule
+    /// and target at [`RiskLevel::Caution`].
+    pub fn verify_signed_community_rule_pack(
+        &self,
+        pack_bytes: &[u8],
+        signature: &str,
+        root_public_key: &str,
+    ) -> Result<VerifiedCommunityRulePack, CleanerError> {
+        if self.id.trim().is_empty() {
+            return Err(CleanerError::InvalidRule(
+                "community rule pack manifest id cannot be empty".to_string(),
+            ));
+        }
+        if pack_bytes.is_empty() {
+            return Err(CleanerError::InvalidRule(
+                "community rule pack payload is empty".to_string(),
+            ));
+        }
+        let sig_trimmed = signature.trim();
+        if sig_trimmed.is_empty() {
+            return Err(CleanerError::InvalidRule(
+                "community rule pack signature is empty".to_string(),
+            ));
+        }
+        let pk_trimmed = root_public_key.trim();
+        if pk_trimmed.is_empty() {
+            return Err(CleanerError::InvalidRule(
+                "community rule pack root public key is empty".to_string(),
+            ));
+        }
+
+        // 1. Fail-closed SHA-256 verification.
+        verify_sha256_bytes(pack_bytes, &self.sha256)?;
+
+        // 2. Fail-closed Ed25519 or Minisign signature verification over raw `pack_bytes`.
+        let minisign_trusted_comment =
+            if pk_trimmed.starts_with("RW") || pk_trimmed.contains("untrusted comment:") {
+                let pubkey = MinisignPublicKey::parse(pk_trimmed).map_err(|err| {
+                    CleanerError::InvalidRule(format!(
+                        "invalid community pack Minisign root public key: {err}"
+                    ))
+                })?;
+                let verified = verify_minisign_signature(&pubkey, pack_bytes, sig_trimmed)
+                    .map_err(|err| {
+                        CleanerError::InvalidRule(format!(
+                            "community rule pack Minisign signature verification failed: {err}"
+                        ))
+                    })?;
+                Some(verified.trusted_comment)
+            } else {
+                let pubkey = Ed25519PublicKey::from_hex(pk_trimmed)
+                    .or_else(|_| Ed25519PublicKey::from_base64(pk_trimmed))
+                    .map_err(|err| {
+                        CleanerError::InvalidRule(format!(
+                            "invalid community pack Ed25519 root public key: {err}"
+                        ))
+                    })?;
+                let sig = Ed25519Signature::from_hex(sig_trimmed)
+                    .or_else(|_| Ed25519Signature::from_base64(sig_trimmed))
+                    .map_err(|err| {
+                        CleanerError::InvalidRule(format!(
+                            "invalid community pack Ed25519 signature: {err}"
+                        ))
+                    })?;
+                verify_bytes(&pubkey, pack_bytes, &sig).map_err(|err| {
+                    CleanerError::InvalidRule(format!(
+                        "community rule pack Ed25519 signature verification failed: {err}"
+                    ))
+                })?;
+                None
+            };
+
+        // 3. Parse pack payload (CleanerML XML or TOML single-rule / `[[rules]]` bundle).
+        let text = std::str::from_utf8(pack_bytes).map_err(|err| {
+            CleanerError::InvalidRule(format!("community rule pack is not valid UTF-8: {err}"))
+        })?;
+        let trimmed = text.trim_start();
+        let mut warnings = Vec::new();
+
+        let mut rules = if trimmed.starts_with('<') {
+            let report = import_cleanerml_xml(&self.id, text);
+            if !report.rejected_entries.is_empty() {
+                return Err(CleanerError::InvalidRule(format!(
+                    "community CleanerML pack '{}' contained rejected unsafe entries: {}",
+                    self.id,
+                    report.rejected_entries.join("; ")
+                )));
+            }
+            if report.imported_rules.is_empty() {
+                return Err(CleanerError::InvalidRule(format!(
+                    "community CleanerML pack '{}' produced zero rules",
+                    self.id
+                )));
+            }
+            warnings.extend(report.warnings);
+            report.imported_rules
+        } else {
+            parse_community_pack_toml_rules(&self.id, text)?
+        };
+
+        if rules.len() != self.rules_count {
+            return Err(CleanerError::InvalidRule(format!(
+                "community rule pack '{}' manifest rules_count {} does not match parsed count {}",
+                self.id,
+                self.rules_count,
+                rules.len()
+            )));
+        }
+
+        // 4. Static safety lint + hard-cap at RiskLevel::Caution.
+        for rule in &mut rules {
+            let mut rule_warnings =
+                lint_rule_definition(rule).map_err(CleanerError::InvalidRule)?;
+            warnings.append(&mut rule_warnings);
+            apply_high_blast_radius_downgrade(rule);
+
+            if rule.risk != RiskLevel::Caution {
+                warnings.push(format!(
+                    "community rule '{}' risk {:?} hard-capped to RiskLevel::Caution",
+                    rule.id, rule.risk
+                ));
+                rule.risk = RiskLevel::Caution;
+            }
+            for target in &mut rule.targets {
+                let prev = target.risk.unwrap_or(rule.risk);
+                if prev != RiskLevel::Caution {
+                    warnings.push(format!(
+                        "community rule '{}' target '{}' risk {:?} hard-capped to RiskLevel::Caution",
+                        rule.id, target.label, prev
+                    ));
+                }
+                target.risk = Some(RiskLevel::Caution);
+            }
+        }
+
+        Ok(VerifiedCommunityRulePack {
+            manifest: self.clone(),
+            rules,
+            warnings,
+            minisign_trusted_comment,
+        })
+    }
+}
+
+fn parse_community_pack_toml_rules(
+    pack_id: &str,
+    raw_toml: &str,
+) -> Result<Vec<RuleDefinition>, CleanerError> {
+    let value: toml::Value = toml::from_str(raw_toml)?;
+    reject_elevated_risk_strings_in_toml(&value)?;
+
+    if let Some(rules_val) = value.get("rules") {
+        let arr = rules_val.as_array().ok_or_else(|| {
+            CleanerError::InvalidRule(format!(
+                "community pack '{pack_id}' field 'rules' must be an array of tables"
+            ))
+        })?;
+        if arr.is_empty() {
+            return Err(CleanerError::InvalidRule(format!(
+                "community pack '{pack_id}' contains empty [[rules]] array"
+            )));
+        }
+        let mut out = Vec::with_capacity(arr.len());
+        for entry in arr {
+            let serialized =
+                toml::to_string(entry).map_err(|err| CleanerError::InvalidRule(err.to_string()))?;
+            out.push(RuleDefinition::from_toml_str(&serialized)?);
+        }
+        Ok(out)
+    } else {
+        Ok(vec![RuleDefinition::from_toml_str(raw_toml)?])
+    }
+}
+
+fn reject_elevated_risk_strings_in_toml(val: &toml::Value) -> Result<(), CleanerError> {
+    match val {
+        toml::Value::Table(tbl) => {
+            if let Some(risk_val) = tbl.get("risk") {
+                let risk_str = risk_val.as_str().ok_or_else(|| {
+                    CleanerError::InvalidRule("rule 'risk' must be a string".to_string())
+                })?;
+                if !matches!(risk_str, "Safe" | "Moderate" | "Caution") {
+                    return Err(CleanerError::InvalidRule(format!(
+                        "community rule pack rejected unsupported or excessive risk level '{risk_str}' (max allowed: Caution)"
+                    )));
+                }
+            }
+            for child in tbl.values() {
+                reject_elevated_risk_strings_in_toml(child)?;
+            }
+        }
+        toml::Value::Array(arr) => {
+            for child in arr {
+                reject_elevated_risk_strings_in_toml(child)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Result of importing a BleachBit-compatible `CleanerML` XML document.
@@ -93,6 +310,23 @@ pub fn lint_rule_definition(rule: &RuleDefinition) -> Result<Vec<String>, String
                 "rule '{}' target '{}' notes contain forbidden shell command ({reason})",
                 rule.id, target.label
             ));
+        }
+
+        if let Some(pat) = target.include_regex.as_deref() {
+            SimpleRegex::compile(pat).map_err(|err| {
+                format!(
+                    "rule '{}' target '{}' invalid include_regex '{pat}': {err}",
+                    rule.id, target.label
+                )
+            })?;
+        }
+        if let Some(pat) = target.exclude_regex.as_deref() {
+            SimpleRegex::compile(pat).map_err(|err| {
+                format!(
+                    "rule '{}' target '{}' invalid exclude_regex '{pat}': {err}",
+                    rule.id, target.label
+                )
+            })?;
         }
 
         for raw_path in &target.paths {
@@ -303,7 +537,7 @@ fn import_single_cleaner(cleaner: &XmlElement, report: &mut CleanerMlImportRepor
         let opt_desc = option.first_child_text("description");
         let opt_warning = option.first_child_text("warning");
 
-        let mut safe_paths = Vec::new();
+        let mut safe_paths_by_method: Vec<(RuleCleanMethod, Vec<String>)> = Vec::new();
         let mut target_risk = if opt_warning.is_some() {
             RiskLevel::Moderate
         } else {
@@ -334,14 +568,10 @@ fn import_single_cleaner(cleaner: &XmlElement, report: &mut CleanerMlImportRepor
                 .to_ascii_lowercase();
             let raw_path = action.attr("path").map(str::trim).unwrap_or("");
 
-            match command.as_str() {
-                "delete" | "truncate" => {}
-                "vacuum" => {
-                    report.rejected_entries.push(format!(
-                        "{rule_id}/{opt_id}: rejected action command='vacuum' (RuleCleaner uses FileDelete; SQLite vacuum must use SqliteVacuumCleaner) (path='{raw_path}')"
-                    ));
-                    continue;
-                }
+            let action_method = match command.as_str() {
+                "delete" => RuleCleanMethod::FileDelete,
+                "vacuum" => RuleCleanMethod::SqliteVacuum,
+                "truncate" => RuleCleanMethod::Truncate,
                 "" => {
                     report
                         .rejected_entries
@@ -354,7 +584,7 @@ fn import_single_cleaner(cleaner: &XmlElement, report: &mut CleanerMlImportRepor
                     ));
                     continue;
                 }
-            }
+            };
 
             if raw_path.is_empty() {
                 report.rejected_entries.push(format!(
@@ -395,23 +625,38 @@ fn import_single_cleaner(cleaner: &XmlElement, report: &mut CleanerMlImportRepor
                 ));
             }
 
-            if command == "truncate" {
+            if action_method == RuleCleanMethod::Truncate {
                 if target_risk < RiskLevel::Moderate {
                     target_risk = RiskLevel::Moderate;
                 }
-                let note = format!("CleanerML command=truncate converted for '{converted_path}'");
+                let note = format!(
+                    "CleanerML command=truncate (safe file truncation metadata) for '{converted_path}'"
+                );
                 if !action_notes.contains(&note) {
                     action_notes.push(note);
                 }
-                report.warnings.push(format!(
-                    "{rule_id}/{opt_id}: CleanerML command='truncate' on '{converted_path}' requires review (RuleCleaner deletes matched target)"
-                ));
+            } else if action_method == RuleCleanMethod::SqliteVacuum {
+                if target_risk < RiskLevel::Moderate {
+                    target_risk = RiskLevel::Moderate;
+                }
+                let note =
+                    format!("CleanerML command=vacuum (SqliteVacuum) for '{converted_path}'");
+                if !action_notes.contains(&note) {
+                    action_notes.push(note);
+                }
             }
 
-            safe_paths.push(converted_path);
+            if let Some((_, paths)) = safe_paths_by_method
+                .iter_mut()
+                .find(|(m, _)| *m == action_method)
+            {
+                paths.push(converted_path);
+            } else {
+                safe_paths_by_method.push((action_method, vec![converted_path]));
+            }
         }
 
-        if safe_paths.is_empty() {
+        if safe_paths_by_method.is_empty() {
             continue;
         }
 
@@ -419,15 +664,23 @@ fn import_single_cleaner(cleaner: &XmlElement, report: &mut CleanerMlImportRepor
             rule_risk = target_risk;
         }
 
-        targets.push(RuleTarget {
-            label: opt_label,
-            paths: safe_paths,
-            risk: Some(target_risk),
-            notes: (!action_notes.is_empty()).then(|| action_notes.join("; ")),
-            excludes: Vec::new(),
-            process_names: Vec::new(),
-            files_only: false,
-        });
+        for (method, safe_paths) in safe_paths_by_method {
+            let files_only = matches!(
+                method,
+                RuleCleanMethod::SqliteVacuum | RuleCleanMethod::Truncate
+            );
+            targets.push(RuleTarget {
+                label: opt_label.clone(),
+                paths: safe_paths,
+                risk: Some(target_risk),
+                notes: (!action_notes.is_empty()).then(|| action_notes.join("; ")),
+                excludes: Vec::new(),
+                process_names: Vec::new(),
+                files_only,
+                clean_method: (method != RuleCleanMethod::FileDelete).then_some(method),
+                ..RuleTarget::default()
+            });
+        }
     }
 
     if targets.is_empty() {

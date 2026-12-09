@@ -501,7 +501,98 @@ pub fn collect_linux_candidates_with_paccache(
         }
     }
 
+    if paths.is_real_home() {
+        candidates.extend(collect_linux_extra_distro_candidates_with(
+            profile,
+            Path::new("/var/cache"),
+        ));
+    }
+
     candidates
+}
+
+/// Collects distro package manager cache candidates for `zypper`, `apk`, `xbps`,
+/// `rpm-ostree`, and `bootc` under `var_cache_root` (typically `/var/cache`).
+pub fn collect_linux_extra_distro_candidates_with(
+    profile: &PlatformProfile,
+    var_cache_root: &Path,
+) -> Vec<LinuxCandidate> {
+    if !matches!(profile.os, OsKind::Linux(_)) {
+        return Vec::new();
+    }
+    let needs_elev = profile.privilege != PrivilegeLevel::Root;
+    let specs: &[(&str, &str, &str, RiskLevel, &str)] = &[
+        (
+            "zypper",
+            "zypp/packages",
+            "Zypper RPM Package Cache",
+            RiskLevel::Safe,
+            "Clears Zypper downloaded RPM packages (/var/cache/zypp/packages)",
+        ),
+        (
+            "apk",
+            "apk",
+            "Alpine apk Package Cache",
+            RiskLevel::Safe,
+            "Clears Alpine apk downloaded package cache (/var/cache/apk)",
+        ),
+        (
+            "xbps",
+            "xbps",
+            "Void xbps Package Cache",
+            RiskLevel::Moderate,
+            "Clears Void Linux xbps cached package archives (/var/cache/xbps)",
+        ),
+        (
+            "rpm_ostree",
+            "rpm-ostree",
+            "rpm-ostree Metadata & Package Cache",
+            RiskLevel::Caution,
+            "Clears rpm-ostree transient cache (/var/cache/rpm-ostree); deployments remain untouched",
+        ),
+        (
+            "bootc",
+            "bootc",
+            "bootc Image & Staging Cache",
+            RiskLevel::Caution,
+            "Clears bootc transient cache (/var/cache/bootc); active deployments remain untouched",
+        ),
+    ];
+
+    let mut out = Vec::new();
+    for &(id_suffix, rel, label, risk, notes) in specs {
+        let dir = var_cache_root.join(rel);
+        if !is_real_dir(&dir) {
+            continue;
+        }
+        let dir_str = dir.to_string_lossy().into_owned();
+        let args = vec![
+            dir_str.clone(),
+            "-mindepth".to_string(),
+            "1".to_string(),
+            "-delete".to_string(),
+        ];
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let elevation = if needs_elev {
+            ElevationPlan::for_command(profile, "find", &arg_refs, label)
+        } else {
+            None
+        };
+        out.push(LinuxCandidate {
+            id_suffix: id_suffix.to_string(),
+            label: label.to_string(),
+            path: dir,
+            allowed_root: None,
+            risk,
+            method: CleanMethod::CliCommand {
+                program: "find".to_string(),
+                args,
+            },
+            requires_elevation: elevation,
+            notes: Some(notes.to_string()),
+        });
+    }
+    out
 }
 
 /// Collects `nh clean`-style Nix profile generation pruning candidates while strictly protecting

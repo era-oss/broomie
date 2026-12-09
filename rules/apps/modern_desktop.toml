@@ -1,0 +1,165 @@
+id = "app.modern_desktop"
+name = "Modern Collaboration, Notes, Design & API Apps"
+description = "HTTP caches, GPU caches, and logs for New Microsoft Teams, Zoom, Obsidian, Notion, Figma, Linear, Postman, Insomnia, Bruno, Signal, and WhatsApp (user databases and chats untouched)"
+category = "App"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+
+[[targets]]
+label = "Microsoft Teams (New) Caches & Logs"
+paths = [
+  "$XDG_CONFIG_HOME/Microsoft/Microsoft Teams/Cache",
+  "$XDG_CONFIG_HOME/Microsoft/Microsoft Teams/GPUCache",
+  "$XDG_CONFIG_HOME/Microsoft/Microsoft Teams/logs",
+  "~/Library/Group Containers/UBF8T346G9.com.microsoft.teams/Library/Application Support/Microsoft/Teams/Cache",
+  "~/Library/Containers/com.microsoft.teams2/Data/Library/Caches",
+  "%LOCALAPPDATA%/Packages/MSTeams_8wekyb3d8bbwe/LocalCache/Microsoft/MSTeams/Cache",
+  "%LOCALAPPDATA%/Packages/MSTeams_8wekyb3d8bbwe/LocalCache/Microsoft/MSTeams/Logs",
+]
+risk = "Safe"
+process_names = ["ms-teams", "Microsoft Teams", "ms-teams.exe", "Teams.exe"]
+notes = "New Teams caches and logs only"
+
+[[targets]]
+label = "Zoom Caches & Logs"
+paths = [
+  "~/.zoom/logs",
+  "~/.var/app/us.zoom.Zoom/.zoom/logs",
+  "~/Library/Logs/zoom.us",
+  "~/Library/Caches/us.zoom.xos",
+  "%APPDATA%/Zoom/logs",
+]
+risk = "Safe"
+process_names = ["zoom", "zoom.us", "Zoom.exe"]
+notes = "Zoom logs and caches only; recordings and virtual backgrounds are untouched"
+
+[[targets]]
+label = "Obsidian Caches"
+paths = [
+  "$XDG_CONFIG_HOME/obsidian/Cache",
+  "$XDG_CONFIG_HOME/obsidian/Code Cache",
+  "$XDG_CONFIG_HOME/obsidian/GPUCache",
+  "$HOME/.var/app/md.obsidian.Obsidian/config/obsidian/Cache",
+  "~/Library/Application Support/obsidian/Cache",
+  "~/Library/Application Support/obsidian/Code Cache",
+  "~/Library/Application Support/obsidian/GPUCache",
+  "%APPDATA%/obsidian/Cache",
+  "%APPDATA%/obsidian/Code Cache",
+  "%APPDATA%/obsidian/GPUCache",
+]
+risk = "Safe"
+process_names = ["obsidian", "Obsidian", "Obsidian.exe"]
+notes = "Obsidian Electron caches only; vaults and plugins are untouched"
+
+[[targets]]
+label = "Notion Caches"
+paths = [
+  "$XDG_CONFIG_HOME/Notion/Cache",
+  "$XDG_CONFIG_HOME/Notion/Code Cache",
+  "$XDG_CONFIG_HOME/Notion/GPUCache",
+  "~/Library/Application Support/Notion/Cache",
+  "~/Library/Application Support/Notion/Code Cache",
+  "~/Library/Application Support/Notion/GPUCache",
+  "%APPDATA%/Notion/Cache",
+  "%APPDATA%/Notion/Code Cache",
+  "%APPDATA%/Notion/GPUCache",
+]
+risk = "Safe"
+process_names = ["Notion", "notion-app", "Notion.exe"]
+notes = "Notion Electron caches only; local offline storage DB is untouched"
+
+[[targets]]
+label = "Figma Caches"
+paths = [
+  "$XDG_CONFIG_HOME/Figma/Cache",
+  "$XDG_CONFIG_HOME/Figma/Code Cache",
+  "$XDG_CONFIG_HOME/Figma/GPUCache",
+  "~/Library/Application Support/Figma/Cache",
+  "~/Library/Application Support/Figma/Code Cache",
+  "~/Library/Application Support/Figma/GPUCache",
+  "%APPDATA%/Figma/Desktop/Cache",
+  "%APPDATA%/Figma/Desktop/Code Cache",
+  "%APPDATA%/Figma/Desktop/GPUCache",
+]
+risk = "Safe"
+process_names = ["Figma", "figma-linux", "Figma.exe"]
+notes = "Figma Electron caches only"
+
+[[targets]]
+label = "Linear Caches"
+paths = [
+  "$XDG_CONFIG_HOME/Linear/Cache",
+  "$XDG_CONFIG_HOME/Linear/Code Cache",
+  "$XDG_CONFIG_HOME/Linear/GPUCache",
+  "~/Library/Application Support/Linear/Cache",
+  "~/Library/Application Support/Linear/Code Cache",
+  "~/Library/Application Support/Linear/GPUCache",
+  "%APPDATA%/Linear/Cache",
+  "%APPDATA%/Linear/Code Cache",
+  "%APPDATA%/Linear/GPUCache",
+]
+risk = "Safe"
+process_names = ["Linear", "Linear.exe"]
+
+[[targets]]
+label = "Postman, Insomnia & Bruno Caches & Logs"
+paths = [
+  "$XDG_CONFIG_HOME/Postman/Cache",
+  "$XDG_CONFIG_HOME/Postman/Code Cache",
+  "$XDG_CONFIG_HOME/Postman/logs",
+  "$HOME/.var/app/com.getpostman.Postman/config/Postman/Cache",
+  "~/Library/Application Support/Postman/Cache",
+  "~/Library/Application Support/Postman/logs",
+  "%APPDATA%/Postman/Cache",
+  "%APPDATA%/Postman/logs",
+  "$XDG_CONFIG_HOME/Insomnia/Cache",
+  "$XDG_CONFIG_HOME/Insomnia/logs",
+  "$HOME/.var/app/rest.insomnia.Insomnia/config/Insomnia/Cache",
+  "~/Library/Application Support/Insomnia/Cache",
+  "%APPDATA%/Insomnia/Cache",
+  "$XDG_CONFIG_HOME/bruno/Cache",
+  "$HOME/.var/app/com.usebruno.Bruno/config/bruno/Cache",
+  "~/Library/Application Support/bruno/Cache",
+  "%APPDATA%/bruno/Cache",
+]
+risk = "Safe"
+process_names = [
+  "Postman",
+  "Postman.exe",
+  "insomnia",
+  "Insomnia",
+  "Insomnia.exe",
+  "bruno",
+  "Bruno",
+  "Bruno.exe",
+]
+notes = "API client HTTP/GPU caches and logs only; collections and environments are preserved"
+
+[[targets]]
+label = "Signal Desktop Caches & Logs"
+paths = [
+  "$XDG_CONFIG_HOME/Signal/Cache",
+  "$XDG_CONFIG_HOME/Signal/Code Cache",
+  "$XDG_CONFIG_HOME/Signal/GPUCache",
+  "$XDG_CONFIG_HOME/Signal/logs",
+  "$HOME/.var/app/org.signal.Signal/config/Signal/Cache",
+  "$HOME/.var/app/org.signal.Signal/config/Signal/logs",
+  "~/Library/Application Support/Signal/Cache",
+  "~/Library/Application Support/Signal/logs",
+  "%APPDATA%/Signal/Cache",
+  "%APPDATA%/Signal/logs",
+]
+risk = "Safe"
+process_names = ["signal-desktop", "Signal", "Signal.exe"]
+notes = "Signal Electron caches and logs only; encrypted sql/ message database and attachments are untouched"
+
+[[targets]]
+label = "WhatsApp Desktop Caches"
+paths = [
+  "~/Library/Group Containers/group.net.whatsapp.WhatsApp.shared/Library/Caches",
+  "~/Library/Containers/net.whatsapp.WhatsApp/Data/Library/Caches",
+  "%LOCALAPPDATA%/Packages/5319275A.WhatsAppDesktop_cv1g1gvanyjgm/LocalCache",
+]
+risk = "Safe"
+process_names = ["WhatsApp", "WhatsApp.exe"]
+notes = "WhatsApp transient caches only; local message databases are untouched"

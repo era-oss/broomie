@@ -359,6 +359,19 @@ impl CleanerModule for JvmMobileDevCleaner {
                 risk: RiskLevel::Safe,
                 notes: None,
             },
+            DevTargetSpec {
+                label: "Swift Package Manager (SPM) Cache",
+                env_overrides: &[],
+                templates: &[
+                    "~/Library/Caches/org.swift.swiftpm",
+                    "~/Library/org.swift.swiftpm",
+                    "$XDG_CACHE_HOME/org.swift.swiftpm",
+                    "~/.cache/org.swift.swiftpm",
+                    "~/.swiftpm/cache",
+                ],
+                risk: RiskLevel::Safe,
+                notes: Some("SwiftPM dependency/manifest cache; Package.resolved is preserved"),
+            },
         ];
 
         let mut items = scan_dev_targets(
@@ -380,6 +393,7 @@ impl CleanerModule for JvmMobileDevCleaner {
                 "Simulator",
                 "com.apple.CoreSimulator.CoreSimulatorService",
                 "ibtool",
+                "swift",
             ],
             &xcode_specs,
             ctx,
@@ -391,8 +405,208 @@ impl CleanerModule for JvmMobileDevCleaner {
         let sim_items = scan_shutdown_coresimulator_leaves(ctx, cancel).await?;
         items.extend(sim_items);
 
+        if matches!(ctx.profile.os, OsKind::MacOs { .. }) {
+            let unavail_runtimes = scan_coresimulator_unavailable_runtimes(ctx, cancel).await?;
+            items.extend(unavail_runtimes);
+        }
+
         Ok(items)
     }
+}
+
+/// Parsed CoreSimulator runtime entry from `xcrun simctl runtime list -j`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimulatorRuntimeInfo {
+    pub identifier: String,
+    pub build: String,
+    pub platform: String,
+    pub version: String,
+    pub state: String,
+    pub deletable: bool,
+    pub size_bytes: u64,
+    pub is_unavailable: bool,
+}
+
+/// Parses `xcrun simctl runtime list -j` JSON output and returns runtimes marked unavailable/unusable.
+pub fn parse_simctl_runtime_list_json(json_str: &str) -> Vec<SimulatorRuntimeInfo> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) else {
+        return Vec::new();
+    };
+    let Some(obj) = val.as_object() else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for (key, entry) in obj {
+        let Some(map) = entry.as_object() else {
+            continue;
+        };
+        let identifier = map
+            .get("identifier")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(key.as_str())
+            .trim()
+            .to_string();
+        if identifier.is_empty()
+            || !identifier
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            continue;
+        }
+        let state = map
+            .get("state")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let build = map
+            .get("build")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let platform = map
+            .get("platformIdentifier")
+            .or_else(|| map.get("platform"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("iOS")
+            .to_string();
+        let version = map
+            .get("version")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let deletable = map
+            .get("deletable")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        let size_bytes = map
+            .get("sizeBytes")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let is_available = map
+            .get("isAvailable")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or_else(|| !state.eq_ignore_ascii_case("Unusable"));
+        let is_unavailable = !is_available
+            || state.eq_ignore_ascii_case("Unusable")
+            || state.eq_ignore_ascii_case("Unavailable");
+
+        if is_unavailable && deletable {
+            out.push(SimulatorRuntimeInfo {
+                identifier,
+                build,
+                platform,
+                version,
+                state,
+                deletable,
+                size_bytes,
+                is_unavailable,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.identifier.cmp(&b.identifier));
+    out
+}
+
+/// Converts parsed unavailable CoreSimulator runtimes into executable [`CleanItem`]s using
+/// `xcrun simctl runtime delete <id>` (already allowlisted by `SafetyGuard`).
+pub fn build_coresimulator_unavailable_runtime_items(
+    runtimes: &[SimulatorRuntimeInfo],
+    sim_root: &Path,
+    active_pids: &[u32],
+) -> Vec<CleanItem> {
+    let guard_process_names = vec![
+        "Xcode".to_string(),
+        "xcodebuild".to_string(),
+        "Simulator".to_string(),
+        "com.apple.CoreSimulator.CoreSimulatorService".to_string(),
+    ];
+    runtimes
+        .iter()
+        .filter(|rt| rt.is_unavailable && rt.deletable)
+        .map(|rt| CleanItem {
+            id: make_item_id("dev.jvm_mobile", &format!("simruntime:{}", rt.identifier)),
+            cleaner_id: "dev.jvm_mobile".to_string(),
+            label: format!(
+                "Unavailable CoreSimulator Runtime ({} {} {})",
+                rt.platform, rt.version, rt.build
+            ),
+            path: sim_root.join(&rt.identifier),
+            allowed_root: None,
+            size_bytes: rt.size_bytes,
+            file_count: 1,
+            category: CleanerCategory::DevGlobal,
+            risk: RiskLevel::Moderate,
+            method: CleanMethod::CliCommand {
+                program: "xcrun".to_string(),
+                args: vec![
+                    "simctl".to_string(),
+                    "runtime".to_string(),
+                    "delete".to_string(),
+                    rt.identifier.clone(),
+                ],
+            },
+            selected_by_default: false,
+            requires_elevation: None,
+            active_pids: active_pids.to_vec(),
+            activity: None,
+            guard_process_names: guard_process_names.clone(),
+            guard_app_label: Some("CoreSimulator".to_string()),
+            notes: Some(format!(
+                "Runs `xcrun simctl runtime delete {}` (state: {})",
+                rt.identifier, rt.state
+            )),
+        })
+        .collect()
+}
+
+async fn scan_coresimulator_unavailable_runtimes(
+    ctx: &ScanContext<'_>,
+    cancel: &CancellationToken,
+) -> Result<Vec<CleanItem>, CleanerError> {
+    if cancel.is_cancelled() {
+        return Err(CleanerError::Cancelled);
+    }
+    if !crate::fs_util::is_program_in_path("xcrun") {
+        return Ok(Vec::new());
+    }
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::process::Command::new("xcrun")
+            .args(["simctl", "runtime", "list", "-j"])
+            .output(),
+    )
+    .await;
+    let Ok(Ok(out)) = output else {
+        return Ok(Vec::new());
+    };
+    if !out.status.success() {
+        return Ok(Vec::new());
+    }
+    let json_str = String::from_utf8_lossy(&out.stdout);
+    let runtimes = parse_simctl_runtime_list_json(&json_str);
+    if runtimes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let procs = list_processes_blocking_safe(ctx.inspector)?;
+    let sim_proc_names: Vec<String> = [
+        "xcodebuild",
+        "Simulator",
+        "com.apple.CoreSimulator.CoreSimulatorService",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+    let active_pids = matching_process_pids(&procs, &sim_proc_names);
+    let sim_root = ctx
+        .paths
+        .expand_template("~/Library/Developer/CoreSimulator/Profiles/Runtimes")
+        .unwrap_or_else(|| PathBuf::from("/Library/Developer/CoreSimulator/Images"));
+    Ok(build_coresimulator_unavailable_runtime_items(
+        &runtimes,
+        &sim_root,
+        &active_pids,
+    ))
 }
 
 async fn scan_shutdown_coresimulator_leaves(

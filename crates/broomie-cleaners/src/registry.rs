@@ -26,7 +26,10 @@ use crate::system::LinuxSystemCleaner;
 use crate::system::MacosSystemCleaner;
 #[cfg(target_os = "windows")]
 use crate::system::WindowsSystemCleaner;
-use crate::system::{CommonSystemCleaner, InstallerCleaner, MailAttachmentsCleaner};
+use crate::system::{
+    CommonSystemCleaner, CreativeStudioCleaner, GamingSandboxesCleaner, InstallerCleaner,
+    K8sHomelabCleaner, MailAttachmentsCleaner,
+};
 use crate::traits::{CleanItem, CleanMethod, CleanerModule, ScanContext, ScanFilter};
 
 /// Registry of built-in and rule-driven [`CleanerModule`] implementations.
@@ -52,6 +55,12 @@ impl CleanerRegistry {
     /// and declarative TOML rules (including overrides from `paths.broomie_user_rules_dir()`).
     pub fn with_builtins(paths: &StandardPaths) -> Result<Self, CleanerError> {
         let mut registry = Self::new();
+
+        // Gaming/sandboxes, Creative Studio, and K8s/Homelab cleaners run before generic
+        // CommonSystemCleaner so save-protected Steam compatdata & specialized caches win dedup.
+        registry.register(Arc::new(GamingSandboxesCleaner));
+        registry.register(Arc::new(CreativeStudioCleaner));
+        registry.register(Arc::new(K8sHomelabCleaner));
 
         // System cleaners (compile-time OS gating + runtime PlatformProfile filtering).
         registry.register(Arc::new(CommonSystemCleaner));

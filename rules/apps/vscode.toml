@@ -14,6 +14,16 @@ paths = [
   "$XDG_CONFIG_HOME/Code/CachedExtensionVSIXs",
   "$XDG_CONFIG_HOME/Code/Code Cache",
   "$XDG_CONFIG_HOME/Code/GPUCache",
+  "$HOME/.var/app/com.visualstudio.code/config/Code/Cache",
+  "$HOME/.var/app/com.visualstudio.code/config/Code/CachedData",
+  "$HOME/.var/app/com.visualstudio.code/config/Code/CachedExtensionVSIXs",
+  "$HOME/.var/app/com.visualstudio.code/config/Code/Code Cache",
+  "$HOME/.var/app/com.visualstudio.code/config/Code/GPUCache",
+  "~/snap/code/current/.config/Code/Cache",
+  "~/snap/code/current/.config/Code/CachedData",
+  "~/snap/code/current/.config/Code/CachedExtensionVSIXs",
+  "~/snap/code/current/.config/Code/Code Cache",
+  "~/snap/code/current/.config/Code/GPUCache",
   "~/Library/Application Support/Code/Cache",
   "~/Library/Application Support/Code/CachedData",
   "~/Library/Application Support/Code/CachedExtensionVSIXs",
@@ -29,6 +39,8 @@ risk = "Safe"
 label = "VS Code Logs"
 paths = [
   "$XDG_CONFIG_HOME/Code/logs",
+  "$HOME/.var/app/com.visualstudio.code/config/Code/logs",
+  "~/snap/code/current/.config/Code/logs",
   "~/Library/Application Support/Code/logs",
   "%APPDATA%/Code/logs",
 ]

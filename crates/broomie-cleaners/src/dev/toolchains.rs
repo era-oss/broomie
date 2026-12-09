@@ -747,6 +747,218 @@ impl CleanerModule for ToolchainsCleaner {
     }
 }
 
+/// Kind of project/developer pin recorded in `/nix/var/nix/gcroots/auto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NixGcRootPinKind {
+    Direnv,
+    Devenv,
+    Devbox,
+    Lorri,
+    ResultSymlink,
+    Other,
+}
+
+/// Attribution entry explaining how a Nix auto GC root keeps a `/nix/store` path alive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NixGcRootPin {
+    pub gcroot_link: PathBuf,
+    pub target_path: PathBuf,
+    pub project_dir: Option<PathBuf>,
+    pub pin_kind: NixGcRootPinKind,
+    pub store_path: Option<PathBuf>,
+    pub store_bytes: u64,
+    pub target_exists: bool,
+    pub explanation: String,
+}
+
+/// Aggregated report from [`scan_nix_gcroot_pins`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NixGcRootPinReport {
+    pub gcroots_dir: PathBuf,
+    pub pins: Vec<NixGcRootPin>,
+    pub total_pinned_store_bytes: u64,
+    pub dangling_pins: usize,
+}
+
+/// Inspects `/nix/var/nix/gcroots/auto` to attribute which `.direnv`, `.devenv`, `.devbox`,
+/// `lorri`, or `result` project directories pin `/nix/store` paths.
+pub fn scan_nix_gcroot_pins(cancel: &CancellationToken) -> NixGcRootPinReport {
+    scan_nix_gcroot_pins_with_roots(
+        Path::new("/nix/var/nix/gcroots/auto"),
+        Some(Path::new("/nix/store")),
+        cancel,
+    )
+}
+
+/// Testable variant of [`scan_nix_gcroot_pins`] accepting explicit `gcroots_dir` and
+/// optional `nix_store_root`.
+pub fn scan_nix_gcroot_pins_with_roots(
+    gcroots_dir: &Path,
+    nix_store_root: Option<&Path>,
+    cancel: &CancellationToken,
+) -> NixGcRootPinReport {
+    let mut report = NixGcRootPinReport {
+        gcroots_dir: gcroots_dir.to_path_buf(),
+        ..Default::default()
+    };
+    if cancel.is_cancelled() || !is_real_dir(gcroots_dir) {
+        return report;
+    }
+
+    let Ok(rd) = std::fs::read_dir(gcroots_dir) else {
+        return report;
+    };
+    let mut links: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    links.sort();
+
+    let mut seen_store_paths = HashSet::new();
+
+    for gcroot_link in links {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&gcroot_link) else {
+            continue;
+        };
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(raw_target) = std::fs::read_link(&gcroot_link) else {
+            continue;
+        };
+        let target_path = if raw_target.is_absolute() {
+            normalize_lexical_path(&raw_target)
+        } else {
+            normalize_lexical_path(&gcroots_dir.join(raw_target))
+        };
+
+        let target_exists = std::fs::symlink_metadata(&target_path).is_ok();
+        let (pin_kind, project_dir) = classify_nix_pin_target(&target_path);
+
+        let chain = collect_symlink_chain_targets(&target_path);
+        let store_path = chain.into_iter().find(|p| {
+            nix_store_root.map_or_else(
+                || p.starts_with("/nix/store"),
+                |root| {
+                    let norm_root = normalize_lexical_path(root);
+                    p.starts_with(&norm_root) && *p != norm_root
+                },
+            )
+        });
+
+        let store_bytes = if let Some(sp) = &store_path
+            && (is_real_dir(sp) || std::fs::symlink_metadata(sp).is_ok_and(|m| m.is_file()))
+        {
+            measure_path_hardlink_stats(sp, cancel)
+                .map(|s| s.dedup_bytes)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        if !target_exists {
+            report.dangling_pins = report.dangling_pins.saturating_add(1);
+        }
+        if let Some(sp) = &store_path
+            && seen_store_paths.insert(sp.clone())
+        {
+            report.total_pinned_store_bytes =
+                report.total_pinned_store_bytes.saturating_add(store_bytes);
+        }
+
+        let kind_label = match pin_kind {
+            NixGcRootPinKind::Direnv => ".direnv",
+            NixGcRootPinKind::Devenv => ".devenv",
+            NixGcRootPinKind::Devbox => ".devbox",
+            NixGcRootPinKind::Lorri => "lorri",
+            NixGcRootPinKind::ResultSymlink => "result symlink",
+            NixGcRootPinKind::Other => "GC root",
+        };
+        let proj_str = project_dir
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| target_path.display().to_string());
+        let store_str = store_path
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(unresolved store path)".to_string());
+        let explanation = if target_exists {
+            format!("{kind_label} in '{proj_str}' pins {store_str}")
+        } else {
+            format!(
+                "dangling {kind_label} pin '{proj_str}' (target removed; reclaimable via nix-collect-garbage)"
+            )
+        };
+
+        report.pins.push(NixGcRootPin {
+            gcroot_link,
+            target_path,
+            project_dir,
+            pin_kind,
+            store_path,
+            store_bytes,
+            target_exists,
+            explanation,
+        });
+    }
+
+    report.pins.sort_by(|a, b| {
+        b.store_bytes
+            .cmp(&a.store_bytes)
+            .then_with(|| a.target_path.cmp(&b.target_path))
+    });
+    report
+}
+
+fn classify_nix_pin_target(target_path: &Path) -> (NixGcRootPinKind, Option<PathBuf>) {
+    let mut prefix = PathBuf::new();
+    for comp in target_path.components() {
+        let seg = comp.as_os_str().to_string_lossy();
+        match seg.as_ref() {
+            ".direnv" => {
+                return (
+                    NixGcRootPinKind::Direnv,
+                    (!prefix.as_os_str().is_empty()).then_some(prefix),
+                );
+            }
+            ".devenv" => {
+                return (
+                    NixGcRootPinKind::Devenv,
+                    (!prefix.as_os_str().is_empty()).then_some(prefix),
+                );
+            }
+            ".devbox" => {
+                return (
+                    NixGcRootPinKind::Devbox,
+                    (!prefix.as_os_str().is_empty()).then_some(prefix),
+                );
+            }
+            "lorri" => {
+                return (
+                    NixGcRootPinKind::Lorri,
+                    (!prefix.as_os_str().is_empty()).then_some(prefix),
+                );
+            }
+            _ => prefix.push(comp),
+        }
+    }
+
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if file_name == "result" || file_name.starts_with("result-") {
+        return (
+            NixGcRootPinKind::ResultSymlink,
+            target_path.parent().map(Path::to_path_buf),
+        );
+    }
+    (
+        NixGcRootPinKind::Other,
+        target_path.parent().map(Path::to_path_buf),
+    )
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {

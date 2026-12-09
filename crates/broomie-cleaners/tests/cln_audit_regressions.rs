@@ -686,10 +686,14 @@ paths = ["{bad_path}"]
 
     let vacuum_xml = r#"<cleaner id="vac"><option id="db"><label>DB</label><action command="vacuum" path="~/.cache/app.sqlite"/></option></cleaner>"#;
     let vac_report = import_cleanerml_xml("vac.xml", vacuum_xml);
-    assert!(
-        vac_report.imported_rules.is_empty() && !vac_report.rejected_entries.is_empty(),
-        "unsupported CleanerML command=\"vacuum\" must be rejected rather than converted to delete"
+    assert_eq!(vac_report.imported_rules.len(), 1);
+    assert!(vac_report.rejected_entries.is_empty());
+    assert_eq!(
+        vac_report.imported_rules[0].targets[0].clean_method,
+        Some(broomie_cleaners::RuleCleanMethod::SqliteVacuum),
+        "CleanerML command=\"vacuum\" must map to RuleCleanMethod::SqliteVacuum, never FileDelete"
     );
+    assert!(vac_report.imported_rules[0].targets[0].files_only);
 }
 
 #[test]

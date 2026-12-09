@@ -394,6 +394,7 @@ fn transpile_single_section(
             excludes: target_excludes.clone(),
             process_names: Vec::new(),
             files_only: true,
+            ..RuleTarget::default()
         });
     }
     if !recursive_paths.is_empty() {
@@ -405,6 +406,7 @@ fn transpile_single_section(
             excludes: target_excludes,
             process_names: Vec::new(),
             files_only: false,
+            ..RuleTarget::default()
         });
     }
 

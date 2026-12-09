@@ -30,6 +30,10 @@ paths = [
   "~/.local/share/Steam/config/htmlcache",
   "~/.steam/steam/appcache/httpcache",
   "~/.steam/steam/config/htmlcache",
+  "~/.var/app/com.valvesoftware.Steam/.local/share/Steam/appcache/httpcache",
+  "~/.var/app/com.valvesoftware.Steam/.local/share/Steam/config/htmlcache",
+  "~/snap/steam/common/.local/share/Steam/appcache/httpcache",
+  "~/snap/steam/common/.local/share/Steam/config/htmlcache",
   "~/Library/Application Support/Steam/appcache/httpcache",
   "~/Library/Application Support/Steam/config/htmlcache",
   "~/Library/Caches/com.valvesoftware.steam",
@@ -43,6 +47,8 @@ label = "Steam Depot Cache"
 paths = [
   "~/.local/share/Steam/depotcache",
   "~/.steam/steam/depotcache",
+  "~/.var/app/com.valvesoftware.Steam/.local/share/Steam/depotcache",
+  "~/snap/steam/common/.local/share/Steam/depotcache",
   "~/Library/Application Support/Steam/depotcache",
 ]
 risk = "Moderate"
@@ -53,6 +59,7 @@ label = "Zed Editor Caches & Logs"
 paths = [
   "$XDG_CACHE_HOME/zed",
   "~/.local/share/zed/logs",
+  "~/.var/app/dev.zed.Zed/cache/zed",
   "~/Library/Caches/dev.zed.Zed",
   "~/Library/Logs/Zed",
   "%LOCALAPPDATA%/Zed/logs",
@@ -76,6 +83,8 @@ label = "Telegram Media Caches"
 paths = [
   "~/.local/share/TelegramDesktop/tdata/user_data/cache",
   "~/.local/share/TelegramDesktop/tdata/user_data/media_cache",
+  "~/.var/app/org.telegram.desktop/data/TelegramDesktop/tdata/user_data/cache",
+  "~/snap/telegram-desktop/current/.local/share/TelegramDesktop/tdata/user_data/cache",
   "~/Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram/appstore/cache",
   "~/Library/Caches/ru.keepcoder.Telegram",
   "%APPDATA%/Telegram Desktop/tdata/user_data/cache",
@@ -88,6 +97,8 @@ label = "Thunderbird Caches"
 paths = [
   "$XDG_CACHE_HOME/thunderbird/*/cache2",
   "~/.thunderbird/*/startupCache",
+  "~/.var/app/org.mozilla.Thunderbird/.cache/thunderbird/*/cache2",
+  "~/snap/thunderbird/common/.cache/thunderbird/*/cache2",
   "~/Library/Caches/Thunderbird/Profiles/*/cache2",
   "~/Library/Caches/Thunderbird/Profiles/*/startupCache",
   "%LOCALAPPDATA%/Thunderbird/Profiles/*/cache2",

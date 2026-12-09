@@ -80,7 +80,11 @@ pub use git_hygiene::{
     scan_git_hygiene_with_processes,
 };
 pub use go::GoDevCleaner;
-pub use jvm_mobile::JvmMobileDevCleaner;
+pub use jvm_mobile::{
+    JvmMobileDevCleaner, SimulatorDeviceInfo, SimulatorRuntimeInfo,
+    build_coresimulator_unavailable_runtime_items, parse_simctl_runtime_list_json,
+    parse_simulator_device_plist,
+};
 pub use mise::MiseDevCleaner;
 pub use nodejs::NodeDevCleaner;
 pub use other_langs::OtherLangsDevCleaner;
@@ -101,9 +105,10 @@ pub use sdk_retention::{
     sdk_retention_to_clean_items,
 };
 pub use toolchains::{
-    NixGenerationEntry, NixProfileRoots, ToolchainInventory, ToolchainStoreEntry,
-    ToolchainStoreKind, ToolchainsCleaner, collect_nix_retention_candidates,
-    parse_nix_generation_link_name, scan_nix_generations, scan_nix_generations_with_roots,
+    NixGcRootPin, NixGcRootPinKind, NixGcRootPinReport, NixGenerationEntry, NixProfileRoots,
+    ToolchainInventory, ToolchainStoreEntry, ToolchainStoreKind, ToolchainsCleaner,
+    collect_nix_retention_candidates, parse_nix_generation_link_name, scan_nix_gcroot_pins,
+    scan_nix_gcroot_pins_with_roots, scan_nix_generations, scan_nix_generations_with_roots,
     scan_toolchains_inventory, scan_toolchains_inventory_with_extra_nix,
 };
 pub use vm_compact::{

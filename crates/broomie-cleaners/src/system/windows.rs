@@ -879,6 +879,14 @@ pub fn collect_windows_candidates_with_roots(
         });
     }
 
+    // Scoop old versions (`~/scoop/apps/<app>/<old_ver>` preserving `current` and newest)
+    candidates.extend(collect_scoop_old_version_candidates(paths));
+
+    // Windows Installer `$PatchCache$` (`%WINDIR%\Installer\$PatchCache$`)
+    if let Some(patch_cand) = collect_windows_patchcache_candidate(profile, windir) {
+        candidates.push(patch_cand);
+    }
+
     // Chocolatey cache / logs (%TEMP%/chocolatey and C:\ProgramData\chocolatey\{logs,cache})
     if profile.has_pkg_manager(PackageManager::Choco) {
         if let Some(choco_temp) = paths.expand_template("%TEMP%/chocolatey")
@@ -932,6 +940,124 @@ pub fn collect_windows_candidates_with_roots(
     }
 
     candidates
+}
+
+/// Collects superseded Scoop app version directories under `~/scoop/apps/<app>/<ver>` while
+/// strictly preserving the `current` link target and the newest version directory.
+pub fn collect_scoop_old_version_candidates(paths: &StandardPaths) -> Vec<WindowsCandidate> {
+    let Some(scoop_apps) = paths.expand_template("~/scoop/apps") else {
+        return Vec::new();
+    };
+    if !is_real_dir(&scoop_apps) {
+        return Vec::new();
+    }
+    let Ok(app_rd) = std::fs::read_dir(&scoop_apps) else {
+        return Vec::new();
+    };
+    let mut app_dirs: Vec<PathBuf> = app_rd.flatten().map(|e| e.path()).collect();
+    app_dirs.sort();
+
+    let mut out = Vec::new();
+    for app_dir in app_dirs {
+        if !is_real_dir(&app_dir) {
+            continue;
+        }
+        let Some(app_name) = app_dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let current_target_name = std::fs::read_link(app_dir.join("current"))
+            .ok()
+            .and_then(|t| t.file_name().and_then(|n| n.to_str()).map(str::to_string));
+
+        let Ok(ver_rd) = std::fs::read_dir(&app_dir) else {
+            continue;
+        };
+        let mut versions: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+        for entry in ver_rd.flatten() {
+            let p = entry.path();
+            if !is_real_dir(&p) {
+                continue;
+            }
+            let Some(vname) = p.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+                continue;
+            };
+            if vname == "current" {
+                continue;
+            }
+            let mtime = std::fs::symlink_metadata(&p)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            versions.push((mtime, vname, p));
+        }
+        if versions.len() <= 1 {
+            continue;
+        }
+        // Sort newest-first so index 0 is always retained even if `current` link is absent.
+        versions.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+        for (idx, (_mtime, vname, vpath)) in versions.into_iter().enumerate() {
+            if idx == 0 || current_target_name.as_deref() == Some(vname.as_str()) {
+                continue;
+            }
+            out.push(WindowsCandidate {
+                id_suffix: format!("scoop_old:{app_name}:{vname}"),
+                label: format!("Scoop Old Version ({app_name} {vname})"),
+                allowed_root: Some(app_dir.clone()),
+                path: vpath,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: true,
+                requires_elevation: None,
+                guard_process_names: vec![format!("{app_name}.exe")],
+                notes: Some(format!(
+                    "Superseded Scoop app version '{vname}'; active 'current' and newest version are preserved"
+                )),
+            });
+        }
+    }
+    out
+}
+
+/// Collects `%WINDIR%/Installer/$PatchCache$` when present on Windows (Caution risk, never auto-selected).
+pub fn collect_windows_patchcache_candidate(
+    profile: &PlatformProfile,
+    windows_dir: &Path,
+) -> Option<WindowsCandidate> {
+    if !matches!(profile.os, OsKind::Windows { .. }) {
+        return None;
+    }
+    let installer_dir = windows_dir.join("Installer");
+    let patch_cache = installer_dir.join("$PatchCache$");
+    if !is_real_dir(&patch_cache) {
+        return None;
+    }
+    let needs_elev = profile.privilege != PrivilegeLevel::Administrator;
+    let elevation = if needs_elev {
+        let path_str = patch_cache.to_string_lossy().into_owned();
+        ElevationPlan::for_command(
+            profile,
+            "cmd",
+            &["/c", "rmdir", "/s", "/q", &path_str],
+            "Clear Windows Installer $PatchCache$ baseline cache",
+        )
+    } else {
+        None
+    };
+    Some(WindowsCandidate {
+        id_suffix: "windows_patchcache".to_string(),
+        label: "Windows Installer Baseline Cache ($PatchCache$)".to_string(),
+        allowed_root: Some(installer_dir),
+        path: patch_cache,
+        risk: RiskLevel::Caution,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: elevation,
+        guard_process_names: vec!["msiexec.exe".to_string()],
+        notes: Some(
+            "CAUTION: Windows Installer $PatchCache$ stores MSI patch rollback baselines; removing it may require original installation media when repairing/uninstalling older MSI apps."
+                .to_string(),
+        ),
+    })
 }
 
 #[async_trait]

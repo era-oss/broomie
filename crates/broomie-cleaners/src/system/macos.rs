@@ -400,6 +400,14 @@ fn collect_macos_candidates_inner(
         }
     }
 
+    // MacPorts distfiles & logs (when running against real macOS root)
+    if paths.is_real_home() {
+        candidates.extend(collect_macports_candidates_in(
+            profile,
+            Path::new("/opt/local/var/macports"),
+        ));
+    }
+
     // Time Machine local snapshots (only if tmutil exists or root volume is present on macOS)
     if std::fs::symlink_metadata("/usr/bin/tmutil").is_ok_and(|m| !m.file_type().is_symlink()) {
         let elevation = if needs_elev {
@@ -433,6 +441,65 @@ fn collect_macos_candidates_inner(
     }
 
     Ok(candidates)
+}
+
+/// Collects MacPorts `distfiles` and `logs` cache candidates under `macports_var_dir`
+/// (typically `/opt/local/var/macports`).
+pub fn collect_macports_candidates_in(
+    profile: &PlatformProfile,
+    macports_var_dir: &Path,
+) -> Vec<MacosCandidate> {
+    if !matches!(profile.os, OsKind::MacOs { .. }) {
+        return Vec::new();
+    }
+    let needs_elev = profile.privilege != PrivilegeLevel::Root;
+    let mut out = Vec::new();
+    for (sub, id_suffix, label, notes) in [
+        (
+            "distfiles",
+            "macports_distfiles",
+            "MacPorts Distfiles Cache",
+            "MacPorts downloaded source tarballs (/opt/local/var/macports/distfiles)",
+        ),
+        (
+            "logs",
+            "macports_logs",
+            "MacPorts Build Logs",
+            "MacPorts port build logs (/opt/local/var/macports/logs)",
+        ),
+    ] {
+        let dir = macports_var_dir.join(sub);
+        if !is_real_dir(&dir) {
+            continue;
+        }
+        let dir_str = dir.to_string_lossy().into_owned();
+        let args = vec![
+            dir_str,
+            "-mindepth".to_string(),
+            "1".to_string(),
+            "-delete".to_string(),
+        ];
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let elevation = if needs_elev {
+            ElevationPlan::for_command(profile, "find", &arg_refs, label)
+        } else {
+            None
+        };
+        out.push(MacosCandidate {
+            id_suffix: id_suffix.to_string(),
+            label: label.to_string(),
+            path: dir,
+            allowed_root: None,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::CliCommand {
+                program: "find".to_string(),
+                args,
+            },
+            requires_elevation: elevation,
+            notes: Some(notes.to_string()),
+        });
+    }
+    out
 }
 
 #[async_trait]

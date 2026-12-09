@@ -19,6 +19,10 @@ paths = [
   "$XDG_CACHE_HOME/microsoft-edge/*/Code Cache",
   "$XDG_CONFIG_HOME/microsoft-edge/*/GPUCache",
   "$XDG_CONFIG_HOME/microsoft-edge/*/ShaderCache",
+  "$HOME/.var/app/com.microsoft.Edge/cache/microsoft-edge/*/Cache",
+  "$HOME/.var/app/com.microsoft.Edge/cache/microsoft-edge/*/Code Cache",
+  "$HOME/.var/app/com.microsoft.Edge/config/microsoft-edge/*/GPUCache",
+  "$HOME/.var/app/com.microsoft.Edge/config/microsoft-edge/*/ShaderCache",
   "~/Library/Caches/Microsoft Edge/*/Cache",
   "~/Library/Caches/Microsoft Edge/*/Code Cache",
   "~/Library/Application Support/Microsoft Edge/*/GPUCache",
@@ -32,6 +36,7 @@ risk = "Safe"
 label = "Microsoft Edge Crashpad Reports"
 paths = [
   "$XDG_CONFIG_HOME/microsoft-edge/Crashpad/completed",
+  "$HOME/.var/app/com.microsoft.Edge/config/microsoft-edge/Crashpad/completed",
   "~/Library/Application Support/Microsoft Edge/Crashpad/completed",
   "%LOCALAPPDATA%/Microsoft/Edge/User Data/Crashpad/completed",
 ]

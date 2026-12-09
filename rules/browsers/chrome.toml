@@ -13,6 +13,11 @@ paths = [
   "$XDG_CACHE_HOME/google-chrome/*/Code Cache",
   "$XDG_CONFIG_HOME/google-chrome/*/GPUCache",
   "$XDG_CONFIG_HOME/google-chrome/*/ShaderCache",
+  "$HOME/.var/app/com.google.Chrome/cache/google-chrome/*/Cache",
+  "$HOME/.var/app/com.google.Chrome/cache/google-chrome/*/Code Cache",
+  "$HOME/.var/app/com.google.Chrome/config/google-chrome/*/GPUCache",
+  "$HOME/.var/app/com.google.Chrome/config/google-chrome/*/ShaderCache",
+  "~/snap/chromium/common/.cache/chromium/*/Cache",
   "~/Library/Caches/Google/Chrome/*/Cache",
   "~/Library/Caches/Google/Chrome/*/Code Cache",
   "~/Library/Application Support/Google/Chrome/*/GPUCache",
@@ -24,5 +29,8 @@ risk = "Safe"
 
 [[targets]]
 label = "Chrome Crashpad Reports"
-paths = ["$XDG_CONFIG_HOME/google-chrome/Crashpad/completed"]
+paths = [
+  "$XDG_CONFIG_HOME/google-chrome/Crashpad/completed",
+  "$HOME/.var/app/com.google.Chrome/config/google-chrome/Crashpad/completed",
+]
 risk = "Safe"

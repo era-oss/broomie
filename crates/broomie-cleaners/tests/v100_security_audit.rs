@@ -112,6 +112,7 @@ async fn v100_winapp2_linter_rejects_user_folders_unc_curdir_and_regkeys() -> Te
                 excludes: vec![],
                 process_names: vec![],
                 files_only: false,
+                ..RuleTarget::default()
             }],
             detect_files: vec![],
             detect_os: None,
