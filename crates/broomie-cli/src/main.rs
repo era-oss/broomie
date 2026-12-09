@@ -152,7 +152,69 @@ fn exit_with_report(report: miette::Report, json: bool, lang: broomie_i18n::Lang
     std::process::exit(code.as_i32());
 }
 
+pub(crate) fn parse_staged_update_args<I>(args: I) -> Result<Option<std::path::PathBuf>, String>
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
+    let mut apply = false;
+    let mut manifest: Option<std::path::PathBuf> = None;
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--apply-staged-update" {
+            apply = true;
+        } else if arg == "--manifest" {
+            let val = iter
+                .next()
+                .ok_or_else(|| "--apply-staged-update requires --manifest <PATH>".to_string())?;
+            if val.is_empty() {
+                return Err("--manifest path must not be empty".to_string());
+            }
+            manifest = Some(std::path::PathBuf::from(val));
+        } else if let Some(s) = arg.to_str()
+            && let Some(raw) = s.strip_prefix("--manifest=")
+        {
+            if raw.is_empty() {
+                return Err("--manifest path must not be empty".to_string());
+            }
+            manifest = Some(std::path::PathBuf::from(raw));
+        }
+    }
+    if apply {
+        let path = manifest
+            .ok_or_else(|| "--apply-staged-update requires --manifest <PATH>".to_string())?;
+        Ok(Some(path))
+    } else {
+        Ok(None)
+    }
+}
+
 fn main() {
+    match parse_staged_update_args(std::env::args_os()) {
+        Ok(Some(manifest_path)) => {
+            match broomie_core::update_handoff::run_staged_update_trampoline(&manifest_path) {
+                Ok(outcome) => {
+                    if outcome.state == broomie_core::update_handoff::HandoffState::RolledBack {
+                        drop(writeln!(std::io::stderr(), "{}", outcome.detail));
+                        std::process::exit(1);
+                    }
+                    return;
+                }
+                Err(err) => {
+                    drop(writeln!(std::io::stderr(), "staged update failed: {err}"));
+                    std::process::exit(1);
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(msg) => {
+            drop(writeln!(std::io::stderr(), "Error: {msg}"));
+            std::process::exit(CliExitCode::Usage.as_i32());
+        }
+    }
+
     init_startup_exe();
     let (pre_json, pre_no_color, pre_lang) = raw_args_flags();
     let fallback_lang = resolve_cli_language(pre_lang, None);
@@ -322,8 +384,10 @@ async fn async_main(
     }
     if !is_mcp && let Some(ref cleanup_paths) = paths {
         let p = cleanup_paths.clone();
+        let state_dir = cleanup_paths.state_dir.clone();
         let exe = std::env::current_exe().ok();
         drop(tokio::task::spawn_blocking(move || {
+            drop(broomie_core::confirm_post_update_boot(&state_dir));
             let _ = broomie_core::cleanup_stale_update_artifacts(&p, exe.as_deref());
         }));
     }

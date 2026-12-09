@@ -25,8 +25,9 @@ use crate::commands::daemon::submit_detached_job;
 use crate::commands::{
     ConfirmPolicy, CtrlCGuard, ElevationAttempt, ElevationRetryConfig, ElevationRetryOutcome,
     PasswordPolicy, clean_outcome_label, cleaner_category_label, deletion_mode_label,
-    execute_with_elevation_retries, load_paths_from_source, resolve_cwd_path, risk_level_label,
-    run_command, run_command_core,
+    execute_with_elevation_retries, load_paths_from_source, resolve_cwd_path,
+    resolve_pre_mutation_mode, risk_level_label, run_command, run_command_core,
+    run_with_pre_mutation_mode,
 };
 use crate::output::{
     CliExitError, cli_tr, cli_tr_fmt, cli_tr_plural_fmt, format_bytes, format_number, pad_display,
@@ -307,6 +308,7 @@ pub async fn run_clean(
     password_policy: &PasswordPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
+    let pre_mutation_override = resolve_pre_mutation_mode(args.snapshot, args.no_snapshot)?;
     let mut mode = if args.dry_run {
         DeletionMode::DryRun
     } else if args.shred {
@@ -650,27 +652,37 @@ pub async fn run_clean(
     {
         let allow_permanent_for_elevated =
             !args.yes && mode == DeletionMode::Trash && elevated_count > 0;
-        let clean_events = execute_elevated_clean(
+        let clean_events = run_with_pre_mutation_mode(
             backend,
-            password_policy,
-            selected_items,
-            mode,
-            elevated_count,
-            args.elevate,
-            args.password_stdin,
-            allow_permanent_for_elevated,
-            &profile_info,
+            pre_mutation_override,
+            false,
+            execute_elevated_clean(
+                backend,
+                password_policy,
+                selected_items,
+                mode,
+                elevated_count,
+                args.elevate,
+                args.password_stdin,
+                allow_permanent_for_elevated,
+                &profile_info,
+            ),
         )
         .await?;
         extract_clean_summary(clean_events)?
     } else {
-        let clean_events = run_command(
+        let clean_events = run_with_pre_mutation_mode(
             backend,
-            CoreCommand::CleanItems {
-                items: selected_items,
-                mode,
-                allow_active: false,
-            },
+            pre_mutation_override,
+            false,
+            run_command(
+                backend,
+                CoreCommand::CleanItems {
+                    items: selected_items,
+                    mode,
+                    allow_active: false,
+                },
+            ),
         )
         .await?;
         extract_clean_summary(clean_events)?

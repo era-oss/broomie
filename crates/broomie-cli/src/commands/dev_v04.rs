@@ -9,18 +9,19 @@ use broomie_core::cleaners::dev::git_hygiene::{
     execute_create_agent_worktree, prune_stale_agent_worktrees_plan,
 };
 use broomie_core::cleaners::{
-    AgentStorageKind, AgentStorageReport, AiModelInventory, CleanItem, GitHygieneReport,
-    agent_storage_to_clean_items,
+    AgentStorageKind, AgentStorageReport, AiModelInventory, AiModelReflinkDedupeReport,
+    AiModelReflinkStatus, CleanItem, GitHygieneReport, VramFitStatus, agent_storage_to_clean_items,
 };
 use broomie_core::platform::{ProcessInspector, SysProcessBackend};
 use broomie_core::{
-    CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode, DevInfraInventory,
+    AiModelsVramReport, CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
+    DevInfraInventory,
 };
 use miette::{IntoDiagnostic, miette};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
-use crate::cli::{DevSubcommand, GitOptimizePresetArg};
+use crate::cli::{DevModelsArgs, DevSubcommand, GitOptimizePresetArg};
 use crate::commands::scan_clean::{
     ensure_clean_did_not_fail_all, evaluate_dry_run_with_safety, extract_clean_summary,
     write_clean_human,
@@ -40,7 +41,9 @@ pub async fn run_dev_subcommand(
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     match sub {
-        DevSubcommand::Models => run_dev_models(json, backend, out).await,
+        DevSubcommand::Models(models_args) => {
+            run_dev_models(models_args, json, backend, confirm, out).await
+        }
         DevSubcommand::AgentStorage {
             clean,
             dry_run,
@@ -80,10 +83,74 @@ pub async fn run_dev_subcommand(
 }
 
 async fn run_dev_models(
+    args: DevModelsArgs,
     json: bool,
     backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
+    if args.vram_fit {
+        let events = run_command(backend, CoreCommand::AssessAiModelsVramFit).await?;
+        let report: AiModelsVramReport = events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::AiModelsVramAssessed(rep) => Some(*rep),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                miette!(
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.common.missing_backend_event",
+                        &[("event", "AiModelsVramAssessed")],
+                    )
+                )
+            })?;
+        if json {
+            return write_json(out, &report);
+        }
+        return write_ai_models_vram_human(out, &report);
+    }
+
+    if args.dedupe {
+        let _action = args.action;
+        if !args.dry_run && !args.yes {
+            let prompt = cli_tr("cli.dev.models_dedupe_prompt");
+            if !confirm.confirm_action(prompt, "dedupe ai model weights")? {
+                return Err(
+                    CliExitError::cancelled(cli_tr("cli.dev.models_dedupe_aborted")).into(),
+                );
+            }
+        }
+        let events = run_command(
+            backend,
+            CoreCommand::DedupeAiModelWeights {
+                clusters: None,
+                dry_run: args.dry_run,
+            },
+        )
+        .await?;
+        let report: AiModelReflinkDedupeReport = events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::AiModelWeightsDeduped(rep) => Some(*rep),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                miette!(
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.common.missing_backend_event",
+                        &[("event", "AiModelWeightsDeduped")],
+                    )
+                )
+            })?;
+        if json {
+            return write_json(out, &report);
+        }
+        return write_ai_models_dedupe_human(out, &report);
+    }
+
     let events = run_command(backend, CoreCommand::ScanAiModels).await?;
     let inventory = events
         .into_iter()
@@ -105,6 +172,164 @@ async fn run_dev_models(
         return write_json(out, &inventory);
     }
     write_ai_models_human(out, &inventory)
+}
+
+fn vram_fit_label(status: VramFitStatus) -> &'static str {
+    match status {
+        VramFitStatus::FitsInVram => cli_tr("cli.dev.vram_fit_ok"),
+        VramFitStatus::PartialCpuOffload => cli_tr("cli.dev.vram_fit_partial"),
+        VramFitStatus::Oversized => cli_tr("cli.dev.vram_fit_oversized"),
+        VramFitStatus::Unknown => cli_tr("cli.dev.vram_fit_unknown"),
+    }
+}
+
+fn write_ai_models_vram_human(
+    out: &mut dyn Write,
+    report: &AiModelsVramReport,
+) -> miette::Result<()> {
+    let vram_str = report
+        .budget
+        .effective_vram_bytes()
+        .map(format_bytes)
+        .unwrap_or_else(|| cli_tr("cli.common.unavailable").to_string());
+    let ram_str = report
+        .budget
+        .system_ram_bytes
+        .map(format_bytes)
+        .unwrap_or_else(|| cli_tr("cli.common.unavailable").to_string());
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.dev.vram_header",
+            &[
+                ("vram", &vram_str),
+                ("ram", &ram_str),
+                (
+                    "unified",
+                    if report.budget.is_unified_memory {
+                        cli_tr("cli.common.yes")
+                    } else {
+                        cli_tr("cli.common.no")
+                    },
+                ),
+                ("count", &format_number(report.assessments.len())),
+            ],
+        )
+    )
+    .into_diagnostic()?;
+
+    if report.assessments.is_empty() {
+        writeln!(out, "{}", cli_tr("cli.dev.vram_empty")).into_diagnostic()?;
+    } else {
+        writeln!(
+            out,
+            "{} {} {:>10} {:>10}  {}",
+            pad_display(cli_tr("cli.dev.col_fit"), 18),
+            pad_display(cli_tr("cli.dev.col_model"), 28),
+            cli_tr("cli.dev.col_weights"),
+            cli_tr("cli.dev.col_est_mem"),
+            cli_tr("cli.dev.col_path"),
+        )
+        .into_diagnostic()?;
+        for a in &report.assessments {
+            let model_label = a
+                .metadata
+                .model_name
+                .as_deref()
+                .or(a.metadata.base_name.as_deref())
+                .or(a.metadata.architecture.as_deref())
+                .unwrap_or("gguf");
+            writeln!(
+                out,
+                "{} {} {:>10} {:>10}  {}",
+                pad_display(vram_fit_label(a.fit_status), 18),
+                pad_display(model_label, 28),
+                format_bytes(a.footprint.weights_bytes),
+                format_bytes(a.footprint.total_estimated_bytes),
+                a.path.display(),
+            )
+            .into_diagnostic()?;
+        }
+    }
+
+    if !report.redundant_groups.is_empty() {
+        writeln!(out).into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.dev.redundant_quants_header",
+                &[("count", &format_number(report.redundant_groups.len()))],
+            )
+        )
+        .into_diagnostic()?;
+        for g in &report.redundant_groups {
+            writeln!(
+                out,
+                "  - {} ({}, reclaimable {})",
+                g.base_model_key,
+                format_bytes(g.total_bytes),
+                format_bytes(g.reclaimable_bytes),
+            )
+            .into_diagnostic()?;
+        }
+    }
+    Ok(())
+}
+
+fn reflink_status_label(status: AiModelReflinkStatus) -> &'static str {
+    match status {
+        AiModelReflinkStatus::CowCloned => cli_tr("cli.dev.reflink_cloned"),
+        AiModelReflinkStatus::DryRunVerified => cli_tr("cli.dev.reflink_dry_run"),
+        AiModelReflinkStatus::SkippedAlreadyLinked => cli_tr("cli.dev.reflink_already_linked"),
+        AiModelReflinkStatus::SkippedDigestMismatch => cli_tr("cli.dev.reflink_digest_mismatch"),
+        AiModelReflinkStatus::SkippedCowUnsupported => cli_tr("cli.dev.reflink_unsupported"),
+        AiModelReflinkStatus::SkippedProtected => cli_tr("cli.dev.reflink_protected"),
+        AiModelReflinkStatus::SkippedCancelled => cli_tr("cli.dev.reflink_cancelled"),
+        AiModelReflinkStatus::Failed => cli_tr("cli.common.outcome_failed"),
+    }
+}
+
+fn write_ai_models_dedupe_human(
+    out: &mut dyn Write,
+    report: &AiModelReflinkDedupeReport,
+) -> miette::Result<()> {
+    let mode_tag = if report.dry_run {
+        cli_tr("cli.common.dry_run_tag")
+    } else {
+        ""
+    };
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.dev.models_dedupe_header",
+            &[
+                ("mode_tag", mode_tag),
+                ("clusters", &format_number(report.clusters_inspected)),
+                ("cloned", &format_number(report.cloned_files)),
+                ("verified", &format_number(report.dry_run_verified_files)),
+                ("skipped", &format_number(report.skipped_files)),
+                ("failed", &format_number(report.failed_files)),
+                ("reclaimed", &format_bytes(report.reclaimed_bytes)),
+            ],
+        )
+    )
+    .into_diagnostic()?;
+    for o in &report.outcomes {
+        writeln!(
+            out,
+            "  [{}] {:>10} {} -> {} ({})",
+            pad_display(reflink_status_label(o.status), 16),
+            format_bytes(o.size_bytes),
+            o.source_path.display(),
+            o.target_path.display(),
+            o.detail,
+        )
+        .into_diagnostic()?;
+    }
+    Ok(())
 }
 
 pub(crate) fn write_ai_models_human(

@@ -10,14 +10,21 @@ use broomie_core::monitor::{
     SystemHealthScore, compute_health_score_with_hardware, compute_health_score_with_smart_reports,
     normalize_prometheus_bind, serve_prometheus_metrics_on_listener,
 };
+use broomie_core::platform::http::{execute as http_execute, stream_to_writer};
 use broomie_core::platform::{PlatformProfile, StandardPaths, SysProcessBackend};
+use broomie_core::update_install::{
+    build_update_http_options, is_elf_payload, is_msi_payload, verify_download,
+};
 use broomie_core::{
     BROOMIE_NO_DAEMON_ENV, BROOMIE_NO_UPDATE_CHECK_ENV, BackendMode, BroomieError, CoreBackend,
-    CoreCommand, CoreEvent, DEFAULT_UPDATE_REPO, SelfUpdateRequest, UpdateApplyResult,
-    UpdateCheckInfo, UpdateCheckResult, UpdatePackage, UpdateProgress, UpdateStage,
-    check_daemon_busy_for_self_update, check_github_release_cached, detect_update_install_target,
-    ensure_daemon_pid_stopped, host_dist_target_triple, prepare_daemon_for_self_update,
-    resolve_daemon_endpoint, run_self_update_with_pre_swap,
+    CoreCommand, CoreEvent, DEFAULT_UPDATE_REPO, SelfUpdateRequest, StageUpdateRequest,
+    UpdateApplyResult, UpdateChannel, UpdateCheckInfo, UpdateCheckResult, UpdateInstallTarget,
+    UpdateMethod, UpdatePackage, UpdateProgress, UpdateStage, check_daemon_busy_for_self_update,
+    check_github_release_cached, check_github_release_cached_for_channel,
+    detect_update_install_target, ensure_daemon_pid_stopped, extract_binary_from_archive_bytes,
+    handoff_manifest_path, host_dist_target_triple, parse_sha256_checksum, plan_update_install,
+    prepare_daemon_for_self_update, resolve_daemon_endpoint, run_self_update_with_pre_swap,
+    spawn_relaunch_after_exit, stage_and_verify_update, strip_v_prefix, verify_sha256sums_minisig,
 };
 use broomie_i18n::format_datetime;
 use miette::{IntoDiagnostic, miette};
@@ -826,7 +833,108 @@ pub(crate) async fn run_status_prometheus_with_cancel(
     run_status_prometheus_on_listener(listener, interval_secs, backend, cancel).await
 }
 
-/// Runs `broomie update [--check] [--force] [--apply] [-y] [--repo OWNER/REPO]`.
+/// Structured JSON wrapper for `broomie update --apply` / `--stage-only`.
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateApplyCliOutput<'a> {
+    #[serde(flatten)]
+    pub result: &'a UpdateApplyResult,
+    pub signature_verified: bool,
+    pub handoff_status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staged_manifest: Option<PathBuf>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct CliProgressRenderer {
+    pub(crate) is_tty: bool,
+    pub(crate) last_stage: Option<UpdateStage>,
+    pub(crate) last_bucket: Option<u32>,
+    pub(crate) drew_bar: bool,
+}
+
+fn update_stage_label(stage: UpdateStage) -> &'static str {
+    match stage {
+        UpdateStage::Checking => cli_tr("cli.status.update_stage_checking"),
+        UpdateStage::Downloading => cli_tr("cli.status.update_stage_downloading"),
+        UpdateStage::Verifying => cli_tr("cli.status.update_stage_verifying"),
+        UpdateStage::Installing => cli_tr("cli.status.update_stage_installing"),
+        UpdateStage::Finalizing => cli_tr("cli.status.update_stage_finalizing"),
+        UpdateStage::Completed => cli_tr("cli.status.update_stage_completed"),
+    }
+}
+
+pub(crate) fn render_update_progress(
+    state: &mut CliProgressRenderer,
+    p: &UpdateProgress,
+    err: &mut dyn Write,
+) {
+    if state.is_tty {
+        if p.stage == UpdateStage::Downloading {
+            let pct = p
+                .download_fraction()
+                .map(|f| (f * 100.0).round() as u32)
+                .unwrap_or(0)
+                .min(100);
+            let width = 24usize;
+            let filled = ((pct as usize) * width) / 100;
+            let mut bar = String::with_capacity(width);
+            for i in 0..width {
+                if i < filled {
+                    bar.push('=');
+                } else if i == filled && pct < 100 {
+                    bar.push('>');
+                } else {
+                    bar.push(' ');
+                }
+            }
+            let total_str = p
+                .total_bytes
+                .map(format_bytes)
+                .unwrap_or_else(|| "?".to_string());
+            drop(write!(
+                err,
+                "\r\x1b[2K[{bar}] {pct:>3}% ({} / {}) {}",
+                format_bytes(p.downloaded_bytes),
+                total_str,
+                p.detail
+            ));
+            drop(err.flush());
+            state.drew_bar = true;
+            state.last_stage = Some(p.stage);
+            return;
+        }
+        if state.last_stage != Some(p.stage) {
+            if state.drew_bar {
+                drop(writeln!(err));
+                state.drew_bar = false;
+            }
+            drop(writeln!(
+                err,
+                "[{}] {}",
+                update_stage_label(p.stage),
+                p.detail
+            ));
+            drop(err.flush());
+            state.last_stage = Some(p.stage);
+        }
+        return;
+    }
+
+    let pct = (p.overall_fraction() * 100.0) as u32;
+    let bucket = pct / 10;
+    if state.last_stage != Some(p.stage) || state.last_bucket != Some(bucket) {
+        state.last_stage = Some(p.stage);
+        state.last_bucket = Some(bucket);
+        tracing::info!(
+            stage = ?p.stage,
+            progress_pct = pct,
+            detail = %p.detail,
+            "CLI self-update progress"
+        );
+    }
+}
+
+/// Runs `broomie update [--check] [--force] [--apply] [--channel stable|beta] [--stage-only] [-y] [--repo OWNER/REPO]`.
 pub async fn run_update(
     args: UpdateArgs,
     json: bool,
@@ -837,9 +945,17 @@ pub async fn run_update(
     let paths = backend.paths();
     let staging_root = paths.cache_dir.join("updates");
     let apply_profile = backend.profile();
-    // Explicit `--apply` must never be blocked by a stale 12h "up to date" cache.
-    let force_check = args.force || args.apply;
-    run_update_with_pre_swap_handlers(
+    let stage_profile = backend.profile();
+    let channel: UpdateChannel = args
+        .channel
+        .map(Into::into)
+        .unwrap_or_else(|| backend.config().update_channel);
+    // Explicit `--apply` or `--stage-only` must never be blocked by a stale 12h "up to date" cache.
+    let force_check = args.force || args.apply || args.stage_only;
+    let paths_for_check = paths.clone();
+    let paths_for_stage = paths.clone();
+    let stage_root_for_stage = staging_root.clone();
+    run_update_with_full_handlers(
         args,
         json,
         backend,
@@ -847,26 +963,37 @@ pub async fn run_update(
         None,
         true,
         move |repo, current_version, profile| {
-            check_github_release_cached(
-                &paths,
+            check_github_release_cached_for_channel(
+                &paths_for_check,
                 repo,
                 current_version,
                 profile,
                 UpdatePackage::Cli,
+                channel,
                 force_check,
             )
         },
         move |info, exe, pre_swap| {
             cli_self_update_with_pre_swap(info, exe, &apply_profile, &staging_root, pre_swap)
         },
+        move |info, exe| {
+            cli_stage_update_only(
+                info,
+                exe,
+                &stage_profile,
+                &paths_for_stage,
+                &stage_root_for_stage,
+            )
+        },
+        spawn_relaunch_after_exit,
         out,
     )
     .await
 }
 
 /// Self-updates the running CLI (standalone binary, Homebrew, or the enclosing `Broomie.app` /
-/// AppImage when the CLI ships inside a desktop bundle), printing coarse progress to stderr
-/// and invoking `pre_swap` only after download, SHA-256 verification, and staging succeed.
+/// AppImage when the CLI ships inside a desktop bundle), rendering a live TTY progress bar to
+/// stderr and invoking `pre_swap` only after download, Minisign+SHA-256 verification, and staging succeed.
 fn cli_self_update_with_pre_swap<F>(
     info: &UpdateCheckInfo,
     exe: &Path,
@@ -884,21 +1011,15 @@ where
             &[("arch", &profile.arch)],
         ))
     })?;
-    let mut last: Option<(UpdateStage, u32)> = None;
-    let mut on_progress = |p: UpdateProgress| {
-        let pct = (p.overall_fraction() * 100.0) as u32;
-        let bucket = pct / 10;
-        if last != Some((p.stage, bucket)) {
-            last = Some((p.stage, bucket));
-            tracing::info!(
-                stage = ?p.stage,
-                progress_pct = pct,
-                detail = %p.detail,
-                "CLI self-update progress"
-            );
-        }
+    let mut render_state = CliProgressRenderer {
+        is_tty: std::io::stderr().is_terminal(),
+        ..Default::default()
     };
-    run_self_update_with_pre_swap(
+    let mut stderr = std::io::stderr();
+    let mut on_progress = |p: UpdateProgress| {
+        render_update_progress(&mut render_state, &p, &mut stderr);
+    };
+    let res = run_self_update_with_pre_swap(
         &SelfUpdateRequest {
             info,
             target: &target,
@@ -909,7 +1030,272 @@ where
         &mut on_progress,
         &CancellationToken::new(),
         pre_swap,
-    )
+    );
+    if render_state.drew_bar {
+        drop(writeln!(std::io::stderr()));
+    }
+    res
+}
+
+struct StageHashingWriter<'a, W: Write> {
+    inner: &'a mut W,
+    hasher: broomie_core::Sha256Hasher,
+    total_bytes: u64,
+    expected_size: Option<u64>,
+    last_emit: Option<std::time::Instant>,
+    on_progress: &'a mut dyn FnMut(UpdateProgress),
+}
+
+impl<W: Write> Write for StageHashingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write_all(buf)?;
+        self.hasher.update(buf);
+        self.total_bytes = self.total_bytes.saturating_add(buf.len() as u64);
+        if self
+            .last_emit
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(120))
+        {
+            self.last_emit = Some(std::time::Instant::now());
+            (self.on_progress)(UpdateProgress {
+                stage: UpdateStage::Downloading,
+                downloaded_bytes: self.total_bytes,
+                total_bytes: self.expected_size,
+                detail: String::new(),
+            });
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Downloads, verifies (Minisign + SHA-256), extracts, smoke-probes, and stages an update into
+/// `state_dir/update_handoff.json` (`PendingSwap`) without swapping the live binary or exiting.
+pub(crate) fn cli_stage_update_only(
+    info: &UpdateCheckInfo,
+    exe: &Path,
+    profile: &PlatformProfile,
+    paths: &StandardPaths,
+    staging_root: &Path,
+) -> Result<(UpdateApplyResult, PathBuf), BroomieError> {
+    let target = detect_update_install_target(exe, profile);
+    let triple = host_dist_target_triple(profile).ok_or_else(|| {
+        BroomieError::Other(cli_tr_fmt(
+            "cli.status.unsupported_arch",
+            &[("arch", &profile.arch)],
+        ))
+    })?;
+    let plan = plan_update_install(info, &target, triple, UpdatePackage::Cli)?;
+    if matches!(
+        target,
+        UpdateInstallTarget::Homebrew { .. }
+            | UpdateInstallTarget::ExternalPackageManager { .. }
+            | UpdateInstallTarget::MacAppBundle { .. }
+    ) {
+        return Err(BroomieError::Other(
+            "--stage-only is supported for standalone binaries, Linux AppImage, and Windows MSI installers; use --apply for Homebrew or macOS .app bundles".to_string(),
+        ));
+    }
+    let minisig_url = plan.minisig_url.as_deref().ok_or_else(|| {
+        BroomieError::Other(format!(
+            "release v{} publishes no `SHA256SUMS.minisig` signature for `{}`; refusing unverified update",
+            info.latest_version, plan.asset_name
+        ))
+    })?;
+
+    let mut render_state = CliProgressRenderer {
+        is_tty: std::io::stderr().is_terminal(),
+        ..Default::default()
+    };
+    let mut stderr = std::io::stderr();
+    let cancel = CancellationToken::new();
+
+    render_update_progress(
+        &mut render_state,
+        &UpdateProgress::stage(
+            UpdateStage::Verifying,
+            format!("Verifying Minisign & SHA-256 for {}", plan.asset_name),
+        ),
+        &mut stderr,
+    );
+
+    let sha_opts = build_update_http_options(&plan.sha256_url, 1024 * 1024, "broomie-self-update")?;
+    let sha_resp = http_execute(&sha_opts, &cancel)
+        .map_err(|e| BroomieError::Other(format!("checksum fetch failed: {e}")))?;
+    if !(200..300).contains(&sha_resp.status) {
+        return Err(BroomieError::Other(format!(
+            "checksum fetch returned HTTP {}",
+            sha_resp.status
+        )));
+    }
+    let checksum_text = String::from_utf8_lossy(&sha_resp.body);
+    let expected_sha =
+        parse_sha256_checksum(&checksum_text, &plan.asset_name).ok_or_else(|| {
+            BroomieError::Other(format!(
+                "checksum document missing SHA-256 digest for `{}`",
+                plan.asset_name
+            ))
+        })?;
+
+    let sig_opts = build_update_http_options(minisig_url, 64 * 1024, "broomie-self-update")?;
+    let sig_resp = http_execute(&sig_opts, &cancel)
+        .map_err(|e| BroomieError::Other(format!("minisig fetch failed: {e}")))?;
+    if !(200..300).contains(&sig_resp.status) {
+        return Err(BroomieError::Other(format!(
+            "minisig fetch returned HTTP {}",
+            sig_resp.status
+        )));
+    }
+    let sig_text = String::from_utf8(sig_resp.body)
+        .map_err(|e| BroomieError::Other(format!("minisig is not UTF-8: {e}")))?;
+    verify_sha256sums_minisig(&sha_resp.body, &sig_text, None)?;
+
+    let ver_clean = strip_v_prefix(&info.latest_version);
+    let stage_dir = staging_root.join(format!("staged-{ver_clean}"));
+    std::fs::create_dir_all(&stage_dir)?;
+    let download_path = stage_dir.join(&plan.asset_name);
+    if std::fs::symlink_metadata(&download_path).is_ok() {
+        std::fs::remove_file(&download_path)?;
+    }
+
+    let mut dl_opts = build_update_http_options(
+        &plan.asset_url,
+        broomie_core::update_install::MAX_SELF_UPDATE_DOWNLOAD_BYTES,
+        "broomie-self-update",
+    )?;
+    dl_opts.timeout = Duration::from_secs(1800);
+    let mut dl_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&download_path)?;
+    let (bytes, actual_sha) = {
+        let mut on_dl_progress = |p: UpdateProgress| {
+            render_update_progress(&mut render_state, &p, &mut stderr);
+        };
+        let mut hw = StageHashingWriter {
+            inner: &mut dl_file,
+            hasher: broomie_core::Sha256Hasher::new(),
+            total_bytes: 0,
+            expected_size: plan.asset_size,
+            last_emit: None,
+            on_progress: &mut on_dl_progress,
+        };
+        let summary = stream_to_writer(&dl_opts, &mut hw, &cancel)
+            .map_err(|e| BroomieError::Other(format!("update download failed: {e}")))?;
+        let digest = hw.hasher.finalize_hex();
+        (summary.bytes_written, digest)
+    };
+    dl_file.sync_all()?;
+    if render_state.drew_bar {
+        drop(writeln!(stderr));
+        render_state.drew_bar = false;
+    }
+
+    verify_download(
+        &plan.asset_name,
+        bytes,
+        &actual_sha,
+        plan.asset_size,
+        &expected_sha,
+    )?;
+
+    let (staged_binary, pending_msi, run_smoke_probe) = match &target {
+        UpdateInstallTarget::StandaloneBinary { .. } => {
+            let archive = std::fs::read(&download_path)?;
+            let bin_bytes = extract_binary_from_archive_bytes(
+                &archive,
+                &plan.asset_name,
+                UpdatePackage::Cli.binary_name(),
+            )?;
+            let staged_bin = stage_dir.join(UpdatePackage::Cli.binary_name());
+            std::fs::write(&staged_bin, bin_bytes)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&staged_bin, std::fs::Permissions::from_mode(0o755))?;
+            }
+            (staged_bin, None, true)
+        }
+        UpdateInstallTarget::LinuxAppImage { .. } => {
+            let mut head = [0u8; 4];
+            {
+                use std::io::Read;
+                let mut f = std::fs::File::open(&download_path)?;
+                let n = f.read(&mut head)?;
+                if n < 4 || !is_elf_payload(&head) {
+                    return Err(BroomieError::Other(format!(
+                        "verified asset `{}` is not an ELF AppImage",
+                        plan.asset_name
+                    )));
+                }
+            }
+            (download_path.clone(), None, true)
+        }
+        UpdateInstallTarget::WindowsInstaller { .. } => {
+            let mut head = [0u8; 8];
+            {
+                use std::io::Read;
+                let mut f = std::fs::File::open(&download_path)?;
+                let n = f.read(&mut head)?;
+                if n < 8 || !is_msi_payload(&head) {
+                    return Err(BroomieError::Other(format!(
+                        "verified asset `{}` is not a Windows Installer package",
+                        plan.asset_name
+                    )));
+                }
+            }
+            (exe.to_path_buf(), Some(download_path.clone()), false)
+        }
+        _ => unreachable!(),
+    };
+
+    stage_and_verify_update(&StageUpdateRequest {
+        state_dir: paths.state_dir.clone(),
+        previous_version: info.current_version.clone(),
+        target_version: info.latest_version.clone(),
+        sha256_verified: expected_sha.clone(),
+        method: plan.method,
+        staged_binary: staged_binary.clone(),
+        target_binary: exe.to_path_buf(),
+        relaunch_target: Some(exe.to_path_buf()),
+        relaunch_args: Vec::new(),
+        sibling_cli_staged: None,
+        sibling_cli_target: None,
+        pending_msi: pending_msi.clone(),
+        helper_binary_staged: None,
+        helper_binary_target: None,
+        macos_app_bundle: None,
+        macos_launchctl_label: None,
+        run_smoke_probe,
+        already_swapped: false,
+    })?;
+
+    render_update_progress(
+        &mut render_state,
+        &UpdateProgress::stage(
+            UpdateStage::Completed,
+            format!("Staged v{} in {}", info.latest_version, stage_dir.display()),
+        ),
+        &mut stderr,
+    );
+
+    let mpath = handoff_manifest_path(&paths.state_dir);
+    let result = UpdateApplyResult {
+        previous_version: info.current_version.clone(),
+        new_version: info.latest_version.clone(),
+        binary_path: exe.to_path_buf(),
+        sha256_verified: expected_sha,
+        backup_path: None,
+        method: plan.method,
+        restart_required: true,
+        relaunch_path: Some(staged_binary),
+        pending_installer: pending_msi,
+        macos_signing_outcome: None,
+        tcc_regrant_hint: None,
+    };
+    Ok((result, mpath))
 }
 
 fn format_daemon_busy_hint(err: BroomieError) -> BroomieError {
@@ -1059,6 +1445,7 @@ where
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_update_with_pre_swap_handlers<C, A>(
     args: UpdateArgs,
@@ -1083,7 +1470,59 @@ where
         + Send
         + 'static,
 {
-    if args.check && args.apply {
+    let stage_paths = backend.paths();
+    let stage_profile = backend.profile();
+    let stage_root = stage_paths.cache_dir.join("updates");
+    run_update_with_full_handlers(
+        args,
+        json,
+        backend,
+        confirm,
+        exe_override,
+        probe_standalone_daemon,
+        check_fn,
+        apply_fn,
+        move |info, exe| {
+            cli_stage_update_only(info, exe, &stage_profile, &stage_paths, &stage_root)
+        },
+        spawn_relaunch_after_exit,
+        out,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_update_with_full_handlers<C, A, S, M>(
+    args: UpdateArgs,
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    exe_override: Option<PathBuf>,
+    probe_standalone_daemon: bool,
+    check_fn: C,
+    apply_fn: A,
+    stage_fn: S,
+    msi_trampoline_fn: M,
+    out: &mut dyn Write,
+) -> miette::Result<()>
+where
+    C: FnOnce(&str, &str, &PlatformProfile) -> Result<UpdateCheckInfo, BroomieError>
+        + Send
+        + 'static,
+    A: FnOnce(
+            &UpdateCheckInfo,
+            &Path,
+            Box<dyn FnMut() -> Result<(), BroomieError> + Send>,
+        ) -> Result<UpdateApplyResult, BroomieError>
+        + Send
+        + 'static,
+    S: FnOnce(&UpdateCheckInfo, &Path) -> Result<(UpdateApplyResult, PathBuf), BroomieError>
+        + Send
+        + 'static,
+    M: FnOnce(&UpdateApplyResult) -> Result<(), BroomieError>,
+{
+    let should_apply = args.apply || args.stage_only;
+    if args.check && should_apply {
         return Err(CliExitError::usage(
             "conflicting_flags",
             cli_tr("cli.status.update_check_apply_conflict"),
@@ -1107,7 +1546,7 @@ where
             })?
             .map_err(miette::Report::new)?;
 
-    if args.check || !args.apply {
+    if args.check || !should_apply {
         return write_update_result(out, &info, json);
     }
 
@@ -1138,6 +1577,33 @@ where
         if !confirm.confirm_action(&prompt, "self-update")? {
             return Err(CliExitError::cancelled(cli_tr("cli.status.update_aborted")).into());
         }
+    }
+
+    if args.stage_only {
+        let info_for_stage = info.clone();
+        let exe_for_stage = current_exe.clone();
+        let (staged, manifest_path) =
+            tokio::task::spawn_blocking(move || stage_fn(&info_for_stage, &exe_for_stage))
+                .await
+                .map_err(|e| {
+                    miette!(
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.status.update_apply_task_failed",
+                            &[("err", &e.to_string())],
+                        )
+                    )
+                })?
+                .map_err(miette::Report::new)?;
+        let sig_verified = !staged.sha256_verified.is_empty();
+        return write_update_apply_result_with_handoff(
+            out,
+            &staged,
+            sig_verified,
+            "staged_pending_swap",
+            Some(&manifest_path),
+            json,
+        );
     }
 
     pre_check_daemon_busy_before_update(backend, probe_standalone_daemon, args.force)
@@ -1171,7 +1637,17 @@ where
             })?
             .map_err(miette::Report::new)?;
 
-    write_update_apply_result(out, &applied, json)
+    let handoff_status = if applied.pending_installer.is_some() {
+        msi_trampoline_fn(&applied).map_err(miette::Report::new)?;
+        "trampoline_spawned_msi"
+    } else if applied.method == UpdateMethod::Homebrew {
+        "homebrew_upgraded"
+    } else {
+        "applied_in_place"
+    };
+    let sig_verified = !applied.sha256_verified.is_empty();
+
+    write_update_apply_result_with_handoff(out, &applied, sig_verified, handoff_status, None, json)
 }
 
 fn write_update_apply_plan(
@@ -1233,14 +1709,25 @@ fn write_update_apply_plan(
     Ok(())
 }
 
-/// Renders an [`UpdateApplyResult`] as JSON or human-readable output.
-pub fn write_update_apply_result(
+/// Renders an [`UpdateApplyResult`] with explicit signature verification and handoff metadata.
+pub fn write_update_apply_result_with_handoff(
     out: &mut dyn Write,
     result: &UpdateApplyResult,
+    signature_verified: bool,
+    handoff_status: &str,
+    staged_manifest: Option<&Path>,
     json: bool,
 ) -> miette::Result<()> {
     if json {
-        return write_json(out, result);
+        return write_json(
+            out,
+            &UpdateApplyCliOutput {
+                result,
+                signature_verified,
+                handoff_status: handoff_status.to_string(),
+                staged_manifest: staged_manifest.map(Path::to_path_buf),
+            },
+        );
     }
 
     writeln!(out, "{}", cli_tr("cli.status.update_applied_header")).into_diagnostic()?;
@@ -1277,6 +1764,42 @@ pub fn write_update_apply_result(
         )
     )
     .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.status.update_sig_verified",
+            &[(
+                "verified",
+                if signature_verified {
+                    cli_tr("cli.common.yes")
+                } else {
+                    cli_tr("cli.common.no")
+                },
+            )],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.status.update_handoff_status",
+            &[("status", handoff_status)],
+        )
+    )
+    .into_diagnostic()?;
+    if let Some(manifest) = staged_manifest {
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.status.update_staged_manifest",
+                &[("path", &manifest.display().to_string())],
+            )
+        )
+        .into_diagnostic()?;
+    }
     if let Some(backup) = &result.backup_path {
         writeln!(
             out,

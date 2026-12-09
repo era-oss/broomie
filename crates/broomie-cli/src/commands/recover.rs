@@ -632,7 +632,133 @@ pub async fn run_recover(
         RecoverSubcommand::ReloadRules { path } => run_reload_rules(path, json, backend, out).await,
         RecoverSubcommand::AcrStitch(a) => run_acr_stitch(a, json, backend, confirm, out).await,
         RecoverSubcommand::RaidScan(a) => run_raid_scan(a, json, backend, out).await,
+        RecoverSubcommand::RollbackSnapshot { snapshot_ref, yes } => {
+            run_rollback_snapshot(snapshot_ref, yes, json, backend, confirm, out).await
+        }
     }
+}
+
+fn load_snapshot_ref_input(raw_ref: &str) -> miette::Result<broomie_core::SnapshotRef> {
+    let trimmed = raw_ref.trim();
+    let json_text = if trimmed == "-" {
+        use std::io::Read;
+        let mut buf = String::new();
+        std::io::stdin()
+            .take(1024 * 1024)
+            .read_to_string(&mut buf)
+            .into_diagnostic()?;
+        buf
+    } else if let Some(path_str) = trimmed.strip_prefix('@') {
+        let resolved = resolve_cwd_path(PathBuf::from(path_str))?;
+        std::fs::read_to_string(&resolved).into_diagnostic()?
+    } else if trimmed.starts_with('{') {
+        trimmed.to_string()
+    } else {
+        let candidate = resolve_cwd_path(PathBuf::from(trimmed))?;
+        if candidate.is_file() {
+            std::fs::read_to_string(&candidate).into_diagnostic()?
+        } else {
+            return Err(CliExitError::not_found(
+                "snapshot_ref_not_found",
+                cli_tr_fmt("cli.recover.snapshot_ref_not_found", &[("ref", trimmed)]),
+            )
+            .into());
+        }
+    };
+
+    broomie_core::SnapshotRef::from_json(&json_text).map_err(|e| {
+        CliExitError::usage(
+            "invalid_snapshot_ref",
+            cli_tr_fmt(
+                "cli.recover.snapshot_ref_invalid",
+                &[("err", &e.to_string())],
+            ),
+        )
+        .into()
+    })
+}
+
+async fn run_rollback_snapshot(
+    raw_ref: String,
+    yes: bool,
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let snapshot_ref = load_snapshot_ref_input(&raw_ref)?;
+
+    if !yes {
+        let prompt = cli_tr_fmt(
+            "cli.recover.rollback_snapshot_prompt",
+            &[
+                ("provider", &format!("{:?}", snapshot_ref.provider)),
+                ("id", &snapshot_ref.id),
+                ("root", &snapshot_ref.target_root.display().to_string()),
+            ],
+        );
+        if !confirm.confirm_action(&prompt, "rollback pre-mutation snapshot")? {
+            return Err(
+                CliExitError::cancelled(cli_tr("cli.recover.rollback_snapshot_aborted")).into(),
+            );
+        }
+    }
+
+    let events = run_command(
+        backend,
+        CoreCommand::RollbackPreMutationSnapshot { snapshot_ref },
+    )
+    .await?;
+
+    let report: broomie_core::PreMutationRollbackResult = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::PreMutationSnapshotRolledBack(rep) => Some(*rep),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "PreMutationSnapshotRolledBack")],
+                )
+            )
+        })?;
+
+    if json {
+        write_json(out, &report)?;
+    } else {
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.recover.rollback_snapshot_header",
+                &[
+                    ("provider", &format!("{:?}", report.snapshot_ref.provider)),
+                    ("id", &report.snapshot_ref.id),
+                    (
+                        "status",
+                        if report.succeeded {
+                            cli_tr("cli.common.outcome_succeeded")
+                        } else {
+                            cli_tr("cli.common.outcome_failed")
+                        },
+                    ),
+                ],
+            )
+        )
+        .into_diagnostic()?;
+        writeln!(out, "  {}", report.detail).into_diagnostic()?;
+        for p in &report.restored_paths {
+            writeln!(out, "  + {}", p.display()).into_diagnostic()?;
+        }
+    }
+
+    if !report.succeeded {
+        return Err(miette!("{}", report.detail));
+    }
+    Ok(())
 }
 
 async fn fetch_trash_and_undo(

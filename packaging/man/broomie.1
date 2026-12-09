@@ -234,6 +234,12 @@ Expected 64\-hex SHA\-256 digest to verify against the loaded CleanupPlan
 .TP
 \fB\-\-emit\-script\fR \fIPATH\fR
 Emit an auditable .sh or .ps1 cleanup script to PATH without executing any deletion
+.TP
+\fB\-\-snapshot\fR
+Always create a pre\-mutation snapshot (Btrfs/ZFS/APFS/VSS/CoW Vault) before non\-dry\-run cleanup
+.TP
+\fB\-\-no\-snapshot\fR
+Skip pre\-mutation snapshot even when high\-risk or >1 GiB triggers match
 .RE
 .TP
 \fBbroomie dev\fR
@@ -261,7 +267,24 @@ Skip confirmation prompt when \-\-clean is used interactively
 .RS
 .TP
 \fBbroomie dev models\fR
-Inspect local AI/LLM models, orphan blobs, and cross\-runtime duplicates
+Inspect local AI/LLM models, VRAM fit (\-\-vram\-fit), or CoW reflink dedupe (\-\-dedupe)
+.RS
+.TP
+\fB\-\-vram\-fit\fR
+Assess GGUF model VRAM / Apple Unified Memory fit and detect redundant quantizations
+.TP
+\fB\-\-dedupe\fR
+Deduplicate identical AI model weight files across runtimes using zero\-copy CoW reflinks
+.TP
+\fB\-\-action\fR \fIACTION\fR
+Deduplication strategy when \-\-dedupe is set (`reflink`)
+.TP
+\fB\-\-dry\-run\fR
+Simulate model weight deduplication without modifying files
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt when \-\-dedupe is used without \-\-dry\-run
+.RE
 .TP
 \fBbroomie dev agent\-storage\fR
 Inspect or safely clean AI coding agent storage bloat (Cursor, Claude, Cline, Roo, Codex, Aider)
@@ -713,6 +736,12 @@ Submit the scan to the background daemon as a detached job and return immediatel
 .TP
 \fB\-\-emit\-script\fR \fIPATH\fR
 Emit an auditable .sh or .ps1 deduplication script to PATH without executing any deletion
+.TP
+\fB\-\-snapshot\fR
+Always create a pre\-mutation snapshot before non\-dry\-run duplicate cleanup
+.TP
+\fB\-\-no\-snapshot\fR
+Skip pre\-mutation snapshot during duplicate cleanup
 .RE
 .TP
 \fBbroomie monitor\fR
@@ -1103,6 +1132,9 @@ Preview rewind without modifying workspace files or terminating processes
 Skip interactive confirmation prompt
 .RE
 .RE
+.TP
+\fBbroomie agents quotas\fR
+Evaluate coding\-agent storage quotas and protected worktrees/active sessions (read\-only)
 .RE
 .TP
 \fBbroomie report\fR
@@ -1308,6 +1340,12 @@ Simulate uninstallation without deleting files or running package uninstallers
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
+.TP
+\fB\-\-snapshot\fR
+Always create a pre\-mutation snapshot before non\-dry\-run uninstallation
+.TP
+\fB\-\-no\-snapshot\fR
+Skip pre\-mutation snapshot during uninstallation
 .RE
 .RS
 .TP
@@ -1529,8 +1567,14 @@ Bypass the 12\-hour update check cache, and with \-\-apply force\-stop any busy 
 \fB\-\-apply\fR
 Download, SHA\-256 verify, extract, and atomically install the latest GitHub release
 .TP
+\fB\-\-channel\fR \fICHANNEL\fR
+Release stream channel to check or install (`stable` or `beta`; defaults to config `update_channel`)
+.TP
+\fB\-\-stage\-only\fR
+Download, verify, and stage the update into `update_handoff.json` without swapping or restarting yet
+.TP
 \fB\-y\fR, \fB\-\-yes\fR
-Skip interactive confirmation prompt when \-\-apply is used
+Skip interactive confirmation prompt when \-\-apply or \-\-stage\-only is used
 .TP
 \fB\-\-repo\fR \fIREPO\fR
 GitHub repository slug (`owner/repo`) to check for releases
@@ -1633,6 +1677,12 @@ Read the admin password from stdin (requires \-y/\-\-yes unless \-\-dry\-run)
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
+.TP
+\fB\-\-snapshot\fR
+Always create a pre\-mutation snapshot before non\-dry\-run optimization
+.TP
+\fB\-\-no\-snapshot\fR
+Skip pre\-mutation snapshot during optimization
 .RE
 .TP
 \fBbroomie optimize wsl\-compact\fR
@@ -1656,6 +1706,9 @@ Show recent cleaning and optimization audit history
 .TP
 \fB\-\-limit\fR \fILIMIT\fR
 Maximum number of audit log entries to display (clamped to 1..=500)
+.TP
+\fB\-\-verify\-chain\fR
+Verify the BLAKE3 hash\-chained audit ledger integrity (exits non\-zero on tamper)
 .RE
 .TP
 \fBbroomie vault\fR
@@ -2453,6 +2506,17 @@ Inspect RAID geometry and parity health only without scanning filesystems
 \fB\-\-unlocked\-session\fR \fISESSION_ID\fR
 Optional explicit in\-RAM RAID session ID
 .RE
+.TP
+\fBbroomie recover rollback\-snapshot\fR
+Roll back or restore files from a PreMutationGuard SnapshotRef (JSON string, @FILE, or \-)
+.RS
+.TP
+\fIREF\fR
+SnapshotRef JSON payload, `@FILE` / path to a JSON file, or `\-` for stdin
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
+.RE
 .RE
 .TP
 \fBbroomie mcp\fR
@@ -2669,6 +2733,104 @@ Preview change without writing files
 Skip interactive confirmation prompt
 .RE
 .RE
+.TP
+\fBbroomie config llm\fR
+Configure external BYOK LLM profiles and OS keychain credentials (never stores plaintext keys in config.toml)
+.RS
+.TP
+\fBbroomie config llm list\fR
+List configured BYOK LLM profiles, active selection, and keychain/env key status
+.TP
+\fBbroomie config llm add\fR
+Add or update a BYOK LLM profile from a curated preset (never accepts raw secrets on argv)
+.RS
+.TP
+\fIID\fR
+Stable profile identifier (`[A\-Za\-z0\-9._\-]`, 1..=64 chars)
+.TP
+\fB\-\-preset\fR \fIPRESET\fR
+Curated preset ID (e.g. openai\-chat, openai\-responses, anthropic, gemini, openrouter\-zdr, ollama, lm\-studio)
+.TP
+\fB\-\-protocol\fR \fIPROTOCOL\fR
+Override wire protocol adapter
+.TP
+\fB\-\-base\-url\fR \fIURL\fR
+Override base endpoint URL
+.TP
+\fB\-\-model\fR \fIMODEL\fR
+Override target model identifier
+.TP
+\fB\-\-api\-key\-env\fR \fIVAR\fR
+Environment variable name fallback (only read if OS keychain has no entry for ID)
+.TP
+\fB\-\-network\-policy\fR \fINETWORK_POLICY\fR
+Override outbound SSRF & TLS network policy tier
+.TP
+\fB\-\-set\-default\fR
+Set this profile as the active default LLM profile
+.RE
+.TP
+\fBbroomie config llm set\-key\fR
+Store or clear a profile API key in the host OS keychain (reads from TTY prompt, \-\-stdin, or \-\-from\-env)
+.RS
+.TP
+\fIID\fR
+Target BYOK LLM profile identifier
+.TP
+\fB\-\-stdin\fR
+Read the API key from stdin instead of an interactive masked prompt
+.TP
+\fB\-\-from\-env\fR \fIVAR\fR
+Read the API key from the specified environment variable into the OS keychain
+.TP
+\fB\-\-clear\fR
+Delete any stored API key for this profile from the OS keychain
+.RE
+.TP
+\fBbroomie config llm use\fR
+Select the active BYOK LLM profile by ID
+.RS
+.TP
+\fIID\fR
+Target BYOK LLM profile identifier
+.TP
+\fB\-\-enable\fR
+Also enable outbound BYOK LLM usage (`llm.enabled = true`)
+.RE
+.TP
+\fBbroomie config llm enable\fR
+Enable outbound BYOK LLM explanations (`llm.enabled = true`)
+.TP
+\fBbroomie config llm disable\fR
+Disable outbound BYOK LLM explanations (`llm.enabled = false`)
+.TP
+\fBbroomie config llm models\fR
+List available models advertised by a BYOK LLM profile (defaults to active profile)
+.RS
+.TP
+\fIID\fR
+Optional profile ID (defaults to active profile)
+.RE
+.TP
+\fBbroomie config llm test\fR
+Run a live connectivity and structured\-output test against a BYOK LLM profile
+.RS
+.TP
+\fIID\fR
+Optional profile ID (defaults to active profile)
+.RE
+.TP
+\fBbroomie config llm remove\fR
+Remove a BYOK LLM profile from config.toml (and delete its OS keychain key unless \-\-keep\-key)
+.RS
+.TP
+\fIID\fR
+Target BYOK LLM profile identifier
+.TP
+\fB\-\-keep\-key\fR
+Keep the stored API key in the OS keychain after removing the profile
+.RE
+.RE
 .RE
 .TP
 \fBbroomie diagnostics\fR
@@ -2792,6 +2954,33 @@ Preview the resolved argv without executing the hook command
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
+.RE
+.RE
+.TP
+\fBbroomie backups\fR
+Inspect local backup freshness, stale locks, and restore readiness (read\-only)
+.RS
+.TP
+\fBbroomie backups status\fR
+Audit local backup freshness, stale repository locks, and restore readiness (read\-only)
+.RE
+.TP
+\fBbroomie skill\fR
+Install Broomie's official cross\-harness Agent Skill (`SKILL.md`)
+.RS
+.TP
+\fBbroomie skill install\fR
+Install the embedded official Broomie Agent Skill (`SKILL.md`) to agent harness directories
+.RS
+.TP
+\fB\-\-harness\fR \fIHARNESS\fR
+Target coding\-agent harness (`claude`, `codex`, `cursor`, `antigravity`, or `all`; defaults to `all`)
+.TP
+\fB\-\-dir\fR \fIPATH\fR
+Install directly into a custom skills directory instead of standard harness locations
+.TP
+\fB\-\-dry\-run\fR
+Preview destination paths without writing files
 .RE
 .RE
 .TP

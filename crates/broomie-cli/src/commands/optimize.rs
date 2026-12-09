@@ -12,7 +12,8 @@ use miette::{IntoDiagnostic, miette};
 use crate::cli::{OptimizeApplyArgs, OptimizeArgs, OptimizeSubcommand, OptimizeWslCompactArgs};
 use crate::commands::{
     ConfirmPolicy, ElevationAttempt, ElevationRetryConfig, ElevationRetryOutcome, PasswordPolicy,
-    execute_with_elevation_retries, run_command, run_command_core,
+    execute_with_elevation_retries, resolve_pre_mutation_mode, run_command, run_command_core,
+    run_with_pre_mutation_mode,
 };
 use crate::output::{
     CliExitError, cli_tr, cli_tr_fmt, cli_tr_plural_fmt, format_bytes, format_number, write_json,
@@ -375,25 +376,36 @@ async fn run_apply(
                 }
             }
 
+            let pre_mutation_override = resolve_pre_mutation_mode(args.snapshot, args.no_snapshot)?;
             let profile_info = backend.profile();
             let apply_events = if is_elevated && profile_info.privilege == PrivilegeLevel::User {
-                execute_elevated_optimization(
+                run_with_pre_mutation_mode(
                     backend,
-                    password_policy,
-                    rec.clone(),
-                    args.elevate,
-                    args.password_stdin,
-                    &profile_info,
+                    pre_mutation_override,
+                    false,
+                    execute_elevated_optimization(
+                        backend,
+                        password_policy,
+                        rec.clone(),
+                        args.elevate,
+                        args.password_stdin,
+                        &profile_info,
+                    ),
                 )
                 .await?
             } else {
-                run_command(
+                run_with_pre_mutation_mode(
                     backend,
-                    CoreCommand::ApplyOptimization {
-                        recommendation: Box::new(rec.clone()),
-                        dry_run: false,
-                        credential: ElevationCredential::NativePrompt,
-                    },
+                    pre_mutation_override,
+                    false,
+                    run_command(
+                        backend,
+                        CoreCommand::ApplyOptimization {
+                            recommendation: Box::new(rec.clone()),
+                            dry_run: false,
+                            credential: ElevationCredential::NativePrompt,
+                        },
+                    ),
                 )
                 .await?
             };
