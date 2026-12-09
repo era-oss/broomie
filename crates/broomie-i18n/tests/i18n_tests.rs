@@ -2328,17 +2328,37 @@ fn m5b_seven_language_plural_rules_formatters_and_fallbacks() {
     assert_eq!(format_date(Language::Fr, dt), "09/12/2026");
     assert_eq!(format_date(Language::Es, dt), "09/12/2026");
 
-    // Unpopulated keys fall back cleanly to En without returning Unknown sentinel
-    for lang in [
-        Language::Ja,
-        Language::ZhCn,
-        Language::De,
-        Language::Fr,
-        Language::Es,
+    // All 7 languages return their real localized string for `nav.hub.overview`
+    for (lang, expected) in [
+        (Language::En, "Overview"),
+        (Language::Vi, "Tổng quan"),
+        (Language::Ja, "概要"),
+        (Language::ZhCn, "概览"),
+        (Language::De, "Übersicht"),
+        (Language::Fr, "Vue d'ensemble"),
+        (Language::Es, "Resumen"),
+    ] {
+        assert_eq!(tr(lang, "nav.hub.overview"), expected);
+    }
+
+    // Missing/blank localized entries fall back cleanly to En, and unregistered keys return the language sentinel
+    for (lang, sentinel) in [
+        (Language::Vi, "Không rõ"),
+        (Language::Ja, "不明"),
+        (Language::ZhCn, "未知"),
+        (Language::De, "Unbekannt"),
+        (Language::Fr, "Inconnu"),
+        (Language::Es, "Desconocido"),
     ] {
         assert_eq!(
-            tr(lang, "nav.hub.overview"),
-            tr(Language::En, "nav.hub.overview")
+            broomie_i18n::resolve_translation(lang, Some("English Fallback"), None),
+            "English Fallback"
         );
+        assert_eq!(
+            broomie_i18n::resolve_translation(lang, Some("English Fallback"), Some("   ")),
+            "English Fallback"
+        );
+        assert_eq!(tr(lang, "missing.unregistered.key"), sentinel);
     }
+    assert_eq!(tr(Language::En, "missing.unregistered.key"), "Unknown");
 }

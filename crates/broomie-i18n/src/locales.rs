@@ -122,8 +122,8 @@ mod tests {
     use super::*;
     use crate::{ALL_KEYS, ALL_PLURAL_KEYS, tables};
 
-    /// Wave 5C flips this to `true` once all 5 TSV locale packs are 100% populated.
-    const REQUIRE_FULL_5LANG_COVERAGE: bool = false;
+    /// All 5 TSV locale packs (`ja`, `zh-CN`, `de`, `fr`, `es`) must have 100% key parity.
+    const REQUIRE_FULL_5LANG_COVERAGE: bool = true;
 
     const STD_SOURCES: [(Language, &str, &str); 5] = [
         (Language::Ja, "ja.tsv", JA_STD),

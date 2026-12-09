@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "Shared English and Vietnamese localization strings and locale formatters for broomie CLI, TUI, and GUI"
+description = "Shared 7-language localization strings (EN, VI, JA, zh-CN, DE, FR, ES), CLDR plurals, and locale formatters for broomie CLI, TUI, and GUI"
 
 [lints]
 workspace = true

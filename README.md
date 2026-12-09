@@ -257,7 +257,7 @@ Broomie is an acyclic **13-crate** Rust Edition 2024 workspace (`resolver = "3"`
 | [`broomie-analyzer`](crates/broomie-analyzer) | Layer 1 | Space Lens 3.0, NTFS `$MFT`, `ncdu2`, remote `ssh://` analyzer, Media Dupes 2.0, Uninstaller 2.0 (300+ blueprints), Deep Hygiene Pack, PUP scanner, MCP Security 2.0, Secret Hygiene 2.0 |
 | [`broomie-recovery`](crates/broomie-recovery) | Layer 1 | Pro Data Recovery Stages A/B/C (`O_RDONLY`), 7-FS undelete, in-RAM LUKS2/BitLocker/FileVault unlock, ACR stitcher, Virtual RAID/SHR, `ddrescue -m`/thermal pause, `untrunc`, MACB, NSRL, CoW Vault, `.bqv` AEAD Quarantine |
 | [`broomie-core`](crates/broomie-core) | Layer 2 | UI-agnostic `CoreCommand`/`CoreEvent` bus, `SafetyGuard`, `--emit-script`, `SignedCleanupProposal`, App Sleep, remote upgrade, Emergency Evacuation, daemon & shared build fingerprint |
-| [`broomie-i18n`](crates/broomie-i18n) | Layer 2.5 | Shared English & Vietnamese (`EN`/`VI`) localization with 100% key parity |
+| [`broomie-i18n`](crates/broomie-i18n) | Layer 2.5 | Shared 7-language (`EN`/`VI`/`JA`/`zh-CN`/`DE`/`FR`/`ES`) localization with 100% key parity |
 | [`broomie-mcp`](crates/broomie-mcp) | Layer 3 | Strictly read-only stdio JSON-RPC 2.0 server (**41 tools**, zero `broomie-helper` dependency) |
 | [`broomie-tui`](crates/broomie-tui) | Layer 3 | **10-tab + overlay** `ratatui` TUI with Unicode Braille graphs, command palette & 8 themes |
 | [`broomie-gui`](crates/broomie-gui) | Layer 3 | Native GPU **6-Hub** desktop UI (`anomalyco/rune` + `rune-kit`) + Ambient Tray Popover & 15s Screen Clean |
