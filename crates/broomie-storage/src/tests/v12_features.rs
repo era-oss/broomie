@@ -1169,7 +1169,13 @@ fn process_write_batcher_debounces_flushes_and_enforces_bounded_queue() {
     // Enqueue 6 at once (> max_queued_samples=4) drops 2 oldest and keeps 4 freshest.
     let overflow: Vec<_> = (10..16).map(|p| make_sample(p, 500)).collect();
     assert_eq!(batcher.enqueue(&overflow).expect("enqueue overflow"), 4);
-    assert_eq!(batcher.shutdown().expect("shutdown flush"), 4);
+    // Since 4 >= max_batch_size (3), enqueue() wakes the worker; it may auto-flush all 4 before
+    // shutdown() locks shared state, so shutdown() returns either 4 or 0 while stats.flushed_samples == 6.
+    let flushed_on_shutdown = batcher.shutdown().expect("shutdown flush");
+    assert!(
+        flushed_on_shutdown == 4 || flushed_on_shutdown == 0,
+        "unexpected shutdown flush count: {flushed_on_shutdown}"
+    );
 
     let stats = batcher.stats();
     assert_eq!(stats.enqueued_samples, 6);
