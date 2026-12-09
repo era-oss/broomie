@@ -353,7 +353,8 @@ impl AlertNotification {
             | TriggerMetric::SwapPercent
             | TriggerMetric::NvmeTempCelsius
             | TriggerMetric::CpuTempCelsius
-            | TriggerMetric::BatteryPercent => AlertSeverity::Warning,
+            | TriggerMetric::BatteryPercent
+            | TriggerMetric::BackupStaleHours => AlertSeverity::Warning,
             TriggerMetric::PublicIpChanged => AlertSeverity::Info,
         };
         let mut metadata = BTreeMap::new();

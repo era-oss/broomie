@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
 
+use crate::backups::BackupHealthReport;
 use crate::hardware::{HardwareHealthSnapshot, SmartHealthGrade, SmartPredictiveReport};
 use crate::resources::{DiskStats, ResourceSnapshot};
 
@@ -19,6 +20,7 @@ const CRITICAL_SMART_WEAR_PERCENT: u8 = 95;
 const WARNING_SMART_WEAR_PERCENT: u8 = 80;
 const WARNING_SMART_TEMP_C: f32 = 65.0;
 const WARNING_BATTERY_HEALTH_PERCENT: f32 = 75.0;
+const WARNING_BACKUP_OVERALL_CAP: u8 = 64;
 
 const CPU_MAX_SCORE: u8 = 25;
 const MEMORY_MAX_SCORE: u8 = 25;
@@ -82,6 +84,44 @@ pub struct HealthFactor {
     pub detail: String,
 }
 
+/// Summarized backup freshness and restore-readiness state attached optionally to [`SystemHealthScore`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupReadiness {
+    /// `true` when at least one local backup provider is configured or detected.
+    pub backup_detected: bool,
+    /// Deterministic `0..=100` backup readiness score (`0` when no provider detected).
+    pub readiness_score: u8,
+    /// Rounded age in hours of the freshest detected backup, if any.
+    pub freshest_backup_age_hours: Option<u64>,
+    /// Number of configured providers exceeding staleness threshold.
+    pub stale_provider_count: usize,
+    /// Number of stale repository lock files blocking backup runs.
+    pub stale_lock_count: usize,
+    /// Number of oversized backup cache directories exceeding threshold.
+    pub oversized_cache_count: usize,
+    /// Optional pre-clean warning surfaced before bulk cleanup.
+    pub pre_clean_warning: Option<String>,
+}
+
+impl BackupReadiness {
+    /// Constructs a [`BackupReadiness`] summary from a [`BackupHealthReport`].
+    #[must_use]
+    pub fn from_report(report: &BackupHealthReport) -> Self {
+        Self {
+            backup_detected: !report.providers.is_empty(),
+            readiness_score: report.readiness_score,
+            freshest_backup_age_hours: report
+                .freshest_backup_age_hours
+                .filter(|h| h.is_finite() && *h >= 0.0)
+                .map(|h| h.round() as u64),
+            stale_provider_count: report.stale_providers.len(),
+            stale_lock_count: report.stale_locks.len(),
+            oversized_cache_count: report.oversized_caches.len(),
+            pre_clean_warning: report.pre_clean_warning.clone(),
+        }
+    }
+}
+
 /// Composite 0–100 host health assessment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemHealthScore {
@@ -93,6 +133,9 @@ pub struct SystemHealthScore {
     pub factors: Vec<HealthFactor>,
     /// Human-readable warnings for any `Warning` or `Critical` factors.
     pub warnings: Vec<String>,
+    /// Optional backup freshness and restore-readiness summary (`M3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_readiness: Option<BackupReadiness>,
 }
 
 /// Computes a deterministic 0–100 [`SystemHealthScore`] from a [`ResourceSnapshot`]
@@ -143,6 +186,7 @@ pub fn compute_health_score(
         grade: HealthGrade::from_score(score),
         factors,
         warnings,
+        backup_readiness: None,
     }
 }
 
@@ -277,6 +321,59 @@ pub fn compute_health_score_with_smart_reports(
 ) -> SystemHealthScore {
     let mut base = compute_health_score_with_hardware(snapshot, agent_anomalies, hardware);
     apply_smart_predictive_reports(&mut base, predictive_reports);
+    base
+}
+
+/// Integrates a read-only [`BackupHealthReport`] cleanly into [`SystemHealthScore`].
+///
+/// Additive and non-breaking: when no local backup provider is configured (`providers.is_empty()`),
+/// attaches [`BackupReadiness`] metadata without penalizing host telemetry scores; when configured
+/// providers have stale backups, missing snapshots, or stale locks, appends actionable warnings
+/// and caps/adjusts overall score cleanly.
+pub fn apply_backup_health_report(score: &mut SystemHealthScore, report: &BackupHealthReport) {
+    let readiness = BackupReadiness::from_report(report);
+    let has_providers = readiness.backup_detected;
+    let critical_issue = has_providers
+        && (readiness.stale_lock_count > 0
+            || readiness.freshest_backup_age_hours.is_none()
+            || readiness.readiness_score < 45);
+    let warning_issue = has_providers
+        && !critical_issue
+        && (readiness.stale_provider_count > 0
+            || readiness.oversized_cache_count > 0
+            || readiness.readiness_score < 65);
+
+    if critical_issue {
+        if let Some(ref msg) = readiness.pre_clean_warning {
+            score.warnings.push(msg.clone());
+        }
+        score.score = score.score.min(WARNING_BACKUP_OVERALL_CAP);
+        score.grade = HealthGrade::from_score(score.score);
+    } else if warning_issue && let Some(ref msg) = readiness.pre_clean_warning {
+        score.warnings.push(msg.clone());
+    }
+
+    score.backup_readiness = Some(readiness);
+}
+
+/// Computes a deterministic 0–100 [`SystemHealthScore`] incorporating hardware, predictive
+/// S.M.A.R.T., and optional backup readiness telemetry.
+pub fn compute_health_score_with_backups(
+    snapshot: &ResourceSnapshot,
+    agent_anomalies: usize,
+    hardware: Option<&HardwareHealthSnapshot>,
+    predictive_reports: &[SmartPredictiveReport],
+    backup_report: Option<&BackupHealthReport>,
+) -> SystemHealthScore {
+    let mut base = compute_health_score_with_smart_reports(
+        snapshot,
+        agent_anomalies,
+        hardware,
+        predictive_reports,
+    );
+    if let Some(report) = backup_report {
+        apply_backup_health_report(&mut base, report);
+    }
     base
 }
 
