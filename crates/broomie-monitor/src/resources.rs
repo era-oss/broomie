@@ -18,6 +18,89 @@ const TOP_PROCESS_LIMIT: usize = 10;
 #[cfg(target_os = "linux")]
 const MAX_WAKEUP_SAMPLE_PIDS: usize = 64;
 
+/// Configurable per-subsystem refresh cadence (in sample ticks) for [`ResourceMonitor`].
+///
+/// Live CPU, memory, swap, network throughput, and per-process CPU/RAM/disk-I/O deltas always
+/// refresh on every [`ResourceMonitor::sample`] tick, while expensive metadata and hardware
+/// probes refresh on independent cadences (every `N` ticks, starting on tick `0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceSampleCadence {
+    /// Refresh mounted disk list, capacity, and disk I/O every `N` ticks (`>= 1`). Default: `5`.
+    pub disk_refresh_ticks: u64,
+    /// Refresh thermal sensor components every `N` ticks (`>= 1`). Default: `3`.
+    pub component_refresh_ticks: u64,
+    /// Refresh GPU utilization backends every `N` ticks (`>= 1`). Default: `3`.
+    pub gpu_refresh_ticks: u64,
+    /// Refresh Linux `/proc/<pid>/status` context-switch wakeups every `N` ticks (`>= 1`). Default: `2`.
+    pub wakeup_refresh_ticks: u64,
+}
+
+impl Default for ResourceSampleCadence {
+    fn default() -> Self {
+        Self {
+            disk_refresh_ticks: 5,
+            component_refresh_ticks: 3,
+            gpu_refresh_ticks: 3,
+            wakeup_refresh_ticks: 2,
+        }
+    }
+}
+
+impl ResourceSampleCadence {
+    /// Returns a cadence where every probe refreshes on every single tick (`1`).
+    #[must_use]
+    pub const fn every_tick() -> Self {
+        Self {
+            disk_refresh_ticks: 1,
+            component_refresh_ticks: 1,
+            gpu_refresh_ticks: 1,
+            wakeup_refresh_ticks: 1,
+        }
+    }
+
+    /// Clamps zero intervals to `1` so modulo cadence checks never divide by zero.
+    #[must_use]
+    pub const fn normalized(self) -> Self {
+        Self {
+            disk_refresh_ticks: if self.disk_refresh_ticks == 0 {
+                1
+            } else {
+                self.disk_refresh_ticks
+            },
+            component_refresh_ticks: if self.component_refresh_ticks == 0 {
+                1
+            } else {
+                self.component_refresh_ticks
+            },
+            gpu_refresh_ticks: if self.gpu_refresh_ticks == 0 {
+                1
+            } else {
+                self.gpu_refresh_ticks
+            },
+            wakeup_refresh_ticks: if self.wakeup_refresh_ticks == 0 {
+                1
+            } else {
+                self.wakeup_refresh_ticks
+            },
+        }
+    }
+}
+
+/// Deterministic probe refresh counters exposed by [`ResourceMonitor::refresh_stats`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceRefreshStats {
+    /// Total number of [`ResourceMonitor::sample`] calls completed.
+    pub sample_count: u64,
+    /// Number of times mounted disk metadata & I/O stats were refreshed.
+    pub disk_refreshes: u64,
+    /// Number of times thermal component sensors were refreshed.
+    pub component_refreshes: u64,
+    /// Number of times GPU utilization probes were refreshed.
+    pub gpu_refreshes: u64,
+    /// Number of times per-process `/proc/<pid>/status` wakeup probes ran.
+    pub wakeup_refreshes: u64,
+}
+
 /// Qualitative energy impact tier derived from [`ProcessEnergyImpact::power_score`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EnergyImpactTier {
@@ -249,9 +332,21 @@ pub struct ResourceMonitor {
     networks: Networks,
     components: Option<Components>,
     gpus: Option<Gpus>,
+    cadence: ResourceSampleCadence,
+    stats: ResourceRefreshStats,
     last_sample_at: Instant,
+    last_disk_refresh_at: Instant,
+    cached_disks: Vec<DiskStats>,
+    cached_temps: (Option<f32>, Option<f32>),
+    cached_gpu_usage: Option<f32>,
     #[cfg(target_os = "linux")]
     prev_ctxt_switches: HashMap<u32, u64>,
+    #[cfg(target_os = "linux")]
+    cached_wakeup_rates: HashMap<u32, f64>,
+    #[cfg(target_os = "linux")]
+    last_wakeup_refresh_at: Instant,
+    #[cfg(target_os = "linux")]
+    proc_status_scratch: String,
 }
 
 impl std::fmt::Debug for ResourceMonitor {
@@ -262,15 +357,36 @@ impl std::fmt::Debug for ResourceMonitor {
             .field("networks", &self.networks.len())
             .field("has_components", &self.components.is_some())
             .field("has_gpus", &self.gpus.is_some())
+            .field("cadence", &self.cadence)
+            .field("stats", &self.stats)
             .finish()
     }
 }
 
 impl ResourceMonitor {
-    /// Initializes `sysinfo` trackers and sleeps for `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL`
-    /// after capturing the baseline so the very first [`ResourceMonitor::sample`] call
-    /// (including single-shot `broomie mcp`) produces real CPU, network, and disk-rate readings.
+    /// Initializes `sysinfo` trackers with default [`ResourceSampleCadence`] and sleeps for
+    /// `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL` after capturing the baseline so the very first
+    /// [`ResourceMonitor::sample`] call (including single-shot `broomie mcp`) produces real CPU,
+    /// network, and disk-rate readings.
     pub fn new() -> Result<Self, MonitorError> {
+        Self::new_with_options(ResourceSampleCadence::default(), true)
+    }
+
+    /// Initializes `sysinfo` trackers with a custom [`ResourceSampleCadence`], waiting for the
+    /// initial CPU baseline window so the first `sample()` call reports live CPU usage.
+    pub fn new_with_cadence(cadence: ResourceSampleCadence) -> Result<Self, MonitorError> {
+        Self::new_with_options(cadence, true)
+    }
+
+    /// Initializes `sysinfo` trackers with explicit cadence and optional baseline sleep.
+    ///
+    /// Hardware component/GPU discovery runs after the CPU baseline timestamp so its setup cost
+    /// overlaps with `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL` instead of adding extra startup delay.
+    pub fn new_with_options(
+        cadence: ResourceSampleCadence,
+        sleep_for_baseline: bool,
+    ) -> Result<Self, MonitorError> {
+        let cadence = cadence.normalized();
         let refresh = Self::system_refresh_kind();
         let system = System::new_with_specifics(refresh)
             .map_err(|e| MonitorError::Sysinfo(e.to_string()))?;
@@ -278,6 +394,8 @@ impl ResourceMonitor {
             Disks::new_with_refreshed_list().map_err(|e| MonitorError::Sysinfo(e.to_string()))?;
         let networks = Networks::new_with_refreshed_list()
             .map_err(|e| MonitorError::Sysinfo(e.to_string()))?;
+        let baseline_at = Instant::now();
+
         let components = Components::new_with_refreshed_list().ok();
         #[cfg(target_os = "linux")]
         let gpus = if linux_has_nvidia_drm() {
@@ -289,19 +407,61 @@ impl ResourceMonitor {
         #[cfg(not(target_os = "linux"))]
         let gpus = Gpus::new_with_refreshed_list().ok();
 
-        let baseline_at = Instant::now();
-        std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+        if sleep_for_baseline {
+            let remaining =
+                sysinfo::MINIMUM_CPU_UPDATE_INTERVAL.saturating_sub(baseline_at.elapsed());
+            if !remaining.is_zero() {
+                std::thread::sleep(remaining);
+            }
+        }
 
-        Ok(Self {
+        let cached_disks = collect_disks_from_sysinfo(&disks, None);
+        let mut monitor = Self {
             system,
             disks,
             networks,
             components,
             gpus,
+            cadence,
+            stats: ResourceRefreshStats::default(),
             last_sample_at: baseline_at,
+            last_disk_refresh_at: baseline_at,
+            cached_disks,
+            cached_temps: (None, None),
+            cached_gpu_usage: None,
             #[cfg(target_os = "linux")]
             prev_ctxt_switches: HashMap::new(),
-        })
+            #[cfg(target_os = "linux")]
+            cached_wakeup_rates: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            last_wakeup_refresh_at: baseline_at,
+            #[cfg(target_os = "linux")]
+            proc_status_scratch: String::with_capacity(2048),
+        };
+        monitor.cached_temps = monitor.collect_temperatures();
+        monitor.cached_gpu_usage = monitor.collect_gpu_usage();
+        Ok(monitor)
+    }
+
+    /// Returns the active [`ResourceSampleCadence`].
+    #[must_use]
+    pub const fn cadence(&self) -> ResourceSampleCadence {
+        self.cadence
+    }
+
+    /// Updates the active [`ResourceSampleCadence`].
+    pub fn set_cadence(&mut self, cadence: ResourceSampleCadence) {
+        self.cadence = cadence.normalized();
+    }
+
+    /// Returns deterministic refresh counters for all throttled telemetry probes.
+    #[must_use]
+    pub const fn refresh_stats(&self) -> ResourceRefreshStats {
+        self.stats
+    }
+
+    const fn should_refresh(tick: u64, interval: u64, force_refresh: bool) -> bool {
+        force_refresh || tick == 0 || tick.is_multiple_of(interval)
     }
 
     fn system_refresh_kind() -> RefreshKind {
@@ -316,17 +476,32 @@ impl ResourceMonitor {
             )
     }
 
-    /// Refreshes all telemetry trackers and returns a [`ResourceSnapshot`].
+    /// Refreshes live telemetry and cadence-throttled heavy probes, returning a [`ResourceSnapshot`].
     pub fn sample(&mut self) -> ResourceSnapshot {
+        self.sample_with_force(false)
+    }
+
+    /// Forces an immediate refresh of all probes (disks, sensors, GPUs, and wakeups) regardless
+    /// of tick cadence.
+    pub fn force_refresh(&mut self) -> ResourceSnapshot {
+        self.sample_with_force(true)
+    }
+
+    /// Refreshes telemetry trackers with optional `force_refresh` override for deterministic tests
+    /// and on-demand manual refreshes.
+    pub fn sample_with_force(&mut self, force_refresh: bool) -> ResourceSnapshot {
+        let tick = self.stats.sample_count;
+        let refresh_disks =
+            Self::should_refresh(tick, self.cadence.disk_refresh_ticks, force_refresh);
+        let refresh_components =
+            Self::should_refresh(tick, self.cadence.component_refresh_ticks, force_refresh);
+        let refresh_gpus =
+            Self::should_refresh(tick, self.cadence.gpu_refresh_ticks, force_refresh);
+        let refresh_wakeups =
+            Self::should_refresh(tick, self.cadence.wakeup_refresh_ticks, force_refresh);
+
         self.system.refresh_specifics(Self::system_refresh_kind());
-        self.disks.refresh(true);
-        self.networks.refresh(true);
-        if let Some(ref mut comps) = self.components {
-            comps.refresh(true);
-        }
-        if let Some(ref mut gpu_list) = self.gpus {
-            gpu_list.refresh(true);
-        }
+        self.networks.refresh(refresh_disks);
 
         let now_instant = Instant::now();
         let dt_secs = now_instant
@@ -334,6 +509,33 @@ impl ResourceMonitor {
             .as_secs_f64()
             .max(0.001);
         self.last_sample_at = now_instant;
+
+        if refresh_disks {
+            self.disks.refresh(true);
+            let disk_dt_secs = now_instant
+                .duration_since(self.last_disk_refresh_at)
+                .as_secs_f64()
+                .max(0.001);
+            self.last_disk_refresh_at = now_instant;
+            self.cached_disks = self.collect_disks(disk_dt_secs);
+            self.stats.disk_refreshes = self.stats.disk_refreshes.saturating_add(1);
+        }
+
+        if refresh_components {
+            if let Some(ref mut comps) = self.components {
+                comps.refresh(force_refresh || tick == 0);
+            }
+            self.cached_temps = self.collect_temperatures();
+            self.stats.component_refreshes = self.stats.component_refreshes.saturating_add(1);
+        }
+
+        if refresh_gpus {
+            if let Some(ref mut gpu_list) = self.gpus {
+                gpu_list.refresh(force_refresh || tick == 0);
+            }
+            self.cached_gpu_usage = self.collect_gpu_usage();
+            self.stats.gpu_refreshes = self.stats.gpu_refreshes.saturating_add(1);
+        }
 
         let cpu_total_percent = self.system.global_cpu_usage();
         let cpu_per_core = self.system.cpus().iter().map(|c| c.usage()).collect();
@@ -352,10 +554,13 @@ impl ResourceMonitor {
         let net_rx_bytes_per_sec = net_rx_bytes as f64 / dt_secs;
         let net_tx_bytes_per_sec = net_tx_bytes as f64 / dt_secs;
 
-        let disks = self.collect_disks(dt_secs);
-        let (top_processes, process_energy) = self.collect_top_processes_and_energy(dt_secs);
-        let (cpu_temp_celsius, gpu_temp_celsius) = self.collect_temperatures();
-        let gpu_usage_percent = self.collect_gpu_usage();
+        let disks = self.cached_disks.clone();
+        let (top_processes, process_energy) =
+            self.collect_top_processes_and_energy(dt_secs, now_instant, refresh_wakeups);
+        let (cpu_temp_celsius, gpu_temp_celsius) = self.cached_temps;
+        let gpu_usage_percent = self.cached_gpu_usage;
+
+        self.stats.sample_count = self.stats.sample_count.saturating_add(1);
 
         ResourceSnapshot {
             captured_at: Utc::now(),
@@ -441,6 +646,8 @@ impl ResourceMonitor {
     fn collect_top_processes_and_energy(
         &mut self,
         dt_secs: f64,
+        now_instant: Instant,
+        refresh_wakeups: bool,
     ) -> (Vec<TopProcessEntry>, Vec<ProcessEnergyImpact>) {
         struct RawProc {
             pid: u32,
@@ -488,25 +695,49 @@ impl ResourceMonitor {
         });
 
         #[cfg(target_os = "linux")]
-        let top_pids: Vec<u32> = raw_procs
-            .iter()
-            .take(MAX_WAKEUP_SAMPLE_PIDS)
-            .map(|p| p.pid)
-            .collect();
-        #[cfg(target_os = "linux")]
-        let wakeups_by_pid = self.sample_linux_wakeups_per_sec(&top_pids, dt_secs);
+        if refresh_wakeups {
+            let top_pids: Vec<u32> = raw_procs
+                .iter()
+                .enumerate()
+                .filter(|(idx, p)| {
+                    *idx < TOP_PROCESS_LIMIT
+                        || (p.cpu_percent.is_finite() && p.cpu_percent > 0.0)
+                        || p.disk_io_bytes_per_sec > 0.0
+                })
+                .take(MAX_WAKEUP_SAMPLE_PIDS)
+                .map(|(_, p)| p.pid)
+                .collect();
+            let wakeup_dt_secs = now_instant
+                .duration_since(self.last_wakeup_refresh_at)
+                .as_secs_f64()
+                .max(0.001);
+            self.last_wakeup_refresh_at = now_instant;
+            self.cached_wakeup_rates = self.sample_linux_wakeups_per_sec(&top_pids, wakeup_dt_secs);
+            self.stats.wakeup_refreshes = self.stats.wakeup_refreshes.saturating_add(1);
+        }
         #[cfg(not(target_os = "linux"))]
-        let wakeups_by_pid: std::collections::HashMap<u32, f64> = std::collections::HashMap::new();
+        {
+            let _ = now_instant;
+            if refresh_wakeups {
+                self.stats.wakeup_refreshes = self.stats.wakeup_refreshes.saturating_add(1);
+            }
+        }
 
         let energy_inputs: Vec<ProcessEnergyInput> = raw_procs
             .iter()
-            .map(|p| ProcessEnergyInput {
-                pid: p.pid,
-                name: p.name.clone(),
-                cpu_percent: p.cpu_percent,
-                wakeups_per_sec: wakeups_by_pid.get(&p.pid).copied().unwrap_or(0.0),
-                disk_io_bytes_per_sec: p.disk_io_bytes_per_sec,
-                gpu_busy_percent: None,
+            .map(|p| {
+                #[cfg(target_os = "linux")]
+                let wakeups_per_sec = self.cached_wakeup_rates.get(&p.pid).copied().unwrap_or(0.0);
+                #[cfg(not(target_os = "linux"))]
+                let wakeups_per_sec = 0.0;
+                ProcessEnergyInput {
+                    pid: p.pid,
+                    name: p.name.clone(),
+                    cpu_percent: p.cpu_percent,
+                    wakeups_per_sec,
+                    disk_io_bytes_per_sec: p.disk_io_bytes_per_sec,
+                    gpu_busy_percent: None,
+                }
             })
             .collect();
 
@@ -516,7 +747,10 @@ impl ResourceMonitor {
             .into_iter()
             .take(TOP_PROCESS_LIMIT)
             .map(|p| {
-                let wakeups = wakeups_by_pid.get(&p.pid).copied().unwrap_or(0.0);
+                #[cfg(target_os = "linux")]
+                let wakeups = self.cached_wakeup_rates.get(&p.pid).copied().unwrap_or(0.0);
+                #[cfg(not(target_os = "linux"))]
+                let wakeups = 0.0;
                 let (score, _) = compute_process_energy_score(
                     p.cpu_percent,
                     wakeups,
@@ -539,12 +773,25 @@ impl ResourceMonitor {
 
     #[cfg(target_os = "linux")]
     fn sample_linux_wakeups_per_sec(&mut self, pids: &[u32], dt_secs: f64) -> HashMap<u32, f64> {
+        use std::fmt::Write as _;
+        use std::io::Read as _;
+
         let mut next_switches = HashMap::with_capacity(pids.len());
         let mut rates = HashMap::with_capacity(pids.len());
+        let mut path_buf = String::with_capacity(32);
+
         for &pid in pids.iter().take(MAX_WAKEUP_SAMPLE_PIDS) {
-            let path = format!("/proc/{pid}/status");
-            if let Ok(raw) = std::fs::read_to_string(path)
-                && let Some(total) = crate::sensors::parse_linux_proc_status_ctxt_switches(&raw)
+            path_buf.clear();
+            if write!(&mut path_buf, "/proc/{pid}/status").is_err() {
+                continue;
+            }
+            let Ok(mut file) = std::fs::File::open(&path_buf) else {
+                continue;
+            };
+            self.proc_status_scratch.clear();
+            if file.read_to_string(&mut self.proc_status_scratch).is_ok()
+                && let Some(total) =
+                    crate::sensors::parse_linux_proc_status_ctxt_switches(&self.proc_status_scratch)
             {
                 if let Some(&prev) = self.prev_ctxt_switches.get(&pid)
                     && total >= prev

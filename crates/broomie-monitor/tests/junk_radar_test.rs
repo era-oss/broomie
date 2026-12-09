@@ -2,8 +2,9 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use broomie_monitor::{
-    IoTracker, JunkReport, MonitorError, TimerCommandRunner, build_junk_report,
-    capture_hot_dir_snapshots, install_radar_timer, radar_timer_status, uninstall_radar_timer,
+    IoTracker, JunkReport, MonitorError, SnapshotOptions, TimerCommandRunner, build_junk_report,
+    capture_hot_dir_snapshots, capture_hot_dir_snapshots_with_options, collect_watch_candidates,
+    install_radar_timer, radar_timer_status, uninstall_radar_timer,
 };
 use broomie_platform::{
     LinuxDistro, OsKind, PlatformProfile, ProcessInfo, ProcessStatus, StandardPaths,
@@ -243,8 +244,10 @@ fn hot_dir_snapshotter_avoids_double_counting_nested_cache_dirs() {
     let cache_root = paths.home.join(".cache");
     let pip_cache = cache_root.join("pip");
     std::fs::create_dir_all(&pip_cache).unwrap();
-    std::fs::write(cache_root.join("top.bin"), vec![1u8; 1000]).unwrap();
-    std::fs::write(pip_cache.join("wheel.whl"), vec![2u8; 4000]).unwrap();
+    let top_path = cache_root.join("top.bin");
+    let wheel_path = pip_cache.join("wheel.whl");
+    std::fs::write(&top_path, vec![1u8; 1000]).unwrap();
+    std::fs::write(&wheel_path, vec![2u8; 4000]).unwrap();
 
     let profile = PlatformProfile::detect();
     let snaps = capture_hot_dir_snapshots(&paths, &profile);
@@ -258,8 +261,36 @@ fn hot_dir_snapshotter_avoids_double_counting_nested_cache_dirs() {
         .find(|s| s.dir_path == pip_cache.to_string_lossy())
         .expect("pip cache snap");
 
-    assert_eq!(pip_snap.size_bytes, 4000);
-    assert_eq!(root_snap.size_bytes, 1000);
+    assert_eq!(
+        pip_snap.size_bytes,
+        expected_physical_file_bytes(&wheel_path)
+    );
+    assert_eq!(pip_snap.file_count, 1);
+    assert_eq!(
+        root_snap.size_bytes,
+        expected_physical_file_bytes(&top_path)
+    );
+    assert_eq!(root_snap.file_count, 1);
+}
+
+fn expected_physical_file_bytes(path: &std::path::Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        panic!("symlink_metadata failed for {}", path.display());
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.blocks().saturating_mul(512)
+    }
+    #[cfg(not(unix))]
+    {
+        let len = meta.len();
+        if len == 0 {
+            0
+        } else {
+            len.div_ceil(4096).saturating_mul(4096)
+        }
+    }
 }
 
 #[test]
@@ -302,10 +333,15 @@ fn snapshotter_omits_capped_dirs_and_respects_exclusions_without_symlinks() {
     std::fs::create_dir_all(&pip_cache).unwrap();
     std::fs::create_dir_all(&sub_cache).unwrap();
 
+    let mut expected_sub_bytes = 0_u64;
     for i in 0..20 {
-        std::fs::write(sub_cache.join(format!("file_{i:02}.bin")), vec![1u8; 256]).unwrap();
+        let p = sub_cache.join(format!("file_{i:02}.bin"));
+        std::fs::write(&p, vec![1u8; 256]).unwrap();
+        expected_sub_bytes = expected_sub_bytes.saturating_add(expected_physical_file_bytes(&p));
     }
-    std::fs::write(pip_cache.join("wheel.whl"), vec![2u8; 4096]).unwrap();
+    let wheel_path = pip_cache.join("wheel.whl");
+    std::fs::write(&wheel_path, vec![2u8; 4096]).unwrap();
+    let expected_wheel_bytes = expected_physical_file_bytes(&wheel_path);
 
     // Symlink inside ~/.cache pointing outside must never be followed.
     let outside = tmp.path().join("outside");
@@ -316,7 +352,7 @@ fn snapshotter_omits_capped_dirs_and_respects_exclusions_without_symlinks() {
 
     let profile = PlatformProfile::detect();
 
-    // With entry cap 10, `cache_root` (>20 entries) hits the cap and must be omitted cleanly,
+    // With explicit entry cap 10, `cache_root` (>20 entries) hits the cap and must be omitted cleanly,
     // while `pip_cache` (1 entry) is still recorded.
     let capped_snaps = capture_hot_dir_snapshots_with_entry_limit(&paths, &profile, 10);
     assert!(
@@ -329,15 +365,210 @@ fn snapshotter_omits_capped_dirs_and_respects_exclusions_without_symlinks() {
         .iter()
         .find(|s| s.dir_path == pip_cache.to_string_lossy())
         .expect("pip snap within cap");
-    assert_eq!(pip_snap.size_bytes, 4096);
+    assert_eq!(pip_snap.size_bytes, expected_wheel_bytes);
 
-    // With entry cap 100, `cache_root` succeeds with exact byte total (20 * 256 = 5120),
+    // With entry cap 100, `cache_root` succeeds with exact physical byte total,
     // excluding `pip_cache` (via canonical root + relative join) and `sym_outside`.
     let full_snaps = capture_hot_dir_snapshots_with_entry_limit(&paths, &profile, 100);
     let root_snap = full_snaps
         .iter()
         .find(|s| s.dir_path == cache_root.to_string_lossy())
         .expect("uncapped cache root snap");
-    assert_eq!(root_snap.size_bytes, 20 * 256);
+    assert_eq!(root_snap.size_bytes, expected_sub_bytes);
     assert_eq!(root_snap.file_count, 20);
+}
+
+#[test]
+fn capture_hot_dir_snapshots_streams_over_50k_entries_and_deep_nesting() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().join("home"));
+    let registry_dir = paths.home.join(".cargo").join("registry");
+    let src_dir = registry_dir.join("src");
+    std::fs::create_dir_all(&src_dir).expect("create cargo registry src");
+
+    // Populate 52,000 zero-byte entries across 104 shards (exceeding old 50,000 hard drop).
+    for shard in 0..104_usize {
+        let shard_dir = src_dir.join(format!("shard_{shard:03}"));
+        std::fs::create_dir_all(&shard_dir).expect("create shard");
+        for idx in 0..500_usize {
+            std::fs::File::create(shard_dir.join(format!("f_{idx:03}.rs"))).expect("create file");
+        }
+    }
+
+    // Also place a real file 12 levels deep (exceeding old MAX_DIR_DEPTH = 8).
+    let mut deep_dir = registry_dir.clone();
+    for lvl in 1..=12 {
+        deep_dir = deep_dir.join(format!("d{lvl}"));
+    }
+    std::fs::create_dir_all(&deep_dir).expect("create depth 12");
+    let deep_file = deep_dir.join("deep.crate");
+    std::fs::write(&deep_file, vec![7u8; 4096]).expect("write deep file");
+    let expected_deep_bytes = expected_physical_file_bytes(&deep_file);
+
+    let profile = PlatformProfile::detect();
+    let snaps = capture_hot_dir_snapshots(&paths, &profile);
+    let reg_snap = snaps
+        .iter()
+        .find(|s| s.dir_path == registry_dir.to_string_lossy())
+        .expect("52k-entry registry snapshot must not be dropped");
+
+    assert_eq!(reg_snap.file_count, 52_001);
+    assert_eq!(reg_snap.size_bytes, expected_deep_bytes);
+    assert_eq!(reg_snap.category, "DevCache");
+
+    // Bounded hardlink tracking still dedups repeated hardlinks without unbounded growth.
+    let dedup_tmp = TempDir::new().expect("dedup tempdir");
+    let dedup_paths = StandardPaths::for_home(dedup_tmp.path().to_path_buf());
+    let hf_dir = dedup_paths.home.join(".cache").join("huggingface");
+    std::fs::create_dir_all(&hf_dir).expect("create hf dir");
+    let orig = hf_dir.join("weights.bin");
+    std::fs::write(&orig, vec![3u8; 8192]).expect("write weights");
+    std::fs::hard_link(&orig, hf_dir.join("weights_link.bin")).expect("hardlink");
+    let opts = SnapshotOptions {
+        max_tracked_hardlinks: 1,
+        ..SnapshotOptions::default()
+    };
+    let hl_snaps = capture_hot_dir_snapshots_with_options(&dedup_paths, &profile, &opts);
+    let hf_snap = hl_snaps
+        .iter()
+        .find(|s| s.dir_path == hf_dir.to_string_lossy())
+        .expect("hf snap");
+    assert_eq!(hf_snap.file_count, 1);
+    assert_eq!(hf_snap.size_bytes, expected_physical_file_bytes(&orig));
+}
+
+#[cfg(unix)]
+#[test]
+fn snapshotter_measures_allocated_blocks_instead_of_apparent_sparse_len() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().join("home"));
+    let ollama_dir = paths.home.join(".ollama");
+    std::fs::create_dir_all(&ollama_dir).expect("create ollama dir");
+
+    let sparse_path = ollama_dir.join("sparse_model.gguf");
+    let sparse_file = std::fs::File::create(&sparse_path).expect("create sparse");
+    sparse_file
+        .set_len(8 * 1024 * 1024)
+        .expect("set sparse apparent length");
+
+    let real_path = ollama_dir.join("manifest.json");
+    std::fs::write(&real_path, vec![5u8; 4096]).expect("write manifest");
+    let expected_real_bytes = expected_physical_file_bytes(&real_path);
+
+    let profile = PlatformProfile::detect();
+    let snaps = capture_hot_dir_snapshots(&paths, &profile);
+    let ollama_snap = snaps
+        .iter()
+        .find(|s| s.dir_path == ollama_dir.to_string_lossy())
+        .expect("ollama snap");
+
+    assert_eq!(ollama_snap.file_count, 2);
+    assert_eq!(ollama_snap.category, "AiModel");
+    assert_eq!(ollama_snap.size_bytes, expected_real_bytes);
+    assert!(
+        ollama_snap.size_bytes < 1024 * 1024,
+        "8 MiB sparse hole must not report apparent 8 MiB: {}",
+        ollama_snap.size_bytes
+    );
+}
+
+#[test]
+fn collect_watch_candidates_covers_var_log_docker_wsl_ollama_and_huggingface() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().join("home"));
+
+    // Linux candidates (with and without system roots)
+    let mut linux_profile = PlatformProfile::detect();
+    linux_profile.os = OsKind::Linux(LinuxDistro::Ubuntu);
+
+    let user_only_linux = collect_watch_candidates(&paths, &linux_profile, false);
+    assert!(
+        user_only_linux
+            .iter()
+            .any(|(p, cat)| p == &paths.home.join(".ollama") && *cat == "AiModel")
+    );
+    assert!(
+        user_only_linux
+            .iter()
+            .any(|(p, cat)| p == &paths.home.join(".cache/huggingface") && *cat == "AiModel")
+    );
+    assert!(
+        user_only_linux
+            .iter()
+            .any(|(p, cat)| p == &paths.home.join(".local/share/docker") && *cat == "Container")
+    );
+    assert!(
+        !user_only_linux
+            .iter()
+            .any(|(p, _)| p == &PathBuf::from("/var/log"))
+    );
+
+    let full_linux = collect_watch_candidates(&paths, &linux_profile, true);
+    assert!(
+        full_linux
+            .iter()
+            .any(|(p, cat)| p == &PathBuf::from("/var/log") && *cat == "Logs")
+    );
+    assert!(
+        full_linux
+            .iter()
+            .any(|(p, cat)| p == &PathBuf::from("/var/lib/docker") && *cat == "Container")
+    );
+
+    // macOS candidates
+    let mut mac_profile = PlatformProfile::detect();
+    mac_profile.os = OsKind::MacOs {
+        version: "15.0".to_string(),
+    };
+    let full_mac = collect_watch_candidates(&paths, &mac_profile, true);
+    assert!(
+        full_mac
+            .iter()
+            .any(|(p, cat)| p == &PathBuf::from("/var/log") && *cat == "Logs")
+    );
+    assert!(full_mac.iter().any(|(p, cat)| {
+        p == &paths.home.join("Library/Containers/com.docker.docker/Data") && *cat == "Container"
+    }));
+    assert!(
+        full_mac
+            .iter()
+            .any(|(p, cat)| p == &paths.home.join(".ollama") && *cat == "AiModel")
+    );
+
+    // Windows candidates including WSL distro LocalState\ext4.vhdx detection
+    let wsl_local_state = paths
+        .home
+        .join("AppData")
+        .join("Local")
+        .join("Packages")
+        .join("CanonicalGroupLimited.Ubuntu_79rhkp1fndgsc")
+        .join("LocalState");
+    std::fs::create_dir_all(&wsl_local_state).expect("create wsl state");
+    std::fs::write(wsl_local_state.join("ext4.vhdx"), b"vhdx").expect("write marker");
+
+    let mut win_profile = PlatformProfile::detect();
+    win_profile.os = OsKind::Windows {
+        build: "26100".to_string(),
+    };
+    let full_win = collect_watch_candidates(&paths, &win_profile, true);
+    assert!(
+        full_win
+            .iter()
+            .any(|(p, cat)| p == &paths.home.join("AppData/Local/Docker") && *cat == "Container")
+    );
+    assert!(
+        full_win
+            .iter()
+            .any(|(p, cat)| p == &paths.home.join("AppData/Local/lxss") && *cat == "Container")
+    );
+    assert!(
+        full_win
+            .iter()
+            .any(|(p, cat)| p == &paths.home.join("AppData/Local/Ollama") && *cat == "AiModel")
+    );
+    assert!(
+        full_win
+            .iter()
+            .any(|(p, cat)| p == &wsl_local_state && *cat == "Container")
+    );
 }
