@@ -12,7 +12,7 @@ use ratatui::widgets::{Block, BorderType, Borders, ListItem, Paragraph, Wrap};
 use crate::action::Action;
 use crate::app::{
     AiModelListRow, AppState, DevEcosystem, DevInfraRow, DevSortBy, DevSubView, FocusPane,
-    GitHygieneRow, classify_dev_ecosystem,
+    GitHygieneRow, UiModelLabelExt, classify_dev_ecosystem,
 };
 use crate::components::widgets::{
     FilterPillSpec, SortBarSpec, activity_badge, checkbox_span_with, compute_viewport_window,

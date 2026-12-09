@@ -10,8 +10,8 @@ use ratatui::widgets::{Block, BorderType, Borders, ListItem, Paragraph, Wrap};
 
 use crate::action::Action;
 use crate::app::{
-    AppState, CleanerCategoryFilter, CleanerSubView, CleanupSortBy, CloudSortBy, DomainFilterMode,
-    FocusPane,
+    AppState, CleanerCategoryFilter, CleanerSubView, CleanupSortBy, CleanupSortOsTracesLabelExt,
+    CloudSortBy, DomainFilterMode, FocusPane, UiModelLabelExt,
 };
 use crate::components::widgets::{
     FilterPillSpec, SortBarSpec, checkbox_span_with, compute_viewport_window, display_width,

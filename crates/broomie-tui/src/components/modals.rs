@@ -6,12 +6,13 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Cell, Clear, List, ListItem, Paragraph, Row, Table, Wrap,
 };
 
+use crate::action::Action;
 use crate::app::{
     AppState, ConfirmAction, LogsJobsOverlayTab, StatusLevel, TabId, ToolsSubView, clamp_index,
     format_elapsed_compact,
 };
 use crate::components::widgets::{
-    compute_viewport_window, format_bytes, format_elevation_tool_label, glyphs,
+    compute_viewport_window, display_width, format_bytes, format_elevation_tool_label, glyphs,
     render_windowed_table, truncate_display, wrapped_line_count,
 };
 use crate::i18n::{tr, tr_pick};
@@ -82,7 +83,45 @@ fn adaptive_modal_rect(area: Rect, percent_x: u16, percent_y: u16, min_w: u16, m
     Rect::new(x, y, width, height)
 }
 
-fn render_running_apps_blocker_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+fn render_modal_button_bar(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    buttons: Vec<(Span<'static>, Option<Action>)>,
+    bg_style: Style,
+    out_areas: &mut Vec<(Action, Rect)>,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let mut cur_x = area.x;
+    let mut cur_y = area.y;
+    let mut spans = Vec::with_capacity(buttons.len());
+    for (span, opt_action) in buttons {
+        let w = (display_width(&span.content) as u16).max(1);
+        if cur_x > area.x && cur_x.saturating_add(w) > area.right() {
+            cur_y = cur_y.saturating_add(1);
+            cur_x = area.x;
+        }
+        if cur_y < area.bottom() {
+            let hit_w = w.min(area.right().saturating_sub(cur_x));
+            if let Some(action) = opt_action
+                && hit_w > 0
+            {
+                out_areas.push((action, Rect::new(cur_x, cur_y, hit_w, 1)));
+            }
+            cur_x = cur_x.saturating_add(w);
+        }
+        spans.push(span);
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(spans))
+            .wrap(Wrap { trim: false })
+            .style(bg_style),
+        area,
+    );
+}
+
+fn render_running_apps_blocker_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let Some(modal) = &state.running_apps_modal else {
         return;
     };
@@ -107,6 +146,7 @@ fn render_running_apps_blocker_modal(frame: &mut Frame<'_>, area: Rect, state: &
     frame.render_widget(block, popup);
 
     if inner.width == 0 || inner.height == 0 {
+        state.modal_popup_area = popup;
         return;
     }
 
@@ -115,6 +155,7 @@ fn render_running_apps_blocker_modal(frame: &mut Frame<'_>, area: Rect, state: &
         .constraints([Constraint::Min(3), Constraint::Length(2)])
         .split(inner);
 
+    let has_groups = !modal.report.groups.is_empty();
     let selected = clamp_index(modal.selected_group, modal.report.groups.len());
     let items: Vec<ListItem<'_>> = modal
         .report
@@ -162,9 +203,13 @@ fn render_running_apps_blocker_modal(frame: &mut Frame<'_>, area: Rect, state: &
         .style(palette.elevated_surface_style()),
         chunks[1],
     );
+    state.modal_popup_area = popup;
+    if has_groups {
+        state.modal_list_area = chunks[0];
+    }
 }
 
-fn render_prompt_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+fn render_prompt_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let Some(prompt) = &state.prompt_modal else {
         return;
     };
@@ -187,6 +232,7 @@ fn render_prompt_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     frame.render_widget(block, popup);
 
     if inner.width == 0 || inner.height == 0 {
+        state.modal_popup_area = popup;
         return;
     }
 
@@ -234,15 +280,26 @@ fn render_prompt_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         tr_pick(state.language, "[Enter] Submit", "[Enter] Xác nhận"),
         tr_pick(state.language, "[Esc] Cancel", "[Esc] Hủy"),
     );
-    let footer = Line::from(vec![
-        Span::styled(format!(" {ok_lbl} "), palette.pill_success_style()),
-        Span::raw("  "),
-        Span::styled(format!(" {cancel_lbl} "), palette.pill_secondary_style()),
-    ]);
-    frame.render_widget(
-        Paragraph::new(footer).style(palette.elevated_surface_style()),
+    let mut modal_actions = Vec::new();
+    render_modal_button_bar(
+        frame,
         chunks[2],
+        vec![
+            (
+                Span::styled(format!(" {ok_lbl} "), palette.pill_success_style()),
+                Some(Action::Confirm),
+            ),
+            (Span::raw("  "), None),
+            (
+                Span::styled(format!(" {cancel_lbl} "), palette.pill_secondary_style()),
+                Some(Action::Cancel),
+            ),
+        ],
+        palette.elevated_surface_style(),
+        &mut modal_actions,
     );
+    state.modal_popup_area = popup;
+    state.modal_action_areas = modal_actions;
 }
 
 fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -482,25 +539,41 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
             " [Space] Toggle  [a] All ",
             " [Space] Chọn/Bỏ  [a] Tất cả ",
         );
-        let footer_line = Line::from(vec![
-            Span::styled(
-                format!(" {} ", tr(language, "modal.btn_confirm")),
-                palette.pill_success_style(),
-            ),
-            Span::raw(" "),
-            Span::styled(toggle_hint, palette.pill_secondary_style()),
-            Span::raw(" "),
-            Span::styled(
-                format!(" {} ", tr(language, "modal.btn_cancel")),
-                palette.pill_secondary_style(),
-            ),
-        ]);
-        frame.render_widget(
-            Paragraph::new(footer_line)
-                .wrap(Wrap { trim: false })
-                .style(palette.elevated_surface_style()),
+        let has_leftover_list = !review.scanning && !review.leftovers.is_empty();
+        let mut modal_actions = Vec::new();
+        render_modal_button_bar(
+            frame,
             chunks[2],
+            vec![
+                (
+                    Span::styled(
+                        format!(" {} ", tr(language, "modal.btn_confirm")),
+                        palette.pill_success_style(),
+                    ),
+                    Some(Action::Confirm),
+                ),
+                (Span::raw(" "), None),
+                (
+                    Span::styled(toggle_hint, palette.pill_secondary_style()),
+                    Some(Action::ToggleSelect),
+                ),
+                (Span::raw(" "), None),
+                (
+                    Span::styled(
+                        format!(" {} ", tr(language, "modal.btn_cancel")),
+                        palette.pill_secondary_style(),
+                    ),
+                    Some(Action::Cancel),
+                ),
+            ],
+            palette.elevated_surface_style(),
+            &mut modal_actions,
         );
+        state.modal_popup_area = popup;
+        if has_leftover_list {
+            state.modal_list_area = chunks[1];
+        }
+        state.modal_action_areas = modal_actions;
         return;
     }
 
@@ -651,51 +724,69 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
         .style(palette.elevated_surface_style());
     frame.render_widget(body, chunks[0]);
 
-    let footer_spans = match modal.action {
+    let footer_buttons: Vec<(Span<'static>, Option<Action>)> = match modal.action {
         ConfirmAction::UpdateAvailablePrompt => {
             let key = if state.update_install_target.supports_in_app_update() {
                 "update.tui_popup_actions"
             } else {
                 "update.tui_external_popup_actions"
             };
-            vec![Span::styled(
-                format!(" {} ", tr(state.language, key)),
-                palette.pill_accent_style(),
+            vec![(
+                Span::styled(
+                    format!(" {} ", tr(state.language, key)),
+                    palette.pill_accent_style(),
+                ),
+                Some(Action::Confirm),
             )]
         }
         ConfirmAction::ForceApplyUpdate => vec![
-            Span::styled(
-                format!(" [Enter/y] {} ", tr(state.language, "update.force_btn")),
-                palette.pill_danger_style(),
+            (
+                Span::styled(
+                    format!(" [Enter/y] {} ", tr(state.language, "update.force_btn")),
+                    palette.pill_danger_style(),
+                ),
+                Some(Action::Confirm),
             ),
-            Span::raw("  "),
-            Span::styled(
-                format!(" {} ", tr(state.language, "modal.btn_cancel")),
-                palette.pill_secondary_style(),
+            (Span::raw("  "), None),
+            (
+                Span::styled(
+                    format!(" {} ", tr(state.language, "modal.btn_cancel")),
+                    palette.pill_secondary_style(),
+                ),
+                Some(Action::Cancel),
             ),
         ],
         ConfirmAction::ApplyUpdate => vec![
-            Span::styled(
-                format!(" {} ", tr(state.language, "modal.btn_confirm")),
-                if has_bg_warning {
-                    palette.muted_style()
-                } else {
-                    palette.pill_success_style()
-                },
+            (
+                Span::styled(
+                    format!(" {} ", tr(state.language, "modal.btn_confirm")),
+                    if has_bg_warning {
+                        palette.muted_style()
+                    } else {
+                        palette.pill_success_style()
+                    },
+                ),
+                Some(Action::Confirm),
             ),
-            Span::raw("  "),
-            Span::styled(
-                format!(" [f] {} ", tr(state.language, "update.force_btn")),
-                if has_bg_warning {
-                    palette.pill_danger_style()
-                } else {
-                    palette.pill_warning_style()
-                },
+            (Span::raw("  "), None),
+            (
+                Span::styled(
+                    format!(" [f] {} ", tr(state.language, "update.force_btn")),
+                    if has_bg_warning {
+                        palette.pill_danger_style()
+                    } else {
+                        palette.pill_warning_style()
+                    },
+                ),
+                Some(Action::ConfirmForceUpdate),
             ),
-            Span::raw("  "),
-            Span::styled(
-                format!(" {} ", tr(state.language, "modal.btn_cancel")),
-                palette.pill_secondary_style(),
+            (Span::raw("  "), None),
+            (
+                Span::styled(
+                    format!(" {} ", tr(state.language, "modal.btn_cancel")),
+                    palette.pill_secondary_style(),
+                ),
+                Some(Action::Cancel),
             ),
         ],
         ConfirmAction::RecoveryEmptyTrash => {
@@ -705,11 +796,17 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
                 "[Enter/y] Dọn sạch Thùng rác vĩnh viễn",
             );
             vec![
-                Span::styled(format!(" {danger_btn} "), palette.pill_danger_style()),
-                Span::raw("  "),
-                Span::styled(
-                    format!(" {} ", tr(state.language, "modal.btn_cancel")),
-                    palette.pill_secondary_style(),
+                (
+                    Span::styled(format!(" {danger_btn} "), palette.pill_danger_style()),
+                    Some(Action::Confirm),
+                ),
+                (Span::raw("  "), None),
+                (
+                    Span::styled(
+                        format!(" {} ", tr(state.language, "modal.btn_cancel")),
+                        palette.pill_secondary_style(),
+                    ),
+                    Some(Action::Cancel),
                 ),
             ]
         }
@@ -722,98 +819,137 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
                     || (r.requires_acknowledgment() && !r.acknowledged)
             });
             vec![
-                Span::styled(
-                    format!(" {} ", tr(state.language, "modal.btn_confirm")),
-                    if blocked_or_pending {
-                        palette.muted_style()
-                    } else if basket_has_danger {
-                        palette.pill_danger_style()
-                    } else {
-                        palette.pill_success_style()
-                    },
+                (
+                    Span::styled(
+                        format!(" {} ", tr(state.language, "modal.btn_confirm")),
+                        if blocked_or_pending {
+                            palette.muted_style()
+                        } else if basket_has_danger {
+                            palette.pill_danger_style()
+                        } else {
+                            palette.pill_success_style()
+                        },
+                    ),
+                    (!blocked_or_pending).then_some(Action::Confirm),
                 ),
-                Span::raw("  "),
-                Span::styled(
-                    format!(" {} ", tr(state.language, "modal.btn_cancel")),
-                    palette.pill_secondary_style(),
+                (Span::raw("  "), None),
+                (
+                    Span::styled(
+                        format!(" {} ", tr(state.language, "modal.btn_cancel")),
+                        palette.pill_secondary_style(),
+                    ),
+                    Some(Action::Cancel),
                 ),
             ]
         }
         ConfirmAction::QuitBlockingAndRetry { .. } => vec![
-            Span::styled(
-                format!(
-                    " [Enter/y] {} ",
-                    tr(state.language, "locks.modal_confirm_btn")
+            (
+                Span::styled(
+                    format!(
+                        " [Enter/y] {} ",
+                        tr(state.language, "locks.modal_confirm_btn")
+                    ),
+                    palette.pill_warning_style(),
                 ),
-                palette.pill_warning_style(),
+                Some(Action::Confirm),
             ),
-            Span::raw("  "),
-            Span::styled(
-                format!(" [Esc/n] {} ", tr(state.language, "locks.modal_skip_btn")),
-                palette.pill_secondary_style(),
+            (Span::raw("  "), None),
+            (
+                Span::styled(
+                    format!(" [Esc/n] {} ", tr(state.language, "locks.modal_skip_btn")),
+                    palette.pill_secondary_style(),
+                ),
+                Some(Action::Cancel),
             ),
         ],
         ConfirmAction::PurgeQuarantinedFile { .. } => vec![
-            Span::styled(
-                format!(" [Enter/y] {} ", tr(state.language, "quarantine.purge_btn")),
-                palette.pill_danger_style(),
+            (
+                Span::styled(
+                    format!(" [Enter/y] {} ", tr(state.language, "quarantine.purge_btn")),
+                    palette.pill_danger_style(),
+                ),
+                Some(Action::Confirm),
             ),
-            Span::raw("  "),
-            Span::styled(
-                format!(" {} ", tr(state.language, "modal.btn_cancel")),
-                palette.pill_secondary_style(),
+            (Span::raw("  "), None),
+            (
+                Span::styled(
+                    format!(" {} ", tr(state.language, "modal.btn_cancel")),
+                    palette.pill_secondary_style(),
+                ),
+                Some(Action::Cancel),
             ),
         ],
         ConfirmAction::RestoreQuarantinedFile { .. } => vec![
-            Span::styled(
-                format!(
-                    " [Enter/y] {} ",
-                    tr(state.language, "quarantine.restore_btn")
+            (
+                Span::styled(
+                    format!(
+                        " [Enter/y] {} ",
+                        tr(state.language, "quarantine.restore_btn")
+                    ),
+                    palette.pill_warning_style(),
                 ),
-                palette.pill_warning_style(),
+                Some(Action::Confirm),
             ),
-            Span::raw("  "),
-            Span::styled(
-                format!(" {} ", tr(state.language, "modal.btn_cancel")),
-                palette.pill_secondary_style(),
+            (Span::raw("  "), None),
+            (
+                Span::styled(
+                    format!(" {} ", tr(state.language, "modal.btn_cancel")),
+                    palette.pill_secondary_style(),
+                ),
+                Some(Action::Cancel),
             ),
         ],
         ConfirmAction::QuarantineFile { .. } => vec![
-            Span::styled(
-                format!(
-                    " [Enter/y] {} ",
-                    tr(state.language, "quarantine.quarantine_btn")
+            (
+                Span::styled(
+                    format!(
+                        " [Enter/y] {} ",
+                        tr(state.language, "quarantine.quarantine_btn")
+                    ),
+                    palette.pill_warning_style(),
                 ),
-                palette.pill_warning_style(),
+                Some(Action::Confirm),
             ),
-            Span::raw("  "),
-            Span::styled(
-                format!(" {} ", tr(state.language, "modal.btn_cancel")),
-                palette.pill_secondary_style(),
+            (Span::raw("  "), None),
+            (
+                Span::styled(
+                    format!(" {} ", tr(state.language, "modal.btn_cancel")),
+                    palette.pill_secondary_style(),
+                ),
+                Some(Action::Cancel),
             ),
         ],
         _ => vec![
-            Span::styled(
-                format!(" {} ", tr(state.language, "modal.btn_confirm")),
-                palette.pill_success_style(),
+            (
+                Span::styled(
+                    format!(" {} ", tr(state.language, "modal.btn_confirm")),
+                    palette.pill_success_style(),
+                ),
+                Some(Action::Confirm),
             ),
-            Span::raw("  "),
-            Span::styled(
-                format!(" {} ", tr(state.language, "modal.btn_cancel")),
-                palette.pill_secondary_style(),
+            (Span::raw("  "), None),
+            (
+                Span::styled(
+                    format!(" {} ", tr(state.language, "modal.btn_cancel")),
+                    palette.pill_secondary_style(),
+                ),
+                Some(Action::Cancel),
             ),
         ],
     };
-    let footer_line = Line::from(footer_spans);
-    frame.render_widget(
-        Paragraph::new(footer_line)
-            .wrap(Wrap { trim: false })
-            .style(palette.elevated_surface_style()),
+    let mut modal_actions = Vec::new();
+    render_modal_button_bar(
+        frame,
         chunks[1],
+        footer_buttons,
+        palette.elevated_surface_style(),
+        &mut modal_actions,
     );
+    state.modal_popup_area = popup;
+    state.modal_action_areas = modal_actions;
 }
 
-fn render_elevation_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+fn render_elevation_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let Some(modal) = &state.elevation_modal else {
         return;
     };
@@ -1162,74 +1298,119 @@ fn render_elevation_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         frame.render_widget(err_para, chunks[3]);
     }
 
-    let footer_line = if modal.submitting {
-        Line::from(Span::styled(
-            format!(" {} ", tr(state.language, "modal.elevate_submitting_hint")),
-            palette.pill_warning_style(),
-        ))
+    let footer_buttons: Vec<(Span<'static>, Option<Action>)> = if modal.submitting {
+        vec![(
+            Span::styled(
+                format!(" {} ", tr(state.language, "modal.elevate_submitting_hint")),
+                palette.pill_warning_style(),
+            ),
+            None,
+        )]
     } else if modal.entering_password {
-        Line::from(vec![
-            Span::styled(
-                format!(" {} ", tr(state.language, "modal.pill_unlock")),
-                palette.pill_success_style(),
+        vec![
+            (
+                Span::styled(
+                    format!(" {} ", tr(state.language, "modal.pill_unlock")),
+                    palette.pill_success_style(),
+                ),
+                Some(Action::SubmitElevationPassword),
             ),
-            Span::raw(" "),
-            Span::styled(
-                format!(" {} ", tr(state.language, "modal.pill_options")),
-                palette.pill_secondary_style(),
+            (Span::raw(" "), None),
+            (
+                Span::styled(
+                    format!(" {} ", tr(state.language, "modal.pill_options")),
+                    palette.pill_secondary_style(),
+                ),
+                Some(Action::ToggleElevationMode),
             ),
-            Span::raw(" "),
-            Span::styled(
-                tr(state.language, "modal.elevate_password_hint"),
-                palette.muted_style(),
+            (Span::raw(" "), None),
+            (
+                Span::styled(
+                    format!(" {} ", tr(state.language, "modal.pill_close")),
+                    palette.muted_style(),
+                ),
+                Some(Action::Cancel),
             ),
-        ])
+            (Span::raw(" "), None),
+            (
+                Span::styled(
+                    tr(state.language, "modal.elevate_password_hint"),
+                    palette.muted_style(),
+                ),
+                None,
+            ),
+        ]
     } else if modal.password_supported {
-        Line::from(vec![
-            Span::styled(
-                format!(" {} ", tr(state.language, "modal.pill_elevate_run")),
-                palette.pill_accent_style(),
+        vec![
+            (
+                Span::styled(
+                    format!(" {} ", tr(state.language, "modal.pill_elevate_run")),
+                    palette.pill_accent_style(),
+                ),
+                Some(Action::ExecuteElevation),
             ),
-            Span::raw(" "),
-            Span::styled(
-                format!(" {} ", tr(state.language, "modal.pill_copy_cmd")),
-                palette.pill_secondary_style(),
+            (Span::raw(" "), None),
+            (
+                Span::styled(
+                    format!(" {} ", tr(state.language, "modal.pill_copy_cmd")),
+                    palette.pill_secondary_style(),
+                ),
+                Some(Action::CopyElevationCmd),
             ),
-            Span::raw(" "),
-            Span::styled(
-                format!(" {} ", tr(state.language, "modal.pill_password")),
-                palette.pill_success_style(),
+            (Span::raw(" "), None),
+            (
+                Span::styled(
+                    format!(" {} ", tr(state.language, "modal.pill_password")),
+                    palette.pill_success_style(),
+                ),
+                Some(Action::ToggleElevationMode),
             ),
-            Span::raw(" "),
-            Span::styled(
-                format!(" {} ", tr(state.language, "modal.pill_close")),
-                palette.muted_style(),
+            (Span::raw(" "), None),
+            (
+                Span::styled(
+                    format!(" {} ", tr(state.language, "modal.pill_close")),
+                    palette.muted_style(),
+                ),
+                Some(Action::Cancel),
             ),
-        ])
+        ]
     } else {
-        Line::from(vec![
-            Span::styled(
-                format!(" {} ", tr(state.language, "modal.pill_elevate_run")),
-                palette.pill_accent_style(),
+        vec![
+            (
+                Span::styled(
+                    format!(" {} ", tr(state.language, "modal.pill_elevate_run")),
+                    palette.pill_accent_style(),
+                ),
+                Some(Action::ExecuteElevation),
             ),
-            Span::raw(" "),
-            Span::styled(
-                format!(" {} ", tr(state.language, "modal.pill_copy_cmd")),
-                palette.pill_secondary_style(),
+            (Span::raw(" "), None),
+            (
+                Span::styled(
+                    format!(" {} ", tr(state.language, "modal.pill_copy_cmd")),
+                    palette.pill_secondary_style(),
+                ),
+                Some(Action::CopyElevationCmd),
             ),
-            Span::raw(" "),
-            Span::styled(
-                format!(" {} ", tr(state.language, "modal.pill_close")),
-                palette.muted_style(),
+            (Span::raw(" "), None),
+            (
+                Span::styled(
+                    format!(" {} ", tr(state.language, "modal.pill_close")),
+                    palette.muted_style(),
+                ),
+                Some(Action::Cancel),
             ),
-        ])
+        ]
     };
-    frame.render_widget(
-        Paragraph::new(footer_line)
-            .wrap(Wrap { trim: false })
-            .style(palette.elevated_surface_style()),
+    let mut modal_actions = Vec::new();
+    render_modal_button_bar(
+        frame,
         chunks[4],
+        footer_buttons,
+        palette.elevated_surface_style(),
+        &mut modal_actions,
     );
+    state.modal_popup_area = popup;
+    state.modal_action_areas = modal_actions;
 }
 
 fn render_command_palette(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -1298,7 +1479,8 @@ fn render_command_palette(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
         })
         .collect();
 
-    if items.is_empty() {
+    let has_items = !items.is_empty();
+    if !has_items {
         state.palette_list_state.select(None);
     } else {
         state
@@ -1317,6 +1499,10 @@ fn render_command_palette(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
     )))
     .style(palette.elevated_surface_style());
     frame.render_widget(footer, chunks[2]);
+    state.modal_popup_area = popup;
+    if has_items {
+        state.modal_list_area = chunks[1];
+    }
 }
 
 fn render_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -1331,13 +1517,13 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
         let line = match state.logs_jobs_tab {
             crate::app::LogsJobsOverlayTab::Logs => tr_pick(
                 state.language,
-                "  [y] Copy Report  [Y] Copy All  [e] Save Report  [f/o] Filter  [h/l] Cycle  [x] Clear  [Tab] Jobs  [L/Esc] Close",
-                "  [y] Chép Báo cáo  [Y] Chép Tất cả  [e] Lưu  [f/o] Lọc  [h/l] Đổi  [x] Xóa  [Tab] Tác vụ  [L/Esc] Đóng",
+                "  [y] Copy Report  [Y] Copy All  [e] Save Report  [f/o] Filter  [h/l] Cycle  [x] Clear  [Tab] Jobs  [L/F9/Esc] Close",
+                "  [y] Chép Báo cáo  [Y] Chép Tất cả  [e] Lưu  [f/o] Lọc  [h/l] Đổi  [x] Xóa  [Tab] Tác vụ  [L/F9/Esc] Đóng",
             ),
             crate::app::LogsJobsOverlayTab::Jobs => tr_pick(
                 state.language,
-                "  [j/k] Navigate jobs  [x] Cancel job  [X] Shutdown daemon  [r] Refresh  [Tab] Logs  [L/Esc] Close",
-                "  [j/k] Di chuyển  [x] Hủy tác vụ  [X] Tắt Daemon  [r] Nạp lại  [Tab] Nhật ký  [L/Esc] Đóng",
+                "  [j/k] Navigate jobs  [x] Cancel job  [X] Shutdown daemon  [r] Refresh  [Tab] Logs  [L/F9/Esc] Close",
+                "  [j/k] Di chuyển  [x] Hủy tác vụ  [X] Tắt Daemon  [r] Nạp lại  [Tab] Nhật ký  [L/F9/Esc] Đóng",
             ),
         };
         (name, line)
@@ -1422,7 +1608,7 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
         )),
         Line::from(tr_pick(
             state.language,
-            "  1 - 9, 0 / R      Switch between 10 tabs (L/F9: Logs & Jobs overlay)",
+            "  1 - 9, 0 / R      Switch between 10 tabs (L/F9: Logs & Jobs / Active Jobs)",
             "  1 - 9, 0 / R      Chuyển giữa 10 thẻ (L/F9: Nhật ký & Tác vụ)",
         )),
         Line::from(tr(state.language, "help.nav_cycle")),
@@ -1463,8 +1649,8 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
         Line::from(tr(state.language, "help.ops_disk")),
         Line::from(tr_pick(
             state.language,
-            "  Logs & Jobs      [L/F9] Overlay  [Tab] Logs/Jobs  [f/o] Filter  [y/Y] Report/All  [e] Save  [x] Clear/Cancel  [d] Toasts",
-            "  Nhật ký & Tác vụ [L/F9] Bảng nổi  [Tab] Nhật ký/Tác vụ  [f/o] Lọc  [y/Y] Báo cáo/Tất cả  [e] Lưu  [x] Xóa/Hủy  [d] Toast",
+            "  Logs & Jobs      [L/F9] Overlay (F9->Jobs if active)  [Tab] Logs/Jobs  [f/o] Filter  [y/Y] Report/All  [e] Save  [x] Clear/Cancel  [d] Toasts",
+            "  Nhật ký & Tác vụ [L/F9] Bảng nổi (F9->Tác vụ)  [Tab] Nhật ký/Tác vụ  [f/o] Lọc  [y/Y] Báo cáo/Tất cả  [e] Lưu  [x] Xóa/Hủy  [d] Toast",
         )),
         Line::from(tr(state.language, "help.ops_mouse")),
     ];
@@ -1512,12 +1698,22 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
         .style(palette.elevated_surface_style());
     frame.render_widget(body, chunks[0]);
 
-    let footer = Paragraph::new(Line::from(vec![Span::styled(
-        format!(" {} ", tr(state.language, "modal.help_close")),
-        palette.pill_success_style(),
-    )]))
-    .style(palette.elevated_surface_style());
-    frame.render_widget(footer, chunks[1]);
+    let mut modal_actions = Vec::new();
+    render_modal_button_bar(
+        frame,
+        chunks[1],
+        vec![(
+            Span::styled(
+                format!(" {} ", tr(state.language, "modal.help_close")),
+                palette.pill_success_style(),
+            ),
+            Some(Action::ToggleHelp),
+        )],
+        palette.elevated_surface_style(),
+        &mut modal_actions,
+    );
+    state.modal_popup_area = popup;
+    state.modal_action_areas = modal_actions;
 }
 
 fn render_logs_jobs_overlay(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {

@@ -6,7 +6,6 @@ use crate::app::{
     LogsJobsOverlayTab, MonitorSubView, OrphanConfidenceFilter, OrphanSortBy, RadarSubView,
     RecoverySubView, TabId, ToolsSubView,
 };
-use broomie_core::UiMode;
 
 /// Semantic actions driving the Elm/TEA update loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,7 +229,6 @@ pub enum Action {
     RecoveryPromptDdrescueMapfile,
     RecoveryPromptMp4Repair,
     ScanAgentUsage,
-    AuditMcpSecurity,
     ToggleMcpProbeLive,
     PinMcpBaseline,
     MigrateMcpSecret,
@@ -268,7 +266,6 @@ pub enum Action {
     ToggleNetworkSilentMode,
     PromptExportNetworkPcap,
     PromptInspectNetworkPcap,
-    SampleNetworkIntel,
     EvaluateTriggersNow,
     PromptAddTriggerRule,
     DeleteSelectedTriggerRule,
@@ -313,7 +310,6 @@ pub enum Action {
     PromptRemoteDiskSsh,
     // Feature-parity sync Waves 1, 2, 3
     ToggleUiMode,
-    SetUiMode(UiMode),
     ToggleLargeIncludeCloud,
     CycleLargeCategoryFilter,
     CycleLargeSort,

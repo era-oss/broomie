@@ -5,13 +5,16 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, ListItem, Paragraph, Wrap};
 use tui_tree_widget::{Tree, TreeItem};
 
-use crate::app::{AgentsSubView, AppState, FocusPane, agent_node_or_descendant_matches};
+use crate::app::{
+    AgentsSubView, AppState, FocusPane, agent_node_or_descendant_matches, clamp_index,
+};
 use crate::components::widgets::{
-    agent_state_badge, format_agent_role_label, format_bytes, format_compact_bytes,
-    format_pids_label, format_ports_label, glyphs, render_inline_search_bar, render_subview_strip,
+    agent_state_badge, compute_viewport_window, format_agent_role_label, format_bytes,
+    format_compact_bytes, format_pids_label, format_ports_label, glyphs, render_inline_search_bar,
+    render_subview_strip, render_windowed_list,
 };
 use crate::i18n::{tr, tr_fmt, tr_pick};
 use crate::theme::ThemePalette;
@@ -173,7 +176,7 @@ fn render_tree_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         format!(" {} [g] {catalog_lbl} ", tr(state.language, "agents.title"))
     };
 
-    let border_style = if state.focus_pane == FocusPane::Master {
+    let border_style = if state.focus_pane == FocusPane::Master && !state.flight_firewall_focused {
         palette.focused_border_style()
     } else {
         palette.border_style()
@@ -747,7 +750,7 @@ fn render_catalog_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
     let entries = state.filtered_agent_catalog();
     let total_supported = state.supported_agent_catalog_total();
     let row_count = entries.len();
-    let border_style = if state.focus_pane == FocusPane::Master {
+    let border_style = if state.focus_pane == FocusPane::Master && !state.flight_firewall_focused {
         palette.focused_border_style()
     } else {
         palette.border_style()
@@ -789,15 +792,23 @@ fn render_catalog_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
     } else {
         inner
     };
-    if entries.is_empty() {
+    if row_count == 0 {
         state.list_body_area = Rect::default();
         state.agents_catalog_list_state.select(None);
         return;
     }
+    drop(entries);
     state.list_body_area = body_area;
     let selected_idx = state.agents_catalog_selected.min(row_count - 1);
-    let items: Vec<ListItem<'_>> = entries
-        .iter()
+    let (start, end) = compute_viewport_window(
+        Some(selected_idx),
+        state.agents_catalog_list_state.offset(),
+        body_area.height as usize,
+        row_count,
+    );
+    let entries = state.filtered_agent_catalog();
+    let items: Vec<ListItem<'_>> = (start..end)
+        .filter_map(|i| entries.get(i))
         .map(|entry| {
             let run_tag = if entry.running_process_count > 0 {
                 format!("[RUN {}] ", entry.running_process_count)
@@ -820,16 +831,18 @@ fn render_catalog_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
             ]))
         })
         .collect();
-    let mut ls = std::mem::take(&mut state.agents_catalog_list_state);
-    ls.select(Some(selected_idx));
-    frame.render_stateful_widget(
-        List::new(items)
-            .highlight_style(palette.highlight_style())
-            .highlight_symbol("▶ "),
+    drop(entries);
+    render_windowed_list(
+        frame,
         body_area,
-        &mut ls,
+        items,
+        start,
+        Some(selected_idx),
+        &mut state.agents_catalog_list_state,
+        palette.highlight_style(),
+        "▶ ",
     );
-    state.agents_catalog_list_state = ls;
+    let _ = row_count;
 }
 
 fn render_usage_cost(
@@ -858,7 +871,7 @@ fn render_usage_cost(
 fn render_usage_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let palette = state.palette();
     let lang = state.language;
-    let border_style = if state.focus_pane == FocusPane::Master {
+    let border_style = if state.focus_pane == FocusPane::Master && !state.flight_firewall_focused {
         palette.focused_border_style()
     } else {
         palette.border_style()
@@ -963,45 +976,59 @@ fn render_usage_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
     )));
     frame.render_widget(Paragraph::new(summary_lines), chunks[0]);
 
-    let rows: Vec<ListItem<'_>> = report
-        .by_harness
-        .iter()
-        .map(|h| {
-            ListItem::new(Line::from(vec![
-                Span::styled(
-                    format!("{:<12} ", h.harness_id),
-                    Style::default()
-                        .fg(palette.accent)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("${:.4} ", h.totals.estimated_usd),
-                    Style::default().fg(palette.success),
-                ),
-                Span::raw(format!(
-                    "· {} tok · {:.1}% cache · {} files",
-                    h.totals.total_tokens, h.totals.prompt_cache_hit_ratio_pct, h.file_count
-                )),
-            ]))
-        })
-        .collect();
-    if rows.is_empty() {
+    let row_count = report.by_harness.len();
+    if row_count == 0 {
         state.list_body_area = Rect::default();
         state.agent_usage_list_state.select(None);
         return;
     }
     state.list_body_area = chunks[1];
-    let selected = state.agent_usage_selected.min(rows.len() - 1);
-    let mut ls = std::mem::take(&mut state.agent_usage_list_state);
-    ls.select(Some(selected));
-    frame.render_stateful_widget(
-        List::new(rows)
-            .highlight_style(palette.highlight_style())
-            .highlight_symbol("▶ "),
-        chunks[1],
-        &mut ls,
+    let selected = state.agent_usage_selected.min(row_count - 1);
+    let (start, end) = compute_viewport_window(
+        Some(selected),
+        state.agent_usage_list_state.offset(),
+        chunks[1].height as usize,
+        row_count,
     );
-    state.agent_usage_list_state = ls;
+    let rows: Vec<ListItem<'_>> = state
+        .agent_usage
+        .as_ref()
+        .map(|rep| {
+            (start..end)
+                .filter_map(|i| rep.by_harness.get(i))
+                .map(|h| {
+                    ListItem::new(Line::from(vec![
+                        Span::styled(
+                            format!("{:<12} ", h.harness_id),
+                            Style::default()
+                                .fg(palette.accent)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("${:.4} ", h.totals.estimated_usd),
+                            Style::default().fg(palette.success),
+                        ),
+                        Span::raw(format!(
+                            "· {} tok · {:.1}% cache · {} files",
+                            h.totals.total_tokens,
+                            h.totals.prompt_cache_hit_ratio_pct,
+                            h.file_count
+                        )),
+                    ]))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    render_windowed_list(
+        frame,
+        chunks[1],
+        rows,
+        start,
+        Some(selected),
+        &mut state.agent_usage_list_state,
+        palette.highlight_style(),
+        "▶ ",
+    );
 }
 
 fn render_usage_inspector(
@@ -1148,7 +1175,7 @@ fn render_mcp_security(
 fn render_mcp_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let palette = state.palette();
     let lang = state.language;
-    let border_style = if state.focus_pane == FocusPane::Master {
+    let border_style = if state.focus_pane == FocusPane::Master && !state.flight_firewall_focused {
         palette.focused_border_style()
     } else {
         palette.border_style()
@@ -1235,89 +1262,108 @@ fn render_mcp_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     ));
     frame.render_widget(Paragraph::new(vec![summary, hint_line]), chunks[0]);
 
-    let items: Vec<ListItem<'_>> = if !report.findings.is_empty() {
-        report
-            .findings
-            .iter()
-            .map(|f| {
-                let (sev_lbl, sev_style) = match f.severity {
-                    McpSecuritySeverity::Critical => ("CRIT", palette.pill_danger_style()),
-                    McpSecuritySeverity::High => ("HIGH", palette.pill_warning_style()),
-                    McpSecuritySeverity::Medium => ("MED", Style::default().fg(palette.warning)),
-                    McpSecuritySeverity::Low => ("LOW", palette.muted_style()),
-                };
-                let cat_lbl = match f.category {
-                    McpFindingCategory::RugPullDrift => tr(lang, "mcp_sec.rug_pull_badge"),
-                    McpFindingCategory::UnpinnedDynamicLauncher => {
-                        tr(lang, "mcp_sec.unpinned_launcher_badge")
-                    }
-                    McpFindingCategory::UnicodeSteganography => {
-                        tr(lang, "mcp_sec.unicode_bidi_badge")
-                    }
-                    McpFindingCategory::ToolPoisoning | McpFindingCategory::SkillPoisoning => {
-                        tr(lang, "mcp_sec.prompt_injection_badge")
-                    }
-                    McpFindingCategory::ToxicDataFlowAlert => tr(lang, "mcp_sec.toxic_alert_badge"),
-                    McpFindingCategory::PlaintextSecretInConfig => {
-                        tr(lang, "mcp_sec.keychain_migrate_btn")
-                    }
-                };
-                ListItem::new(Line::from(vec![
-                    Span::styled(format!(" {sev_lbl} "), sev_style),
-                    Span::raw(format!(
-                        " [{cat_lbl}] {} — {}",
-                        f.server_name.as_deref().unwrap_or(&f.rule_id),
-                        f.detail
-                    )),
-                ]))
-            })
-            .collect()
+    let (use_findings, row_count) = if !report.findings.is_empty() {
+        (true, report.findings.len())
     } else {
-        report
-            .servers
-            .iter()
-            .map(|srv| {
-                let (badge, style) = match srv.baseline_status {
-                    McpBaselineStatus::PinnedMatch => (
-                        tr(lang, "mcp_sec.baseline_pinned"),
-                        palette.pill_success_style(),
-                    ),
-                    McpBaselineStatus::Drifted => (
-                        tr(lang, "mcp_sec.rug_pull_badge"),
-                        palette.pill_danger_style(),
-                    ),
-                    McpBaselineStatus::Unpinned => {
-                        (tr(lang, "mcp_sec.baseline_unpinned"), palette.muted_style())
-                    }
-                };
-                ListItem::new(Line::from(vec![
-                    Span::styled(format!(" {badge} "), style),
-                    Span::raw(format!(
-                        " {} ({}) — {} tools",
-                        srv.server_name, srv.harness_source, srv.tools_count
-                    )),
-                ]))
-            })
-            .collect()
+        (false, report.servers.len())
     };
-
-    if items.is_empty() {
+    if row_count == 0 {
         state.list_body_area = Rect::default();
         state.mcp_sec_list_state.select(None);
         return;
     }
     state.list_body_area = chunks[1];
-    let selected = state.mcp_sec_selected.min(items.len() - 1);
-    let mut ls = std::mem::take(&mut state.mcp_sec_list_state);
-    ls.select(Some(selected));
-    frame.render_stateful_widget(
-        List::new(items)
-            .highlight_style(palette.highlight_style())
-            .highlight_symbol("▶ "),
-        chunks[1],
-        &mut ls,
+    let selected = state.mcp_sec_selected.min(row_count - 1);
+    let (start, end) = compute_viewport_window(
+        Some(selected),
+        state.mcp_sec_list_state.offset(),
+        chunks[1].height as usize,
+        row_count,
     );
-    state.mcp_sec_list_state = ls;
+    let items: Vec<ListItem<'_>> = state
+        .mcp_security
+        .as_ref()
+        .map(|rep| {
+            if use_findings {
+                (start..end)
+                    .filter_map(|i| rep.findings.get(i))
+                    .map(|f| {
+                        let (sev_lbl, sev_style) = match f.severity {
+                            McpSecuritySeverity::Critical => ("CRIT", palette.pill_danger_style()),
+                            McpSecuritySeverity::High => ("HIGH", palette.pill_warning_style()),
+                            McpSecuritySeverity::Medium => {
+                                ("MED", Style::default().fg(palette.warning))
+                            }
+                            McpSecuritySeverity::Low => ("LOW", palette.muted_style()),
+                        };
+                        let cat_lbl = match f.category {
+                            McpFindingCategory::RugPullDrift => tr(lang, "mcp_sec.rug_pull_badge"),
+                            McpFindingCategory::UnpinnedDynamicLauncher => {
+                                tr(lang, "mcp_sec.unpinned_launcher_badge")
+                            }
+                            McpFindingCategory::UnicodeSteganography => {
+                                tr(lang, "mcp_sec.unicode_bidi_badge")
+                            }
+                            McpFindingCategory::ToolPoisoning
+                            | McpFindingCategory::SkillPoisoning => {
+                                tr(lang, "mcp_sec.prompt_injection_badge")
+                            }
+                            McpFindingCategory::ToxicDataFlowAlert => {
+                                tr(lang, "mcp_sec.toxic_alert_badge")
+                            }
+                            McpFindingCategory::PlaintextSecretInConfig => {
+                                tr(lang, "mcp_sec.keychain_migrate_btn")
+                            }
+                        };
+                        ListItem::new(Line::from(vec![
+                            Span::styled(format!(" {sev_lbl} "), sev_style),
+                            Span::raw(format!(
+                                " [{cat_lbl}] {} — {}",
+                                f.server_name.as_deref().unwrap_or(&f.rule_id),
+                                f.detail
+                            )),
+                        ]))
+                    })
+                    .collect()
+            } else {
+                (start..end)
+                    .filter_map(|i| rep.servers.get(i))
+                    .map(|srv| {
+                        let (badge, style) = match srv.baseline_status {
+                            McpBaselineStatus::PinnedMatch => (
+                                tr(lang, "mcp_sec.baseline_pinned"),
+                                palette.pill_success_style(),
+                            ),
+                            McpBaselineStatus::Drifted => (
+                                tr(lang, "mcp_sec.rug_pull_badge"),
+                                palette.pill_danger_style(),
+                            ),
+                            McpBaselineStatus::Unpinned => {
+                                (tr(lang, "mcp_sec.baseline_unpinned"), palette.muted_style())
+                            }
+                        };
+                        ListItem::new(Line::from(vec![
+                            Span::styled(format!(" {badge} "), style),
+                            Span::raw(format!(
+                                " {} ({}) — {} tools",
+                                srv.server_name, srv.harness_source, srv.tools_count
+                            )),
+                        ]))
+                    })
+                    .collect()
+            }
+        })
+        .unwrap_or_default();
+    render_windowed_list(
+        frame,
+        chunks[1],
+        items,
+        start,
+        Some(selected),
+        &mut state.mcp_sec_list_state,
+        palette.highlight_style(),
+        "▶ ",
+    );
 }
 
 fn render_mcp_inspector(
@@ -1466,7 +1512,7 @@ fn render_flight_recorder(
 fn render_flight_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let palette = state.palette();
     let lang = state.language;
-    let border_style = if state.focus_pane == FocusPane::Master {
+    let border_style = if state.focus_pane == FocusPane::Master && !state.flight_firewall_focused {
         palette.focused_border_style()
     } else {
         palette.border_style()
@@ -1536,9 +1582,16 @@ fn render_flight_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
         );
     } else {
         state.list_body_area = chunks[1];
-        let items: Vec<ListItem<'_>> = state
-            .flight_sessions
-            .iter()
+        let total = state.flight_sessions.len();
+        let selected = clamp_index(state.flight_selected, total);
+        let (start, end) = compute_viewport_window(
+            Some(selected),
+            state.flight_list_state.offset(),
+            chunks[1].height as usize,
+            total,
+        );
+        let items: Vec<ListItem<'_>> = (start..end)
+            .filter_map(|i| state.flight_sessions.get(i))
             .map(|s| {
                 let status_lbl = match s.status.as_str() {
                     "rewound" => tr(lang, "flight.status_rewound"),
@@ -1561,74 +1614,91 @@ fn render_flight_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
                 ]))
             })
             .collect();
-        let selected = state.flight_selected.min(items.len() - 1);
-        let mut ls = std::mem::take(&mut state.flight_list_state);
-        ls.select(Some(selected));
-        frame.render_stateful_widget(
-            List::new(items)
-                .highlight_style(palette.highlight_style())
-                .highlight_symbol("▶ "),
+        render_windowed_list(
+            frame,
             chunks[1],
-            &mut ls,
+            items,
+            start,
+            Some(selected),
+            &mut state.flight_list_state,
+            palette.highlight_style(),
+            "▶ ",
         );
-        state.flight_list_state = ls;
     }
 
-    let fw_title = format!(
-        " {} ({}) ",
-        tr(lang, "firewall.title"),
-        state.mcp_firewall.as_ref().map_or(0, |r| r.alerts.len())
-    );
+    let fw_len = state.mcp_firewall.as_ref().map_or(0, |r| r.alerts.len());
+    let fw_title = format!(" {} ({fw_len}) ", tr(lang, "firewall.title"));
+    let fw_border_style = if state.focus_pane == FocusPane::Master && state.flight_firewall_focused
+    {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
     let fw_block = Block::default()
         .borders(Borders::TOP)
-        .border_style(palette.border_style())
+        .border_style(fw_border_style)
         .title(Line::from(Span::styled(fw_title, palette.title_style())));
     let fw_inner = fw_block.inner(chunks[2]);
     frame.render_widget(fw_block, chunks[2]);
-    if let Some(fw) = &state.mcp_firewall
-        && !fw.alerts.is_empty()
-    {
-        let fw_items: Vec<ListItem<'_>> = fw
-            .alerts
-            .iter()
-            .map(|a| {
-                let sev_style = match a.severity {
-                    McpAlertSeverity::Critical => palette.pill_danger_style(),
-                    McpAlertSeverity::High => palette.pill_warning_style(),
-                    McpAlertSeverity::Medium => Style::default().fg(palette.warning),
-                };
-                let kind_lbl = match a.violation_kind {
-                    McpViolationKind::SensitiveCredentialRead => {
-                        tr(lang, "firewall.cred_read_alert")
-                    }
-                    McpViolationKind::UnexpectedPublicOutboundSocket => {
-                        tr(lang, "firewall.outbound_socket_alert")
-                    }
-                    McpViolationKind::UnexpectedShellSpawn => {
-                        tr(lang, "firewall.shell_spawn_alert")
-                    }
-                };
-                ListItem::new(Line::from(vec![
-                    Span::styled(format!(" {} ", tr(lang, "firewall.alert_badge")), sev_style),
-                    Span::raw(format!(
-                        " {} (PID {}) [{kind_lbl}] -> {}",
-                        a.server_name, a.mcp_pid, a.target
-                    )),
-                ]))
-            })
-            .collect();
-        let fw_sel = state.firewall_selected.min(fw_items.len() - 1);
-        let mut fw_ls = std::mem::take(&mut state.firewall_list_state);
-        fw_ls.select(Some(fw_sel));
-        frame.render_stateful_widget(
-            List::new(fw_items)
-                .highlight_style(palette.highlight_style())
-                .highlight_symbol("▶ "),
-            fw_inner,
-            &mut fw_ls,
+    if fw_len > 0 && fw_inner.width > 0 && fw_inner.height > 0 {
+        state.flight_firewall_body_area = fw_inner;
+        let fw_sel = clamp_index(state.firewall_selected, fw_len);
+        let (fw_start, fw_end) = compute_viewport_window(
+            Some(fw_sel),
+            state.firewall_list_state.offset(),
+            fw_inner.height as usize,
+            fw_len,
         );
-        state.firewall_list_state = fw_ls;
+        let fw_items: Vec<ListItem<'_>> = state
+            .mcp_firewall
+            .as_ref()
+            .map(|fw| {
+                (fw_start..fw_end)
+                    .filter_map(|i| fw.alerts.get(i))
+                    .map(|a| {
+                        let sev_style = match a.severity {
+                            McpAlertSeverity::Critical => palette.pill_danger_style(),
+                            McpAlertSeverity::High => palette.pill_warning_style(),
+                            McpAlertSeverity::Medium => Style::default().fg(palette.warning),
+                        };
+                        let kind_lbl = match a.violation_kind {
+                            McpViolationKind::SensitiveCredentialRead => {
+                                tr(lang, "firewall.cred_read_alert")
+                            }
+                            McpViolationKind::UnexpectedPublicOutboundSocket => {
+                                tr(lang, "firewall.outbound_socket_alert")
+                            }
+                            McpViolationKind::UnexpectedShellSpawn => {
+                                tr(lang, "firewall.shell_spawn_alert")
+                            }
+                        };
+                        ListItem::new(Line::from(vec![
+                            Span::styled(
+                                format!(" {} ", tr(lang, "firewall.alert_badge")),
+                                sev_style,
+                            ),
+                            Span::raw(format!(
+                                " {} (PID {}) [{kind_lbl}] -> {}",
+                                a.server_name, a.mcp_pid, a.target
+                            )),
+                        ]))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        render_windowed_list(
+            frame,
+            fw_inner,
+            fw_items,
+            fw_start,
+            Some(fw_sel),
+            &mut state.firewall_list_state,
+            palette.highlight_style(),
+            "▶ ",
+        );
     } else {
+        state.flight_firewall_body_area = Rect::default();
+        state.firewall_list_state.select(None);
         frame.render_widget(
             Paragraph::new(tr(lang, "firewall.empty")).style(palette.muted_style()),
             fw_inner,
@@ -1793,7 +1863,7 @@ fn render_proposals(
 fn render_proposals_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let palette = state.palette();
     let lang = state.language;
-    let border_style = if state.focus_pane == FocusPane::Master {
+    let border_style = if state.focus_pane == FocusPane::Master && !state.flight_firewall_focused {
         palette.focused_border_style()
     } else {
         palette.border_style()
@@ -1850,9 +1920,16 @@ fn render_proposals_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
         return;
     }
     state.list_body_area = chunks[1];
-    let items: Vec<ListItem<'_>> = state
-        .signed_proposals
-        .iter()
+    let total = state.signed_proposals.len();
+    let selected = clamp_index(state.proposal_selected, total);
+    let (start, end) = compute_viewport_window(
+        Some(selected),
+        state.proposal_list_state.offset(),
+        chunks[1].height as usize,
+        total,
+    );
+    let items: Vec<ListItem<'_>> = (start..end)
+        .filter_map(|i| state.signed_proposals.get(i))
         .map(|p| {
             ListItem::new(Line::from(vec![
                 Span::styled(
@@ -1869,17 +1946,16 @@ fn render_proposals_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
             ]))
         })
         .collect();
-    let selected = state.proposal_selected.min(items.len() - 1);
-    let mut ls = std::mem::take(&mut state.proposal_list_state);
-    ls.select(Some(selected));
-    frame.render_stateful_widget(
-        List::new(items)
-            .highlight_style(palette.highlight_style())
-            .highlight_symbol("▶ "),
+    render_windowed_list(
+        frame,
         chunks[1],
-        &mut ls,
+        items,
+        start,
+        Some(selected),
+        &mut state.proposal_list_state,
+        palette.highlight_style(),
+        "▶ ",
     );
-    state.proposal_list_state = ls;
 }
 
 fn render_proposals_inspector(

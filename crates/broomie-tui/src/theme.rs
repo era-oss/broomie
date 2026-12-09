@@ -1,10 +1,34 @@
+use std::ffi::OsStr;
+
 use broomie_core::ThemeKind;
 use ratatui::style::{Color, Modifier, Style};
+
+/// Returns `true` when monochrome mode is active based on `NO_COLOR` env var semantics
+/// (present and non-empty per `no-color.org`) or a `--no-color` process argument.
+#[must_use]
+pub fn is_no_color_from<'a>(
+    no_color_env: Option<&'a OsStr>,
+    args: impl IntoIterator<Item = &'a OsStr>,
+) -> bool {
+    no_color_env.is_some_and(|v| !v.is_empty()) || args.into_iter().any(|a| a == "--no-color")
+}
+
+/// Probes process environment (`NO_COLOR`) and argv (`--no-color`) for monochrome mode.
+#[must_use]
+pub fn is_no_color_enabled() -> bool {
+    let no_color_env = std::env::var_os("NO_COLOR");
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    is_no_color_from(
+        no_color_env.as_deref(),
+        args.iter().map(std::ffi::OsString::as_os_str),
+    )
+}
 
 /// Semantic color palette for rendering all TUI views and overlays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemePalette {
     pub kind: ThemeKind,
+    pub no_color: bool,
     // Surfaces
     pub bg: Color,
     pub surface: Color,
@@ -37,11 +61,55 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
+    /// Builds a [`ThemePalette`] matching `kind`, optionally stripped of ANSI colors for `NO_COLOR`.
+    #[must_use]
+    pub fn from_kind_with_no_color(kind: ThemeKind, no_color: bool) -> Self {
+        if no_color {
+            Self::no_color_palette(kind)
+        } else {
+            Self::from_kind(kind)
+        }
+    }
+
+    /// Builds a pure monochrome [`ThemePalette`] using `Color::Reset` and terminal modifiers.
+    #[must_use]
+    pub fn no_color_palette(kind: ThemeKind) -> Self {
+        Self {
+            kind,
+            no_color: true,
+            bg: Color::Reset,
+            surface: Color::Reset,
+            surface_elevated: Color::Reset,
+            scrim: Color::Reset,
+            border: Color::Reset,
+            border_subtle: Color::Reset,
+            border_focused: Color::Reset,
+            border_warning: Color::Reset,
+            border_danger: Color::Reset,
+            fg: Color::Reset,
+            fg_muted: Color::Reset,
+            accent: Color::Reset,
+            accent_secondary: Color::Reset,
+            success: Color::Reset,
+            warning: Color::Reset,
+            danger: Color::Reset,
+            info: Color::Reset,
+            highlight_bg: Color::Reset,
+            highlight_fg: Color::Reset,
+            on_accent: Color::Reset,
+            on_accent_secondary: Color::Reset,
+            on_warning: Color::Reset,
+            on_danger: Color::Reset,
+            on_success: Color::Reset,
+        }
+    }
+
     /// Builds a [`ThemePalette`] matching the requested [`ThemeKind`].
     pub fn from_kind(kind: ThemeKind) -> Self {
         match kind {
             ThemeKind::Adaptive => Self {
                 kind,
+                no_color: false,
                 bg: Color::Reset,
                 surface: Color::Reset,
                 surface_elevated: Color::Reset,
@@ -69,6 +137,7 @@ impl ThemePalette {
             },
             ThemeKind::StudioLight => Self {
                 kind,
+                no_color: false,
                 bg: Color::Rgb(244, 246, 249),      // #F4F6F9 Canvas
                 surface: Color::Rgb(255, 255, 255), // #FFFFFF Card
                 surface_elevated: Color::Rgb(241, 244, 248), // #F1F4F8 Control
@@ -96,6 +165,7 @@ impl ThemePalette {
             },
             ThemeKind::Catppuccin => Self {
                 kind,
+                no_color: false,
                 bg: Color::Rgb(30, 30, 46),                  // Mocha Base
                 surface: Color::Rgb(49, 50, 68),             // Surface0
                 surface_elevated: Color::Rgb(69, 71, 90),    // Surface1
@@ -123,6 +193,7 @@ impl ThemePalette {
             },
             ThemeKind::TokyoNight => Self {
                 kind,
+                no_color: false,
                 bg: Color::Rgb(26, 27, 38),               // Storm/Night BG
                 surface: Color::Rgb(36, 40, 59),          // BG Highlight
                 surface_elevated: Color::Rgb(47, 51, 77), // Elevated Surface
@@ -150,6 +221,7 @@ impl ThemePalette {
             },
             ThemeKind::Gruvbox => Self {
                 kind,
+                no_color: false,
                 bg: Color::Rgb(40, 40, 40),                  // Dark0
                 surface: Color::Rgb(60, 56, 54),             // Dark1
                 surface_elevated: Color::Rgb(80, 73, 69),    // Dark2
@@ -177,6 +249,7 @@ impl ThemePalette {
             },
             ThemeKind::Dracula => Self {
                 kind,
+                no_color: false,
                 bg: Color::Rgb(40, 42, 54),      // Background #282A36
                 surface: Color::Rgb(52, 55, 70), // Surface
                 surface_elevated: Color::Rgb(68, 71, 90), // Current Line #44475A
@@ -204,6 +277,7 @@ impl ThemePalette {
             },
             ThemeKind::Nord => Self {
                 kind,
+                no_color: false,
                 bg: Color::Rgb(46, 52, 64),                // nord0 #2E3440
                 surface: Color::Rgb(59, 66, 82),           // nord1 #3B4252
                 surface_elevated: Color::Rgb(67, 76, 94),  // nord2 #434C5E
@@ -231,6 +305,7 @@ impl ThemePalette {
             },
             ThemeKind::HighContrast => Self {
                 kind,
+                no_color: false,
                 bg: Color::Rgb(0, 0, 0),                   // Pure Black
                 surface: Color::Rgb(16, 16, 20),           // Near-Black Surface
                 surface_elevated: Color::Rgb(28, 28, 36),  // Elevated Surface
@@ -260,7 +335,11 @@ impl ThemePalette {
     }
 
     pub fn base_style(&self) -> Style {
-        Style::default().fg(self.fg).bg(self.bg)
+        if self.no_color {
+            Style::default()
+        } else {
+            Style::default().fg(self.fg).bg(self.bg)
+        }
     }
 
     /// Foreground color guaranteed to contrast cleanly on [`Self::surface`] and [`Self::surface_elevated`].
@@ -269,77 +348,129 @@ impl ThemePalette {
     }
 
     pub fn surface_style(&self) -> Style {
-        Style::default().fg(self.surface_fg()).bg(self.surface)
+        if self.no_color {
+            Style::default()
+        } else {
+            Style::default().fg(self.surface_fg()).bg(self.surface)
+        }
     }
 
     pub fn elevated_surface_style(&self) -> Style {
-        Style::default()
-            .fg(self.surface_fg())
-            .bg(self.surface_elevated)
+        if self.no_color {
+            Style::default()
+        } else {
+            Style::default()
+                .fg(self.surface_fg())
+                .bg(self.surface_elevated)
+        }
     }
 
     pub fn border_style(&self) -> Style {
-        Style::default().fg(self.border)
+        if self.no_color {
+            Style::default()
+        } else {
+            Style::default().fg(self.border)
+        }
     }
 
     pub fn subtle_border_style(&self) -> Style {
-        Style::default().fg(self.border_subtle)
+        if self.no_color {
+            Style::default().add_modifier(Modifier::DIM)
+        } else {
+            Style::default().fg(self.border_subtle)
+        }
     }
 
     pub fn focused_border_style(&self) -> Style {
-        Style::default().fg(self.border_focused)
+        if self.no_color {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(self.border_focused)
+        }
     }
 
     pub fn title_style(&self) -> Style {
-        Style::default()
-            .fg(self.accent)
-            .add_modifier(Modifier::BOLD)
+        if self.no_color {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(self.accent)
+                .add_modifier(Modifier::BOLD)
+        }
     }
 
     pub fn muted_style(&self) -> Style {
-        Style::default().fg(self.fg_muted)
+        if self.no_color {
+            Style::default().add_modifier(Modifier::DIM)
+        } else {
+            Style::default().fg(self.fg_muted)
+        }
     }
 
     pub fn highlight_style(&self) -> Style {
-        Style::default()
-            .bg(self.highlight_bg)
-            .fg(self.highlight_fg)
-            .add_modifier(Modifier::BOLD)
+        if self.no_color {
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            Style::default()
+                .bg(self.highlight_bg)
+                .fg(self.highlight_fg)
+                .add_modifier(Modifier::BOLD)
+        }
     }
 
     pub fn pill_accent_style(&self) -> Style {
-        Style::default()
-            .fg(self.on_accent)
-            .bg(self.accent)
-            .add_modifier(Modifier::BOLD)
+        if self.no_color {
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(self.on_accent)
+                .bg(self.accent)
+                .add_modifier(Modifier::BOLD)
+        }
     }
 
     pub fn pill_secondary_style(&self) -> Style {
-        Style::default()
-            .fg(self.on_accent_secondary)
-            .bg(self.accent_secondary)
-            .add_modifier(Modifier::BOLD)
+        if self.no_color {
+            Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            Style::default()
+                .fg(self.on_accent_secondary)
+                .bg(self.accent_secondary)
+                .add_modifier(Modifier::BOLD)
+        }
     }
 
     pub fn pill_warning_style(&self) -> Style {
-        Style::default()
-            .fg(self.on_warning)
-            .bg(self.warning)
-            .add_modifier(Modifier::BOLD)
+        if self.no_color {
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(self.on_warning)
+                .bg(self.warning)
+                .add_modifier(Modifier::BOLD)
+        }
     }
 
     pub fn pill_danger_style(&self) -> Style {
-        Style::default()
-            .fg(self.on_danger)
-            .bg(self.danger)
-            .add_modifier(Modifier::BOLD)
+        if self.no_color {
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(self.on_danger)
+                .bg(self.danger)
+                .add_modifier(Modifier::BOLD)
+        }
     }
 
     pub fn pill_success_style(&self) -> Style {
-        Style::default()
-            .fg(self.on_success)
-            .bg(self.success)
-            .add_modifier(Modifier::BOLD)
+        if self.no_color {
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(self.on_success)
+                .bg(self.success)
+                .add_modifier(Modifier::BOLD)
+        }
     }
 }
 

@@ -425,6 +425,64 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
                 Paragraph::new(Line::from(Span::styled(overlay_lbl, overlay_style))),
                 Rect::new(inner.x, badge_y, inner.width, 1),
             );
+            badge_y = badge_y.saturating_add(1);
+        }
+        if badge_y < max_tab_y
+            && (state.active_tab == TabId::Monitor
+                || state.monitor_preset_mode
+                || state.active_monitor_preset > 0
+                || state.config.probalance_policy.enabled
+                || state.last_probalance_report.is_some())
+        {
+            let preset_text = if state.monitor_preset_mode {
+                "[p]0-9*".to_string()
+            } else {
+                format!("[p]#{}", state.active_monitor_preset)
+            };
+            let preset_style = if state.monitor_preset_mode {
+                palette.pill_warning_style()
+            } else {
+                palette.muted_style()
+            };
+            let pb_cnt = state
+                .last_probalance_report
+                .as_ref()
+                .map_or(0, |r| r.outcomes.len());
+            let (pb_text, pb_style) = if state.config.probalance_policy.enabled {
+                let lbl = if pb_cnt > 0 {
+                    format!("PB:{pb_cnt}")
+                } else {
+                    tr_pick(state.language, "PB:ON", "PB:BẬT").to_string()
+                };
+                (lbl, palette.pill_success_style())
+            } else {
+                (
+                    tr_pick(state.language, "PB:OFF", "PB:TẮT").to_string(),
+                    palette.muted_style(),
+                )
+            };
+            let pb_full = if state.config.probalance_policy.enabled && avail_w >= 20 {
+                if pb_cnt > 0 {
+                    format!("ProBalance:{pb_cnt}")
+                } else {
+                    tr_pick(state.language, "ProBalance:ON", "ProBalance:BẬT").to_string()
+                }
+            } else {
+                pb_text
+            };
+            let spans = vec![
+                Span::raw(" "),
+                Span::styled(preset_text, preset_style),
+                Span::raw(" "),
+                Span::styled(
+                    truncate_display(&pb_full, avail_w.saturating_sub(8).max(1)),
+                    pb_style,
+                ),
+            ];
+            frame.render_widget(
+                Paragraph::new(Line::from(spans)),
+                Rect::new(inner.x, badge_y, inner.width, 1),
+            );
         }
     }
 

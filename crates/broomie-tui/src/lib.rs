@@ -12,22 +12,23 @@ pub use action::{Action, map_key_event, map_mouse_event};
 pub use app::{
     APPS_UPGRADES_SUBVIEWS, ActiveTuiTask, AgentsSubView, AiModelListRow, AppSortBy, AppState,
     AuditModeFilter, AuditOutcomeFilter, BasketPathStatus, BusyOp, CargoSweepOption,
-    CleanerCategoryFilter, CleanerSubView, CleanupSortBy, ClipboardWriter, CloudSortBy,
-    CommandPaletteState, CompletedTuiJobNotice, ConfirmAction, ConfirmModal, CrosstermTerminalOps,
-    DevEcosystem, DevInfraRow, DevSortBy, DevSubView, DiskSubView, DomainFilterMode, DomainSortBy,
-    DupeListRow, ElevationModal, ElevationTarget, ExtensionFilter, FocusPane, GitHygieneRow,
-    LARGE_FILE_THRESHOLDS_MB, LargeAgeFilter, LargeFileCategory, LargeSortBy, LogFilter,
-    LogSessionFilter, LogsJobsOverlayTab, MonitorSubView, OrphanConfidenceFilter, OrphanSortBy,
-    PaletteCommand, PermissionEntry, PermissionId, PermissionRequirement, PermissionStatus,
-    ProcessSort, PromptAction, PromptModal, RadarSubView, RecoverabilityFilter, RecoverySubView,
-    RecoveryVirtualTreeRow, RunningAppsBlockerModal, SYSTEM_SETTINGS_SUBVIEWS, SettingsGroup,
-    SettingsRow, SpaceLensViewMode, SshPermFixSummary, StatusBanner, StatusLevel, SystemClipboard,
+    CleanerCategoryFilter, CleanerSubView, CleanupSortBy, CleanupSortOsTracesLabelExt,
+    ClipboardWriter, CloudSortBy, CommandPaletteState, CompletedTuiJobNotice, ConfirmAction,
+    ConfirmModal, CrosstermTerminalOps, DevEcosystem, DevInfraRow, DevSortBy, DevSubView,
+    DiskSubView, DomainFilterMode, DomainSortBy, DupeListRow, ElevationModal, ElevationTarget,
+    ExtensionFilter, FocusPane, GitHygieneRow, LARGE_FILE_THRESHOLDS_MB, LargeAgeFilter,
+    LargeFileCategory, LargeSortBy, LogFilter, LogSessionFilter, LogsJobsOverlayTab,
+    MonitorSubView, OrphanConfidenceFilter, OrphanSortBy, PaletteCommand, PermissionEntry,
+    PermissionId, PermissionRequirement, PermissionStatus, ProcessSort, PromptAction, PromptModal,
+    RadarSubView, RecoverabilityFilter, RecoverySubView, RecoveryVirtualTreeRow,
+    RunningAppsBlockerModal, SYSTEM_SETTINGS_SUBVIEWS, SettingsGroup, SettingsRow,
+    SpaceLensViewMode, SshPermFixSummary, StatusBanner, StatusLevel, SystemClipboard,
     SystemPermissionsSnapshot, TabId, TaskKind, TerminalGuard, TerminalOps, ToolsSubView,
-    TrashUndoBanner, TuiBottomJobSource, TuiBottomProgressView, TuiEffect, UninstallLeftoverChoice,
-    UninstallReviewState, UpgradeManagerFilter, classify_cloud_provider, classify_dev_ecosystem,
-    cleaner_category_rank, copy_to_clipboard, copy_to_clipboard_with, format_elapsed_compact,
-    format_filtered_diagnostic_report, format_selected_diagnostic_report, is_user_cache_clean_item,
-    redact_diagnostic_text, render_app, run_tui, suspend_for_elevation,
+    TrashUndoBanner, TuiBottomJobSource, TuiBottomProgressView, TuiEffect, UiModelLabelExt,
+    UninstallLeftoverChoice, UninstallReviewState, UpgradeManagerFilter, classify_cloud_provider,
+    classify_dev_ecosystem, cleaner_category_rank, copy_to_clipboard, copy_to_clipboard_with,
+    format_elapsed_compact, format_filtered_diagnostic_report, format_selected_diagnostic_report,
+    is_user_cache_clean_item, redact_diagnostic_text, render_app, run_tui, suspend_for_elevation,
     suspend_for_elevation_with_runner, take_post_event_commands,
 };
 pub use components::toasts::ToastNotification;
@@ -36,4 +37,4 @@ pub use components::widgets::{
 };
 pub use error::TuiError;
 pub use i18n::{language_name, next_language, tr};
-pub use theme::{ThemePalette, next_theme, theme_name};
+pub use theme::{ThemePalette, is_no_color_enabled, is_no_color_from, next_theme, theme_name};
