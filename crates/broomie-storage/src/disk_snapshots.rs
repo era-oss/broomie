@@ -1,8 +1,8 @@
 use std::io::{Read, Write};
 
 use flate2::Compression;
-use flate2::read::ZlibDecoder;
-use flate2::write::ZlibEncoder;
+use flate2::read::{GzDecoder, ZlibDecoder};
+use flate2::write::{GzEncoder, ZlibEncoder};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -10,12 +10,16 @@ use crate::error::StorageError;
 use crate::{is_missing_column_error, is_missing_table_error};
 
 const MAX_SNAPSHOT_DECOMPRESS_BYTES: usize = 256 * 1024 * 1024;
+const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 
 /// Payload compression encoding used when persisting `disk_snapshots` rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiskSnapshotEncoding {
     /// Legacy zlib-compressed JSON blob (`payload_encoding = "zlib"`).
     Zlib,
+    /// Gzip-compressed JSON blob (`payload_encoding = "gzip"`).
+    Gzip,
     /// RFC 8878 Zstd-compressed JSON blob (`payload_encoding = "zstd"`).
     Zstd,
 }
@@ -24,6 +28,7 @@ impl DiskSnapshotEncoding {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Zlib => "zlib",
+            Self::Gzip => "gzip",
             Self::Zstd => "zstd",
         }
     }
@@ -90,8 +95,31 @@ fn compress_payload_zlib(payload_json: &str) -> Result<Vec<u8>, StorageError> {
     Ok(encoder.finish()?)
 }
 
+fn compress_payload_gzip(payload_json: &str) -> Result<Vec<u8>, StorageError> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(payload_json.as_bytes())?;
+    Ok(encoder.finish()?)
+}
+
 fn compress_payload_zstd(payload_json: &str) -> Vec<u8> {
     broomie_platform::zstd_frame::compress_zstd_frame(payload_json.as_bytes())
+}
+
+fn decode_zstd_payload_bounded(
+    compressed: &[u8],
+    max_bytes: usize,
+) -> Result<String, StorageError> {
+    let decompressed = broomie_platform::zstd_frame::decompress_zstd_frame(compressed, max_bytes)
+        .map_err(|err| {
+        StorageError::DataCorruption(format!(
+            "failed to decompress zstd disk snapshot payload: {err}"
+        ))
+    })?;
+    String::from_utf8(decompressed).map_err(|err| {
+        StorageError::DataCorruption(format!(
+            "zstd disk snapshot payload is not valid UTF-8: {err}"
+        ))
+    })
 }
 
 fn decode_payload(
@@ -100,7 +128,21 @@ fn decode_payload(
     payload_blob: Option<Vec<u8>>,
 ) -> Result<String, StorageError> {
     match encoding {
-        "json" => Ok(payload_json),
+        "json" => {
+            if payload_json.is_empty()
+                && let Some(ref compressed) = payload_blob
+                && !compressed.is_empty()
+            {
+                if compressed.starts_with(&GZIP_MAGIC) {
+                    return decode_gzip_payload_bounded(compressed, MAX_SNAPSHOT_DECOMPRESS_BYTES);
+                }
+                if compressed.starts_with(&ZSTD_MAGIC) {
+                    return decode_zstd_payload_bounded(compressed, MAX_SNAPSHOT_DECOMPRESS_BYTES);
+                }
+                return decode_zlib_payload_bounded(compressed, MAX_SNAPSHOT_DECOMPRESS_BYTES);
+            }
+            Ok(payload_json)
+        }
         "zlib" => {
             let compressed = payload_blob.ok_or_else(|| {
                 StorageError::DataCorruption(
@@ -109,26 +151,21 @@ fn decode_payload(
             })?;
             decode_zlib_payload_bounded(&compressed, MAX_SNAPSHOT_DECOMPRESS_BYTES)
         }
+        "gzip" => {
+            let compressed = payload_blob.ok_or_else(|| {
+                StorageError::DataCorruption(
+                    "missing payload_blob for gzip-encoded disk snapshot".to_string(),
+                )
+            })?;
+            decode_gzip_payload_bounded(&compressed, MAX_SNAPSHOT_DECOMPRESS_BYTES)
+        }
         "zstd" => {
             let compressed = payload_blob.ok_or_else(|| {
                 StorageError::DataCorruption(
                     "missing payload_blob for zstd-encoded disk snapshot".to_string(),
                 )
             })?;
-            let decompressed = broomie_platform::zstd_frame::decompress_zstd_frame(
-                &compressed,
-                MAX_SNAPSHOT_DECOMPRESS_BYTES,
-            )
-            .map_err(|err| {
-                StorageError::DataCorruption(format!(
-                    "failed to decompress zstd disk snapshot payload: {err}"
-                ))
-            })?;
-            String::from_utf8(decompressed).map_err(|err| {
-                StorageError::DataCorruption(format!(
-                    "zstd disk snapshot payload is not valid UTF-8: {err}"
-                ))
-            })
+            decode_zstd_payload_bounded(&compressed, MAX_SNAPSHOT_DECOMPRESS_BYTES)
         }
         other => Err(StorageError::DataCorruption(format!(
             "unsupported disk snapshot payload_encoding '{other}'"
@@ -153,6 +190,7 @@ pub(crate) fn insert_disk_snapshot_with_encoding(
     let dir_count_i64 = i64::try_from(rec.dir_count).unwrap_or(i64::MAX);
     let compressed_blob = match encoding {
         DiskSnapshotEncoding::Zlib => compress_payload_zlib(&rec.payload_json)?,
+        DiskSnapshotEncoding::Gzip => compress_payload_gzip(&rec.payload_json)?,
         DiskSnapshotEncoding::Zstd => compress_payload_zstd(&rec.payload_json),
     };
 
@@ -318,28 +356,43 @@ pub(crate) fn prune_disk_snapshots_older_than(
     Ok(deleted)
 }
 
-fn decode_zlib_payload_bounded(
-    compressed: &[u8],
+fn decode_flate2_bounded<R: Read>(
+    decoder: R,
+    codec: &str,
     max_bytes: usize,
 ) -> Result<String, StorageError> {
     let cap = (max_bytes as u64).saturating_add(1);
-    let mut decoder = ZlibDecoder::new(compressed).take(cap);
+    let mut bounded = decoder.take(cap);
     let mut buf = Vec::new();
-    decoder.read_to_end(&mut buf).map_err(|err| {
+    bounded.read_to_end(&mut buf).map_err(|err| {
         StorageError::DataCorruption(format!(
-            "failed to decompress zlib disk snapshot payload: {err}"
+            "failed to decompress {codec} disk snapshot payload: {err}"
         ))
     })?;
     if buf.len() > max_bytes {
         return Err(StorageError::DataCorruption(format!(
-            "zlib disk snapshot payload exceeded {max_bytes}-byte limit"
+            "{codec} disk snapshot payload exceeded {max_bytes}-byte limit"
         )));
     }
     String::from_utf8(buf).map_err(|err| {
         StorageError::DataCorruption(format!(
-            "zlib disk snapshot payload is not valid UTF-8: {err}"
+            "{codec} disk snapshot payload is not valid UTF-8: {err}"
         ))
     })
+}
+
+fn decode_zlib_payload_bounded(
+    compressed: &[u8],
+    max_bytes: usize,
+) -> Result<String, StorageError> {
+    decode_flate2_bounded(ZlibDecoder::new(compressed), "zlib", max_bytes)
+}
+
+fn decode_gzip_payload_bounded(
+    compressed: &[u8],
+    max_bytes: usize,
+) -> Result<String, StorageError> {
+    decode_flate2_bounded(GzDecoder::new(compressed), "gzip", max_bytes)
 }
 
 fn map_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DiskSnapshotSummary> {
@@ -376,6 +429,30 @@ mod tests {
         let err = decode_zlib_payload_bounded(&compressed, 8191)
             .expect_err("zlib bomb exceeding cap must fail closed");
         assert!(matches!(err, StorageError::DataCorruption(_)));
+    }
+
+    #[test]
+    fn decode_gzip_payload_enforces_decompression_cap_and_rejects_invalid_utf8() {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(&vec![b'z'; 8192]).expect("write raw");
+        let compressed = encoder.finish().expect("finish gzip");
+        assert!(compressed.starts_with(&GZIP_MAGIC));
+
+        let ok = decode_gzip_payload_bounded(&compressed, 8192).expect("exact cap allowed");
+        assert_eq!(ok.len(), 8192);
+
+        let err = decode_gzip_payload_bounded(&compressed, 8191)
+            .expect_err("gzip bomb exceeding cap must fail closed");
+        assert!(matches!(err, StorageError::DataCorruption(_)));
+
+        let mut bad_utf8 = GzEncoder::new(Vec::new(), Compression::default());
+        bad_utf8
+            .write_all(&[0xff, 0xfe, 0xfd])
+            .expect("write bytes");
+        let bad_blob = bad_utf8.finish().expect("finish");
+        let utf8_err = decode_payload("gzip", String::new(), Some(bad_blob))
+            .expect_err("invalid UTF-8 must return DataCorruption");
+        assert!(matches!(utf8_err, StorageError::DataCorruption(_)));
     }
 
     #[test]

@@ -1,0 +1,444 @@
+use std::io::ErrorKind;
+use std::path::Path;
+
+use chrono::{DateTime, Duration, Utc};
+use rusqlite::{Connection, ErrorCode, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+
+use crate::connection::is_missing_table_error;
+use crate::error::StorageError;
+use crate::install_traces::format_utc_rfc3339;
+use crate::migrations::{AUTO_VACUUM_INCREMENTAL, read_auto_vacuum};
+use crate::{
+    agent_flights, app_sleep, cleanup_proposals, disk_snapshots, media_cache, network_rollups,
+    quarantine, recovery, smart_samples, snapshots,
+};
+
+/// Default retention window (days) for ephemeral telemetry and finished operational records.
+pub const DEFAULT_TELEMETRY_RETENTION_DAYS: i64 = 30;
+/// Default minimum retention window (days) for `audit_logs`.
+pub const DEFAULT_AUDIT_LOG_RETENTION_DAYS: i64 = 90;
+/// Default retention window (days) for acknowledged `sentinel_events`.
+pub const DEFAULT_SENTINEL_EVENT_RETENTION_DAYS: i64 = 30;
+/// Default minimum retention window (days) for reverted `privacy_rollback_entries`.
+pub const DEFAULT_PRIVACY_ROLLBACK_RETENTION_DAYS: i64 = 90;
+/// Default minimum retention window (days) for `install_traces`.
+pub const DEFAULT_INSTALL_TRACE_RETENTION_DAYS: i64 = 180;
+/// Default retention window (days) for orphaned `agent_usage_offsets`.
+pub const DEFAULT_AGENT_USAGE_OFFSET_RETENTION_DAYS: i64 = 30;
+/// Default minimum retention window (days) for `disk_snapshots`.
+pub const DEFAULT_DISK_SNAPSHOT_RETENTION_DAYS: i64 = 90;
+/// Default minimum retention window (days) for `smart_samples`.
+pub const DEFAULT_SMART_SAMPLE_RETENTION_DAYS: i64 = 180;
+/// Default bounded freelist pages reclaimed per `PRAGMA incremental_vacuum(N)` cycle.
+pub const DEFAULT_VACUUM_FREELIST_PAGES: u32 = 4096;
+
+const WAL_CHECKPOINT_BOUNDED_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Configurable per-table retention windows and post-prune compaction budget.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionPolicy {
+    /// Retention window in days for telemetry snapshots, finished recovery sessions, media hash
+    /// cache, finalized proposals/flights, network rollups, woken app sleep, and purged quarantine rows.
+    pub telemetry_days: i64,
+    /// Retention window in days for `audit_logs`.
+    pub audit_log_days: i64,
+    /// Retention window in days for acknowledged `sentinel_events` (unacknowledged events are kept).
+    pub sentinel_event_days: i64,
+    /// Retention window in days for reverted `privacy_rollback_entries` (un-reverted rules are kept).
+    pub privacy_rollback_days: i64,
+    /// Retention window in days for `install_traces`.
+    pub install_trace_days: i64,
+    /// Retention window in days for orphaned `agent_usage_offsets` (rows whose files still exist are kept).
+    pub agent_usage_offset_days: i64,
+    /// Retention window in days for `disk_snapshots`.
+    pub disk_snapshot_days: i64,
+    /// Retention window in days for `smart_samples`.
+    pub smart_sample_days: i64,
+    /// Maximum freelist pages to reclaim via `PRAGMA incremental_vacuum(N)` (`0` disables vacuum).
+    pub vacuum_freelist_pages: u32,
+}
+
+impl Default for RetentionPolicy {
+    fn default() -> Self {
+        Self {
+            telemetry_days: DEFAULT_TELEMETRY_RETENTION_DAYS,
+            audit_log_days: DEFAULT_AUDIT_LOG_RETENTION_DAYS,
+            sentinel_event_days: DEFAULT_SENTINEL_EVENT_RETENTION_DAYS,
+            privacy_rollback_days: DEFAULT_PRIVACY_ROLLBACK_RETENTION_DAYS,
+            install_trace_days: DEFAULT_INSTALL_TRACE_RETENTION_DAYS,
+            agent_usage_offset_days: DEFAULT_AGENT_USAGE_OFFSET_RETENTION_DAYS,
+            disk_snapshot_days: DEFAULT_DISK_SNAPSHOT_RETENTION_DAYS,
+            smart_sample_days: DEFAULT_SMART_SAMPLE_RETENTION_DAYS,
+            vacuum_freelist_pages: DEFAULT_VACUUM_FREELIST_PAGES,
+        }
+    }
+}
+
+/// Summary of deleted rows and WAL/vacuum compaction from a retention prune cycle.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionPruneReport {
+    /// Deleted rows from `dir_snapshots`.
+    pub deleted_dir_snapshots: usize,
+    /// Deleted rows from `process_write_samples`.
+    pub deleted_process_write_samples: usize,
+    /// Deleted finished rows from `recovery_sessions` (plus cascaded `recovery_candidates`).
+    pub deleted_recovery_sessions: usize,
+    /// Deleted rows from `media_hashes`.
+    pub deleted_media_hashes: usize,
+    /// Deleted rows from `disk_snapshots`.
+    pub deleted_disk_snapshots: usize,
+    /// Deleted rows from `smart_samples`.
+    pub deleted_smart_samples: usize,
+    /// Deleted non-pending rows from `signed_cleanup_proposals`.
+    pub deleted_signed_cleanup_proposals: usize,
+    /// Deleted finished rows from `agent_flight_sessions`.
+    pub deleted_agent_flight_sessions: usize,
+    /// Deleted rows from `network_flow_rollups`.
+    pub deleted_network_flow_rollups: usize,
+    /// Deleted woken rows from `app_sleep_state`.
+    pub deleted_app_sleep_states: usize,
+    /// Deleted non-quarantined rows from `quarantine_entries`.
+    pub deleted_quarantine_entries: usize,
+    /// Deleted rows from `audit_logs`.
+    pub deleted_audit_logs: usize,
+    /// Deleted acknowledged rows from `sentinel_events`.
+    pub deleted_sentinel_events: usize,
+    /// Deleted reverted rows from `privacy_rollback_entries`.
+    pub deleted_privacy_rollback_entries: usize,
+    /// Deleted rows from `install_traces`.
+    pub deleted_install_traces: usize,
+    /// Deleted orphaned rows from `agent_usage_offsets`.
+    pub deleted_agent_usage_offsets: usize,
+    /// Total rows deleted across all pruned tables.
+    pub total_deleted: usize,
+    /// Whether `PRAGMA wal_checkpoint(TRUNCATE)` encountered an active concurrent lock.
+    pub wal_checkpoint_busy: bool,
+    /// Number of WAL frames checkpointed during post-prune compaction (`-1` if not WAL).
+    pub wal_pages_checkpointed: i64,
+    /// Whether `PRAGMA incremental_vacuum` executed after pruning.
+    pub incremental_vacuum_ran: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RetentionCutoffs {
+    telemetry: DateTime<Utc>,
+    audit_log: DateTime<Utc>,
+    sentinel_event: DateTime<Utc>,
+    privacy_rollback: DateTime<Utc>,
+    install_trace: DateTime<Utc>,
+    agent_usage_offset: DateTime<Utc>,
+    disk_snapshot: DateTime<Utc>,
+    smart_sample: DateTime<Utc>,
+    vacuum_freelist_pages: u32,
+}
+
+impl RetentionCutoffs {
+    fn from_legacy_cutoff(now: DateTime<Utc>, cutoff: DateTime<Utc>) -> Self {
+        Self {
+            telemetry: cutoff,
+            audit_log: cutoff.min(now - Duration::days(DEFAULT_AUDIT_LOG_RETENTION_DAYS)),
+            sentinel_event: cutoff.min(now - Duration::days(DEFAULT_SENTINEL_EVENT_RETENTION_DAYS)),
+            privacy_rollback: cutoff
+                .min(now - Duration::days(DEFAULT_PRIVACY_ROLLBACK_RETENTION_DAYS)),
+            install_trace: cutoff.min(now - Duration::days(DEFAULT_INSTALL_TRACE_RETENTION_DAYS)),
+            agent_usage_offset: cutoff
+                .min(now - Duration::days(DEFAULT_AGENT_USAGE_OFFSET_RETENTION_DAYS)),
+            disk_snapshot: cutoff.min(now - Duration::days(DEFAULT_DISK_SNAPSHOT_RETENTION_DAYS)),
+            smart_sample: cutoff.min(now - Duration::days(DEFAULT_SMART_SAMPLE_RETENTION_DAYS)),
+            vacuum_freelist_pages: DEFAULT_VACUUM_FREELIST_PAGES,
+        }
+    }
+
+    fn from_policy(now: DateTime<Utc>, policy: &RetentionPolicy) -> Self {
+        let shift = |days: i64| now - Duration::days(days.max(0));
+        Self {
+            telemetry: shift(policy.telemetry_days),
+            audit_log: shift(policy.audit_log_days),
+            sentinel_event: shift(policy.sentinel_event_days),
+            privacy_rollback: shift(policy.privacy_rollback_days),
+            install_trace: shift(policy.install_trace_days),
+            agent_usage_offset: shift(policy.agent_usage_offset_days),
+            disk_snapshot: shift(policy.disk_snapshot_days),
+            smart_sample: shift(policy.smart_sample_days),
+            vacuum_freelist_pages: policy.vacuum_freelist_pages,
+        }
+    }
+}
+
+pub(crate) fn prune_retention_all_conn(
+    conn: &mut Connection,
+    cutoff: DateTime<Utc>,
+) -> Result<usize, StorageError> {
+    let now = Utc::now();
+    let cutoffs = RetentionCutoffs::from_legacy_cutoff(now, cutoff);
+    let report = prune_with_cutoffs_conn(conn, cutoffs)?;
+    Ok(report.total_deleted)
+}
+
+pub(crate) fn prune_retention_with_policy_conn(
+    conn: &mut Connection,
+    now: DateTime<Utc>,
+    policy: &RetentionPolicy,
+) -> Result<RetentionPruneReport, StorageError> {
+    let cutoffs = RetentionCutoffs::from_policy(now, policy);
+    prune_with_cutoffs_conn(conn, cutoffs)
+}
+
+fn prune_with_cutoffs_conn(
+    conn: &mut Connection,
+    cutoffs: RetentionCutoffs,
+) -> Result<RetentionPruneReport, StorageError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (del_dirs, del_writes) = snapshots::delete_telemetry_before(&tx, cutoffs.telemetry)?;
+    let del_sessions = recovery::delete_finished_sessions_before_conn(&tx, cutoffs.telemetry)?;
+    let del_media = match media_cache::delete_media_hashes_older_than(&tx, cutoffs.telemetry) {
+        Ok(n) => n,
+        Err(StorageError::Sqlite(err)) if is_missing_table_error(&err) => 0,
+        Err(err) => return Err(err),
+    };
+    let del_disk_snapshots = match disk_snapshots::prune_disk_snapshots_older_than(
+        &tx,
+        cutoffs.disk_snapshot.timestamp_millis(),
+    ) {
+        Ok(n) => n,
+        Err(StorageError::Sqlite(err)) if is_missing_table_error(&err) => 0,
+        Err(err) => return Err(err),
+    };
+    let del_smart_samples = match smart_samples::prune_smart_samples_older_than(
+        &tx,
+        cutoffs.smart_sample.timestamp_millis(),
+    ) {
+        Ok(n) => n,
+        Err(StorageError::Sqlite(err)) if is_missing_table_error(&err) => 0,
+        Err(err) => return Err(err),
+    };
+    // `mcp_baselines` and `trigger_rules` are user-configured/pinned and must never auto-expire.
+    let del_proposals =
+        cleanup_proposals::prune_non_pending_proposals_before(&tx, cutoffs.telemetry)?;
+    let del_flights = agent_flights::prune_finished_flight_sessions_before(&tx, cutoffs.telemetry)?;
+    let telemetry_ms = cutoffs.telemetry.timestamp_millis();
+    let del_net_rollups = network_rollups::prune_network_rollups_before(&tx, telemetry_ms)?;
+    let del_app_sleep = app_sleep::prune_woken_app_sleep_before(&tx, telemetry_ms)?;
+    let del_quarantine = quarantine::prune_non_quarantined_entries_before(&tx, telemetry_ms)?;
+
+    let del_audit_logs = prune_audit_logs_before(&tx, cutoffs.audit_log.timestamp_millis())?;
+    let del_sentinel_events =
+        prune_acknowledged_sentinel_events_before(&tx, cutoffs.sentinel_event.timestamp_millis())?;
+    let del_privacy_rollbacks =
+        prune_reverted_privacy_rollbacks_before(&tx, cutoffs.privacy_rollback.timestamp_millis())?;
+    let del_install_traces =
+        prune_install_traces_before(&tx, &format_utc_rfc3339(cutoffs.install_trace))?;
+    let del_agent_offsets = prune_orphaned_agent_usage_offsets_before(
+        &tx,
+        cutoffs.agent_usage_offset.timestamp_millis(),
+    )?;
+
+    tx.commit()?;
+
+    let total_deleted = del_dirs
+        + del_writes
+        + del_sessions
+        + del_media
+        + del_disk_snapshots
+        + del_smart_samples
+        + del_proposals
+        + del_flights
+        + del_net_rollups
+        + del_app_sleep
+        + del_quarantine
+        + del_audit_logs
+        + del_sentinel_events
+        + del_privacy_rollbacks
+        + del_install_traces
+        + del_agent_offsets;
+
+    let (incremental_vacuum_ran, wal_checkpoint_busy, wal_pages_checkpointed) =
+        run_post_prune_hygiene(conn, cutoffs.vacuum_freelist_pages)?;
+
+    Ok(RetentionPruneReport {
+        deleted_dir_snapshots: del_dirs,
+        deleted_process_write_samples: del_writes,
+        deleted_recovery_sessions: del_sessions,
+        deleted_media_hashes: del_media,
+        deleted_disk_snapshots: del_disk_snapshots,
+        deleted_smart_samples: del_smart_samples,
+        deleted_signed_cleanup_proposals: del_proposals,
+        deleted_agent_flight_sessions: del_flights,
+        deleted_network_flow_rollups: del_net_rollups,
+        deleted_app_sleep_states: del_app_sleep,
+        deleted_quarantine_entries: del_quarantine,
+        deleted_audit_logs: del_audit_logs,
+        deleted_sentinel_events: del_sentinel_events,
+        deleted_privacy_rollback_entries: del_privacy_rollbacks,
+        deleted_install_traces: del_install_traces,
+        deleted_agent_usage_offsets: del_agent_offsets,
+        total_deleted,
+        wal_checkpoint_busy,
+        wal_pages_checkpointed,
+        incremental_vacuum_ran,
+    })
+}
+
+fn delete_by_cutoff(conn: &Connection, sql: &str, cutoff_ms: i64) -> Result<usize, StorageError> {
+    let mut stmt = match conn.prepare_cached(sql) {
+        Ok(stmt) => stmt,
+        Err(err) if is_missing_table_error(&err) => return Ok(0),
+        Err(err) => return Err(StorageError::Sqlite(err)),
+    };
+    Ok(stmt.execute(params![cutoff_ms])?)
+}
+
+fn prune_audit_logs_before(conn: &Connection, cutoff_ms: i64) -> Result<usize, StorageError> {
+    delete_by_cutoff(
+        conn,
+        "DELETE FROM audit_logs WHERE timestamp_ms < ?1",
+        cutoff_ms,
+    )
+}
+
+fn prune_acknowledged_sentinel_events_before(
+    conn: &Connection,
+    cutoff_ms: i64,
+) -> Result<usize, StorageError> {
+    // Unacknowledged sentinel events remain active until a user reviews or dismisses them.
+    delete_by_cutoff(
+        conn,
+        "DELETE FROM sentinel_events
+         WHERE acknowledged != 0
+           AND captured_at_ms < ?1",
+        cutoff_ms,
+    )
+}
+
+fn prune_reverted_privacy_rollbacks_before(
+    conn: &Connection,
+    cutoff_ms: i64,
+) -> Result<usize, StorageError> {
+    // Active un-reverted hardening changes (`reverted_at_ms IS NULL`) must never be deleted.
+    delete_by_cutoff(
+        conn,
+        "DELETE FROM privacy_rollback_entries
+         WHERE reverted_at_ms IS NOT NULL
+           AND reverted_at_ms < ?1",
+        cutoff_ms,
+    )
+}
+
+fn prune_install_traces_before(
+    conn: &Connection,
+    cutoff_rfc3339: &str,
+) -> Result<usize, StorageError> {
+    let mut stmt = match conn.prepare_cached("DELETE FROM install_traces WHERE created_at < ?1") {
+        Ok(stmt) => stmt,
+        Err(err) if is_missing_table_error(&err) => return Ok(0),
+        Err(err) => return Err(StorageError::Sqlite(err)),
+    };
+    Ok(stmt.execute(params![cutoff_rfc3339])?)
+}
+
+fn prune_orphaned_agent_usage_offsets_before(
+    conn: &Connection,
+    cutoff_ms: i64,
+) -> Result<usize, StorageError> {
+    let mut select_stmt = match conn
+        .prepare_cached("SELECT file_path FROM agent_usage_offsets WHERE updated_at_ms < ?1")
+    {
+        Ok(stmt) => stmt,
+        Err(err) if is_missing_table_error(&err) => return Ok(0),
+        Err(err) => return Err(StorageError::Sqlite(err)),
+    };
+    let rows = select_stmt.query_map(params![cutoff_ms], |row| row.get::<_, String>(0))?;
+    let mut stale_paths = Vec::new();
+    for row in rows {
+        let file_path = row?;
+        // Never purge cached byte offsets while the tracked log file still exists on disk.
+        if matches!(
+            std::fs::symlink_metadata(Path::new(&file_path)),
+            Err(err) if err.kind() == ErrorKind::NotFound
+        ) {
+            stale_paths.push(file_path);
+        }
+    }
+    drop(select_stmt);
+
+    if stale_paths.is_empty() {
+        return Ok(0);
+    }
+
+    let mut del_stmt =
+        conn.prepare_cached("DELETE FROM agent_usage_offsets WHERE file_path = ?1")?;
+    let mut deleted = 0usize;
+    for path in stale_paths {
+        deleted += del_stmt.execute(params![path])?;
+    }
+    Ok(deleted)
+}
+
+struct BusyTimeoutGuard<'a> {
+    conn: &'a Connection,
+    restore_ms: i64,
+}
+
+impl Drop for BusyTimeoutGuard<'_> {
+    fn drop(&mut self) {
+        let ms = u64::try_from(self.restore_ms.max(0)).unwrap_or(0);
+        self.conn
+            .busy_timeout(std::time::Duration::from_millis(ms))
+            .ok();
+    }
+}
+
+pub(crate) fn run_post_prune_hygiene(
+    conn: &Connection,
+    vacuum_freelist_pages: u32,
+) -> Result<(bool, bool, i64), StorageError> {
+    let vacuum_ran = incremental_vacuum_conn(conn, vacuum_freelist_pages)?;
+    let (busy, _log, checkpointed) = wal_checkpoint_truncate_conn(conn)?;
+    Ok((vacuum_ran, busy, checkpointed))
+}
+
+pub(crate) fn incremental_vacuum_conn(
+    conn: &Connection,
+    max_pages: u32,
+) -> Result<bool, StorageError> {
+    if max_pages == 0 || read_auto_vacuum(conn)? != AUTO_VACUUM_INCREMENTAL {
+        return Ok(false);
+    }
+    // Run incremental vacuum before WAL truncation so freed-page truncations flush into the main DB.
+    let mut stmt = conn.prepare(&format!("PRAGMA incremental_vacuum({max_pages})"))?;
+    let mut rows = stmt.query([])?;
+    while rows.next()?.is_some() {}
+    Ok(true)
+}
+
+pub(crate) fn wal_checkpoint_truncate_conn(
+    conn: &Connection,
+) -> Result<(bool, i64, i64), StorageError> {
+    let prev_timeout_ms: i64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+    let _guard = BusyTimeoutGuard {
+        conn,
+        restore_ms: prev_timeout_ms,
+    };
+    conn.busy_timeout(WAL_CHECKPOINT_BOUNDED_TIMEOUT)?;
+
+    match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    }) {
+        Ok((busy, log, checkpointed)) => Ok((busy != 0, log, checkpointed)),
+        Err(rusqlite::Error::SqliteFailure(err, _))
+            if matches!(
+                err.code,
+                ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
+            ) =>
+        {
+            tracing::debug!("bounded wal_checkpoint(TRUNCATE) skipped due to active reader lock");
+            Ok((true, 0, 0))
+        }
+        Err(err) => Err(StorageError::Sqlite(err)),
+    }
+}

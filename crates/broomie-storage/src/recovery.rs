@@ -4,6 +4,7 @@ use rusqlite::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::connection::{escape_like, push_filter_clause};
 use crate::error::StorageError;
 use crate::{is_missing_column_error, is_missing_table_error};
 
@@ -374,29 +375,18 @@ enum CandidatePagination {
 }
 
 fn fts5_search_query(search: &str) -> Option<String> {
-    if search.is_empty()
-        || !search.is_ascii()
-        || !search
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch.is_ascii_whitespace())
-    {
+    if search.is_empty() || search.chars().any(|ch| ch == '\0' || ch.is_control()) {
         return None;
     }
     let tokens: Vec<String> = search
         .split_whitespace()
-        .filter(|tok| !tok.is_empty())
-        .map(|tok| tok.to_ascii_lowercase())
+        .filter(|tok| tok.chars().count() >= 3)
+        .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
         .collect();
-    if tokens.is_empty() || tokens.iter().any(|tok| tok.len() < 3) {
+    if tokens.is_empty() {
         return None;
     }
-    Some(
-        tokens
-            .into_iter()
-            .map(|tok| format!("\"{tok}\""))
-            .collect::<Vec<_>>()
-            .join(" AND "),
-    )
+    Some(tokens.join(" AND "))
 }
 
 fn build_recovery_candidates_query(
@@ -626,28 +616,6 @@ pub(crate) fn delete_finished_sessions_before_conn(
     Ok(deleted)
 }
 
-fn push_filter_clause(
-    sql: &mut String,
-    bind_values: &mut Vec<Value>,
-    condition: &str,
-    value: Value,
-) {
-    let idx = bind_values.len() + 1;
-    sql.push_str(&format!(" AND {condition} ?{idx}"));
-    bind_values.push(value);
-}
-
-fn escape_like(input: &str) -> String {
-    let mut escaped = String::with_capacity(input.len());
-    for ch in input.chars() {
-        if matches!(ch, '\\' | '%' | '_') {
-            escaped.push('\\');
-        }
-        escaped.push(ch);
-    }
-    escaped
-}
-
 fn map_session_row(row: &Row<'_>, has_offset_col: bool) -> rusqlite::Result<RecoverySessionRecord> {
     let id: String = row.get(0)?;
     let source_path: String = row.get(1)?;
@@ -714,4 +682,35 @@ fn map_candidate_row(row: &Row<'_>) -> rusqlite::Result<RecoveryCandidateRecord>
         intact_pct: intact_pct_i64.and_then(|v| u8::try_from(v).ok()),
         timestamps_json,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fts5_search_query;
+
+    #[test]
+    fn fts5_search_query_handles_punctuation_quotes_and_unicode() {
+        assert_eq!(
+            fts5_search_query("ab_short.txt").as_deref(),
+            Some("\"ab_short.txt\"")
+        );
+        assert_eq!(
+            fts5_search_query("foo-bar.tar.gz").as_deref(),
+            Some("\"foo-bar.tar.gz\"")
+        );
+        assert_eq!(fts5_search_query("über").as_deref(), Some("\"über\""));
+        assert_eq!(fts5_search_query("tài").as_deref(), Some("\"tài\""));
+        assert_eq!(
+            fts5_search_query("TÀI_LIỆU").as_deref(),
+            Some("\"TÀI_LIỆU\"")
+        );
+        assert_eq!(
+            fts5_search_query("my \"quoted\" file.pdf").as_deref(),
+            Some("\"\"\"quoted\"\"\" AND \"file.pdf\"")
+        );
+        assert_eq!(fts5_search_query("a report").as_deref(), Some("\"report\""));
+        assert_eq!(fts5_search_query("ab"), None);
+        assert_eq!(fts5_search_query(""), None);
+        assert_eq!(fts5_search_query("bad\0name"), None);
+    }
 }

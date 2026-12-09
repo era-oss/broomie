@@ -60,6 +60,9 @@ pub(crate) fn select_sentinel_events(
     conn: &Connection,
     limit: usize,
 ) -> Result<Vec<SentinelEventRecord>, StorageError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
     let mut stmt = match conn.prepare_cached(
         "SELECT id, captured_at_ms, app_name, trigger_path, event_kind,
@@ -73,36 +76,60 @@ pub(crate) fn select_sentinel_events(
         Err(err) => return Err(StorageError::Sqlite(err)),
     };
 
-    let rows = stmt.query_map(params![limit_i64], |row| {
-        let id: i64 = row.get(0)?;
-        let captured_at_ms: i64 = row.get(1)?;
-        let app_name: String = row.get(2)?;
-        let trigger_path: String = row.get(3)?;
-        let event_kind: String = row.get(4)?;
-        let count_i64: i64 = row.get(5)?;
-        let bytes_i64: i64 = row.get(6)?;
-        let detail_json: String = row.get(7)?;
-        let ack_i64: i64 = row.get(8)?;
-
-        Ok(SentinelEventRecord {
-            id: Some(id),
-            captured_at: DateTime::from_timestamp_millis(captured_at_ms)
-                .unwrap_or(DateTime::UNIX_EPOCH),
-            app_name,
-            trigger_path,
-            event_kind,
-            remnant_count: u64::try_from(count_i64).unwrap_or(0),
-            remnant_bytes: u64::try_from(bytes_i64).unwrap_or(0),
-            detail_json,
-            acknowledged: ack_i64 != 0,
-        })
-    })?;
+    let rows = stmt.query_map(params![limit_i64], map_sentinel_event_row)?;
 
     let mut out = Vec::new();
     for row in rows {
         out.push(row?);
     }
     Ok(out)
+}
+
+pub(crate) fn select_sentinel_event_by_id(
+    conn: &Connection,
+    id: i64,
+) -> Result<Option<SentinelEventRecord>, StorageError> {
+    use rusqlite::OptionalExtension;
+
+    let mut stmt = match conn.prepare_cached(
+        "SELECT id, captured_at_ms, app_name, trigger_path, event_kind,
+                remnant_count, remnant_bytes, detail_json, acknowledged
+         FROM sentinel_events
+         WHERE id = ?1",
+    ) {
+        Ok(stmt) => stmt,
+        Err(err) if is_missing_table_error(&err) => return Ok(None),
+        Err(err) => return Err(StorageError::Sqlite(err)),
+    };
+
+    stmt.query_row(params![id], map_sentinel_event_row)
+        .optional()
+        .map_err(StorageError::from)
+}
+
+fn map_sentinel_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SentinelEventRecord> {
+    let id: i64 = row.get(0)?;
+    let captured_at_ms: i64 = row.get(1)?;
+    let app_name: String = row.get(2)?;
+    let trigger_path: String = row.get(3)?;
+    let event_kind: String = row.get(4)?;
+    let count_i64: i64 = row.get(5)?;
+    let bytes_i64: i64 = row.get(6)?;
+    let detail_json: String = row.get(7)?;
+    let ack_i64: i64 = row.get(8)?;
+
+    Ok(SentinelEventRecord {
+        id: Some(id),
+        captured_at: DateTime::from_timestamp_millis(captured_at_ms)
+            .unwrap_or(DateTime::UNIX_EPOCH),
+        app_name,
+        trigger_path,
+        event_kind,
+        remnant_count: u64::try_from(count_i64).unwrap_or(0),
+        remnant_bytes: u64::try_from(bytes_i64).unwrap_or(0),
+        detail_json,
+        acknowledged: ack_i64 != 0,
+    })
 }
 
 pub(crate) fn mark_sentinel_event_acknowledged(

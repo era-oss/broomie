@@ -297,7 +297,7 @@ fn read_only_v7_reads_cleanly_and_blocks_all_f12_f18_writes() {
 
     {
         let rw = ok(StorageDb::open(&db_path), "open rw");
-        assert_eq!(LATEST_SCHEMA_VERSION, 11);
+        assert_eq!(LATEST_SCHEMA_VERSION, 12);
         ok(rw.save_install_trace(&trace), "seed trace");
         ok(rw.insert_vault_entry(&vault), "seed vault");
         ok(
