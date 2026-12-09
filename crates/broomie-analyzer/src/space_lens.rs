@@ -3,7 +3,6 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "macos")]
 use std::time::Duration;
 
 use chrono::{DateTime, Datelike, Utc};
@@ -12,10 +11,8 @@ use serde::{Deserialize, Serialize};
 use crate::disk_tree::{DiskTreeNode, DiskTreeScanExtras, NodeProvenanceFlags};
 use crate::reflink::{WORKTREE_DEPENDENCY_DIR_NAMES, resolve_git_common_dir};
 
-#[cfg(target_os = "macos")]
 const VOLUME_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-#[cfg(target_os = "macos")]
-const VOLUME_PROBE_MAX_BYTES: usize = 1024 * 1024;
+const VOLUME_PROBE_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// Coloring mode used by disk space treemap/sunburst views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -270,8 +267,282 @@ pub fn reconcile_volume_space(
     }
 }
 
-/// Reconciled disk usage breakdown explaining gaps between scanned files and OS volume usage.
+/// Output captured from a read-only OS volume inspection command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeProbeCommandOutput {
+    /// Whether the command exited with status 0.
+    pub success: bool,
+    /// Captured UTF-8 stdout.
+    pub stdout: String,
+    /// Captured UTF-8 stderr.
+    pub stderr: String,
+}
+
+/// Injectable runner for read-only OS volume probes (`zfs`, `zpool`, `lvs`, `vssadmin`, procfs/sysfs).
+pub trait VolumeProbeRunner {
+    /// Runs a bounded, non-shell read-only probe command.
+    fn run_command(&self, program: &str, args: &[&str]) -> Option<VolumeProbeCommandOutput>;
+
+    /// Reads a small procfs/sysfs/config file as UTF-8.
+    fn read_to_string(&self, path: &Path) -> Option<String>;
+
+    /// Returns allocated disk bytes (or file length fallback) for a single system file if accessible.
+    fn file_allocated_or_size_bytes(&self, path: &Path) -> Option<u64>;
+}
+
+/// Production [`VolumeProbeRunner`] backed by `broomie_platform::run_command_bounded` and `std::fs`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemVolumeProbeRunner;
+
+impl VolumeProbeRunner for SystemVolumeProbeRunner {
+    fn run_command(&self, program: &str, args: &[&str]) -> Option<VolumeProbeCommandOutput> {
+        let out = broomie_platform::run_command_bounded(
+            program,
+            args,
+            &[],
+            VOLUME_PROBE_TIMEOUT,
+            VOLUME_PROBE_MAX_BYTES,
+        )
+        .ok()?;
+        Some(VolumeProbeCommandOutput {
+            success: out.status.success(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+
+    fn read_to_string(&self, path: &Path) -> Option<String> {
+        std::fs::read_to_string(path).ok()
+    }
+
+    fn file_allocated_or_size_bytes(&self, path: &Path) -> Option<u64> {
+        let meta = std::fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let blocks_bytes = meta.blocks().saturating_mul(512);
+            if blocks_bytes > 0 {
+                return Some(blocks_bytes);
+            }
+        }
+        Some(meta.len())
+    }
+}
+
+/// Dataset-level ZFS accounting parsed from `zfs list -Hp`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ZfsDatasetAccounting {
+    /// Full ZFS dataset name (e.g. `tank/home`).
+    pub name: String,
+    /// Pool name (first path component before `/`).
+    pub pool: String,
+    /// Mounted path if mounted (`None` for `none`/`legacy`/`-`).
+    pub mountpoint: Option<PathBuf>,
+    /// Total space consumed by this dataset and all descendants (`used`).
+    pub used_bytes: u64,
+    /// Space accessible by this dataset (`referenced`).
+    pub referenced_bytes: u64,
+    /// Space consumed exclusively by snapshots of this dataset (`usedbysnapshots`).
+    pub used_by_snapshots_bytes: u64,
+    /// Space consumed directly by this dataset (`usedbydataset`).
+    pub used_by_dataset_bytes: u64,
+    /// Space consumed by child datasets (`usedbychildren`).
+    pub used_by_children_bytes: u64,
+    /// Space reserved by `refreservation` (`usedbyrefreservation`).
+    pub used_by_refreservation_bytes: u64,
+    /// Space available to this dataset (`available`).
+    pub available_bytes: u64,
+    /// Compression ratio if reported (`compressratio`).
+    pub compressratio: Option<f64>,
+    /// Origin snapshot if this dataset is a ZFS clone.
+    pub origin: Option<String>,
+    /// `true` when `origin` is present (dataset is a clone).
+    pub is_clone: bool,
+}
+
+/// Pool-level ZFS accounting parsed from `zpool list -Hp`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ZfsPoolAccounting {
+    /// Pool name.
+    pub name: String,
+    /// Total pool capacity in bytes (`size`).
+    pub size_bytes: u64,
+    /// Allocated pool bytes (`alloc`).
+    pub alloc_bytes: u64,
+    /// Free pool bytes (`free`).
+    pub free_bytes: u64,
+    /// Pool fragmentation percentage (`frag`) if reported.
+    pub fragmentation_percent: Option<u64>,
+    /// Pool deduplication ratio (`dedup`) if reported.
+    pub dedup_ratio: Option<f64>,
+    /// Pool health state (`ONLINE`, `DEGRADED`, `FAULTED`, etc.).
+    pub health: String,
+}
+
+/// ZFS Adaptive Replacement Cache (ARC) accounting parsed from `/proc/spl/kstat/zfs/arcstats`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ZfsArcStats {
+    /// Current ARC memory footprint in bytes.
+    pub size_bytes: u64,
+    /// Minimum ARC target size in bytes (`c_min`).
+    pub c_min_bytes: u64,
+    /// Maximum ARC target size in bytes (`c_max`).
+    pub c_max_bytes: u64,
+    /// Cumulative ARC cache hits.
+    pub hits: u64,
+    /// Cumulative ARC cache misses.
+    pub misses: u64,
+    /// Hit ratio percentage (`0.0..=100.0`).
+    pub hit_ratio_percent: f64,
+}
+
+/// Read-only ZFS dataset, pool, snapshot, clone, and ARC audit for a ZFS volume.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ZfsVolumeAudit {
+    /// Dataset matching the inspected mount point.
+    pub dataset: ZfsDatasetAccounting,
+    /// Parent pool accounting if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<ZfsPoolAccounting>,
+    /// Host ZFS ARC cache statistics if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arc: Option<ZfsArcStats>,
+    /// Allocated pool bytes outside this dataset (`pool.alloc_bytes - dataset.used_bytes`).
+    pub sibling_datasets_used_bytes: u64,
+    /// Bytes shared with origin snapshot when `dataset.is_clone` is `true`
+    /// (`referenced_bytes - used_by_dataset_bytes`).
+    pub clone_shared_bytes: u64,
+    /// Snapshot names belonging to this dataset (bounded).
+    #[serde(default)]
+    pub snapshot_names: Vec<String>,
+}
+
+/// Single Logical Volume entry parsed from `lvs --reportformat json --units b`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LvmThinLvEntry {
+    /// Logical volume name.
+    pub lv_name: String,
+    /// Volume group name.
+    pub vg_name: String,
+    /// LVM attribute flags (e.g. `twi-aotz--` for thin pool, `Vwi-aotz--` for thin volume).
+    pub lv_attr: String,
+    /// Logical volume virtual or pool physical size in bytes.
+    pub lv_size_bytes: u64,
+    /// Parent thin pool LV name if this is a thin volume.
+    pub pool_lv: Option<String>,
+    /// Data allocation percentage (`0.0..=100.0`) if reported.
+    pub data_percent: Option<f64>,
+    /// Metadata allocation percentage (`0.0..=100.0`) if reported.
+    pub metadata_percent: Option<f64>,
+    /// Metadata LV size in bytes if reported (`lv_metadata_size`).
+    pub metadata_size_bytes: Option<u64>,
+    /// Device path (`/dev/<vg>/<lv>`), if present in report.
+    pub lv_path: Option<String>,
+    /// Device-mapper path (`/dev/mapper/<vg>-<lv>`), if present in report.
+    pub lv_dm_path: Option<String>,
+}
+
+impl LvmThinLvEntry {
+    /// Returns `true` when `lv_attr` identifies a thin pool (`'t'`).
+    #[must_use]
+    pub fn is_thin_pool(&self) -> bool {
+        self.lv_attr.starts_with('t')
+    }
+
+    /// Returns `true` when `lv_attr` identifies a thin volume (`'V'`).
+    #[must_use]
+    pub fn is_thin_volume(&self) -> bool {
+        self.lv_attr.starts_with('V')
+    }
+
+    /// Estimated physical allocated data bytes (`lv_size_bytes * data_percent / 100`).
+    #[must_use]
+    pub fn allocated_data_bytes(&self) -> u64 {
+        let Some(pct) = self.data_percent else {
+            return 0;
+        };
+        if !pct.is_finite() || pct <= 0.0 {
+            return 0;
+        }
+        ((self.lv_size_bytes as f64) * (pct.clamp(0.0, 100.0) / 100.0)).round() as u64
+    }
+
+    /// Estimated physical allocated metadata bytes (`metadata_size_bytes * metadata_percent / 100`).
+    #[must_use]
+    pub fn allocated_metadata_bytes(&self) -> Option<u64> {
+        let total = self.metadata_size_bytes?;
+        let pct = self.metadata_percent?;
+        if !pct.is_finite() || pct < 0.0 {
+            return None;
+        }
+        Some(((total as f64) * (pct.clamp(0.0, 100.0) / 100.0)).round() as u64)
+    }
+}
+
+/// LVM thin-pool data/metadata allocation and virtual-vs-physical accounting for a mounted thin LV.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LvmThinVolumeAudit {
+    /// Volume group name.
+    pub vg_name: String,
+    /// Mounted thin logical volume name.
+    pub lv_name: String,
+    /// Backing thin pool LV name.
+    pub pool_name: String,
+    /// Virtual provisioned size of the mounted thin LV in bytes.
+    pub lv_virtual_bytes: u64,
+    /// Data allocation percentage of the mounted thin LV (`0.0..=100.0`).
+    pub lv_data_percent: Option<f64>,
+    /// Physical pool bytes allocated by this thin LV.
+    pub lv_physical_allocated_bytes: u64,
+    /// Total physical data capacity of the backing thin pool in bytes.
+    pub pool_physical_bytes: u64,
+    /// Percentage of the thin pool's data space currently allocated (`0.0..=100.0`).
+    pub pool_data_percent: Option<f64>,
+    /// Total physical data bytes allocated across the entire thin pool.
+    pub pool_data_allocated_bytes: u64,
+    /// Total metadata capacity of the thin pool in bytes if reported.
+    pub pool_metadata_bytes: Option<u64>,
+    /// Percentage of the thin pool's metadata space currently allocated (`0.0..=100.0`).
+    pub pool_metadata_percent: Option<f64>,
+    /// Physical metadata bytes allocated in the thin pool if computable.
+    pub pool_metadata_allocated_bytes: Option<u64>,
+    /// Sum of virtual sizes across all thin LVs sharing this pool.
+    pub pool_total_virtual_bytes: u64,
+    /// Thin pool virtual overcommit ratio (`pool_total_virtual_bytes / pool_physical_bytes`).
+    pub overcommit_ratio: f64,
+    /// `true` when total virtual thin LV sizes exceed the pool's physical data capacity.
+    pub is_overcommitted: bool,
+    /// Number of other thin LVs sharing the same thin pool.
+    pub sibling_thin_volumes_count: usize,
+    /// Physical pool allocation minus scanned filesystem bytes (snapshot/untrimmed block slack).
+    pub unmapped_or_snapshot_delta_bytes: u64,
+}
+
+/// Windows volume filesystem, VSS shadow copy, and kernel system-file accounting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowsVolumeAccounting {
+    /// Detected Windows volume filesystem (`NTFS`, `ReFS`, `exFAT`, `FAT32`, etc.).
+    pub filesystem: String,
+    /// Used Volume Shadow Copy (VSS) diff-area storage bytes reported by `vssadmin`.
+    pub vss_used_bytes: u64,
+    /// Allocated Volume Shadow Copy (VSS) diff-area storage bytes reported by `vssadmin`.
+    pub vss_allocated_bytes: u64,
+    /// Maximum Volume Shadow Copy storage limit in bytes, if bounded.
+    pub vss_max_bytes: Option<u64>,
+    /// Size of `<drive>\pagefile.sys` in bytes (`0` if absent).
+    pub pagefile_bytes: u64,
+    /// Size of `<drive>\hiberfil.sys` in bytes (`0` if absent).
+    pub hiberfil_bytes: u64,
+    /// Size of `<drive>\swapfile.sys` in bytes (`0` if absent).
+    pub swapfile_bytes: u64,
+    /// Combined bytes of `pagefile.sys`, `hiberfil.sys`, and `swapfile.sys`.
+    pub system_paging_total_bytes: u64,
+    /// Subset of `system_paging_total_bytes` not already included in the scanned tree.
+    pub system_paging_unaccounted_bytes: u64,
+}
+
+/// Reconciled disk usage breakdown explaining gaps between scanned files and OS volume usage.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct VolumeSpaceBreakdown {
     /// Volume mount point or root drive path.
     pub mount_point: PathBuf,
@@ -302,6 +573,15 @@ pub struct VolumeSpaceBreakdown {
     /// Read-only Linux Btrfs metadata chunk & Snapper audit when the inspected mount is Btrfs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub btrfs_audit: Option<crate::btrfs::BtrfsVolumeAudit>,
+    /// Read-only ZFS dataset, pool, snapshot, clone, and ARC audit when the inspected mount is ZFS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zfs_audit: Option<ZfsVolumeAudit>,
+    /// Read-only LVM thin-pool data/metadata & virtual-vs-physical audit when mounted on a thin LV.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lvm_thin_audit: Option<LvmThinVolumeAudit>,
+    /// Windows filesystem, VSS shadow copy, and pagefile/hiberfil/swapfile accounting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_accounting: Option<WindowsVolumeAccounting>,
     /// Detailed hidden-space reconciliation breakdown.
     #[serde(default)]
     pub reconciliation: Option<HiddenSpaceReconciliation>,
@@ -768,6 +1048,81 @@ fn probe_unix_statvfs(root: &Path) -> Option<(String, u64, u64, u64, PathBuf)> {
     ))
 }
 
+/// Normalizes a Windows volume filesystem name returned by `GetVolumeInformationW`
+/// (`NTFS`, `ReFS`, `exFAT`, `FAT32`, `FAT`, `UDF`, etc.).
+#[must_use]
+pub fn normalize_windows_filesystem_name(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('\0');
+    if trimmed.eq_ignore_ascii_case("ntfs") {
+        "NTFS".to_string()
+    } else if trimmed.eq_ignore_ascii_case("refs") {
+        "ReFS".to_string()
+    } else if trimmed.eq_ignore_ascii_case("exfat") {
+        "exFAT".to_string()
+    } else if trimmed.eq_ignore_ascii_case("fat32") {
+        "FAT32".to_string()
+    } else if trimmed.eq_ignore_ascii_case("fat") {
+        "FAT".to_string()
+    } else if trimmed.is_empty() {
+        "NTFS".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn probe_windows_volume_root_and_fs(root: &Path) -> (PathBuf, String) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+
+    let wide: Vec<u16> = root.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut vol = vec![0u16; 512];
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `vol` has capacity for `vol.len()` code units.
+    let ok = unsafe { GetVolumePathNameW(wide.as_ptr(), vol.as_mut_ptr(), vol.len() as u32) };
+    let fallback_mount = || {
+        let mp = root.components().take(2).collect::<PathBuf>();
+        if mp.as_os_str().is_empty() {
+            root.to_path_buf()
+        } else {
+            mp
+        }
+    };
+    if ok == 0 {
+        return (fallback_mount(), "NTFS".to_string());
+    }
+    let vol_nul = vol.iter().position(|&c| c == 0).unwrap_or(vol.len());
+    let vol_path = String::from_utf16_lossy(&vol[..vol_nul]);
+    let mount_point = if vol_path.is_empty() {
+        fallback_mount()
+    } else {
+        PathBuf::from(&vol_path)
+    };
+
+    let mut fs_name = [0u16; 64];
+    // SAFETY: `vol` is NUL-terminated by `GetVolumePathNameW` and `fs_name` is a valid UTF-16 buffer.
+    let ok_info = unsafe {
+        GetVolumeInformationW(
+            vol.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs_name.as_mut_ptr(),
+            fs_name.len() as u32,
+        )
+    };
+    if ok_info == 0 {
+        return (mount_point, "NTFS".to_string());
+    }
+    let fs_nul = fs_name
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(fs_name.len());
+    let raw_fs = String::from_utf16_lossy(&fs_name[..fs_nul]);
+    (mount_point, normalize_windows_filesystem_name(&raw_fs))
+}
+
 #[cfg(target_os = "windows")]
 fn probe_windows_volume_space(root: &Path) -> Option<(String, u64, u64, u64, PathBuf)> {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -791,18 +1146,733 @@ fn probe_windows_volume_space(root: &Path) -> Option<(String, u64, u64, u64, Pat
         return None;
     }
     let used_bytes = total_bytes.saturating_sub(total_free);
-    let mount_point = root.components().take(2).collect::<PathBuf>();
-    Some((
-        "NTFS".to_string(),
-        total_bytes,
-        used_bytes,
-        free_avail,
-        if mount_point.as_os_str().is_empty() {
-            root.to_path_buf()
+    let (mount_point, filesystem) = probe_windows_volume_root_and_fs(root);
+    Some((filesystem, total_bytes, used_bytes, free_avail, mount_point))
+}
+
+// ---------------------------------------------------------------------------
+// ZFS, LVM Thin Pool, and Windows VSS / System Paging Parsers & Probes
+// ---------------------------------------------------------------------------
+
+fn parse_optional_f64_suffix(raw: &str, suffix: char) -> Option<f64> {
+    let trimmed = raw.trim().trim_end_matches(suffix);
+    if trimmed.is_empty() || trimmed == "-" {
+        return None;
+    }
+    trimmed.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Parses `zfs list -Hp -o name,used,referenced,usedbysnapshots,usedbydataset,usedbychildren,usedbyrefreservation,available,mountpoint,origin`
+/// output into [`ZfsDatasetAccounting`] records.
+#[must_use]
+pub fn parse_zfs_list_datasets(raw: &str) -> Vec<ZfsDatasetAccounting> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('\t').collect();
+        if cols.len() < 9 {
+            continue;
+        }
+        let name = cols[0].trim();
+        if name.is_empty() || name == "NAME" {
+            continue;
+        }
+        let Ok(used_bytes) = cols[1].trim().parse::<u64>() else {
+            continue;
+        };
+        let Ok(referenced_bytes) = cols[2].trim().parse::<u64>() else {
+            continue;
+        };
+        let used_by_snapshots_bytes = cols[3].trim().parse::<u64>().unwrap_or(0);
+        let used_by_dataset_bytes = cols[4].trim().parse::<u64>().unwrap_or(0);
+        let used_by_children_bytes = cols[5].trim().parse::<u64>().unwrap_or(0);
+        let used_by_refreservation_bytes = cols[6].trim().parse::<u64>().unwrap_or(0);
+        let available_bytes = cols[7].trim().parse::<u64>().unwrap_or(0);
+        let mp_raw = cols[8].trim();
+        let mountpoint = if mp_raw.is_empty() || matches!(mp_raw, "-" | "none" | "legacy") {
+            None
         } else {
-            mount_point
-        },
-    ))
+            Some(PathBuf::from(mp_raw))
+        };
+        let origin = cols.get(9).and_then(|s| {
+            let t = s.trim();
+            if t.is_empty() || t == "-" {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        });
+        let compressratio = cols.get(10).and_then(|s| parse_optional_f64_suffix(s, 'x'));
+        let pool = name.split('/').next().unwrap_or(name).to_string();
+        let is_clone = origin.is_some();
+        out.push(ZfsDatasetAccounting {
+            name: name.to_string(),
+            pool,
+            mountpoint,
+            used_bytes,
+            referenced_bytes,
+            used_by_snapshots_bytes,
+            used_by_dataset_bytes,
+            used_by_children_bytes,
+            used_by_refreservation_bytes,
+            available_bytes,
+            compressratio,
+            origin,
+            is_clone,
+        });
+    }
+    out
+}
+
+/// Parses `zfs list -Hp -t snapshot -o name` output into snapshot names (capped at 1024 entries).
+#[must_use]
+pub fn parse_zfs_snapshots(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(|l| l.split('\t').next().unwrap_or("").trim())
+        .filter(|s| !s.is_empty() && *s != "NAME" && s.contains('@'))
+        .take(1024)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Parses `zpool list -Hp -o name,size,alloc,free,frag,dedup,health` output.
+#[must_use]
+pub fn parse_zpool_list(raw: &str) -> Vec<ZfsPoolAccounting> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('\t').collect();
+        if cols.len() < 7 {
+            continue;
+        }
+        let name = cols[0].trim();
+        if name.is_empty() || name == "NAME" {
+            continue;
+        }
+        let Ok(size_bytes) = cols[1].trim().parse::<u64>() else {
+            continue;
+        };
+        let Ok(alloc_bytes) = cols[2].trim().parse::<u64>() else {
+            continue;
+        };
+        let free_bytes = cols[3].trim().parse::<u64>().unwrap_or(0);
+        let fragmentation_percent = cols[4].trim().trim_end_matches('%').parse::<u64>().ok();
+        let dedup_ratio = parse_optional_f64_suffix(cols[5], 'x');
+        let health = cols[6].trim().to_string();
+        out.push(ZfsPoolAccounting {
+            name: name.to_string(),
+            size_bytes,
+            alloc_bytes,
+            free_bytes,
+            fragmentation_percent,
+            dedup_ratio,
+            health,
+        });
+    }
+    out
+}
+
+/// Parses `/proc/spl/kstat/zfs/arcstats` into [`ZfsArcStats`].
+#[must_use]
+pub fn parse_zfs_arcstats(raw: &str) -> Option<ZfsArcStats> {
+    let mut size_bytes = None;
+    let mut c_min_bytes = 0u64;
+    let mut c_max_bytes = 0u64;
+    let mut hits = 0u64;
+    let mut misses = 0u64;
+
+    for line in raw.lines() {
+        let mut toks = line.split_whitespace();
+        let Some(key) = toks.next() else {
+            continue;
+        };
+        let Some(_type_col) = toks.next() else {
+            continue;
+        };
+        let Some(val_str) = toks.next() else {
+            continue;
+        };
+        let Ok(val) = val_str.parse::<u64>() else {
+            continue;
+        };
+        match key {
+            "size" => size_bytes = Some(val),
+            "c_min" => c_min_bytes = val,
+            "c_max" => c_max_bytes = val,
+            "hits" => hits = val,
+            "misses" => misses = val,
+            _ => {}
+        }
+    }
+
+    let size_bytes = size_bytes?;
+    let total = hits.saturating_add(misses);
+    let hit_ratio_percent = if total == 0 {
+        0.0
+    } else {
+        ((hits as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+    };
+    Some(ZfsArcStats {
+        size_bytes,
+        c_min_bytes,
+        c_max_bytes,
+        hits,
+        misses,
+        hit_ratio_percent,
+    })
+}
+
+/// Probes ZFS dataset, pool, snapshot, clone, and ARC accounting via an injectable [`VolumeProbeRunner`].
+pub fn probe_zfs_volume_audit_with(
+    runner: &dyn VolumeProbeRunner,
+    mount_point: &Path,
+    filesystem_source: &str,
+) -> Option<ZfsVolumeAudit> {
+    let ds_out = runner.run_command(
+        "zfs",
+        &[
+            "list",
+            "-Hp",
+            "-o",
+            "name,used,referenced,usedbysnapshots,usedbydataset,usedbychildren,usedbyrefreservation,available,mountpoint,origin,compressratio",
+        ],
+    );
+    let ds_out = match ds_out {
+        Some(o) if o.success => o,
+        _ => runner.run_command(
+            "zfs",
+            &[
+                "list",
+                "-Hp",
+                "-o",
+                "name,used,referenced,usedbysnapshots,usedbydataset,usedbychildren,usedbyrefreservation,available,mountpoint,origin",
+            ],
+        )?,
+    };
+    if !ds_out.success {
+        return None;
+    }
+
+    let datasets = parse_zfs_list_datasets(&ds_out.stdout);
+    let dataset = datasets
+        .iter()
+        .filter(|ds| {
+            ds.name == filesystem_source
+                || ds
+                    .mountpoint
+                    .as_ref()
+                    .is_some_and(|mp| mp == mount_point || mount_point.starts_with(mp))
+        })
+        .max_by_key(|ds| {
+            let exact_name = usize::from(ds.name == filesystem_source) * 10_000;
+            let mp_len = ds.mountpoint.as_ref().map_or(0, |mp| mp.as_os_str().len());
+            exact_name + mp_len
+        })?
+        .clone();
+
+    let pool = runner
+        .run_command(
+            "zpool",
+            &[
+                "list",
+                "-Hp",
+                "-o",
+                "name,size,alloc,free,frag,dedup,health",
+            ],
+        )
+        .filter(|o| o.success)
+        .and_then(|o| {
+            parse_zpool_list(&o.stdout)
+                .into_iter()
+                .find(|p| p.name == dataset.pool)
+        });
+
+    let arc = runner
+        .read_to_string(Path::new("/proc/spl/kstat/zfs/arcstats"))
+        .and_then(|raw| parse_zfs_arcstats(&raw));
+
+    let snapshot_names = runner
+        .run_command(
+            "zfs",
+            &[
+                "list",
+                "-Hp",
+                "-t",
+                "snapshot",
+                "-d",
+                "1",
+                "-o",
+                "name",
+                &dataset.name,
+            ],
+        )
+        .filter(|o| o.success)
+        .map(|o| parse_zfs_snapshots(&o.stdout))
+        .unwrap_or_default();
+
+    let sibling_datasets_used_bytes = pool
+        .as_ref()
+        .map_or(0, |p| p.alloc_bytes.saturating_sub(dataset.used_bytes));
+    let clone_shared_bytes = if dataset.is_clone {
+        dataset
+            .referenced_bytes
+            .saturating_sub(dataset.used_by_dataset_bytes)
+    } else {
+        0
+    };
+
+    Some(ZfsVolumeAudit {
+        dataset,
+        pool,
+        arc,
+        sibling_datasets_used_bytes,
+        clone_shared_bytes,
+        snapshot_names,
+    })
+}
+
+fn parse_lvm_bytes(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim().trim_end_matches(['B', 'b']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(v) = trimmed.parse::<u64>() {
+        return Some(v);
+    }
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| v.round() as u64)
+}
+
+fn parse_lvm_percent(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim().trim_end_matches('%');
+    if trimmed.is_empty() || trimmed == "-" {
+        return None;
+    }
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+fn json_str_field<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<&'a str> {
+    obj.get(key).and_then(serde_json::Value::as_str)
+}
+
+/// Parses `lvs --reportformat json --units b` output into [`LvmThinLvEntry`] rows.
+#[must_use]
+pub fn parse_lvs_json(raw: &str) -> Vec<LvmThinLvEntry> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(reports) = val.get("report").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for report in reports {
+        let Some(lvs) = report.get("lv").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for lv_val in lvs {
+            let Some(obj) = lv_val.as_object() else {
+                continue;
+            };
+            let Some(lv_name) = json_str_field(obj, "lv_name")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(vg_name) = json_str_field(obj, "vg_name")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let lv_attr = json_str_field(obj, "lv_attr")
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let Some(lv_size_bytes) = json_str_field(obj, "lv_size").and_then(parse_lvm_bytes)
+            else {
+                continue;
+            };
+            let pool_lv = json_str_field(obj, "pool_lv")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let data_percent = json_str_field(obj, "data_percent").and_then(parse_lvm_percent);
+            let metadata_percent =
+                json_str_field(obj, "metadata_percent").and_then(parse_lvm_percent);
+            let metadata_size_bytes =
+                json_str_field(obj, "lv_metadata_size").and_then(parse_lvm_bytes);
+            let lv_path = json_str_field(obj, "lv_path")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let lv_dm_path = json_str_field(obj, "lv_dm_path")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            out.push(LvmThinLvEntry {
+                lv_name: lv_name.to_string(),
+                vg_name: vg_name.to_string(),
+                lv_attr,
+                lv_size_bytes,
+                pool_lv,
+                data_percent,
+                metadata_percent,
+                metadata_size_bytes,
+                lv_path,
+                lv_dm_path,
+            });
+        }
+    }
+    out
+}
+
+fn lvm_device_matches(entry: &LvmThinLvEntry, source_dev: &str) -> bool {
+    if entry.lv_path.as_deref() == Some(source_dev)
+        || entry.lv_dm_path.as_deref() == Some(source_dev)
+    {
+        return true;
+    }
+    let expected_dev = format!("/dev/{}/{}", entry.vg_name, entry.lv_name);
+    if source_dev == expected_dev {
+        return true;
+    }
+    let escaped_vg = entry.vg_name.replace('-', "--");
+    let escaped_lv = entry.lv_name.replace('-', "--");
+    let expected_mapper = format!("/dev/mapper/{escaped_vg}-{escaped_lv}");
+    source_dev == expected_mapper
+}
+
+/// Probes LVM thin-pool data/metadata allocation and virtual-vs-physical accounting for `source_dev`.
+pub fn probe_lvm_thin_volume_audit_with(
+    runner: &dyn VolumeProbeRunner,
+    source_dev: &str,
+    scanned_bytes: u64,
+) -> Option<LvmThinVolumeAudit> {
+    if !source_dev.starts_with("/dev/") {
+        return None;
+    }
+    let out = runner.run_command(
+        "lvs",
+        &[
+            "--reportformat",
+            "json",
+            "--units",
+            "b",
+            "-o",
+            "lv_name,vg_name,lv_attr,lv_size,pool_lv,data_percent,metadata_percent,lv_metadata_size,lv_path,lv_dm_path",
+        ],
+    )?;
+    if !out.success {
+        return None;
+    }
+    let entries = parse_lvs_json(&out.stdout);
+    let target_lv = entries
+        .iter()
+        .find(|e| e.is_thin_volume() && lvm_device_matches(e, source_dev))?;
+    let pool_name = target_lv.pool_lv.as_deref()?;
+    let pool = entries
+        .iter()
+        .find(|e| e.is_thin_pool() && e.vg_name == target_lv.vg_name && e.lv_name == pool_name)?;
+
+    let mut pool_total_virtual_bytes = 0u64;
+    let mut sibling_thin_volumes_count = 0usize;
+    for entry in &entries {
+        if entry.is_thin_volume()
+            && entry.vg_name == pool.vg_name
+            && entry.pool_lv.as_deref() == Some(pool_name)
+        {
+            pool_total_virtual_bytes = pool_total_virtual_bytes.saturating_add(entry.lv_size_bytes);
+            if entry.lv_name != target_lv.lv_name {
+                sibling_thin_volumes_count += 1;
+            }
+        }
+    }
+
+    let lv_physical_allocated_bytes = target_lv.allocated_data_bytes();
+    let pool_data_allocated_bytes = pool.allocated_data_bytes();
+    let pool_metadata_allocated_bytes = pool.allocated_metadata_bytes();
+    let overcommit_ratio = if pool.lv_size_bytes == 0 {
+        0.0
+    } else {
+        pool_total_virtual_bytes as f64 / pool.lv_size_bytes as f64
+    };
+    let is_overcommitted = pool_total_virtual_bytes > pool.lv_size_bytes;
+    let unmapped_or_snapshot_delta_bytes =
+        lv_physical_allocated_bytes.saturating_sub(scanned_bytes);
+
+    Some(LvmThinVolumeAudit {
+        vg_name: target_lv.vg_name.clone(),
+        lv_name: target_lv.lv_name.clone(),
+        pool_name: pool.lv_name.clone(),
+        lv_virtual_bytes: target_lv.lv_size_bytes,
+        lv_data_percent: target_lv.data_percent,
+        lv_physical_allocated_bytes,
+        pool_physical_bytes: pool.lv_size_bytes,
+        pool_data_percent: pool.data_percent,
+        pool_data_allocated_bytes,
+        pool_metadata_bytes: pool.metadata_size_bytes,
+        pool_metadata_percent: pool.metadata_percent,
+        pool_metadata_allocated_bytes,
+        pool_total_virtual_bytes,
+        overcommit_ratio,
+        is_overcommitted,
+        sibling_thin_volumes_count,
+        unmapped_or_snapshot_delta_bytes,
+    })
+}
+
+fn parse_vss_size_expr(rhs: &str) -> Option<u64> {
+    // Prefer exact parenthesized byte count: `14.32 GB (15375982592 bytes)`
+    if let Some(open) = rhs.rfind('(')
+        && let Some(close) = rhs[open + 1..].find(')')
+    {
+        let inner = rhs[open + 1..open + 1 + close].trim();
+        let num_str: String = inner
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .collect();
+        if !num_str.is_empty()
+            && let Ok(bytes) = num_str.parse::<u64>()
+        {
+            return Some(bytes);
+        }
+    }
+
+    let before_paren = rhs.split('(').next().unwrap_or(rhs).trim();
+    let mut parts = before_paren.split_whitespace();
+    let num_raw = parts.next()?.replace(',', "");
+    let Ok(val) = num_raw.parse::<f64>() else {
+        return None;
+    };
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    let unit = parts.next().unwrap_or("B").to_ascii_lowercase();
+    let mult: f64 = match unit.as_str() {
+        "b" | "bytes" => 1.0,
+        "kb" | "kib" => 1024.0,
+        "mb" | "mib" => 1024.0 * 1024.0,
+        "gb" | "gib" => 1024.0 * 1024.0 * 1024.0,
+        "tb" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((val * mult).round() as u64)
+}
+
+fn extract_windows_drive_letter(path: &Path) -> Option<char> {
+    let s = path.to_string_lossy();
+    let trimmed = s.trim().trim_start_matches(r"\\?\");
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some((bytes[0] as char).to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+/// Parses `vssadmin list shadowstorage` output into `(used_bytes, allocated_bytes, max_bytes)`
+/// for `target_mount` (filtering by drive letter when present).
+#[must_use]
+pub fn parse_vssadmin_shadowstorage(
+    raw: &str,
+    target_mount: &Path,
+) -> Option<(u64, u64, Option<u64>)> {
+    let target_drive = extract_windows_drive_letter(target_mount);
+    let mut current_matches = target_drive.is_none();
+    let mut used = 0u64;
+    let mut allocated = 0u64;
+    let mut max_bytes = None;
+    let mut saw_any = false;
+
+    let mut total_used = 0u64;
+    let mut total_allocated = 0u64;
+    let mut total_max: Option<u64> = None;
+
+    let flush_block = |matches: bool,
+                       u: &mut u64,
+                       a: &mut u64,
+                       m: &mut Option<u64>,
+                       tu: &mut u64,
+                       ta: &mut u64,
+                       tm: &mut Option<u64>,
+                       saw: &mut bool| {
+        if matches && (*u > 0 || *a > 0 || m.is_some()) {
+            *tu = tu.saturating_add(*u);
+            *ta = ta.saturating_add(*a);
+            if let Some(mv) = *m {
+                *tm = Some(tm.unwrap_or(0).saturating_add(mv));
+            }
+            *saw = true;
+        }
+        *u = 0;
+        *a = 0;
+        *m = None;
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("Shadow Copy Storage association") {
+            flush_block(
+                current_matches,
+                &mut used,
+                &mut allocated,
+                &mut max_bytes,
+                &mut total_used,
+                &mut total_allocated,
+                &mut total_max,
+                &mut saw_any,
+            );
+            current_matches = target_drive.is_none();
+            continue;
+        }
+
+        if let Some((lhs, rhs)) = trimmed.split_once(':') {
+            let lhs_lower = lhs.trim().to_ascii_lowercase();
+            let rhs_trim = rhs.trim();
+            if lhs_lower.starts_with("for volume") {
+                if let Some(drv) = target_drive {
+                    let needle = format!("({drv}:)");
+                    current_matches = rhs_trim.to_ascii_uppercase().contains(&needle)
+                        || extract_windows_drive_letter(Path::new(rhs_trim)) == Some(drv);
+                } else {
+                    current_matches = true;
+                }
+            } else if lhs_lower.starts_with("used shadow copy storage space") {
+                used = parse_vss_size_expr(rhs_trim).unwrap_or(0);
+            } else if lhs_lower.starts_with("allocated shadow copy storage space") {
+                allocated = parse_vss_size_expr(rhs_trim).unwrap_or(0);
+            } else if lhs_lower.starts_with("maximum shadow copy storage space") {
+                max_bytes = if rhs_trim.eq_ignore_ascii_case("unbounded") {
+                    None
+                } else {
+                    parse_vss_size_expr(rhs_trim)
+                };
+            }
+        }
+    }
+
+    flush_block(
+        current_matches,
+        &mut used,
+        &mut allocated,
+        &mut max_bytes,
+        &mut total_used,
+        &mut total_allocated,
+        &mut total_max,
+        &mut saw_any,
+    );
+
+    if saw_any {
+        Some((total_used, total_allocated, total_max))
+    } else {
+        None
+    }
+}
+
+/// Probes Windows VSS Shadow Copies and root kernel paging/hibernation files (`pagefile.sys`,
+/// `hiberfil.sys`, `swapfile.sys`) via an injectable [`VolumeProbeRunner`].
+pub fn probe_windows_volume_accounting_with(
+    runner: &dyn VolumeProbeRunner,
+    mount_point: &Path,
+    filesystem: &str,
+    scanned_root_filenames: Option<&HashSet<String>>,
+) -> WindowsVolumeAccounting {
+    let vss = runner
+        .run_command("vssadmin", &["list", "shadowstorage"])
+        .filter(|o| o.success)
+        .and_then(|o| parse_vssadmin_shadowstorage(&o.stdout, mount_point));
+    let (vss_used_bytes, vss_allocated_bytes, vss_max_bytes) = vss.unwrap_or((0, 0, None));
+
+    let probe_sys_file = |name: &str| -> (u64, u64) {
+        let size = runner
+            .file_allocated_or_size_bytes(&mount_point.join(name))
+            .unwrap_or(0);
+        let already_scanned =
+            scanned_root_filenames.is_some_and(|set| set.contains(&name.to_ascii_lowercase()));
+        let unaccounted = if already_scanned { 0 } else { size };
+        (size, unaccounted)
+    };
+
+    let (pagefile_bytes, pagefile_unacc) = probe_sys_file("pagefile.sys");
+    let (hiberfil_bytes, hiberfil_unacc) = probe_sys_file("hiberfil.sys");
+    let (swapfile_bytes, swapfile_unacc) = probe_sys_file("swapfile.sys");
+
+    let system_paging_total_bytes = pagefile_bytes
+        .saturating_add(hiberfil_bytes)
+        .saturating_add(swapfile_bytes);
+    let system_paging_unaccounted_bytes = pagefile_unacc
+        .saturating_add(hiberfil_unacc)
+        .saturating_add(swapfile_unacc);
+
+    WindowsVolumeAccounting {
+        filesystem: normalize_windows_filesystem_name(filesystem),
+        vss_used_bytes,
+        vss_allocated_bytes,
+        vss_max_bytes,
+        pagefile_bytes,
+        hiberfil_bytes,
+        swapfile_bytes,
+        system_paging_total_bytes,
+        system_paging_unaccounted_bytes,
+    }
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn resolve_linux_mount_fstype_and_source_from_raw(
+    root: &Path,
+    mountinfo_raw: &str,
+    target_dev: Option<&str>,
+) -> Option<(String, String, PathBuf)> {
+    let mut best: Option<(usize, bool, String, String, PathBuf)> = None;
+    for line in mountinfo_raw.lines() {
+        let Some((pre, post)) = line.split_once(" - ") else {
+            continue;
+        };
+        let pre_cols: Vec<&str> = pre.split(' ').collect();
+        if pre_cols.len() < 5 {
+            continue;
+        }
+        let dev_maj_min = pre_cols[2];
+        let mp_str = unescape_mountinfo_field(pre_cols[4]);
+        let mp = PathBuf::from(&mp_str);
+        if !root.starts_with(&mp) {
+            continue;
+        }
+        let mut post_cols = post.split(' ');
+        let fstype = post_cols.next().unwrap_or_default().to_string();
+        let source = unescape_mountinfo_field(post_cols.next().unwrap_or_default());
+        let dev_matches = target_dev == Some(dev_maj_min);
+        let len = mp_str.len();
+        let replace = match &best {
+            None => true,
+            Some((best_len, best_dev, _, _, _)) => {
+                (dev_matches && !*best_dev) || (dev_matches == *best_dev && len > *best_len)
+            }
+        };
+        if replace {
+            best = Some((len, dev_matches, fstype, source, mp));
+        }
+    }
+    best.map(|(_, _, fstype, source, mp)| (fstype, source, mp))
 }
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
@@ -886,13 +1956,16 @@ pub fn inspect_volume_space_breakdown(
     scanned_bytes: u64,
     cloud_apparent_bytes: u64,
 ) -> VolumeSpaceBreakdown {
-    inspect_volume_space_breakdown_with_metrics(
+    inspect_volume_space_breakdown_with_runner(
+        &SystemVolumeProbeRunner,
         root,
         scanned_bytes,
         scanned_bytes.saturating_add(cloud_apparent_bytes),
         cloud_apparent_bytes,
         0,
         0,
+        None,
+        None,
     )
 }
 
@@ -905,26 +1978,62 @@ pub fn inspect_volume_space_breakdown_from_scan(
     tree: &DiskTreeNode,
     extras: &DiskTreeScanExtras,
 ) -> VolumeSpaceBreakdown {
-    inspect_volume_space_breakdown_with_metrics(
+    let root_filenames: HashSet<String> = tree
+        .children
+        .iter()
+        .filter(|c| !c.is_dir && c.size_bytes > 0)
+        .map(|c| c.name.to_ascii_lowercase())
+        .collect();
+    inspect_volume_space_breakdown_with_runner(
+        &SystemVolumeProbeRunner,
         root,
         tree.size_bytes,
         tree.apparent_bytes,
         extras.cloud_stats.placeholder_apparent_bytes,
         extras.permission_denied_count,
         0,
+        Some(&root_filenames),
+        None,
     )
 }
 
-fn inspect_volume_space_breakdown_with_metrics(
+/// Optional pre-seeded OS volume geometry `(filesystem, total_bytes, used_bytes, available_bytes, mount_point)`
+/// used by [`inspect_volume_space_breakdown_with_runner`] for deterministic cross-OS tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeGeometryOverride {
+    /// Filesystem identifier or device source (e.g. `"tank/data"`, `"NTFS"`, `"ReFS"`, `"/dev/mapper/vg0-root"`).
+    pub filesystem: String,
+    /// Optional explicit filesystem type (e.g. `"zfs"`, `"btrfs"`, `"ext4"`, `"NTFS"`, `"ReFS"`).
+    pub fstype: Option<String>,
+    /// Total volume bytes.
+    pub total_bytes: u64,
+    /// Used volume bytes.
+    pub used_bytes: u64,
+    /// Available volume bytes.
+    pub available_bytes: u64,
+    /// Volume mount point.
+    pub mount_point: PathBuf,
+}
+
+/// Inspects volume-level storage accounting using an injectable [`VolumeProbeRunner`] and optional
+/// [`VolumeGeometryOverride`] (supporting deterministic cross-OS unit tests for ZFS, LVM thin pools,
+/// and Windows VSS/paging accounting).
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn inspect_volume_space_breakdown_with_runner(
+    runner: &dyn VolumeProbeRunner,
     root: &Path,
     scanned_bytes: u64,
     scanned_apparent_bytes: u64,
     cloud_apparent_bytes: u64,
     permission_denied_count: u64,
     permission_denied_estimated_bytes: u64,
+    scanned_root_filenames: Option<&HashSet<String>>,
+    geometry_override: Option<&VolumeGeometryOverride>,
 ) -> VolumeSpaceBreakdown {
     let mut mount_point = root.to_path_buf();
     let mut filesystem = String::new();
+    let mut detected_fstype: Option<String> = None;
     let mut total_bytes = 0u64;
     let mut used_bytes = 0u64;
     let mut available_bytes = 0u64;
@@ -938,26 +2047,54 @@ fn inspect_volume_space_breakdown_with_metrics(
     let mut container_other_volumes_bytes = 0u64;
     let mut notes = Vec::new();
 
-    #[cfg(unix)]
-    if let Some((fs, total, used, avail, mp)) = probe_unix_statvfs(root) {
-        filesystem = fs;
-        total_bytes = total;
-        used_bytes = used;
-        available_bytes = avail;
-        mount_point = mp;
+    if let Some(ov) = geometry_override {
+        filesystem = ov.filesystem.clone();
+        detected_fstype = ov.fstype.clone();
+        total_bytes = ov.total_bytes;
+        used_bytes = ov.used_bytes;
+        available_bytes = ov.available_bytes;
+        mount_point = ov.mount_point.clone();
+    } else {
+        #[cfg(unix)]
+        if let Some((fs, total, used, avail, mp)) = probe_unix_statvfs(root) {
+            filesystem = fs;
+            total_bytes = total;
+            used_bytes = used;
+            available_bytes = avail;
+            mount_point = mp;
+        }
+
+        #[cfg(target_os = "windows")]
+        if let Some((fs, total, used, avail, mp)) = probe_windows_volume_space(root) {
+            detected_fstype = Some(fs.clone());
+            filesystem = fs;
+            total_bytes = total;
+            used_bytes = used;
+            available_bytes = avail;
+            mount_point = mp;
+        }
     }
 
-    #[cfg(target_os = "windows")]
-    if let Some((fs, total, used, avail, mp)) = probe_windows_volume_space(root) {
-        filesystem = fs;
-        total_bytes = total;
-        used_bytes = used;
-        available_bytes = avail;
-        mount_point = mp;
+    #[cfg(target_os = "linux")]
+    if detected_fstype.is_none()
+        && let Some(mountinfo_raw) = runner.read_to_string(Path::new("/proc/self/mountinfo"))
+    {
+        let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        if let Some((fstype, source, mp)) =
+            resolve_linux_mount_fstype_and_source_from_raw(&canonical, &mountinfo_raw, None)
+        {
+            detected_fstype = Some(fstype);
+            if filesystem.is_empty() && !source.is_empty() {
+                filesystem = source;
+            }
+            if mount_point == root {
+                mount_point = mp;
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
-    {
+    if geometry_override.is_none() {
         use std::ffi::OsStr;
         let apfs_out = broomie_platform::run_command_bounded(
             "diskutil",
@@ -1013,7 +2150,11 @@ fn inspect_volume_space_breakdown_with_metrics(
     }
 
     #[cfg(target_os = "linux")]
-    let btrfs_audit = {
+    let btrfs_audit = if geometry_override.is_none()
+        && detected_fstype
+            .as_deref()
+            .is_none_or(|ft| ft.eq_ignore_ascii_case("btrfs"))
+    {
         let audit = crate::btrfs::probe_btrfs_volume_audit(Some(&mount_point));
         if let Some(ref a) = audit {
             if let Some(ref meta) = a.metadata {
@@ -1059,14 +2200,139 @@ fn inspect_volume_space_breakdown_with_metrics(
             }
         }
         audit
+    } else {
+        None
     };
     #[cfg(not(target_os = "linux"))]
     let btrfs_audit: Option<crate::btrfs::BtrfsVolumeAudit> = None;
 
+    let looks_zfs = detected_fstype
+        .as_deref()
+        .is_some_and(|ft| ft.eq_ignore_ascii_case("zfs"))
+        || (!filesystem.starts_with('/') && !filesystem.is_empty() && filesystem.contains('/'));
+    let zfs_audit = if looks_zfs {
+        probe_zfs_volume_audit_with(runner, &mount_point, &filesystem)
+    } else {
+        None
+    };
+    if let Some(ref zfs) = zfs_audit {
+        notes.push(format!(
+            "ZFS dataset '{}': {} used ({} dataset, {} snapshots, {} children).",
+            zfs.dataset.name,
+            crate::btrfs::format_btrfs_binary_bytes(zfs.dataset.used_bytes),
+            crate::btrfs::format_btrfs_binary_bytes(zfs.dataset.used_by_dataset_bytes),
+            crate::btrfs::format_btrfs_binary_bytes(zfs.dataset.used_by_snapshots_bytes),
+            crate::btrfs::format_btrfs_binary_bytes(zfs.dataset.used_by_children_bytes),
+        ));
+        if let Some(ref origin) = zfs.dataset.origin {
+            notes.push(format!(
+                "ZFS clone of '{origin}': {} referenced ({} shared with origin).",
+                crate::btrfs::format_btrfs_binary_bytes(zfs.dataset.referenced_bytes),
+                crate::btrfs::format_btrfs_binary_bytes(zfs.clone_shared_bytes),
+            ));
+        }
+        if let Some(ref arc) = zfs.arc {
+            notes.push(format!(
+                "ZFS ARC cache: {} / {} max ({:.1}% hit ratio).",
+                crate::btrfs::format_btrfs_binary_bytes(arc.size_bytes),
+                crate::btrfs::format_btrfs_binary_bytes(arc.c_max_bytes),
+                arc.hit_ratio_percent,
+            ));
+        }
+    }
+
+    let lvm_thin_audit = if filesystem.starts_with("/dev/") {
+        probe_lvm_thin_volume_audit_with(runner, &filesystem, scanned_bytes)
+    } else {
+        None
+    };
+    if let Some(ref lvm) = lvm_thin_audit {
+        notes.push(format!(
+            "LVM thin LV '{}/{}' in pool '{}': {} physical allocated / {} virtual ({:.2}x pool overcommit).",
+            lvm.vg_name,
+            lvm.lv_name,
+            lvm.pool_name,
+            crate::btrfs::format_btrfs_binary_bytes(lvm.lv_physical_allocated_bytes),
+            crate::btrfs::format_btrfs_binary_bytes(lvm.lv_virtual_bytes),
+            lvm.overcommit_ratio,
+        ));
+        if lvm.is_overcommitted {
+            notes.push(format!(
+                "LVM thin pool '{}' is overcommitted ({} virtual across {} LVs on {} physical capacity).",
+                lvm.pool_name,
+                crate::btrfs::format_btrfs_binary_bytes(lvm.pool_total_virtual_bytes),
+                lvm.sibling_thin_volumes_count + 1,
+                crate::btrfs::format_btrfs_binary_bytes(lvm.pool_physical_bytes),
+            ));
+        }
+    }
+
+    let is_windows_fs = cfg!(target_os = "windows")
+        || detected_fstype.as_deref().is_some_and(|ft| {
+            matches!(
+                ft.to_ascii_lowercase().as_str(),
+                "ntfs" | "refs" | "exfat" | "fat32" | "fat"
+            )
+        });
+    let windows_accounting = if is_windows_fs {
+        let fs_label = detected_fstype
+            .as_deref()
+            .unwrap_or(if filesystem.is_empty() {
+                "NTFS"
+            } else {
+                &filesystem
+            });
+        let win = probe_windows_volume_accounting_with(
+            runner,
+            &mount_point,
+            fs_label,
+            scanned_root_filenames,
+        );
+        if win.vss_allocated_bytes > 0 || win.vss_used_bytes > 0 {
+            notes.push(format!(
+                "Windows VSS Shadow Copies ({}): {} used / {} allocated.",
+                win.filesystem,
+                crate::btrfs::format_btrfs_binary_bytes(win.vss_used_bytes),
+                crate::btrfs::format_btrfs_binary_bytes(win.vss_allocated_bytes),
+            ));
+        }
+        if win.system_paging_total_bytes > 0 {
+            notes.push(format!(
+                "Windows system files: pagefile.sys {}, hiberfil.sys {}, swapfile.sys {}.",
+                crate::btrfs::format_btrfs_binary_bytes(win.pagefile_bytes),
+                crate::btrfs::format_btrfs_binary_bytes(win.hiberfil_bytes),
+                crate::btrfs::format_btrfs_binary_bytes(win.swapfile_bytes),
+            ));
+        }
+        Some(win)
+    } else {
+        None
+    };
+
     let btrfs_snapshots_bytes = btrfs_audit
         .as_ref()
         .map_or(0, estimate_btrfs_snapshots_bytes);
-    let os_snapshots_bytes = apfs_local_snapshots_bytes.saturating_add(btrfs_snapshots_bytes);
+    let zfs_snapshots_bytes = zfs_audit
+        .as_ref()
+        .map_or(0, |z| z.dataset.used_by_snapshots_bytes);
+    let vss_snapshots_bytes = windows_accounting.as_ref().map_or(0, |w| {
+        if w.vss_allocated_bytes > 0 {
+            w.vss_allocated_bytes
+        } else {
+            w.vss_used_bytes
+        }
+    });
+    let os_snapshots_bytes = apfs_local_snapshots_bytes
+        .saturating_add(btrfs_snapshots_bytes)
+        .saturating_add(zfs_snapshots_bytes)
+        .saturating_add(vss_snapshots_bytes);
+
+    let effective_permission_denied_estimated_bytes = permission_denied_estimated_bytes
+        .saturating_add(
+            windows_accounting
+                .as_ref()
+                .map_or(0, |w| w.system_paging_unaccounted_bytes),
+        );
 
     if cloud_apparent_bytes > 0 {
         notes.push(format!(
@@ -1078,7 +2344,7 @@ fn inspect_volume_space_breakdown_with_metrics(
         .saturating_add(purgeable_bytes)
         .saturating_add(os_snapshots_bytes)
         .saturating_add(container_other_volumes_bytes)
-        .saturating_add(permission_denied_estimated_bytes);
+        .saturating_add(effective_permission_denied_estimated_bytes);
     let unreadable_or_hidden_bytes = used_bytes.saturating_sub(accounted);
 
     if unreadable_or_hidden_bytes > 0 {
@@ -1096,7 +2362,7 @@ fn inspect_volume_space_breakdown_with_metrics(
         purgeable_bytes,
         container_other_volumes_bytes,
         permission_denied_count,
-        permission_denied_estimated_bytes,
+        effective_permission_denied_estimated_bytes,
         cloud_apparent_bytes,
     );
 
@@ -1115,6 +2381,9 @@ fn inspect_volume_space_breakdown_with_metrics(
         cloud_placeholder_apparent_bytes: cloud_apparent_bytes,
         notes,
         btrfs_audit,
+        zfs_audit,
+        lvm_thin_audit,
+        windows_accounting,
         reconciliation: Some(reconciliation),
     }
 }
@@ -2292,6 +3561,351 @@ mod tests {
                 .provenance_by_path
                 .get(&uncloned_wt.join("node_modules"))
                 .is_some_and(|f| f.contains(NodeProvenanceFlags::REFLINK_RECLAIMABLE))
+        );
+    }
+
+    struct MockVolumeProbeRunner {
+        commands: HashMap<String, VolumeProbeCommandOutput>,
+        files: HashMap<PathBuf, String>,
+        file_sizes: HashMap<PathBuf, u64>,
+    }
+
+    impl MockVolumeProbeRunner {
+        fn new() -> Self {
+            Self {
+                commands: HashMap::new(),
+                files: HashMap::new(),
+                file_sizes: HashMap::new(),
+            }
+        }
+    }
+
+    impl VolumeProbeRunner for MockVolumeProbeRunner {
+        fn run_command(&self, program: &str, args: &[&str]) -> Option<VolumeProbeCommandOutput> {
+            let key = format!("{program} {}", args.join(" "));
+            if let Some(v) = self.commands.get(&key) {
+                return Some(v.clone());
+            }
+            self.commands.get(program).cloned()
+        }
+
+        fn read_to_string(&self, path: &Path) -> Option<String> {
+            self.files.get(path).cloned()
+        }
+
+        fn file_allocated_or_size_bytes(&self, path: &Path) -> Option<u64> {
+            self.file_sizes.get(path).copied()
+        }
+    }
+
+    #[test]
+    fn zfs_volume_reconciler_parses_datasets_clones_snapshots_and_arc() {
+        let gib = 1024 * 1024 * 1024u64;
+        let mut runner = MockVolumeProbeRunner::new();
+        runner.commands.insert(
+            "zfs".to_string(),
+            VolumeProbeCommandOutput {
+                success: true,
+                stdout: format!(
+                    "tank/root\t{}\t{}\t{}\t{}\t0\t0\t{}\t/tank/root\t-\t1.35x\n\
+                     tank/vm-clone\t{}\t{}\t{}\t{}\t0\t0\t{}\t/tank/vm-clone\ttank/base@snap1\t1.10x\n",
+                    100 * gib,
+                    70 * gib,
+                    30 * gib,
+                    70 * gib,
+                    400 * gib,
+                    50 * gib,
+                    80 * gib,
+                    10 * gib,
+                    40 * gib,
+                    400 * gib,
+                ),
+                stderr: String::new(),
+            },
+        );
+        runner.commands.insert(
+            "zfs list -Hp -t snapshot -d 1 -o name tank/vm-clone".to_string(),
+            VolumeProbeCommandOutput {
+                success: true,
+                stdout: "tank/vm-clone@daily-1\n".to_string(),
+                stderr: String::new(),
+            },
+        );
+        runner.commands.insert(
+            "zpool".to_string(),
+            VolumeProbeCommandOutput {
+                success: true,
+                stdout: format!(
+                    "tank\t{}\t{}\t{}\t18%\t1.00x\tONLINE\n",
+                    1000 * gib,
+                    350 * gib,
+                    650 * gib
+                ),
+                stderr: String::new(),
+            },
+        );
+        runner.files.insert(
+            PathBuf::from("/proc/spl/kstat/zfs/arcstats"),
+            "\
+10 1 0x01 106 39600 123456 987654
+name                            type data
+hits                            4    9000
+misses                          4    1000
+c_min                           4    67108864
+c_max                           4    8589934592
+size                            4    4294967296
+"
+            .to_string(),
+        );
+
+        let geom = VolumeGeometryOverride {
+            filesystem: "tank/vm-clone".to_string(),
+            fstype: Some("zfs".to_string()),
+            total_bytes: 450 * gib,
+            used_bytes: 50 * gib,
+            available_bytes: 400 * gib,
+            mount_point: PathBuf::from("/tank/vm-clone"),
+        };
+
+        let bd = inspect_volume_space_breakdown_with_runner(
+            &runner,
+            Path::new("/tank/vm-clone"),
+            40 * gib,
+            40 * gib,
+            0,
+            0,
+            0,
+            None,
+            Some(&geom),
+        );
+
+        let zfs = bd.zfs_audit.expect("zfs_audit");
+        assert_eq!(zfs.dataset.name, "tank/vm-clone");
+        assert!(zfs.dataset.is_clone);
+        assert_eq!(zfs.dataset.origin.as_deref(), Some("tank/base@snap1"));
+        assert_eq!(zfs.clone_shared_bytes, 40 * gib);
+        assert_eq!(zfs.dataset.used_by_snapshots_bytes, 10 * gib);
+        assert_eq!(zfs.sibling_datasets_used_bytes, 300 * gib);
+        assert_eq!(zfs.snapshot_names, vec!["tank/vm-clone@daily-1"]);
+        let arc = zfs.arc.expect("arc");
+        assert_eq!(arc.size_bytes, 4 * gib);
+        assert!((arc.hit_ratio_percent - 90.0).abs() < 1e-6);
+        let pool = zfs.pool.expect("pool");
+        assert_eq!(pool.health, "ONLINE");
+        assert_eq!(pool.fragmentation_percent, Some(18));
+
+        let rec = bd.reconciliation.expect("reconciliation");
+        assert_eq!(rec.os_snapshots_bytes, 10 * gib);
+        assert_eq!(rec.unexplained_residual_bytes, 0);
+        assert!((rec.reconciled_percent - 100.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn lvm_thin_pool_reconciler_parses_json_and_tracks_overcommit() {
+        let gib = 1024 * 1024 * 1024u64;
+        let mut runner = MockVolumeProbeRunner::new();
+        runner.commands.insert(
+            "lvs".to_string(),
+            VolumeProbeCommandOutput {
+                success: true,
+                stdout: format!(
+                    r#"{{
+  "report": [
+    {{
+      "lv": [
+        {{
+          "lv_name": "thinpool",
+          "vg_name": "vg_fast",
+          "lv_attr": "twi-aotz--",
+          "lv_size": "{}B",
+          "pool_lv": "",
+          "data_percent": "60.00",
+          "metadata_percent": "25.00",
+          "lv_metadata_size": "{}B",
+          "lv_path": "",
+          "lv_dm_path": ""
+        }},
+        {{
+          "lv_name": "root-vol",
+          "vg_name": "vg_fast",
+          "lv_attr": "Vwi-aotz--",
+          "lv_size": "{}B",
+          "pool_lv": "thinpool",
+          "data_percent": "50.00",
+          "metadata_percent": "",
+          "lv_path": "/dev/vg_fast/root-vol",
+          "lv_dm_path": "/dev/mapper/vg_fast-root--vol"
+        }},
+        {{
+          "lv_name": "data-vol",
+          "vg_name": "vg_fast",
+          "lv_attr": "Vwi-aotz--",
+          "lv_size": "{}B",
+          "pool_lv": "thinpool",
+          "data_percent": "20.00",
+          "metadata_percent": "",
+          "lv_path": "/dev/vg_fast/data-vol",
+          "lv_dm_path": "/dev/mapper/vg_fast-data--vol"
+        }}
+      ]
+    }}
+  ]
+}}"#,
+                    100 * gib,
+                    gib,
+                    120 * gib,
+                    100 * gib,
+                ),
+                stderr: String::new(),
+            },
+        );
+
+        let geom = VolumeGeometryOverride {
+            filesystem: "/dev/mapper/vg_fast-root--vol".to_string(),
+            fstype: Some("ext4".to_string()),
+            total_bytes: 120 * gib,
+            used_bytes: 55 * gib,
+            available_bytes: 65 * gib,
+            mount_point: PathBuf::from("/"),
+        };
+
+        let bd = inspect_volume_space_breakdown_with_runner(
+            &runner,
+            Path::new("/"),
+            55 * gib,
+            55 * gib,
+            0,
+            0,
+            0,
+            None,
+            Some(&geom),
+        );
+
+        let lvm = bd.lvm_thin_audit.expect("lvm_thin_audit");
+        assert_eq!(lvm.vg_name, "vg_fast");
+        assert_eq!(lvm.lv_name, "root-vol");
+        assert_eq!(lvm.pool_name, "thinpool");
+        assert_eq!(lvm.lv_virtual_bytes, 120 * gib);
+        assert_eq!(lvm.lv_physical_allocated_bytes, 60 * gib);
+        assert_eq!(lvm.pool_physical_bytes, 100 * gib);
+        assert_eq!(lvm.pool_data_allocated_bytes, 60 * gib);
+        assert_eq!(lvm.pool_metadata_allocated_bytes, Some(gib / 4));
+        assert_eq!(lvm.pool_total_virtual_bytes, 220 * gib);
+        assert!(lvm.is_overcommitted);
+        assert!((lvm.overcommit_ratio - 2.2).abs() < 1e-6);
+        assert_eq!(lvm.sibling_thin_volumes_count, 1);
+        assert_eq!(lvm.unmapped_or_snapshot_delta_bytes, 5 * gib);
+        assert!(bd.notes.iter().any(|n| n.contains("overcommitted")));
+    }
+
+    #[test]
+    fn windows_volume_reconciler_detects_filesystems_vss_and_kernel_paging_files() {
+        assert_eq!(normalize_windows_filesystem_name("ntfs"), "NTFS");
+        assert_eq!(normalize_windows_filesystem_name("ReFS"), "ReFS");
+        assert_eq!(normalize_windows_filesystem_name("exfat"), "exFAT");
+        assert_eq!(normalize_windows_filesystem_name("FAT32"), "FAT32");
+
+        let gib = 1024 * 1024 * 1024u64;
+        let mut runner = MockVolumeProbeRunner::new();
+        runner.commands.insert(
+            "vssadmin".to_string(),
+            VolumeProbeCommandOutput {
+                success: true,
+                stdout: format!(
+                    "\
+vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool
+(C) Copyright 2001-2013 Microsoft Corp.
+
+Shadow Copy Storage association
+   For volume: (C:)\\\\?\\Volume{{11111111-1111-1111-1111-111111111111}}\\
+   Shadow Copy Storage volume: (C:)\\\\?\\Volume{{11111111-1111-1111-1111-111111111111}}\\
+   Used Shadow Copy Storage space: 18.00 GB ({} bytes)
+   Allocated Shadow Copy Storage space: 20.00 GB ({} bytes)
+   Maximum Shadow Copy Storage space: 30.00 GB ({} bytes)
+
+Shadow Copy Storage association
+   For volume: (D:)\\\\?\\Volume{{22222222-2222-2222-2222-222222222222}}\\
+   Shadow Copy Storage volume: (D:)\\\\?\\Volume{{22222222-2222-2222-2222-222222222222}}\\
+   Used Shadow Copy Storage space: 5.00 GB ({} bytes)
+   Allocated Shadow Copy Storage space: 5.00 GB ({} bytes)
+   Maximum Shadow Copy Storage space: UNBOUNDED
+",
+                    18 * gib,
+                    20 * gib,
+                    30 * gib,
+                    5 * gib,
+                    5 * gib,
+                ),
+                stderr: String::new(),
+            },
+        );
+        let mount = PathBuf::from("C:\\");
+        runner
+            .file_sizes
+            .insert(mount.join("pagefile.sys"), 16 * gib);
+        runner
+            .file_sizes
+            .insert(mount.join("hiberfil.sys"), 12 * gib);
+        runner
+            .file_sizes
+            .insert(mount.join("swapfile.sys"), 2 * gib);
+
+        let geom = VolumeGeometryOverride {
+            filesystem: "ReFS".to_string(),
+            fstype: Some("ReFS".to_string()),
+            total_bytes: 500 * gib,
+            used_bytes: 200 * gib,
+            available_bytes: 300 * gib,
+            mount_point: mount.clone(),
+        };
+
+        // Case 1: locked pagefile/hiberfil/swapfile omitted from scanned tree (150 GiB scanned).
+        let bd = inspect_volume_space_breakdown_with_runner(
+            &runner,
+            &mount,
+            150 * gib,
+            150 * gib,
+            0,
+            3,
+            0,
+            None,
+            Some(&geom),
+        );
+        let win = bd.windows_accounting.expect("windows_accounting");
+        assert_eq!(win.filesystem, "ReFS");
+        assert_eq!(win.vss_used_bytes, 18 * gib);
+        assert_eq!(win.vss_allocated_bytes, 20 * gib);
+        assert_eq!(win.vss_max_bytes, Some(30 * gib));
+        assert_eq!(win.pagefile_bytes, 16 * gib);
+        assert_eq!(win.hiberfil_bytes, 12 * gib);
+        assert_eq!(win.swapfile_bytes, 2 * gib);
+        assert_eq!(win.system_paging_total_bytes, 30 * gib);
+        assert_eq!(win.system_paging_unaccounted_bytes, 30 * gib);
+
+        let rec = bd.reconciliation.expect("reconciliation");
+        assert_eq!(rec.os_snapshots_bytes, 20 * gib);
+        assert_eq!(rec.permission_denied_estimated_bytes, 30 * gib);
+        assert_eq!(rec.unexplained_residual_bytes, 0);
+        assert!((rec.reconciled_percent - 100.0).abs() < 1e-4);
+
+        // Case 2: pagefile.sys already present in scanned tree -> must NOT double-count!
+        let already_scanned = HashSet::from(["pagefile.sys".to_string()]);
+        let bd2 = inspect_volume_space_breakdown_with_runner(
+            &runner,
+            &mount,
+            166 * gib,
+            166 * gib,
+            0,
+            2,
+            0,
+            Some(&already_scanned),
+            Some(&geom),
+        );
+        let win2 = bd2.windows_accounting.expect("windows_accounting");
+        assert_eq!(win2.system_paging_unaccounted_bytes, 14 * gib);
+        assert_eq!(
+            bd2.reconciliation.expect("rec2").unexplained_residual_bytes,
+            0
         );
     }
 }
