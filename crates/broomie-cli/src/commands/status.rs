@@ -62,6 +62,7 @@ struct StatusProbeFlags {
 /// Runs `broomie status [--json] [--watch] [--interval N] [--count N] [--bandwidth] [--packet-probe] [--sensors] [--boot] [--prometheus [ADDR]]`.
 pub async fn run_status(
     args: StatusArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
@@ -70,7 +71,7 @@ pub async fn run_status(
         .clamp(MIN_WATCH_INTERVAL_SECS, MAX_WATCH_INTERVAL_SECS);
 
     if let Some(cli_bind) = args.prometheus {
-        if args.json
+        if json
             || args.watch
             || args.count.is_some()
             || args.bandwidth
@@ -78,9 +79,11 @@ pub async fn run_status(
             || args.sensors
             || args.boot
         {
-            return Err(miette!(
-                "--prometheus cannot be combined with --json, --watch, --count, --bandwidth, --packet-probe, --sensors, or --boot"
-            ));
+            return Err(crate::output::CliExitError::usage(
+                "conflicting_flags",
+                "--prometheus cannot be combined with --json, --watch, --count, --bandwidth, --packet-probe, --sensors, or --boot",
+            )
+            .into());
         }
         let bind_spec = resolve_prometheus_bind_spec(cli_bind, backend.config().prometheus_bind);
         let cancel = CancellationToken::new();
@@ -100,7 +103,7 @@ pub async fn run_status(
         let cancel = CancellationToken::new();
         let _ctrl_c = CtrlCGuard::spawn(&cancel);
         let status = sample_status_once_with_cancel(backend, probes, &cancel).await?;
-        if args.json {
+        if json {
             return write_json(out, &status);
         }
         return write_status_human(out, &status, None);
@@ -127,7 +130,7 @@ pub async fn run_status(
             Err(err) => return Err(err),
         };
 
-        if args.json {
+        if json {
             let line = serde_json::to_string(&status).into_diagnostic()?;
             writeln!(out, "{line}").into_diagnostic()?;
             out.flush().into_diagnostic()?;
@@ -692,9 +695,10 @@ pub(crate) async fn run_status_prometheus_with_cancel(
     run_status_prometheus_on_listener(listener, interval_secs, backend, cancel).await
 }
 
-/// Runs `broomie update [--check] [--force] [--apply] [-y] [--repo OWNER/REPO] [--json]`.
+/// Runs `broomie update [--check] [--force] [--apply] [-y] [--repo OWNER/REPO]`.
 pub async fn run_update(
     args: UpdateArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
@@ -706,6 +710,7 @@ pub async fn run_update(
     let force_check = args.force || args.apply;
     run_update_with_pre_swap_handlers(
         args,
+        json,
         backend,
         confirm,
         None,
@@ -754,7 +759,12 @@ where
         let bucket = pct / 10;
         if last != Some((p.stage, bucket)) {
             last = Some((p.stage, bucket));
-            eprintln!("[update] {:?} {pct:>3}% {}", p.stage, p.detail);
+            tracing::info!(
+                stage = ?p.stage,
+                progress_pct = pct,
+                detail = %p.detail,
+                "CLI self-update progress"
+            );
         }
     };
     run_self_update_with_pre_swap(
@@ -884,6 +894,7 @@ async fn stop_daemon_for_update_pre_swap(
 #[cfg(test)]
 pub(crate) async fn run_update_with_handlers<C, A>(
     args: UpdateArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     exe_override: Option<PathBuf>,
@@ -899,6 +910,7 @@ where
 {
     run_update_with_pre_swap_handlers(
         args,
+        json,
         backend,
         confirm,
         exe_override,
@@ -916,6 +928,7 @@ where
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_update_with_pre_swap_handlers<C, A>(
     args: UpdateArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     exe_override: Option<PathBuf>,
@@ -949,11 +962,11 @@ where
             .map_err(miette::Report::new)?;
 
     if args.check || !args.apply {
-        return write_update_result(out, &info, args.json);
+        return write_update_result(out, &info, json);
     }
 
     if !info.update_available {
-        return write_update_result(out, &info, args.json);
+        return write_update_result(out, &info, json);
     }
 
     let current_exe = match exe_override {
@@ -961,7 +974,7 @@ where
         None => std::env::current_exe().into_diagnostic()?,
     };
 
-    if args.json {
+    if json {
         write_update_apply_plan(&mut std::io::stderr(), &info, &current_exe)?;
     } else {
         write_update_apply_plan(out, &info, &current_exe)?;
@@ -975,7 +988,7 @@ where
             current_exe.display()
         );
         if !confirm.confirm_action(&prompt, "self-update")? {
-            return Err(miette!("update aborted by user"));
+            return Err(crate::output::CliExitError::cancelled("update aborted by user").into());
         }
     }
 
@@ -1002,7 +1015,7 @@ where
             .map_err(|e| miette!("update apply task failed: {e}"))?
             .map_err(miette::Report::new)?;
 
-    write_update_apply_result(out, &applied, args.json)
+    write_update_apply_result(out, &applied, json)
 }
 
 fn write_update_apply_plan(
@@ -1252,9 +1265,10 @@ pub(crate) async fn maybe_emit_cli_update_notice_with<F, Fut>(
     }
 }
 
-/// Runs `broomie outdated [--json]`.
+/// Runs `broomie outdated [--exit-code]`.
 pub async fn run_outdated(
     args: OutdatedArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
@@ -1267,11 +1281,20 @@ pub async fn run_outdated(
         })
         .ok_or_else(|| miette!("backend did not emit OutdatedPackagesReady event"))?;
 
-    if args.json {
-        return write_json(out, &report);
+    if json {
+        write_json(out, &report)?;
+    } else {
+        write_outdated_human(out, &report)?;
     }
 
-    write_outdated_human(out, &report)
+    if args.exit_code && !report.packages.is_empty() {
+        return Err(crate::output::CliExitError::findings(
+            "outdated_packages",
+            format!("{} outdated package(s) detected", report.packages.len()),
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn write_outdated_human(out: &mut dyn Write, report: &OutdatedReport) -> miette::Result<()> {
@@ -1523,6 +1546,7 @@ mod tests {
         let mut out = Vec::new();
         let err = run_update_with_pre_swap_handlers(
             args,
+            false,
             &backend,
             &ConfirmPolicy::RefuseNonInteractive,
             Some(tmp.path().join("bin/broomie")),
@@ -1602,6 +1626,7 @@ mod tests {
         let mut out = Vec::new();
         let err = run_update_with_pre_swap_handlers(
             args,
+            false,
             &backend,
             &ConfirmPolicy::RefuseNonInteractive,
             Some(tmp.path().join("bin/broomie")),
@@ -1684,6 +1709,7 @@ mod tests {
         let mut out = Vec::new();
         run_update_with_pre_swap_handlers(
             args,
+            false,
             &backend,
             &ConfirmPolicy::RefuseNonInteractive,
             Some(tmp.path().join("bin/broomie")),

@@ -13,6 +13,7 @@ use crate::output::{pad_display, write_json};
 /// Runs `broomie monitor --locks <PATH>... [--json]` headlessly without launching the TUI.
 pub async fn run_monitor_locks(
     args: MonitorArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
@@ -31,7 +32,7 @@ pub async fn run_monitor_locks(
         })
         .ok_or_else(|| miette!("backend did not emit FileLocksReady event"))?;
 
-    if args.json {
+    if json {
         return write_json(out, &report);
     }
 

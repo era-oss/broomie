@@ -1,20 +1,19 @@
 use std::io::Write;
 use std::sync::Arc;
 
-use broomie_core::platform::{
-    ElevationCredential, ElevationPassword, PlatformProfile, PrivilegeLevel,
-};
+use broomie_core::platform::{ElevationCredential, PlatformProfile, PrivilegeLevel};
 use broomie_core::{
-    BroomieError, CoreBackend, CoreCommand, CoreEvent, OptimizationAction, OptimizationApplyResult,
+    CoreBackend, CoreCommand, CoreEvent, OptimizationAction, OptimizationApplyResult,
     OptimizationOutcome, OptimizationRecommendation, OptimizationReport, WslVhdxCompactReport,
 };
 use miette::{IntoDiagnostic, miette};
 
 use crate::cli::{OptimizeApplyArgs, OptimizeArgs, OptimizeSubcommand, OptimizeWslCompactArgs};
-use crate::commands::{ConfirmPolicy, PasswordPolicy, run_command, run_command_core};
-use crate::output::{format_bytes, write_json};
-
-const MAX_AUTH_ATTEMPTS: usize = 3;
+use crate::commands::{
+    ConfirmPolicy, ElevationAttempt, ElevationRetryConfig, ElevationRetryOutcome, PasswordPolicy,
+    execute_with_elevation_retries, run_command, run_command_core,
+};
+use crate::output::{CliExitError, format_bytes, write_json};
 
 /// Builds a human- and JSON-friendly dry-run detail string, enriching Arch Pacman cache rules
 /// with live read-only (`paccache -dk1` / `-duk0`, sudo-free) counts when available.
@@ -77,26 +76,26 @@ pub(crate) fn format_optimize_dry_run_detail(
 /// Runs `broomie optimize` (scan) or `broomie optimize apply <ID>`.
 pub async fn run(
     args: OptimizeArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     password_policy: &PasswordPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     match args.command {
-        None => run_scan(args.json, backend, out).await,
-        Some(OptimizeSubcommand::Apply(mut apply_args)) => {
-            apply_args.json |= args.json;
-            run_apply(apply_args, backend, confirm, password_policy, out).await
+        None => run_scan(json, backend, out).await,
+        Some(OptimizeSubcommand::Apply(apply_args)) => {
+            run_apply(apply_args, json, backend, confirm, password_policy, out).await
         }
-        Some(OptimizeSubcommand::WslCompact(mut wsl_args)) => {
-            wsl_args.json |= args.json;
-            run_wsl_compact(wsl_args, backend, confirm, out).await
+        Some(OptimizeSubcommand::WslCompact(wsl_args)) => {
+            run_wsl_compact(wsl_args, json, backend, confirm, out).await
         }
     }
 }
 
 async fn run_wsl_compact(
     args: OptimizeWslCompactArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
@@ -111,7 +110,7 @@ async fn run_wsl_compact(
             "Shut down WSL2 (`wsl --shutdown`) and compact WSL/Docker `.vhdx` virtual disks{prune_note}?"
         );
         if !confirm.confirm_action(&prompt, "wsl vhdx compact")? {
-            return Err(miette!("WSL VHDX compaction aborted by user"));
+            return Err(CliExitError::cancelled("WSL VHDX compaction aborted by user").into());
         }
     }
 
@@ -132,7 +131,7 @@ async fn run_wsl_compact(
         })
         .ok_or_else(|| miette!("backend did not emit WslVhdxCompacted event"))?;
 
-    if args.json {
+    if json {
         return write_json(out, &report);
     }
 
@@ -197,6 +196,7 @@ async fn run_scan(
 
 async fn run_apply(
     args: OptimizeApplyArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     password_policy: &PasswordPolicy,
@@ -222,15 +222,21 @@ async fn run_apply(
         .find(|r| r.id == args.id)
         .ok_or_else(|| {
             if available_ids.is_empty() {
-                miette!(
-                    "optimization '{}' not found (no actionable recommendations detected)",
-                    args.id
+                CliExitError::not_found(
+                    "optimization_not_found",
+                    format!(
+                        "optimization '{}' not found (no actionable recommendations detected)",
+                        args.id
+                    ),
                 )
             } else {
-                miette!(
-                    "optimization '{}' not found; available IDs: {}",
-                    args.id,
-                    available_ids.join(", ")
+                CliExitError::not_found(
+                    "optimization_not_found",
+                    format!(
+                        "optimization '{}' not found; available IDs: {}",
+                        args.id,
+                        available_ids.join(", ")
+                    ),
                 )
             }
         })?;
@@ -262,7 +268,7 @@ async fn run_apply(
                 .await?;
                 extract_apply_result(events)?
             };
-            if args.json {
+            if json {
                 return write_json(out, &result);
             }
             write_advisory_human(out, &rec, manual_steps, docs_hint.as_deref(), &result)
@@ -296,7 +302,7 @@ async fn run_apply(
                     detail,
                     dry_run: true,
                 };
-                if args.json {
+                if json {
                     return write_json(out, &result);
                 }
                 return write_apply_result_human(out, &rec, &result);
@@ -310,7 +316,7 @@ async fn run_apply(
                     rec.id, cmd_display, elev_note
                 );
                 if !confirm.confirm_action(&prompt, "optimization apply")? {
-                    return Err(miette!("optimization aborted by user"));
+                    return Err(CliExitError::cancelled("optimization aborted by user").into());
                 }
             }
 
@@ -338,7 +344,7 @@ async fn run_apply(
             };
 
             let result = extract_apply_result(apply_events)?;
-            if args.json {
+            if json {
                 write_json(out, &result)?;
             } else {
                 write_apply_result_human(out, &rec, &result)?;
@@ -364,120 +370,57 @@ async fn execute_elevated_optimization(
     password_stdin_flag: bool,
     profile: &PlatformProfile,
 ) -> miette::Result<Vec<CoreEvent>> {
-    if !profile.supports_password_elevation() {
-        let mut err = std::io::stderr();
-        if writeln!(
-            err,
-            "Requesting administrator privileges via system prompt for optimization '{}'...",
-            recommendation.id
-        )
-        .is_err()
-        {
-            // Non-fatal stderr notice failure; proceed with native elevation prompt.
-        }
-        return run_command(
-            backend,
-            CoreCommand::ApplyOptimization {
-                recommendation: Box::new(recommendation),
-                dry_run: false,
-                credential: ElevationCredential::NativePrompt,
-            },
-        )
-        .await;
-    }
-
-    if password_stdin_flag {
-        let stdin_policy = match password_policy {
-            PasswordPolicy::Interactive => PasswordPolicy::Stdin,
-            other => other.clone(),
-        };
-        let pwd = stdin_policy.read_stdin_password()?;
-        return run_command_core(
-            backend,
-            CoreCommand::ApplyOptimization {
-                recommendation: Box::new(recommendation),
-                dry_run: false,
-                credential: ElevationCredential::Password(pwd),
-            },
-        )
-        .await
-        .map_err(miette::Report::new);
-    }
-
-    if backend.has_passwordless_elevation() {
-        match run_command_core(
-            backend,
-            CoreCommand::ApplyOptimization {
-                recommendation: Box::new(recommendation.clone()),
-                dry_run: false,
-                credential: ElevationCredential::Password(ElevationPassword::new(String::new())),
-            },
-        )
-        .await
-        {
-            Ok(events) => return Ok(events),
-            Err(BroomieError::ElevationAuthFailed(_)) => {
-                // Cached/passwordless sudo unavailable or expired; fall through to interactive prompt.
-            }
-            Err(err) => return Err(miette::Report::new(err)),
-        }
-    }
-
-    if password_policy.is_interactive() {
-        let prompt = format!(
-            "[sudo] Admin password for optimization '{}': ",
-            recommendation.id
-        );
-        for attempt in 0..MAX_AUTH_ATTEMPTS {
-            let policy = password_policy.clone();
-            let prompt_owned = prompt.clone();
-            let pwd = tokio::task::spawn_blocking(move || policy.prompt_password(&prompt_owned))
-                .await
-                .into_diagnostic()??;
-
-            match run_command_core(
-                backend,
-                CoreCommand::ApplyOptimization {
-                    recommendation: Box::new(recommendation.clone()),
-                    dry_run: false,
-                    credential: ElevationCredential::Password(pwd),
-                },
-            )
-            .await
-            {
-                Ok(events) => return Ok(events),
-                Err(BroomieError::ElevationAuthFailed(msg)) => {
-                    if attempt + 1 < MAX_AUTH_ATTEMPTS {
-                        let mut err = std::io::stderr();
-                        if writeln!(err, "Authentication failed ({msg}); please try again.")
-                            .is_err()
-                        {
-                            // Non-fatal stderr notice failure; continue retry loop.
-                        }
-                    } else {
-                        return Err(miette!(
-                            "elevation authentication failed after {MAX_AUTH_ATTEMPTS} attempts: {msg}"
-                        ));
-                    }
-                }
-                Err(err) => return Err(miette::Report::new(err)),
-            }
-        }
-        return Err(miette!(
-            "elevation authentication failed after {MAX_AUTH_ATTEMPTS} attempts"
-        ));
-    }
-
-    if elevate_flag {
-        return Err(miette!(
-            "--elevate requires an interactive terminal or --password-stdin"
-        ));
-    }
-
-    Err(miette!(
-        "optimization '{}' requires administrator privileges; run in an interactive terminal or use --password-stdin -y",
+    let native_notice = format!(
+        "Requesting administrator privileges via system prompt for optimization '{}'...",
         recommendation.id
-    ))
+    );
+    let interactive_prompt = format!(
+        "[sudo] Admin password for optimization '{}': ",
+        recommendation.id
+    );
+    let rec_id = recommendation.id.clone();
+    let outcome = execute_with_elevation_retries(
+        ElevationRetryConfig {
+            profile,
+            password_policy,
+            password_stdin: password_stdin_flag,
+            passwordless_available: backend.has_passwordless_elevation(),
+            native_notice: Some(&native_notice),
+            interactive_prompt: &interactive_prompt,
+        },
+        |credential| {
+            let backend = Arc::clone(backend);
+            let rec = recommendation.clone();
+            async move {
+                let res = run_command_core(
+                    &backend,
+                    CoreCommand::ApplyOptimization {
+                        recommendation: Box::new(rec),
+                        dry_run: false,
+                        credential,
+                    },
+                )
+                .await;
+                Ok(ElevationAttempt::from_core_result(res))
+            }
+        },
+    )
+    .await?;
+
+    match outcome {
+        ElevationRetryOutcome::Completed(events) => Ok(events),
+        ElevationRetryOutcome::NonInteractive => {
+            if elevate_flag {
+                Err(miette!(
+                    "--elevate requires an interactive terminal or --password-stdin"
+                ))
+            } else {
+                Err(miette!(
+                    "optimization '{rec_id}' requires administrator privileges; run in an interactive terminal or use --password-stdin -y"
+                ))
+            }
+        }
+    }
 }
 
 fn extract_optimization_report(events: Vec<CoreEvent>) -> miette::Result<OptimizationReport> {

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use broomie_core::platform::{
     ElevationCredential, ElevationExecOutcome, ElevationPassword, ElevationRunner, ElevationTool,
-    OsKind, PlatformProfile, PrivilegeLevel, StandardPaths, SystemElevationRunner,
+    OsKind, PlatformProfile, PrivilegeLevel, StandardPaths,
 };
 use broomie_core::{
     CoreBackend, SlimCandidate, SlimExecutionOutcome, SlimExecutionPlan, build_slim_execution_plan,
@@ -16,12 +16,14 @@ use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::SlimArgs;
-use crate::commands::{ConfirmPolicy, PasswordPolicy};
-use crate::output::{format_bytes, pad_display, write_json};
+use crate::commands::{
+    ConfirmPolicy, ElevationAttempt, ElevationRetryConfig, ElevationRetryOutcome, PasswordPolicy,
+    execute_with_elevation_retries, resolve_cwd_path,
+};
+use crate::output::{CliExitError, format_bytes, pad_display, write_json};
 
 const ELEVATION_TIMEOUT: Duration = Duration::from_secs(120);
 const ELEVATION_VALIDATE_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_AUTH_ATTEMPTS: usize = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlimBinaryPlan {
@@ -201,40 +203,33 @@ pub(crate) fn build_bundle_plan(
     }
 }
 
-/// Runs `broomie slim [PATH] [--apply] [--dry-run] [--password-stdin] [-y] [--json]`.
-#[allow(dead_code)]
-pub async fn run_slim(
-    args: SlimArgs,
-    backend: &Arc<dyn CoreBackend>,
-    confirm: &ConfirmPolicy,
-    out: &mut dyn Write,
-) -> miette::Result<()> {
-    let runner: Arc<dyn ElevationRunner> = Arc::new(SystemElevationRunner);
-    run_slim_with_policies(
-        args,
-        backend,
-        confirm,
-        &PasswordPolicy::Interactive,
-        &runner,
-        out,
-    )
-    .await
-}
-
 /// Runs `broomie slim` with explicit confirmation, password, and elevation runner policies.
 pub async fn run_slim_with_policies(
     args: SlimArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     password_policy: &PasswordPolicy,
     runner: &Arc<dyn ElevationRunner>,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    run_slim_with_owner_override(args, backend, confirm, password_policy, runner, None, out).await
+    run_slim_with_owner_override(
+        args,
+        json,
+        backend,
+        confirm,
+        password_policy,
+        runner,
+        None,
+        out,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_slim_with_owner_override(
     args: SlimArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     password_policy: &PasswordPolicy,
@@ -267,17 +262,19 @@ pub(crate) async fn run_slim_with_owner_override(
                 profile.os, profile.arch
             )),
         };
-        if args.json {
+        if json {
             return write_json(out, &output);
         }
         return write_slim_human(out, &output);
     }
 
+    let resolved_path = args.path.map(resolve_cwd_path).transpose()?;
+
     let (display_roots, scan_roots, single_bundle_filter): (
         Vec<PathBuf>,
         Vec<PathBuf>,
         Option<PathBuf>,
-    ) = match args.path {
+    ) = match resolved_path {
         Some(ref p) if p.extension().and_then(|e| e.to_str()) == Some("app") => {
             let parent = p
                 .parent()
@@ -366,7 +363,7 @@ pub(crate) async fn run_slim_with_owner_override(
             results: Vec::new(),
             message,
         };
-        if args.json {
+        if json {
             return write_json(out, &output);
         }
         return write_slim_human(out, &output);
@@ -390,7 +387,7 @@ pub(crate) async fn run_slim_with_owner_override(
             results: Vec::new(),
             message: Some("No actionable universal app bundles to slim.".to_string()),
         };
-        if args.json {
+        if json {
             return write_json(out, &output);
         }
         return write_slim_human(out, &output);
@@ -410,7 +407,7 @@ pub(crate) async fn run_slim_with_owner_override(
             format_bytes(total_reclaimable_bytes)
         );
         if !confirm.confirm_action(&prompt, "slim apply")? {
-            return Err(miette!("slim aborted by user"));
+            return Err(CliExitError::cancelled("slim aborted by user").into());
         }
     }
 
@@ -458,7 +455,7 @@ pub(crate) async fn run_slim_with_owner_override(
         message: None,
     };
 
-    if args.json {
+    if json {
         write_json(out, &output)?;
     } else {
         write_slim_human(out, &output)?;
@@ -495,94 +492,62 @@ async fn acquire_slim_credential(
     password_stdin_flag: bool,
     elevated_bundles: usize,
 ) -> miette::Result<ElevationCredential> {
-    if !profile.supports_password_elevation() {
-        let mut err = std::io::stderr();
-        if writeln!(
-            err,
-            "Requesting administrator privileges via system prompt for {elevated_bundles} root-owned bundle(s)..."
-        )
-        .is_err()
-        {
-            // Non-fatal stderr notice failure; proceed with native elevation prompt.
-        }
-        return Ok(ElevationCredential::NativePrompt);
-    }
-
-    if password_stdin_flag {
-        let stdin_policy = match password_policy {
-            PasswordPolicy::Interactive => PasswordPolicy::Stdin,
-            other => other.clone(),
-        };
-        let pwd = stdin_policy.read_stdin_password()?;
-        return match validate_slim_password(runner, &pwd).await? {
-            ElevationExecOutcome::Succeeded => Ok(ElevationCredential::Password(pwd)),
-            ElevationExecOutcome::AuthFailed(msg) | ElevationExecOutcome::Failed(msg) => {
-                Err(miette!("elevation authentication failed: {msg}"))
-            }
-        };
-    }
-
-    let runner_probe = Arc::clone(runner);
-    let runner_pwless =
+    let runner_pwless = if profile.supports_password_elevation() && !password_stdin_flag {
+        let runner_probe = Arc::clone(runner);
         tokio::task::spawn_blocking(move || runner_probe.has_cached_or_nopasswd_sudo())
             .await
-            .into_diagnostic()?;
-    if runner_pwless || backend.has_passwordless_elevation() {
-        let empty_pwd = ElevationPassword::new(String::new());
-        match validate_slim_password(runner, &empty_pwd).await? {
-            ElevationExecOutcome::Succeeded => {
-                return Ok(ElevationCredential::Password(empty_pwd));
-            }
-            ElevationExecOutcome::AuthFailed(_) => {
-                // Cached/passwordless sudo unavailable or expired; fall through to interactive prompt.
-            }
-            ElevationExecOutcome::Failed(msg) => {
-                return Err(miette!("elevation authentication failed: {msg}"));
-            }
-        }
-    }
+            .into_diagnostic()?
+            || backend.has_passwordless_elevation()
+    } else {
+        false
+    };
 
-    if password_policy.is_interactive() {
-        let prompt =
-            format!("[sudo] Admin password for slimming {elevated_bundles} root-owned bundle(s): ");
-        for attempt in 0..MAX_AUTH_ATTEMPTS {
-            let policy = password_policy.clone();
-            let prompt_owned = prompt.clone();
-            let pwd = tokio::task::spawn_blocking(move || policy.prompt_password(&prompt_owned))
-                .await
-                .into_diagnostic()??;
-
-            match validate_slim_password(runner, &pwd).await? {
-                ElevationExecOutcome::Succeeded => {
-                    return Ok(ElevationCredential::Password(pwd));
-                }
-                ElevationExecOutcome::AuthFailed(msg) => {
-                    if attempt + 1 < MAX_AUTH_ATTEMPTS {
-                        let mut err = std::io::stderr();
-                        if writeln!(err, "Authentication failed ({msg}); please try again.")
-                            .is_err()
-                        {
-                            // Non-fatal stderr notice failure; continue retry loop.
+    let native_notice = format!(
+        "Requesting administrator privileges via system prompt for {elevated_bundles} root-owned bundle(s)..."
+    );
+    let interactive_prompt =
+        format!("[sudo] Admin password for slimming {elevated_bundles} root-owned bundle(s): ");
+    let outcome = execute_with_elevation_retries(
+        ElevationRetryConfig {
+            profile,
+            password_policy,
+            password_stdin: password_stdin_flag,
+            passwordless_available: runner_pwless,
+            native_notice: Some(&native_notice),
+            interactive_prompt: &interactive_prompt,
+        },
+        |credential| {
+            let runner = Arc::clone(runner);
+            async move {
+                match credential {
+                    ElevationCredential::NativePrompt => {
+                        Ok(ElevationAttempt::Done(ElevationCredential::NativePrompt))
+                    }
+                    ElevationCredential::Password(pwd) => {
+                        match validate_slim_password(&runner, &pwd).await? {
+                            ElevationExecOutcome::Succeeded => {
+                                Ok(ElevationAttempt::Done(ElevationCredential::Password(pwd)))
+                            }
+                            ElevationExecOutcome::AuthFailed(msg) => {
+                                Ok(ElevationAttempt::AuthFailed(msg))
+                            }
+                            ElevationExecOutcome::Failed(msg) => Ok(ElevationAttempt::Failed(
+                                miette!("elevation authentication failed: {msg}"),
+                            )),
                         }
-                    } else {
-                        return Err(miette!(
-                            "elevation authentication failed after {MAX_AUTH_ATTEMPTS} attempts: {msg}"
-                        ));
                     }
                 }
-                ElevationExecOutcome::Failed(msg) => {
-                    return Err(miette!("elevation authentication failed: {msg}"));
-                }
             }
-        }
-        return Err(miette!(
-            "elevation authentication failed after {MAX_AUTH_ATTEMPTS} attempts"
-        ));
-    }
+        },
+    )
+    .await?;
 
-    Err(miette!(
-        "slim --apply on {elevated_bundles} root-owned bundle(s) requires administrator privileges; run in an interactive terminal or use --password-stdin -y"
-    ))
+    match outcome {
+        ElevationRetryOutcome::Completed(cred) => Ok(cred),
+        ElevationRetryOutcome::NonInteractive => Err(miette!(
+            "slim --apply on {elevated_bundles} root-owned bundle(s) requires administrator privileges; run in an interactive terminal or use --password-stdin -y"
+        )),
+    }
 }
 
 fn run_step_command(program: &str, args: &[String], step_label: &str) -> Result<(), String> {

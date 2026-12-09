@@ -19,19 +19,19 @@ use crate::output::{format_bytes, write_json};
 /// Dispatches `broomie plan {verify, apply}`.
 pub async fn run_plan_subcommand(
     sub: PlanSubcommand,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     match sub {
-        PlanSubcommand::Verify { target, file, json } => {
+        PlanSubcommand::Verify { target, file } => {
             run_plan_verify(target, file, json, backend, out).await
         }
         PlanSubcommand::Apply {
             target,
             dry_run,
             yes,
-            json,
         } => run_plan_apply(target, dry_run, yes, json, backend, confirm, out).await,
     }
 }

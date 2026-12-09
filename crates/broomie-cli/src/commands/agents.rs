@@ -12,10 +12,11 @@ use miette::{IntoDiagnostic, miette};
 
 use crate::cli::{AgentsArgs, AgentsFlightArgs, AgentsFlightSubcommand, AgentsSubcommand};
 use crate::commands::{ConfirmPolicy, run_command};
-use crate::output::{format_age_secs, format_bytes, pad_display, write_json};
+use crate::output::{CliExitError, format_age_secs, format_bytes, pad_display, write_json};
 
 pub async fn run(
     args: AgentsArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
@@ -24,7 +25,6 @@ pub async fn run(
         AgentsSubcommand::List {
             anomalies_only,
             duplicates,
-            json,
         } => run_list(anomalies_only, duplicates, json, backend, out).await,
         AgentsSubcommand::Reap {
             pid,
@@ -33,7 +33,6 @@ pub async fn run(
             tree,
             allow_non_agent,
             yes,
-            json,
         } => {
             run_reap(
                 pid,
@@ -52,10 +51,9 @@ pub async fn run(
         AgentsSubcommand::Usage {
             statusline,
             harness,
-            json,
         } => run_usage(statusline, harness, json, backend, out).await,
         AgentsSubcommand::Flight(flight_args) => {
-            run_flight(flight_args, confirm, backend, out).await
+            run_flight(flight_args, json, confirm, backend, out).await
         }
     }
 }
@@ -152,7 +150,7 @@ async fn run_reap(
             }
         };
         if !confirm.confirm_action(&prompt, "agents reap")? {
-            return Err(miette!("agent reap aborted by user"));
+            return Err(CliExitError::cancelled("agent reap aborted by user").into());
         }
     }
 
@@ -686,11 +684,11 @@ fn write_usage_human(
 
 async fn run_flight(
     args: AgentsFlightArgs,
+    json: bool,
     confirm: &ConfirmPolicy,
     backend: &Arc<dyn CoreBackend>,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    let json = args.json;
     match args.command {
         None => run_flight_list(25, json, backend, out).await,
         Some(AgentsFlightSubcommand::List { limit }) => {
@@ -752,7 +750,7 @@ async fn run_flight_rewind(
             "Rewind Agent Flight session '{session_id}' (restore checkpointed files{term_note})?"
         );
         if !confirm.confirm_action(&prompt, "agents flight rewind")? {
-            return Err(miette!("agent flight rewind aborted by user"));
+            return Err(CliExitError::cancelled("agent flight rewind aborted by user").into());
         }
     }
 

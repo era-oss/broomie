@@ -12,6 +12,7 @@ use crate::output::{format_bytes, pad_display, write_json};
 /// Runs `broomie history` to display recent cleaning and optimization audit logs.
 pub async fn run(
     args: HistoryArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
@@ -25,7 +26,7 @@ pub async fn run(
         })
         .ok_or_else(|| miette!("backend did not emit AuditLogsReady event"))?;
 
-    if args.json {
+    if json {
         return write_json(out, &logs);
     }
 

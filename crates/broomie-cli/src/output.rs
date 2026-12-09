@@ -1,8 +1,171 @@
 use std::io::Write;
 
+use broomie_core::BroomieError;
 use miette::IntoDiagnostic;
 use serde::Serialize;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// Semantic CLI process exit codes aligned with machine-readable automation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum CliExitCode {
+    #[allow(dead_code)]
+    Success = 0,
+    Runtime = 1,
+    Usage = 2,
+    Findings = 3,
+    Cancelled = 4,
+    NotFound = 5,
+}
+
+impl CliExitCode {
+    #[must_use]
+    pub const fn as_i32(self) -> i32 {
+        self as i32
+    }
+}
+
+/// Typed CLI error carrying a semantic exit code and machine-readable error code.
+#[derive(Debug)]
+pub struct CliExitError {
+    pub message: String,
+    pub code: &'static str,
+    pub exit_code: CliExitCode,
+}
+
+impl CliExitError {
+    #[must_use]
+    pub fn usage(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code,
+            exit_code: CliExitCode::Usage,
+        }
+    }
+
+    #[must_use]
+    pub fn findings(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code,
+            exit_code: CliExitCode::Findings,
+        }
+    }
+
+    #[must_use]
+    pub fn cancelled(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: "cancelled",
+            exit_code: CliExitCode::Cancelled,
+        }
+    }
+
+    #[must_use]
+    pub fn not_found(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code,
+            exit_code: CliExitCode::NotFound,
+        }
+    }
+}
+
+impl std::fmt::Display for CliExitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CliExitError {}
+
+impl miette::Diagnostic for CliExitError {}
+
+/// Structured JSON error envelope emitted when `--json` is active and a command fails.
+#[derive(Debug, Clone, Serialize)]
+pub struct CliJsonErrorEnvelope {
+    pub error: String,
+    pub code: &'static str,
+    pub exit_code: i32,
+}
+
+/// Global CLI runtime flags promoted from top-level options.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CliRuntimeOptions {
+    pub json: bool,
+    pub quiet: bool,
+    pub verbose: u8,
+    pub no_color: bool,
+}
+
+/// Returns `true` when ANSI color output should be suppressed via `--no-color` or `NO_COLOR`.
+#[must_use]
+pub fn effective_no_color(cli_no_color: bool) -> bool {
+    cli_no_color || std::env::var_os("NO_COLOR").is_some_and(|val| !val.is_empty())
+}
+
+/// Maps any CLI [`miette::Report`] into its semantic exit code, machine error code, and message.
+pub fn classify_error_report(report: &miette::Report) -> (CliExitCode, &'static str, String) {
+    if let Some(cli_err) = report.downcast_ref::<CliExitError>() {
+        return (cli_err.exit_code, cli_err.code, cli_err.message.clone());
+    }
+    if let Some(core_err) = report.downcast_ref::<BroomieError>() {
+        let (exit_code, code) = match core_err {
+            BroomieError::Cancelled => (CliExitCode::Cancelled, "cancelled"),
+            BroomieError::NotFound(_) => (CliExitCode::NotFound, "not_found"),
+            BroomieError::ElevationAuthFailed(_) => (CliExitCode::Runtime, "elevation_auth_failed"),
+            BroomieError::SafetyViolation(_) => (CliExitCode::Runtime, "safety_violation"),
+            BroomieError::DaemonBusy { .. } => (CliExitCode::Runtime, "daemon_busy"),
+            BroomieError::DaemonBuildMismatch { .. } => {
+                (CliExitCode::Runtime, "daemon_build_mismatch")
+            }
+            BroomieError::ReadOnly(_) => (CliExitCode::Runtime, "read_only"),
+            _ => (CliExitCode::Runtime, "runtime_error"),
+        };
+        return (exit_code, code, core_err.to_string());
+    }
+
+    let msg = report.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("aborted by user")
+        || lower.contains("authentication cancelled")
+        || lower == "operation cancelled"
+    {
+        return (CliExitCode::Cancelled, "cancelled", msg);
+    }
+    if lower.contains("requires -y or --dry-run")
+        || lower.contains("requires `--locks")
+        || lower.contains("--password-stdin requires -y/--yes")
+    {
+        return (CliExitCode::Usage, "usage_error", msg);
+    }
+    if lower.contains("not found") && !lower.contains("ffmpeg") {
+        return (CliExitCode::NotFound, "not_found", msg);
+    }
+    (CliExitCode::Runtime, "runtime_error", msg)
+}
+
+/// Writes the structured JSON error envelope as a compact JSON line.
+pub fn write_json_error_envelope(
+    out: &mut dyn Write,
+    exit_code: CliExitCode,
+    code: &'static str,
+    message: &str,
+) -> std::io::Result<()> {
+    let envelope = CliJsonErrorEnvelope {
+        error: message.to_string(),
+        code,
+        exit_code: exit_code.as_i32(),
+    };
+    let line = serde_json::to_string(&envelope).unwrap_or_else(|_| {
+        format!(
+            "{{\"error\":\"failed to serialize error\",\"code\":\"{code}\",\"exit_code\":{}}}",
+            exit_code.as_i32()
+        )
+    });
+    writeln!(out, "{line}")?;
+    out.flush()
+}
 
 /// Formats a byte count into human-readable binary units (`B`, `KiB`, `MiB`, `GiB`, `TiB`).
 pub fn format_bytes(bytes: u64) -> String {

@@ -11,18 +11,19 @@ use crate::commands::scan_clean::{
     extract_scan_summary, write_clean_human,
 };
 use crate::commands::{ConfirmPolicy, run_command};
-use crate::output::{format_bytes, pad_display, write_json};
+use crate::output::{CliExitError, format_bytes, pad_display, write_json};
 
 /// Dispatches `broomie cloud <summary|dehydrate>`.
 pub async fn run_cloud(
     args: CloudArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     match args.command {
-        CloudSubcommand::Summary { json } => run_cloud_summary(json, backend, out).await,
-        CloudSubcommand::Dehydrate { dry_run, yes, json } => {
+        CloudSubcommand::Summary => run_cloud_summary(json, backend, out).await,
+        CloudSubcommand::Dehydrate { dry_run, yes } => {
             run_cloud_dehydrate(dry_run, yes, json, backend, confirm, out).await
         }
     }
@@ -90,7 +91,7 @@ async fn run_cloud_dehydrate(
             format_bytes(total_bytes)
         );
         if !confirm.confirm_action(&prompt, "cloud dehydration")? {
-            return Err(miette!("cloud dehydration aborted by user"));
+            return Err(CliExitError::cancelled("cloud dehydration aborted by user").into());
         }
     }
 

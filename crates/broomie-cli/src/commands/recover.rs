@@ -4,16 +4,16 @@ use std::sync::Arc;
 
 use broomie_core::recovery::{
     AcrStitchOptions, AcrStitchReport, AuditUndoSession, BadSectorHeatmap, DdrescueOptions,
-    DdrescuePhase, DdrescueSummary, DiskImageSummary, DriveEntry, DriveInspection,
-    EmptyTrashSummary, EncryptedContainerKind, EncryptionStatus, KeywordSearchRequest,
-    LostPartitionCandidate, LostPartitionReport, LostPartitionStatus, MacbTimelineReport,
-    MediaCategory, Mp4RepairReport, PartitionConfidence, PartitionDiscoverySource, PartitionScheme,
-    Recoverability, RecoveryCandidate, RecoveryExportSummary, RecoveryScanConfig,
-    RecoveryScanSummary, RecoverySourceKind, ScanCategories, ScanMode, SecretRecoveryKey,
-    SnapperChangeKind, SnapperDiffReport, SnapperRollbackResult, SnapshotEntry, SnapshotInfo,
-    SnapshotProvider, TrashItem, TrashPermissionNotice, UnlockCredential, UnlockVolumeInfo,
-    VirtualRaidConfig, VirtualRaidInspection, VirtualRaidMemberSpec, VirtualTreeNode,
-    supported_carving_format_count,
+    DdrescuePhase, DdrescueSummary, DestinationCheck, DiskImageSummary, DriveEntry,
+    EmptyTrashSummary, EncryptedContainerKind, EncryptionStatus, KeywordSearchReport,
+    KeywordSearchRequest, LostPartitionCandidate, LostPartitionReport, LostPartitionStatus,
+    MacbTimelineReport, MediaCategory, Mp4RepairReport, PartitionConfidence,
+    PartitionDiscoverySource, PartitionScheme, Recoverability, RecoveryCandidate,
+    RecoveryExportSummary, RecoveryScanConfig, RecoveryScanSummary, RecoverySourceKind,
+    ScanCategories, ScanMode, SecretRecoveryKey, SnapperChangeKind, SnapperDiffReport,
+    SnapperRollbackResult, SnapshotEntry, SnapshotInfo, SnapshotProvider, TrashItem,
+    TrashPermissionNotice, UnlockCredential, UnlockVolumeInfo, VirtualRaidConfig,
+    VirtualRaidInspection, VirtualRaidMemberSpec, VirtualTreeNode, supported_carving_format_count,
 };
 use broomie_core::{CoreBackend, CoreCommand, CoreEvent, DeletionMode, RecoverySessionSummary};
 use miette::{IntoDiagnostic, miette};
@@ -21,15 +21,16 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::cli::{
-    RecoverAcrStitchArgs, RecoverArgs, RecoverDrivesArgs, RecoverExportArgs, RecoverImageArgs,
-    RecoverMacbArgs, RecoverPartitionsArgs, RecoverRaidScanArgs, RecoverRepairMp4Args,
-    RecoverScanArgs, RecoverSearchArgs, RecoverSessionsSubcommand, RecoverSnapperSubcommand,
-    RecoverSnapshotsSubcommand, RecoverSubcommand, RecoverTrashArgs, RecoverUndoArgs,
-    RecoverUnlockArgs,
+    EncryptedContainerKindArg, RecoverAcrStitchArgs, RecoverArgs, RecoverCheckDestArgs,
+    RecoverDrivesArgs, RecoverExportArgs, RecoverHexArgs, RecoverImageArgs,
+    RecoverInlineUnlockArgs, RecoverMacbArgs, RecoverPartitionsArgs, RecoverRaidScanArgs,
+    RecoverRepairMp4Args, RecoverScanArgs, RecoverSearchArgs, RecoverSessionsSubcommand,
+    RecoverSnapperSubcommand, RecoverSnapshotsSubcommand, RecoverSubcommand, RecoverTrashArgs,
+    RecoverUndoArgs, RecoverUnlockArgs,
 };
 use crate::commands::daemon::submit_detached_job;
 use crate::commands::{ConfirmPolicy, PasswordPolicy, resolve_cwd_path, run_command};
-use crate::output::{format_bytes, pad_display, write_json};
+use crate::output::{CliExitError, format_bytes, pad_display, write_json};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecoverTrashListOutput {
@@ -110,8 +111,45 @@ pub struct RecoverUnlockOutput {
     pub info: UnlockVolumeInfo,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_result: Option<RecoverScanOutput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partitions_result: Option<RecoverPartitionsOutput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_result: Option<KeywordSearchReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macb_result: Option<RecoverMacbOutput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hex_result: Option<RecoverHexOutput>,
     #[serde(default)]
     pub session_closed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoverLockOutput {
+    pub session_id: String,
+    pub closed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoverReloadRulesOutput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_path: Option<PathBuf>,
+    pub loaded_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoverHexOutput {
+    pub source_path: PathBuf,
+    pub offset: u64,
+    pub length: usize,
+    pub hex: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoverCheckDestOutput {
+    pub source_path: PathBuf,
+    pub dest_dir: PathBuf,
+    pub check: DestinationCheck,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -296,7 +334,7 @@ fn confirm_image_creation(
         req.out_path.display()
     );
     if !confirm.confirm_action(&prompt, "disk image")? {
-        return Err(miette!("disk image aborted by user"));
+        return Err(CliExitError::cancelled("disk image aborted by user").into());
     }
     Ok(())
 }
@@ -336,20 +374,30 @@ fn build_detached_image_command(
 
 pub async fn run_recover_detached(
     args: RecoverArgs,
+    json: bool,
     standalone: bool,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    run_recover_detached_with_confirm(args, standalone, &ConfirmPolicy::Interactive, out).await
+    run_recover_detached_with_confirm(args, json, standalone, &ConfirmPolicy::Interactive, out)
+        .await
 }
 
 async fn run_recover_detached_with_confirm(
     args: RecoverArgs,
+    json: bool,
     standalone: bool,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     match args.command {
         RecoverSubcommand::Scan(scan_args) => {
+            if scan_args.unlock.is_requested() {
+                return Err(CliExitError::usage(
+                    "detach_with_unlock",
+                    "--detach cannot be combined with --unlock-* (unlock credentials never cross daemon IPC)",
+                )
+                .into());
+            }
             let source_path = resolve_recovery_source_path(scan_args.source)?;
             let categories: Vec<MediaCategory> =
                 scan_args.types.into_iter().map(Into::into).collect();
@@ -361,29 +409,29 @@ async fn run_recover_detached_with_confirm(
                 resume_session_id: scan_args.resume,
                 allow_failing_drive: scan_args.allow_failing_drive,
                 unlocked_session_id: scan_args.unlocked_session,
-                nsrl_skip_known_good: None,
+                nsrl_skip_known_good: scan_args.nsrl_bloom.then_some(true),
             };
-            submit_detached_job(standalone, label, cmd, scan_args.json, out).await
+            submit_detached_job(standalone, label, cmd, json, out).await
         }
         RecoverSubcommand::Image(img_args) => {
             let (req, cmd_opt) = build_detached_image_command(&img_args, false)?;
             let Some(cmd) = cmd_opt else {
                 let plan = image_dry_run_plan(&req, &img_args);
-                return write_image_dry_run_output(&plan, img_args.json, out);
+                return write_image_dry_run_output(&plan, json, out);
             };
             confirm_image_creation(&req, &img_args, confirm)?;
             let label = format!("recover image {}", req.source_path.display());
-            submit_detached_job(standalone, label, cmd, img_args.json, out).await
+            submit_detached_job(standalone, label, cmd, json, out).await
         }
         RecoverSubcommand::Ddrescue(img_args) => {
             let (req, cmd_opt) = build_detached_image_command(&img_args, true)?;
             let Some(cmd) = cmd_opt else {
                 let plan = image_dry_run_plan(&req, &img_args);
-                return write_image_dry_run_output(&plan, img_args.json, out);
+                return write_image_dry_run_output(&plan, json, out);
             };
             confirm_image_creation(&req, &img_args, confirm)?;
             let label = format!("recover ddrescue {}", req.source_path.display());
-            submit_detached_job(standalone, label, cmd, img_args.json, out).await
+            submit_detached_job(standalone, label, cmd, json, out).await
         }
         _ => Err(miette!("command does not support --detach")),
     }
@@ -391,6 +439,7 @@ async fn run_recover_detached_with_confirm(
 
 pub async fn run_recover(
     args: RecoverArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     standalone: bool,
     confirm: &ConfirmPolicy,
@@ -398,16 +447,13 @@ pub async fn run_recover(
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     match args.command {
-        RecoverSubcommand::Undo(a) => run_undo(a, backend, confirm, out).await,
-        RecoverSubcommand::Trash(a) => run_trash(a, backend, confirm, out).await,
+        RecoverSubcommand::Undo(a) => run_undo(a, json, backend, confirm, out).await,
+        RecoverSubcommand::Trash(a) => run_trash(a, json, backend, confirm, out).await,
         RecoverSubcommand::Snapshots(a) => match a.command {
-            RecoverSnapshotsSubcommand::List { json } => {
-                run_snapshots_list(json, backend, out).await
-            }
+            RecoverSnapshotsSubcommand::List => run_snapshots_list(json, backend, out).await,
             RecoverSnapshotsSubcommand::Browse {
                 snapshot_id,
                 rel_path,
-                json,
             } => run_snapshots_browse(snapshot_id, rel_path, json, backend, out).await,
             RecoverSnapshotsSubcommand::Restore {
                 snapshot_id,
@@ -416,7 +462,6 @@ pub async fn run_recover(
                 conflict,
                 dry_run,
                 yes,
-                json,
             } => {
                 let dest_dir = resolve_cwd_path(dest)?;
                 if !dry_run && !yes {
@@ -426,7 +471,9 @@ pub async fn run_recover(
                         dest_dir.display()
                     );
                     if !confirm.confirm_action(&prompt, "snapshot restore")? {
-                        return Err(miette!("snapshot restore aborted by user"));
+                        return Err(
+                            CliExitError::cancelled("snapshot restore aborted by user").into()
+                        );
                     }
                 }
                 let events = run_command(
@@ -447,51 +494,58 @@ pub async fn run_recover(
                 write_export_summary_human(out, &summary, "Snapshot Restore")
             }
         },
-        RecoverSubcommand::Drives(a) => run_drives(a, backend, out).await,
+        RecoverSubcommand::Drives(a) => run_drives(a, json, backend, password, out).await,
         RecoverSubcommand::Scan(a) => {
             if a.detach {
                 return run_recover_detached_with_confirm(
                     RecoverArgs {
                         command: RecoverSubcommand::Scan(a),
                     },
+                    json,
                     standalone,
                     confirm,
                     out,
                 )
                 .await;
             }
-            run_scan(a, backend, out).await
+            run_scan(a, json, backend, password, out).await
         }
-        RecoverSubcommand::Export(a) => run_export(a, backend, confirm, out).await,
+        RecoverSubcommand::Export(a) => run_export(a, json, backend, confirm, out).await,
         RecoverSubcommand::Image(a) => {
             if a.detach {
                 return run_recover_detached_with_confirm(
                     RecoverArgs {
                         command: RecoverSubcommand::Image(a),
                     },
+                    json,
                     standalone,
                     confirm,
                     out,
                 )
                 .await;
             }
-            run_image(a, backend, confirm, out).await
+            run_image(a, json, backend, confirm, out).await
         }
-        RecoverSubcommand::Partitions(a) => run_partitions(a, backend, out).await,
+        RecoverSubcommand::Partitions(a) => run_partitions(a, json, backend, password, out).await,
         RecoverSubcommand::Sessions(a) => match a.command {
-            RecoverSessionsSubcommand::List { limit, json } => {
+            RecoverSessionsSubcommand::List { limit } => {
                 run_sessions_list(limit, json, backend, out).await
             }
             RecoverSessionsSubcommand::Show {
                 session_id,
                 category,
+                recoverability,
+                search,
                 limit,
-                json,
+                offset,
             } => {
                 run_sessions_show(
                     session_id,
                     category.map(Into::into),
+                    recoverability,
+                    search,
                     limit,
+                    offset,
                     json,
                     backend,
                     out,
@@ -502,10 +556,9 @@ pub async fn run_recover(
                 session_id,
                 dry_run,
                 yes,
-                json,
             } => run_sessions_delete(session_id, dry_run, yes, json, backend, confirm, out).await,
         },
-        RecoverSubcommand::RepairMp4(a) => run_repair_mp4(a, backend, confirm, out).await,
+        RecoverSubcommand::RepairMp4(a) => run_repair_mp4(a, json, backend, confirm, out).await,
         RecoverSubcommand::Ddrescue(mut a) => {
             a.ddrescue = true;
             if a.detach {
@@ -513,20 +566,25 @@ pub async fn run_recover(
                     RecoverArgs {
                         command: RecoverSubcommand::Ddrescue(a),
                     },
+                    json,
                     standalone,
                     confirm,
                     out,
                 )
                 .await;
             }
-            run_image(a, backend, confirm, out).await
+            run_image(a, json, backend, confirm, out).await
         }
-        RecoverSubcommand::Macb(a) => run_macb(a, backend, out).await,
-        RecoverSubcommand::Search(a) => run_search(a, backend, out).await,
-        RecoverSubcommand::Snapper(a) => run_snapper(a.command, backend, confirm, out).await,
-        RecoverSubcommand::Unlock(a) => run_unlock(a, backend, password, out).await,
-        RecoverSubcommand::AcrStitch(a) => run_acr_stitch(a, backend, confirm, out).await,
-        RecoverSubcommand::RaidScan(a) => run_raid_scan(a, backend, out).await,
+        RecoverSubcommand::Macb(a) => run_macb(a, json, backend, password, out).await,
+        RecoverSubcommand::Search(a) => run_search(a, json, backend, password, out).await,
+        RecoverSubcommand::Snapper(a) => run_snapper(a.command, json, backend, confirm, out).await,
+        RecoverSubcommand::Unlock(a) => run_unlock(a, json, backend, password, out).await,
+        RecoverSubcommand::Lock { session_id } => run_lock(session_id, json, backend, out).await,
+        RecoverSubcommand::Hex(a) => run_hex(a, json, backend, password, out).await,
+        RecoverSubcommand::CheckDest(a) => run_check_dest(a, json, backend, password, out).await,
+        RecoverSubcommand::ReloadRules { path } => run_reload_rules(path, json, backend, out).await,
+        RecoverSubcommand::AcrStitch(a) => run_acr_stitch(a, json, backend, confirm, out).await,
+        RecoverSubcommand::RaidScan(a) => run_raid_scan(a, json, backend, out).await,
     }
 }
 
@@ -573,6 +631,7 @@ fn extract_trash_emptied(events: Vec<CoreEvent>) -> miette::Result<EmptyTrashSum
 
 async fn run_undo(
     args: RecoverUndoArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
@@ -619,17 +678,18 @@ async fn run_undo(
             format_bytes(target_session.total_bytes)
         );
         if !confirm.confirm_action(&prompt, "recovery undo")? {
-            if args.json {
-                return write_json(
+            if json {
+                write_json(
                     out,
                     &RecoverUndoCancelledOutput {
                         cancelled: true,
                         session_id: target_session.session_id,
                     },
-                );
+                )?;
+            } else {
+                writeln!(out, "Recovery undo cancelled.").into_diagnostic()?;
             }
-            writeln!(out, "Recovery undo cancelled.").into_diagnostic()?;
-            return Ok(());
+            return Err(CliExitError::cancelled("recovery undo aborted by user").into());
         }
     }
 
@@ -644,7 +704,7 @@ async fn run_undo(
     )
     .await?;
     let summary = extract_export_completed(events)?;
-    if args.json {
+    if json {
         return write_json(out, &summary);
     }
     write_export_summary_human(out, &summary, "1-Click Undo")
@@ -652,6 +712,7 @@ async fn run_undo(
 
 async fn run_trash(
     args: RecoverTrashArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
@@ -660,7 +721,7 @@ async fn run_trash(
         if !args.dry_run && !args.yes {
             let prompt = "Permanently empty OS Trash / Recycle Bin? This permanently deletes all trashed items and cannot be undone.";
             if !confirm.confirm_destructive(prompt, DeletionMode::Permanent)? {
-                return Err(miette!("empty trash aborted by user"));
+                return Err(CliExitError::cancelled("empty trash aborted by user").into());
             }
         }
         let events = run_command(
@@ -671,7 +732,7 @@ async fn run_trash(
         )
         .await?;
         let summary = extract_trash_emptied(events)?;
-        if args.json {
+        if json {
             return write_json(out, &summary);
         }
         return write_empty_trash_summary_human(out, &summary);
@@ -686,7 +747,7 @@ async fn run_trash(
                 .unwrap_or_default();
             let prompt = format!("Restore {} Trash item(s){dest_note}?", args.restore.len());
             if !confirm.confirm_action(&prompt, "trash restore")? {
-                return Err(miette!("trash restore aborted by user"));
+                return Err(CliExitError::cancelled("trash restore aborted by user").into());
             }
         }
         let events = run_command(
@@ -700,7 +761,7 @@ async fn run_trash(
         )
         .await?;
         let summary = extract_export_completed(events)?;
-        if args.json {
+        if json {
             return write_json(out, &summary);
         }
         return write_export_summary_human(out, &summary, "Trash Restore");
@@ -724,7 +785,7 @@ async fn run_trash(
         }
     }
 
-    if args.json {
+    if json {
         return write_json(
             out,
             &RecoverTrashListOutput {
@@ -882,28 +943,42 @@ async fn run_snapshots_browse(
 
 async fn run_drives(
     args: RecoverDrivesArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
+    password: &PasswordPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    if let Some(source_path) = args.inspect {
-        let source_path = resolve_recovery_source_path(source_path)?;
-        let events = run_command(
+    if let Some(inspect_path) = args.inspect {
+        let (inspection, _) = with_optional_inline_unlock(
+            inspect_path,
+            args.unlocked_session,
+            &args.unlock,
             backend,
-            CoreCommand::InspectRecoverySource {
-                source_path,
-                unlocked_session_id: args.unlocked_session,
+            password,
+            |source_path, unlocked_session_id, _info| {
+                let backend = Arc::clone(backend);
+                async move {
+                    let events = run_command(
+                        &backend,
+                        CoreCommand::InspectRecoverySource {
+                            source_path,
+                            unlocked_session_id,
+                        },
+                    )
+                    .await?;
+                    events
+                        .into_iter()
+                        .find_map(|ev| match ev {
+                            CoreEvent::DriveInspectionReady(insp) => Some(*insp),
+                            _ => None,
+                        })
+                        .ok_or_else(|| miette!("backend did not emit DriveInspectionReady event"))
+                }
             },
         )
         .await?;
-        let inspection: DriveInspection = events
-            .into_iter()
-            .find_map(|ev| match ev {
-                CoreEvent::DriveInspectionReady(insp) => Some(*insp),
-                _ => None,
-            })
-            .ok_or_else(|| miette!("backend did not emit DriveInspectionReady event"))?;
 
-        if args.json {
+        if json {
             return write_json(out, &inspection);
         }
 
@@ -952,6 +1027,14 @@ async fn run_drives(
         return Ok(());
     }
 
+    if args.unlock.is_requested() {
+        return Err(CliExitError::usage(
+            "unlock_requires_inspect",
+            "--unlock-* on `recover drives` requires `--inspect <SOURCE>`",
+        )
+        .into());
+    }
+
     let events = run_command(backend, CoreCommand::ListRecoveryDrives).await?;
     let drives: Vec<DriveEntry> = events
         .into_iter()
@@ -961,7 +1044,7 @@ async fn run_drives(
         })
         .ok_or_else(|| miette!("backend did not emit RecoveryDrivesReady event"))?;
 
-    if args.json {
+    if json {
         return write_json(out, &drives);
     }
 
@@ -1002,42 +1085,60 @@ async fn run_drives(
 
 async fn run_scan(
     args: RecoverScanArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
+    password: &PasswordPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    let source_path = resolve_recovery_source_path(args.source)?;
     let categories: Vec<MediaCategory> = args.types.into_iter().map(Into::into).collect();
-    let events = run_command(
+    let scan_mode: ScanMode = args.mode.into();
+    let resume_session_id = args.resume;
+    let allow_failing_drive = args.allow_failing_drive;
+    let nsrl_skip_known_good = args.nsrl_bloom.then_some(true);
+
+    let (payload, _) = with_optional_inline_unlock(
+        args.source,
+        args.unlocked_session,
+        &args.unlock,
         backend,
-        CoreCommand::StartRecoveryScan {
-            source_path,
-            mode: args.mode.into(),
-            categories,
-            resume_session_id: args.resume,
-            allow_failing_drive: args.allow_failing_drive,
-            unlocked_session_id: args.unlocked_session,
-            nsrl_skip_known_good: None,
+        password,
+        |source_path, unlocked_session_id, _info| {
+            let backend = Arc::clone(backend);
+            async move {
+                let events = run_command(
+                    &backend,
+                    CoreCommand::StartRecoveryScan {
+                        source_path,
+                        mode: scan_mode,
+                        categories,
+                        resume_session_id,
+                        allow_failing_drive,
+                        unlocked_session_id,
+                        nsrl_skip_known_good,
+                    },
+                )
+                .await?;
+                events
+                    .into_iter()
+                    .find_map(|ev| match ev {
+                        CoreEvent::RecoveryScanCompleted {
+                            session_id,
+                            summary,
+                            virtual_tree,
+                        } => Some(RecoverScanOutput {
+                            session_id,
+                            summary: *summary,
+                            virtual_tree,
+                        }),
+                        _ => None,
+                    })
+                    .ok_or_else(|| miette!("backend did not emit RecoveryScanCompleted event"))
+            }
         },
     )
     .await?;
 
-    let payload = events
-        .into_iter()
-        .find_map(|ev| match ev {
-            CoreEvent::RecoveryScanCompleted {
-                session_id,
-                summary,
-                virtual_tree,
-            } => Some(RecoverScanOutput {
-                session_id,
-                summary: *summary,
-                virtual_tree,
-            }),
-            _ => None,
-        })
-        .ok_or_else(|| miette!("backend did not emit RecoveryScanCompleted event"))?;
-
-    if args.json {
+    if json {
         return write_json(out, &payload);
     }
 
@@ -1089,6 +1190,7 @@ fn write_scan_summary_human(
 
 async fn run_export(
     args: RecoverExportArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
@@ -1139,7 +1241,7 @@ async fn run_export(
             dest_dir.display()
         );
         if !confirm.confirm_action(&prompt, "recovery export")? {
-            return Err(miette!("recovery export aborted by user"));
+            return Err(CliExitError::cancelled("recovery export aborted by user").into());
         }
     }
 
@@ -1157,7 +1259,7 @@ async fn run_export(
     )
     .await?;
     let summary = extract_export_completed(events)?;
-    if args.json {
+    if json {
         return write_json(out, &summary);
     }
     write_export_summary_human(out, &summary, "Recovery Export")
@@ -1165,6 +1267,7 @@ async fn run_export(
 
 async fn run_image(
     args: RecoverImageArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
@@ -1172,7 +1275,7 @@ async fn run_image(
     let req = prepare_image_request(&args, false)?;
     if args.dry_run {
         let plan = image_dry_run_plan(&req, &args);
-        return write_image_dry_run_output(&plan, args.json, out);
+        return write_image_dry_run_output(&plan, json, out);
     }
     confirm_image_creation(&req, &args, confirm)?;
 
@@ -1201,7 +1304,7 @@ async fn run_image(
             })
             .ok_or_else(|| miette!("backend did not emit DdrescueCompleted event"))?;
 
-        if args.json {
+        if json {
             return write_json(out, &summary);
         }
         return write_ddrescue_summary_human(out, &summary);
@@ -1226,7 +1329,7 @@ async fn run_image(
         })
         .ok_or_else(|| miette!("backend did not emit DiskImageCompleted event"))?;
 
-    if args.json {
+    if json {
         return write_json(out, &summary);
     }
 
@@ -1372,10 +1475,49 @@ fn detect_partition_scan_source_kind(source_path: &Path) -> RecoverySourceKind {
 
 async fn run_partitions(
     args: RecoverPartitionsArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
+    password: &PasswordPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    let source_path = resolve_recovery_source_path(args.source)?;
+    let scan_partition = args.scan_partition;
+    let mode: ScanMode = args.mode.into();
+    let (output, _) = with_optional_inline_unlock(
+        args.source,
+        args.unlocked_session,
+        &args.unlock,
+        backend,
+        password,
+        |source_path, unlocked_session_id, _info| {
+            let backend = Arc::clone(backend);
+            async move {
+                execute_partitions_query(
+                    source_path,
+                    scan_partition,
+                    mode,
+                    unlocked_session_id,
+                    &backend,
+                )
+                .await
+            }
+        },
+    )
+    .await?;
+
+    if json {
+        return write_json(out, &output);
+    }
+
+    write_partitions_human(out, &output)
+}
+
+async fn execute_partitions_query(
+    source_path: PathBuf,
+    scan_partition: Option<u32>,
+    mode: ScanMode,
+    unlocked_session_id: Option<String>,
+    backend: &Arc<dyn CoreBackend>,
+) -> miette::Result<RecoverPartitionsOutput> {
     let events = run_command(
         backend,
         CoreCommand::SearchLostPartitions {
@@ -1392,7 +1534,7 @@ async fn run_partitions(
         })
         .ok_or_else(|| miette!("backend did not emit LostPartitionsReady event"))?;
 
-    let (scanned_partition_index, scan_result) = if let Some(target_idx) = args.scan_partition {
+    let (scanned_partition_index, scan_result) = if let Some(target_idx) = scan_partition {
         let candidate: &LostPartitionCandidate = report
             .partitions
             .iter()
@@ -1417,7 +1559,7 @@ async fn run_partitions(
         let config = RecoveryScanConfig {
             source_path: source_path.clone(),
             source_kind: detect_partition_scan_source_kind(&source_path),
-            mode: args.mode.into(),
+            mode,
             categories: ScanCategories::all(),
             max_candidates: None,
             max_file_size: None,
@@ -1430,7 +1572,7 @@ async fn run_partitions(
                 partition_offset: candidate.start_offset,
                 partition_length: candidate.size_bytes,
                 config: Box::new(config),
-                unlocked_session_id: args.unlocked_session,
+                unlocked_session_id,
             },
         )
         .await?;
@@ -1454,17 +1596,11 @@ async fn run_partitions(
         (None, None)
     };
 
-    let output = RecoverPartitionsOutput {
+    Ok(RecoverPartitionsOutput {
         report,
         scanned_partition_index,
         scan_result,
-    };
-
-    if args.json {
-        return write_json(out, &output);
-    }
-
-    write_partitions_human(out, &output)
+    })
 }
 
 fn format_discovery_source(src: PartitionDiscoverySource) -> &'static str {
@@ -1598,10 +1734,14 @@ async fn run_sessions_list(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_sessions_show(
     session_id: String,
     category: Option<MediaCategory>,
+    recoverability: Option<String>,
+    search: Option<String>,
     limit: usize,
+    offset: usize,
     json: bool,
     backend: &Arc<dyn CoreBackend>,
     out: &mut dyn Write,
@@ -1611,10 +1751,10 @@ async fn run_sessions_show(
         CoreCommand::LoadRecoverySession {
             session_id,
             category,
-            recoverability: None,
-            search: None,
+            recoverability,
+            search,
             limit,
-            offset: 0,
+            offset,
         },
     )
     .await?;
@@ -1698,7 +1838,7 @@ async fn run_sessions_delete(
     if !yes {
         let prompt = format!("Delete saved recovery session `{session_id}`?");
         if !confirm.confirm_action(&prompt, "recovery session delete")? {
-            return Err(miette!("recovery session delete aborted by user"));
+            return Err(CliExitError::cancelled("recovery session delete aborted by user").into());
         }
     }
 
@@ -1718,20 +1858,29 @@ async fn run_sessions_delete(
         })
         .ok_or_else(|| miette!("backend did not emit RecoverySessionDeleted event"))?;
 
+    if !payload.deleted {
+        if !json {
+            writeln!(out, "Recovery session '{}' not found.", payload.session_id)
+                .into_diagnostic()?;
+        }
+        return Err(CliExitError::not_found(
+            "session_not_found",
+            format!("recovery session '{}' was not found", payload.session_id),
+        )
+        .into());
+    }
+
     if json {
         return write_json(out, &payload);
     }
 
-    if payload.deleted {
-        writeln!(out, "Deleted recovery session '{}'.", payload.session_id).into_diagnostic()?;
-    } else {
-        writeln!(out, "Recovery session '{}' not found.", payload.session_id).into_diagnostic()?;
-    }
+    writeln!(out, "Deleted recovery session '{}'.", payload.session_id).into_diagnostic()?;
     Ok(())
 }
 
 async fn run_repair_mp4(
     args: RecoverRepairMp4Args,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
@@ -1748,7 +1897,7 @@ async fn run_repair_mp4(
             output_path.display()
         );
         if !confirm.confirm_action(&prompt, "MP4 repair")? {
-            return Err(miette!("MP4 repair aborted by user"));
+            return Err(CliExitError::cancelled("MP4 repair aborted by user").into());
         }
     }
 
@@ -1772,7 +1921,7 @@ async fn run_repair_mp4(
         })
         .ok_or_else(|| miette!("backend did not emit Mp4RepairCompleted event"))?;
 
-    if args.json {
+    if json {
         return write_json(out, &report);
     }
 
@@ -1781,45 +1930,110 @@ async fn run_repair_mp4(
 
 async fn run_macb(
     args: RecoverMacbArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
+    password: &PasswordPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    let treat_as_source = args.unlocked_session.is_some()
-        || args.source.starts_with("unlocked://")
-        || args.source.starts_with("raid://")
-        || std::fs::symlink_metadata(&args.source).is_ok();
+    let cluster_window_secs = args.cluster_window_secs;
+    let allow_failing_drive = args.allow_failing_drive;
 
-    let session_id = if treat_as_source {
-        let source_path = resolve_recovery_source_path(PathBuf::from(&args.source))?;
-        let scan_events = run_command(
+    let output = if args.unlock.is_requested() {
+        let (res, _) = with_optional_inline_unlock(
+            PathBuf::from(&args.source),
+            None,
+            &args.unlock,
             backend,
-            CoreCommand::StartRecoveryScan {
-                source_path,
-                mode: ScanMode::UnusedOnly,
-                categories: Vec::new(),
-                resume_session_id: None,
-                allow_failing_drive: args.allow_failing_drive,
-                unlocked_session_id: args.unlocked_session,
-                nsrl_skip_known_good: None,
+            password,
+            |source_path, unlocked_session_id, _info| {
+                let backend = Arc::clone(backend);
+                async move {
+                    let scan_sid = scan_for_macb_session(
+                        source_path,
+                        ScanMode::UnusedOnly,
+                        allow_failing_drive,
+                        unlocked_session_id,
+                        &backend,
+                    )
+                    .await?;
+                    build_macb_output(scan_sid, cluster_window_secs, &backend).await
+                }
             },
         )
         .await?;
-        scan_events
-            .into_iter()
-            .find_map(|ev| match ev {
-                CoreEvent::RecoveryScanCompleted { session_id, .. } => Some(session_id),
-                _ => None,
-            })
-            .ok_or_else(|| miette!("backend did not emit RecoveryScanCompleted event"))?
+        res
     } else {
-        args.source
+        let treat_as_source = args.unlocked_session.is_some()
+            || args.source.starts_with("unlocked://")
+            || args.source.starts_with("raid://")
+            || std::fs::symlink_metadata(&args.source).is_ok();
+
+        let session_id = if treat_as_source {
+            let source_path = resolve_recovery_source_path(PathBuf::from(&args.source))?;
+            scan_for_macb_session(
+                source_path,
+                ScanMode::UnusedOnly,
+                allow_failing_drive,
+                args.unlocked_session,
+                backend,
+            )
+            .await?
+        } else {
+            args.source
+        };
+
+        build_macb_output(session_id, cluster_window_secs, backend).await?
     };
 
+    if json {
+        return write_json(out, &output);
+    }
+    if args.csv {
+        write!(out, "{}", output.mactime_csv).into_diagnostic()?;
+        return Ok(());
+    }
+    write_macb_human(out, &output.report)
+}
+
+async fn scan_for_macb_session(
+    source_path: PathBuf,
+    mode: ScanMode,
+    allow_failing_drive: bool,
+    unlocked_session_id: Option<String>,
+    backend: &Arc<dyn CoreBackend>,
+) -> miette::Result<String> {
+    let scan_events = run_command(
+        backend,
+        CoreCommand::StartRecoveryScan {
+            source_path,
+            mode,
+            categories: Vec::new(),
+            resume_session_id: None,
+            allow_failing_drive,
+            unlocked_session_id,
+            nsrl_skip_known_good: None,
+        },
+    )
+    .await?;
+    scan_events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::RecoveryScanCompleted { session_id, .. } => Some(session_id),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit RecoveryScanCompleted event"))
+}
+
+async fn build_macb_output(
+    session_id: String,
+    cluster_window_secs: i64,
+    backend: &Arc<dyn CoreBackend>,
+) -> miette::Result<RecoverMacbOutput> {
     let events = run_command(
         backend,
         CoreCommand::BuildRecoveryMacbTimeline {
             session_id,
-            cluster_window_secs: args.cluster_window_secs,
+            cluster_window_secs,
         },
     )
     .await?;
@@ -1833,21 +2047,10 @@ async fn run_macb(
             _ => None,
         })
         .ok_or_else(|| miette!("backend did not emit RecoveryMacbTimelineReady event"))?;
-
-    if args.json {
-        return write_json(
-            out,
-            &RecoverMacbOutput {
-                report,
-                mactime_csv,
-            },
-        );
-    }
-    if args.csv {
-        write!(out, "{mactime_csv}").into_diagnostic()?;
-        return Ok(());
-    }
-    write_macb_human(out, &report)
+    Ok(RecoverMacbOutput {
+        report,
+        mactime_csv,
+    })
 }
 
 fn write_macb_human(out: &mut dyn Write, report: &MacbTimelineReport) -> miette::Result<()> {
@@ -1886,41 +2089,83 @@ fn write_macb_human(out: &mut dyn Write, report: &MacbTimelineReport) -> miette:
 
 async fn run_search(
     args: RecoverSearchArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
+    password: &PasswordPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     if args.patterns.is_empty() || args.patterns.iter().all(|p| p.is_empty()) {
-        return Err(miette!("at least one non-empty --pattern must be provided"));
+        return Err(CliExitError::usage(
+            "missing_search_pattern",
+            "at least one non-empty --pattern must be provided",
+        )
+        .into());
     }
-    let source_path = resolve_recovery_source_path(args.source)?;
+    let request = KeywordSearchRequest {
+        patterns: args.patterns,
+        is_regex: args.regex,
+        case_insensitive: args.ignore_case,
+        context_bytes: args.context_bytes,
+        max_hits: args.max_hits,
+    };
+    let use_free_map = !args.raw;
+
+    let (report, _) = with_optional_inline_unlock(
+        args.source,
+        args.unlocked_session,
+        &args.unlock,
+        backend,
+        password,
+        |source_path, unlocked_session_id, _info| {
+            let backend = Arc::clone(backend);
+            async move {
+                execute_keyword_search(
+                    source_path,
+                    request,
+                    use_free_map,
+                    unlocked_session_id,
+                    &backend,
+                )
+                .await
+            }
+        },
+    )
+    .await?;
+
+    if json {
+        return write_json(out, &report);
+    }
+
+    write_search_human(out, &report)
+}
+
+async fn execute_keyword_search(
+    source_path: PathBuf,
+    request: KeywordSearchRequest,
+    use_free_map: bool,
+    unlocked_session_id: Option<String>,
+    backend: &Arc<dyn CoreBackend>,
+) -> miette::Result<KeywordSearchReport> {
     let events = run_command(
         backend,
         CoreCommand::SearchUnallocatedKeywords {
             source_path,
-            request: KeywordSearchRequest {
-                patterns: args.patterns,
-                is_regex: args.regex,
-                case_insensitive: args.ignore_case,
-                context_bytes: args.context_bytes,
-                max_hits: args.max_hits,
-            },
-            use_free_map: !args.raw,
-            unlocked_session_id: args.unlocked_session,
+            request,
+            use_free_map,
+            unlocked_session_id,
         },
     )
     .await?;
-    let report = events
+    events
         .into_iter()
         .find_map(|ev| match ev {
             CoreEvent::UnallocatedKeywordSearchReady(r) => Some(*r),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit UnallocatedKeywordSearchReady event"))?;
+        .ok_or_else(|| miette!("backend did not emit UnallocatedKeywordSearchReady event"))
+}
 
-    if args.json {
-        return write_json(out, &report);
-    }
-
+fn write_search_human(out: &mut dyn Write, report: &KeywordSearchReport) -> miette::Result<()> {
     writeln!(
         out,
         "Keyword Search: scanned {} | hits: {} (truncated: {}, cancelled: {})",
@@ -1944,6 +2189,7 @@ async fn run_search(
 
 async fn run_snapper(
     cmd: RecoverSnapperSubcommand,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
@@ -1953,7 +2199,6 @@ async fn run_snapper(
             config,
             pre_id,
             post_id,
-            json,
         } => {
             let events = run_command(
                 backend,
@@ -2008,13 +2253,12 @@ async fn run_snapper(
             snapshot_id,
             dry_run,
             yes,
-            json,
         } => {
             if !dry_run && !yes {
                 let prompt =
                     format!("Roll back Snapper config `{config}` to snapshot #{snapshot_id}?");
                 if !confirm.confirm_action(&prompt, "snapper rollback")? {
-                    return Err(miette!("snapper rollback aborted by user"));
+                    return Err(CliExitError::cancelled("snapper rollback aborted by user").into());
                 }
             }
             let events = run_command(
@@ -2049,14 +2293,98 @@ async fn run_snapper(
     }
 }
 
-fn read_unlock_credential(
-    args: &RecoverUnlockArgs,
-    password: &PasswordPolicy,
-) -> miette::Result<UnlockCredential> {
-    if !args.passphrase_stdin && !args.recovery_key_stdin {
+fn read_unlock_secret_file(path: &Path) -> miette::Result<SecretRecoveryKey> {
+    const MAX_UNLOCK_KEY_FILE_BYTES: u64 = 4096;
+
+    let resolved = resolve_cwd_path(path.to_path_buf())?;
+    let meta = std::fs::symlink_metadata(&resolved).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            miette::Report::new(CliExitError::not_found(
+                "unlock_key_file_not_found",
+                format!("unlock key file `{}` does not exist", resolved.display()),
+            ))
+        } else {
+            miette!(
+                "failed to stat unlock key file `{}`: {err}",
+                resolved.display()
+            )
+        }
+    })?;
+
+    if meta.file_type().is_symlink() {
+        return Err(CliExitError::usage(
+            "unlock_key_file_symlink",
+            format!(
+                "refusing symbolic link unlock key file `{}`",
+                resolved.display()
+            ),
+        )
+        .into());
+    }
+    if !meta.is_file() {
+        return Err(CliExitError::usage(
+            "unlock_key_file_not_regular",
+            format!(
+                "unlock key file `{}` must be a regular file",
+                resolved.display()
+            ),
+        )
+        .into());
+    }
+    if meta.len() > MAX_UNLOCK_KEY_FILE_BYTES {
+        return Err(CliExitError::usage(
+            "unlock_key_file_too_large",
+            format!(
+                "unlock key file `{}` exceeds {} bytes",
+                resolved.display(),
+                MAX_UNLOCK_KEY_FILE_BYTES
+            ),
+        )
+        .into());
+    }
+
+    let bytes = Zeroizing::new(std::fs::read(&resolved).into_diagnostic()?);
+    let text = Zeroizing::new(String::from_utf8(bytes.to_vec()).map_err(|_| {
+        miette!(
+            "unlock key file `{}` is not valid UTF-8",
+            resolved.display()
+        )
+    })?);
+    drop(bytes);
+
+    let mut raw = text;
+    while raw.ends_with('\n') || raw.ends_with('\r') {
+        raw.pop();
+    }
+    if raw.is_empty() {
         return Err(miette!(
-            "unlock secrets are accepted via stdin only: pass --passphrase-stdin or --recovery-key-stdin"
+            "unlock secret read from `{}` must not be empty",
+            resolved.display()
         ));
+    }
+    Ok(SecretRecoveryKey::new(std::mem::take(&mut *raw)))
+}
+
+fn acquire_unlock_credential(
+    passphrase_stdin: bool,
+    recovery_key_stdin: bool,
+    key_file: Option<&Path>,
+    password: &PasswordPolicy,
+    hint_flag_names: &str,
+) -> miette::Result<UnlockCredential> {
+    if let Some(file_path) = key_file {
+        let key = read_unlock_secret_file(file_path)?;
+        return Ok(UnlockCredential::Passphrase(key));
+    }
+
+    if !passphrase_stdin && !recovery_key_stdin {
+        return Err(CliExitError::usage(
+            "missing_unlock_secret_source",
+            format!(
+                "unlock secrets are accepted via stdin or key file only: pass {hint_flag_names}"
+            ),
+        )
+        .into());
     }
 
     let elev_secret = password.read_stdin_password()?;
@@ -2069,28 +2397,41 @@ fn read_unlock_credential(
         return Err(miette!("unlock secret read from stdin must not be empty"));
     }
     let key = SecretRecoveryKey::new(std::mem::take(&mut *raw));
-    if args.recovery_key_stdin {
+    if recovery_key_stdin {
         Ok(UnlockCredential::RecoveryPassword(key))
     } else {
         Ok(UnlockCredential::Passphrase(key))
     }
 }
 
-async fn run_unlock(
-    args: RecoverUnlockArgs,
+async fn close_unlocked_volume_checked(
     backend: &Arc<dyn CoreBackend>,
-    password: &PasswordPolicy,
-    out: &mut dyn Write,
+    session_id: &str,
 ) -> miette::Result<()> {
-    let source_path = resolve_cwd_path(args.source.clone())?;
-    let credential = read_unlock_credential(&args, password)?;
+    run_command(
+        backend,
+        CoreCommand::CloseUnlockedVolume {
+            session_id: session_id.to_string(),
+        },
+    )
+    .await?;
+    Ok(())
+}
 
+async fn open_unlocked_volume(
+    backend: &Arc<dyn CoreBackend>,
+    source_path: PathBuf,
+    partition_offset: Option<u64>,
+    partition_length: Option<u64>,
+    expected_kind: Option<EncryptedContainerKindArg>,
+    credential: UnlockCredential,
+) -> miette::Result<(String, UnlockVolumeInfo)> {
     let unlock_events = run_command(
         backend,
         CoreCommand::UnlockEncryptedVolume {
             source_path,
-            partition_offset: args.offset,
-            partition_length: args.length,
+            partition_offset,
+            partition_length,
             credential,
         },
     )
@@ -2104,84 +2445,242 @@ async fn run_unlock(
         })
         .ok_or_else(|| miette!("backend did not emit EncryptedVolumeUnlocked event"))?;
 
-    if let Some(requested_kind) = args.kind {
+    if let Some(requested_kind) = expected_kind {
         let requested: EncryptedContainerKind = requested_kind.into();
         if info.container_kind != requested {
-            if let Err(close_err) = run_command(
-                backend,
-                CoreCommand::CloseUnlockedVolume {
-                    session_id: session_id.clone(),
-                },
-            )
-            .await
-            {
-                tracing::warn!(%close_err, "failed to close unlocked volume after container kind mismatch");
+            if let Err(close_err) = close_unlocked_volume_checked(backend, &session_id).await {
+                tracing::warn!(
+                    %close_err,
+                    "failed to close unlocked volume after container kind mismatch"
+                );
             }
             return Err(miette!(
-                "unlocked container kind mismatch: requested {requested:?} via --kind, but detected {:?}",
+                "unlocked container kind mismatch: requested {requested:?}, detected {:?}",
                 info.container_kind
             ));
         }
     }
 
-    let (scan_result, session_closed) = if args.scan {
-        let scan_res = run_command(
-            backend,
-            CoreCommand::StartRecoveryScan {
-                source_path: PathBuf::from(format!("unlocked://{session_id}")),
-                mode: args.mode.into(),
-                categories: Vec::new(),
-                resume_session_id: None,
-                allow_failing_drive: false,
-                unlocked_session_id: Some(session_id.clone()),
-                nsrl_skip_known_good: None,
-            },
-        )
-        .await;
-        let close_res = run_command(
-            backend,
-            CoreCommand::CloseUnlockedVolume {
-                session_id: session_id.clone(),
-            },
-        )
-        .await;
-        let scan_events = scan_res?;
-        close_res?;
-        let scan_out = scan_events
-            .into_iter()
-            .find_map(|ev| match ev {
-                CoreEvent::RecoveryScanCompleted {
-                    session_id,
-                    summary,
-                    virtual_tree,
-                } => Some(RecoverScanOutput {
-                    session_id,
-                    summary: *summary,
-                    virtual_tree,
-                }),
-                _ => None,
-            })
-            .ok_or_else(|| miette!("backend did not emit RecoveryScanCompleted event"))?;
-        (Some(scan_out), true)
-    } else {
-        run_command(
-            backend,
-            CoreCommand::CloseUnlockedVolume {
-                session_id: session_id.clone(),
-            },
-        )
-        .await?;
-        (None, true)
+    Ok((session_id, info))
+}
+
+async fn with_optional_inline_unlock<T, F, Fut>(
+    source: PathBuf,
+    explicit_unlocked_session: Option<String>,
+    inline: &RecoverInlineUnlockArgs,
+    backend: &Arc<dyn CoreBackend>,
+    password: &PasswordPolicy,
+    op: F,
+) -> miette::Result<(T, Option<UnlockVolumeInfo>)>
+where
+    F: FnOnce(PathBuf, Option<String>, Option<UnlockVolumeInfo>) -> Fut,
+    Fut: std::future::Future<Output = miette::Result<T>>,
+{
+    if !inline.is_requested() {
+        let source_path = resolve_recovery_source_path(source)?;
+        let out = op(source_path, explicit_unlocked_session, None).await?;
+        return Ok((out, None));
+    }
+
+    let physical_source = resolve_recovery_source_path(source)?;
+    let credential = acquire_unlock_credential(
+        inline.unlock_passphrase_stdin,
+        inline.unlock_recovery_key_stdin,
+        inline.unlock_key_file.as_deref(),
+        password,
+        "--unlock-passphrase-stdin, --unlock-recovery-key-stdin, or --unlock-key-file",
+    )?;
+    let (session_id, info) = open_unlocked_volume(
+        backend,
+        physical_source,
+        inline.unlock_offset,
+        inline.unlock_length,
+        inline.unlock_kind,
+        credential,
+    )
+    .await?;
+
+    let unlocked_uri = PathBuf::from(format!("unlocked://{session_id}"));
+    let op_res = op(unlocked_uri, Some(session_id.clone()), Some(info.clone())).await;
+    let close_res = close_unlocked_volume_checked(backend, &session_id).await;
+    match (op_res, close_res) {
+        (Ok(val), Ok(())) => Ok((val, Some(info))),
+        (Ok(_), Err(close_err)) => Err(close_err),
+        (Err(err), close_outcome) => {
+            if let Err(close_err) = close_outcome {
+                tracing::warn!(%close_err, session_id = %session_id, "failed to close unlocked volume during error cleanup");
+            }
+            Err(err)
+        }
+    }
+}
+
+async fn run_unlock(
+    args: RecoverUnlockArgs,
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    password: &PasswordPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let source_path = resolve_cwd_path(args.source.clone())?;
+    let credential = acquire_unlock_credential(
+        args.passphrase_stdin,
+        args.recovery_key_stdin,
+        args.key_file.as_deref(),
+        password,
+        "--passphrase-stdin, --recovery-key-stdin, or --key-file",
+    )?;
+
+    let (session_id, info) = open_unlocked_volume(
+        backend,
+        source_path,
+        args.offset,
+        args.length,
+        args.kind,
+        credential,
+    )
+    .await?;
+
+    let unlocked_uri = PathBuf::from(format!("unlocked://{session_id}"));
+    let scan_mode: ScanMode = args.mode.into();
+    let nsrl_skip = args.nsrl_bloom.then_some(true);
+
+    let exec_result: miette::Result<RecoverUnlockOutput> = async {
+        let scan_result = if args.scan {
+            let events = run_command(
+                backend,
+                CoreCommand::StartRecoveryScan {
+                    source_path: unlocked_uri.clone(),
+                    mode: scan_mode,
+                    categories: Vec::new(),
+                    resume_session_id: None,
+                    allow_failing_drive: false,
+                    unlocked_session_id: Some(session_id.clone()),
+                    nsrl_skip_known_good: nsrl_skip,
+                },
+            )
+            .await?;
+            let scan_out = events
+                .into_iter()
+                .find_map(|ev| match ev {
+                    CoreEvent::RecoveryScanCompleted {
+                        session_id,
+                        summary,
+                        virtual_tree,
+                    } => Some(RecoverScanOutput {
+                        session_id,
+                        summary: *summary,
+                        virtual_tree,
+                    }),
+                    _ => None,
+                })
+                .ok_or_else(|| miette!("backend did not emit RecoveryScanCompleted event"))?;
+            Some(scan_out)
+        } else {
+            None
+        };
+
+        let partitions_result = if args.exec_partitions {
+            Some(
+                execute_partitions_query(
+                    unlocked_uri.clone(),
+                    None,
+                    scan_mode,
+                    Some(session_id.clone()),
+                    backend,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
+        let search_result = if !args.exec_search.is_empty() {
+            if args.exec_search.iter().all(|p| p.is_empty()) {
+                return Err(CliExitError::usage(
+                    "missing_search_pattern",
+                    "--exec-search requires at least one non-empty pattern",
+                )
+                .into());
+            }
+            Some(
+                execute_keyword_search(
+                    unlocked_uri.clone(),
+                    KeywordSearchRequest {
+                        patterns: args.exec_search,
+                        is_regex: args.exec_regex,
+                        case_insensitive: args.exec_ignore_case,
+                        context_bytes: 32,
+                        max_hits: 200,
+                    },
+                    true,
+                    Some(session_id.clone()),
+                    backend,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
+        let macb_result = if args.exec_macb {
+            let target_scan_sid = if let Some(ref scan) = scan_result {
+                scan.session_id.clone()
+            } else {
+                scan_for_macb_session(
+                    unlocked_uri.clone(),
+                    scan_mode,
+                    false,
+                    Some(session_id.clone()),
+                    backend,
+                )
+                .await?
+            };
+            Some(build_macb_output(target_scan_sid, 300, backend).await?)
+        } else {
+            None
+        };
+
+        let hex_result = if args.exec_hex {
+            Some(
+                execute_hex_read(
+                    unlocked_uri.clone(),
+                    args.hex_offset,
+                    args.hex_length,
+                    backend,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
+        Ok(RecoverUnlockOutput {
+            session_id: session_id.clone(),
+            info,
+            scan_result,
+            partitions_result,
+            search_result,
+            macb_result,
+            hex_result,
+            session_closed: true,
+        })
+    }
+    .await;
+
+    let close_res = close_unlocked_volume_checked(backend, &session_id).await;
+    let payload = match (exec_result, close_res) {
+        (Ok(payload), Ok(())) => payload,
+        (Ok(_), Err(close_err)) => return Err(close_err),
+        (Err(err), close_outcome) => {
+            if let Err(close_err) = close_outcome {
+                tracing::warn!(%close_err, session_id = %session_id, "failed to close unlocked volume during unlock cleanup");
+            }
+            return Err(err);
+        }
     };
 
-    let payload = RecoverUnlockOutput {
-        session_id,
-        info,
-        scan_result,
-        session_closed,
-    };
-
-    if args.json {
+    if json {
         return write_json(out, &payload);
     }
 
@@ -2206,21 +2705,297 @@ async fn run_unlock(
     for w in &payload.info.warnings {
         writeln!(out, "  WARNING: {w}").into_diagnostic()?;
     }
+    let mut ran_inline_op = false;
     if let Some(ref scan) = payload.scan_result {
+        ran_inline_op = true;
         writeln!(out).into_diagnostic()?;
         write_scan_summary_human(out, scan)?;
-    } else {
+    }
+    if let Some(ref parts) = payload.partitions_result {
+        ran_inline_op = true;
+        writeln!(out).into_diagnostic()?;
+        write_partitions_human(out, parts)?;
+    }
+    if let Some(ref search) = payload.search_result {
+        ran_inline_op = true;
+        writeln!(out).into_diagnostic()?;
+        write_search_human(out, search)?;
+    }
+    if let Some(ref macb) = payload.macb_result {
+        ran_inline_op = true;
+        writeln!(out).into_diagnostic()?;
+        write_macb_human(out, &macb.report)?;
+    }
+    if let Some(ref hex) = payload.hex_result {
+        ran_inline_op = true;
+        writeln!(out).into_diagnostic()?;
+        write_hex_human(out, hex)?;
+    }
+    if !ran_inline_op {
         writeln!(
             out,
-            "  Note: In-RAM unlocked sessions exist only for the lifetime of this process and have now been closed. Pass `--scan` (or use the interactive TUI/GUI) to scan or export the unlocked volume without persisting keys."
+            "  Note: In-RAM unlocked sessions exist only for the lifetime of this process and have now been closed. Pass `--scan`, `--exec-partitions`, `--exec-search`, `--exec-macb`, or `--exec-hex` (or `--unlock-*` on `recover {{drives,scan,partitions,macb,search,hex,check-dest}}`) to operate inside the RAM session before closing."
         )
         .into_diagnostic()?;
     }
     Ok(())
 }
 
+async fn run_lock(
+    session_id: String,
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let events = run_command(backend, CoreCommand::CloseUnlockedVolume { session_id }).await?;
+    let closed_id = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::UnlockedVolumeClosed { session_id } => Some(session_id),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit UnlockedVolumeClosed event"))?;
+    let payload = RecoverLockOutput {
+        session_id: closed_id,
+        closed: true,
+    };
+    if json {
+        return write_json(out, &payload);
+    }
+    writeln!(
+        out,
+        "Closed unlocked recovery session '{}'.",
+        payload.session_id
+    )
+    .into_diagnostic()?;
+    Ok(())
+}
+
+async fn execute_hex_read(
+    source_path: PathBuf,
+    offset: u64,
+    length: usize,
+    backend: &Arc<dyn CoreBackend>,
+) -> miette::Result<RecoverHexOutput> {
+    let events = run_command(
+        backend,
+        CoreCommand::ReadRecoverySourceHex {
+            source_path,
+            offset,
+            length,
+        },
+    )
+    .await?;
+    let (source_path, offset, bytes) = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::RecoverySourceHexReady {
+                source_path,
+                offset,
+                bytes,
+            } => Some((source_path, offset, bytes)),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit RecoverySourceHexReady event"))?;
+    let hex = bytes
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok(RecoverHexOutput {
+        source_path,
+        offset,
+        length: bytes.len(),
+        hex,
+        bytes,
+    })
+}
+
+async fn run_hex(
+    args: RecoverHexArgs,
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    password: &PasswordPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let offset = args.offset;
+    let length = args.length;
+    let (payload, _) = with_optional_inline_unlock(
+        args.source,
+        args.unlocked_session,
+        &args.unlock,
+        backend,
+        password,
+        |source_path, _unlocked_session_id, _info| {
+            let backend = Arc::clone(backend);
+            async move { execute_hex_read(source_path, offset, length, &backend).await }
+        },
+    )
+    .await?;
+
+    if json {
+        return write_json(out, &payload);
+    }
+    write_hex_human(out, &payload)
+}
+
+fn write_hex_human(out: &mut dyn Write, payload: &RecoverHexOutput) -> miette::Result<()> {
+    writeln!(
+        out,
+        "Recovery Source Hex [READ-ONLY]: {} (offset: 0x{:x}, {} byte(s))",
+        payload.source_path.display(),
+        payload.offset,
+        payload.bytes.len()
+    )
+    .into_diagnostic()?;
+    for (row_idx, chunk) in payload.bytes.chunks(16).enumerate() {
+        let row_addr = payload.offset.saturating_add((row_idx * 16) as u64);
+        let mut hex_col = String::with_capacity(48);
+        let mut ascii_col = String::with_capacity(16);
+        for (i, b) in chunk.iter().enumerate() {
+            use std::fmt::Write as _;
+            write!(hex_col, "{b:02x} ").into_diagnostic()?;
+            if i == 7 {
+                hex_col.push(' ');
+            }
+            if b.is_ascii_graphic() || *b == b' ' {
+                ascii_col.push(*b as char);
+            } else {
+                ascii_col.push('.');
+            }
+        }
+        writeln!(out, "0x{row_addr:08x}:  {hex_col:<49} |{ascii_col}|").into_diagnostic()?;
+    }
+    Ok(())
+}
+
+async fn run_check_dest(
+    args: RecoverCheckDestArgs,
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    password: &PasswordPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let dest_dir = resolve_cwd_path(args.dest_dir)?;
+    let (payload, _) = with_optional_inline_unlock(
+        args.source,
+        args.unlocked_session,
+        &args.unlock,
+        backend,
+        password,
+        |source_path, _unlocked_session_id, _info| {
+            let backend = Arc::clone(backend);
+            let dest_dir = dest_dir.clone();
+            async move {
+                let events = run_command(
+                    &backend,
+                    CoreCommand::CheckRecoveryDestination {
+                        source_path,
+                        dest_dir,
+                    },
+                )
+                .await?;
+                let (source_path, dest_dir, check) = events
+                    .into_iter()
+                    .find_map(|ev| match ev {
+                        CoreEvent::RecoveryDestinationChecked {
+                            source_path,
+                            dest_dir,
+                            check,
+                        } => Some((source_path, dest_dir, check)),
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        miette!("backend did not emit RecoveryDestinationChecked event")
+                    })?;
+                Ok(RecoverCheckDestOutput {
+                    source_path,
+                    dest_dir,
+                    check,
+                })
+            }
+        },
+    )
+    .await?;
+
+    if json {
+        return write_json(out, &payload);
+    }
+
+    writeln!(
+        out,
+        "Destination Isolation Check: {} -> {}",
+        payload.source_path.display(),
+        payload.dest_dir.display()
+    )
+    .into_diagnostic()?;
+    match &payload.check {
+        DestinationCheck::Separate => {
+            writeln!(out, "  Status: SEPARATE (safe target volume)").into_diagnostic()?;
+        }
+        DestinationCheck::SameDrive { reason } => {
+            writeln!(out, "  Status: SAME_DRIVE (blocked: {reason})").into_diagnostic()?;
+        }
+        DestinationCheck::Unknown { reason } => {
+            writeln!(
+                out,
+                "  Status: UNKNOWN ({reason}; pass --allow-unknown-dest if intentional)"
+            )
+            .into_diagnostic()?;
+        }
+    }
+    Ok(())
+}
+
+async fn run_reload_rules(
+    path: Option<PathBuf>,
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let user_path = path.map(resolve_cwd_path).transpose()?;
+    let events = run_command(
+        backend,
+        CoreCommand::ReloadExternalCarvingRules {
+            user_path: user_path.clone(),
+        },
+    )
+    .await?;
+    let loaded_count = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::ExternalCarvingRulesReloaded { count } => Some(count),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit ExternalCarvingRulesReloaded event"))?;
+    let payload = RecoverReloadRulesOutput {
+        user_path,
+        loaded_count,
+    };
+    if json {
+        return write_json(out, &payload);
+    }
+    match &payload.user_path {
+        Some(p) => writeln!(
+            out,
+            "Reloaded {} external carving rule(s) (with `{}`).",
+            payload.loaded_count,
+            p.display()
+        )
+        .into_diagnostic()?,
+        None => writeln!(
+            out,
+            "Reloaded {} external carving rule(s).",
+            payload.loaded_count
+        )
+        .into_diagnostic()?,
+    }
+    Ok(())
+}
+
 async fn run_acr_stitch(
     args: RecoverAcrStitchArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
@@ -2235,7 +3010,7 @@ async fn run_acr_stitch(
             output_dir.display()
         );
         if !confirm.confirm_action(&prompt, "ACR camera video stitch")? {
-            return Err(miette!("ACR camera video stitch aborted by user"));
+            return Err(CliExitError::cancelled("ACR camera video stitch aborted by user").into());
         }
     }
 
@@ -2265,7 +3040,7 @@ async fn run_acr_stitch(
         })
         .ok_or_else(|| miette!("backend did not emit AcrVideoStitchCompleted event"))?;
 
-    if args.json {
+    if json {
         return write_json(out, &report);
     }
 
@@ -2299,6 +3074,7 @@ async fn run_acr_stitch(
 
 async fn run_raid_scan(
     args: RecoverRaidScanArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
@@ -2377,7 +3153,7 @@ async fn run_raid_scan(
         scan_result,
     };
 
-    if args.json {
+    if json {
         return write_json(out, &payload);
     }
 
@@ -2770,8 +3546,8 @@ mod tests {
                 unlocked_session: None,
                 dry_run: false,
                 yes: true,
-                json: true,
             },
+            true,
             &backend,
             &ConfirmPolicy::RefuseNonInteractive,
             &mut out,
@@ -2811,8 +3587,8 @@ mod tests {
                 unlocked_session: None,
                 dry_run: true,
                 yes: false,
-                json: true,
             },
+            true,
             &backend,
             &ConfirmPolicy::AlwaysYes,
             &mut out,
@@ -2857,8 +3633,8 @@ mod tests {
                 dry_run: false,
                 yes: true,
                 detach: false,
-                json: false,
             },
+            false,
             &backend,
             &ConfirmPolicy::AlwaysYes,
             &mut out,
@@ -2888,8 +3664,8 @@ mod tests {
                 dry_run: false,
                 yes: false,
                 detach: false,
-                json: false,
             },
+            false,
             &backend,
             &ConfirmPolicy::RefuseNonInteractive,
             &mut out,
@@ -2919,8 +3695,8 @@ mod tests {
                 dry_run: true,
                 yes: false,
                 detach: false,
-                json: true,
             },
+            true,
             &backend,
             &ConfirmPolicy::RefuseNonInteractive,
             &mut dry_out,
@@ -2952,8 +3728,8 @@ mod tests {
                 dry_run: false,
                 yes: true,
                 detach: false,
-                json: true,
             },
+            true,
             &backend,
             &ConfirmPolicy::RefuseNonInteractive,
             &mut resume_out,
@@ -2992,7 +3768,6 @@ mod tests {
             dry_run: false,
             yes: true,
             detach: true,
-            json: true,
         };
         let (req, cmd_opt) =
             build_detached_image_command(&args, true).expect("build detached ddrescue cmd");

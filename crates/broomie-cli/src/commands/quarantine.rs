@@ -5,13 +5,13 @@ use std::sync::Arc;
 use broomie_core::analyzer::{PupScanReport, PupSeverity};
 use broomie_core::recovery::{ConflictPolicy, QuarantineRestoreOutcome};
 use broomie_core::storage::QuarantineEntryRecord;
-use broomie_core::{CoreBackend, CoreCommand, CoreEvent};
+use broomie_core::{CoreBackend, CoreCommand, CoreEvent, DeletionMode, SafetyGuard};
 use miette::{IntoDiagnostic, miette};
 use serde::Serialize;
 
 use crate::cli::{QuarantineArgs, QuarantineSubcommand};
 use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
-use crate::output::{format_bytes, pad_display, write_json};
+use crate::output::{CliExitError, format_bytes, pad_display, write_json};
 
 #[derive(Debug, Clone, Serialize)]
 struct QuarantinePurgedOutput {
@@ -19,20 +19,43 @@ struct QuarantinePurgedOutput {
     purged: bool,
 }
 
-/// Dispatches `broomie quarantine <list|scan|restore|purge>`.
+#[derive(Debug, Clone, Serialize)]
+struct QuarantineAddPreviewOutput {
+    dry_run: bool,
+    path: PathBuf,
+    reason: String,
+    rule_id: String,
+    severity: String,
+    size_bytes: u64,
+}
+
+/// Dispatches `broomie quarantine <list|scan|add|restore|purge>`.
 pub async fn run_quarantine(
     args: QuarantineArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    let json = args.json;
     match args.command {
         QuarantineSubcommand::List { status, limit } => {
             run_quarantine_list(status, limit, json, backend, out).await
         }
         QuarantineSubcommand::Scan { paths } => {
             run_quarantine_scan(paths, json, backend, out).await
+        }
+        QuarantineSubcommand::Add {
+            path,
+            reason,
+            rule,
+            severity,
+            dry_run,
+            yes,
+        } => {
+            run_quarantine_add(
+                path, reason, rule, severity, dry_run, yes, json, backend, confirm, out,
+            )
+            .await
         }
         QuarantineSubcommand::Restore {
             id,
@@ -58,6 +81,105 @@ pub async fn run_quarantine(
             run_quarantine_purge(id, yes, json, backend, confirm, out).await
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_quarantine_add(
+    path: PathBuf,
+    reason: String,
+    rule_id: String,
+    severity: String,
+    dry_run: bool,
+    yes: bool,
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let resolved = resolve_cwd_path(path)?;
+    let meta = std::fs::symlink_metadata(&resolved).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            miette::Report::new(CliExitError::not_found(
+                "quarantine_source_not_found",
+                format!("quarantine target `{}` does not exist", resolved.display()),
+            ))
+        } else {
+            miette!("failed to stat `{}`: {err}", resolved.display())
+        }
+    })?;
+    let size_bytes = if meta.is_file() { meta.len() } else { 0 };
+
+    if dry_run {
+        let paths = backend.paths();
+        let profile = backend.profile();
+        SafetyGuard::new(&paths, profile.privilege)
+            .validate_path(&resolved, None)
+            .map_err(miette::Report::new)?;
+        let preview = QuarantineAddPreviewOutput {
+            dry_run: true,
+            path: resolved,
+            reason,
+            rule_id,
+            severity,
+            size_bytes,
+        };
+        if json {
+            return write_json(out, &preview);
+        }
+        writeln!(
+            out,
+            "Quarantine Add [DRY-RUN]: `{}` ({}, rule: {}, severity: {}, reason: {})",
+            preview.path.display(),
+            format_bytes(preview.size_bytes),
+            preview.rule_id,
+            preview.severity,
+            preview.reason
+        )
+        .into_diagnostic()?;
+        return Ok(());
+    }
+
+    if !yes {
+        let prompt = format!(
+            "Encrypt and quarantine `{}` ({}, severity: {}) into vault?",
+            resolved.display(),
+            format_bytes(size_bytes),
+            severity
+        );
+        if !confirm.confirm_destructive(&prompt, DeletionMode::Trash)? {
+            return Err(CliExitError::cancelled("quarantine add aborted by user").into());
+        }
+    }
+
+    let events = run_command(
+        backend,
+        CoreCommand::QuarantineFile {
+            path: resolved,
+            reason,
+            rule_id,
+            severity,
+        },
+    )
+    .await?;
+    let record = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::QuarantineUpdated(rec) => Some(*rec),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit QuarantineUpdated event"))?;
+
+    if json {
+        return write_json(out, &record);
+    }
+
+    writeln!(
+        out,
+        "Quarantined `{}` -> entry '{}' (vault: {}, sha/blake3: {})",
+        record.original_path, record.id, record.quarantine_path, record.blake3_hex
+    )
+    .into_diagnostic()?;
+    Ok(())
 }
 
 async fn run_quarantine_list(
@@ -170,7 +292,7 @@ async fn run_quarantine_restore(
         let prompt =
             format!("Decrypt and restore quarantined entry `{entry_id}` to `{dest_label}`?");
         if !confirm.confirm_action(&prompt, "quarantine restore")? {
-            return Err(miette!("quarantine restore aborted by user"));
+            return Err(CliExitError::cancelled("quarantine restore aborted by user").into());
         }
     }
 
@@ -231,7 +353,7 @@ async fn run_quarantine_purge(
             "Permanently purge encrypted quarantine entry `{entry_id}`? This cannot be undone."
         );
         if !confirm.confirm_action(&prompt, "quarantine purge")? {
-            return Err(miette!("quarantine purge aborted by user"));
+            return Err(CliExitError::cancelled("quarantine purge aborted by user").into());
         }
     }
 

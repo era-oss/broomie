@@ -11,8 +11,8 @@ use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{PermissionsArgs, PermissionsSubcommand};
-use crate::commands::ConfirmPolicy;
-use crate::output::write_json;
+use crate::commands::{ConfirmPolicy, resolve_cwd_path};
+use crate::output::{CliExitError, write_json};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PermissionsSigningStatusOutput {
@@ -98,6 +98,7 @@ fn resolve_default_macos_signing_target() -> Option<PathBuf> {
 
 pub async fn run_permissions(
     args: PermissionsArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
@@ -106,11 +107,12 @@ pub async fn run_permissions(
     let is_macos = matches!(profile.os, OsKind::MacOs { .. });
 
     match args.command {
-        PermissionsSubcommand::Status { path, json } => {
+        PermissionsSubcommand::Status { path } => {
+            let resolved_arg = path.map(resolve_cwd_path).transpose()?;
             if !is_macos {
                 let output = signing_output_from_info(
                     false,
-                    path,
+                    resolved_arg,
                     None,
                     Some("macOS code-signing status is only applicable on macOS.".to_string()),
                 );
@@ -126,7 +128,7 @@ pub async fn run_permissions(
                 return Ok(());
             }
 
-            let resolved_target = path.or_else(resolve_default_macos_signing_target);
+            let resolved_target = resolved_arg.or_else(resolve_default_macos_signing_target);
             let info = match resolved_target.as_deref() {
                 Some(p) => inspect_bundle_signature(p).ok(),
                 None => inspect_current_app_signature(),
@@ -151,7 +153,6 @@ pub async fn run_permissions(
             trust_codesign,
             reset_tcc,
             yes,
-            json,
         } => {
             if !is_macos {
                 return Err(miette!(
@@ -159,6 +160,8 @@ pub async fn run_permissions(
                 ));
             }
             let target = path
+                .map(resolve_cwd_path)
+                .transpose()?
                 .or_else(resolve_default_macos_signing_target)
                 .ok_or_else(|| {
                     miette!("could not determine target .app bundle or binary; pass --path")
@@ -175,7 +178,9 @@ pub async fn run_permissions(
                     }
                 );
                 if !confirm.confirm_action(&prompt, "permissions stabilize-signing")? {
-                    return Err(miette!("signing stabilization aborted by user"));
+                    return Err(
+                        CliExitError::cancelled("signing stabilization aborted by user").into(),
+                    );
                 }
             }
 

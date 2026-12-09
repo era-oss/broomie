@@ -18,7 +18,7 @@ use crate::commands::scan_clean::{
     write_clean_human,
 };
 use crate::commands::{ConfirmPolicy, CtrlCGuard, run_command};
-use crate::output::{format_bytes, pad_display, write_json, write_json_line};
+use crate::output::{CliExitError, format_bytes, pad_display, write_json, write_json_line};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SentinelCleanOutput {
@@ -28,21 +28,29 @@ pub struct SentinelCleanOutput {
     pub summary: CleanSummary,
 }
 
-/// Dispatches `broomie sentinel <run|status|events|install|uninstall|clean>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SentinelAckOutput {
+    pub id: i64,
+    pub acknowledged: bool,
+}
+
+/// Dispatches `broomie sentinel <run|status|events|ack|install|uninstall|clean>`.
 pub async fn run_sentinel(
     args: SentinelArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     let cancel = CancellationToken::new();
-    run_sentinel_with_cancel_and_confirm(args, backend, cancel, true, confirm, out).await
+    run_sentinel_with_cancel_and_confirm(args, json, backend, cancel, true, confirm, out).await
 }
 
 /// Dispatches `broomie sentinel` using an explicit [`CancellationToken`] for deterministic tests.
 #[cfg(test)]
 pub(crate) async fn run_sentinel_with_cancel(
     args: SentinelArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
     listen_ctrl_c: bool,
@@ -50,6 +58,7 @@ pub(crate) async fn run_sentinel_with_cancel(
 ) -> miette::Result<()> {
     run_sentinel_with_cancel_and_confirm(
         args,
+        json,
         backend,
         cancel,
         listen_ctrl_c,
@@ -61,6 +70,7 @@ pub(crate) async fn run_sentinel_with_cancel(
 
 async fn run_sentinel_with_cancel_and_confirm(
     args: SentinelArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
     listen_ctrl_c: bool,
@@ -68,15 +78,15 @@ async fn run_sentinel_with_cancel_and_confirm(
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     match args.command {
-        SentinelSubcommand::Run { no_notify, json } => {
+        SentinelSubcommand::Run { no_notify } => {
             run_sentinel_daemon(backend, cancel, listen_ctrl_c, no_notify, json, out).await
         }
-        SentinelSubcommand::Status { json } => {
+        SentinelSubcommand::Status => {
             let events = run_command(backend, CoreCommand::SentinelStatus).await?;
             let status = extract_sentinel_status(events)?;
             write_sentinel_status(out, &status, json)
         }
-        SentinelSubcommand::Events { limit, json } => {
+        SentinelSubcommand::Events { limit } => {
             let events = run_command(backend, CoreCommand::ListSentinelEvents { limit }).await?;
             let records = events
                 .into_iter()
@@ -91,12 +101,67 @@ async fn run_sentinel_with_cancel_and_confirm(
             }
             write_sentinel_events_human(out, &records, limit)
         }
-        SentinelSubcommand::Install { json } => {
+        SentinelSubcommand::Ack { id } => {
+            let events = run_command(backend, CoreCommand::AcknowledgeSentinelEvent { id }).await?;
+            let ack_id = events
+                .into_iter()
+                .find_map(|ev| match ev {
+                    CoreEvent::SentinelEventAcknowledged { id } => Some(id),
+                    _ => None,
+                })
+                .ok_or_else(|| miette!("backend did not emit SentinelEventAcknowledged event"))?;
+            let payload = SentinelAckOutput {
+                id: ack_id,
+                acknowledged: true,
+            };
+            if json {
+                return write_json(out, &payload);
+            }
+            writeln!(out, "Acknowledged Sentinel event #{}.", payload.id).into_diagnostic()?;
+            Ok(())
+        }
+        SentinelSubcommand::Install { dry_run, yes } => {
+            if dry_run {
+                let events = run_command(backend, CoreCommand::SentinelStatus).await?;
+                let mut status = extract_sentinel_status(events)?;
+                status.service_installed = true;
+                status.detail = format!(
+                    "Dry-run preview: would install Sentinel background service — {}",
+                    status.detail
+                );
+                return write_sentinel_status(out, &status, json);
+            }
+            if !yes
+                && !confirm.confirm_optional_non_tty(
+                    "Install and enable the opt-in Sentinel background service?",
+                    "sentinel install",
+                )?
+            {
+                return Err(CliExitError::cancelled("sentinel install aborted by user").into());
+            }
             let events = run_command(backend, CoreCommand::InstallSentinelService).await?;
             let status = extract_sentinel_status(events)?;
             write_sentinel_status(out, &status, json)
         }
-        SentinelSubcommand::Uninstall { json } => {
+        SentinelSubcommand::Uninstall { dry_run, yes } => {
+            if dry_run {
+                let events = run_command(backend, CoreCommand::SentinelStatus).await?;
+                let mut status = extract_sentinel_status(events)?;
+                status.service_installed = false;
+                status.detail = format!(
+                    "Dry-run preview: would uninstall Sentinel background service — {}",
+                    status.detail
+                );
+                return write_sentinel_status(out, &status, json);
+            }
+            if !yes
+                && !confirm.confirm_optional_non_tty(
+                    "Disable and remove the Sentinel background service?",
+                    "sentinel uninstall",
+                )?
+            {
+                return Err(CliExitError::cancelled("sentinel uninstall aborted by user").into());
+            }
             let events = run_command(backend, CoreCommand::UninstallSentinelService).await?;
             let status = extract_sentinel_status(events)?;
             write_sentinel_status(out, &status, json)
@@ -105,7 +170,6 @@ async fn run_sentinel_with_cancel_and_confirm(
             event_id,
             dry_run,
             yes,
-            json,
         } => run_sentinel_clean(event_id, dry_run, yes, json, backend, confirm, out).await,
     }
 }
@@ -142,7 +206,7 @@ async fn run_sentinel_clean(
             format_bytes(total_bytes)
         );
         if !confirm.confirm_destructive(&prompt, DeletionMode::Trash)? {
-            return Err(miette!("sentinel clean aborted by user"));
+            return Err(CliExitError::cancelled("sentinel clean aborted by user").into());
         }
     }
 
@@ -241,7 +305,7 @@ pub(crate) async fn run_sentinel_daemon_with_paths(
     if json {
         let mut err = std::io::stderr();
         if let Err(banner_err) = write_sentinel_banner(&mut err, &watch_paths, no_notify) {
-            eprintln!("sentinel warning: failed to write startup banner: {banner_err}");
+            tracing::warn!(error = %banner_err, "failed to write sentinel startup banner");
         }
     } else {
         write_sentinel_banner(out, &watch_paths, no_notify)?;
@@ -268,7 +332,7 @@ pub(crate) async fn run_sentinel_daemon_with_paths(
         match item {
             Ok(record) => write_sentinel_live_event(out, &record, json)?,
             Err(err_msg) => {
-                eprintln!("sentinel warning: failed to handle candidate: {err_msg}");
+                tracing::warn!(error = %err_msg, "failed to handle sentinel candidate");
             }
         }
     }

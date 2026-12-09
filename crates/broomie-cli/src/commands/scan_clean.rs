@@ -9,8 +9,7 @@ use broomie_core::cleaners::{
     scan_external_volume,
 };
 use broomie_core::platform::{
-    ElevationCredential, ElevationPassword, PlatformProfile, PrivilegeLevel, SysProcessBackend,
-    is_cloud_placeholder,
+    PlatformProfile, PrivilegeLevel, SysProcessBackend, is_cloud_placeholder,
 };
 use broomie_core::{
     BroomieError, CleanItemOutcome, CleanSummary, CleanupPlan, CoreBackend, CoreCommand, CoreEvent,
@@ -24,11 +23,11 @@ use tokio_util::sync::CancellationToken;
 use crate::cli::{CleanArgs, DevArgs, InstallersArgs, PlanArgs, ScanArgs};
 use crate::commands::daemon::submit_detached_job;
 use crate::commands::{
-    ConfirmPolicy, CtrlCGuard, PasswordPolicy, resolve_cwd_path, run_command, run_command_core,
+    ConfirmPolicy, CtrlCGuard, ElevationAttempt, ElevationRetryConfig, ElevationRetryOutcome,
+    PasswordPolicy, execute_with_elevation_retries, load_paths_from_source, resolve_cwd_path,
+    run_command, run_command_core,
 };
-use crate::output::{format_bytes, pad_display, truncate, write_json};
-
-const MAX_AUTH_ATTEMPTS: usize = 3;
+use crate::output::{CliExitError, format_bytes, pad_display, truncate, write_json};
 
 fn categories_for_profile(profile: ScanProfile) -> Option<Vec<CleanerCategory>> {
     match profile {
@@ -49,6 +48,7 @@ fn categories_for_profile(profile: ScanProfile) -> Option<Vec<CleanerCategory>> 
 
 pub async fn run_scan_detached(
     args: ScanArgs,
+    json: bool,
     standalone: bool,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
@@ -61,17 +61,18 @@ pub async fn run_scan_detached(
         sweep_days: None,
     };
     let label = format!("scan ({profile:?})");
-    submit_detached_job(standalone, label, cmd, args.json, out).await
+    submit_detached_job(standalone, label, cmd, json, out).await
 }
 
 pub async fn run_scan(
     args: ScanArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     standalone: bool,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     if args.detach {
-        return run_scan_detached(args, standalone, out).await;
+        return run_scan_detached(args, json, standalone, out).await;
     }
 
     let profile: ScanProfile = args.profile.into();
@@ -85,7 +86,7 @@ pub async fn run_scan(
     let events = run_command(backend, cmd).await?;
 
     let summary = extract_scan_summary(events)?;
-    if args.json {
+    if json {
         return write_json(out, &summary);
     }
 
@@ -94,6 +95,7 @@ pub async fn run_scan(
 
 pub async fn run_plan(
     args: PlanArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
@@ -128,7 +130,7 @@ pub async fn run_plan(
         None
     };
 
-    if args.json {
+    if json {
         return write_json(out, &plan);
     }
 
@@ -264,6 +266,7 @@ fn write_plan_human(
 
 pub async fn run_clean(
     args: CleanArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     password_policy: &PasswordPolicy,
@@ -278,6 +281,25 @@ pub async fn run_clean(
     } else {
         DeletionMode::Trash
     };
+
+    if args.paths_from.is_some() && (args.apply_plan.is_some() || args.external.is_some()) {
+        return Err(CliExitError::usage(
+            "conflicting_flags",
+            "--paths-from cannot be combined with --apply-plan or --external",
+        )
+        .into());
+    }
+
+    if matches!(args.paths_from.as_deref(), Some(p) if p == Path::new("-"))
+        && args.password_stdin
+        && mode != DeletionMode::DryRun
+    {
+        return Err(CliExitError::usage(
+            "conflicting_stdin",
+            "--paths-from - and --password-stdin cannot both consume stdin",
+        )
+        .into());
+    }
 
     if args.apply_plan.is_none() && args.password_stdin && !args.yes && mode != DeletionMode::DryRun
     {
@@ -298,8 +320,60 @@ pub async fn run_clean(
         ));
     }
 
+    let report_file = args.report_file.clone().map(resolve_cwd_path).transpose()?;
+
     let has_only = !only_ids.is_empty();
-    let mut selected_items: Vec<CleanItem> = if let Some(ref raw_plan_path) = args.apply_plan {
+    let mut selected_items: Vec<CleanItem> = if let Some(ref paths_source) = args.paths_from {
+        let raw_paths = load_paths_from_source(paths_source, args.null_delimited)?;
+        let mut seen = HashSet::new();
+        let mut items = Vec::with_capacity(raw_paths.len());
+        for raw_path in raw_paths {
+            let resolved = resolve_cwd_path(raw_path)?;
+            if !seen.insert(resolved.clone()) {
+                continue;
+            }
+            let meta = std::fs::symlink_metadata(&resolved);
+            let is_broken_symlink = meta
+                .as_ref()
+                .map(|m| m.file_type().is_symlink() && !resolved.exists())
+                .unwrap_or(false);
+            let size_bytes = meta
+                .as_ref()
+                .map(|m| if m.is_file() { m.len() } else { 0 })
+                .unwrap_or(0);
+            let item = CleanItem {
+                id: format!("paths_from:{}", resolved.display()),
+                cleaner_id: "cli.paths_from".to_string(),
+                label: format!("Explicit path: {}", resolved.display()),
+                allowed_root: if is_broken_symlink {
+                    None
+                } else {
+                    resolved.parent().map(Path::to_path_buf)
+                },
+                path: resolved,
+                size_bytes,
+                file_count: 1,
+                category: CleanerCategory::Disk,
+                risk: RiskLevel::Moderate,
+                method: CleanMethod::FileDelete,
+                selected_by_default: true,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
+                notes: Some("Provided via --paths-from".to_string()),
+            };
+            if !has_only
+                || only_ids
+                    .iter()
+                    .any(|id| id == &item.cleaner_id || id == &item.id)
+            {
+                items.push(item);
+            }
+        }
+        items
+    } else if let Some(ref raw_plan_path) = args.apply_plan {
         let plan_path = resolve_cwd_path(raw_plan_path.clone())?;
         let raw_bytes = std::fs::read(&plan_path).into_diagnostic()?;
         let plan: CleanupPlan = serde_json::from_slice(&raw_bytes).into_diagnostic()?;
@@ -325,7 +399,7 @@ pub async fn run_clean(
                 .collect()
         }
     } else if let Some(ref ext_root) = args.external {
-        let root_owned = ext_root.clone();
+        let root_owned = resolve_cwd_path(ext_root.clone())?;
         let cancel = CancellationToken::new();
         let _ctrl_c = CtrlCGuard::spawn(&cancel);
         let cancel_bg = cancel.clone();
@@ -420,7 +494,7 @@ pub async fn run_clean(
         ));
     }
 
-    let items_for_report = args.report_file.as_ref().map(|_| selected_items.clone());
+    let items_for_report = report_file.as_ref().map(|_| selected_items.clone());
 
     let wants_elevation = args.elevate || args.password_stdin || has_only;
     let allow_elevated_dry_run = wants_elevation;
@@ -446,13 +520,13 @@ pub async fn run_clean(
         write_file_atomic(&script_path, script_text.as_bytes())?;
 
         let clean_summary = eval.summary;
-        if let Some(ref report_path) = args.report_file {
+        if let Some(ref report_path) = report_file {
             let items_snapshot = items_for_report.as_deref().unwrap_or(&[]);
             write_clean_report_ledger(report_path, &clean_summary, items_snapshot)
                 .map_err(miette::Report::new)?;
         }
 
-        if args.json {
+        if json {
             return write_json(
                 out,
                 &CleanEmitScriptOutput {
@@ -502,7 +576,7 @@ pub async fn run_clean(
             elev_note
         );
         if !confirm.confirm_destructive(&prompt, mode)? {
-            return Err(miette!("clean aborted by user"));
+            return Err(CliExitError::cancelled("clean aborted by user").into());
         }
     }
 
@@ -540,13 +614,13 @@ pub async fn run_clean(
         .await?;
         extract_clean_summary(clean_events)?
     };
-    if let Some(ref report_path) = args.report_file {
+    if let Some(ref report_path) = report_file {
         let items_snapshot = items_for_report.as_deref().unwrap_or(&[]);
         write_clean_report_ledger(report_path, &clean_summary, items_snapshot)
             .map_err(miette::Report::new)?;
     }
 
-    if args.json {
+    if json {
         write_json(out, &clean_summary)?;
     } else {
         write_clean_human(out, &clean_summary)?;
@@ -567,134 +641,65 @@ async fn execute_elevated_clean(
     allow_permanent_for_elevated: bool,
     profile: &PlatformProfile,
 ) -> miette::Result<Vec<CoreEvent>> {
-    if !profile.supports_password_elevation() {
-        let mut err = std::io::stderr();
-        if writeln!(
-            err,
-            "Requesting administrator privileges via system prompt for {elevated_count} elevated item(s)..."
-        )
-        .is_err()
-        {
-            // Non-fatal stderr notice failure; proceed with native elevation prompt.
-        }
-        return run_command(
-            backend,
-            CoreCommand::CleanItemsElevated {
-                items: selected_items,
-                mode,
-                allow_active: false,
-                credential: ElevationCredential::NativePrompt,
-                allow_permanent_for_elevated,
-            },
-        )
-        .await;
-    }
-
-    if password_stdin_flag {
-        let stdin_policy = match password_policy {
-            PasswordPolicy::Interactive => PasswordPolicy::Stdin,
-            other => other.clone(),
-        };
-        let pwd = stdin_policy.read_stdin_password()?;
-        return run_command_core(
-            backend,
-            CoreCommand::CleanItemsElevated {
-                items: selected_items,
-                mode,
-                allow_active: false,
-                credential: ElevationCredential::Password(pwd),
-                allow_permanent_for_elevated,
-            },
-        )
-        .await
-        .map_err(miette::Report::new);
-    }
-
-    if backend.has_passwordless_elevation() {
-        match run_command_core(
-            backend,
-            CoreCommand::CleanItemsElevated {
-                items: selected_items.clone(),
-                mode,
-                allow_active: false,
-                credential: ElevationCredential::Password(ElevationPassword::new(String::new())),
-                allow_permanent_for_elevated,
-            },
-        )
-        .await
-        {
-            Ok(events) => return Ok(events),
-            Err(BroomieError::ElevationAuthFailed(_)) => {
-                // Cached/passwordless sudo unavailable or expired; fall through to interactive prompt.
+    let native_notice = format!(
+        "Requesting administrator privileges via system prompt for {elevated_count} elevated item(s)..."
+    );
+    let interactive_prompt =
+        format!("[sudo] Admin password for cleaning {elevated_count} elevated item(s): ");
+    let outcome = execute_with_elevation_retries(
+        ElevationRetryConfig {
+            profile,
+            password_policy,
+            password_stdin: password_stdin_flag,
+            passwordless_available: backend.has_passwordless_elevation(),
+            native_notice: Some(&native_notice),
+            interactive_prompt: &interactive_prompt,
+        },
+        |credential| {
+            let backend = Arc::clone(backend);
+            let items = selected_items.clone();
+            async move {
+                let res = run_command_core(
+                    &backend,
+                    CoreCommand::CleanItemsElevated {
+                        items,
+                        mode,
+                        allow_active: false,
+                        credential,
+                        allow_permanent_for_elevated,
+                    },
+                )
+                .await;
+                Ok(ElevationAttempt::from_core_result(res))
             }
-            Err(err) => return Err(miette::Report::new(err)),
-        }
-    }
+        },
+    )
+    .await?;
 
-    if password_policy.is_interactive() {
-        let prompt =
-            format!("[sudo] Admin password for cleaning {elevated_count} elevated item(s): ");
-        for attempt in 0..MAX_AUTH_ATTEMPTS {
-            let policy = password_policy.clone();
-            let prompt_owned = prompt.clone();
-            let pwd = tokio::task::spawn_blocking(move || policy.prompt_password(&prompt_owned))
-                .await
-                .into_diagnostic()??;
-
-            match run_command_core(
+    match outcome {
+        ElevationRetryOutcome::Completed(events) => Ok(events),
+        ElevationRetryOutcome::NonInteractive => {
+            if elevate_flag {
+                return Err(miette!(
+                    "--elevate requires an interactive terminal or --password-stdin"
+                ));
+            }
+            run_command(
                 backend,
-                CoreCommand::CleanItemsElevated {
-                    items: selected_items.clone(),
+                CoreCommand::CleanItems {
+                    items: selected_items,
                     mode,
                     allow_active: false,
-                    credential: ElevationCredential::Password(pwd),
-                    allow_permanent_for_elevated,
                 },
             )
             .await
-            {
-                Ok(events) => return Ok(events),
-                Err(BroomieError::ElevationAuthFailed(msg)) => {
-                    if attempt + 1 < MAX_AUTH_ATTEMPTS {
-                        let mut err = std::io::stderr();
-                        if writeln!(err, "Authentication failed ({msg}); please try again.")
-                            .is_err()
-                        {
-                            // Non-fatal stderr notice failure; continue retry loop.
-                        }
-                    } else {
-                        return Err(miette!(
-                            "elevation authentication failed after {MAX_AUTH_ATTEMPTS} attempts: {msg}"
-                        ));
-                    }
-                }
-                Err(err) => return Err(miette::Report::new(err)),
-            }
         }
-        return Err(miette!(
-            "elevation authentication failed after {MAX_AUTH_ATTEMPTS} attempts"
-        ));
     }
-
-    if elevate_flag {
-        return Err(miette!(
-            "--elevate requires an interactive terminal or --password-stdin"
-        ));
-    }
-
-    run_command(
-        backend,
-        CoreCommand::CleanItems {
-            items: selected_items,
-            mode,
-            allow_active: false,
-        },
-    )
-    .await
 }
 
 pub async fn run_dev(
     args: DevArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
@@ -730,7 +735,7 @@ pub async fn run_dev(
     }
 
     if !args.clean {
-        if args.json {
+        if json {
             return write_json(out, &summary);
         }
         return write_scan_human(out, &summary, "Developer Cache Scan");
@@ -775,7 +780,7 @@ pub async fn run_dev(
             format_bytes(total_bytes)
         );
         if !confirm.confirm_destructive(&prompt, mode)? {
-            return Err(miette!("dev clean aborted by user"));
+            return Err(CliExitError::cancelled("dev clean aborted by user").into());
         }
     }
 
@@ -793,7 +798,7 @@ pub async fn run_dev(
         .await?;
         extract_clean_summary(clean_events)?
     };
-    if args.json {
+    if json {
         write_json(out, &clean_summary)?;
     } else {
         write_clean_human(out, &clean_summary)?;
@@ -804,6 +809,7 @@ pub async fn run_dev(
 
 pub async fn run_installers(
     args: InstallersArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
@@ -827,7 +833,7 @@ pub async fn run_installers(
     let summary = extract_scan_summary(scan_events)?;
 
     if !args.clean {
-        if args.json {
+        if json {
             return write_json(out, &summary);
         }
         return write_scan_human(out, &summary, "Installer Packages Scan");
@@ -850,7 +856,7 @@ pub async fn run_installers(
             format_bytes(total_bytes)
         );
         if !confirm.confirm_destructive(&prompt, mode)? {
-            return Err(miette!("installers clean aborted by user"));
+            return Err(CliExitError::cancelled("installers clean aborted by user").into());
         }
     }
 
@@ -868,7 +874,7 @@ pub async fn run_installers(
         .await?;
         extract_clean_summary(clean_events)?
     };
-    if args.json {
+    if json {
         write_json(out, &clean_summary)?;
     } else {
         write_clean_human(out, &clean_summary)?;

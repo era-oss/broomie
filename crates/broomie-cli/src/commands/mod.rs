@@ -5,9 +5,15 @@ pub mod audit;
 pub mod autostart;
 pub mod care;
 pub mod cloud;
+pub mod config;
 pub mod daemon;
+pub mod datasets;
 pub mod dev_v04;
+pub mod diagnostics;
+pub mod disk;
 pub mod doctor;
+pub mod explain;
+pub mod forensics;
 pub mod helper;
 pub mod history;
 pub mod hygiene_deep;
@@ -17,6 +23,7 @@ pub mod network;
 pub mod optimize;
 pub mod permissions;
 pub mod plan;
+pub mod probalance;
 pub mod quarantine;
 pub mod radar;
 pub mod recover;
@@ -35,15 +42,18 @@ pub mod triggers;
 pub mod upgrade;
 pub mod vault;
 
+use std::collections::HashSet;
 #[cfg(test)]
 use std::collections::VecDeque;
-use std::io::{IsTerminal, Write};
-use std::path::{Component, PathBuf};
+use std::io::{IsTerminal, Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
 
-use broomie_core::platform::{ElevationPassword, SystemElevationRunner};
+use broomie_core::platform::{
+    ElevationCredential, ElevationPassword, PlatformProfile, SystemElevationRunner,
+};
 use broomie_core::{BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode};
 use broomie_tui::TabId;
 use clap::CommandFactory;
@@ -52,15 +62,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::cli::{
-    AgentsSubcommand, AuditSubcommand, AutostartSubcommand, BundleSubcommand, Cli, CloudSubcommand,
-    Commands, DaemonSubcommand, DevSubcommand, ExtensionsSubcommand, HelperSubcommand,
-    HygieneSubcommand, OptimizeSubcommand, PermissionsSubcommand, PlanSubcommand,
-    PrivacySubcommand, RadarSubcommand, RecoverSessionsSubcommand, RecoverSnapperSubcommand,
-    RecoverSnapshotsSubcommand, RecoverSubcommand, ReportFormatArg, RulesSubcommand,
-    SanitizeSubcommand, SentinelSubcommand, StartupSubcommand, TelemetrySubcommand,
-    UninstallSubcommand, UninstallTraceSubcommand, VaultSubcommand,
-};
+use crate::cli::{Cli, Commands, DaemonSubcommand, ReportFormatArg};
+use crate::output::{CliExitError, CliRuntimeOptions, effective_no_color};
 
 /// Policy governing interactive confirmation prompts for destructive operations.
 #[derive(Debug, Clone)]
@@ -100,16 +103,56 @@ impl ConfirmPolicy {
             #[cfg(test)]
             ConfirmPolicy::AlwaysNo => Ok(false),
             #[cfg(test)]
-            ConfirmPolicy::RefuseNonInteractive => Err(miette!(
-                "refusing non-interactive {action_label} without -y or --dry-run"
-            )),
+            ConfirmPolicy::RefuseNonInteractive => Err(CliExitError::usage(
+                "non_interactive_confirmation_required",
+                format!("refusing non-interactive {action_label} without -y or --dry-run"),
+            )
+            .into()),
             ConfirmPolicy::Interactive => {
                 if !std::io::stdin().is_terminal() {
-                    return Err(miette!(
-                        "refusing non-interactive {action_label} without -y or --dry-run"
-                    ));
+                    return Err(CliExitError::usage(
+                        "non_interactive_confirmation_required",
+                        format!("refusing non-interactive {action_label} without -y or --dry-run"),
+                    )
+                    .into());
                 }
                 prompt_stderr_stdin(prompt)
+            }
+        }
+    }
+
+    /// Prompts on interactive TTY (or honors explicit test policy), while allowing
+    /// non-TTY batch scripts for lightweight configuration/timer/trigger toggles.
+    pub fn confirm_optional_non_tty(
+        &self,
+        prompt: &str,
+        action_label: &str,
+    ) -> miette::Result<bool> {
+        let _ = action_label;
+        match self {
+            #[cfg(test)]
+            ConfirmPolicy::AlwaysYes => Ok(true),
+            #[cfg(test)]
+            ConfirmPolicy::CaptureYes(captured) => {
+                if let Ok(mut guard) = captured.lock() {
+                    guard.push(prompt.to_string());
+                }
+                Ok(true)
+            }
+            #[cfg(test)]
+            ConfirmPolicy::AlwaysNo => Ok(false),
+            #[cfg(test)]
+            ConfirmPolicy::RefuseNonInteractive => Err(CliExitError::usage(
+                "non_interactive_confirmation_required",
+                format!("refusing non-interactive {action_label} without -y or --dry-run"),
+            )
+            .into()),
+            ConfirmPolicy::Interactive => {
+                if !std::io::stdin().is_terminal() {
+                    Ok(true)
+                } else {
+                    prompt_stderr_stdin(prompt)
+                }
             }
         }
     }
@@ -405,11 +448,14 @@ fn read_password_from_stdin() -> miette::Result<ElevationPassword> {
     Ok(ElevationPassword::new(password))
 }
 
-/// Returns `true` when `cmd` is a human-readable interactive CLI command eligible for
+/// Returns `true` when `cli` is a human-readable interactive CLI invocation eligible for
 /// emitting the post-command `stderr` update banner (excludes TUI, MCP, Completions,
-/// Manpage, Update, Monitor, Daemon `Run`/`Schema`, Sentinel `Run`, and all `--json` outputs).
-pub(crate) fn command_supports_update_notice(cmd: &Option<Commands>) -> bool {
-    match cmd {
+/// Manpage, Update, Monitor, Daemon `Run`/`Schema`, Sentinel `Run`, `--quiet`, and all `--json` outputs).
+pub(crate) fn command_supports_update_notice(cli: &Cli) -> bool {
+    if cli.json || cli.quiet {
+        return false;
+    }
+    match &cli.command {
         None
         | Some(
             Commands::Mcp
@@ -418,201 +464,48 @@ pub(crate) fn command_supports_update_notice(cmd: &Option<Commands>) -> bool {
             | Commands::Manpage
             | Commands::Update(_),
         ) => false,
-        Some(Commands::Monitor(m)) => !m.locks.is_empty() && !m.json,
-        Some(Commands::Network(a)) => !a.json,
-        Some(Commands::Quarantine(a)) => !a.json,
-        Some(Commands::Sleep(a)) => !a.json,
-        Some(Commands::Triggers(a)) => !a.json,
-        Some(Commands::HygieneDeep(a)) => !a.json,
-        Some(Commands::Care(a)) => !a.json,
-        Some(Commands::Analytics(a)) => !a.json,
-        Some(Commands::Hygiene(a)) => match &a.command {
-            HygieneSubcommand::List { json }
-            | HygieneSubcommand::Run { json, .. }
-            | HygieneSubcommand::InstallTimer { json, .. }
-            | HygieneSubcommand::UninstallTimer { json, .. }
-            | HygieneSubcommand::Status { json, .. } => !*json,
-        },
-        Some(Commands::Rules(a)) => match &a.command {
-            RulesSubcommand::ImportCleanerml { json, .. }
-            | RulesSubcommand::Install { json, .. }
-            | RulesSubcommand::ImportWinapp2 { json, .. } => !*json,
-        },
-        Some(Commands::Doctor(a)) => !a.json,
-        Some(Commands::Scan(a)) => !a.json,
-        Some(Commands::Clean(a)) => !a.json,
-        Some(Commands::Dev(a)) => match &a.subcommand {
-            None => !a.json,
-            Some(DevSubcommand::Models { json })
-            | Some(DevSubcommand::AgentStorage { json, .. })
-            | Some(DevSubcommand::Git { json, .. })
-            | Some(DevSubcommand::Infra { json })
-            | Some(DevSubcommand::WorktreeDedupe { json, .. })
-            | Some(DevSubcommand::WorktreeCreate { json, .. })
-            | Some(DevSubcommand::WorktreePrune { json, .. }) => !*json,
-        },
-        Some(Commands::Audit(a)) => match &a.command {
-            AuditSubcommand::Persistence { json, .. }
-            | AuditSubcommand::Secrets { json, .. }
-            | AuditSubcommand::Mcp { json, .. }
-            | AuditSubcommand::Permissions { json } => !*json,
-        },
-        Some(Commands::Scrub(a)) => !a.json,
-        Some(Commands::Sanitize(a)) => match &a.command {
-            SanitizeSubcommand::Probe { json, .. } => !*json,
-        },
-        Some(Commands::Plan(a)) => match &a.subcommand {
-            None => !a.json,
-            Some(PlanSubcommand::Verify { json, .. } | PlanSubcommand::Apply { json, .. }) => {
-                !*json
-            }
-        },
-        Some(Commands::Helper(h)) => match &h.command {
-            HelperSubcommand::Install { json, .. }
-            | HelperSubcommand::Uninstall { json, .. }
-            | HelperSubcommand::Status { json } => !*json,
-        },
-        Some(Commands::Installers(a)) => !a.json,
-        Some(Commands::Touchid(a)) => !a.json,
-        Some(Commands::Slim(a)) => !a.json,
-        Some(Commands::Permissions(a)) => match &a.command {
-            PermissionsSubcommand::Status { json, .. }
-            | PermissionsSubcommand::StabilizeSigning { json, .. } => !*json,
-        },
-        Some(Commands::Analyze(a)) => !a.json,
-        Some(Commands::Dupes(a)) => !a.json,
-        Some(Commands::Agents(a)) => match &a.command {
-            AgentsSubcommand::List { json, .. } | AgentsSubcommand::Reap { json, .. } => !*json,
-            AgentsSubcommand::Usage {
-                json, statusline, ..
-            } => !*json && !*statusline,
-            AgentsSubcommand::Flight(f) => !f.json,
-        },
+        Some(Commands::Monitor(m)) => !m.locks.is_empty(),
         Some(Commands::Report(a)) => !matches!(a.format, ReportFormatArg::Json),
-        Some(Commands::Radar(a)) => match &a.command {
-            RadarSubcommand::Snapshot { json } | RadarSubcommand::InstallTimer { json, .. } => {
-                !*json
-            }
+        Some(Commands::Agents(a)) => match &a.command {
+            crate::cli::AgentsSubcommand::Usage { statusline, .. } => !*statusline,
+            _ => true,
         },
-        Some(Commands::Sentinel(a)) => match &a.command {
-            SentinelSubcommand::Run { .. } => false,
-            SentinelSubcommand::Status { json }
-            | SentinelSubcommand::Events { json, .. }
-            | SentinelSubcommand::Install { json }
-            | SentinelSubcommand::Uninstall { json }
-            | SentinelSubcommand::Clean { json, .. } => !*json,
-        },
-        Some(Commands::Startup(a)) => match &a.command {
-            StartupSubcommand::List { json }
-            | StartupSubcommand::Enable { json, .. }
-            | StartupSubcommand::Disable { json, .. } => !*json,
-        },
-        Some(Commands::Autostart(a)) => match &a.command {
-            AutostartSubcommand::Status { json }
-            | AutostartSubcommand::Enable { json, .. }
-            | AutostartSubcommand::Disable { json } => !*json,
-        },
-        Some(Commands::Uninstall(a)) => match &a.command {
-            None => !a.json,
-            Some(UninstallSubcommand::Trace(t)) => match &t.command {
-                UninstallTraceSubcommand::Start { json, .. }
-                | UninstallTraceSubcommand::Diff { json, .. }
-                | UninstallTraceSubcommand::List { json, .. }
-                | UninstallTraceSubcommand::Delete { json, .. } => !*json,
-            },
-        },
-        Some(Commands::Status(a)) => !a.json && a.prometheus.is_none(),
-        Some(Commands::Telemetry(a)) => match &a.command {
-            TelemetrySubcommand::Bandwidth { json, .. }
-            | TelemetrySubcommand::Sensors { json }
-            | TelemetrySubcommand::Boot { json } => !*json,
-        },
-        Some(Commands::Smart(a)) => !a.json,
-        Some(Commands::Cloud(a)) => match &a.command {
-            CloudSubcommand::Summary { json } | CloudSubcommand::Dehydrate { json, .. } => !*json,
-        },
-        Some(Commands::Privacy(a)) => match &a.command {
-            PrivacySubcommand::Domains { json } | PrivacySubcommand::Traces { json, .. } => !*json,
-        },
-        Some(Commands::Extensions(a)) => match &a.command {
-            ExtensionsSubcommand::List { json } => !*json,
-        },
-        Some(Commands::Outdated(a)) => !a.json,
-        Some(Commands::Upgrade(a)) => !a.json,
-        Some(Commands::Bundle(a)) => match &a.command {
-            BundleSubcommand::Export { json, .. }
-            | BundleSubcommand::Diff { json, .. }
-            | BundleSubcommand::Verify { json, .. } => !*json,
-        },
-        Some(Commands::Optimize(a)) => {
-            !a.json
-                && !matches!(
-                    &a.command,
-                    Some(OptimizeSubcommand::Apply(sub)) if sub.json
-                )
-                && !matches!(
-                    &a.command,
-                    Some(OptimizeSubcommand::WslCompact(sub)) if sub.json
-                )
+        Some(Commands::Sentinel(a)) => {
+            !matches!(a.command, crate::cli::SentinelSubcommand::Run { .. })
         }
-        Some(Commands::History(a)) => !a.json,
-        Some(Commands::Vault(a)) => match &a.command {
-            VaultSubcommand::Protect { json, .. }
-            | VaultSubcommand::List { json, .. }
-            | VaultSubcommand::Restore { json, .. }
-            | VaultSubcommand::Prune { json, .. } => !*json,
-        },
+        Some(Commands::Status(a)) => a.prometheus.is_none(),
         Some(Commands::Recover(a)) => match &a.command {
-            RecoverSubcommand::Undo(u) => !u.json,
-            RecoverSubcommand::Trash(t) => !t.json,
-            RecoverSubcommand::Snapshots(s) => match &s.command {
-                RecoverSnapshotsSubcommand::List { json }
-                | RecoverSnapshotsSubcommand::Browse { json, .. }
-                | RecoverSnapshotsSubcommand::Restore { json, .. } => !*json,
-            },
-            RecoverSubcommand::Drives(d) => !d.json,
-            RecoverSubcommand::Scan(s) => !s.json,
-            RecoverSubcommand::Export(e) => !e.json,
-            RecoverSubcommand::Image(i) => !i.json,
-            RecoverSubcommand::Partitions(p) => !p.json,
-            RecoverSubcommand::Sessions(s) => match &s.command {
-                RecoverSessionsSubcommand::List { json, .. }
-                | RecoverSessionsSubcommand::Show { json, .. }
-                | RecoverSessionsSubcommand::Delete { json, .. } => !*json,
-            },
-            RecoverSubcommand::RepairMp4(r) => !r.json,
-            RecoverSubcommand::Ddrescue(i) => !i.json,
-            RecoverSubcommand::Macb(m) => !m.json && !m.csv,
-            RecoverSubcommand::Search(s) => !s.json,
-            RecoverSubcommand::Snapper(s) => match &s.command {
-                RecoverSnapperSubcommand::Diff { json, .. }
-                | RecoverSnapperSubcommand::Rollback { json, .. } => !*json,
-            },
-            RecoverSubcommand::Unlock(u) => !u.json,
-            RecoverSubcommand::AcrStitch(s) => !s.json,
-            RecoverSubcommand::RaidScan(r) => !r.json,
+            crate::cli::RecoverSubcommand::Macb(m) => !m.csv,
+            _ => true,
         },
-        Some(Commands::Daemon(a)) => match &a.command {
-            DaemonSubcommand::Run { .. } | DaemonSubcommand::Schema { .. } => false,
-            DaemonSubcommand::Start { json, .. }
-            | DaemonSubcommand::Stop { json, .. }
-            | DaemonSubcommand::Status { json }
-            | DaemonSubcommand::Jobs { json }
-            | DaemonSubcommand::Attach { json, .. }
-            | DaemonSubcommand::Cancel { json, .. } => !*json,
-        },
+        Some(Commands::Daemon(a)) => !matches!(
+            a.command,
+            DaemonSubcommand::Run { .. } | DaemonSubcommand::Schema
+        ),
+        _ => true,
     }
 }
 
-/// Dispatches a detached scan (`analyze --detach`, `dupes --detach`, `scan --detach`) without constructing a fallback local backend.
+/// Dispatches a detached scan (`analyze --detach`, `dupes --detach`, `scan --detach`, `recover ... --detach`) without constructing a fallback local backend.
 pub async fn execute_detached_scan(cli: Cli, out: &mut dyn Write) -> miette::Result<()> {
     let standalone = cli.standalone;
+    let json = cli.json;
     match cli.command {
-        Some(Commands::Scan(args)) => scan_clean::run_scan_detached(args, standalone, out).await,
-        Some(Commands::Analyze(args)) => analyze::run_analyze_detached(args, standalone, out).await,
-        Some(Commands::Dupes(args)) => analyze::run_dupes_detached(args, standalone, out).await,
-        Some(Commands::Recover(args)) => recover::run_recover_detached(args, standalone, out).await,
-        _ => Err(miette!("command does not support --detach")),
+        Some(Commands::Scan(args)) => {
+            scan_clean::run_scan_detached(args, json, standalone, out).await
+        }
+        Some(Commands::Analyze(args)) => {
+            analyze::run_analyze_detached(args, json, standalone, out).await
+        }
+        Some(Commands::Dupes(args)) => {
+            analyze::run_dupes_detached(args, json, standalone, out).await
+        }
+        Some(Commands::Recover(args)) => {
+            recover::run_recover_detached(args, json, standalone, out).await
+        }
+        _ => Err(
+            CliExitError::usage("detach_unsupported", "command does not support --detach").into(),
+        ),
     }
 }
 
@@ -633,7 +526,7 @@ pub async fn execute_cli(
 }
 
 /// Dispatches parsed CLI arguments with an explicit [`ConfirmPolicy`] (for deterministic tests).
-#[allow(dead_code)]
+#[cfg(test)]
 pub async fn execute_cli_with_confirm(
     cli: Cli,
     backend: Arc<dyn CoreBackend>,
@@ -665,31 +558,89 @@ async fn execute_cli_with_policies_inner(
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     let standalone = cli.standalone;
+    let json = cli.json;
+    let runtime_opts = CliRuntimeOptions {
+        json: cli.json,
+        quiet: cli.quiet,
+        verbose: cli.verbose,
+        no_color: effective_no_color(cli.no_color),
+    };
     match cli.command {
-        None => broomie_tui::run_tui(backend, None)
-            .await
-            .map_err(|e| miette!("{e}")),
+        None => {
+            if runtime_opts.json {
+                return Err(CliExitError::usage(
+                    "json_requires_subcommand",
+                    "--json requires a non-interactive CLI subcommand",
+                )
+                .into());
+            }
+            broomie_tui::run_tui(backend, None)
+                .await
+                .map_err(|e| miette!("{e}"))
+        }
         Some(Commands::Monitor(args)) => {
             if args.locks.is_empty() {
+                if runtime_opts.json {
+                    return Err(CliExitError::usage(
+                        "monitor_json_requires_locks",
+                        "--json requires --locks <PATH...> on `broomie monitor`",
+                    )
+                    .into());
+                }
                 broomie_tui::run_tui(backend, Some(TabId::Monitor))
                     .await
                     .map_err(|e| miette!("{e}"))
             } else {
-                Box::pin(monitor::run_monitor_locks(args, &backend, out)).await
+                Box::pin(monitor::run_monitor_locks(args, json, &backend, out)).await
             }
         }
-        Some(Commands::Network(args)) => Box::pin(network::run_network(args, &backend, out)).await,
+        Some(Commands::Network(args)) => {
+            Box::pin(network::run_network(args, json, &backend, out)).await
+        }
         Some(Commands::Quarantine(args)) => {
-            Box::pin(quarantine::run_quarantine(args, &backend, confirm, out)).await
+            Box::pin(quarantine::run_quarantine(
+                args, json, &backend, confirm, out,
+            ))
+            .await
         }
         Some(Commands::Sleep(args)) => {
-            Box::pin(sleep::run_sleep(args, &backend, confirm, out)).await
+            Box::pin(sleep::run_sleep(args, json, &backend, confirm, out)).await
         }
         Some(Commands::Triggers(args)) => {
-            Box::pin(triggers::run_triggers(args, &backend, out)).await
+            Box::pin(triggers::run_triggers(args, json, &backend, confirm, out)).await
         }
         Some(Commands::HygieneDeep(args)) => {
-            Box::pin(hygiene_deep::run_hygiene_deep(args, &backend, confirm, out)).await
+            Box::pin(hygiene_deep::run_hygiene_deep(
+                args, json, &backend, confirm, out,
+            ))
+            .await
+        }
+        Some(Commands::Config(args)) => {
+            Box::pin(config::run_config(args, json, &backend, confirm, out)).await
+        }
+        Some(Commands::Diagnostics(args)) => {
+            Box::pin(diagnostics::run_diagnostics(
+                args, json, &backend, confirm, out,
+            ))
+            .await
+        }
+        Some(Commands::Datasets(args)) => {
+            Box::pin(datasets::run_datasets(args, json, &backend, confirm, out)).await
+        }
+        Some(Commands::Probalance(args)) => {
+            Box::pin(probalance::run_probalance(
+                args, json, &backend, confirm, out,
+            ))
+            .await
+        }
+        Some(Commands::Forensics(args)) => {
+            Box::pin(forensics::run_forensics(args, json, &backend, out)).await
+        }
+        Some(Commands::Explain(args)) => {
+            Box::pin(explain::run_explain(args, json, &backend, out)).await
+        }
+        Some(Commands::Disk(args)) => {
+            Box::pin(disk::run_disk(args, json, &backend, confirm, out)).await
         }
         Some(Commands::Mcp) => broomie_mcp::run_stdio_server(backend)
             .await
@@ -709,56 +660,72 @@ async fn execute_cli_with_policies_inner(
             }
         }
         Some(Commands::Helper(args)) => {
-            Box::pin(helper::run_helper(args, &backend, confirm, out)).await
+            Box::pin(helper::run_helper(args, json, &backend, confirm, out)).await
         }
-        Some(Commands::Daemon(args)) => Box::pin(daemon::run_daemon_command(args, out)).await,
+        Some(Commands::Daemon(args)) => Box::pin(daemon::run_daemon_command(args, json, out)).await,
         Some(Commands::Completions(args)) => {
             let mut cmd = Cli::command();
             clap_complete::generate(args.shell, &mut cmd, "broomie", out);
             Ok(())
         }
         Some(Commands::Manpage) => manpage::write_manpage(out),
-        Some(Commands::Care(args)) => Box::pin(care::run_care(args, &backend, confirm, out)).await,
+        Some(Commands::Care(args)) => {
+            Box::pin(care::run_care(args, json, &backend, confirm, out)).await
+        }
         Some(Commands::Analytics(args)) => {
-            Box::pin(analytics::run_analytics(args, &backend, out)).await
+            Box::pin(analytics::run_analytics(args, json, &backend, out)).await
         }
-        Some(Commands::Hygiene(args)) => Box::pin(care::run_hygiene(args, &backend, out)).await,
+        Some(Commands::Hygiene(args)) => {
+            Box::pin(care::run_hygiene(args, json, &backend, confirm, out)).await
+        }
         Some(Commands::Rules(args)) => {
-            Box::pin(rules::run_rules(args, &backend, confirm, out)).await
+            Box::pin(rules::run_rules(args, json, &backend, confirm, out)).await
         }
-        Some(Commands::Doctor(args)) => Box::pin(doctor::run(args, &backend, out)).await,
+        Some(Commands::Doctor(args)) => Box::pin(doctor::run(args, json, &backend, out)).await,
         Some(Commands::Scan(args)) => {
-            Box::pin(scan_clean::run_scan(args, &backend, standalone, out)).await
+            Box::pin(scan_clean::run_scan(args, json, &backend, standalone, out)).await
         }
         Some(Commands::Clean(args)) => {
             Box::pin(scan_clean::run_clean(
-                args, &backend, confirm, password, out,
+                args, json, &backend, confirm, password, out,
             ))
             .await
         }
         Some(Commands::Dev(args)) => match args.subcommand {
-            None => Box::pin(scan_clean::run_dev(args, &backend, confirm, out)).await,
-            Some(sub) => Box::pin(dev_v04::run_dev_subcommand(sub, &backend, confirm, out)).await,
+            None => Box::pin(scan_clean::run_dev(args, json, &backend, confirm, out)).await,
+            Some(sub) => {
+                Box::pin(dev_v04::run_dev_subcommand(
+                    sub, json, &backend, confirm, out,
+                ))
+                .await
+            }
         },
         Some(Commands::Audit(args)) => {
-            Box::pin(audit::run_audit(args, &backend, confirm, out)).await
+            Box::pin(audit::run_audit(args, json, &backend, confirm, out)).await
         }
         Some(Commands::Scrub(args)) => {
-            Box::pin(tools::run_scrub(args, &backend, confirm, out)).await
+            Box::pin(tools::run_scrub(args, json, &backend, confirm, out)).await
         }
-        Some(Commands::Sanitize(args)) => Box::pin(tools::run_sanitize(args, &backend, out)).await,
+        Some(Commands::Sanitize(args)) => {
+            Box::pin(tools::run_sanitize(args, json, &backend, out)).await
+        }
         Some(Commands::Plan(args)) => match args.subcommand {
-            None => Box::pin(scan_clean::run_plan(args, &backend, out)).await,
-            Some(sub) => Box::pin(plan::run_plan_subcommand(sub, &backend, confirm, out)).await,
+            None => Box::pin(scan_clean::run_plan(args, json, &backend, out)).await,
+            Some(sub) => {
+                Box::pin(plan::run_plan_subcommand(sub, json, &backend, confirm, out)).await
+            }
         },
         Some(Commands::Installers(args)) => {
-            Box::pin(scan_clean::run_installers(args, &backend, confirm, out)).await
+            Box::pin(scan_clean::run_installers(
+                args, json, &backend, confirm, out,
+            ))
+            .await
         }
         Some(Commands::Touchid(args)) => {
             let runner: Arc<dyn broomie_core::platform::ElevationRunner> =
                 Arc::new(SystemElevationRunner);
             Box::pin(touchid::run_touchid(
-                args, &backend, confirm, password, &runner, out,
+                args, json, &backend, confirm, password, &runner, out,
             ))
             .await
         }
@@ -766,66 +733,86 @@ async fn execute_cli_with_policies_inner(
             let runner: Arc<dyn broomie_core::platform::ElevationRunner> =
                 Arc::new(SystemElevationRunner);
             Box::pin(slim::run_slim_with_policies(
-                args, &backend, confirm, password, &runner, out,
+                args, json, &backend, confirm, password, &runner, out,
             ))
             .await
         }
         Some(Commands::Permissions(args)) => {
-            Box::pin(permissions::run_permissions(args, &backend, confirm, out)).await
+            Box::pin(permissions::run_permissions(
+                args, json, &backend, confirm, out,
+            ))
+            .await
         }
         Some(Commands::Analyze(args)) => {
-            Box::pin(analyze::run_analyze(args, &backend, standalone, out)).await
+            Box::pin(analyze::run_analyze(args, json, &backend, standalone, out)).await
         }
         Some(Commands::Dupes(args)) => {
-            Box::pin(analyze::run_dupes(args, &backend, standalone, confirm, out)).await
+            Box::pin(analyze::run_dupes(
+                args, json, &backend, standalone, confirm, out,
+            ))
+            .await
         }
-        Some(Commands::Agents(args)) => Box::pin(agents::run(args, &backend, confirm, out)).await,
-        Some(Commands::Report(args)) => Box::pin(radar::run_report(args, &backend, out)).await,
-        Some(Commands::Radar(args)) => Box::pin(radar::run_radar(args, &backend, out)).await,
+        Some(Commands::Agents(args)) => {
+            Box::pin(agents::run(args, json, &backend, confirm, out)).await
+        }
+        Some(Commands::Report(args)) => {
+            Box::pin(radar::run_report(args, json, &backend, out)).await
+        }
+        Some(Commands::Radar(args)) => {
+            Box::pin(radar::run_radar(args, json, &backend, confirm, out)).await
+        }
         Some(Commands::Sentinel(args)) => {
-            Box::pin(sentinel::run_sentinel(args, &backend, confirm, out)).await
+            Box::pin(sentinel::run_sentinel(args, json, &backend, confirm, out)).await
         }
-        Some(Commands::Startup(args)) => Box::pin(tools::run_startup(args, &backend, out)).await,
+        Some(Commands::Startup(args)) => {
+            Box::pin(tools::run_startup(args, json, &backend, confirm, out)).await
+        }
         Some(Commands::Autostart(args)) => {
-            Box::pin(autostart::run_autostart(args, &backend, out)).await
+            Box::pin(autostart::run_autostart(args, json, &backend, confirm, out)).await
         }
         Some(Commands::Uninstall(args)) => {
-            Box::pin(tools::run_uninstall(args, &backend, confirm, out)).await
+            Box::pin(tools::run_uninstall(args, json, &backend, confirm, out)).await
         }
-        Some(Commands::Status(args)) => Box::pin(status::run_status(args, &backend, out)).await,
+        Some(Commands::Status(args)) => {
+            Box::pin(status::run_status(args, json, &backend, out)).await
+        }
         Some(Commands::Telemetry(args)) => {
-            Box::pin(telemetry::run_telemetry(args, &backend, out)).await
+            Box::pin(telemetry::run_telemetry(args, json, &backend, out)).await
         }
         Some(Commands::Smart(args)) => {
-            Box::pin(smart::run_smart(args, &backend, confirm, out)).await
+            Box::pin(smart::run_smart(args, json, &backend, confirm, out)).await
         }
         Some(Commands::Cloud(args)) => {
-            Box::pin(cloud::run_cloud(args, &backend, confirm, out)).await
+            Box::pin(cloud::run_cloud(args, json, &backend, confirm, out)).await
         }
         Some(Commands::Privacy(args)) => {
-            Box::pin(tools::run_privacy(args, &backend, confirm, out)).await
+            Box::pin(tools::run_privacy(args, json, &backend, confirm, out)).await
         }
         Some(Commands::Extensions(args)) => {
-            Box::pin(tools::run_extensions(args, &backend, out)).await
+            Box::pin(tools::run_extensions(args, json, &backend, out)).await
         }
         Some(Commands::Update(args)) => {
-            Box::pin(status::run_update(args, &backend, confirm, out)).await
+            Box::pin(status::run_update(args, json, &backend, confirm, out)).await
         }
-        Some(Commands::Outdated(args)) => Box::pin(status::run_outdated(args, &backend, out)).await,
+        Some(Commands::Outdated(args)) => {
+            Box::pin(status::run_outdated(args, json, &backend, out)).await
+        }
         Some(Commands::Upgrade(args)) => {
-            Box::pin(upgrade::run_upgrade(args, &backend, confirm, out)).await
+            Box::pin(upgrade::run_upgrade(args, json, &backend, confirm, out)).await
         }
-        Some(Commands::Bundle(args)) => Box::pin(upgrade::run_bundle(args, &backend, out)).await,
+        Some(Commands::Bundle(args)) => {
+            Box::pin(upgrade::run_bundle(args, json, &backend, out)).await
+        }
         Some(Commands::Optimize(args)) => {
-            Box::pin(optimize::run(args, &backend, confirm, password, out)).await
+            Box::pin(optimize::run(args, json, &backend, confirm, password, out)).await
         }
-        Some(Commands::History(args)) => Box::pin(history::run(args, &backend, out)).await,
+        Some(Commands::History(args)) => Box::pin(history::run(args, json, &backend, out)).await,
         Some(Commands::Vault(args)) => {
-            Box::pin(vault::run_vault(args, &backend, confirm, out)).await
+            Box::pin(vault::run_vault(args, json, &backend, confirm, out)).await
         }
         Some(Commands::Recover(args)) => {
             Box::pin(recover::run_recover(
-                args, &backend, standalone, confirm, password, out,
+                args, json, &backend, standalone, confirm, password, out,
             ))
             .await
         }
@@ -857,6 +844,124 @@ impl Drop for CtrlCGuard {
             handle.abort();
         }
     }
+}
+
+pub(crate) const MAX_AUTH_ATTEMPTS: usize = 3;
+
+pub(crate) enum ElevationAttempt<T> {
+    Done(T),
+    AuthFailed(String),
+    Failed(miette::Report),
+}
+
+impl<T> ElevationAttempt<T> {
+    pub(crate) fn from_core_result(res: Result<T, BroomieError>) -> Self {
+        match res {
+            Ok(v) => Self::Done(v),
+            Err(BroomieError::ElevationAuthFailed(msg)) => Self::AuthFailed(msg),
+            Err(err) => Self::Failed(miette::Report::new(err)),
+        }
+    }
+}
+
+pub(crate) struct ElevationRetryConfig<'a> {
+    pub profile: &'a PlatformProfile,
+    pub password_policy: &'a PasswordPolicy,
+    pub password_stdin: bool,
+    pub passwordless_available: bool,
+    pub native_notice: Option<&'a str>,
+    pub interactive_prompt: &'a str,
+}
+
+pub(crate) enum ElevationRetryOutcome<T> {
+    Completed(T),
+    NonInteractive,
+}
+
+/// Runs a privileged CLI operation across native prompt, `--password-stdin`,
+/// cached/passwordless `sudo`, and bounded interactive password retry attempts.
+pub(crate) async fn execute_with_elevation_retries<T, F, Fut>(
+    cfg: ElevationRetryConfig<'_>,
+    mut attempt_fn: F,
+) -> miette::Result<ElevationRetryOutcome<T>>
+where
+    F: FnMut(ElevationCredential) -> Fut,
+    Fut: std::future::Future<Output = miette::Result<ElevationAttempt<T>>>,
+{
+    if !cfg.profile.supports_password_elevation() {
+        if let Some(notice) = cfg.native_notice {
+            let mut err = std::io::stderr();
+            if writeln!(err, "{notice}").is_err() {
+                // Non-fatal stderr notice failure; proceed with native elevation prompt.
+            }
+        }
+        return match attempt_fn(ElevationCredential::NativePrompt).await? {
+            ElevationAttempt::Done(v) => Ok(ElevationRetryOutcome::Completed(v)),
+            ElevationAttempt::AuthFailed(msg) => {
+                Err(miette!("elevation authentication failed: {msg}"))
+            }
+            ElevationAttempt::Failed(report) => Err(report),
+        };
+    }
+
+    if cfg.password_stdin {
+        let stdin_policy = match cfg.password_policy {
+            PasswordPolicy::Interactive => PasswordPolicy::Stdin,
+            other => other.clone(),
+        };
+        let pwd = stdin_policy.read_stdin_password()?;
+        return match attempt_fn(ElevationCredential::Password(pwd)).await? {
+            ElevationAttempt::Done(v) => Ok(ElevationRetryOutcome::Completed(v)),
+            ElevationAttempt::AuthFailed(msg) => {
+                Err(miette!("elevation authentication failed: {msg}"))
+            }
+            ElevationAttempt::Failed(report) => Err(report),
+        };
+    }
+
+    if cfg.passwordless_available {
+        let empty = ElevationCredential::Password(ElevationPassword::new(String::new()));
+        match attempt_fn(empty).await? {
+            ElevationAttempt::Done(v) => return Ok(ElevationRetryOutcome::Completed(v)),
+            ElevationAttempt::AuthFailed(_) => {
+                // Cached/passwordless sudo unavailable or expired; fall through to interactive prompt.
+            }
+            ElevationAttempt::Failed(report) => return Err(report),
+        }
+    }
+
+    if cfg.password_policy.is_interactive() {
+        for attempt in 0..MAX_AUTH_ATTEMPTS {
+            let policy = cfg.password_policy.clone();
+            let prompt_owned = cfg.interactive_prompt.to_string();
+            let pwd = tokio::task::spawn_blocking(move || policy.prompt_password(&prompt_owned))
+                .await
+                .into_diagnostic()??;
+            match attempt_fn(ElevationCredential::Password(pwd)).await? {
+                ElevationAttempt::Done(v) => return Ok(ElevationRetryOutcome::Completed(v)),
+                ElevationAttempt::AuthFailed(msg) => {
+                    if attempt + 1 < MAX_AUTH_ATTEMPTS {
+                        let mut err = std::io::stderr();
+                        if writeln!(err, "Authentication failed ({msg}); please try again.")
+                            .is_err()
+                        {
+                            // Non-fatal stderr notice failure; continue retry loop.
+                        }
+                    } else {
+                        return Err(miette!(
+                            "elevation authentication failed after {MAX_AUTH_ATTEMPTS} attempts: {msg}"
+                        ));
+                    }
+                }
+                ElevationAttempt::Failed(report) => return Err(report),
+            }
+        }
+        return Err(miette!(
+            "elevation authentication failed after {MAX_AUTH_ATTEMPTS} attempts"
+        ));
+    }
+
+    Ok(ElevationRetryOutcome::NonInteractive)
 }
 
 fn is_transient_progress_event(ev: &CoreEvent) -> bool {
@@ -951,6 +1056,116 @@ pub(crate) fn resolve_cwd_path(path: PathBuf) -> miette::Result<PathBuf> {
         }
     }
     Ok(stack.into_iter().collect())
+}
+
+pub(crate) fn load_paths_from_source(
+    source: &Path,
+    null_delimited: bool,
+) -> miette::Result<Vec<PathBuf>> {
+    const MAX_PATHS_INPUT_BYTES: usize = 16 * 1024 * 1024;
+    let raw_bytes = if source == Path::new("-") {
+        let mut buf = Vec::new();
+        std::io::stdin()
+            .take((MAX_PATHS_INPUT_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .into_diagnostic()?;
+        if buf.len() > MAX_PATHS_INPUT_BYTES {
+            return Err(CliExitError::usage(
+                "paths_input_too_large",
+                "stdin --paths-from input exceeds 16 MiB limit",
+            )
+            .into());
+        }
+        buf
+    } else {
+        let resolved = resolve_cwd_path(source.to_path_buf())?;
+        let meta = std::fs::metadata(&resolved).into_diagnostic()?;
+        if meta.is_dir() {
+            return Err(CliExitError::usage(
+                "paths_input_is_directory",
+                format!(
+                    "--paths-from target '{}' is a directory",
+                    resolved.display()
+                ),
+            )
+            .into());
+        }
+        if meta.len() > MAX_PATHS_INPUT_BYTES as u64 {
+            return Err(CliExitError::usage(
+                "paths_input_too_large",
+                format!(
+                    "--paths-from file '{}' exceeds 16 MiB limit",
+                    resolved.display()
+                ),
+            )
+            .into());
+        }
+        std::fs::read(&resolved).into_diagnostic()?
+    };
+
+    let parsed = parse_paths_from_bytes(&raw_bytes, null_delimited)?;
+    let mut seen = HashSet::new();
+    let mut resolved_out = Vec::with_capacity(parsed.len());
+    for p in parsed {
+        let abs = resolve_cwd_path(p)?;
+        if seen.insert(abs.clone()) {
+            resolved_out.push(abs);
+        }
+    }
+    if resolved_out.is_empty() {
+        return Err(CliExitError::usage(
+            "empty_paths_input",
+            "--paths-from produced no file or directory paths",
+        )
+        .into());
+    }
+    Ok(resolved_out)
+}
+
+pub(crate) fn parse_paths_from_bytes(
+    raw_bytes: &[u8],
+    null_delimited: bool,
+) -> miette::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    if null_delimited {
+        for chunk in raw_bytes.split(|&b| b == 0) {
+            if chunk.is_empty() {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::ffi::OsString;
+                use std::os::unix::ffi::OsStringExt;
+                out.push(PathBuf::from(OsString::from_vec(chunk.to_vec())));
+            }
+            #[cfg(not(unix))]
+            {
+                let s = std::str::from_utf8(chunk).map_err(|e| {
+                    miette::Report::new(CliExitError::usage(
+                        "invalid_paths_encoding",
+                        format!("non-UTF-8 path entry in NUL stream: {e}"),
+                    ))
+                })?;
+                if !s.is_empty() {
+                    out.push(PathBuf::from(s));
+                }
+            }
+        }
+    } else {
+        let text = std::str::from_utf8(raw_bytes).map_err(|e| {
+            miette::Report::new(CliExitError::usage(
+                "invalid_paths_encoding",
+                format!("--paths-from input must be valid UTF-8 unless -0 is set: {e}"),
+            ))
+        })?;
+        for raw_line in text.lines() {
+            let trimmed = raw_line.trim();
+            if !trimmed.is_empty() {
+                out.push(PathBuf::from(trimmed));
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

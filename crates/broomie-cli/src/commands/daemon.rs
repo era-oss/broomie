@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cli::{DaemonArgs, DaemonSubcommand};
 use crate::commands::CtrlCGuard;
-use crate::output::{format_age_secs, format_bytes, write_json};
+use crate::output::{CliExitError, format_age_secs, format_bytes, write_json, write_json_line};
 
 const DAEMON_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -43,13 +43,6 @@ pub struct DaemonStopOutput {
 pub struct DaemonCancelOutput {
     pub job_id: String,
     pub cancelled: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DaemonAttachOutput {
-    pub detached: bool,
-    pub job: Option<BackgroundJobInfo>,
-    pub events: Vec<CoreEvent>,
 }
 
 /// Returns `true` when `BROOMIE_NO_DAEMON` is set to a truthy flag (`1`, `true`, `yes`).
@@ -154,19 +147,13 @@ pub(crate) async fn submit_detached_job(
 }
 
 /// Dispatches `broomie daemon <run|start|stop|status|jobs|attach|cancel|schema>`.
-pub async fn run_daemon_command(args: DaemonArgs, out: &mut dyn Write) -> miette::Result<()> {
-    let mut stderr = std::io::stderr();
-    run_daemon_command_with_io(args, true, out, &mut stderr).await
-}
-
-#[allow(dead_code)]
-pub(crate) async fn run_daemon_command_with_options(
+pub async fn run_daemon_command(
     args: DaemonArgs,
-    listen_ctrl_c: bool,
+    json: bool,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     let mut stderr = std::io::stderr();
-    run_daemon_command_with_io(args, listen_ctrl_c, out, &mut stderr).await
+    run_daemon_command_with_io(args, json, true, out, &mut stderr).await
 }
 
 pub(crate) fn daemon_start_flag_mismatch_warnings(
@@ -217,12 +204,13 @@ pub(crate) fn daemon_start_flag_mismatch_warnings(
 
 pub(crate) async fn run_daemon_command_with_io(
     args: DaemonArgs,
+    json: bool,
     listen_ctrl_c: bool,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> miette::Result<()> {
     match args.command {
-        DaemonSubcommand::Schema { json: _ } => {
+        DaemonSubcommand::Schema => {
             let schema = daemon_protocol_schema();
             write_json(out, &schema)
         }
@@ -262,7 +250,6 @@ pub(crate) async fn run_daemon_command_with_io(
             no_idle_exit,
             embed_sentinel,
             headless,
-            json,
         } => {
             let (_paths, config, endpoint) = resolve_endpoint_and_config()?;
             ensure_endpoint_parent_dir(&endpoint)?;
@@ -320,7 +307,7 @@ pub(crate) async fn run_daemon_command_with_io(
             }
             write_daemon_status_details(out, &status)
         }
-        DaemonSubcommand::Stop { force, json } => {
+        DaemonSubcommand::Stop { force } => {
             let (_paths, _config, endpoint) = resolve_endpoint_and_config()?;
             let Some(client) = connect_existing_if_present(&endpoint).await? else {
                 let output = DaemonStopOutput {
@@ -342,7 +329,7 @@ pub(crate) async fn run_daemon_command_with_io(
                 .into_diagnostic()?;
             finish_daemon_stop(accepted, &reason, json, out)
         }
-        DaemonSubcommand::Status { json } => {
+        DaemonSubcommand::Status => {
             let (_paths, _config, endpoint) = resolve_endpoint_and_config()?;
             let maybe_client = connect_existing_if_present(&endpoint).await?;
             let status = match maybe_client {
@@ -368,7 +355,7 @@ pub(crate) async fn run_daemon_command_with_io(
                 }
             }
         }
-        DaemonSubcommand::Jobs { json } => {
+        DaemonSubcommand::Jobs => {
             let (_paths, _config, endpoint) = resolve_endpoint_and_config()?;
             let client = require_running_daemon(&endpoint).await?;
             let jobs = client.list_background_jobs().await.into_diagnostic()?;
@@ -377,12 +364,12 @@ pub(crate) async fn run_daemon_command_with_io(
             }
             write_jobs_human(out, &jobs)
         }
-        DaemonSubcommand::Attach { job_id, json } => {
+        DaemonSubcommand::Attach { job_id } => {
             let (_paths, _config, endpoint) = resolve_endpoint_and_config()?;
             let client = require_running_daemon(&endpoint).await?;
             attach_job(&client, &job_id, json, listen_ctrl_c, out).await
         }
-        DaemonSubcommand::Cancel { job_id, json } => {
+        DaemonSubcommand::Cancel { job_id } => {
             let (_paths, _config, endpoint) = resolve_endpoint_and_config()?;
             let client = require_running_daemon(&endpoint).await?;
             let cancelled = client
@@ -393,19 +380,25 @@ pub(crate) async fn run_daemon_command_with_io(
                 job_id: job_id.clone(),
                 cancelled,
             };
+            if !cancelled {
+                if !json {
+                    writeln!(
+                        out,
+                        "Background job '{job_id}' was not running or does not exist."
+                    )
+                    .into_diagnostic()?;
+                }
+                return Err(CliExitError::not_found(
+                    "job_not_found",
+                    format!("background job '{job_id}' was not running or does not exist"),
+                )
+                .into());
+            }
             if json {
                 return write_json(out, &output);
             }
-            if cancelled {
-                writeln!(out, "Cancellation requested for background job '{job_id}'.")
-                    .into_diagnostic()?;
-            } else {
-                writeln!(
-                    out,
-                    "Background job '{job_id}' was not running or does not exist."
-                )
+            writeln!(out, "Cancellation requested for background job '{job_id}'.")
                 .into_diagnostic()?;
-            }
             Ok(())
         }
     }
@@ -460,31 +453,34 @@ async fn attach_job_with_token(
 
     let attach_fut = client.attach_background_job(job_id.to_string(), tx, cancel);
     let drain_fut = async {
-        let mut events = Vec::new();
         while let Some(ev) = rx.recv().await {
             if json {
-                events.push(ev);
+                let line = serde_json::json!({
+                    "type": "event",
+                    "event": ev,
+                });
+                write_json_line(out, &line)?;
             } else {
                 write_attach_event_human(out, &ev)?;
             }
         }
-        Ok::<Vec<CoreEvent>, miette::Report>(events)
+        Ok::<(), miette::Report>(())
     };
 
     let (attach_res, drain_res) = tokio::join!(attach_fut, drain_fut);
     drop(_ctrl_c);
-    let collected = drain_res?;
+    drain_res?;
 
     match attach_res {
         Ok(job) => {
             if json {
-                return write_json(
+                return write_json_line(
                     out,
-                    &DaemonAttachOutput {
-                        detached: false,
-                        job: Some(job),
-                        events: collected,
-                    },
+                    &serde_json::json!({
+                        "type": "summary",
+                        "detached": false,
+                        "job": job,
+                    }),
                 );
             }
             writeln!(
@@ -503,13 +499,13 @@ async fn attach_job_with_token(
         }
         Err(BroomieError::Cancelled) => {
             if json {
-                return write_json(
+                return write_json_line(
                     out,
-                    &DaemonAttachOutput {
-                        detached: true,
-                        job: None,
-                        events: collected,
-                    },
+                    &serde_json::json!({
+                        "type": "summary",
+                        "detached": true,
+                        "job": serde_json::Value::Null,
+                    }),
                 );
             }
             writeln!(

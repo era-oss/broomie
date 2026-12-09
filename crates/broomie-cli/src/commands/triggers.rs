@@ -8,18 +8,30 @@ use broomie_core::monitor::{
 use broomie_core::storage::TriggerRuleRecord;
 use broomie_core::{CoreBackend, CoreCommand, CoreEvent};
 use miette::{IntoDiagnostic, miette};
+use serde::Serialize;
 
 use crate::cli::{TriggersArgs, TriggersSubcommand};
-use crate::commands::run_command;
-use crate::output::{pad_display, write_json};
+use crate::commands::{ConfirmPolicy, run_command};
+use crate::output::{CliExitError, pad_display, write_json};
+
+#[derive(Debug, Clone, Serialize)]
+struct TriggersDryRunOutput {
+    dry_run: bool,
+    action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule: Option<TriggerRuleRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    removed_id: Option<String>,
+}
 
 /// Dispatches `broomie triggers <list|evaluate|add|remove>`.
 pub async fn run_triggers(
     args: TriggersArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    let json = args.json;
     match args.command {
         TriggersSubcommand::List => run_triggers_list(json, backend, out).await,
         TriggersSubcommand::Evaluate => run_triggers_evaluate(json, backend, out).await,
@@ -34,6 +46,8 @@ pub async fn run_triggers(
             target,
             cooldown_secs,
             disabled,
+            dry_run,
+            yes,
         } => {
             run_triggers_add(
                 id,
@@ -46,13 +60,18 @@ pub async fn run_triggers(
                 target,
                 cooldown_secs,
                 disabled,
+                dry_run,
+                yes,
                 json,
                 backend,
+                confirm,
                 out,
             )
             .await
         }
-        TriggersSubcommand::Remove { id } => run_triggers_remove(id, json, backend, out).await,
+        TriggersSubcommand::Remove { id, dry_run, yes } => {
+            run_triggers_remove(id, dry_run, yes, json, backend, confirm, out).await
+        }
     }
 }
 
@@ -110,8 +129,11 @@ async fn run_triggers_add(
     action_target: Option<String>,
     cooldown_secs: u64,
     disabled: bool,
+    dry_run: bool,
+    yes: bool,
     json: bool,
     backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     if name.trim().is_empty() {
@@ -162,6 +184,41 @@ async fn run_triggers_add(
         updated_at_ms: now_ms,
     };
 
+    if dry_run {
+        if json {
+            return write_json(
+                out,
+                &TriggersDryRunOutput {
+                    dry_run: true,
+                    action: "upsert".to_string(),
+                    rule: Some(rule),
+                    removed_id: None,
+                },
+            );
+        }
+        writeln!(
+            out,
+            "Dry-run preview: would save trigger rule '{}' ({} {} {} for {}s -> {})",
+            rule.id,
+            rule.metric,
+            rule.comparator,
+            rule.threshold_value,
+            rule.sustained_secs,
+            rule.action_kind
+        )
+        .into_diagnostic()?;
+        return Ok(());
+    }
+
+    if !yes
+        && !confirm.confirm_optional_non_tty(
+            &format!("Save telemetry trigger rule '{}' ({})?", rule.name, rule.id),
+            "triggers add",
+        )?
+    {
+        return Err(CliExitError::cancelled("triggers add aborted by user").into());
+    }
+
     let events = run_command(backend, CoreCommand::UpsertTriggerRule { rule }).await?;
     let rules = events
         .into_iter()
@@ -180,10 +237,38 @@ async fn run_triggers_add(
 
 async fn run_triggers_remove(
     id: String,
+    dry_run: bool,
+    yes: bool,
     json: bool,
     backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
+    if dry_run {
+        if json {
+            return write_json(
+                out,
+                &TriggersDryRunOutput {
+                    dry_run: true,
+                    action: "remove".to_string(),
+                    rule: None,
+                    removed_id: Some(id),
+                },
+            );
+        }
+        writeln!(out, "Dry-run preview: would remove trigger rule '{id}'.").into_diagnostic()?;
+        return Ok(());
+    }
+
+    if !yes
+        && !confirm.confirm_optional_non_tty(
+            &format!("Remove telemetry trigger rule '{id}'?"),
+            "triggers remove",
+        )?
+    {
+        return Err(CliExitError::cancelled("triggers remove aborted by user").into());
+    }
+
     let events = run_command(backend, CoreCommand::DeleteTriggerRule { id }).await?;
     let rules = events
         .into_iter()

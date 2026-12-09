@@ -62,7 +62,8 @@ pub struct DoctorReport {
 }
 
 pub async fn run(
-    args: DoctorArgs,
+    _args: DoctorArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
@@ -94,7 +95,7 @@ pub async fn run(
         macos_code_signing,
     };
 
-    if args.json {
+    if json {
         return write_json(out, &report);
     }
 

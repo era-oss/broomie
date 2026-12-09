@@ -7,34 +7,73 @@ use broomie_core::{
 use miette::{IntoDiagnostic, miette};
 
 use crate::cli::{AutostartArgs, AutostartSubcommand};
-use crate::commands::run_command;
-use crate::output::write_json;
+use crate::commands::{ConfirmPolicy, run_command};
+use crate::output::{CliExitError, write_json};
 
 /// Dispatches `broomie autostart <status|enable|disable>`.
 pub async fn run_autostart(
     args: AutostartArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     match args.command {
-        AutostartSubcommand::Status { json } => {
+        AutostartSubcommand::Status => {
             let events = run_command(backend, CoreCommand::GetAutoStartStatus).await?;
             let status = extract_autostart_status(events)?;
             write_autostart_status(out, &status, json)
         }
-        AutostartSubcommand::Enable { mode, json } => {
+        AutostartSubcommand::Enable { mode, dry_run, yes } => {
+            let mapped_mode: AutoStartMode = mode.into();
+            if dry_run {
+                let events = run_command(backend, CoreCommand::GetAutoStartStatus).await?;
+                let mut status = extract_autostart_status(events)?;
+                status.enabled = true;
+                status.mode = mapped_mode;
+                status.detail = format!(
+                    "Dry-run preview: would enable autostart ({}) — {}",
+                    format_mode(mapped_mode),
+                    status.detail
+                );
+                return write_autostart_status(out, &status, json);
+            }
+            if !yes
+                && !confirm.confirm_optional_non_tty(
+                    &format!("Enable Broomie auto-start ({})?", format_mode(mapped_mode)),
+                    "autostart enable",
+                )?
+            {
+                return Err(CliExitError::cancelled("autostart enable aborted by user").into());
+            }
             let events = run_command(
                 backend,
                 CoreCommand::SetAutoStart {
                     enabled: true,
-                    mode: mode.into(),
+                    mode: mapped_mode,
                 },
             )
             .await?;
             let status = extract_autostart_status(events)?;
             write_autostart_status(out, &status, json)
         }
-        AutostartSubcommand::Disable { json } => {
+        AutostartSubcommand::Disable { dry_run, yes } => {
+            if dry_run {
+                let events = run_command(backend, CoreCommand::GetAutoStartStatus).await?;
+                let mut status = extract_autostart_status(events)?;
+                status.enabled = false;
+                status.detail = format!(
+                    "Dry-run preview: would disable autostart — {}",
+                    status.detail
+                );
+                return write_autostart_status(out, &status, json);
+            }
+            if !yes
+                && !confirm
+                    .confirm_optional_non_tty("Disable Broomie auto-start?", "autostart disable")?
+            {
+                return Err(CliExitError::cancelled("autostart disable aborted by user").into());
+            }
             let events = run_command(
                 backend,
                 CoreCommand::SetAutoStart {

@@ -28,13 +28,15 @@ use crate::commands::scan_clean::{
     ensure_clean_did_not_fail_all, evaluate_dry_run_with_safety, extract_clean_summary,
     write_clean_human,
 };
-use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
-use crate::output::{format_bytes, pad_display, write_json};
+use crate::commands::{ConfirmPolicy, load_paths_from_source, resolve_cwd_path, run_command};
+use crate::output::{CliExitError, format_bytes, pad_display, write_json};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StartupUpdatedOutput {
     pub id: String,
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,22 +66,24 @@ pub struct RemnantCleanOutput {
 
 pub async fn run_startup(
     args: StartupArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     match args.command {
-        StartupSubcommand::List { json } => {
+        StartupSubcommand::List => {
             let entries = fetch_startup_entries(backend).await?;
             if json {
                 return write_json(out, &entries);
             }
             write_startup_human(out, &entries)
         }
-        StartupSubcommand::Enable { id, json } => {
-            set_startup_state(id, true, json, backend, out).await
+        StartupSubcommand::Enable { id, dry_run, yes } => {
+            set_startup_state(id, true, dry_run, yes, json, backend, confirm, out).await
         }
-        StartupSubcommand::Disable { id, json } => {
-            set_startup_state(id, false, json, backend, out).await
+        StartupSubcommand::Disable { id, dry_run, yes } => {
+            set_startup_state(id, false, dry_run, yes, json, backend, confirm, out).await
         }
     }
 }
@@ -97,11 +101,15 @@ async fn fetch_startup_entries(
         .ok_or_else(|| miette!("backend did not emit StartupListReady event"))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn set_startup_state(
     id: String,
     enabled: bool,
+    dry_run: bool,
+    yes: bool,
     json: bool,
     backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     let entries = fetch_startup_entries(backend).await?;
@@ -111,7 +119,51 @@ async fn set_startup_state(
         .or_else(|| entries.iter().find(|e| e.id.eq_ignore_ascii_case(&id)))
         .or_else(|| entries.iter().find(|e| e.name.eq_ignore_ascii_case(&id)))
         .cloned()
-        .ok_or_else(|| miette!("startup entry '{id}' not found"))?;
+        .ok_or_else(|| {
+            CliExitError::not_found(
+                "startup_entry_not_found",
+                format!("startup entry '{id}' not found"),
+            )
+        })?;
+
+    if dry_run {
+        if json {
+            return write_json(
+                out,
+                &StartupUpdatedOutput {
+                    id: entry.id,
+                    enabled,
+                    dry_run: true,
+                },
+            );
+        }
+        let target_state = if enabled { "enabled" } else { "disabled" };
+        writeln!(
+            out,
+            "Dry-run preview: startup entry '{}' would be {}.",
+            entry.id, target_state
+        )
+        .into_diagnostic()?;
+        return Ok(());
+    }
+
+    let action_label = if enabled { "Enable" } else { "Disable" };
+    let scope_label = if enabled {
+        "startup enable"
+    } else {
+        "startup disable"
+    };
+    if !yes
+        && !confirm.confirm_optional_non_tty(
+            &format!(
+                "{action_label} startup entry '{}' ({})?",
+                entry.name, entry.id
+            ),
+            scope_label,
+        )?
+    {
+        return Err(CliExitError::cancelled(format!("{scope_label} aborted by user")).into());
+    }
 
     let events = run_command(backend, CoreCommand::SetStartupEnabled { entry, enabled }).await?;
 
@@ -129,6 +181,7 @@ async fn set_startup_state(
             &StartupUpdatedOutput {
                 id: updated_id,
                 enabled: updated_enabled,
+                dry_run: false,
             },
         );
     }
@@ -148,6 +201,7 @@ async fn set_startup_state(
 
 pub async fn run_uninstall(
     args: UninstallArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
@@ -155,7 +209,7 @@ pub async fn run_uninstall(
     if let Some(sub) = args.command {
         return match sub {
             UninstallSubcommand::Trace(trace_args) => {
-                run_uninstall_trace(trace_args.command, backend, out).await
+                run_uninstall_trace(trace_args.command, json, backend, out).await
             }
         };
     }
@@ -182,7 +236,7 @@ pub async fn run_uninstall(
             });
         }
 
-        if args.json {
+        if json {
             return write_json(out, &entries);
         }
         return write_orphaned_app_data_human(out, &entries);
@@ -196,7 +250,7 @@ pub async fn run_uninstall(
             app_identifier,
             args.dry_run,
             args.yes,
-            args.json,
+            json,
             backend,
             confirm,
             out,
@@ -206,16 +260,8 @@ pub async fn run_uninstall(
 
     if let Some(raw_target) = args.force {
         let target = resolve_cwd_path(raw_target)?;
-        return run_forced_uninstall(
-            target,
-            args.dry_run,
-            args.yes,
-            args.json,
-            backend,
-            confirm,
-            out,
-        )
-        .await;
+        return run_forced_uninstall(target, args.dry_run, args.yes, json, backend, confirm, out)
+            .await;
     }
 
     let Some(app_identifier) = args.app else {
@@ -230,7 +276,7 @@ pub async fn run_uninstall(
             .ok_or_else(|| miette!("backend did not emit UninstallerReady event"))?;
 
         let output = UninstallerListOutput { apps, remnants };
-        if args.json {
+        if json {
             return write_json(out, &output);
         }
         return write_uninstaller_list_human(out, &output);
@@ -265,7 +311,7 @@ pub async fn run_uninstall(
             });
 
         if !has_matching_app && remnants.is_empty() {
-            if args.json {
+            if json {
                 return write_json(
                     out,
                     &UninstallOutput {
@@ -301,7 +347,7 @@ pub async fn run_uninstall(
         };
         let prompt = format!("Proceed to uninstall '{app_identifier}' ({scope})?");
         if !confirm.confirm_destructive(&prompt, mode)? {
-            return Err(miette!("uninstall aborted by user"));
+            return Err(CliExitError::cancelled("uninstall aborted by user").into());
         }
     }
 
@@ -338,7 +384,7 @@ pub async fn run_uninstall(
 
     let summary = summary.ok_or_else(|| miette!("backend did not emit CleanCompleted event"))?;
 
-    if args.json {
+    if json {
         write_json(
             out,
             &UninstallOutput {
@@ -415,6 +461,7 @@ struct InstallTraceDeletedOutput {
 
 async fn run_uninstall_trace(
     cmd: UninstallTraceSubcommand,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
@@ -423,7 +470,6 @@ async fn run_uninstall_trace(
             label,
             roots,
             out: out_file,
-            json,
         } => {
             let resolved_roots = if roots.is_empty() {
                 None
@@ -481,11 +527,7 @@ async fn run_uninstall_trace(
             }
             Ok(())
         }
-        UninstallTraceSubcommand::Diff {
-            app_name,
-            baseline,
-            json,
-        } => {
+        UninstallTraceSubcommand::Diff { app_name, baseline } => {
             let baseline_path = resolve_cwd_path(baseline)?;
             let raw = std::fs::read_to_string(&baseline_path).into_diagnostic()?;
             let before: InstallSnapshot = serde_json::from_str(&raw).into_diagnostic()?;
@@ -511,7 +553,7 @@ async fn run_uninstall_trace(
 
             write_install_diff_human(out, &report)
         }
-        UninstallTraceSubcommand::List { limit, json } => {
+        UninstallTraceSubcommand::List { limit } => {
             let events = run_command(backend, CoreCommand::ListInstallTraces { limit }).await?;
             let traces: Vec<InstallTraceRecord> = events
                 .into_iter()
@@ -527,7 +569,7 @@ async fn run_uninstall_trace(
 
             write_install_traces_list_human(out, &traces)
         }
-        UninstallTraceSubcommand::Delete { id, json } => {
+        UninstallTraceSubcommand::Delete { id } => {
             let events = run_command(backend, CoreCommand::DeleteInstallTrace { id }).await?;
             let (id, deleted) = events
                 .into_iter()
@@ -538,14 +580,21 @@ async fn run_uninstall_trace(
                 .ok_or_else(|| miette!("backend did not emit InstallTraceDeleted event"))?;
 
             let payload = InstallTraceDeletedOutput { id, deleted };
+            if !payload.deleted {
+                if !json {
+                    writeln!(out, "Install trace '{}' was not found.", payload.id)
+                        .into_diagnostic()?;
+                }
+                return Err(CliExitError::not_found(
+                    "install_trace_not_found",
+                    format!("install trace '{}' was not found", payload.id),
+                )
+                .into());
+            }
             if json {
                 return write_json(out, &payload);
             }
-            if payload.deleted {
-                writeln!(out, "Deleted install trace '{}'.", payload.id).into_diagnostic()?;
-            } else {
-                writeln!(out, "Install trace '{}' was not found.", payload.id).into_diagnostic()?;
-            }
+            writeln!(out, "Deleted install trace '{}'.", payload.id).into_diagnostic()?;
             Ok(())
         }
     }
@@ -953,12 +1002,13 @@ fn write_remnant_preview_human(out: &mut dyn Write, remnants: &[AppRemnant]) -> 
 /// Runs `broomie privacy <domains|traces>`.
 pub async fn run_privacy(
     args: PrivacyArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     match args.command {
-        PrivacySubcommand::Domains { json } => {
+        PrivacySubcommand::Domains => {
             let events = run_command(backend, CoreCommand::InspectBrowserDomainStorage).await?;
             let entries = events
                 .into_iter()
@@ -977,7 +1027,6 @@ pub async fn run_privacy(
             clean,
             dry_run,
             yes,
-            json,
         } => {
             let events = run_command(backend, CoreCommand::ScanOsTraces).await?;
             let entries = events
@@ -1076,18 +1125,35 @@ fn write_os_traces_human(out: &mut dyn Write, entries: &[OsTraceEntry]) -> miett
     Ok(())
 }
 
-/// Runs `broomie scrub <PATHS...> [--inspect] [--dry-run] [-y/--yes] [--json]`.
+/// Runs `broomie scrub [PATHS...] [--paths-from FILE|-] [-0] [--inspect] [--dry-run] [-y/--yes]`.
 pub async fn run_scrub(
     args: ScrubArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    let resolved_paths = args
-        .paths
-        .into_iter()
-        .map(resolve_cwd_path)
-        .collect::<miette::Result<Vec<_>>>()?;
+    let mut raw_paths = args.paths;
+    if let Some(ref source) = args.paths_from {
+        raw_paths.extend(load_paths_from_source(source, args.null_delimited)?);
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut resolved_paths = Vec::with_capacity(raw_paths.len());
+    for raw in raw_paths {
+        let resolved = resolve_cwd_path(raw)?;
+        if seen.insert(resolved.clone()) {
+            resolved_paths.push(resolved);
+        }
+    }
+
+    if resolved_paths.is_empty() {
+        return Err(CliExitError::usage(
+            "scrub_missing_paths",
+            "no target paths provided (pass positional <PATHS>... or non-empty --paths-from)",
+        )
+        .into());
+    }
 
     if args.inspect {
         let mut reports = Vec::with_capacity(resolved_paths.len());
@@ -1103,7 +1169,7 @@ pub async fn run_scrub(
             reports.push(report);
         }
 
-        if args.json {
+        if json {
             return write_json(out, &reports);
         }
         return write_metadata_inspect_human(out, &reports);
@@ -1115,7 +1181,7 @@ pub async fn run_scrub(
             resolved_paths.len()
         );
         if !confirm.confirm_action(&prompt, "metadata scrub")? {
-            return Err(miette!("metadata scrub aborted by user"));
+            return Err(CliExitError::cancelled("metadata scrub aborted by user").into());
         }
     }
 
@@ -1135,7 +1201,7 @@ pub async fn run_scrub(
         })
         .ok_or_else(|| miette!("backend did not emit MetadataScrubCompleted event"))?;
 
-    if args.json {
+    if json {
         return write_json(out, &results);
     }
     write_metadata_scrub_human(out, &results)
@@ -1210,11 +1276,12 @@ fn write_metadata_scrub_human(
 /// Runs `broomie sanitize <probe>`.
 pub async fn run_sanitize(
     args: SanitizeArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     match args.command {
-        SanitizeSubcommand::Probe { path, json } => {
+        SanitizeSubcommand::Probe { path } => {
             let resolved = resolve_cwd_path(path)?;
             let events = run_command(
                 backend,
@@ -1311,11 +1378,12 @@ fn write_privacy_domains_human(
 /// Runs `broomie extensions <list>`.
 pub async fn run_extensions(
     args: ExtensionsArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     match args.command {
-        ExtensionsSubcommand::List { json } => {
+        ExtensionsSubcommand::List => {
             let events = run_command(backend, CoreCommand::ListBrowserExtensions).await?;
             let extensions = events
                 .into_iter()
