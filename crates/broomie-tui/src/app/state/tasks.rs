@@ -229,6 +229,12 @@ pub enum BusyOp {
     RemoteUpgradeApply,
     EcmpTraceroute,
     PrometheusMetrics,
+    // M4 Track C & D ops
+    DiskForecast,
+    StoragePools,
+    NixGcRoots,
+    FleetStatus,
+    FleetProposals,
 }
 
 impl BusyOp {
@@ -589,6 +595,11 @@ impl BusyOp {
             Self::RemoteUpgradeApply => TaskKind::ApplyRemoteUpgrade,
             Self::EcmpTraceroute => TaskKind::RunEcmpTraceroute,
             Self::PrometheusMetrics => TaskKind::RenderPrometheusMetrics,
+            Self::DiskForecast => TaskKind::ForecastDiskExhaustion,
+            Self::StoragePools => TaskKind::InspectStoragePools,
+            Self::NixGcRoots => TaskKind::InspectNixGcRoots,
+            Self::FleetStatus => TaskKind::RunFleetStatus,
+            Self::FleetProposals => TaskKind::RunFleetProposals,
         }
     }
 
@@ -613,9 +624,11 @@ impl BusyOp {
             Self::DiskDuplicates | Self::ZeroLossDedupe => "disk.duplicates",
             Self::DiskMediaDuplicates => "disk.media_duplicates",
             Self::DiskBrokenFiles => "disk.empty_broken",
-            Self::AiModels | Self::AgentStorage | Self::GitHygiene | Self::DevInfra => {
-                "tab.dev_caches"
-            }
+            Self::AiModels
+            | Self::AgentStorage
+            | Self::GitHygiene
+            | Self::DevInfra
+            | Self::NixGcRoots => "tab.dev_caches",
             Self::RecoveryDdrescue
             | Self::RecoveryDdrescueDomainMap
             | Self::RecoveryDdrescueFill => "recovery.ddrescue.title",
@@ -668,10 +681,13 @@ impl BusyOp {
             | Self::UniversalUpgradeApply
             | Self::RemoteUpgradePlan
             | Self::RemoteUpgradeApply
+            | Self::FleetStatus
+            | Self::FleetProposals
             | Self::Optimizations
             | Self::PersistenceAudit
             | Self::SecretHygiene
             | Self::PrivacyPermissions => "tab.tools",
+            Self::DiskForecast | Self::StoragePools => "tab.monitor",
             Self::DiagnosticLogs | Self::AuditLogs => "tab.logs",
             Self::DaemonControl => "hud.jobs",
             _ => "status.scanning",

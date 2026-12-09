@@ -308,6 +308,12 @@ pub enum Action {
     PromptRemoteUpgrade,
     ApplyRemoteUpgrade { dry_run: bool },
     PromptRemoteDiskSsh,
+    // M4 Track C & D actions
+    ForecastDiskExhaustion,
+    InspectStoragePools,
+    InspectNixGcRoots,
+    RunFleetStatus,
+    RunFleetProposals,
     // Feature-parity sync Waves 1, 2, 3
     ToggleUiMode,
     ToggleLargeIncludeCloud,
@@ -1263,6 +1269,42 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         }
         KeyCode::Char('A') if state.active_tab == TabId::Monitor && !in_radar => {
             Action::ApplyRemoteUpgrade { dry_run: false }
+        }
+        KeyCode::Char('D')
+            if (state.active_tab == TabId::Monitor && !in_radar)
+                || state.active_tab == TabId::Dashboard =>
+        {
+            Action::ForecastDiskExhaustion
+        }
+        KeyCode::Char('Z') if state.active_tab == TabId::Monitor && !in_radar => {
+            Action::InspectStoragePools
+        }
+        KeyCode::Char('Y') if state.active_tab == TabId::Monitor && !in_radar => {
+            Action::RunFleetStatus
+        }
+        KeyCode::Char('Q') if state.active_tab == TabId::Monitor && !in_radar => {
+            Action::RunFleetProposals
+        }
+        KeyCode::Char('F')
+            if is_disk
+                && matches!(
+                    state.disk_subview,
+                    DiskSubView::Tree | DiskSubView::Insights
+                ) =>
+        {
+            Action::ForecastDiskExhaustion
+        }
+        KeyCode::Char('C') if is_disk && state.disk_subview == DiskSubView::Insights => {
+            Action::InspectStoragePools
+        }
+        KeyCode::Char('Q') if is_disk && state.disk_subview == DiskSubView::Insights => {
+            Action::RunFleetStatus
+        }
+        KeyCode::Char('N')
+            if state.active_tab == TabId::DevCaches
+                && state.dev_subview == DevSubView::DevInfra =>
+        {
+            Action::InspectNixGcRoots
         }
 
         // System Helper controls in Settings (`H` refresh status, `i` install, `u` uninstall, `D` dry-run install)

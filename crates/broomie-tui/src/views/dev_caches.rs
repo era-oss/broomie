@@ -1,6 +1,6 @@
 use broomie_core::cleaners::{
-    AgentStorageKind, AndroidGradleKind, CleanItem, ContainerRuntimeKind, ProjectActivityStatus,
-    ToolchainStoreKind, VmDiskRuntime, XcodeArtifactKind,
+    AgentStorageKind, AndroidGradleKind, CleanItem, ContainerRuntimeKind, NixGcRootPinKind,
+    ProjectActivityStatus, ToolchainStoreKind, VmDiskRuntime, XcodeArtifactKind,
 };
 use broomie_core::{DeletionMode, Language};
 use ratatui::Frame;
@@ -1852,17 +1852,21 @@ fn render_dev_infra_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
         inner
     };
 
-    let Some(inv) = &state.dev_infra else {
+    if state.dev_infra.is_none() && state.nix_gc_roots.is_none() {
         state.list_body_area = Rect::default();
         state.dev_infra_list_state.select(None);
         frame.render_widget(
-            Paragraph::new(tr(state.language, "cleaner.no_scan"))
-                .style(palette.muted_style())
-                .wrap(Wrap { trim: false }),
+            Paragraph::new(format!(
+                "{}\n[N] {}",
+                tr(state.language, "cleaner.no_scan"),
+                tr(state.language, "tui_m.nix.empty")
+            ))
+            .style(palette.muted_style())
+            .wrap(Wrap { trim: false }),
             body_area,
         );
         return;
-    };
+    }
 
     if rows.is_empty() {
         state.list_body_area = Rect::default();
@@ -1886,32 +1890,32 @@ fn render_dev_infra_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
     );
     let items: Vec<ListItem<'_>> = rows[start..end]
         .iter()
-        .map(|row| match *row {
+        .filter_map(|row| match *row {
             DevInfraRow::Xcode(idx) => {
-                let e = &inv.xcode.entries[idx];
-                ListItem::new(Line::from(vec![
+                let e = state.dev_infra.as_ref()?.xcode.entries.get(idx)?;
+                Some(ListItem::new(Line::from(vec![
                     Span::styled("[Xcode] ", Style::default().fg(palette.info)),
                     Span::raw(format!(
                         "{} ({})",
                         e.name,
                         format_bytes_for(state.language, e.size_bytes)
                     )),
-                ]))
+                ])))
             }
             DevInfraRow::AndroidGradle(idx) => {
-                let e = &inv.android_gradle.entries[idx];
-                ListItem::new(Line::from(vec![
+                let e = state.dev_infra.as_ref()?.android_gradle.entries.get(idx)?;
+                Some(ListItem::new(Line::from(vec![
                     Span::styled("[Android/Gradle] ", Style::default().fg(palette.info)),
                     Span::raw(format!(
                         "{} ({})",
                         e.name,
                         format_bytes_for(state.language, e.size_bytes)
                     )),
-                ]))
+                ])))
             }
             DevInfraRow::Toolchain(idx) => {
-                let t = &inv.toolchains.entries[idx];
-                ListItem::new(Line::from(vec![
+                let t = state.dev_infra.as_ref()?.toolchains.entries.get(idx)?;
+                Some(ListItem::new(Line::from(vec![
                     Span::styled(
                         format!("[{}] ", format_toolchain_kind(t.kind, state.language)),
                         Style::default().fg(palette.accent_secondary),
@@ -1928,15 +1932,16 @@ fn render_dev_infra_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
                             ),
                         ],
                     )),
-                ]))
+                ])))
             }
             DevInfraRow::ContainerSummary => {
+                let inv = state.dev_infra.as_ref()?;
                 let rt = inv
                     .containers
                     .runtime
                     .map(format_container_runtime)
                     .unwrap_or_else(|| tr(state.language, "tui.widget.container"));
-                ListItem::new(Line::from(vec![
+                Some(ListItem::new(Line::from(vec![
                     Span::styled(
                         format!("[{}] ", tr(state.language, "dev_infra.containers")),
                         Style::default().fg(palette.warning),
@@ -1955,11 +1960,11 @@ fn render_dev_infra_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
                             ),
                         ],
                     )),
-                ]))
+                ])))
             }
             DevInfraRow::ContainerImage(idx) => {
-                let img = &inv.containers.images[idx];
-                ListItem::new(Line::from(vec![
+                let img = state.dev_infra.as_ref()?.containers.images.get(idx)?;
+                Some(ListItem::new(Line::from(vec![
                     Span::styled(
                         tr(state.language, "tui_m.dev_container_img_tag"),
                         palette.muted_style(),
@@ -1970,11 +1975,11 @@ fn render_dev_infra_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
                         img.tag,
                         format_bytes_for(state.language, img.size_bytes)
                     )),
-                ]))
+                ])))
             }
             DevInfraRow::ContainerVolume(idx) => {
-                let vol = &inv.containers.volumes[idx];
-                ListItem::new(Line::from(vec![
+                let vol = state.dev_infra.as_ref()?.containers.volumes.get(idx)?;
+                Some(ListItem::new(Line::from(vec![
                     Span::styled(
                         tr(state.language, "tui_m.dev_container_vol_tag"),
                         palette.muted_style(),
@@ -1988,11 +1993,11 @@ fn render_dev_infra_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
                             ("links", &vol.links.to_string()),
                         ],
                     )),
-                ]))
+                ])))
             }
             DevInfraRow::VmDisk(idx) => {
-                let disk = &inv.vm_disks.disks[idx];
-                ListItem::new(Line::from(vec![
+                let disk = state.dev_infra.as_ref()?.vm_disks.disks.get(idx)?;
+                Some(ListItem::new(Line::from(vec![
                     Span::styled(
                         format!("[{}] ", format_vm_runtime(disk.runtime)),
                         Style::default()
@@ -2014,7 +2019,35 @@ fn render_dev_infra_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
                             ),
                         ],
                     )),
-                ]))
+                ])))
+            }
+            DevInfraRow::NixGcRoot(idx) => {
+                let pin = state.nix_gc_roots.as_ref()?.pins.get(idx)?;
+                let kind_lbl = format_nix_pin_kind(pin.pin_kind);
+                let label = pin
+                    .project_dir
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| pin.target_path.display().to_string());
+                let dangling_tag = if !pin.target_exists {
+                    format!(" [{}]", tr(state.language, "tui_m.nix.dangling"))
+                } else {
+                    String::new()
+                };
+                Some(ListItem::new(Line::from(vec![
+                    Span::styled(
+                        format!("[Nix:{kind_lbl}] "),
+                        Style::default().fg(if pin.target_exists {
+                            palette.info
+                        } else {
+                            palette.warning
+                        }),
+                    ),
+                    Span::raw(format!(
+                        "{label} ({}){dangling_tag}",
+                        format_bytes_for(state.language, pin.store_bytes)
+                    )),
+                ])))
             }
         })
         .collect();
@@ -2052,7 +2085,7 @@ fn render_dev_infra_inspector(
         return;
     }
 
-    let Some(inv) = &state.dev_infra else {
+    if state.dev_infra.is_none() && state.nix_gc_roots.is_none() {
         frame.render_widget(
             Paragraph::new(tr(state.language, "cleaner.no_scan"))
                 .style(palette.muted_style())
@@ -2060,7 +2093,7 @@ fn render_dev_infra_inspector(
             inner,
         );
         return;
-    };
+    }
 
     let rows = state.dev_infra_rows();
     let Some(row) = rows
@@ -2082,7 +2115,13 @@ fn render_dev_infra_inspector(
     );
     match row {
         DevInfraRow::Xcode(idx) => {
-            let e = &inv.xcode.entries[idx];
+            let Some(e) = state
+                .dev_infra
+                .as_ref()
+                .and_then(|inv| inv.xcode.entries.get(idx))
+            else {
+                return;
+            };
             lines.push(Line::from(Span::styled(
                 e.name.clone(),
                 palette.title_style(),
@@ -2112,7 +2151,13 @@ fn render_dev_infra_inspector(
             lines.push(Line::from(e.note.clone()));
         }
         DevInfraRow::AndroidGradle(idx) => {
-            let e = &inv.android_gradle.entries[idx];
+            let Some(e) = state
+                .dev_infra
+                .as_ref()
+                .and_then(|inv| inv.android_gradle.entries.get(idx))
+            else {
+                return;
+            };
             lines.push(Line::from(Span::styled(
                 e.name.clone(),
                 palette.title_style(),
@@ -2145,7 +2190,13 @@ fn render_dev_infra_inspector(
             lines.push(Line::from(e.note.clone()));
         }
         DevInfraRow::Toolchain(idx) => {
-            let t = &inv.toolchains.entries[idx];
+            let Some(t) = state
+                .dev_infra
+                .as_ref()
+                .and_then(|inv| inv.toolchains.entries.get(idx))
+            else {
+                return;
+            };
             lines.push(Line::from(Span::styled(
                 t.name.clone(),
                 palette.title_style(),
@@ -2170,6 +2221,9 @@ fn render_dev_infra_inspector(
             lines.push(Line::from(t.note.clone()));
         }
         DevInfraRow::ContainerSummary => {
+            let Some(inv) = state.dev_infra.as_ref() else {
+                return;
+            };
             lines.push(Line::from(Span::styled(
                 tr(state.language, "dev_infra.containers"),
                 palette.title_style(),
@@ -2208,7 +2262,13 @@ fn render_dev_infra_inspector(
             }
         }
         DevInfraRow::ContainerImage(idx) => {
-            let img = &inv.containers.images[idx];
+            let Some(img) = state
+                .dev_infra
+                .as_ref()
+                .and_then(|inv| inv.containers.images.get(idx))
+            else {
+                return;
+            };
             lines.push(Line::from(Span::styled(
                 format!("{}:{}", img.repository, img.tag),
                 palette.title_style(),
@@ -2226,7 +2286,13 @@ fn render_dev_infra_inspector(
             )));
         }
         DevInfraRow::ContainerVolume(idx) => {
-            let vol = &inv.containers.volumes[idx];
+            let Some(vol) = state
+                .dev_infra
+                .as_ref()
+                .and_then(|inv| inv.containers.volumes.get(idx))
+            else {
+                return;
+            };
             lines.push(Line::from(Span::styled(
                 vol.name.clone(),
                 palette.title_style(),
@@ -2248,7 +2314,13 @@ fn render_dev_infra_inspector(
             )));
         }
         DevInfraRow::VmDisk(idx) => {
-            let disk = &inv.vm_disks.disks[idx];
+            let Some(disk) = state
+                .dev_infra
+                .as_ref()
+                .and_then(|inv| inv.vm_disks.disks.get(idx))
+            else {
+                return;
+            };
             lines.push(Line::from(Span::styled(
                 tr(state.language, "dev_infra.vm_disks"),
                 palette.title_style(),
@@ -2295,7 +2367,78 @@ fn render_dev_infra_inspector(
                 )));
             }
         }
+        DevInfraRow::NixGcRoot(idx) => {
+            let Some(nix) = state.nix_gc_roots.as_ref() else {
+                return;
+            };
+            let Some(pin) = nix.pins.get(idx) else {
+                return;
+            };
+            lines.push(Line::from(Span::styled(
+                tr(state.language, "tui_m.nix.title"),
+                palette.title_style(),
+            )));
+            lines.push(Line::from(Span::styled(
+                tr_fmt(
+                    state.language,
+                    "tui_m.nix.summary",
+                    &[
+                        ("count", &nix.pins.len().to_string()),
+                        (
+                            "bytes",
+                            &format_bytes_for(state.language, nix.total_pinned_store_bytes),
+                        ),
+                        ("dangling", &nix.dangling_pins.to_string()),
+                    ],
+                ),
+                palette.muted_style(),
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(format!(
+                "{lbl_kind}: {}",
+                format_nix_pin_kind(pin.pin_kind)
+            )));
+            if let Some(proj) = &pin.project_dir {
+                lines.push(Line::from(format!("{lbl_path}: {}", proj.display())));
+            }
+            lines.push(Line::from(format!(
+                "GC Root: {} -> {}",
+                pin.gcroot_link.display(),
+                pin.target_path.display()
+            )));
+            if let Some(store) = &pin.store_path {
+                lines.push(Line::from(format!("{lbl_store}: {}", store.display())));
+            }
+            lines.push(Line::from(format!(
+                "{lbl_sz}: {}",
+                format_bytes_for(state.language, pin.store_bytes)
+            )));
+            if !pin.target_exists {
+                lines.push(Line::from(Span::styled(
+                    format!("! {}", tr(state.language, "tui_m.nix.dangling")),
+                    Style::default().fg(palette.warning),
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(pin.explanation.clone()));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!("[N] {}", tr(state.language, "tui_m.nix.empty")),
+                palette.muted_style(),
+            )));
+        }
     }
 
     super::render_inspector_paragraph(frame, inner, lines, state, None);
+}
+
+fn format_nix_pin_kind(kind: NixGcRootPinKind) -> &'static str {
+    match kind {
+        NixGcRootPinKind::Direnv => ".direnv",
+        NixGcRootPinKind::Devenv => ".devenv",
+        NixGcRootPinKind::Devbox => ".devbox",
+        NixGcRootPinKind::Lorri => "lorri",
+        NixGcRootPinKind::ResultSymlink => "result",
+        NixGcRootPinKind::Other => "other",
+    }
 }

@@ -997,7 +997,17 @@ impl AppState {
                     && !self.is_scan_active(BusyOp::DevInfra, Some("scan.dev_infra")) =>
             {
                 self.start_busy(BusyOp::DevInfra, Some(scan_label));
-                vec![TuiEffect::DispatchCore(CoreCommand::ScanDevInfra)]
+                let mut eff = vec![TuiEffect::DispatchCore(CoreCommand::ScanDevInfra)];
+                if self.nix_gc_roots.is_none()
+                    && !self.is_scan_active(BusyOp::NixGcRoots, Some("scan.nix_gcroots"))
+                {
+                    self.start_busy(
+                        BusyOp::NixGcRoots,
+                        Some(tr(self.language, "tui_m.nix.title").to_string()),
+                    );
+                    eff.push(TuiEffect::DispatchCore(CoreCommand::InspectNixGcRoots));
+                }
+                eff
             }
             _ => Vec::new(),
         }

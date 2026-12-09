@@ -121,6 +121,65 @@ impl GuiState {
                 self.mark_section_loaded(GuiSection::Agents);
                 self.busy = false;
             }
+            CoreEvent::DiskForecastReady(report) => {
+                if let (Some(mount), Some(days)) =
+                    (&report.soonest_exhaustion_mount, report.min_days_remaining)
+                {
+                    self.status_message = tr_fmt(
+                        lang,
+                        "gui_m.forecast.soonest",
+                        &[("mount", mount), ("days", &format!("{days:.1}"))],
+                    );
+                }
+                self.disk_forecast = Some(report.clone());
+                self.mark_section_loaded(GuiSection::Monitor);
+                self.busy = false;
+            }
+            CoreEvent::StoragePoolsInspected(report) => {
+                self.status_message =
+                    tr_plural_fmt(lang, "gui_p.pools.inspected_count", report.pools.len(), &[]);
+                self.pool_health = Some(report.clone());
+                self.mark_section_loaded(GuiSection::Monitor);
+                self.busy = false;
+            }
+            CoreEvent::NixGcRootsInspected(report) => {
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.nix.summary",
+                    &[
+                        ("count", &report.pins.len().to_string()),
+                        ("bytes", &format_bytes(report.total_pinned_store_bytes)),
+                        ("dangling", &report.dangling_pins.to_string()),
+                    ],
+                );
+                self.nix_gc_roots = Some(report.clone());
+                self.mark_section_loaded(GuiSection::DevCaches);
+                self.busy = false;
+            }
+            CoreEvent::FleetStatusReady(report) => {
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.fleet.summary",
+                    &[
+                        ("reachable", &report.reachable_hosts.to_string()),
+                        ("total", &report.total_hosts.to_string()),
+                        ("json", &report.structured_json_hosts.to_string()),
+                        ("agentless", &report.agentless_fallback_hosts.to_string()),
+                    ],
+                );
+                self.fleet_status = Some(report.clone());
+                self.busy = false;
+            }
+            CoreEvent::FleetProposalsReady(report) => {
+                self.status_message = tr_plural_fmt(
+                    lang,
+                    "gui_p.fleet.proposals_count",
+                    report.proposals.len(),
+                    &[],
+                );
+                self.fleet_proposals = Some(report.clone());
+                self.busy = false;
+            }
             _ => {}
         }
     }

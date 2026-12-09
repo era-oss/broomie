@@ -263,6 +263,10 @@ pub(super) fn try_dispatch_sync(gui: &mut GuiState, action: &GuiAction) -> bool 
             gui.settings_draft.pre_mutation_policy.mode = *mode;
             true
         }
+        GuiAction::SetFleetTagFilter(tag) => {
+            gui.fleet_tag_filter = tag.clone();
+            true
+        }
         _ => false,
     }
 }
@@ -327,7 +331,12 @@ pub(super) fn try_dispatch_headless(
         | GuiAction::RefreshBackupAudit
         | GuiAction::AssessAiModelsVramFit
         | GuiAction::DedupeAllAiModelWeights
-        | GuiAction::EvaluateAgentQuotas => DispatchOutcome::Handled,
+        | GuiAction::EvaluateAgentQuotas
+        | GuiAction::ForecastDiskExhaustion
+        | GuiAction::InspectStoragePools
+        | GuiAction::InspectNixGcRoots
+        | GuiAction::RunFleetStatus
+        | GuiAction::RunFleetProposals => DispatchOutcome::Handled,
         other => DispatchOutcome::Unhandled(other),
     }
 }
@@ -560,6 +569,55 @@ pub(super) fn try_dispatch_live(
         }
         GuiAction::EvaluateAgentQuotas => {
             let _ = s.try_spawn_scan_cmd(TaskSlot::Agents, CoreCommand::EvaluateAgentQuotas, true);
+            DispatchOutcome::Handled
+        }
+        GuiAction::ForecastDiskExhaustion => {
+            let _ = s.try_spawn_scan_cmd(
+                TaskSlot::MonitorProbe,
+                CoreCommand::ForecastDiskExhaustion {
+                    mount: None,
+                    lookback_days: None,
+                },
+                true,
+            );
+            DispatchOutcome::Handled
+        }
+        GuiAction::InspectStoragePools => {
+            let _ = s.try_spawn_scan_cmd(
+                TaskSlot::MonitorProbe,
+                CoreCommand::InspectStoragePools,
+                true,
+            );
+            DispatchOutcome::Handled
+        }
+        GuiAction::InspectNixGcRoots => {
+            let _ = s.try_spawn_scan_cmd(TaskSlot::DevInfra, CoreCommand::InspectNixGcRoots, true);
+            DispatchOutcome::Handled
+        }
+        GuiAction::RunFleetStatus => {
+            let tag = (!s.gui.fleet_tag_filter.trim().is_empty())
+                .then(|| s.gui.fleet_tag_filter.trim().to_string());
+            let _ = s.try_spawn_scan_cmd(
+                TaskSlot::DiskMeta,
+                CoreCommand::RunFleetStatus {
+                    inventory_path: s.gui.config.fleet_inventory_path.clone(),
+                    tag,
+                },
+                true,
+            );
+            DispatchOutcome::Handled
+        }
+        GuiAction::RunFleetProposals => {
+            let tag = (!s.gui.fleet_tag_filter.trim().is_empty())
+                .then(|| s.gui.fleet_tag_filter.trim().to_string());
+            let _ = s.try_spawn_scan_cmd(
+                TaskSlot::DiskMeta,
+                CoreCommand::RunFleetProposals {
+                    inventory_path: s.gui.config.fleet_inventory_path.clone(),
+                    tag,
+                },
+                true,
+            );
             DispatchOutcome::Handled
         }
         other => DispatchOutcome::Unhandled(other),

@@ -468,6 +468,14 @@ impl AppState {
                         },
                     ));
                 }
+                if self.disk_forecast.is_none() {
+                    eff.push(TuiEffect::DispatchCore(
+                        CoreCommand::ForecastDiskExhaustion {
+                            mount: None,
+                            lookback_days: None,
+                        },
+                    ));
+                }
                 eff
             }
             TabId::Monitor => vec![
@@ -480,6 +488,11 @@ impl AppState {
                 }),
                 TuiEffect::DispatchCore(CoreCommand::SampleDeepSensors),
                 TuiEffect::DispatchCore(CoreCommand::ProfileBootTime),
+                TuiEffect::DispatchCore(CoreCommand::ForecastDiskExhaustion {
+                    mount: None,
+                    lookback_days: None,
+                }),
+                TuiEffect::DispatchCore(CoreCommand::InspectStoragePools),
             ],
             TabId::Cleaner => {
                 let mut eff = if !self.cleaner_scanned {
@@ -621,6 +634,19 @@ impl AppState {
                                         scanned_bytes,
                                         cloud_apparent_bytes,
                                     },
+                                ));
+                            }
+                            if self.disk_forecast.is_none() {
+                                effects.push(TuiEffect::DispatchCore(
+                                    CoreCommand::ForecastDiskExhaustion {
+                                        mount: None,
+                                        lookback_days: None,
+                                    },
+                                ));
+                            }
+                            if self.pool_health.is_none() {
+                                effects.push(TuiEffect::DispatchCore(
+                                    CoreCommand::InspectStoragePools,
                                 ));
                             }
                         }
@@ -889,7 +915,15 @@ impl AppState {
                         return Vec::new();
                     }
                     self.start_busy(BusyOp::DevInfra, Some(scan_label));
-                    vec![TuiEffect::DispatchCore(CoreCommand::ScanDevInfra)]
+                    let mut eff = vec![TuiEffect::DispatchCore(CoreCommand::ScanDevInfra)];
+                    if !self.is_scan_active(BusyOp::NixGcRoots, Some("scan.nix_gcroots")) {
+                        self.start_busy(
+                            BusyOp::NixGcRoots,
+                            Some(tr(self.language, "tui_m.nix.title").to_string()),
+                        );
+                        eff.push(TuiEffect::DispatchCore(CoreCommand::InspectNixGcRoots));
+                    }
+                    eff
                 }
             },
             TabId::Disk | TabId::Dupes => {
@@ -1032,6 +1066,11 @@ impl AppState {
                         }),
                         TuiEffect::DispatchCore(CoreCommand::SampleDeepSensors),
                         TuiEffect::DispatchCore(CoreCommand::ProfileBootTime),
+                        TuiEffect::DispatchCore(CoreCommand::ForecastDiskExhaustion {
+                            mount: None,
+                            lookback_days: None,
+                        }),
+                        TuiEffect::DispatchCore(CoreCommand::InspectStoragePools),
                     ]
                 }
             }

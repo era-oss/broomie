@@ -16,6 +16,7 @@ mod large_old;
 mod space_lens;
 
 pub(crate) use basket::render_sticky_collector_basket_dock;
+pub(crate) use insights::render_fleet_overview_card;
 pub(crate) use large_old::render_sticky_large_old_dock;
 
 use std::borrow::Cow;

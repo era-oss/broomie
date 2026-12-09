@@ -369,6 +369,9 @@ pub(super) fn render_insights_inspector(
     let mut lines: Vec<Line<'static>> = Vec::new();
     append_hidden_space_insights_lines(&mut lines, state, &palette);
     append_volume_space_breakdown_lines(&mut lines, state, &palette);
+    crate::views::monitor::intel_triggers::append_disk_forecast_lines(&mut lines, state, &palette);
+    crate::views::monitor::intel_triggers::append_storage_pools_lines(&mut lines, state, &palette);
+    crate::views::monitor::intel_triggers::append_fleet_overview_lines(&mut lines, state, &palette);
     append_package_ownership_lines(&mut lines, state, &palette);
     append_disk_snapshots_lines(&mut lines, state, &palette);
     append_btrfs_compsize_lines(&mut lines, state, &palette);

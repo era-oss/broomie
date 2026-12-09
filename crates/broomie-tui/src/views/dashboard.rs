@@ -450,6 +450,27 @@ fn render_disk_overview(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             )));
         }
     }
+    if lines.len() < inner.height as usize
+        && let Some(fc) = &state.disk_forecast
+        && let (Some(mount), Some(days)) = (&fc.soonest_exhaustion_mount, fc.min_days_remaining)
+    {
+        let fc_line = format!(
+            "[D] {}",
+            tr_fmt(
+                state.language,
+                "tui_m.forecast.soonest",
+                &[("mount", mount), ("days", &format!("{days:.1}"))],
+            )
+        );
+        lines.push(Line::from(Span::styled(
+            truncate_display(&fc_line, inner.width as usize),
+            Style::default().fg(if days <= 7.0 {
+                palette.danger
+            } else {
+                palette.warning
+            }),
+        )));
+    }
 
     frame.render_widget(Paragraph::new(lines), inner);
 }

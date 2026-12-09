@@ -490,6 +490,53 @@ impl AppState {
                     ));
                 }
             }
+            Action::ForecastDiskExhaustion => {
+                if self.guard_scan_not_active(BusyOp::DiskForecast, None) {
+                    self.start_busy(
+                        BusyOp::DiskForecast,
+                        Some(tr(self.language, "tui_m.forecast.title").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(
+                        CoreCommand::ForecastDiskExhaustion {
+                            mount: None,
+                            lookback_days: None,
+                        },
+                    ));
+                }
+            }
+            Action::InspectStoragePools => {
+                if self.guard_scan_not_active(BusyOp::StoragePools, Some("scan.storage_pools")) {
+                    self.start_busy(
+                        BusyOp::StoragePools,
+                        Some(tr(self.language, "tui_m.pools.title").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::InspectStoragePools));
+                }
+            }
+            Action::RunFleetStatus => {
+                if self.guard_scan_not_active(BusyOp::FleetStatus, None) {
+                    self.start_busy(
+                        BusyOp::FleetStatus,
+                        Some(tr(self.language, "tui_m.fleet.title").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::RunFleetStatus {
+                        inventory_path: self.config.fleet_inventory_path.clone(),
+                        tag: None,
+                    }));
+                }
+            }
+            Action::RunFleetProposals => {
+                if self.guard_scan_not_active(BusyOp::FleetProposals, None) {
+                    self.start_busy(
+                        BusyOp::FleetProposals,
+                        Some(tr(self.language, "tui_m.fleet.title").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::RunFleetProposals {
+                        inventory_path: self.config.fleet_inventory_path.clone(),
+                        tag: None,
+                    }));
+                }
+            }
             other => return ActionDispatch::Unhandled(other),
         }
         ActionDispatch::Handled(effects)

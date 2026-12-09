@@ -282,6 +282,26 @@ impl AppState {
                     );
                     effects.push(TuiEffect::DispatchCore(CoreCommand::ScanDevInfra));
                 }
+                if self.nix_gc_roots.is_none()
+                    && self.guard_scan_not_active(BusyOp::NixGcRoots, Some("scan.nix_gcroots"))
+                {
+                    self.start_busy(
+                        BusyOp::NixGcRoots,
+                        Some(tr(self.language, "tui_m.nix.title").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::InspectNixGcRoots));
+                }
+            }
+            Action::InspectNixGcRoots => {
+                self.active_tab = TabId::DevCaches;
+                self.dev_subview = DevSubView::DevInfra;
+                if self.guard_scan_not_active(BusyOp::NixGcRoots, Some("scan.nix_gcroots")) {
+                    self.start_busy(
+                        BusyOp::NixGcRoots,
+                        Some(tr(self.language, "tui_m.nix.title").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::InspectNixGcRoots));
+                }
             }
             Action::AuditPersistence => {
                 self.active_tab = TabId::SystemSettings;

@@ -1,7 +1,7 @@
 use broomie_core::storage::{AuditLedgerEntry, StorageDb};
 use broomie_core::{CoreEvent, SnapshotRef};
 
-use crate::app::state::{AppState, StatusLevel, TabId};
+use crate::app::state::{AppState, BusyOp, StatusLevel, TabId};
 use crate::i18n::{tr, tr_fmt};
 
 use super::EventOutcome;
@@ -113,6 +113,73 @@ impl AppState {
                     );
                 }
                 self.agent_quotas = Some(report);
+                EventOutcome::Handled
+            }
+            CoreEvent::DiskForecastReady(report) => {
+                self.finish_busy(BusyOp::DiskForecast);
+                if let (Some(mount), Some(days)) =
+                    (&report.soonest_exhaustion_mount, report.min_days_remaining)
+                {
+                    self.set_banner_only(
+                        if days <= 7.0 {
+                            StatusLevel::Warning
+                        } else {
+                            StatusLevel::Info
+                        },
+                        tr_fmt(
+                            self.language,
+                            "tui_m.forecast.soonest",
+                            &[("mount", mount), ("days", &format!("{days:.1}"))],
+                        ),
+                    );
+                }
+                self.disk_forecast = Some(*report);
+                EventOutcome::Handled
+            }
+            CoreEvent::StoragePoolsInspected(report) => {
+                self.finish_busy(BusyOp::StoragePools);
+                self.pool_health = Some(*report);
+                EventOutcome::Handled
+            }
+            CoreEvent::NixGcRootsInspected(report) => {
+                self.finish_busy(BusyOp::NixGcRoots);
+                self.nix_gc_roots = Some(*report);
+                self.mark_dirty_and_clamp_selections();
+                EventOutcome::Handled
+            }
+            CoreEvent::FleetStatusReady(report) => {
+                self.finish_busy(BusyOp::FleetStatus);
+                self.set_banner_only(
+                    if report.unreachable_hosts > 0 {
+                        StatusLevel::Warning
+                    } else {
+                        StatusLevel::Info
+                    },
+                    tr_fmt(
+                        self.language,
+                        "tui_m.fleet.summary",
+                        &[
+                            ("reachable", &report.reachable_hosts.to_string()),
+                            ("total", &report.total_hosts.to_string()),
+                            ("json", &report.structured_json_hosts.to_string()),
+                            ("agentless", &report.agentless_fallback_hosts.to_string()),
+                        ],
+                    ),
+                );
+                self.fleet_status = Some(*report);
+                EventOutcome::Handled
+            }
+            CoreEvent::FleetProposalsReady(report) => {
+                self.finish_busy(BusyOp::FleetProposals);
+                self.set_banner_only(
+                    StatusLevel::Info,
+                    tr_fmt(
+                        self.language,
+                        "tui_m.fleet.proposals_title",
+                        &[("count", &report.proposals.len().to_string())],
+                    ),
+                );
+                self.fleet_proposals = Some(*report);
                 EventOutcome::Handled
             }
             other => EventOutcome::Unhandled(Box::new(other)),
