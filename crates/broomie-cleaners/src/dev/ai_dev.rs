@@ -51,15 +51,9 @@ impl CleanerModule for AiDevCleaner {
                 risk: RiskLevel::Caution,
                 notes: Some("Downloaded HuggingFace model weights and tokenizers"),
             },
-            DevTargetSpec {
-                label: "Ollama Model Blobs",
-                env_overrides: &[("OLLAMA_MODELS", "blobs")],
-                templates: &["~/.ollama/models/blobs"],
-                risk: RiskLevel::Caution,
-                notes: Some(
-                    "Ollama downloaded LLM weight blobs (leaves manifests intact and permanently deletes custom `ollama create` models; prefer `ollama rm`)",
-                ),
-            },
+            // Note: `~/.ollama/models/blobs` is intentionally NOT listed here because
+            // whole-folder FileDelete destroys referenced manifests; orphan Ollama blobs
+            // are safely handled by `AiModelsCleaner` (`dev.ai_models`).
             DevTargetSpec {
                 label: "LM Studio Model Weights",
                 env_overrides: &[],

@@ -1764,9 +1764,105 @@ pub struct WorktreeReflinkOverlay {
     pub reclaimable_dirs: Vec<WorktreeReflinkDirSummary>,
 }
 
+/// Returns `true` when `path` resides on a local filesystem supporting zero-copy Copy-on-Write
+/// file cloning (`APFS` on macOS, `Btrfs`/`XFS`/`bcachefs` on Linux, `ReFS` on Windows).
+#[must_use]
+pub fn path_supports_cow_reflinks(path: &Path) -> bool {
+    if std::fs::symlink_metadata(path).is_err() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        const XFS_SUPER_MAGIC: i64 = 0x5846_5342;
+        const BCACHEFS_SUPER_MAGIC: i64 = 0xca45_1a4e_u32 as i64;
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut sfs = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+        // SAFETY: `c_path` is NUL-terminated and `sfs` points to writable `libc::statfs`.
+        if unsafe { libc::statfs(c_path.as_ptr(), sfs.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        // SAFETY: `libc::statfs` returned 0, so `sfs` is initialized.
+        let sfs = unsafe { sfs.assume_init() };
+        #[allow(clippy::unnecessary_cast)]
+        let ftype = sfs.f_type as i64;
+        #[allow(clippy::unnecessary_cast)]
+        let btrfs_magic = libc::BTRFS_SUPER_MAGIC as i64;
+        ftype == btrfs_magic || ftype == XFS_SUPER_MAGIC || ftype == BCACHEFS_SUPER_MAGIC
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CStr;
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut sfs = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+        // SAFETY: `c_path` is NUL-terminated and `sfs` points to writable `libc::statfs`.
+        if unsafe { libc::statfs(c_path.as_ptr(), sfs.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        // SAFETY: `libc::statfs` returned 0, and `f_fstypename` is a NUL-terminated C string.
+        let fstype = unsafe {
+            let sfs = sfs.assume_init();
+            CStr::from_ptr(sfs.f_fstypename.as_ptr())
+                .to_string_lossy()
+                .into_owned()
+        };
+        fstype.eq_ignore_ascii_case("apfs")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+        const FILE_SUPPORTS_BLOCK_REFCOUNTING: u32 = 0x0800_0000;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut vol = vec![0u16; 512];
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `vol` has capacity for `vol.len()` code units.
+        let ok = unsafe { GetVolumePathNameW(wide.as_ptr(), vol.as_mut_ptr(), vol.len() as u32) };
+        if ok == 0 {
+            return false;
+        }
+        let mut fs_name = [0u16; 64];
+        let mut fs_flags: u32 = 0;
+        // SAFETY: `vol` is NUL-terminated by `GetVolumePathNameW` and output buffers are valid.
+        let ok_info = unsafe {
+            GetVolumeInformationW(
+                vol.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &raw mut fs_flags,
+                fs_name.as_mut_ptr(),
+                fs_name.len() as u32,
+            )
+        };
+        if ok_info == 0 {
+            return false;
+        }
+        if (fs_flags & FILE_SUPPORTS_BLOCK_REFCOUNTING) != 0 {
+            return true;
+        }
+        let nul_pos = fs_name
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(fs_name.len());
+        let name = String::from_utf16_lossy(&fs_name[..nul_pos]);
+        name.eq_ignore_ascii_case("ReFS")
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
+}
+
 /// Computes the lightweight worktree reflink overlay over an already-scanned [`DiskTreeNode`]
 /// tree and annotates `extras.provenance_by_path` with [`NodeProvenanceFlags::REFLINK_RECLAIMABLE`]
-/// plus `extras.reflink_reclaimable_bytes`.
+/// plus `extras.reflink_reclaimable_bytes` when the scanned filesystem supports CoW reflinks.
 ///
 /// Never spawns `git` subprocesses and avoids per-file syscalls in `ScanDisk`'s 100k hot path:
 /// it inspects only directory nodes containing `.git` (or depth-pruned directories) using
@@ -1775,6 +1871,19 @@ pub fn estimate_worktree_reflink_overlay(
     tree: &DiskTreeNode,
     extras: &mut DiskTreeScanExtras,
 ) -> WorktreeReflinkOverlay {
+    let supported = path_supports_cow_reflinks(&tree.path);
+    estimate_worktree_reflink_overlay_with_support(tree, extras, supported)
+}
+
+pub(crate) fn estimate_worktree_reflink_overlay_with_support(
+    tree: &DiskTreeNode,
+    extras: &mut DiskTreeScanExtras,
+    reflink_supported: bool,
+) -> WorktreeReflinkOverlay {
+    if !reflink_supported {
+        extras.reflink_reclaimable_bytes = 0;
+        return WorktreeReflinkOverlay::default();
+    }
     let mut by_repo_and_dep: BTreeMap<(PathBuf, &'static str), Vec<(PathBuf, u64)>> =
         BTreeMap::new();
     let mut worktree_repos: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
@@ -1807,7 +1916,7 @@ pub fn estimate_worktree_reflink_overlay(
                     .iter()
                     .find(|c| c.is_dir && c.name == dep_name)
                 {
-                    let bytes = dep_child.size_bytes.max(dep_child.apparent_bytes);
+                    let bytes = dep_child.size_bytes;
                     if bytes > 0 {
                         by_repo_and_dep
                             .entry((common_git_dir.clone(), dep_name))
@@ -2051,5 +2160,138 @@ mod tests {
             collect_apfs_snapshot_probe_mounts(Path::new("/"), Some(diskutil_sample));
         assert!(probe_mounts.contains(&PathBuf::from("/")));
         assert!(probe_mounts.contains(&PathBuf::from("/System/Volumes/Data")));
+    }
+
+    #[test]
+    fn reflink_overlay_respects_cloned_zero_size_bytes_and_gates_by_fs_support() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let main_wt = root.join("main");
+        let cloned_wt = root.join("wt-cloned");
+        let uncloned_wt = root.join("wt-uncloned");
+        std::fs::create_dir_all(main_wt.join(".git")).expect("mkdir main git");
+        std::fs::create_dir_all(main_wt.join(".git/worktrees/wt-cloned")).expect("mkdir adm1");
+        std::fs::create_dir_all(main_wt.join(".git/worktrees/wt-uncloned")).expect("mkdir adm2");
+        for (wt, adm_name) in [(&cloned_wt, "wt-cloned"), (&uncloned_wt, "wt-uncloned")] {
+            std::fs::create_dir_all(wt).expect("mkdir wt");
+            std::fs::write(
+                wt.join(".git"),
+                format!(
+                    "gitdir: {}\n",
+                    main_wt.join(".git/worktrees").join(adm_name).display()
+                ),
+            )
+            .expect("write .git");
+        }
+
+        let make_wt_node = |wt_path: &Path, dep_alloc: u64, dep_apparent: u64| {
+            let nm_path = wt_path.join("node_modules");
+            DiskTreeNode {
+                name: wt_path
+                    .file_name()
+                    .expect("name")
+                    .to_string_lossy()
+                    .into_owned(),
+                path: wt_path.to_path_buf(),
+                size_bytes: dep_alloc,
+                apparent_bytes: dep_apparent,
+                file_count: 1,
+                dir_count: 2,
+                is_dir: true,
+                modified_at: None,
+                children: vec![
+                    DiskTreeNode {
+                        name: ".git".to_string(),
+                        path: wt_path.join(".git"),
+                        size_bytes: 0,
+                        apparent_bytes: 0,
+                        file_count: 0,
+                        dir_count: 0,
+                        is_dir: true,
+                        modified_at: None,
+                        children: Vec::new(),
+                    },
+                    DiskTreeNode {
+                        name: "node_modules".to_string(),
+                        path: nm_path,
+                        size_bytes: dep_alloc,
+                        apparent_bytes: dep_apparent,
+                        file_count: 1,
+                        dir_count: 0,
+                        is_dir: true,
+                        modified_at: None,
+                        children: Vec::new(),
+                    },
+                ],
+            }
+        };
+
+        // Case 1: main has 50 MiB, wt-cloned is already APFS-cloned (size_bytes == 0, apparent == 50 MiB).
+        // Must NOT override `size_bytes == 0` with `apparent_bytes`, so reclaimable == 0!
+        let tree_cloned = DiskTreeNode {
+            name: "ws".to_string(),
+            path: root.to_path_buf(),
+            size_bytes: 50_000_000,
+            apparent_bytes: 100_000_000,
+            file_count: 2,
+            dir_count: 6,
+            is_dir: true,
+            modified_at: None,
+            children: vec![
+                make_wt_node(&main_wt, 50_000_000, 50_000_000),
+                make_wt_node(&cloned_wt, 0, 50_000_000),
+            ],
+        };
+        let mut extras_cloned = DiskTreeScanExtras::default();
+        let overlay_cloned =
+            estimate_worktree_reflink_overlay_with_support(&tree_cloned, &mut extras_cloned, true);
+        assert_eq!(overlay_cloned.total_reclaimable_bytes, 0);
+        assert_eq!(extras_cloned.reflink_reclaimable_bytes, 0);
+        assert!(
+            !extras_cloned
+                .provenance_by_path
+                .values()
+                .any(|f| f.contains(NodeProvenanceFlags::REFLINK_RECLAIMABLE))
+        );
+
+        // Case 2: uncloned worktrees with reflink_supported = true vs false.
+        let tree_uncloned = DiskTreeNode {
+            name: "ws".to_string(),
+            path: root.to_path_buf(),
+            size_bytes: 100_000_000,
+            apparent_bytes: 100_000_000,
+            file_count: 2,
+            dir_count: 6,
+            is_dir: true,
+            modified_at: None,
+            children: vec![
+                make_wt_node(&main_wt, 50_000_000, 50_000_000),
+                make_wt_node(&uncloned_wt, 50_000_000, 50_000_000),
+            ],
+        };
+        let mut extras_unsupported = DiskTreeScanExtras::default();
+        let overlay_unsupported = estimate_worktree_reflink_overlay_with_support(
+            &tree_uncloned,
+            &mut extras_unsupported,
+            false,
+        );
+        assert_eq!(overlay_unsupported.total_reclaimable_bytes, 0);
+        assert_eq!(extras_unsupported.reflink_reclaimable_bytes, 0);
+        assert!(extras_unsupported.provenance_by_path.is_empty());
+
+        let mut extras_supported = DiskTreeScanExtras::default();
+        let overlay_supported = estimate_worktree_reflink_overlay_with_support(
+            &tree_uncloned,
+            &mut extras_supported,
+            true,
+        );
+        assert_eq!(overlay_supported.total_reclaimable_bytes, 50_000_000);
+        assert_eq!(extras_supported.reflink_reclaimable_bytes, 50_000_000);
+        assert!(
+            extras_supported
+                .provenance_by_path
+                .get(&uncloned_wt.join("node_modules"))
+                .is_some_and(|f| f.contains(NodeProvenanceFlags::REFLINK_RECLAIMABLE))
+        );
     }
 }

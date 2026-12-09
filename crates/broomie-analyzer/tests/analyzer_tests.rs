@@ -1354,14 +1354,11 @@ fn parallel_scan_large_nested_tree_verifies_exact_totals_hardlinks_rollup_and_pr
     expected_files += 1;
     expected_apparent += hl_payload.len() as u64;
 
-    // Symlink loop must be treated safely as a non-directory leaf without infinite recursion.
+    // Symlink loop must be skipped safely without infinite recursion or regular-file counting.
     #[cfg(unix)]
     {
         let loop_link = root.join("bucket_00/sub_00/loop_back");
         std::os::unix::fs::symlink(root, &loop_link).unwrap();
-        expected_files += 1;
-        let target_len = fs::symlink_metadata(&loop_link).unwrap().len();
-        expected_apparent += target_len;
     }
 
     let cancel = CancellationToken::new();

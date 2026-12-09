@@ -7,8 +7,23 @@ os = ["linux", "macos", "windows"]
 process_names = ["opencode"]
 
 [[targets]]
-label = "OpenCode Caches"
-# Age-gated (7d) via ai.agent_storage so fresh caches are never deleted immediately.
-paths = []
+label = "OpenCode Caches & Logs"
+# ~/.cache/opencode, ~/Library/Caches/opencode, %LOCALAPPDATA%/opencode/cache, and ~/.local/share/opencode/log
+# remain age-gated (7d) via ai.agent_storage during full scans; desktop/platform paths are also covered here.
+paths = [
+  "$XDG_CACHE_HOME/opencode",
+  "~/.cache/opencode",
+  "~/Library/Caches/opencode",
+  "~/Library/Caches/ai.opencode.desktop",
+  "~/Library/Logs/OpenCode",
+  "~/Library/Logs/opencode",
+  "$XDG_DATA_HOME/opencode/log",
+  "~/.local/share/opencode/log",
+  "~/Library/Application Support/opencode/log",
+  "%LOCALAPPDATA%/opencode/cache",
+  "%LOCALAPPDATA%/opencode/logs",
+  "%APPDATA%/opencode/cache",
+  "%APPDATA%/opencode/logs",
+]
 risk = "Safe"
-notes = "7-day age gate enforced by ai.agent_storage"
+notes = "Preserves opencode.db, auth.json, config, snapshots, and worktrees; 7-day age gate enforced by ai.agent_storage"

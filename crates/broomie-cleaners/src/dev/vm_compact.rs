@@ -1,11 +1,18 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use broomie_platform::StandardPaths;
+use async_trait::async_trait;
+use broomie_platform::{PlatformProfile, StandardPaths, SupportStatus};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::fs_util::{expand_glob_path_with_cancel, make_item_id};
+use crate::error::CleanerError;
+use crate::fs_util::{
+    emit_progress, expand_glob_path_with_cancel, make_item_id, run_blocking_scan,
+};
+use crate::traits::{
+    CleanItem, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
+};
 
 /// Category of virtual machine or container runtime disk image discovered on the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -675,5 +682,99 @@ fn build_compaction_plan(
                 note: "Trim free blocks inside the Lima instance, stop it, and compact diffdisk with qemu-img using its detected container format.".to_string(),
             }
         }
+    }
+}
+
+/// Built-in cleaner module exposing virtual machine and container disk image inspection in the
+/// cleaner registry. Because VM backing images (`vhdx`, `qcow2`, `raw`, `img`) are guarded against
+/// `FileDelete` and compaction CLIs (`colima`, `limactl`, `qemu-img`, `wsl`) require interactive
+/// shutdown flows, `scan` reports progress for discovered images and emits no destructive items.
+pub struct VmCompactCleaner;
+
+#[async_trait]
+impl CleanerModule for VmCompactCleaner {
+    fn meta(&self) -> CleanerMeta {
+        CleanerMeta {
+            id: "dev.vm_compact".to_string(),
+            name: "VM & Container Disk Images".to_string(),
+            description: "Inspects WSL2, Docker Desktop, OrbStack, and Lima virtual disk allocation vs sparse size for safe advisory compaction".to_string(),
+            category: CleanerCategory::DevGlobal,
+            risk: RiskLevel::Caution,
+        }
+    }
+
+    fn support_status(&self, _profile: &PlatformProfile) -> SupportStatus {
+        SupportStatus::Supported
+    }
+
+    async fn scan(
+        &self,
+        ctx: &ScanContext<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<CleanItem>, CleanerError> {
+        if cancel.is_cancelled() {
+            return Err(CleanerError::Cancelled);
+        }
+        let paths = ctx.paths.clone();
+        let cancel_bg = cancel.clone();
+        let (count, total_physical_bytes) = run_blocking_scan(move || {
+            if cancel_bg.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
+            let inventory = scan_vm_disk_inventory(&paths);
+            if cancel_bg.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
+            Ok((inventory.disks.len() as u64, inventory.total_physical_bytes))
+        })
+        .await?;
+
+        if count > 0 || total_physical_bytes > 0 {
+            emit_progress(ctx, "dev.vm_compact", count, total_physical_bytes);
+        }
+
+        Ok(Vec::new())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn vm_compact_cleaner_scans_without_destructive_items() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let profile = broomie_platform::PlatformProfile {
+            os: broomie_platform::OsKind::MacOs {
+                version: "15.2".to_string(),
+            },
+            arch: "x86_64".to_string(),
+            hostname: "test".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: broomie_platform::PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: Vec::new(),
+        };
+        let inspector = broomie_platform::MockProcessBackend::default();
+        let ctx = ScanContext {
+            profile: &profile,
+            paths: &paths,
+            inspector: &inspector,
+            idle_days_threshold: 14,
+            excludes: &[],
+            whitelist_domains: &[],
+            scan_home_projects: false,
+            include_recent_projects: false,
+            progress_tx: None,
+        };
+        let cancel = CancellationToken::new();
+        assert_eq!(VmCompactCleaner.meta().id, "dev.vm_compact");
+        let items = VmCompactCleaner.scan(&ctx, &cancel).await.expect("scan");
+        assert!(items.is_empty());
     }
 }

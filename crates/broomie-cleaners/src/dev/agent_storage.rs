@@ -1995,10 +1995,19 @@ fn scan_shadow_checkpoints_and_snapshots(
                 {
                     continue;
                 }
-                let Ok((size_bytes, item_count)) = measure_path(&cp_dir, cancel) else {
-                    continue;
+                let (size_bytes, apparent_bytes, item_count) = if spec.check_opencode_giant {
+                    let Ok(stats) = crate::fs_util::measure_path_hardlink_stats(&cp_dir, cancel)
+                    else {
+                        continue;
+                    };
+                    (stats.dedup_bytes, stats.apparent_bytes, stats.file_count)
+                } else {
+                    let Ok((bytes, count)) = measure_path(&cp_dir, cancel) else {
+                        continue;
+                    };
+                    (bytes, bytes, count)
                 };
-                if size_bytes == 0 && item_count == 0 {
+                if size_bytes == 0 && apparent_bytes == 0 && item_count == 0 {
                     continue;
                 }
                 let age_days = latest_dir_age_days(&cp_dir, now);
@@ -2010,8 +2019,9 @@ fn scan_shadow_checkpoints_and_snapshots(
                     spec.agent_name, spec.hint_kind
                 );
 
-                if spec.check_opencode_giant && size_bytes > OPENCODE_GIANT_SNAPSHOT_BYTES {
-                    let mib = size_bytes as f64 / (1024.0 * 1024.0);
+                let giant_check_bytes = size_bytes.max(apparent_bytes);
+                if spec.check_opencode_giant && giant_check_bytes > OPENCODE_GIANT_SNAPSHOT_BYTES {
+                    let mib = giant_check_bytes as f64 / (1024.0 * 1024.0);
                     let alert = format!(
                         "Giant OpenCode shadow-Git snapshot '{}' ({mib:.1} MiB > 500 MiB): OpenCode may have accidentally snapshotted $HOME or a large unignored tree.",
                         cp_dir.display()

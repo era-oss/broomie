@@ -171,22 +171,24 @@ fn challenger_worktree_reflink_1byte_diff_zero_hardlinks_cargo_lock_and_provenan
         assert_eq!(bytes[123], idx as u8);
     }
 
-    // Verify Space Lens provenance flag `REFLINK_RECLAIMABLE`.
+    // Verify Space Lens provenance flag `REFLINK_RECLAIMABLE` is gated by CoW reflink capability.
     let cancel = CancellationToken::new();
     let (_tree, extras) = scan_disk_tree_full(ws, None, &cancel, None).unwrap();
     let wt_a_canon = fs::canonicalize(&wt_a).unwrap_or_else(|_| wt_a.clone());
+    let reflink_supported = broomie_analyzer::path_supports_cow_reflinks(ws);
     for dep in ["node_modules", ".venv", "target"] {
         let p_canon = wt_a_canon.join(dep);
         let p_raw = wt_a.join(dep);
-        assert!(
-            extras
-                .provenance_by_path
-                .get(&p_canon)
-                .or_else(|| extras.provenance_by_path.get(&p_raw))
-                .is_some_and(|f| f.contains(NodeProvenanceFlags::REFLINK_RECLAIMABLE)),
-            "missing REFLINK_RECLAIMABLE on {} (raw {})",
-            p_canon.display(),
-            p_raw.display()
+        let flagged = extras
+            .provenance_by_path
+            .get(&p_canon)
+            .or_else(|| extras.provenance_by_path.get(&p_raw))
+            .is_some_and(|f| f.contains(NodeProvenanceFlags::REFLINK_RECLAIMABLE));
+        assert_eq!(
+            flagged,
+            reflink_supported,
+            "unexpected REFLINK_RECLAIMABLE state on {} (supported={reflink_supported})",
+            p_canon.display()
         );
     }
 }

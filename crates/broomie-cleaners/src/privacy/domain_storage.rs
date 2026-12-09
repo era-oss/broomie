@@ -1838,7 +1838,11 @@ mod tests {
         assert_eq!(apple.cookie_count, 1);
         assert_eq!(apple.history_count, 1);
         assert_eq!(apple.local_storage_bytes, b"safari-ls-bytes".len() as u64);
-        assert_eq!(apple.indexed_db_bytes, b"safari-websql-bytes".len() as u64);
+        let expected_safari_db_alloc = crate::fs_util::allocated_regular_file_bytes(
+            &safari_db,
+            &std::fs::symlink_metadata(&safari_db).expect("safari_db meta"),
+        );
+        assert_eq!(apple.indexed_db_bytes, expected_safari_db_alloc);
         assert!(apple.service_worker_bytes > 0);
 
         let claude = entries

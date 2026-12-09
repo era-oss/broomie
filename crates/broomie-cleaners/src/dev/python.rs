@@ -1,10 +1,15 @@
+use std::path::Path;
+
 use async_trait::async_trait;
 use broomie_platform::{DevToolchain, PlatformProfile, SupportStatus};
 use tokio_util::sync::CancellationToken;
 
 use crate::dev::{DevTargetSpec, scan_dev_targets};
 use crate::error::CleanerError;
-use crate::fs_util::{is_program_in_path, make_item_id};
+use crate::fs_util::{
+    is_program_in_path, is_symlink_or_reparse_point, make_item_id, measure_path_dedup_inodes,
+    run_blocking_scan, run_walk_with_serial_fallback,
+};
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
 };
@@ -102,6 +107,12 @@ impl CleanerModule for PythonDevCleaner {
         if ctx.profile.has_toolchain(DevToolchain::Uv) {
             let mut prune_items = Vec::new();
             for item in &mut uv_items {
+                let cache_dir = item.path.clone();
+                let cancel_bg = cancel.clone();
+                let (est_bytes, est_files) = run_blocking_scan(move || {
+                    estimate_uv_unreferenced_bytes(&cache_dir, &cancel_bg)
+                })
+                .await?;
                 let cache_dir_arg = item.path.to_string_lossy().into_owned();
                 let safe_selected = item.selected_by_default;
                 item.risk = RiskLevel::Moderate;
@@ -128,7 +139,12 @@ impl CleanerModule for PythonDevCleaner {
                     &format!("{}:uv_cache_prune", item.path.to_string_lossy()),
                 );
                 prune_item.label = "uv Cache Prune (Unreferenced Only)".to_string();
-                prune_item.size_bytes = 0;
+                prune_item.size_bytes = est_bytes.min(item.size_bytes);
+                prune_item.file_count = if prune_item.size_bytes > 0 {
+                    est_files.max(1)
+                } else {
+                    0
+                };
                 prune_item.risk = RiskLevel::Safe;
                 prune_item.selected_by_default = safe_selected;
                 prune_item.method = CleanMethod::CliCommand {
@@ -146,10 +162,8 @@ impl CleanerModule for PythonDevCleaner {
                             "Non-destructive: runs `uv cache prune --cache-dir` to remove unreferenced entries; {n}"
                         )
                     }
-                    _ => {
-                        "Non-destructive: runs `uv cache prune --cache-dir` to remove unreferenced entries (total cache size shown on Clean item)"
-                            .to_string()
-                    }
+                    _ => "Non-destructive: runs `uv cache prune --cache-dir` to remove unreferenced archive and build cache entries"
+                        .to_string(),
                 });
                 prune_items.push(prune_item);
             }
@@ -319,5 +333,184 @@ impl CleanerModule for PythonDevCleaner {
         );
 
         Ok(items)
+    }
+}
+
+fn dir_has_external_hardlinks(
+    dir: &Path,
+    cancel: &CancellationToken,
+) -> Result<bool, CleanerError> {
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, cancel);
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        run_walk_with_serial_fallback(dir, |walker| {
+            for entry_res in walker {
+                if cancel.is_cancelled() {
+                    return Err(CleanerError::Cancelled);
+                }
+                let Ok(entry) = entry_res else {
+                    continue;
+                };
+                let ft = entry.file_type();
+                if ft.is_symlink() || !ft.is_file() {
+                    continue;
+                }
+                if let Ok(m) = entry.metadata()
+                    && m.nlink() > 1
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+}
+
+/// Estimates reclaimable `(bytes, file_count)` for `uv cache prune` without mutating the cache.
+///
+/// Counts `builds*` / `environments*` directories plus `archive*` entries that do not have
+/// active external hardlinks (`nlink > 1`), while excluding preserved wheel/sdist/index buckets.
+pub fn estimate_uv_unreferenced_bytes(
+    cache_dir: &Path,
+    cancel: &CancellationToken,
+) -> Result<(u64, u64), CleanerError> {
+    if cancel.is_cancelled() {
+        return Err(CleanerError::Cancelled);
+    }
+    let Ok(root_meta) = std::fs::symlink_metadata(cache_dir) else {
+        return Ok((0, 0));
+    };
+    if is_symlink_or_reparse_point(&root_meta) || !root_meta.is_dir() {
+        return Ok((0, 0));
+    }
+
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return Ok((0, 0));
+    };
+
+    let mut total_bytes = 0u64;
+    let mut total_files = 0u64;
+    let mut saw_known_bucket = false;
+
+    for entry in entries.flatten() {
+        if cancel.is_cancelled() {
+            return Err(CleanerError::Cancelled);
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_symlink_or_reparse_point(&meta) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name == ".lock" || name == ".gitignore" || name == "cachedir.tag" {
+            continue;
+        }
+
+        if name == "builds" || name.starts_with("builds-v") || name.starts_with("environments-v") {
+            saw_known_bucket = true;
+            let (bytes, files) = measure_path_dedup_inodes(&path, cancel)?;
+            total_bytes = total_bytes.saturating_add(bytes);
+            total_files = total_files.saturating_add(files);
+        } else if name == "archive" || name.starts_with("archive-v") {
+            saw_known_bucket = true;
+            if meta.is_dir()
+                && let Ok(sub_entries) = std::fs::read_dir(&path)
+            {
+                for sub in sub_entries.flatten() {
+                    if cancel.is_cancelled() {
+                        return Err(CleanerError::Cancelled);
+                    }
+                    let sub_path = sub.path();
+                    let Ok(sub_meta) = std::fs::symlink_metadata(&sub_path) else {
+                        continue;
+                    };
+                    if is_symlink_or_reparse_point(&sub_meta) {
+                        continue;
+                    }
+                    if sub_meta.is_dir() {
+                        if dir_has_external_hardlinks(&sub_path, cancel)? {
+                            continue;
+                        }
+                        let (bytes, files) = measure_path_dedup_inodes(&sub_path, cancel)?;
+                        total_bytes = total_bytes.saturating_add(bytes);
+                        total_files = total_files.saturating_add(files);
+                    } else if sub_meta.is_file() {
+                        #[cfg(unix)]
+                        let referenced = {
+                            use std::os::unix::fs::MetadataExt;
+                            sub_meta.nlink() > 1
+                        };
+                        #[cfg(not(unix))]
+                        let referenced = false;
+                        if !referenced {
+                            let (bytes, files) = measure_path_dedup_inodes(&sub_path, cancel)?;
+                            total_bytes = total_bytes.saturating_add(bytes);
+                            total_files = total_files.saturating_add(files);
+                        }
+                    }
+                }
+            }
+        } else if name.starts_with("wheels-v")
+            || name.starts_with("sdists-v")
+            || name.starts_with("simple-v")
+            || name.starts_with("interpreter-v")
+        {
+            saw_known_bucket = true;
+        }
+    }
+
+    if !saw_known_bucket {
+        return measure_path_dedup_inodes(cache_dir, cancel);
+    }
+
+    Ok((total_bytes, total_files))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn uv_unreferenced_estimate_counts_unlinked_archives_and_builds_only() {
+        let tmp = TempDir::new().expect("tempdir");
+        let uv_dir = tmp.path().join(".cache/uv");
+        let unlinked = uv_dir.join("archive-v0/unlinked_pkg/mod.py");
+        let linked = uv_dir.join("archive-v0/linked_pkg/mod.py");
+        let build = uv_dir.join("builds-v0/b1/out.whl");
+        let wheel = uv_dir.join("wheels-v8/pkg/kept.whl");
+        for p in [&unlinked, &linked, &build, &wheel] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, vec![b'x'; 4096]).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            let venv_file = tmp.path().join("venv/mod.py");
+            std::fs::create_dir_all(venv_file.parent().unwrap()).unwrap();
+            std::fs::hard_link(&linked, &venv_file).unwrap();
+        }
+
+        let (bytes, files) =
+            estimate_uv_unreferenced_bytes(&uv_dir, &CancellationToken::new()).unwrap();
+        assert!(bytes > 0, "expected non-zero uv prune estimate");
+        #[cfg(unix)]
+        {
+            assert_eq!(files, 2, "only unlinked archive + build file should count");
+            let total = measure_path_dedup_inodes(&uv_dir, &CancellationToken::new())
+                .unwrap()
+                .0;
+            assert!(
+                bytes < total,
+                "kept wheel + linked archive must be excluded"
+            );
+        }
     }
 }

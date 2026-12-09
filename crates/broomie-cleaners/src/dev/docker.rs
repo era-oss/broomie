@@ -687,20 +687,39 @@ pub fn conflicting_prune_item_ids(selected_id: &str) -> &'static [&'static str] 
     }
 }
 
-/// Removes redundant granular container-runtime prune items when the corresponding full
-/// `system prune` item is already present in `items`.
+/// Removes redundant granular container-runtime prune items when a covering superset prune item
+/// (such as full `system prune`, `builder prune -a`, or `image prune -a`) is present in `items`.
 pub fn deduplicate_overlapping_prune_items(items: &mut Vec<CleanItem>) {
     let has_docker_full = items.iter().any(|i| i.id == DOCKER_SYSTEM_PRUNE_ID);
+    let has_docker_builder_all = items.iter().any(|i| i.id == DOCKER_BUILDER_ALL_PRUNE_ID);
+    let has_docker_image_all = items.iter().any(|i| i.id == DOCKER_IMAGE_PRUNE_ID);
     let has_podman_full = items.iter().any(|i| i.id == PODMAN_SYSTEM_PRUNE_ID);
 
     if has_docker_full {
         let covered = conflicting_prune_item_ids(DOCKER_SYSTEM_PRUNE_ID);
         items.retain(|item| !covered.contains(&item.id.as_str()));
+    } else {
+        if has_docker_builder_all {
+            items.retain(|item| item.id != DOCKER_BUILDER_PRUNE_ID);
+        }
+        if has_docker_image_all {
+            items.retain(|item| item.id != DOCKER_DANGLING_IMAGE_PRUNE_ID);
+        }
     }
     if has_podman_full {
         let covered = conflicting_prune_item_ids(PODMAN_SYSTEM_PRUNE_ID);
         items.retain(|item| !covered.contains(&item.id.as_str()));
     }
+}
+
+/// Computes total non-overlapping reclaimable bytes across a slice of container-runtime items
+/// without removing granular selectable entries from the caller's list.
+pub fn compute_non_overlapping_prune_bytes(items: &[CleanItem]) -> u64 {
+    let mut deduped = items.to_vec();
+    deduplicate_overlapping_prune_items(&mut deduped);
+    deduped
+        .iter()
+        .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes))
 }
 
 /// Parses human-readable Docker size strings such as `"1.23GB (45%)"` or `"450MiB"` into bytes.
@@ -734,6 +753,111 @@ pub fn parse_human_size(raw: &str) -> u64 {
     (val * multiplier).max(0.0) as u64
 }
 
+/// Parses `docker image ls --filter dangling=true --format '{{json .}}'` output into
+/// reclaimable dangling-image bytes (capped at `max_reclaimable_images_bytes` when non-zero).
+pub fn parse_dangling_images_bytes(output: &str, max_reclaimable_images_bytes: u64) -> u64 {
+    let raw: u64 = parse_docker_images_json(output)
+        .into_iter()
+        .filter(|img| img.dangling)
+        .fold(0u64, |acc, img| acc.saturating_add(img.size_bytes));
+    if max_reclaimable_images_bytes > 0 {
+        raw.min(max_reclaimable_images_bytes)
+    } else {
+        raw
+    }
+}
+
+fn matches_buildx_builder_resource(resource_name: &str, builder_name: &str) -> bool {
+    let expected_prefix = format!("buildx_buildkit_{builder_name}");
+    let trimmed = resource_name.trim().trim_start_matches('/');
+    let Some(rest) = trimmed.strip_prefix(&expected_prefix) else {
+        return false;
+    };
+    let digits = rest.strip_suffix("_state").unwrap_or(rest);
+    rest.is_empty() || digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct DockerPsSizeRow {
+    #[serde(default)]
+    names: String,
+    #[serde(default)]
+    size: String,
+    #[serde(default)]
+    size_rw: Option<u64>,
+}
+
+/// Estimates total disk bytes consumed by inactive `docker-container` buildx builders from
+/// `docker ps -a --filter name=buildx_buildkit_ --size --format '{{json .}}'` and optional
+/// `docker system df -v --format '{{json .}}'` outputs.
+pub fn parse_buildx_builder_disk_bytes(
+    builders: &[String],
+    ps_json_output: Option<&str>,
+    df_v_output: Option<&str>,
+) -> u64 {
+    let valid_builders: Vec<&str> = builders
+        .iter()
+        .map(String::as_str)
+        .filter(|name| is_valid_buildx_builder_name(name) && *name != "default")
+        .collect();
+    if valid_builders.is_empty() {
+        return 0;
+    }
+
+    let matches_any = |resource_name: &str| {
+        valid_builders
+            .iter()
+            .any(|b| matches_buildx_builder_resource(resource_name, b))
+    };
+
+    let mut total_bytes = 0u64;
+    let mut seen_containers = std::collections::HashSet::new();
+
+    if let Some(ps_raw) = ps_json_output {
+        for line in ps_raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(row) = serde_json::from_str::<DockerPsSizeRow>(trimmed) {
+                for name in row.names.split(',').map(str::trim) {
+                    if matches_any(name) && seen_containers.insert(name.to_string()) {
+                        let bytes = row.size_rw.unwrap_or_else(|| parse_human_size(&row.size));
+                        total_bytes = total_bytes.saturating_add(bytes);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(df_v_raw) = df_v_output {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(df_v_raw.trim())
+            && let Some(ctrs) = val.get("Containers").and_then(|c| c.as_array())
+        {
+            for ctr in ctrs {
+                if let Ok(row) = serde_json::from_value::<DockerPsSizeRow>(ctr.clone()) {
+                    for name in row.names.split(',').map(str::trim) {
+                        if matches_any(name) && seen_containers.insert(name.to_string()) {
+                            let bytes = row.size_rw.unwrap_or_else(|| parse_human_size(&row.size));
+                            total_bytes = total_bytes.saturating_add(bytes);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        for vol in parse_docker_volumes_json(df_v_raw) {
+            if matches_any(&vol.name) {
+                total_bytes = total_bytes.saturating_add(vol.size_bytes);
+            }
+        }
+    }
+
+    total_bytes
+}
+
 async fn probe_inactive_buildx_builders(
     cancel: &CancellationToken,
 ) -> Result<Vec<String>, CleanerError> {
@@ -750,6 +874,62 @@ async fn probe_inactive_buildx_builders(
             _ => Ok(Vec::new()),
         }
     }
+}
+
+async fn probe_dangling_images_bytes(
+    breakdown: &DockerDfBreakdown,
+    cancel: &CancellationToken,
+) -> Result<u64, CleanerError> {
+    let out = run_probe_stdout(
+        "docker",
+        &[
+            "image",
+            "ls",
+            "--filter",
+            "dangling=true",
+            "--format",
+            "{{json .}}",
+        ],
+        cancel,
+    )
+    .await?;
+    Ok(out.as_deref().map_or(0, |raw| {
+        parse_dangling_images_bytes(raw, breakdown.images_bytes)
+    }))
+}
+
+async fn probe_inactive_buildx_bytes(
+    builders: &[String],
+    cancel: &CancellationToken,
+) -> Result<u64, CleanerError> {
+    if builders.is_empty() {
+        return Ok(0);
+    }
+    let ps_out = run_probe_stdout(
+        "docker",
+        &[
+            "ps",
+            "-a",
+            "--filter",
+            "name=buildx_buildkit_",
+            "--size",
+            "--format",
+            "{{json .}}",
+        ],
+        cancel,
+    )
+    .await?;
+    let df_v_out = run_probe_stdout(
+        "docker",
+        &["system", "df", "-v", "--format", "{{json .}}"],
+        cancel,
+    )
+    .await?;
+    Ok(parse_buildx_builder_disk_bytes(
+        builders,
+        ps_out.as_deref(),
+        df_v_out.as_deref(),
+    ))
 }
 
 async fn probe_reclaimable_breakdown(
@@ -808,6 +988,14 @@ fn make_cli_item(
 
 /// Builds the full-prune and granular Docker cleanup items for a parsed `docker system df` breakdown.
 pub fn build_docker_items(breakdown: &DockerDfBreakdown) -> Vec<CleanItem> {
+    build_docker_items_with_dangling(breakdown, 0)
+}
+
+/// Builds the full-prune and granular Docker cleanup items with measured dangling-image bytes.
+pub fn build_docker_items_with_dangling(
+    breakdown: &DockerDfBreakdown,
+    dangling_images_bytes: u64,
+) -> Vec<CleanItem> {
     let docker_root = PathBuf::from("/var/lib/docker");
     vec![
         make_cli_item(
@@ -874,7 +1062,7 @@ pub fn build_docker_items(breakdown: &DockerDfBreakdown) -> Vec<CleanItem> {
             "docker_dangling_image_prune",
             "Docker Dangling Images (image prune)",
             docker_root,
-            0,
+            dangling_images_bytes,
             RiskLevel::Safe,
             "docker",
             &["image", "prune", "-f"],
@@ -885,6 +1073,15 @@ pub fn build_docker_items(breakdown: &DockerDfBreakdown) -> Vec<CleanItem> {
 
 /// Builds a cleanup item that removes all detected inactive Docker `buildx` builders.
 pub fn build_inactive_buildx_item(builders: &[String]) -> Option<CleanItem> {
+    build_inactive_buildx_item_with_size(builders, 0)
+}
+
+/// Builds a cleanup item that removes all detected inactive Docker `buildx` builders with a
+/// measured container/volume size estimate.
+pub fn build_inactive_buildx_item_with_size(
+    builders: &[String],
+    size_bytes: u64,
+) -> Option<CleanItem> {
     let valid: Vec<String> = builders
         .iter()
         .filter(|name| is_valid_buildx_builder_name(name) && name.as_str() != "default")
@@ -903,7 +1100,7 @@ pub fn build_inactive_buildx_item(builders: &[String]) -> Option<CleanItem> {
         "docker_buildx_inactive",
         &format!("Docker Inactive Buildx Builders ({})", valid.len()),
         PathBuf::from("/var/lib/docker"),
-        0,
+        size_bytes,
         RiskLevel::Moderate,
         "docker",
         &[],
@@ -1002,7 +1199,6 @@ impl CleanerModule for DockerDevCleaner {
         }
 
         let mut items = Vec::new();
-        let mut total_bytes = 0u64;
 
         let docker_root = if cfg!(target_os = "macos") {
             ctx.paths
@@ -1022,14 +1218,22 @@ impl CleanerModule for DockerDevCleaner {
             if let Some(breakdown) = probe_reclaimable_breakdown("docker", cancel).await?
                 && breakdown.total_bytes() > 0
             {
-                total_bytes = total_bytes.saturating_add(breakdown.total_bytes());
-                let mut docker_items = build_docker_items(&breakdown);
-                deduplicate_overlapping_prune_items(&mut docker_items);
+                let dangling_bytes = if breakdown.images_bytes > 0 {
+                    probe_dangling_images_bytes(&breakdown, cancel).await?
+                } else {
+                    0
+                };
+                // Keep both full and granular prune items selectable; totals are deduplicated
+                // via `compute_non_overlapping_prune_bytes` / `compute_scan_totals`.
+                let docker_items = build_docker_items_with_dangling(&breakdown, dangling_bytes);
                 items.extend(docker_items.into_iter().filter(|item| item.size_bytes > 0));
             }
 
             let inactive_builders = probe_inactive_buildx_builders(cancel).await?;
-            if let Some(buildx_item) = build_inactive_buildx_item(&inactive_builders) {
+            let buildx_bytes = probe_inactive_buildx_bytes(&inactive_builders, cancel).await?;
+            if let Some(buildx_item) =
+                build_inactive_buildx_item_with_size(&inactive_builders, buildx_bytes)
+            {
                 items.push(buildx_item);
             }
         }
@@ -1047,7 +1251,7 @@ impl CleanerModule for DockerDevCleaner {
             && let Some(breakdown) = probe_reclaimable_breakdown("podman", cancel).await?
             && breakdown.total_bytes() > 0
         {
-            total_bytes = total_bytes.saturating_add(breakdown.total_bytes());
+            // Keep both full and granular Podman prune items selectable, matching Docker.
             items.extend(
                 build_podman_items(podman_path, &breakdown)
                     .into_iter()
@@ -1056,9 +1260,111 @@ impl CleanerModule for DockerDevCleaner {
         }
 
         if !items.is_empty() {
+            let total_bytes = compute_non_overlapping_prune_bytes(&items);
             emit_progress(ctx, "dev.docker", items.len() as u64, total_bytes);
         }
 
         Ok(items)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn docker_and_podman_keep_granular_selectable_without_double_counting_totals() {
+        let docker_bd = DockerDfBreakdown {
+            images_bytes: 1_000_000,
+            containers_bytes: 200_000,
+            volumes_bytes: 500_000,
+            build_cache_bytes: 300_000,
+            other_bytes: 50_000,
+        };
+        let podman_bd = DockerDfBreakdown {
+            images_bytes: 800_000,
+            containers_bytes: 100_000,
+            volumes_bytes: 400_000,
+            build_cache_bytes: 0,
+            other_bytes: 0,
+        };
+
+        let mut items = build_docker_items_with_dangling(&docker_bd, 250_000);
+        assert_eq!(
+            items
+                .iter()
+                .find(|i| i.id == DOCKER_DANGLING_IMAGE_PRUNE_ID)
+                .expect("dangling item")
+                .size_bytes,
+            250_000
+        );
+        items.extend(build_podman_items(
+            PathBuf::from("/var/lib/containers"),
+            &podman_bd,
+        ));
+
+        let total = compute_non_overlapping_prune_bytes(&items);
+        assert_eq!(total, docker_bd.total_bytes() + podman_bd.total_bytes());
+
+        // Pairwise granular deduplication without full system prune
+        let mut granular_only = vec![
+            items
+                .iter()
+                .find(|i| i.id == DOCKER_BUILDER_PRUNE_ID)
+                .unwrap()
+                .clone(),
+            items
+                .iter()
+                .find(|i| i.id == DOCKER_BUILDER_ALL_PRUNE_ID)
+                .unwrap()
+                .clone(),
+            items
+                .iter()
+                .find(|i| i.id == DOCKER_IMAGE_PRUNE_ID)
+                .unwrap()
+                .clone(),
+            items
+                .iter()
+                .find(|i| i.id == DOCKER_DANGLING_IMAGE_PRUNE_ID)
+                .unwrap()
+                .clone(),
+        ];
+        assert_eq!(
+            compute_non_overlapping_prune_bytes(&granular_only),
+            docker_bd.build_cache_bytes + docker_bd.images_bytes
+        );
+        deduplicate_overlapping_prune_items(&mut granular_only);
+        let kept: Vec<&str> = granular_only.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            kept,
+            vec![DOCKER_BUILDER_ALL_PRUNE_ID, DOCKER_IMAGE_PRUNE_ID]
+        );
+    }
+
+    #[test]
+    fn dangling_images_and_inactive_buildx_parsers_measure_disk_bytes() {
+        let dangling_ndjson = r#"{"Repository":"<none>","Tag":"<none>","ID":"sha256:aaa","Size":"250MB"}
+{"Repository":"<none>","Tag":"<none>","ID":"sha256:bbb","Size":"150MB"}
+{"Repository":"alpine","Tag":"latest","ID":"sha256:ccc","Size":"10MB"}"#;
+        assert_eq!(parse_dangling_images_bytes(dangling_ndjson, 0), 400_000_000);
+        assert_eq!(
+            parse_dangling_images_bytes(dangling_ndjson, 300_000_000),
+            300_000_000
+        );
+
+        let ps_out = r#"{"Names":"buildx_buildkit_local-box0","Size":"12MB (virtual 180MB)"}
+{"Names":"buildx_buildkit_local-box-extra0","Size":"99MB (virtual 200MB)"}"#;
+        let df_v_out = r#"{"Volumes":[{"Name":"buildx_buildkit_local-box0_state","Driver":"local","Size":"38MB","Links":1}]}"#;
+        let bytes = parse_buildx_builder_disk_bytes(
+            &["local-box".to_string()],
+            Some(ps_out),
+            Some(df_v_out),
+        );
+        assert_eq!(bytes, 50_000_000);
+
+        let item = build_inactive_buildx_item_with_size(&["local-box".to_string()], bytes)
+            .expect("buildx item");
+        assert_eq!(item.size_bytes, 50_000_000);
     }
 }

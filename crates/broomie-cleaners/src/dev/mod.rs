@@ -41,7 +41,8 @@ pub use agent_storage::{
 pub use ai_dev::AiDevCleaner;
 pub use ai_models::{
     AiModelDuplicateCluster, AiModelEntry, AiModelInventory, AiModelRoots, AiModelRuntime,
-    extract_quant_hint, is_weight_filename, scan_ai_models, scan_ai_models_with_roots,
+    AiModelsCleaner, extract_quant_hint, is_weight_filename, scan_ai_models,
+    scan_ai_models_with_roots,
 };
 pub use android_gradle::{
     AndroidGradleEntry, AndroidGradleInventory, AndroidGradleKind, android_gradle_to_clean_items,
@@ -55,9 +56,9 @@ pub use docker::{
 };
 pub use git_hygiene::{
     AgentWorktreeCreateOutcome, AgentWorktreeCreatePlan, AgentWorktreeCreateRequest,
-    AgentWorktreePrunePlan, GitHygieneReport, GitOptimizeSummary, GitRepoBloatInfo,
-    GitRepoOptimizeOutcome, GitRepoOptimizePreset, GitRepoOptimizeRequest, GitWorktreeInfo,
-    PruneWorktreeDecision, WorktreeDependencyKind, WorktreeDependencyMember,
+    AgentWorktreePrunePlan, GitHygieneCleaner, GitHygieneReport, GitOptimizeSummary,
+    GitRepoBloatInfo, GitRepoOptimizeOutcome, GitRepoOptimizePreset, GitRepoOptimizeRequest,
+    GitWorktreeInfo, PruneWorktreeDecision, WorktreeDependencyKind, WorktreeDependencyMember,
     WorktreeSharedDependencyCluster, create_agent_worktree_plan,
     discover_worktree_shared_dependency_clusters,
     discover_worktree_shared_dependency_clusters_with_home, execute_create_agent_worktree,
@@ -90,13 +91,13 @@ pub use sdk_retention::{
 };
 pub use toolchains::{
     NixGenerationEntry, NixProfileRoots, ToolchainInventory, ToolchainStoreEntry,
-    ToolchainStoreKind, collect_nix_retention_candidates, parse_nix_generation_link_name,
-    scan_nix_generations, scan_nix_generations_with_roots, scan_toolchains_inventory,
-    scan_toolchains_inventory_with_extra_nix,
+    ToolchainStoreKind, ToolchainsCleaner, collect_nix_retention_candidates,
+    parse_nix_generation_link_name, scan_nix_generations, scan_nix_generations_with_roots,
+    scan_toolchains_inventory, scan_toolchains_inventory_with_extra_nix,
 };
 pub use vm_compact::{
-    VmCompactionPlan, VmDiskEntry, VmDiskImage, VmDiskInventory, VmDiskKind, VmDiskRuntime,
-    discover_vm_disk_images, parse_wslconfig_sparse_vhd, scan_vm_disk_inventory,
+    VmCompactCleaner, VmCompactionPlan, VmDiskEntry, VmDiskImage, VmDiskInventory, VmDiskKind,
+    VmDiskRuntime, discover_vm_disk_images, parse_wslconfig_sparse_vhd, scan_vm_disk_inventory,
 };
 pub use xcode::{
     XcodeArtifactEntry, XcodeArtifactKind, XcodeInventory, collect_xcode_retention_candidates,

@@ -35,7 +35,8 @@ pub use dev::agent_storage::{
 };
 pub use dev::ai_models::{
     AiModelDuplicateCluster, AiModelEntry, AiModelInventory, AiModelRoots, AiModelRuntime,
-    extract_quant_hint, is_weight_filename, scan_ai_models, scan_ai_models_with_roots,
+    AiModelsCleaner, extract_quant_hint, is_weight_filename, scan_ai_models,
+    scan_ai_models_with_roots,
 };
 pub use dev::android_gradle::{
     AndroidGradleEntry, AndroidGradleInventory, AndroidGradleKind, android_gradle_to_clean_items,
@@ -48,9 +49,9 @@ pub use dev::docker::{
     parse_docker_volumes_json, probe_container_inventory,
 };
 pub use dev::git_hygiene::{
-    GitHygieneReport, GitOptimizeSummary, GitRepoBloatInfo, GitRepoOptimizeOutcome,
-    GitRepoOptimizePreset, GitRepoOptimizeRequest, GitWorktreeInfo, find_active_git_pids_for_path,
-    git_worktree_to_clean_item, git_worktrees_to_clean_items,
+    GitHygieneCleaner, GitHygieneReport, GitOptimizeSummary, GitRepoBloatInfo,
+    GitRepoOptimizeOutcome, GitRepoOptimizePreset, GitRepoOptimizeRequest, GitWorktreeInfo,
+    find_active_git_pids_for_path, git_worktree_to_clean_item, git_worktrees_to_clean_items,
     git_worktrees_to_selected_clean_items, has_git_lock_markers, inspect_single_git_repo,
     plan_git_repo_optimize_commands, scan_git_hygiene, scan_git_hygiene_with_home,
     scan_git_hygiene_with_processes,
@@ -61,12 +62,12 @@ pub use dev::rust::{
     cargo_sweep_items_for_target_with_cancel, scan_cargo_sweep_candidates,
 };
 pub use dev::toolchains::{
-    ToolchainInventory, ToolchainStoreEntry, ToolchainStoreKind, scan_toolchains_inventory,
-    scan_toolchains_inventory_with_extra_nix,
+    ToolchainInventory, ToolchainStoreEntry, ToolchainStoreKind, ToolchainsCleaner,
+    scan_toolchains_inventory, scan_toolchains_inventory_with_extra_nix,
 };
 pub use dev::vm_compact::{
-    VmCompactionPlan, VmDiskEntry, VmDiskImage, VmDiskInventory, VmDiskKind, VmDiskRuntime,
-    discover_vm_disk_images, parse_wslconfig_sparse_vhd, scan_vm_disk_inventory,
+    VmCompactCleaner, VmCompactionPlan, VmDiskEntry, VmDiskImage, VmDiskInventory, VmDiskKind,
+    VmDiskRuntime, discover_vm_disk_images, parse_wslconfig_sparse_vhd, scan_vm_disk_inventory,
 };
 pub use dev::xcode::{
     XcodeArtifactEntry, XcodeArtifactKind, XcodeInventory, scan_xcode_inventory,
@@ -82,9 +83,9 @@ pub use fs_util::{
     parse_systemd_service_working_dirs,
 };
 pub use privacy::{
-    BrowserPrivacyCleaner, DomainStorageEntry, SUGGESTED_LOGIN_DOMAINS, SqliteVacuumCleaner,
-    execute_sqlite_domain_prune, execute_sqlite_vacuum, inspect_browser_domain_storage,
-    inspect_browser_domain_storage_with_cancel,
+    BrowserPrivacyCleaner, DomainStorageEntry, OsTracesCleaner, SUGGESTED_LOGIN_DOMAINS,
+    SqliteVacuumCleaner, execute_sqlite_domain_prune, execute_sqlite_vacuum,
+    inspect_browser_domain_storage, inspect_browser_domain_storage_with_cancel,
 };
 pub use registry::CleanerRegistry;
 pub use rule_engine::{RuleCleaner, RuleDefinition, RuleTarget, load_rules};

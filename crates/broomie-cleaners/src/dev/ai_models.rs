@@ -10,14 +10,25 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
-use broomie_platform::{StandardPaths, sha256_file_hex, sha256_hex};
+use async_trait::async_trait;
+use broomie_platform::{
+    PlatformProfile, StandardPaths, SupportStatus, sha256_file_hex, sha256_hex,
+};
 use chrono::{DateTime, Utc};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::dev::resolve_env_override_paths;
-use crate::fs_util::{expand_glob_path_with_cancel, is_real_dir, make_item_id, serial_walk_dir};
+use crate::error::CleanerError;
+use crate::fs_util::{
+    emit_progress, expand_glob_path_with_cancel, is_excluded, is_real_dir,
+    list_processes_blocking_safe, make_item_id, matching_process_pids, measure_path,
+    run_blocking_scan, serial_walk_dir,
+};
+use crate::traits::{
+    CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
+};
 
 const PREFILTER_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -1302,7 +1313,128 @@ fn contains_token(haystack: &str, token: &str) -> bool {
     false
 }
 
+const AI_MODEL_PROCESS_GUARDS: &[&str] = &[
+    "ollama",
+    "ollama.exe",
+    "huggingface-cli",
+    "vllm",
+    "lm-studio",
+    "LM Studio",
+    "lmstudio",
+];
+
+/// Built-in cleaner module exposing safe, manifest-checked orphaned AI model blob cleanup
+/// (without ever proposing whole-folder `FileDelete` on `~/.ollama/models/blobs`).
+pub struct AiModelsCleaner;
+
+#[async_trait]
+impl CleanerModule for AiModelsCleaner {
+    fn governed_roots(&self, ctx: &ScanContext<'_>) -> Vec<PathBuf> {
+        let mut roots = resolve_env_override_paths("OLLAMA_MODELS", "blobs", &ctx.paths.home);
+        if let Some(default_blobs) = ctx.paths.expand_template("~/.ollama/models/blobs") {
+            roots.push(default_blobs);
+        }
+        roots
+    }
+
+    fn meta(&self) -> CleanerMeta {
+        CleanerMeta {
+            id: "dev.ai_models".to_string(),
+            name: "AI Model Orphan Blobs".to_string(),
+            description: "Safely identifies unreferenced Ollama model weight blobs (manifest-checked; never deletes active model manifests)".to_string(),
+            category: CleanerCategory::AiAgent,
+            risk: RiskLevel::Safe,
+        }
+    }
+
+    fn support_status(&self, _profile: &PlatformProfile) -> SupportStatus {
+        SupportStatus::Supported
+    }
+
+    async fn scan(
+        &self,
+        ctx: &ScanContext<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<CleanItem>, CleanerError> {
+        if cancel.is_cancelled() {
+            return Err(CleanerError::Cancelled);
+        }
+
+        let processes = list_processes_blocking_safe(ctx.inspector)?;
+        let guard_process_names: Vec<String> = AI_MODEL_PROCESS_GUARDS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let active_pids = matching_process_pids(&processes, &guard_process_names);
+        let paths = ctx.paths.clone();
+        let excludes = ctx.excludes.to_vec();
+        let cancel_bg = cancel.clone();
+
+        let (items, total_files, total_bytes) = run_blocking_scan(move || {
+            let inventory = scan_ai_models(&paths, &cancel_bg);
+            if cancel_bg.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
+            let mut items = Vec::new();
+            let mut total_files = 0u64;
+            let mut total_bytes = 0u64;
+            for orphan in inventory.orphan_blobs {
+                if cancel_bg.is_cancelled() {
+                    return Err(CleanerError::Cancelled);
+                }
+                if is_excluded(&orphan.path, &excludes) {
+                    continue;
+                }
+                let (allocated_bytes, file_count) =
+                    measure_path(&orphan.path, &cancel_bg).unwrap_or((orphan.size_bytes, 1));
+                let file_count = file_count.max(1);
+                total_files = total_files.saturating_add(file_count);
+                total_bytes = total_bytes.saturating_add(allocated_bytes);
+                let risk = if active_pids.is_empty() {
+                    RiskLevel::Safe
+                } else {
+                    RiskLevel::Caution
+                };
+                items.push(CleanItem {
+                    id: orphan.id,
+                    cleaner_id: "dev.ai_models".to_string(),
+                    label: format!(
+                        "Orphaned {} Blob: {}",
+                        orphan.runtime.display_name(),
+                        orphan.model_name
+                    ),
+                    allowed_root: orphan.path.parent().map(Path::to_path_buf),
+                    path: orphan.path,
+                    size_bytes: allocated_bytes,
+                    file_count,
+                    category: CleanerCategory::AiAgent,
+                    risk,
+                    method: CleanMethod::FileDelete,
+                    selected_by_default: false,
+                    requires_elevation: None,
+                    active_pids: active_pids.clone(),
+                    activity: None,
+                    guard_process_names: guard_process_names.clone(),
+                    guard_app_label: Some("Ollama / Local AI Runtime".to_string()),
+                    notes: Some(
+                        "Unreferenced Ollama weight blob verified against all local model manifests (safe to delete when Ollama is idle)".to_string(),
+                    ),
+                });
+            }
+            Ok((items, total_files, total_bytes))
+        })
+        .await?;
+
+        if total_files > 0 || total_bytes > 0 {
+            emit_progress(ctx, "dev.ai_models", total_files, total_bytes);
+        }
+
+        Ok(items)
+    }
+}
+
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -1318,5 +1450,65 @@ mod tests {
             parsed,
             Some((format!("sha256-{valid_hex}"), Some(valid_hex)))
         );
+    }
+
+    #[tokio::test]
+    async fn ai_models_cleaner_emits_only_orphan_blobs_never_whole_blobs_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = broomie_platform::StandardPaths::for_home(tmp.path().to_path_buf());
+        let blobs_dir = tmp.path().join(".ollama/models/blobs");
+        let manifests_dir = tmp
+            .path()
+            .join(".ollama/models/manifests/registry.ollama.ai/library/llama3");
+        std::fs::create_dir_all(&blobs_dir).expect("mkdir blobs");
+        std::fs::create_dir_all(&manifests_dir).expect("mkdir manifests");
+
+        let ref_hex = "1".repeat(64);
+        let orphan_hex = "2".repeat(64);
+        let ref_blob = blobs_dir.join(format!("sha256-{ref_hex}"));
+        let orphan_blob = blobs_dir.join(format!("sha256-{orphan_hex}"));
+        std::fs::write(&ref_blob, vec![b'a'; 8192]).expect("write ref blob");
+        std::fs::write(&orphan_blob, vec![b'b'; 8192]).expect("write orphan blob");
+        std::fs::write(
+            manifests_dir.join("latest"),
+            format!(r#"{{"layers":[{{"digest":"sha256:{ref_hex}","size":8192}}]}}"#),
+        )
+        .expect("write manifest");
+
+        let profile = broomie_platform::PlatformProfile {
+            os: broomie_platform::OsKind::MacOs {
+                version: "15.2".to_string(),
+            },
+            arch: "x86_64".to_string(),
+            hostname: "test".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: broomie_platform::PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: Vec::new(),
+        };
+        let inspector = broomie_platform::MockProcessBackend::default();
+        let ctx = ScanContext {
+            profile: &profile,
+            paths: &paths,
+            inspector: &inspector,
+            idle_days_threshold: 14,
+            excludes: &[],
+            whitelist_domains: &[],
+            scan_home_projects: false,
+            include_recent_projects: false,
+            progress_tx: None,
+        };
+        let cancel = CancellationToken::new();
+        assert!(AiModelsCleaner.governed_roots(&ctx).contains(&blobs_dir));
+
+        let items = AiModelsCleaner.scan(&ctx, &cancel).await.expect("scan");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].cleaner_id, "dev.ai_models");
+        assert_eq!(items[0].path, orphan_blob);
+        assert!(!items.iter().any(|i| i.path == blobs_dir));
+        assert!(!items.iter().any(|i| i.path == ref_blob));
     }
 }

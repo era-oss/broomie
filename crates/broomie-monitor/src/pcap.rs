@@ -260,7 +260,11 @@ pub fn build_synthetic_ip_packet(
             pkt.extend_from_slice(&d4.octets());
             let csum = ipv4_header_checksum(&pkt[0..20]);
             pkt[10..12].copy_from_slice(&csum.to_be_bytes());
+            let l4_start = pkt.len();
             append_transport_header(&mut pkt, src_port, dst_port, is_udp, bounded_payload);
+            let l4_csum = ipv4_l4_checksum(s4, d4, proto_num, is_udp, &pkt[l4_start..]);
+            let csum_offset = l4_start + if is_udp { 6 } else { 16 };
+            pkt[csum_offset..csum_offset + 2].copy_from_slice(&l4_csum.to_be_bytes());
             pkt
         }
         (src, dst) => {
@@ -280,7 +284,11 @@ pub fn build_synthetic_ip_packet(
             pkt.push(64); // Hop limit
             pkt.extend_from_slice(&s6.octets());
             pkt.extend_from_slice(&d6.octets());
+            let l4_start = pkt.len();
             append_transport_header(&mut pkt, src_port, dst_port, is_udp, bounded_payload);
+            let l4_csum = ipv6_l4_checksum(s6, d6, proto_num, is_udp, &pkt[l4_start..]);
+            let csum_offset = l4_start + if is_udp { 6 } else { 16 };
+            pkt[csum_offset..csum_offset + 2].copy_from_slice(&l4_csum.to_be_bytes());
             pkt
         }
     }
@@ -311,16 +319,62 @@ fn append_transport_header(
     out.extend_from_slice(payload);
 }
 
-fn ipv4_header_checksum(hdr: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    let (chunks, _) = hdr.as_chunks::<2>();
-    for chunk in chunks {
-        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+fn sum_ones_complement_words(mut sum: u32, bytes: &[u8]) -> u32 {
+    for chunk in bytes.chunks(2) {
+        let word = if chunk.len() == 2 {
+            u16::from_be_bytes([chunk[0], chunk[1]])
+        } else {
+            u16::from_be_bytes([chunk[0], 0])
+        };
+        sum = sum.saturating_add(u32::from(word));
     }
+    sum
+}
+
+fn fold_ones_complement(mut sum: u32) -> u16 {
     while (sum >> 16) != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
     !(sum as u16)
+}
+
+fn ipv4_header_checksum(hdr: &[u8]) -> u16 {
+    fold_ones_complement(sum_ones_complement_words(0, hdr))
+}
+
+fn ipv4_l4_checksum(
+    src: std::net::Ipv4Addr,
+    dst: std::net::Ipv4Addr,
+    proto: u8,
+    is_udp: bool,
+    l4_segment: &[u8],
+) -> u16 {
+    let mut sum = 0u32;
+    sum = sum_ones_complement_words(sum, &src.octets());
+    sum = sum_ones_complement_words(sum, &dst.octets());
+    sum = sum.saturating_add(u32::from(proto));
+    sum = sum.saturating_add(l4_segment.len() as u32);
+    sum = sum_ones_complement_words(sum, l4_segment);
+    let csum = fold_ones_complement(sum);
+    if is_udp && csum == 0 { 0xffff } else { csum }
+}
+
+fn ipv6_l4_checksum(
+    src: std::net::Ipv6Addr,
+    dst: std::net::Ipv6Addr,
+    proto: u8,
+    is_udp: bool,
+    l4_segment: &[u8],
+) -> u16 {
+    let mut sum = 0u32;
+    sum = sum_ones_complement_words(sum, &src.octets());
+    sum = sum_ones_complement_words(sum, &dst.octets());
+    let l4_len = (l4_segment.len() as u32).to_be_bytes();
+    sum = sum_ones_complement_words(sum, &l4_len);
+    sum = sum.saturating_add(u32::from(proto));
+    sum = sum_ones_complement_words(sum, l4_segment);
+    let csum = fold_ones_complement(sum);
+    if is_udp && csum == 0 { 0xffff } else { csum }
 }
 
 /// Exports observed connections from a [`ProcessBandwidthSnapshot`] into a bounded `.pcap` file
@@ -840,5 +894,122 @@ mod tests {
         assert!(inspected.truncated);
         assert_eq!(inspected.packet_count, 0);
         Ok(())
+    }
+
+    #[test]
+    fn synthetic_packets_compute_valid_rfc_768_793_l4_checksums() {
+        use std::net::Ipv6Addr;
+
+        let verify_ipv4_l4 = |pkt: &[u8]| {
+            let s4 = std::net::Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
+            let d4 = std::net::Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+            let proto = pkt[9];
+            let l4 = &pkt[20..];
+            let mut sum = 0u32;
+            sum = sum_ones_complement_words(sum, &s4.octets());
+            sum = sum_ones_complement_words(sum, &d4.octets());
+            sum = sum.saturating_add(u32::from(proto));
+            sum = sum.saturating_add(l4.len() as u32);
+            sum = sum_ones_complement_words(sum, l4);
+            assert_eq!(
+                fold_ones_complement(sum),
+                0,
+                "IPv4 proto={proto} L4 checksum verification must fold to 0"
+            );
+        };
+
+        // IPv4 TCP with odd-length payload
+        let tcp4 = build_synthetic_ip_packet(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            44321,
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+            443,
+            false,
+            b"abc",
+        );
+        assert_ne!(&tcp4[36..38], &[0, 0]);
+        verify_ipv4_l4(&tcp4);
+
+        // IPv4 UDP with even and odd payloads
+        let udp4_even = build_synthetic_ip_packet(
+            IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)),
+            5353,
+            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+            53,
+            true,
+            b"even",
+        );
+        assert_ne!(&udp4_even[26..28], &[0, 0]);
+        verify_ipv4_l4(&udp4_even);
+
+        let udp4_odd = build_synthetic_ip_packet(
+            IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)),
+            5353,
+            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+            53,
+            true,
+            b"odd!",
+        );
+        assert_ne!(&udp4_odd[26..28], &[0, 0]);
+        verify_ipv4_l4(&udp4_odd);
+
+        let udp4_single = build_synthetic_ip_packet(
+            IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)),
+            5353,
+            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+            53,
+            true,
+            b"x",
+        );
+        verify_ipv4_l4(&udp4_single);
+
+        // RFC 768 zero-checksum UDP conversion: if natural sum complements to 0x0000, store 0xFFFF.
+        let s4 = Ipv4Addr::new(10, 0, 0, 1);
+        let d4 = Ipv4Addr::new(10, 0, 0, 2);
+        let src_port = 1000u16;
+        let dst_port = 2000u16;
+        let udp_base = build_synthetic_ip_packet(
+            IpAddr::V4(s4),
+            src_port,
+            IpAddr::V4(d4),
+            dst_port,
+            true,
+            &[0, 0],
+        );
+        let base_csum = u16::from_be_bytes([udp_base[26], udp_base[27]]);
+        let udp_zero_sum = build_synthetic_ip_packet(
+            IpAddr::V4(s4),
+            src_port,
+            IpAddr::V4(d4),
+            dst_port,
+            true,
+            &base_csum.to_be_bytes(),
+        );
+        assert_eq!(
+            u16::from_be_bytes([udp_zero_sum[26], udp_zero_sum[27]]),
+            0xffff,
+            "RFC 768: computed 0x0000 UDP checksum must be transmitted as 0xFFFF"
+        );
+        verify_ipv4_l4(&udp_zero_sum);
+
+        // IPv6 UDP and TCP checksum verification
+        let tcp6 = build_synthetic_ip_packet(
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            12345,
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+            443,
+            false,
+            b"v6-tcp!",
+        );
+        let s6 = Ipv6Addr::from(<[u8; 16]>::try_from(&tcp6[8..24]).expect("s6"));
+        let d6 = Ipv6Addr::from(<[u8; 16]>::try_from(&tcp6[24..40]).expect("d6"));
+        let l4 = &tcp6[40..];
+        let mut sum6 = 0u32;
+        sum6 = sum_ones_complement_words(sum6, &s6.octets());
+        sum6 = sum_ones_complement_words(sum6, &d6.octets());
+        sum6 = sum_ones_complement_words(sum6, &(l4.len() as u32).to_be_bytes());
+        sum6 = sum6.saturating_add(u32::from(tcp6[6]));
+        sum6 = sum_ones_complement_words(sum6, l4);
+        assert_eq!(fold_ones_complement(sum6), 0);
     }
 }

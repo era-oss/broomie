@@ -227,7 +227,8 @@ pub use space_lens::{
     build_age_matrix_and_mime_histogram, build_flat_file_index, classify_file_age_bucket,
     classify_file_visual_category, compute_sunburst_arcs, estimate_worktree_reflink_overlay,
     inspect_volume_space_breakdown, inspect_volume_space_breakdown_from_scan, parse_df_pk_line,
-    parse_diskutil_apfs_list, parse_tmutil_local_snapshots, reconcile_volume_space,
+    parse_diskutil_apfs_list, parse_tmutil_local_snapshots, path_supports_cow_reflinks,
+    reconcile_volume_space,
 };
 pub use startup::{StartupBackend, StartupEntry, list_startup_entries, set_startup_enabled};
 pub use treemap::{

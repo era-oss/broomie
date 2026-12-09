@@ -318,12 +318,243 @@ fn normalize_lexical_root(path: &Path) -> PathBuf {
     }
 }
 
-/// Traversal policy for macOS APFS firmlinks and `/System/Volumes/Data` twins.
+/// Traversal policy for macOS APFS firmlinks, `/System/Volumes/Data` twins, and Linux Btrfs
+/// same-filesystem subvolumes.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FirmlinkWalkPolicy {
     pub twin_exclusions: HashSet<PathBuf>,
     pub firmlink_mounts: HashSet<PathBuf>,
     pub companion_data_dev: Option<u64>,
+    #[cfg(target_os = "linux")]
+    pub btrfs: LinuxBtrfsSubvolPolicy,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LinuxMountPointEntry {
+    pub fstype: String,
+    pub super_key: String,
+    pub mount_root: String,
+    pub source: String,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LinuxBtrfsSubvolPolicy {
+    /// `f_fsid` bytes of `walk_root` when it sits on a Btrfs filesystem (`BTRFS_SUPER_MAGIC`).
+    pub root_fsid: Option<[u8; 8]>,
+    /// Anonymous superblock `major:minor` key from `/proc/self/mountinfo` for `walk_root` (`e.g. "0:30"`).
+    pub walk_super_key: Option<String>,
+    /// Btrfs subvolume mount root of `walk_root` (`e.g. "/@"`).
+    pub walk_mount_root: Option<String>,
+    /// Backing block device / source of `walk_root` (`e.g. "/dev/mapper/root"`).
+    pub walk_source: Option<String>,
+    /// All active mount points strictly under `walk_root` (topmost overmounts kept).
+    pub mount_points: HashMap<PathBuf, LinuxMountPointEntry>,
+}
+
+#[cfg(target_os = "linux")]
+fn unescape_mountinfo_octal_field(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && (b'0'..=b'3').contains(&bytes[i + 1])
+            && (b'0'..=b'7').contains(&bytes[i + 2])
+            && (b'0'..=b'7').contains(&bytes[i + 3])
+        {
+            let val =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(target_os = "linux")]
+fn btrfs_fsid_from_libc_statfs(sfs: &libc::statfs) -> Option<[u8; 8]> {
+    #[allow(clippy::unnecessary_cast)]
+    if (sfs.f_type as i64) != (libc::BTRFS_SUPER_MAGIC as i64) {
+        return None;
+    }
+    if std::mem::size_of::<libc::fsid_t>() < 8 {
+        return None;
+    }
+    let mut raw = [0u8; 8];
+    // SAFETY: `sfs.f_fsid` is an initialized `libc::fsid_t` whose representation is >= 8 bytes,
+    // and `raw` is a writable 8-byte stack buffer.
+    unsafe {
+        std::ptr::copy_nonoverlapping((&raw const sfs.f_fsid).cast::<u8>(), raw.as_mut_ptr(), 8);
+    }
+    Some(raw)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn probe_btrfs_fsid_fd(fd: std::os::fd::RawFd) -> Option<[u8; 8]> {
+    let mut sfs = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `fd` is an open directory descriptor and `sfs` points to writable `libc::statfs`.
+    if unsafe { libc::fstatfs(fd, sfs.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: `libc::fstatfs` returned 0, so `sfs` is initialized.
+    let sfs = unsafe { sfs.assume_init() };
+    btrfs_fsid_from_libc_statfs(&sfs)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_btrfs_fsid_nofollow(path: &Path) -> Option<[u8; 8]> {
+    use nix::fcntl::{AT_FDCWD, OFlag, openat};
+    use nix::sys::stat::Mode;
+    use std::os::fd::AsRawFd;
+
+    let fd = openat(
+        AT_FDCWD,
+        path,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    probe_btrfs_fsid_fd(fd.as_raw_fd())
+}
+
+#[cfg(target_os = "linux")]
+fn is_duplicate_or_ancestor_btrfs_mount_root(
+    walk_mount_root: &str,
+    child_mount_root: &str,
+) -> bool {
+    fn norm(s: &str) -> &str {
+        let trimmed = s.trim_end_matches('/');
+        if trimmed.is_empty() { "/" } else { trimmed }
+    }
+    let w = norm(walk_mount_root);
+    let c = norm(child_mount_root);
+    c == w || c == "/" || w.starts_with(&format!("{c}/"))
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxBtrfsSubvolPolicy {
+    pub(crate) fn from_mountinfo_raw(
+        walk_root: &Path,
+        root_fsid: Option<[u8; 8]>,
+        mountinfo_raw: &str,
+    ) -> Self {
+        let norm_walk = normalize_lexical_root(walk_root);
+        let mut all_mounts: HashMap<PathBuf, LinuxMountPointEntry> = HashMap::new();
+        for line in mountinfo_raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some((left, right)) = trimmed.split_once(" - ") else {
+                continue;
+            };
+            let left_fields: Vec<&str> = left.split_whitespace().collect();
+            let right_fields: Vec<&str> = right.split_whitespace().collect();
+            if left_fields.len() < 5 || right_fields.len() < 2 {
+                continue;
+            }
+            let super_key = left_fields[2].to_string();
+            let mount_root = unescape_mountinfo_octal_field(left_fields[3]);
+            let mp =
+                normalize_lexical_root(Path::new(&unescape_mountinfo_octal_field(left_fields[4])));
+            let fstype = right_fields[0].to_string();
+            let source = unescape_mountinfo_octal_field(right_fields[1]);
+            all_mounts.insert(
+                mp,
+                LinuxMountPointEntry {
+                    fstype,
+                    super_key,
+                    mount_root,
+                    source,
+                },
+            );
+        }
+
+        // Deepest active mount containing `norm_walk`.
+        let mut enclosing: Option<(usize, &LinuxMountPointEntry)> = None;
+        for (mp, info) in &all_mounts {
+            if norm_walk == *mp || norm_walk.starts_with(mp) {
+                let score = mp.as_os_str().len();
+                if enclosing.is_none_or(|(best, _)| score > best) {
+                    enclosing = Some((score, info));
+                }
+            }
+        }
+
+        let (walk_super_key, walk_mount_root, walk_source) = match enclosing {
+            Some((_, info)) if info.fstype == "btrfs" => (
+                Some(info.super_key.clone()),
+                Some(info.mount_root.clone()),
+                Some(info.source.clone()),
+            ),
+            _ => (None, None, None),
+        };
+
+        let mount_points = all_mounts
+            .into_iter()
+            .filter(|(mp, _)| *mp != norm_walk && mp.starts_with(&norm_walk))
+            .collect();
+
+        Self {
+            root_fsid,
+            walk_super_key,
+            walk_mount_root,
+            walk_source,
+            mount_points,
+        }
+    }
+
+    pub(crate) fn allows_subvol_with_probe(
+        &self,
+        child_path: &Path,
+        entry_dev: u64,
+        child_fsid: Option<[u8; 8]>,
+        require_live_fsid_for_mounted: bool,
+    ) -> bool {
+        let Some(expected_fsid) = self.root_fsid else {
+            return false;
+        };
+        let norm_child = normalize_lexical_root(child_path);
+
+        if let Some(mp) = self.mount_points.get(&norm_child) {
+            if mp.fstype != "btrfs" {
+                return false;
+            }
+            let same_super = self
+                .walk_super_key
+                .as_deref()
+                .is_some_and(|wk| wk == mp.super_key)
+                || self
+                    .walk_source
+                    .as_deref()
+                    .is_some_and(|ws| ws == mp.source);
+            if !same_super {
+                return false;
+            }
+            if let Some(ref w_root) = self.walk_mount_root
+                && is_duplicate_or_ancestor_btrfs_mount_root(w_root, &mp.mount_root)
+            {
+                return false;
+            }
+            return if require_live_fsid_for_mounted {
+                child_fsid == Some(expected_fsid)
+            } else {
+                child_fsid.is_none_or(|id| id == expected_fsid)
+            };
+        }
+
+        // Unmounted embedded Btrfs subvolume: kernel assigns an anonymous `major == 0` device
+        // sharing the exact Btrfs superblock `f_fsid`.
+        #[allow(clippy::unnecessary_cast)]
+        let major = libc::major(entry_dev as _) as u64;
+        major == 0 && child_fsid == Some(expected_fsid)
+    }
 }
 
 impl FirmlinkWalkPolicy {
@@ -357,6 +588,8 @@ impl FirmlinkWalkPolicy {
             twin_exclusions,
             firmlink_mounts,
             companion_data_dev,
+            #[cfg(target_os = "linux")]
+            btrfs: LinuxBtrfsSubvolPolicy::default(),
         }
     }
 
@@ -365,8 +598,8 @@ impl FirmlinkWalkPolicy {
     }
 
     /// Returns `Some(next_expected_dev)` if directory traversal may descend into `child_path`,
-    /// allowing APFS firmlinks into `/System/Volumes/Data` while skipping unrelated mounts
-    /// (including `/System/Volumes/Data` itself when scanning `/`).
+    /// allowing APFS firmlinks into `/System/Volumes/Data` on macOS and same-UUID Linux Btrfs
+    /// subvolumes while skipping unrelated mounts.
     #[cfg_attr(not(any(unix, test)), allow(dead_code))]
     pub(crate) fn next_dev_if_allowed(
         &self,
@@ -385,18 +618,83 @@ impl FirmlinkWalkPolicy {
         {
             return Some(data_dev);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(actual) = entry_dev
+            && self.btrfs.allows_subvol_with_probe(
+                child_path,
+                actual,
+                probe_btrfs_fsid_nofollow(child_path),
+                true,
+            )
+        {
+            return Some(actual);
+        }
         None
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn next_dev_for_linux_statx(
+        &self,
+        parent_raw_fd: std::os::fd::RawFd,
+        c_name: &std::ffi::CStr,
+        child_path: &Path,
+        expected_dev: u64,
+        actual_dev: u64,
+    ) -> Option<u64> {
+        if actual_dev == expected_dev {
+            return Some(expected_dev);
+        }
+        self.btrfs.root_fsid?;
+        // SAFETY: `parent_raw_fd` is a valid, open directory descriptor from the enclosing `Dir`
+        // for the synchronous duration of this `openat` call.
+        let parent_fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(parent_raw_fd) };
+        let child_fsid = nix::fcntl::openat(
+            parent_fd,
+            c_name,
+            nix::fcntl::OFlag::O_RDONLY
+                | nix::fcntl::OFlag::O_DIRECTORY
+                | nix::fcntl::OFlag::O_NOFOLLOW
+                | nix::fcntl::OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )
+        .ok()
+        .and_then(|fd| {
+            use std::os::fd::AsRawFd;
+            probe_btrfs_fsid_fd(fd.as_raw_fd())
+        });
+        if self
+            .btrfs
+            .allows_subvol_with_probe(child_path, actual_dev, child_fsid, true)
+        {
+            Some(actual_dev)
+        } else {
+            None
+        }
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn allows_jwalk_entry(&self, entry_path: &Path, actual_dev: u64) -> bool {
-        self.companion_data_dev.is_some_and(|data_dev| {
+        if self.companion_data_dev.is_some_and(|data_dev| {
             actual_dev == data_dev
                 && self
                     .firmlink_mounts
                     .iter()
                     .any(|mount| entry_path == mount || entry_path.starts_with(mount))
-        })
+        }) {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if self.btrfs.allows_subvol_with_probe(
+                entry_path,
+                actual_dev,
+                probe_btrfs_fsid_nofollow(entry_path),
+                true,
+            ) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -412,7 +710,22 @@ fn collect_live_firmlink_policy(root: &Path, walk_root: &Path) -> FirmlinkWalkPo
             .map(|m| m.dev());
         FirmlinkWalkPolicy::from_firmlinks_raw(root, walk_root, companion_data_dev, &raw)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = root;
+        let root_fsid = probe_btrfs_fsid_nofollow(walk_root);
+        let btrfs = if root_fsid.is_some() {
+            let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+            LinuxBtrfsSubvolPolicy::from_mountinfo_raw(walk_root, root_fsid, &mountinfo)
+        } else {
+            LinuxBtrfsSubvolPolicy::default()
+        };
+        FirmlinkWalkPolicy {
+            btrfs,
+            ..FirmlinkWalkPolicy::default()
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (root, walk_root);
         FirmlinkWalkPolicy::default()
@@ -3037,6 +3350,9 @@ mod macos_bulk {
                     pending_subdirs.push((child_path, next_dev));
                     continue;
                 }
+                if !item.is_reg {
+                    continue;
+                }
 
                 let is_placeholder = is_bulk_file_cloud_placeholder(&item, &dir_path);
                 let raw_phys = if is_placeholder { 0 } else { item.alloc_size };
@@ -3236,6 +3552,9 @@ mod macos_bulk {
                     pending_subdirs.push((child_path, next_dev));
                     continue;
                 }
+                if !item.is_reg {
+                    continue;
+                }
 
                 let is_placeholder = is_bulk_file_cloud_placeholder(&item, &fs_dir);
                 let raw_phys = if is_placeholder { 0 } else { item.alloc_size };
@@ -3412,6 +3731,9 @@ mod macos_bulk {
                     continue;
                 };
                 subdirs.push((child_path, child_name, item.modified_at, next_dev));
+                continue;
+            }
+            if !item.is_reg {
                 continue;
             }
 
@@ -4758,9 +5080,10 @@ mod linux_statx {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        DiskTreeNode, DiskTreeScanExtras, NodeProvenanceFlags, ScanProgressTracker,
-        SharedFileCandidate, SubtreeAccumulator, finalize_shared_candidates_into_tree,
-        is_sparse_file_entry, merge_scan_extras, modified_utc, node_name, sort_disk_children,
+        DiskTreeNode, DiskTreeScanExtras, FirmlinkWalkPolicy, NodeProvenanceFlags,
+        ScanProgressTracker, SharedFileCandidate, SubtreeAccumulator,
+        finalize_shared_candidates_into_tree, is_sparse_file_entry, merge_scan_extras,
+        modified_utc, node_name, sort_disk_children,
     };
 
     const STATX_MASK: libc::c_uint = libc::STATX_TYPE
@@ -4897,7 +5220,8 @@ mod linux_statx {
         mut current_dir: Dir,
         chain: &PathChain<'_>,
         kept_ancestor_path: &Path,
-        root_dev: u64,
+        mut expected_dev: u64,
+        firmlink_policy: &FirmlinkWalkPolicy,
         at_fs_root: bool,
         fd_depth: usize,
         progress: &ScanProgressTracker<'_>,
@@ -4914,7 +5238,7 @@ mod linux_statx {
             let dir_raw_fd = current_dir.as_raw_fd();
             let mut dir_files = 0u64;
             let mut dir_bytes = 0u64;
-            let mut pending_subdirs: Vec<CString> = Vec::new();
+            let mut pending_subdirs: Vec<(CString, u64)> = Vec::new();
 
             for entry_res in current_dir.iter() {
                 let Ok(entry) = entry_res else {
@@ -4930,19 +5254,36 @@ mod linux_statx {
                     Err(StatxEntryError::Unsupported) => return Err(StatxScanError::Unsupported),
                     Err(StatxEntryError::Skip) => continue,
                 };
-                let is_dir = (libc::mode_t::from(stx.stx_mode) & libc::S_IFMT) == libc::S_IFDIR;
-                if is_dir {
+                let mode_type = libc::mode_t::from(stx.stx_mode) & libc::S_IFMT;
+                if mode_type == libc::S_IFDIR {
                     if is_linux_pseudo_fs_entry(cur_at_fs_root, name_bytes) {
                         continue;
                     }
-                    if statx_dev(&stx) != root_dev {
-                        let skip_path = chain.build_path(&tail_names, Some(c_name));
-                        acc.extras
-                            .record_provenance(skip_path, NodeProvenanceFlags::SKIPPED_MOUNT);
-                        continue;
-                    }
+                    let child_dev = statx_dev(&stx);
+                    let next_dev = if child_dev == expected_dev {
+                        expected_dev
+                    } else {
+                        let candidate_path = chain.build_path(&tail_names, Some(c_name));
+                        let Some(allowed_dev) = firmlink_policy.next_dev_for_linux_statx(
+                            dir_raw_fd,
+                            c_name,
+                            &candidate_path,
+                            expected_dev,
+                            child_dev,
+                        ) else {
+                            acc.extras.record_provenance(
+                                candidate_path,
+                                NodeProvenanceFlags::SKIPPED_MOUNT,
+                            );
+                            continue;
+                        };
+                        allowed_dev
+                    };
                     acc.dir_count = acc.dir_count.saturating_add(1);
-                    pending_subdirs.push(c_name.to_owned());
+                    pending_subdirs.push((c_name.to_owned(), next_dev));
+                    continue;
+                }
+                if mode_type != libc::S_IFREG {
                     continue;
                 }
 
@@ -4991,7 +5332,7 @@ mod linux_statx {
             }
 
             if pending_subdirs.len() == 1 {
-                let Some(sub_cstr) = pending_subdirs.pop() else {
+                let Some((sub_cstr, next_dev)) = pending_subdirs.pop() else {
                     break;
                 };
                 let next_fd = openat(
@@ -5014,6 +5355,7 @@ mod linux_statx {
                     break;
                 };
                 current_dir = next_dir;
+                expected_dev = next_dev;
                 tail_names.push(sub_cstr);
                 cur_at_fs_root = false;
                 continue;
@@ -5029,52 +5371,56 @@ mod linux_statx {
                 let sub_acc = if rayon::current_num_threads() > 1 {
                     pending_subdirs
                         .into_par_iter()
-                        .try_fold(SubtreeAccumulator::default, |mut fold, sub_cstr| {
-                            if cancel.is_cancelled() {
-                                return Err(StatxScanError::Cancelled);
-                            }
-                            let fd = match openat(
-                                parent_fd,
-                                sub_cstr.as_c_str(),
-                                dir_open_flags(),
-                                Mode::empty(),
-                            ) {
-                                Ok(fd) => fd,
-                                Err(nix::errno::Errno::EACCES | nix::errno::Errno::EPERM) => {
-                                    let denied_path =
-                                        tail_chain.build_path(&[], Some(sub_cstr.as_c_str()));
-                                    fold.extras.record_permission_denied(denied_path);
-                                    return Ok(fold);
+                        .try_fold(
+                            SubtreeAccumulator::default,
+                            |mut fold, (sub_cstr, sub_dev)| {
+                                if cancel.is_cancelled() {
+                                    return Err(StatxScanError::Cancelled);
                                 }
-                                Err(_) => return Ok(fold),
-                            };
-                            let Ok(sub_dir) = Dir::from_fd(fd) else {
-                                return Ok(fold);
-                            };
-                            let child_chain = PathChain::Child {
-                                parent: &tail_chain,
-                                name: sub_cstr.as_c_str(),
-                            };
-                            let part = scan_dir_rollup_statx(
-                                sub_dir,
-                                &child_chain,
-                                kept_ancestor_path,
-                                root_dev,
-                                false,
-                                fd_depth + 1,
-                                progress,
-                                cancel,
-                            )?;
-                            fold.merge(part);
-                            Ok(fold)
-                        })
+                                let fd = match openat(
+                                    parent_fd,
+                                    sub_cstr.as_c_str(),
+                                    dir_open_flags(),
+                                    Mode::empty(),
+                                ) {
+                                    Ok(fd) => fd,
+                                    Err(nix::errno::Errno::EACCES | nix::errno::Errno::EPERM) => {
+                                        let denied_path =
+                                            tail_chain.build_path(&[], Some(sub_cstr.as_c_str()));
+                                        fold.extras.record_permission_denied(denied_path);
+                                        return Ok(fold);
+                                    }
+                                    Err(_) => return Ok(fold),
+                                };
+                                let Ok(sub_dir) = Dir::from_fd(fd) else {
+                                    return Ok(fold);
+                                };
+                                let child_chain = PathChain::Child {
+                                    parent: &tail_chain,
+                                    name: sub_cstr.as_c_str(),
+                                };
+                                let part = scan_dir_rollup_statx(
+                                    sub_dir,
+                                    &child_chain,
+                                    kept_ancestor_path,
+                                    sub_dev,
+                                    firmlink_policy,
+                                    false,
+                                    fd_depth + 1,
+                                    progress,
+                                    cancel,
+                                )?;
+                                fold.merge(part);
+                                Ok(fold)
+                            },
+                        )
                         .try_reduce(SubtreeAccumulator::default, |mut a, b| {
                             a.merge(b);
                             Ok(a)
                         })?
                 } else {
                     let mut merged = SubtreeAccumulator::default();
-                    for sub_cstr in pending_subdirs {
+                    for (sub_cstr, sub_dev) in pending_subdirs {
                         if cancel.is_cancelled() {
                             return Err(StatxScanError::Cancelled);
                         }
@@ -5104,7 +5450,8 @@ mod linux_statx {
                             sub_dir,
                             &child_chain,
                             kept_ancestor_path,
-                            root_dev,
+                            sub_dev,
+                            firmlink_policy,
                             false,
                             fd_depth + 1,
                             progress,
@@ -5121,49 +5468,53 @@ mod linux_statx {
                 let sub_acc = if rayon::current_num_threads() > 1 {
                     pending_subdirs
                         .into_par_iter()
-                        .try_fold(SubtreeAccumulator::default, |mut fold, sub_cstr| {
-                            if cancel.is_cancelled() {
-                                return Err(StatxScanError::Cancelled);
-                            }
-                            let sub_path =
-                                base_dir_path.join(OsStr::from_bytes(sub_cstr.as_bytes()));
-                            let fd = match openat(
-                                AT_FDCWD,
-                                &sub_path,
-                                dir_open_flags(),
-                                Mode::empty(),
-                            ) {
-                                Ok(fd) => fd,
-                                Err(nix::errno::Errno::EACCES | nix::errno::Errno::EPERM) => {
-                                    fold.extras.record_permission_denied(sub_path);
-                                    return Ok(fold);
+                        .try_fold(
+                            SubtreeAccumulator::default,
+                            |mut fold, (sub_cstr, sub_dev)| {
+                                if cancel.is_cancelled() {
+                                    return Err(StatxScanError::Cancelled);
                                 }
-                                Err(_) => return Ok(fold),
-                            };
-                            let Ok(sub_dir) = Dir::from_fd(fd) else {
-                                return Ok(fold);
-                            };
-                            let sub_chain = PathChain::Root(&sub_path);
-                            let part = scan_dir_rollup_statx(
-                                sub_dir,
-                                &sub_chain,
-                                kept_ancestor_path,
-                                root_dev,
-                                false,
-                                0,
-                                progress,
-                                cancel,
-                            )?;
-                            fold.merge(part);
-                            Ok(fold)
-                        })
+                                let sub_path =
+                                    base_dir_path.join(OsStr::from_bytes(sub_cstr.as_bytes()));
+                                let fd = match openat(
+                                    AT_FDCWD,
+                                    &sub_path,
+                                    dir_open_flags(),
+                                    Mode::empty(),
+                                ) {
+                                    Ok(fd) => fd,
+                                    Err(nix::errno::Errno::EACCES | nix::errno::Errno::EPERM) => {
+                                        fold.extras.record_permission_denied(sub_path);
+                                        return Ok(fold);
+                                    }
+                                    Err(_) => return Ok(fold),
+                                };
+                                let Ok(sub_dir) = Dir::from_fd(fd) else {
+                                    return Ok(fold);
+                                };
+                                let sub_chain = PathChain::Root(&sub_path);
+                                let part = scan_dir_rollup_statx(
+                                    sub_dir,
+                                    &sub_chain,
+                                    kept_ancestor_path,
+                                    sub_dev,
+                                    firmlink_policy,
+                                    false,
+                                    0,
+                                    progress,
+                                    cancel,
+                                )?;
+                                fold.merge(part);
+                                Ok(fold)
+                            },
+                        )
                         .try_reduce(SubtreeAccumulator::default, |mut a, b| {
                             a.merge(b);
                             Ok(a)
                         })?
                 } else {
                     let mut merged = SubtreeAccumulator::default();
-                    for sub_cstr in pending_subdirs {
+                    for (sub_cstr, sub_dev) in pending_subdirs {
                         if cancel.is_cancelled() {
                             return Err(StatxScanError::Cancelled);
                         }
@@ -5185,7 +5536,8 @@ mod linux_statx {
                             sub_dir,
                             &sub_chain,
                             kept_ancestor_path,
-                            root_dev,
+                            sub_dev,
+                            firmlink_policy,
                             false,
                             0,
                             progress,
@@ -5212,7 +5564,8 @@ mod linux_statx {
         modified_at: Option<DateTime<Utc>>,
         depth: usize,
         keep_limit: usize,
-        root_dev: u64,
+        expected_dev: u64,
+        firmlink_policy: &FirmlinkWalkPolicy,
         fd_depth: usize,
         progress: &ScanProgressTracker<'_>,
         cancel: &CancellationToken,
@@ -5227,7 +5580,8 @@ mod linux_statx {
                 dir,
                 &chain,
                 &node_path,
-                root_dev,
+                expected_dev,
+                firmlink_policy,
                 depth == 0 && fs_dir == Path::new("/"),
                 fd_depth,
                 progress,
@@ -5260,7 +5614,8 @@ mod linux_statx {
         let mut extras = DiskTreeScanExtras::default();
         let mut shared_candidates = Vec::new();
         let mut children: Vec<DiskTreeNode> = Vec::new();
-        let mut subdirs: Vec<(CString, PathBuf, String, Option<DateTime<Utc>>)> = Vec::new();
+        type StatxKeptSubdir = (CString, PathBuf, String, Option<DateTime<Utc>>, u64);
+        let mut subdirs: Vec<StatxKeptSubdir> = Vec::new();
         let mut dir_files = 0u64;
         let mut dir_bytes = 0u64;
 
@@ -5282,34 +5637,52 @@ mod linux_statx {
             let os_name = OsStr::from_bytes(name_bytes);
             let child_name = os_name.to_string_lossy().into_owned();
             let child_path = node_path.join(os_name);
-            let is_dir = (libc::mode_t::from(stx.stx_mode) & libc::S_IFMT) == libc::S_IFDIR;
+            let mode_type = libc::mode_t::from(stx.stx_mode) & libc::S_IFMT;
 
-            if is_dir {
+            if mode_type == libc::S_IFDIR {
                 if is_linux_pseudo_fs_entry(at_fs_root, name_bytes) {
                     continue;
                 }
-                if statx_dev(&stx) != root_dev {
-                    extras
-                        .record_provenance(child_path.clone(), NodeProvenanceFlags::SKIPPED_MOUNT);
-                    children.push(DiskTreeNode {
-                        name: child_name,
-                        path: child_path,
-                        size_bytes: 0,
-                        apparent_bytes: 0,
-                        file_count: 0,
-                        dir_count: 0,
-                        is_dir: true,
-                        modified_at: statx_mtime_utc(&stx),
-                        children: Vec::new(),
-                    });
-                    continue;
-                }
+                let child_dev = statx_dev(&stx);
+                let next_dev = if child_dev == expected_dev {
+                    expected_dev
+                } else {
+                    let Some(allowed_dev) = firmlink_policy.next_dev_for_linux_statx(
+                        dir_raw_fd,
+                        c_name,
+                        &child_path,
+                        expected_dev,
+                        child_dev,
+                    ) else {
+                        extras.record_provenance(
+                            child_path.clone(),
+                            NodeProvenanceFlags::SKIPPED_MOUNT,
+                        );
+                        children.push(DiskTreeNode {
+                            name: child_name,
+                            path: child_path,
+                            size_bytes: 0,
+                            apparent_bytes: 0,
+                            file_count: 0,
+                            dir_count: 0,
+                            is_dir: true,
+                            modified_at: statx_mtime_utc(&stx),
+                            children: Vec::new(),
+                        });
+                        continue;
+                    };
+                    allowed_dev
+                };
                 subdirs.push((
                     c_name.to_owned(),
                     child_path,
                     child_name,
                     statx_mtime_utc(&stx),
+                    next_dev,
                 ));
+                continue;
+            }
+            if mode_type != libc::S_IFREG {
                 continue;
             }
 
@@ -5398,151 +5771,153 @@ mod linux_statx {
                     )
                 };
 
-            let sub_results: Vec<_> =
-                if subdirs.len() == 1 {
-                    if let Some((sub_cstr, sub_path, sub_name, sub_mod)) = subdirs.pop() {
-                        let next_dir = open_child(dir.as_fd(), sub_cstr.as_c_str());
-                        drop(dir);
-                        match next_dir {
-                            OpenChild::Dir(sub_dir) => vec![scan_dir_kept_statx(
-                                sub_dir,
-                                sub_path.clone(),
-                                sub_path,
-                                sub_name,
-                                sub_mod,
-                                depth + 1,
-                                keep_limit,
-                                root_dev,
-                                fd_depth,
-                                progress,
-                                cancel,
-                            )?],
-                            OpenChild::PermissionDenied => {
-                                vec![denied_tuple(sub_path, sub_name, sub_mod)]
-                            }
-                            OpenChild::Skip => Vec::new(),
+            let sub_results: Vec<_> = if subdirs.len() == 1 {
+                if let Some((sub_cstr, sub_path, sub_name, sub_mod, sub_dev)) = subdirs.pop() {
+                    let next_dir = open_child(dir.as_fd(), sub_cstr.as_c_str());
+                    drop(dir);
+                    match next_dir {
+                        OpenChild::Dir(sub_dir) => vec![scan_dir_kept_statx(
+                            sub_dir,
+                            sub_path.clone(),
+                            sub_path,
+                            sub_name,
+                            sub_mod,
+                            depth + 1,
+                            keep_limit,
+                            sub_dev,
+                            firmlink_policy,
+                            fd_depth,
+                            progress,
+                            cancel,
+                        )?],
+                        OpenChild::PermissionDenied => {
+                            vec![denied_tuple(sub_path, sub_name, sub_mod)]
                         }
-                    } else {
-                        Vec::new()
-                    }
-                } else if fd_depth < MAX_LIVE_PARENT_FD_DEPTH {
-                    let parent_fd = dir.as_fd();
-                    if subdirs.len() >= 2 && rayon::current_num_threads() > 1 {
-                        subdirs
-                            .into_par_iter()
-                            .filter_map(|(sub_cstr, sub_path, sub_name, sub_mod)| match open_child(
-                                parent_fd,
-                                sub_cstr.as_c_str(),
-                            ) {
-                                OpenChild::Dir(sub_dir) => Some(scan_dir_kept_statx(
-                                    sub_dir,
-                                    sub_path.clone(),
-                                    sub_path,
-                                    sub_name,
-                                    sub_mod,
-                                    depth + 1,
-                                    keep_limit,
-                                    root_dev,
-                                    fd_depth + 1,
-                                    progress,
-                                    cancel,
-                                )),
-                                OpenChild::PermissionDenied => {
-                                    Some(Ok(denied_tuple(sub_path, sub_name, sub_mod)))
-                                }
-                                OpenChild::Skip => None,
-                            })
-                            .collect::<Result<Vec<_>, StatxScanError>>()?
-                    } else {
-                        subdirs
-                            .into_iter()
-                            .filter_map(|(sub_cstr, sub_path, sub_name, sub_mod)| match open_child(
-                                parent_fd,
-                                sub_cstr.as_c_str(),
-                            ) {
-                                OpenChild::Dir(sub_dir) => Some(scan_dir_kept_statx(
-                                    sub_dir,
-                                    sub_path.clone(),
-                                    sub_path,
-                                    sub_name,
-                                    sub_mod,
-                                    depth + 1,
-                                    keep_limit,
-                                    root_dev,
-                                    fd_depth + 1,
-                                    progress,
-                                    cancel,
-                                )),
-                                OpenChild::PermissionDenied => {
-                                    Some(Ok(denied_tuple(sub_path, sub_name, sub_mod)))
-                                }
-                                OpenChild::Skip => None,
-                            })
-                            .collect::<Result<Vec<_>, StatxScanError>>()?
+                        OpenChild::Skip => Vec::new(),
                     }
                 } else {
-                    drop(dir);
-                    let open_from_path = |sub_path: &Path| -> OpenChild {
-                        match openat(AT_FDCWD, sub_path, dir_open_flags(), Mode::empty()) {
-                            Ok(fd) => Dir::from_fd(fd).map_or(OpenChild::Skip, OpenChild::Dir),
-                            Err(nix::errno::Errno::EACCES | nix::errno::Errno::EPERM) => {
-                                OpenChild::PermissionDenied
+                    Vec::new()
+                }
+            } else if fd_depth < MAX_LIVE_PARENT_FD_DEPTH {
+                let parent_fd = dir.as_fd();
+                if subdirs.len() >= 2 && rayon::current_num_threads() > 1 {
+                    subdirs
+                        .into_par_iter()
+                        .filter_map(|(sub_cstr, sub_path, sub_name, sub_mod, sub_dev)| {
+                            match open_child(parent_fd, sub_cstr.as_c_str()) {
+                                OpenChild::Dir(sub_dir) => Some(scan_dir_kept_statx(
+                                    sub_dir,
+                                    sub_path.clone(),
+                                    sub_path,
+                                    sub_name,
+                                    sub_mod,
+                                    depth + 1,
+                                    keep_limit,
+                                    sub_dev,
+                                    firmlink_policy,
+                                    fd_depth + 1,
+                                    progress,
+                                    cancel,
+                                )),
+                                OpenChild::PermissionDenied => {
+                                    Some(Ok(denied_tuple(sub_path, sub_name, sub_mod)))
+                                }
+                                OpenChild::Skip => None,
                             }
-                            Err(_) => OpenChild::Skip,
+                        })
+                        .collect::<Result<Vec<_>, StatxScanError>>()?
+                } else {
+                    subdirs
+                        .into_iter()
+                        .filter_map(|(sub_cstr, sub_path, sub_name, sub_mod, sub_dev)| {
+                            match open_child(parent_fd, sub_cstr.as_c_str()) {
+                                OpenChild::Dir(sub_dir) => Some(scan_dir_kept_statx(
+                                    sub_dir,
+                                    sub_path.clone(),
+                                    sub_path,
+                                    sub_name,
+                                    sub_mod,
+                                    depth + 1,
+                                    keep_limit,
+                                    sub_dev,
+                                    firmlink_policy,
+                                    fd_depth + 1,
+                                    progress,
+                                    cancel,
+                                )),
+                                OpenChild::PermissionDenied => {
+                                    Some(Ok(denied_tuple(sub_path, sub_name, sub_mod)))
+                                }
+                                OpenChild::Skip => None,
+                            }
+                        })
+                        .collect::<Result<Vec<_>, StatxScanError>>()?
+                }
+            } else {
+                drop(dir);
+                let open_from_path = |sub_path: &Path| -> OpenChild {
+                    match openat(AT_FDCWD, sub_path, dir_open_flags(), Mode::empty()) {
+                        Ok(fd) => Dir::from_fd(fd).map_or(OpenChild::Skip, OpenChild::Dir),
+                        Err(nix::errno::Errno::EACCES | nix::errno::Errno::EPERM) => {
+                            OpenChild::PermissionDenied
                         }
-                    };
-                    if subdirs.len() >= 2 && rayon::current_num_threads() > 1 {
-                        subdirs
-                            .into_par_iter()
-                            .filter_map(|(_sub_cstr, sub_path, sub_name, sub_mod)| {
-                                match open_from_path(&sub_path) {
-                                    OpenChild::Dir(sub_dir) => Some(scan_dir_kept_statx(
-                                        sub_dir,
-                                        sub_path.clone(),
-                                        sub_path,
-                                        sub_name,
-                                        sub_mod,
-                                        depth + 1,
-                                        keep_limit,
-                                        root_dev,
-                                        0,
-                                        progress,
-                                        cancel,
-                                    )),
-                                    OpenChild::PermissionDenied => {
-                                        Some(Ok(denied_tuple(sub_path, sub_name, sub_mod)))
-                                    }
-                                    OpenChild::Skip => None,
-                                }
-                            })
-                            .collect::<Result<Vec<_>, StatxScanError>>()?
-                    } else {
-                        subdirs
-                            .into_iter()
-                            .filter_map(|(_sub_cstr, sub_path, sub_name, sub_mod)| {
-                                match open_from_path(&sub_path) {
-                                    OpenChild::Dir(sub_dir) => Some(scan_dir_kept_statx(
-                                        sub_dir,
-                                        sub_path.clone(),
-                                        sub_path,
-                                        sub_name,
-                                        sub_mod,
-                                        depth + 1,
-                                        keep_limit,
-                                        root_dev,
-                                        0,
-                                        progress,
-                                        cancel,
-                                    )),
-                                    OpenChild::PermissionDenied => {
-                                        Some(Ok(denied_tuple(sub_path, sub_name, sub_mod)))
-                                    }
-                                    OpenChild::Skip => None,
-                                }
-                            })
-                            .collect::<Result<Vec<_>, StatxScanError>>()?
+                        Err(_) => OpenChild::Skip,
                     }
                 };
+                if subdirs.len() >= 2 && rayon::current_num_threads() > 1 {
+                    subdirs
+                        .into_par_iter()
+                        .filter_map(|(_sub_cstr, sub_path, sub_name, sub_mod, sub_dev)| {
+                            match open_from_path(&sub_path) {
+                                OpenChild::Dir(sub_dir) => Some(scan_dir_kept_statx(
+                                    sub_dir,
+                                    sub_path.clone(),
+                                    sub_path,
+                                    sub_name,
+                                    sub_mod,
+                                    depth + 1,
+                                    keep_limit,
+                                    sub_dev,
+                                    firmlink_policy,
+                                    0,
+                                    progress,
+                                    cancel,
+                                )),
+                                OpenChild::PermissionDenied => {
+                                    Some(Ok(denied_tuple(sub_path, sub_name, sub_mod)))
+                                }
+                                OpenChild::Skip => None,
+                            }
+                        })
+                        .collect::<Result<Vec<_>, StatxScanError>>()?
+                } else {
+                    subdirs
+                        .into_iter()
+                        .filter_map(|(_sub_cstr, sub_path, sub_name, sub_mod, sub_dev)| {
+                            match open_from_path(&sub_path) {
+                                OpenChild::Dir(sub_dir) => Some(scan_dir_kept_statx(
+                                    sub_dir,
+                                    sub_path.clone(),
+                                    sub_path,
+                                    sub_name,
+                                    sub_mod,
+                                    depth + 1,
+                                    keep_limit,
+                                    sub_dev,
+                                    firmlink_policy,
+                                    0,
+                                    progress,
+                                    cancel,
+                                )),
+                                OpenChild::PermissionDenied => {
+                                    Some(Ok(denied_tuple(sub_path, sub_name, sub_mod)))
+                                }
+                                OpenChild::Skip => None,
+                            }
+                        })
+                        .collect::<Result<Vec<_>, StatxScanError>>()?
+                }
+            };
 
             for (child_node, sub_extras, sub_shared) in sub_results {
                 size_bytes = size_bytes.saturating_add(child_node.size_bytes);
@@ -5581,6 +5956,7 @@ mod linux_statx {
         walk_root: &Path,
         root_meta: &Metadata,
         max_depth: Option<usize>,
+        firmlink_policy: &FirmlinkWalkPolicy,
         progress: &ScanProgressTracker<'_>,
         cancel: &CancellationToken,
     ) -> Result<Option<(DiskTreeNode, DiskTreeScanExtras)>, StatxScanError> {
@@ -5628,6 +6004,7 @@ mod linux_statx {
             0,
             keep_limit,
             root_dev,
+            firmlink_policy,
             0,
             progress,
             cancel,
@@ -5801,7 +6178,13 @@ fn scan_disk_tree_full_inner(
     #[cfg(target_os = "linux")]
     {
         match linux_statx::try_scan_disk_tree_linux_statx(
-            root, &walk_root, &root_meta, max_depth, &progress, cancel,
+            root,
+            &walk_root,
+            &root_meta,
+            max_depth,
+            &firmlink_policy,
+            &progress,
+            cancel,
         ) {
             Ok(Some((tree, mut extras))) => {
                 if populate_precompacted {
@@ -6075,6 +6458,12 @@ fn scan_dir_rollup_parallel(
                 pending_subdirs.push((child_path, next_dev));
                 continue;
             }
+            if meta.file_type().is_symlink()
+                || !meta.is_file()
+                || is_windows_reparse_point_metadata(&meta)
+            {
+                continue;
+            }
 
             let child_path = entry.path();
             let is_placeholder =
@@ -6341,6 +6730,12 @@ fn scan_dir_kept_parallel(
             #[cfg(not(unix))]
             let next_dev = expected_dev;
             subdirs.push((child_path, child_name, modified_utc(&meta), next_dev));
+            continue;
+        }
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || is_windows_reparse_point_metadata(&meta)
+        {
             continue;
         }
 
@@ -7653,5 +8048,80 @@ mod tests {
         assert_eq!(found.allocated_bytes, 0);
         assert_eq!(found.local_bytes(), 0);
         assert_eq!(found.cloud_provider.as_deref(), Some("OneDrive"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_statx_counts_only_s_isreg_and_btrfs_subvol_policy_allows_same_uuid() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        std::fs::write(root.join("regular.bin"), vec![0x41u8; 8192]).expect("write reg");
+        std::os::unix::fs::symlink(root.join("regular.bin"), root.join("link.bin"))
+            .expect("symlink");
+        nix::unistd::mkfifo(
+            &root.join("pipe.fifo"),
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .expect("mkfifo");
+        std::fs::create_dir_all(root.join("sub")).expect("mkdir sub");
+        std::os::unix::fs::symlink(root.join("regular.bin"), root.join("sub/sub_link.bin"))
+            .expect("sub symlink");
+        nix::unistd::mkfifo(
+            &root.join("sub/sub_pipe.fifo"),
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .expect("sub mkfifo");
+
+        let cancel = CancellationToken::new();
+        let (tree, _extras) =
+            scan_disk_tree_full(root, Some(1), &cancel, None).expect("scan_disk_tree_full");
+        assert_eq!(
+            tree.file_count, 1,
+            "both kept and rollup statx paths must count ONLY S_ISREG regular files, got {:?}",
+            tree
+        );
+        assert_eq!(tree.apparent_bytes, 8192);
+
+        // Verify Linux Btrfs subvolume policy allows sibling subvolumes sharing the same Btrfs
+        // superblock/UUID (`/@home`, `/@log`) while rejecting foreign mounts (`/tmp`, foreign btrfs)
+        // and duplicate/ancestor bind mounts (`/@`).
+        let sample_mountinfo = "\
+33 2 0:30 /@ / rw,noatime shared:1 - btrfs /dev/mapper/root rw,subvol=/@
+58 33 0:30 /@home /home rw,noatime shared:199 - btrfs /dev/mapper/root rw,subvol=/@home
+60 33 0:30 /@log /var/log rw,noatime shared:152 - btrfs /dev/mapper/root rw,subvol=/@log
+31 33 0:28 / /tmp rw,nosuid - tmpfs tmpfs rw
+99 33 0:77 /@ext /mnt/usb rw,noatime - btrfs /dev/sdb1 rw,subvol=/@ext
+100 33 0:30 /@ /mnt/bind-root rw,noatime - btrfs /dev/mapper/root rw,subvol=/@
+101 33 0:30 / /mnt/top-level rw,noatime - btrfs /dev/mapper/root rw,subvol=/
+";
+        let fsid = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let policy = LinuxBtrfsSubvolPolicy::from_mountinfo_raw(
+            Path::new("/"),
+            Some(fsid),
+            sample_mountinfo,
+        );
+        assert!(policy.allows_subvol_with_probe(Path::new("/home"), 57, Some(fsid), false));
+        assert!(policy.allows_subvol_with_probe(Path::new("/var/log"), 58, Some(fsid), false));
+        assert!(!policy.allows_subvol_with_probe(Path::new("/tmp"), 53, None, false));
+        assert!(!policy.allows_subvol_with_probe(Path::new("/mnt/usb"), 77, Some([9; 8]), false));
+        assert!(!policy.allows_subvol_with_probe(
+            Path::new("/mnt/bind-root"),
+            32,
+            Some(fsid),
+            false
+        ));
+        assert!(!policy.allows_subvol_with_probe(
+            Path::new("/mnt/top-level"),
+            5,
+            Some(fsid),
+            false
+        ));
+        // Unmounted embedded Btrfs subvolume sharing fsid with major == 0 is also allowed.
+        assert!(policy.allows_subvol_with_probe(
+            Path::new("/var/lib/containers/subvol"),
+            200,
+            Some(fsid),
+            true
+        ));
     }
 }
