@@ -95,11 +95,12 @@ Không gian làm việc Rust Edition 2024 (`resolver = "3"`, phiên bản `1.0.0
 Mỗi bản phát hành trên GitHub đều kiểm tra hàm băm SHA-256 bắt buộc:
 
 ```bash
-# Linux & macOS — Cài đặt CLI + TUI (broomie) bản v1.0.0 mới nhất
+# Linux & macOS — Cài đặt CLI + TUI (broomie) bản mới nhất
 curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh
 
-# Linux & macOS — Cài đặt cả Desktop GUI (broomie-gui)
+# Linux & macOS — Cài đặt cả Desktop GUI (broomie-gui) hoặc opt-in Helper (broomie-helper)
 curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --gui
+curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --cli --helper
 
 # Ghim phiên bản cụ thể
 curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --version v1.0.0
@@ -149,6 +150,8 @@ cargo build --release -p broomie-gui
 - [Tham chiếu Đầy đủ Dòng lệnh CLI (`broomie`)](cli-reference.md)
 - [Hướng dẫn Máy chủ MCP (41 Công cụ), `broomie-helper` & `secret-run`](mcp-and-helper-guide.md)
 - [Hướng dẫn Khôi phục Dữ liệu (A/B/C) & Tiện ích Homelab](recovery-and-homelab-guide.md)
+- [Benchmark Phát hành & Ma trận Kiểm chứng Đa Hệ điều hành](benchmarks.md)
+- [Hướng dẫn Viết Bộ dọn dẹp (Cleaner) & Quy tắc TOML](writing-a-cleaner.md)
 
 ### Tài liệu Tiếng Anh (`docs/` & Gốc)
 - [English README (`../../README.md`)](../../README.md)

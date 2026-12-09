@@ -67,4 +67,5 @@ GitHub Actions runs full native compilation, `clippy --all-targets -- -D warning
 
 ## Related Guides
 
-- [Architecture](architecture.md) · [Safety Model](safety-model.md) · [Pro Data Recovery & Homelab Guide](recovery-and-homelab-guide.md)
+- **English**: [Architecture](architecture.md) · [Safety Model](safety-model.md) · [Pro Data Recovery & Homelab Guide](recovery-and-homelab-guide.md)
+- **Tiếng Việt**: [Tổng quan](vi/README.md) · [Benchmark & Ma trận Kiểm chứng](vi/benchmarks.md) · [Kiến trúc](vi/architecture.md)

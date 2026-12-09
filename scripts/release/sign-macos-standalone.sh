@@ -15,13 +15,26 @@ if [[ ! -d "$DISTRIB_DIR" ]]; then
 fi
 
 REQUESTED_MODE="${MACOS_SIGNING_MODE:-}"
-SIGNING_MODE="adhoc"
+IS_TAG_RELEASE=0
+if [[ "${GITHUB_REF_TYPE:-}" == "tag" || "${GITHUB_WORKFLOW:-}" == "Release" ]]; then
+  IS_TAG_RELEASE=1
+fi
+ALLOW_SMOKE=0
+if [[ "${BROOMIE_ALLOW_UNSIGNED_SMOKE:-0}" == "1" && "$IS_TAG_RELEASE" -eq 0 ]]; then
+  ALLOW_SMOKE=1
+fi
+
+SIGNING_MODE=""
 CERT_B64=""
 CERT_PASS=""
 SIGNING_IDENTITY=""
 CERT_SHA1=""
 
 if [[ "$REQUESTED_MODE" == "adhoc" ]]; then
+  if [[ "$ALLOW_SMOKE" -ne 1 ]]; then
+    echo "error: MACOS_SIGNING_MODE=adhoc is disallowed for release signing (set BROOMIE_ALLOW_UNSIGNED_SMOKE=1 only for non-release smoke builds)" >&2
+    exit 1
+  fi
   SIGNING_MODE="adhoc"
 elif [[ -n "${APPLE_CERTIFICATE_BASE64:-}" && -n "${APPLE_CERTIFICATE_PASSWORD:-}" && -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
   CERT_B64="$APPLE_CERTIFICATE_BASE64"
@@ -45,15 +58,12 @@ elif [[ -n "${MACOS_SELF_SIGNED_CERT_BASE64:-}" && -n "${MACOS_SELF_SIGNED_CERT_
   CERT_PASS="$MACOS_SELF_SIGNED_CERT_PASSWORD"
   SIGNING_IDENTITY="$MACOS_SELF_SIGNED_IDENTITY"
 else
-  if [[ "$REQUESTED_MODE" == "developer-id" || "$REQUESTED_MODE" == "self-signed" ]]; then
-    echo "error: MACOS_SIGNING_MODE='$REQUESTED_MODE' requested but signing secrets are unset" >&2
-    exit 1
-  fi
-  SIGNING_MODE="adhoc"
+  echo "error: macOS signing secrets (APPLE_CERTIFICATE_BASE64/PASSWORD/IDENTITY or MACOS_SELF_SIGNED_*) are unset; fail-closed signing refuses unsigned release archives." >&2
+  exit 1
 fi
 
 if [[ "$SIGNING_MODE" == "adhoc" ]]; then
-  echo "info: Apple signing secrets unset; skipping standalone macOS .tar.xz signing."
+  echo "warning: BROOMIE_ALLOW_UNSIGNED_SMOKE=1 active; skipping standalone macOS .tar.xz certificate signing for smoke build." >&2
   exit 0
 fi
 

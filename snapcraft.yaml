@@ -1,0 +1,106 @@
+name: broomie
+base: core24
+version: '1.1.0'
+summary: System cleaner, live monitor, agent reaper, and O_RDONLY recovery suite
+description: |
+  Broomie is a safe, local-first system and developer-cache cleaner, live
+  resource monitor, coding-agent process reaper, disk space analyzer, read-only
+  data recovery toolkit, and strictly read-only 41-tool MCP server.
+
+  Ships the CLI/TUI (`broomie`), native GPU Desktop GUI (`broomie-gui`), and
+  optional minimal-privilege helper (`broomie-helper`).
+license: GPL-3.0-only
+grade: stable
+confinement: strict
+website: https://github.com/era-oss/broomie
+issues: https://github.com/era-oss/broomie/issues
+source-code: https://github.com/era-oss/broomie
+
+platforms:
+  amd64:
+  arm64:
+
+apps:
+  broomie:
+    command: bin/broomie
+    completer: share/bash-completion/completions/broomie
+    plugs:
+      - home
+      - removable-media
+      - network
+      - network-observe
+      - system-observe
+      - hardware-observe
+      - mount-observe
+      - process-control
+
+  broomie-gui:
+    command: bin/broomie-gui
+    desktop: share/applications/dev.broomie.app.desktop
+    extensions:
+      - gnome
+    plugs:
+      - home
+      - removable-media
+      - desktop
+      - desktop-legacy
+      - wayland
+      - x11
+      - opengl
+      - network
+      - network-observe
+      - system-observe
+      - hardware-observe
+      - mount-observe
+      - process-control
+
+  broomie-helper:
+    command: bin/broomie-helper
+    plugs:
+      - network-observe
+      - system-observe
+      - hardware-observe
+      - process-control
+
+parts:
+  broomie:
+    plugin: rust
+    source: .
+    rust-features: []
+    build-packages:
+      - pkg-config
+      - libxkbcommon-dev
+      - libwayland-dev
+      - libx11-dev
+      - libxcb1-dev
+      - libxcb-render0-dev
+      - libxcb-shape0-dev
+      - libxcb-xfixes0-dev
+      - libfontconfig1-dev
+    stage-packages:
+      - libxkbcommon0
+      - libwayland-client0
+      - libx11-6
+      - libxcb1
+      - libxcb-render0
+      - libxcb-shape0
+      - libxcb-xfixes0
+      - libfontconfig1
+    override-build: |
+      cargo build --locked --release -p broomie-cli -p broomie-gui -p broomie-helper
+      install -Dm755 target/release/broomie "$CRAFT_PART_INSTALL/bin/broomie"
+      install -Dm755 target/release/broomie-gui "$CRAFT_PART_INSTALL/bin/broomie-gui"
+      install -Dm755 target/release/broomie-helper "$CRAFT_PART_INSTALL/bin/broomie-helper"
+
+      install -Dm644 packaging/man/broomie.1 "$CRAFT_PART_INSTALL/share/man/man1/broomie.1"
+      "$CRAFT_PART_INSTALL/bin/broomie" completions bash | install -Dm644 /dev/stdin "$CRAFT_PART_INSTALL/share/bash-completion/completions/broomie"
+      "$CRAFT_PART_INSTALL/bin/broomie" completions zsh | install -Dm644 /dev/stdin "$CRAFT_PART_INSTALL/share/zsh/site-functions/_broomie"
+      "$CRAFT_PART_INSTALL/bin/broomie" completions fish | install -Dm644 /dev/stdin "$CRAFT_PART_INSTALL/share/fish/vendor_completions.d/broomie.fish"
+
+      install -Dm644 assets/linux/broomie.desktop "$CRAFT_PART_INSTALL/share/applications/dev.broomie.app.desktop"
+      install -Dm644 packaging/linux/dev.broomie.app.metainfo.xml "$CRAFT_PART_INSTALL/share/metainfo/dev.broomie.app.metainfo.xml"
+      install -Dm644 assets/icons/broomie.svg "$CRAFT_PART_INSTALL/share/icons/hicolor/scalable/apps/broomie.svg"
+      install -Dm644 assets/icons/broomie-128.png "$CRAFT_PART_INSTALL/share/icons/hicolor/128x128/apps/broomie.png"
+      install -Dm644 assets/icons/broomie-256.png "$CRAFT_PART_INSTALL/share/icons/hicolor/256x256/apps/broomie.png"
+      install -Dm644 assets/icons/broomie-512.png "$CRAFT_PART_INSTALL/share/icons/hicolor/512x512/apps/broomie.png"
+      install -Dm644 LICENSE "$CRAFT_PART_INSTALL/share/doc/broomie/copyright"

@@ -18,7 +18,7 @@
     </p>
   </description>
 
-  <launchable type="desktop-id">broomie.desktop</launchable>
+  <launchable type="desktop-id">dev.broomie.app.desktop</launchable>
 
   <url type="homepage">https://github.com/era-oss/broomie</url>
   <url type="bugtracker">https://github.com/era-oss/broomie/issues</url>

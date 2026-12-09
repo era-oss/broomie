@@ -15,7 +15,9 @@ param(
     [Parameter(Mandatory = $false)]
     [string]$Version = "",
 
-    [switch]$SignBinariesOnly
+    [switch]$SignBinariesOnly,
+
+    [switch]$AllowUnsignedSmoke
 )
 
 $ErrorActionPreference = "Stop"
@@ -26,10 +28,15 @@ if (-not $SignBinariesOnly -and -not (Test-Path -LiteralPath $DistribDir)) {
 
 $pfxBase64 = $env:WINDOWS_SIGN_PFX_BASE64
 $pfxPassword = $env:WINDOWS_SIGN_PASSWORD
+$isTagRelease = ($env:GITHUB_REF_TYPE -eq "tag") -or ($env:GITHUB_WORKFLOW -eq "Release")
+$smokeAllowed = ($AllowUnsignedSmoke.IsPresent -or ($env:BROOMIE_ALLOW_UNSIGNED_SMOKE -eq "1")) -and (-not $isTagRelease)
 
 if ([string]::IsNullOrWhiteSpace($pfxBase64) -or [string]::IsNullOrWhiteSpace($pfxPassword)) {
-    Write-Host "info: WINDOWS_SIGN_PFX_BASE64 / WINDOWS_SIGN_PASSWORD not configured; leaving Windows artifacts unsigned."
-    exit 0
+    if ($smokeAllowed) {
+        Write-Warning "WINDOWS_SIGN_PFX_BASE64 / WINDOWS_SIGN_PASSWORD unset; allowing unsigned output ONLY because non-release smoke mode is enabled."
+        exit 0
+    }
+    throw "Fail-closed signing error: WINDOWS_SIGN_PFX_BASE64 and WINDOWS_SIGN_PASSWORD must be configured for Windows release signing."
 }
 
 function Find-SignTool {
@@ -40,11 +47,13 @@ function Find-SignTool {
 
     $kitsRoot = Join-Path ${env:ProgramFiles(x86)} "Windows Kits\10\bin"
     if (Test-Path -LiteralPath $kitsRoot) {
-        $candidates = Get-ChildItem -Path $kitsRoot -Filter "signtool.exe" -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
-            Sort-Object FullName -Descending
-        if ($candidates -and $candidates.Count -gt 0) {
-            return $candidates[0].FullName
+        foreach ($archPattern in @('\\x64\\signtool\.exe$', '\\arm64\\signtool\.exe$')) {
+            $candidates = Get-ChildItem -Path $kitsRoot -Filter "signtool.exe" -Recurse -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match $archPattern } |
+                Sort-Object FullName -Descending
+            if ($candidates -and $candidates.Count -gt 0) {
+                return $candidates[0].FullName
+            }
         }
     }
 
@@ -111,7 +120,10 @@ function Invoke-SignFile {
     Write-Host "Signing $FilePath..."
     & $SignTool sign /f $PfxPath /p $Password /fd SHA256 /tr $TimestampUrl /td SHA256 $FilePath
     if ($LASTEXITCODE -ne 0) {
-        throw "signtool.exe failed for $FilePath with exit code $LASTEXITCODE"
+        throw "signtool.exe sign failed for $FilePath with exit code $LASTEXITCODE"
+    }
+    if (-not (Test-AuthenticodeSigned -SignTool $SignTool -FilePath $FilePath)) {
+        throw "signtool.exe verify /pa failed after signing $FilePath"
     }
 }
 
@@ -241,7 +253,7 @@ try {
     $msiFilter = if ([string]::IsNullOrWhiteSpace($Target)) { "*.msi" } else { "*$Target*.msi" }
     $msiMatches = Get-ChildItem -Path $DistribDir -Filter $msiFilter -File -ErrorAction SilentlyContinue
     if (-not $msiMatches -or $msiMatches.Count -eq 0) {
-        Write-Host "info: No $msiFilter files found in $DistribDir to sign."
+        throw "Expected MSI artifact matching $msiFilter in $DistribDir to sign."
     }
 
     foreach ($msi in $msiMatches) {

@@ -1,0 +1,40 @@
+name: Feature Request
+description: Propose a new cleaner rule, recovery parser, CLI flag, or UI capability
+title: "[Feature]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Target Area
+      options:
+        - Cleaner Rules / Ecosystem
+        - Space Lens / Deduplication
+        - Live Telemetry / Coding Agents / Homelab
+        - Pro Data Recovery (O_RDONLY)
+        - Desktop GUI / TUI
+        - CLI / MCP Server
+        - Packaging / CI
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: Describe the workflow gap or pain point you want to solve.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the expected CLI/UI/rule design and any safety boundaries required.
+    validations:
+      required: true
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Safety Alignment
+      options:
+        - label: Compatible with Broomie's Trash-by-default / fail-closed SafetyGuard and O_RDONLY recovery invariants
+          required: false

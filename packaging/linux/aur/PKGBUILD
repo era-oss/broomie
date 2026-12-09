@@ -49,6 +49,7 @@ package_broomie() {
   install -Dm755 "target/release/broomie-helper" "${pkgdir}/usr/bin/broomie-helper"
   install -Dm644 "packaging/man/broomie.1" "${pkgdir}/usr/share/man/man1/broomie.1"
   install -Dm644 "packaging/linux/broomie.service" "${pkgdir}/usr/lib/systemd/user/broomie.service"
+  install -Dm644 "packaging/linux/broomie-helper.service" "${pkgdir}/usr/lib/systemd/system/broomie-helper.service"
   install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 
   "${pkgdir}/usr/bin/broomie" completions bash | install -Dm644 /dev/stdin "${pkgdir}/usr/share/bash-completion/completions/broomie"
@@ -62,7 +63,7 @@ package_broomie-gui() {
 
   cd "${srcdir}/${pkgbase}-${pkgver}"
   install -Dm755 "target/release/broomie-gui" "${pkgdir}/usr/bin/broomie-gui"
-  install -Dm644 "assets/linux/broomie.desktop" "${pkgdir}/usr/share/applications/broomie.desktop"
+  install -Dm644 "assets/linux/broomie.desktop" "${pkgdir}/usr/share/applications/dev.broomie.app.desktop"
   install -Dm644 "packaging/linux/dev.broomie.app.metainfo.xml" "${pkgdir}/usr/share/metainfo/dev.broomie.app.metainfo.xml"
   install -Dm644 "assets/icons/broomie.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/broomie.svg"
   install -Dm644 "assets/icons/broomie-128.png" "${pkgdir}/usr/share/icons/hicolor/128x128/apps/broomie.png"
