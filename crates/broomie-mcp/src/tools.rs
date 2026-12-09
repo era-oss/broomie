@@ -1,36 +1,42 @@
+use std::future::Future;
 use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use broomie_core::analyzer::{
-    BrokenFilesReport, BrowserExtensionInfo, BtrfsQgroupEntry, DiskSnapshotDiff,
-    HiddenSpaceInsight, LargeFileEntry, LargeOldFilter, MachineBundle, McpSecurityReport,
-    MediaDuplicateReport, PackageOwnershipReport, PersistenceAuditReport, SecretHygieneReport,
-    UpgradePlan, UpgradePolicy, VolumeSpaceBreakdown, reconcile_volume_space,
+    BrokenFilesReport, BrowserExtensionInfo, BtrfsQgroupEntry, DiskSnapshotDiff, DiskTreeNode,
+    DiskTreeScanExtras, DuplicateReport, HiddenSpaceInsight, HygieneScanReport, InstalledApp,
+    LargeFileEntry, LargeOldFilter, MachineBundle, McpSecurityReport, MediaDuplicateReport,
+    PackageOwnershipReport, PersistenceAuditReport, SecretHygieneReport, UpgradePlan,
+    UpgradePolicy, VolumeSpaceBreakdown, reconcile_volume_space,
 };
 use broomie_core::cleaners::{
     CleanItem, CleanerCategory, CleanerMlImportReport, CloudStorageSummary, DomainStorageEntry,
     GitHygieneReport, ScanFilter,
 };
 use broomie_core::monitor::{
-    AgentNode, AgentState, AgentUsageReport, BootProfileReport, DeepSensorsSnapshot,
-    DuplicateMcpAlert, HardwareHealthSnapshot, JunkReport, NetworkAnomalyAlert,
+    AgentNode, AgentQuotaReport, AgentState, AgentUsageReport, BackupHealthReport,
+    BootProfileReport, CausalForensicsGraph, DeepSensorsSnapshot, DuplicateMcpAlert,
+    HardwareHealthSnapshot, JunkReport, McpFirewallReport, NetworkAnomalyAlert,
     NetworkTimelineReport, ProcessBandwidthSnapshot, ProcessSocketSummary, ResourceSnapshot,
     SentinelStatus, SmartCareContextEvaluation, SmartCareSchedulePolicy, SmartPredictiveReport,
-    SmartTrendDelta, SystemHealthScore, UsageTokenTotals, compute_health_score_with_hardware,
+    SmartStoryReport, SmartTrendDelta, SystemHealthScore, UsageTokenTotals,
+    compute_health_score_with_hardware,
 };
 use broomie_core::platform::{FileLockReport, PlatformProfile};
 use broomie_core::recovery::{
     AuditUndoSession, LostPartitionReport, SnapshotInfo, TrashItem, TrashPermissionNotice,
 };
 use broomie_core::storage::{
-    DiskSnapshotSummary, InstallTraceRecord, QuarantineEntryRecord, SentinelEventRecord,
-    SpaceReclaimedAnalytics, VaultEntryRecord,
+    AuditChainVerificationReport, AuditRecord, DiskSnapshotSummary, InstallTraceRecord,
+    QuarantineEntryRecord, SentinelEventRecord, SpaceReclaimedAnalytics, VaultEntryRecord,
 };
 use broomie_core::{
-    AutoStartStatus, BroomieError, CleanupPlan, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
-    OptimizationReport, PROPOSAL_DEFAULT_TTL_SECS, ScanProfile, ScanSummary, SignedCleanupProposal,
-    SmartCareReport, build_signed_cleanup_proposal,
+    AgentFlightSessionSummary, AiModelsVramReport, AutoStartStatus, BroomieError, CleanupPlan,
+    CoreBackend, CoreCommand, CoreEvent, DeletionMode, OptimizationReport,
+    PROPOSAL_DEFAULT_TTL_SECS, ScanProfile, ScanSummary, SignedCleanupProposal, SmartCareReport,
+    build_signed_cleanup_proposal,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -38,7 +44,10 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::McpError;
-use crate::protocol::{CallToolResult, ToolAnnotations, ToolDefinition};
+use crate::protocol::{
+    CallToolResult, JsonRpcNotification, ProgressNotificationParams, ProgressToken,
+    ToolAnnotations, ToolDefinition,
+};
 
 /// Maximum number of root directories accepted by MCP root-list parameters
 /// (`roots`, `project_roots`), bounding per-request filesystem walk fan-out.
@@ -167,6 +176,35 @@ pub const TOOL_PROPOSE_CLEANUP_PLAN: &str = "broomie_propose_cleanup_plan";
 pub const TOOL_FILE_LOCKS: &str = "broomie_file_locks";
 pub const TOOL_NETWORK_TIMELINE_SUMMARY: &str = "broomie_network_timeline_summary";
 pub const TOOL_QUARANTINE_LIST: &str = "broomie_quarantine_list";
+pub const TOOL_SCAN_DISK_TREE: &str = "broomie_scan_disk_tree";
+pub const TOOL_FIND_EXACT_DUPLICATES: &str = "broomie_find_exact_duplicates";
+pub const TOOL_LIST_APPS: &str = "broomie_list_apps";
+pub const TOOL_CAUSAL_FORENSICS: &str = "broomie_causal_forensics";
+pub const TOOL_AGENT_FLIGHT_SESSIONS: &str = "broomie_agent_flight_sessions";
+pub const TOOL_MCP_FIREWALL: &str = "broomie_mcp_firewall";
+pub const TOOL_HELPER_STATUS: &str = "broomie_helper_status";
+pub const TOOL_SMART_STORY: &str = "broomie_smart_story";
+pub const TOOL_LIST_AUDIT_LOGS: &str = "broomie_list_audit_logs";
+pub const TOOL_VERIFY_AUDIT_CHAIN: &str = "broomie_verify_audit_chain";
+pub const TOOL_BACKUP_HEALTH: &str = "broomie_backup_health";
+pub const TOOL_GGUF_VRAM_ADVISOR: &str = "broomie_gguf_vram_advisor";
+pub const TOOL_AGENT_QUOTAS: &str = "broomie_agent_quotas";
+
+// Optional `broomie_`-prefixed aliases accepted by `tools/call` for the 4 legacy unprefixed tools.
+pub const TOOL_ALIAS_FIND_LARGE_FILES: &str = "broomie_find_large_files";
+pub const TOOL_ALIAS_SCAN_OPTIMIZATIONS: &str = "broomie_scan_optimizations";
+pub const TOOL_ALIAS_SCAN_MEDIA_DUPLICATES: &str = "broomie_scan_media_duplicates";
+pub const TOOL_ALIAS_SCAN_BROKEN_FILES: &str = "broomie_scan_broken_files";
+
+const DEFAULT_DISK_TREE_MAX_DEPTH: usize = 4;
+const MAX_DISK_TREE_DEPTH: i64 = 64;
+const DEFAULT_EXACT_DUP_MIN_BYTES: u64 = 1024;
+const MAX_EXACT_DUP_MIN_BYTES: i64 = 10_995_116_277_760;
+const DEFAULT_CAUSAL_FORENSICS_HOURS: i64 = 24;
+const MAX_CAUSAL_FORENSICS_HOURS: i64 = 24 * 30;
+const DEFAULT_FLIGHT_SESSIONS_LIMIT: usize = 50;
+const MAX_FLIGHT_SESSIONS_LIMIT: u64 = 500;
+const DEFAULT_AUDIT_LOGS_LIMIT: usize = 100;
 
 const DEFAULT_MIN_SIZE_MB: u64 = 100;
 const DEFAULT_TOP_FILES: usize = 25;
@@ -202,24 +240,109 @@ const MAX_NETWORK_BUCKET_SECS: i64 = 86_400;
 const DEFAULT_QUARANTINE_LIST_LIMIT: usize = 100;
 const MAX_QUARANTINE_LIST_LIMIT: u64 = 500;
 
-/// Returns the 41 strictly read-only MCP tool descriptors for `tools/list`.
-pub fn list_tools() -> Vec<ToolDefinition> {
-    let ro = ToolAnnotations::read_only();
-    vec![
-        ToolDefinition {
-            name: TOOL_SYSTEM_HEALTH.to_string(),
-            description: "Inspect detected platform profile, live CPU/RAM/swap/disk/network/temperature telemetry, threshold-based health alerts, hidden disk-space insights, hardware health, predictive S.M.A.R.T. reports/trends, process network telemetry, uninstall sentinel status/events, and OS login auto-start status (read-only).".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-            annotations: ro.clone(),
+fn ro_tool(
+    name: &str,
+    description: &str,
+    input_schema: Value,
+    output_schema: Value,
+) -> ToolDefinition {
+    ToolDefinition {
+        name: name.to_string(),
+        description: description.to_string(),
+        input_schema,
+        output_schema,
+        annotations: ToolAnnotations::read_only(),
+    }
+}
+
+fn empty_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+    })
+}
+
+fn pagination_input_schema(max_limit: u64, default_limit: usize) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": max_limit,
+                "description": format!("Maximum number of items to return, accepted range 1..={max_limit} (default: {default_limit}).")
+            },
+            "offset": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Number of items to skip for pagination (default: 0)."
+            }
         },
-        ToolDefinition {
-            name: TOOL_SCAN_JUNK.to_string(),
-            description: "Run a read-only scan for reclaimable system, browser, application, developer, and AI-agent caches without deleting any files.".to_string(),
-            input_schema: json!({
+        "additionalProperties": false
+    })
+}
+
+fn object_output_schema(properties: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required
+    })
+}
+
+fn paginated_output_schema(
+    mut extra_props: Map<String, Value>,
+    items_field: &str,
+    extra_required: &[&str],
+) -> Value {
+    extra_props.insert(items_field.to_string(), json!({ "type": "array" }));
+    extra_props.insert(
+        "total".to_string(),
+        json!({ "type": "integer", "minimum": 0 }),
+    );
+    extra_props.insert("has_more".to_string(), json!({ "type": "boolean" }));
+    extra_props.insert(
+        "offset".to_string(),
+        json!({ "type": "integer", "minimum": 0 }),
+    );
+    extra_props.insert(
+        "limit".to_string(),
+        json!({ "type": "integer", "minimum": 1 }),
+    );
+    let mut required: Vec<&str> = extra_required.to_vec();
+    required.extend([items_field, "total", "has_more", "offset", "limit"]);
+    object_output_schema(Value::Object(extra_props), &required)
+}
+
+/// Returns the 54 strictly read-only canonical MCP tool descriptors for `tools/list`.
+pub fn list_tools() -> Vec<ToolDefinition> {
+    vec![
+        ro_tool(
+            TOOL_SYSTEM_HEALTH,
+            "Inspect detected platform profile, live CPU/RAM/swap/disk/network/temperature telemetry, threshold-based health alerts, hidden disk-space insights, hardware health, predictive S.M.A.R.T. reports/trends, process network telemetry, uninstall sentinel status/events, and OS login auto-start status (read-only).",
+            empty_input_schema(),
+            object_output_schema(
+                json!({
+                    "platform": { "type": "object" },
+                    "resources": { "type": "object" },
+                    "alerts": { "type": "array", "items": { "type": "string" } },
+                    "health_score": { "type": "object" },
+                    "hidden_space_insights": { "type": "array" },
+                    "hardware_health": { "type": ["object", "null"] },
+                    "predictive_smart": { "type": ["object", "null"] },
+                    "process_network": { "type": "array" },
+                    "sentinel_status": { "type": ["object", "null"] },
+                    "recent_sentinel_events": { "type": "array" },
+                    "auto_start": { "type": ["object", "null"] }
+                }),
+                &["platform", "resources", "alerts", "health_score"],
+            ),
+        ),
+        ro_tool(
+            TOOL_SCAN_JUNK,
+            "Run a read-only scan for reclaimable system, browser, application, developer, and AI-agent caches without deleting any files.",
+            json!({
                 "type": "object",
                 "properties": {
                     "profile": {
@@ -241,12 +364,25 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_LIST_AGENTS.to_string(),
-            description: "List detected coding-agent harness process trees and their health classifications (Active, TrueZombie, OrphanedHelper, Runaway) without killing processes.".to_string(),
-            input_schema: json!({
+            paginated_output_schema(
+                serde_json::from_value(json!({
+                    "profile": { "type": "string" },
+                    "total_bytes": { "type": "integer", "minimum": 0 },
+                    "selected_bytes": { "type": "integer", "minimum": 0 },
+                    "duration_ms": { "type": "integer", "minimum": 0 },
+                    "item_count": { "type": "integer", "minimum": 0 },
+                    "total_count": { "type": "integer", "minimum": 0 },
+                    "truncated": { "type": "boolean" }
+                }))
+                .unwrap_or_default(),
+                "items",
+                &["profile", "total_bytes", "selected_bytes", "item_count"],
+            ),
+        ),
+        ro_tool(
+            TOOL_LIST_AGENTS,
+            "List detected coding-agent harness process trees and their health classifications (Active, TrueZombie, OrphanedHelper, Runaway) without killing processes.",
+            json!({
                 "type": "object",
                 "properties": {
                     "anomalies_only": {
@@ -256,12 +392,24 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_JUNK_REPORT.to_string(),
-            description: "Generate a read-only Junk Radar report showing top disk-writing processes and hot-directory growth over a lookback window.".to_string(),
-            input_schema: json!({
+            object_output_schema(
+                json!({
+                    "captured_at": {},
+                    "anomalies_only": { "type": "boolean" },
+                    "total_agents": { "type": "integer", "minimum": 0 },
+                    "active_count": { "type": "integer", "minimum": 0 },
+                    "zombie_count": { "type": "integer", "minimum": 0 },
+                    "orphan_count": { "type": "integer", "minimum": 0 },
+                    "runaway_count": { "type": "integer", "minimum": 0 },
+                    "roots": { "type": "array" }
+                }),
+                &["anomalies_only", "total_agents", "roots"],
+            ),
+        ),
+        ro_tool(
+            TOOL_JUNK_REPORT,
+            "Generate a read-only Junk Radar report showing top disk-writing processes and hot-directory growth over a lookback window.",
+            json!({
                 "type": "object",
                 "properties": {
                     "since": {
@@ -272,12 +420,20 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_FIND_LARGE_FILES.to_string(),
-            description: "Find large and optionally old files under a target directory (read-only).".to_string(),
-            input_schema: json!({
+            object_output_schema(
+                json!({
+                    "since": { "type": "string" },
+                    "since_hours": { "type": "integer" },
+                    "top_writers": { "type": "array" },
+                    "hot_directories": { "type": "array" }
+                }),
+                &["since", "since_hours", "top_writers", "hot_directories"],
+            ),
+        ),
+        ro_tool(
+            TOOL_FIND_LARGE_FILES,
+            "Find large and optionally old files under a target directory (read-only).",
+            json!({
                 "type": "object",
                 "properties": {
                     "path": {
@@ -303,32 +459,50 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_SCAN_OPTIMIZATIONS.to_string(),
-            description: "Inspect the host for system/storage optimization recommendations with root cause, evidence, impact, and expected outcome (read-only; never applies changes).".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_SMART_CARE.to_string(),
-            description: "Run a unified read-only Smart Care assessment combining Safe reclaimable items, optimization findings, coding-agent anomalies, and SystemHealthScore (read-only; never modifies files).".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_SCAN_MEDIA_DUPLICATES.to_string(),
-            description: "Strictly read-only perceptual image/audio/video duplicate scanner (dHash + audio metadata tags + optional ffmpeg CLI frame hashes); returns ranked duplicate groups with highest-quality copy marked is_recommended_keep. Never modifies or deletes files.".to_string(),
-            input_schema: json!({
+            object_output_schema(
+                json!({
+                    "root": { "type": "string" },
+                    "min_size_bytes": { "type": "integer", "minimum": 0 },
+                    "min_age_days": { "type": ["integer", "null"] },
+                    "returned_count": { "type": "integer", "minimum": 0 },
+                    "files": { "type": "array" }
+                }),
+                &["root", "min_size_bytes", "returned_count", "files"],
+            ),
+        ),
+        ro_tool(
+            TOOL_SCAN_OPTIMIZATIONS,
+            "Inspect the host for system/storage optimization recommendations with root cause, evidence, impact, and expected outcome (read-only; never applies changes).",
+            empty_input_schema(),
+            object_output_schema(
+                json!({
+                    "recommendations": { "type": "array" },
+                    "total_findings": { "type": "integer", "minimum": 0 },
+                    "total_estimated_reclaim_bytes": { "type": "integer", "minimum": 0 },
+                    "total_estimated_ram_savings_bytes": { "type": "integer", "minimum": 0 },
+                    "summary_counts": { "type": "object" }
+                }),
+                &["recommendations", "total_findings"],
+            ),
+        ),
+        ro_tool(
+            TOOL_SMART_CARE,
+            "Run a unified read-only Smart Care assessment combining Safe reclaimable items, optimization findings, coding-agent anomalies, and SystemHealthScore (read-only; never modifies files).",
+            empty_input_schema(),
+            object_output_schema(
+                json!({
+                    "safe_items": { "type": "array" },
+                    "safe_bytes": { "type": "integer", "minimum": 0 },
+                    "optimizations": { "type": "object" },
+                    "health_score": { "type": "object" }
+                }),
+                &["safe_items", "safe_bytes", "optimizations", "health_score"],
+            ),
+        ),
+        ro_tool(
+            TOOL_SCAN_MEDIA_DUPLICATES,
+            "Strictly read-only perceptual image/audio/video duplicate scanner (dHash + audio metadata tags + optional ffmpeg CLI frame hashes); returns ranked duplicate groups with highest-quality copy marked is_recommended_keep. Never modifies or deletes files.",
+            json!({
                 "type": "object",
                 "properties": {
                     "path": {
@@ -344,16 +518,39 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     "include_video": {
                         "type": "boolean",
                         "description": "When true, also compute video frame hashes if ffmpeg is installed (default: false)"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 1000,
+                        "description": "Maximum number of duplicate groups to return, accepted range 1..=1000 (default: 200)."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Number of duplicate groups to skip for pagination (default: 0)."
                     }
                 },
                 "additionalProperties": false
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_SCAN_BROKEN_FILES.to_string(),
-            description: "Strictly read-only detector for structurally corrupted PNG/JPEG/ZIP/PDF files and magic-byte vs file-extension mismatches. Never modifies or deletes files.".to_string(),
-            input_schema: json!({
+            paginated_output_schema(
+                serde_json::from_value(json!({
+                    "scanned_images": { "type": "integer", "minimum": 0 },
+                    "scanned_audio": { "type": "integer", "minimum": 0 },
+                    "scanned_video": { "type": "integer", "minimum": 0 },
+                    "cache_hits": { "type": "integer", "minimum": 0 },
+                    "video_skipped_no_ffmpeg": { "type": "boolean" },
+                    "total_wasted_bytes": { "type": "integer", "minimum": 0 }
+                }))
+                .unwrap_or_default(),
+                "groups",
+                &["scanned_images", "total_wasted_bytes"],
+            ),
+        ),
+        ro_tool(
+            TOOL_SCAN_BROKEN_FILES,
+            "Strictly read-only detector for structurally corrupted PNG/JPEG/ZIP/PDF files and magic-byte vs file-extension mismatches. Never modifies or deletes files.",
+            json!({
                 "type": "object",
                 "properties": {
                     "path": {
@@ -363,58 +560,79 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     "check_bad_extensions": {
                         "type": "boolean",
                         "description": "When true, also report files whose extension disagrees with their magic-byte signature (default: true)"
-                    }
-                },
-                "additionalProperties": false
-            }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_LIST_TRASH.to_string(),
-            description: "Strictly read-only listing of OS Trash / Recycle Bin entries and Broomie audit-log undoable sessions (never restores or modifies files; guide users to `broomie recover undo` or GUI).".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
+                    },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 1000,
-                        "description": "Maximum number of trash items to return, accepted range 1..=1000 (default: 200)."
+                        "description": "Maximum number of entries per result list to return, accepted range 1..=1000 (default: 200)."
                     },
                     "offset": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "Number of trash items to skip for pagination (default: 0)."
+                        "description": "Number of entries to skip for pagination (default: 0)."
                     }
                 },
                 "additionalProperties": false
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_LIST_SNAPSHOTS.to_string(),
-            description: "Strictly read-only listing of available point-in-time CoW/shadow snapshots (Btrfs/ZFS/APFS/VSS). Never mounts, browses raw devices, or restores files.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_CLOUD_STORAGE_SUMMARY.to_string(),
-            description: "Strictly read-only audit of synced cloud storage providers (iCloud, Dropbox, OneDrive, Google Drive) reporting hydrated local bytes, hydrated file counts, dataless placeholder counts, and sync cache sizes. Never dehydrates or modifies files.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_DIFF_DISK_SNAPSHOTS.to_string(),
-            description: "Strictly read-only disk-tree snapshot listing and temporal diffing. When 'before_id' is omitted, lists saved disk snapshots; when 'before_id' is provided, diffs it against 'after_id' (or the live filesystem under 'root') and returns top grown, shrunk, added, and removed paths. Never saves, deletes, or exports snapshots.".to_string(),
-            input_schema: json!({
+            paginated_output_schema(
+                serde_json::from_value(json!({
+                    "scanned_files": { "type": "integer", "minimum": 0 },
+                    "bad_extensions": { "type": "array" },
+                    "broken_total": { "type": "integer", "minimum": 0 },
+                    "bad_extensions_total": { "type": "integer", "minimum": 0 }
+                }))
+                .unwrap_or_default(),
+                "broken_files",
+                &[
+                    "scanned_files",
+                    "bad_extensions",
+                    "broken_total",
+                    "bad_extensions_total",
+                ],
+            ),
+        ),
+        ro_tool(
+            TOOL_LIST_TRASH,
+            "Strictly read-only listing of OS Trash / Recycle Bin entries and Broomie audit-log undoable sessions (never restores or modifies files; guide users to `broomie recover undo` or GUI).",
+            pagination_input_schema(MAX_PAGINATION_LIMIT, DEFAULT_PAGINATION_LIMIT),
+            paginated_output_schema(
+                serde_json::from_value(json!({
+                    "sessions": { "type": "array" },
+                    "total_count": { "type": "integer", "minimum": 0 },
+                    "truncated": { "type": "boolean" }
+                }))
+                .unwrap_or_default(),
+                "items",
+                &["sessions"],
+            ),
+        ),
+        ro_tool(
+            TOOL_LIST_SNAPSHOTS,
+            "Strictly read-only listing of available point-in-time CoW/shadow snapshots (Btrfs/ZFS/APFS/VSS). Never mounts, browses raw devices, or restores files.",
+            empty_input_schema(),
+            object_output_schema(
+                json!({
+                    "snapshots": { "type": "array" }
+                }),
+                &["snapshots"],
+            ),
+        ),
+        ro_tool(
+            TOOL_CLOUD_STORAGE_SUMMARY,
+            "Strictly read-only audit of synced cloud storage providers (iCloud, Dropbox, OneDrive, Google Drive) reporting hydrated local bytes, hydrated file counts, dataless placeholder counts, and sync cache sizes. Never dehydrates or modifies files.",
+            empty_input_schema(),
+            object_output_schema(
+                json!({
+                    "providers": { "type": "array" }
+                }),
+                &["providers"],
+            ),
+        ),
+        ro_tool(
+            TOOL_DIFF_DISK_SNAPSHOTS,
+            "Strictly read-only disk-tree snapshot listing and temporal diffing. When 'before_id' is omitted, lists saved disk snapshots; when 'before_id' is provided, diffs it against 'after_id' (or the live filesystem under 'root') and returns top grown, shrunk, added, and removed paths. Never saves, deletes, or exports snapshots.",
+            json!({
                 "type": "object",
                 "properties": {
                     "before_id": {
@@ -444,12 +662,21 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_LIST_BROWSER_EXTENSIONS.to_string(),
-            description: "Strictly read-only inventory of installed browser extensions across Chrome, Edge, Brave, Firefox, Zen, and Safari with permission risk flags, optionally including a browser domain storage summary (cookies, history, localStorage, IndexedDB, Service Workers). Never uninstalls extensions or clears browser data.".to_string(),
-            input_schema: json!({
+            object_output_schema(
+                json!({
+                    "mode": { "type": "string", "enum": ["list", "diff"] },
+                    "snapshots": { "type": "array" },
+                    "before_id": { "type": "string" },
+                    "after_id": { "type": ["string", "null"] },
+                    "net_delta_bytes": { "type": "integer" }
+                }),
+                &["mode"],
+            ),
+        ),
+        ro_tool(
+            TOOL_LIST_BROWSER_EXTENSIONS,
+            "Strictly read-only inventory of installed browser extensions across Chrome, Edge, Brave, Firefox, Zen, and Safari with permission risk flags, optionally including a paginated browser domain storage summary (cookies, history, localStorage, IndexedDB, Service Workers). Never uninstalls extensions or clears browser data.",
+            json!({
                 "type": "object",
                 "properties": {
                     "include_domains": {
@@ -460,54 +687,65 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 1000,
-                        "description": "Maximum number of extensions to return, accepted range 1..=1000 (default: 200)."
+                        "description": "Maximum number of extensions (and domains when include_domains=true) to return, accepted range 1..=1000 (default: 200)."
                     },
                     "offset": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "Number of extensions to skip for pagination (default: 0)."
+                        "description": "Number of extensions (and domains when include_domains=true) to skip for pagination (default: 0)."
                     }
                 },
                 "additionalProperties": false
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_LIST_AI_MODELS.to_string(),
-            description: "Strictly read-only inventory of local AI/LLM model weights (Ollama, HuggingFace, LM Studio, llama.cpp, vLLM), unreferenced orphan blobs, and cross-runtime duplicate clusters. Never deletes or deduplicates files.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "limit": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 1000,
-                        "description": "Maximum number of models to return, accepted range 1..=1000 (default: 200)."
-                    },
-                    "offset": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "Number of models to skip for pagination (default: 0)."
-                    }
-                },
-                "additionalProperties": false
-            }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_SCAN_AGENT_STORAGE.to_string(),
-            description: "Strictly read-only scan of coding-agent storage footprints (Cursor state.vscdb, Claude Code transcripts, Cline/Roo checkpoints) and cleanup advisories. Never deletes or vacuums files.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_LIST_GIT_WORKTREES.to_string(),
-            description: "Strictly read-only scan for orphaned Git worktrees and bloated .git/objects directories under target root directories (defaults to user home directory). Never prunes or mutates repositories.".to_string(),
-            input_schema: json!({
+            paginated_output_schema(
+                serde_json::from_value(json!({
+                    "extension_count": { "type": "integer", "minimum": 0 },
+                    "total_count": { "type": "integer", "minimum": 0 },
+                    "truncated": { "type": "boolean" },
+                    "flagged_extension_count": { "type": "integer", "minimum": 0 },
+                    "include_domains": { "type": "boolean" },
+                    "domain_storage": { "type": ["object", "null"] }
+                }))
+                .unwrap_or_default(),
+                "extensions",
+                &[
+                    "extension_count",
+                    "flagged_extension_count",
+                    "include_domains",
+                ],
+            ),
+        ),
+        ro_tool(
+            TOOL_LIST_AI_MODELS,
+            "Strictly read-only inventory of local AI/LLM model weights (Ollama, HuggingFace, LM Studio, llama.cpp, vLLM), unreferenced orphan blobs, and cross-runtime duplicate clusters. Never deletes or deduplicates files.",
+            pagination_input_schema(MAX_PAGINATION_LIMIT, DEFAULT_PAGINATION_LIMIT),
+            paginated_output_schema(
+                serde_json::from_value(json!({
+                    "total_count": { "type": "integer", "minimum": 0 },
+                    "truncated": { "type": "boolean" },
+                    "total_bytes": { "type": "integer", "minimum": 0 }
+                }))
+                .unwrap_or_default(),
+                "models",
+                &["total_bytes"],
+            ),
+        ),
+        ro_tool(
+            TOOL_SCAN_AGENT_STORAGE,
+            "Strictly read-only scan of coding-agent storage footprints (Cursor state.vscdb, Claude Code transcripts, Cline/Roo checkpoints) and cleanup advisories. Never deletes or vacuums files.",
+            empty_input_schema(),
+            object_output_schema(
+                json!({
+                    "entries": { "type": "array" },
+                    "total_bytes": { "type": "integer", "minimum": 0 }
+                }),
+                &["entries", "total_bytes"],
+            ),
+        ),
+        ro_tool(
+            TOOL_LIST_GIT_WORKTREES,
+            "Strictly read-only scan for orphaned Git worktrees and bloated .git/objects directories under target root directories (defaults to user home directory). Never prunes or mutates repositories.",
+            json!({
                 "type": "object",
                 "properties": {
                     "roots": {
@@ -515,41 +753,91 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "items": { "type": "string" },
                         "maxItems": MAX_ROOT_LIST_ITEMS,
                         "description": "Optional root directories to scan for Git repositories and orphaned worktrees (defaults to user home directory; at most 64 roots)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 1000,
+                        "description": "Maximum number of repos and worktrees per list to return, accepted range 1..=1000 (default: 200)."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Number of repos and worktrees to skip for pagination (default: 0)."
                     }
                 },
                 "additionalProperties": false
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_DEV_INFRA_SUMMARY.to_string(),
-            description: "Strictly read-only summary of developer infrastructure disk usage across Xcode/simulators, Android/Gradle caches, language toolchain stores, containers, and VM disk images. Never deletes artifacts or compacts disks.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_AUDIT_PERSISTENCE.to_string(),
-            description: "Strictly read-only, 100% local OS persistence and binary trust audit (systemd, launchd, XDG autostart, cron, services, scheduled tasks) using local code-signature and package-owner verification. Never calls VirusTotal or modifies persistence entries.".to_string(),
-            input_schema: json!({
+            paginated_output_schema(
+                serde_json::from_value(json!({
+                    "repos": { "type": "array" },
+                    "total_orphaned_worktree_bytes": { "type": "integer", "minimum": 0 },
+                    "total_bloated_git_bytes": { "type": "integer", "minimum": 0 },
+                    "repos_total": { "type": "integer", "minimum": 0 },
+                    "worktrees_total": { "type": "integer", "minimum": 0 }
+                }))
+                .unwrap_or_default(),
+                "worktrees",
+                &[
+                    "repos",
+                    "total_orphaned_worktree_bytes",
+                    "total_bloated_git_bytes",
+                ],
+            ),
+        ),
+        ro_tool(
+            TOOL_DEV_INFRA_SUMMARY,
+            "Strictly read-only summary of developer infrastructure disk usage across Xcode/simulators, Android/Gradle caches, language toolchain stores, containers, and VM disk images. Never deletes artifacts or compacts disks.",
+            empty_input_schema(),
+            object_output_schema(
+                json!({
+                    "total_bytes": { "type": "integer", "minimum": 0 }
+                }),
+                &["total_bytes"],
+            ),
+        ),
+        ro_tool(
+            TOOL_AUDIT_PERSISTENCE,
+            "Strictly read-only, 100% local OS persistence and binary trust audit (systemd, launchd, XDG autostart, cron, services, scheduled tasks) using local code-signature and package-owner verification. Never calls VirusTotal or modifies persistence entries.",
+            json!({
                 "type": "object",
                 "properties": {
                     "hide_verified_os": {
                         "type": "boolean",
                         "description": "When true, omit entries verified as owned by OS packages or platform signatures from the returned entry list (summary counts still reflect all items). Defaults to true."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 1000,
+                        "description": "Maximum number of persistence entries to return, accepted range 1..=1000 (default: 200)."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Number of persistence entries to skip for pagination (default: 0)."
                     }
                 },
                 "additionalProperties": false
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_AUDIT_SECRET_HYGIENE.to_string(),
-            description: "Strictly read-only, redacted audit for exposed API tokens/secrets in shell history and stale .env backups plus weak private SSH key permissions. Never emits raw secret values and never modifies files or permissions.".to_string(),
-            input_schema: json!({
+            paginated_output_schema(
+                serde_json::from_value(json!({
+                    "total_count": { "type": "integer", "minimum": 0 },
+                    "verified_os_count": { "type": "integer", "minimum": 0 },
+                    "verified_third_party_count": { "type": "integer", "minimum": 0 },
+                    "unsigned_count": { "type": "integer", "minimum": 0 },
+                    "invalid_sig_count": { "type": "integer", "minimum": 0 },
+                    "missing_binary_count": { "type": "integer", "minimum": 0 }
+                }))
+                .unwrap_or_default(),
+                "entries",
+                &["total_count"],
+            ),
+        ),
+        ro_tool(
+            TOOL_AUDIT_SECRET_HYGIENE,
+            "Strictly read-only, redacted audit for exposed API tokens/secrets in shell history and stale .env backups plus weak private SSH key permissions. Never emits raw secret values and never modifies files or permissions.",
+            json!({
                 "type": "object",
                 "properties": {
                     "max_files": {
@@ -557,26 +845,50 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "minimum": 1,
                         "maximum": 2000,
                         "description": "Maximum number of candidate files to inspect (default: 200)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 1000,
+                        "description": "Maximum number of findings to return, accepted range 1..=1000 (default: 200)."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Number of findings to skip for pagination (default: 0)."
                     }
                 },
                 "additionalProperties": false
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_AUDIT_PERMISSIONS.to_string(),
-            description: "Strictly read-only audit of OS application privacy permissions (macOS TCC, Windows ConsentStore, Linux Flatpak overrides). Never modifies or revokes permissions.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_PLAN_CLEANUP.to_string(),
-            description: "Strictly read-only dry cleanup planner that builds a deterministic, SHA-256-verified CleanupPlan without modifying disk or executing deletions. Only non-destructive 'trash' and 'dry_run' deletion_mode values are permitted; use the returned apply_command_hint with `broomie clean --apply-plan` to execute.".to_string(),
-            input_schema: json!({
+            paginated_output_schema(
+                serde_json::from_value(json!({
+                    "scanned_files": { "type": "integer", "minimum": 0 },
+                    "high_count": { "type": "integer", "minimum": 0 },
+                    "medium_count": { "type": "integer", "minimum": 0 },
+                    "low_count": { "type": "integer", "minimum": 0 }
+                }))
+                .unwrap_or_default(),
+                "findings",
+                &["scanned_files", "high_count", "medium_count", "low_count"],
+            ),
+        ),
+        ro_tool(
+            TOOL_AUDIT_PERMISSIONS,
+            "Strictly read-only audit of OS application privacy permissions (macOS TCC, Windows ConsentStore, Linux Flatpak overrides). Never modifies or revokes permissions.",
+            pagination_input_schema(MAX_PAGINATION_LIMIT, DEFAULT_PAGINATION_LIMIT),
+            paginated_output_schema(
+                serde_json::from_value(json!({
+                    "source_notes": { "type": "array", "items": { "type": "string" } }
+                }))
+                .unwrap_or_default(),
+                "entries",
+                &["source_notes"],
+            ),
+        ),
+        ro_tool(
+            TOOL_PLAN_CLEANUP,
+            "Strictly read-only dry cleanup planner that builds a deterministic, SHA-256-verified CleanupPlan without modifying disk or executing deletions. Only non-destructive 'trash' and 'dry_run' deletion_mode values are permitted; use the returned apply_command_hint with `broomie clean --apply-plan` to execute.",
+            json!({
                 "type": "object",
                 "properties": {
                     "profile": {
@@ -592,12 +904,26 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_VOLUME_SPACE_BREAKDOWN.to_string(),
-            description: "Strictly read-only volume space breakdown reconciling total, used, available, purgeable, APFS local snapshots, sibling container volumes, hidden-space reconciliation, Btrfs qgroups, and unreadable/hidden space for a target path (defaults to user home directory). Never modifies disk.".to_string(),
-            input_schema: json!({
+            object_output_schema(
+                json!({
+                    "plan_sha256": { "type": "string" },
+                    "deletion_mode": { "type": "string" },
+                    "items": { "type": "array" },
+                    "total_bytes": { "type": "integer", "minimum": 0 },
+                    "apply_command_hint": { "type": "string" }
+                }),
+                &[
+                    "plan_sha256",
+                    "deletion_mode",
+                    "items",
+                    "apply_command_hint",
+                ],
+            ),
+        ),
+        ro_tool(
+            TOOL_VOLUME_SPACE_BREAKDOWN,
+            "Strictly read-only volume space breakdown reconciling total, used, available, purgeable, APFS local snapshots, sibling container volumes, hidden-space reconciliation, Btrfs qgroups, and unreadable/hidden space for a target path (defaults to user home directory). Never modifies disk.",
+            json!({
                 "type": "object",
                 "properties": {
                     "path": {
@@ -607,12 +933,20 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_PLAN_UNIVERSAL_UPGRADE.to_string(),
-            description: "Strictly read-only universal package upgrade planner that previews available updates across detected package managers while respecting package pins and release-age cooldowns. Never installs or upgrades packages.".to_string(),
-            input_schema: json!({
+            object_output_schema(
+                json!({
+                    "total_bytes": { "type": "integer", "minimum": 0 },
+                    "used_bytes": { "type": "integer", "minimum": 0 },
+                    "available_bytes": { "type": "integer", "minimum": 0 },
+                    "qgroups": { "type": "array" }
+                }),
+                &["total_bytes", "used_bytes", "available_bytes", "qgroups"],
+            ),
+        ),
+        ro_tool(
+            TOOL_PLAN_UNIVERSAL_UPGRADE,
+            "Strictly read-only universal package upgrade planner that previews available updates across detected package managers while respecting package pins and release-age cooldowns. Never installs or upgrades packages.",
+            json!({
                 "type": "object",
                 "properties": {
                     "managers": {
@@ -635,22 +969,29 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_EXPORT_MACHINE_BUNDLE.to_string(),
-            description: "Strictly read-only machine package inventory returning a declarative MachineBundle JSON payload directly in the MCP response without writing any files to disk.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_SEARCH_LOST_PARTITIONS.to_string(),
-            description: "Strictly read-only lost-partition discovery across a disk image or block source (GPT, backup GPT, MBR, and filesystem boot-sector signature scan). Validates that source_path exists and never writes to partition tables or media.".to_string(),
-            input_schema: json!({
+            object_output_schema(
+                json!({
+                    "candidates": { "type": "array" }
+                }),
+                &["candidates"],
+            ),
+        ),
+        ro_tool(
+            TOOL_EXPORT_MACHINE_BUNDLE,
+            "Strictly read-only machine package inventory returning a declarative MachineBundle JSON payload directly in the MCP response without writing any files to disk.",
+            empty_input_schema(),
+            object_output_schema(
+                json!({
+                    "schema_version": { "type": "integer" },
+                    "managers": { "type": "array" }
+                }),
+                &["schema_version", "managers"],
+            ),
+        ),
+        ro_tool(
+            TOOL_SEARCH_LOST_PARTITIONS,
+            "Strictly read-only lost-partition discovery across a disk image or block source (GPT, backup GPT, MBR, and filesystem boot-sector signature scan). Validates that source_path exists and never writes to partition tables or media.",
+            json!({
                 "type": "object",
                 "properties": {
                     "source_path": {
@@ -661,12 +1002,18 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "required": ["source_path"],
                 "additionalProperties": false
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_SAMPLE_PROCESS_BANDWIDTH.to_string(),
-            description: "Strictly read-only, zero-driver per-process and per-remote-host network bandwidth telemetry snapshot using kernel socket counters without loading packet-capture drivers.".to_string(),
-            input_schema: json!({
+            object_output_schema(
+                json!({
+                    "source_path": { "type": "string" },
+                    "candidates": { "type": "array" }
+                }),
+                &["source_path", "candidates"],
+            ),
+        ),
+        ro_tool(
+            TOOL_SAMPLE_PROCESS_BANDWIDTH,
+            "Strictly read-only, zero-driver per-process and per-remote-host network bandwidth telemetry snapshot using kernel socket counters without loading packet-capture drivers.",
+            json!({
                 "type": "object",
                 "properties": {
                     "top": {
@@ -678,32 +1025,40 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_SAMPLE_DEEP_SENSORS.to_string(),
-            description: "Strictly read-only deep hardware sensor snapshot covering Apple Silicon rootless sensors, Linux PSI stall metrics, and GPU/VRAM per-device and per-process telemetry.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_PROFILE_BOOT_TIME.to_string(),
-            description: "Strictly read-only OS boot-time profiler returning firmware, loader, kernel, userspace phase spans, slowest services, and critical-path chains without modifying boot configuration.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_LIST_INSTALL_TRACES.to_string(),
-            description: "Strictly read-only listing of saved install-trace records (before/after filesystem install diffs). Never captures, diffs, saves, or deletes traces.".to_string(),
-            input_schema: json!({
+            object_output_schema(
+                json!({
+                    "processes": { "type": "array" }
+                }),
+                &["processes"],
+            ),
+        ),
+        ro_tool(
+            TOOL_SAMPLE_DEEP_SENSORS,
+            "Strictly read-only deep hardware sensor snapshot covering Apple Silicon rootless sensors, Linux PSI stall metrics, and GPU/VRAM per-device and per-process telemetry.",
+            empty_input_schema(),
+            object_output_schema(
+                json!({
+                    "captured_at": {}
+                }),
+                &["captured_at"],
+            ),
+        ),
+        ro_tool(
+            TOOL_PROFILE_BOOT_TIME,
+            "Strictly read-only OS boot-time profiler returning firmware, loader, kernel, userspace phase spans, slowest services, and critical-path chains without modifying boot configuration.",
+            empty_input_schema(),
+            object_output_schema(
+                json!({
+                    "phases": { "type": "array" },
+                    "slowest_services": { "type": "array" }
+                }),
+                &["phases", "slowest_services"],
+            ),
+        ),
+        ro_tool(
+            TOOL_LIST_INSTALL_TRACES,
+            "Strictly read-only listing of saved install-trace records (before/after filesystem install diffs). Never captures, diffs, saves, or deletes traces.",
+            json!({
                 "type": "object",
                 "properties": {
                     "limit": {
@@ -715,12 +1070,19 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_LIST_VAULT_ENTRIES.to_string(),
-            description: "Strictly read-only listing of Copy-on-Write recovery vault entries and expiry metadata. Never protects, restores, or prunes files.".to_string(),
-            input_schema: json!({
+            object_output_schema(
+                json!({
+                    "limit": { "type": "integer", "minimum": 1 },
+                    "count": { "type": "integer", "minimum": 0 },
+                    "traces": { "type": "array" }
+                }),
+                &["limit", "count", "traces"],
+            ),
+        ),
+        ro_tool(
+            TOOL_LIST_VAULT_ENTRIES,
+            "Strictly read-only listing of Copy-on-Write recovery vault entries and expiry metadata. Never protects, restores, or prunes files.",
+            json!({
                 "type": "object",
                 "properties": {
                     "limit": {
@@ -732,12 +1094,19 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_SPACE_RECLAIMED_ANALYTICS.to_string(),
-            description: "Strictly read-only aggregation of space reclaimed from cleanup audit logs over a trailing day window (daily buckets and per-cleaner totals). Never modifies audit logs.".to_string(),
-            input_schema: json!({
+            object_output_schema(
+                json!({
+                    "limit": { "type": "integer", "minimum": 1 },
+                    "count": { "type": "integer", "minimum": 0 },
+                    "entries": { "type": "array" }
+                }),
+                &["limit", "count", "entries"],
+            ),
+        ),
+        ro_tool(
+            TOOL_SPACE_RECLAIMED_ANALYTICS,
+            "Strictly read-only aggregation of space reclaimed from cleanup audit logs over a trailing day window (daily buckets and per-cleaner totals). Never modifies audit logs.",
+            json!({
                 "type": "object",
                 "properties": {
                     "days": {
@@ -749,12 +1118,19 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_SMART_CARE_CONTEXT.to_string(),
-            description: "Strictly read-only evaluation of Smart Care scheduling context guards (battery power, quiet hours, active coding agents) and low-disk-space alerts. Never modifies schedules or runs cleanups.".to_string(),
-            input_schema: json!({
+            object_output_schema(
+                json!({
+                    "total_reclaimed_bytes": { "type": "integer", "minimum": 0 },
+                    "daily_buckets": { "type": "array" },
+                    "by_cleaner": { "type": "array" }
+                }),
+                &["total_reclaimed_bytes"],
+            ),
+        ),
+        ro_tool(
+            TOOL_SMART_CARE_CONTEXT,
+            "Strictly read-only evaluation of Smart Care scheduling context guards (battery power, quiet hours, active coding agents) and low-disk-space alerts. Never modifies schedules or runs cleanups.",
+            json!({
                 "type": "object",
                 "properties": {
                     "policy_override": {
@@ -774,12 +1150,18 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_LINT_CLEANERML.to_string(),
-            description: "Strictly read-only static CleanerML XML parser and safety linter preview returning parsed rules, lint warnings, and rejected entries without writing or installing any files on disk.".to_string(),
-            input_schema: json!({
+            object_output_schema(
+                json!({
+                    "should_run_now": { "type": "boolean" },
+                    "defer_reasons": { "type": "array" }
+                }),
+                &["should_run_now", "defer_reasons"],
+            ),
+        ),
+        ro_tool(
+            TOOL_LINT_CLEANERML,
+            "Strictly read-only static CleanerML XML parser and safety linter preview returning parsed rules, lint warnings, and rejected entries without writing or installing any files on disk.",
+            json!({
                 "type": "object",
                 "properties": {
                     "xml": {
@@ -795,12 +1177,19 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "required": ["xml"],
                 "additionalProperties": false
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_PACKAGE_DISK_OWNERSHIP.to_string(),
-            description: "Strictly read-only package-aware disk ownership inspection mapping files under a directory to owning OS packages (pacman, dpkg, rpm) versus unpackaged files. Never modifies files or packages.".to_string(),
-            input_schema: json!({
+            object_output_schema(
+                json!({
+                    "source_label": { "type": "string" },
+                    "accepted_rules": { "type": "array" },
+                    "warnings": { "type": "array" }
+                }),
+                &["source_label", "warnings"],
+            ),
+        ),
+        ro_tool(
+            TOOL_PACKAGE_DISK_OWNERSHIP,
+            "Strictly read-only package-aware disk ownership inspection mapping files under a directory to owning OS packages (pacman, dpkg, rpm) versus unpackaged files. Never modifies files or packages.",
+            json!({
                 "type": "object",
                 "properties": {
                     "root": {
@@ -816,12 +1205,19 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_AGENT_USAGE_SUMMARY.to_string(),
-            description: "Strictly read-only summary of local AI coding-agent token, prompt-cache hit ratio, 5-hour rolling burn-rate, and estimated USD cost telemetry without persisting SQLite byte offsets or mutating logs.".to_string(),
-            input_schema: json!({
+            object_output_schema(
+                json!({
+                    "root": { "type": "string" },
+                    "packaged_bytes": { "type": "integer", "minimum": 0 },
+                    "unpackaged_bytes": { "type": "integer", "minimum": 0 }
+                }),
+                &["root", "packaged_bytes", "unpackaged_bytes"],
+            ),
+        ),
+        ro_tool(
+            TOOL_AGENT_USAGE_SUMMARY,
+            "Strictly read-only summary of local AI coding-agent token, prompt-cache hit ratio, 5-hour rolling burn-rate, and estimated USD cost telemetry without persisting SQLite byte offsets or mutating logs.",
+            json!({
                 "type": "object",
                 "properties": {
                     "harness": {
@@ -831,12 +1227,19 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_MCP_SECURITY_AUDIT.to_string(),
-            description: "Strictly read-only offline audit of MCP server configurations, BLAKE3 entrypoint/schema pinning drift, tool/skill prompt-injection & Unicode steganography, and toxic data-flow chains. Never executes live schema probes or modifies configs.".to_string(),
-            input_schema: json!({
+            object_output_schema(
+                json!({
+                    "totals": { "type": "object" },
+                    "by_harness": { "type": "array" },
+                    "statusline_compact": { "type": "string" }
+                }),
+                &["totals", "by_harness", "statusline_compact"],
+            ),
+        ),
+        ro_tool(
+            TOOL_MCP_SECURITY_AUDIT,
+            "Strictly read-only offline audit of MCP server configurations, BLAKE3 entrypoint/schema pinning drift, tool/skill prompt-injection & Unicode steganography, and toxic data-flow chains. Never executes live schema probes or modifies configs.",
+            json!({
                 "type": "object",
                 "properties": {
                     "project_roots": {
@@ -848,12 +1251,18 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_PROPOSE_CLEANUP_PLAN.to_string(),
-            description: "Strictly read-only cleanup proposal handoff returning a SignedCleanupProposal JSON and an informational `broomie://plan/<hash>` URI (uri_resolvable: false, persisted: false, handoff_mode: \"file\") without writing to disk, creating proposal.key, persisting to telemetry.db, or executing deletions. Only non-destructive 'trash' and 'dry_run' deletion_mode values are permitted; save the returned JSON to a file and have a human verify it with `broomie plan verify <proposal.json>` and apply it with `broomie plan apply <proposal.json>`.".to_string(),
-            input_schema: json!({
+            object_output_schema(
+                json!({
+                    "servers": { "type": "array" },
+                    "findings": { "type": "array" }
+                }),
+                &["servers", "findings"],
+            ),
+        ),
+        ro_tool(
+            TOOL_PROPOSE_CLEANUP_PLAN,
+            "Strictly read-only cleanup proposal handoff returning a SignedCleanupProposal JSON and an informational `broomie://plan/<hash>` URI (uri_resolvable: false, persisted: false, handoff_mode: \"file\") without writing to disk, creating proposal.key, persisting to telemetry.db, or executing deletions. Only non-destructive 'trash' and 'dry_run' deletion_mode values are permitted; save the returned JSON to a file and have a human verify it with `broomie plan verify <proposal.json>` and apply it with `broomie plan apply <proposal.json>`.",
+            json!({
                 "type": "object",
                 "properties": {
                     "profile": {
@@ -873,12 +1282,34 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_FILE_LOCKS.to_string(),
-            description: "Strictly read-only user-space file lock and open-handle inspection (File Locksmith) identifying processes holding open descriptors, memory mappings, or locks on target paths. Never terminates processes, never modifies files, and never connects to broomie-helper.".to_string(),
-            input_schema: json!({
+            object_output_schema(
+                json!({
+                    "proposal_hash": { "type": "string" },
+                    "uri": { "type": "string" },
+                    "persisted": { "type": "boolean" },
+                    "uri_resolvable": { "type": "boolean" },
+                    "handoff_mode": { "type": "string" },
+                    "apply_command_hint": { "type": "string" },
+                    "verify_command_hint": { "type": "string" },
+                    "handoff_note": { "type": "string" },
+                    "plan": { "type": "object" }
+                }),
+                &[
+                    "proposal_hash",
+                    "uri",
+                    "persisted",
+                    "uri_resolvable",
+                    "handoff_mode",
+                    "apply_command_hint",
+                    "verify_command_hint",
+                    "plan",
+                ],
+            ),
+        ),
+        ro_tool(
+            TOOL_FILE_LOCKS,
+            "Strictly read-only user-space file lock and open-handle inspection (File Locksmith) identifying processes holding open descriptors, memory mappings, or locks on target paths. Never terminates processes, never modifies files, and never connects to broomie-helper.",
+            json!({
                 "type": "object",
                 "properties": {
                     "target_paths": {
@@ -892,12 +1323,18 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "required": ["target_paths"],
                 "additionalProperties": false
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_NETWORK_TIMELINE_SUMMARY.to_string(),
-            description: "Strictly read-only Network Time Machine rollup summary and network anomaly report (time buckets, top apps, top ASNs, top countries, and active anomaly alerts). Never exports PCAPs or modifies firewall/network state.".to_string(),
-            input_schema: json!({
+            object_output_schema(
+                json!({
+                    "used_helper": { "type": "boolean" },
+                    "locks": { "type": "array" }
+                }),
+                &["used_helper", "locks"],
+            ),
+        ),
+        ro_tool(
+            TOOL_NETWORK_TIMELINE_SUMMARY,
+            "Strictly read-only Network Time Machine rollup summary and network anomaly report (time buckets, top apps, top ASNs, top countries, and active anomaly alerts). Never exports PCAPs or modifies firewall/network state.",
+            json!({
                 "type": "object",
                 "properties": {
                     "since_hours": {
@@ -923,12 +1360,19 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
-            annotations: ro.clone(),
-        },
-        ToolDefinition {
-            name: TOOL_QUARANTINE_LIST.to_string(),
-            description: "Strictly read-only listing of encrypted quarantine vault metadata records (original path, BLAKE3 digest, rule ID, severity, status, timestamps). Never decrypts, restores, quarantines, or purges vault blobs.".to_string(),
-            input_schema: json!({
+            object_output_schema(
+                json!({
+                    "buckets": { "type": "array" },
+                    "anomaly_count": { "type": "integer", "minimum": 0 },
+                    "anomalies": { "type": "array" }
+                }),
+                &["buckets", "anomaly_count", "anomalies"],
+            ),
+        ),
+        ro_tool(
+            TOOL_QUARANTINE_LIST,
+            "Strictly read-only listing of encrypted quarantine vault metadata records (original path, BLAKE3 digest, rule ID, severity, status, timestamps). Never decrypts, restores, quarantines, or purges vault blobs.",
+            json!({
                 "type": "object",
                 "properties": {
                     "status_filter": {
@@ -945,8 +1389,292 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
-            annotations: ro,
-        },
+            object_output_schema(
+                json!({
+                    "limit": { "type": "integer", "minimum": 1 },
+                    "count": { "type": "integer", "minimum": 0 },
+                    "entries": { "type": "array" }
+                }),
+                &["limit", "count", "entries"],
+            ),
+        ),
+        ro_tool(
+            TOOL_SCAN_DISK_TREE,
+            "Strictly read-only hierarchical disk space usage tree scan (Space Lens) under a path-jailed directory, emitting optional notifications/progress updates when _meta.progressToken is supplied.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Directory to scan (defaults to user home directory)."
+                    },
+                    "max_depth": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 64,
+                        "description": "Maximum directory tree depth to expand, accepted range 1..=64 (default: 4)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            object_output_schema(
+                json!({
+                    "root": { "type": "string" },
+                    "max_depth": { "type": "integer", "minimum": 1 },
+                    "tree": { "type": "object" },
+                    "extras": { "type": ["object", "null"] }
+                }),
+                &["root", "max_depth", "tree"],
+            ),
+        ),
+        ro_tool(
+            TOOL_FIND_EXACT_DUPLICATES,
+            "Strictly read-only BLAKE3 exact duplicate file scanner (and optional empty-directory/broken-symlink hygiene report). Never deletes or hardlinks files.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Directory to scan (defaults to user home directory)."
+                    },
+                    "min_size_bytes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_EXACT_DUP_MIN_BYTES,
+                        "description": "Minimum file size in bytes to consider (default: 1024)."
+                    },
+                    "include_empty_broken": {
+                        "type": "boolean",
+                        "description": "When true, also list empty directories and broken symlinks (default: false)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 1000,
+                        "description": "Maximum number of duplicate groups to return, accepted range 1..=1000 (default: 200)."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Number of duplicate groups to skip for pagination (default: 0)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            paginated_output_schema(
+                serde_json::from_value(json!({
+                    "scanned_files": { "type": "integer", "minimum": 0 },
+                    "total_wasted_bytes": { "type": "integer", "minimum": 0 },
+                    "hygiene": { "type": "object" }
+                }))
+                .unwrap_or_default(),
+                "groups",
+                &["scanned_files", "total_wasted_bytes", "hygiene"],
+            ),
+        ),
+        ro_tool(
+            TOOL_LIST_APPS,
+            "Strictly read-only inventory of installed desktop/system applications and bundles with estimated footprints. Never uninstalls applications or removes remnants.",
+            pagination_input_schema(MAX_PAGINATION_LIMIT, DEFAULT_PAGINATION_LIMIT),
+            paginated_output_schema(
+                serde_json::from_value(json!({
+                    "app_count": { "type": "integer", "minimum": 0 }
+                }))
+                .unwrap_or_default(),
+                "apps",
+                &["app_count"],
+            ),
+        ),
+        ro_tool(
+            TOOL_CAUSAL_FORENSICS,
+            "Strictly read-only causal forensics graph correlating processes, directories, remote hosts, agent flight sessions, and disk/bandwidth spikes over a trailing lookback window.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "since_hours": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 720,
+                        "description": "Trailing lookback window in hours, accepted range 1..=720 (default: 24)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            object_output_schema(
+                json!({
+                    "window_hours": { "type": "integer" },
+                    "nodes": { "type": "array" },
+                    "edges": { "type": "array" },
+                    "spikes": { "type": "array" },
+                    "total_attributed_growth_bytes": { "type": "integer", "minimum": 0 }
+                }),
+                &["window_hours", "nodes", "edges", "spikes"],
+            ),
+        ),
+        ro_tool(
+            TOOL_AGENT_FLIGHT_SESSIONS,
+            "Strictly read-only listing of Agent Flight Recorder CoW checkpoint sessions and blast-radius summaries. Never captures checkpoints, rewinds workspaces, or terminates agents.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 500,
+                        "description": "Maximum number of flight sessions to return, accepted range 1..=500 (default: 50)."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Number of flight sessions to skip for pagination (default: 0)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            paginated_output_schema(
+                serde_json::from_value(json!({
+                    "count": { "type": "integer", "minimum": 0 }
+                }))
+                .unwrap_or_default(),
+                "sessions",
+                &["count"],
+            ),
+        ),
+        ro_tool(
+            TOOL_MCP_FIREWALL,
+            "Strictly read-only evaluation of running MCP server subtrees against declared capability profiles and behavioral alerts. Never terminates servers or connects to helper sockets.",
+            empty_input_schema(),
+            object_output_schema(
+                json!({
+                    "inspected_mcp_count": { "type": "integer", "minimum": 0 },
+                    "telemetry_mode": { "type": "string" },
+                    "alerts": { "type": "array" }
+                }),
+                &["inspected_mcp_count", "telemetry_mode", "alerts"],
+            ),
+        ),
+        ro_tool(
+            TOOL_HELPER_STATUS,
+            "Strictly read-only helper isolation & configuration status report. broomie-mcp never connects to broomie-helper sockets or installs services.",
+            empty_input_schema(),
+            object_output_schema(
+                json!({
+                    "opt_in_enabled": { "type": "boolean" },
+                    "mcp_isolated": { "type": "boolean" },
+                    "connected": { "type": "boolean" },
+                    "service_name": { "type": "string" },
+                    "read_only_backend": { "type": "boolean" },
+                    "note": { "type": "string" }
+                }),
+                &[
+                    "opt_in_enabled",
+                    "mcp_isolated",
+                    "connected",
+                    "service_name",
+                    "read_only_backend",
+                    "note",
+                ],
+            ),
+        ),
+        ro_tool(
+            TOOL_SMART_STORY,
+            "Strictly read-only plain-English S.M.A.R.T. health narrative and SSD wear/lifetime estimate (never runs disk benchmarks).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "device_id": {
+                        "type": "string",
+                        "description": "Optional OS block device identifier filter (e.g., '/dev/nvme0n1')."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            object_output_schema(
+                json!({
+                    "story_count": { "type": "integer", "minimum": 0 },
+                    "stories": { "type": "array" }
+                }),
+                &["story_count", "stories"],
+            ),
+        ),
+        ro_tool(
+            TOOL_LIST_AUDIT_LOGS,
+            "Strictly read-only listing of cleanup audit ledger records. Never appends, clears, or mutates audit logs.",
+            pagination_input_schema(MAX_PAGINATION_LIMIT, DEFAULT_AUDIT_LOGS_LIMIT),
+            paginated_output_schema(
+                serde_json::from_value(json!({
+                    "count": { "type": "integer", "minimum": 0 }
+                }))
+                .unwrap_or_default(),
+                "entries",
+                &["count"],
+            ),
+        ),
+        ro_tool(
+            TOOL_VERIFY_AUDIT_CHAIN,
+            "Strictly read-only cryptographic verification of the BLAKE3 audit log hash chain in telemetry.db.",
+            empty_input_schema(),
+            object_output_schema(
+                json!({
+                    "valid": { "type": "boolean" },
+                    "verified_entries": { "type": "integer", "minimum": 0 },
+                    "legacy_unhashed_entries": { "type": "integer", "minimum": 0 },
+                    "first_broken_id": { "type": ["integer", "null"] },
+                    "reason": { "type": ["string", "null"] }
+                }),
+                &["valid", "verified_entries", "legacy_unhashed_entries"],
+            ),
+        ),
+        ro_tool(
+            TOOL_BACKUP_HEALTH,
+            "Strictly read-only audit of configured local/cloud backup providers, freshest backup age, stale locks, oversized caches, and readiness score (0..=100).",
+            empty_input_schema(),
+            object_output_schema(
+                json!({
+                    "providers": { "type": "array" },
+                    "freshest_backup_age_hours": { "type": ["number", "null"] },
+                    "stale_providers": { "type": "array" },
+                    "stale_locks": { "type": "array" },
+                    "oversized_caches": { "type": "array" },
+                    "readiness_score": { "type": "integer", "minimum": 0, "maximum": 100 }
+                }),
+                &["providers", "readiness_score"],
+            ),
+        ),
+        ro_tool(
+            TOOL_GGUF_VRAM_ADVISOR,
+            "Strictly read-only local AI/GGUF model VRAM & unified-memory fit advisor assessing per-model memory fit and redundant quantizations. Never deduplicates or deletes model files.",
+            pagination_input_schema(MAX_PAGINATION_LIMIT, DEFAULT_PAGINATION_LIMIT),
+            paginated_output_schema(
+                serde_json::from_value(json!({
+                    "budget": { "type": "object" },
+                    "redundant_groups": { "type": "array" }
+                }))
+                .unwrap_or_default(),
+                "assessments",
+                &["budget", "redundant_groups"],
+            ),
+        ),
+        ro_tool(
+            TOOL_AGENT_QUOTAS,
+            "Strictly read-only evaluation of coding-agent workspace storage quotas, violations, and reclaimable candidate advisories. Never deletes files or mutates workspaces.",
+            empty_input_schema(),
+            object_output_schema(
+                json!({
+                    "harness_usages": { "type": "array" },
+                    "violations": { "type": "array" },
+                    "reclaim_candidates": { "type": "array" },
+                    "protected_items": { "type": "array" },
+                    "total_reclaimable_bytes": { "type": "integer", "minimum": 0 }
+                }),
+                &[
+                    "harness_usages",
+                    "violations",
+                    "reclaim_candidates",
+                    "total_reclaimable_bytes",
+                ],
+            ),
+        ),
     ]
 }
 
@@ -983,6 +1711,37 @@ pub(crate) async fn call_tool_rpc_cancellable(
     call_tool_rpc_cancellable_with_options(name, arguments, backend, cancel, &options).await
 }
 
+/// Sink forwarding real-time `notifications/progress` JSON-RPC lines over stdout.
+#[derive(Clone)]
+pub struct McpProgressSink {
+    tx: mpsc::Sender<String>,
+    token: ProgressToken,
+}
+
+impl McpProgressSink {
+    /// Creates a progress sink bound to an outbound JSON-RPC line channel and `_meta.progressToken`.
+    pub fn new(tx: mpsc::Sender<String>, token: ProgressToken) -> Self {
+        Self { tx, token }
+    }
+
+    /// Emits a `notifications/progress` notification without failing the calling tool if closed.
+    pub async fn emit(&self, progress: u64, total: Option<u64>, message: Option<String>) {
+        let params = serde_json::to_value(ProgressNotificationParams {
+            progress_token: self.token.clone(),
+            progress,
+            total,
+            message,
+        });
+        if let Ok(params_val) = params
+            && let Some(line) =
+                JsonRpcNotification::new("notifications/progress", Some(params_val)).to_json_line()
+            && let Err(err) = self.tx.send(line).await
+        {
+            tracing::debug!(%err, "MCP progress channel closed before delivering notification");
+        }
+    }
+}
+
 /// Executes a read-only MCP tool with explicit timeout and read-only path-jail options.
 pub async fn call_tool_rpc_cancellable_with_options(
     name: &str,
@@ -990,6 +1749,21 @@ pub async fn call_tool_rpc_cancellable_with_options(
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
     options: &McpExecutionOptions,
+) -> Result<CallToolResult, McpError> {
+    call_tool_rpc_cancellable_with_options_and_progress(
+        name, arguments, backend, cancel, options, None,
+    )
+    .await
+}
+
+/// Executes a read-only MCP tool with explicit options and optional `notifications/progress` streaming.
+pub async fn call_tool_rpc_cancellable_with_options_and_progress(
+    name: &str,
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+    options: &McpExecutionOptions,
+    progress: Option<McpProgressSink>,
 ) -> Result<CallToolResult, McpError> {
     let started = Instant::now();
     if cancel.is_cancelled() {
@@ -1007,13 +1781,14 @@ pub async fn call_tool_rpc_cancellable_with_options(
     }
 
     let exec_cancel = cancel.child_token();
-    let dispatch_fut = dispatch_tool(
+    let dispatch_fut = Box::pin(dispatch_tool(
         name,
         arguments,
         backend,
         exec_cancel.clone(),
         &options.path_jail,
-    );
+        progress.as_ref(),
+    ));
     let outcome = match options.tool_timeout {
         Some(limit) => match tokio::time::timeout(limit, dispatch_fut).await {
             Ok(res) => res,
@@ -1038,6 +1813,8 @@ pub async fn call_tool_rpc_cancellable_with_options(
         Err(McpError::Timeout { .. }) => ("timeout", "Timeout", true),
         Err(McpError::Core(_)) => ("core_error", "Core", true),
         Err(McpError::MissingEvent(_)) => ("missing_event", "MissingEvent", true),
+        Err(McpError::ResourceNotFound(_)) => ("not_found", "ResourceNotFound", true),
+        Err(McpError::RateLimited { .. }) => ("rate_limited", "RateLimited", true),
         Err(McpError::Io(_)) => ("io_error", "Io", true),
         Err(McpError::Json(_)) => ("json_error", "Json", true),
     };
@@ -1061,91 +1838,154 @@ async fn dispatch_tool(
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
     path_jail: &McpPathJailConfig,
+    progress: Option<&McpProgressSink>,
 ) -> Result<CallToolResult, McpError> {
-    match name {
-        TOOL_SYSTEM_HEALTH => handle_system_health(arguments, backend, cancel).await,
-        TOOL_SCAN_JUNK => handle_scan_junk(arguments, backend, cancel).await,
-        TOOL_LIST_AGENTS => handle_list_agents(arguments, backend, cancel).await,
-        TOOL_JUNK_REPORT => handle_junk_report(arguments, backend, cancel).await,
-        TOOL_FIND_LARGE_FILES => {
-            handle_find_large_files(arguments, backend, cancel, path_jail).await
-        }
-        TOOL_SCAN_OPTIMIZATIONS => handle_scan_optimizations(arguments, backend, cancel).await,
-        TOOL_SMART_CARE => handle_smart_care(arguments, backend, cancel).await,
-        TOOL_SCAN_MEDIA_DUPLICATES => {
-            handle_scan_media_duplicates(arguments, backend, cancel, path_jail).await
-        }
-        TOOL_SCAN_BROKEN_FILES => {
-            handle_scan_broken_files(arguments, backend, cancel, path_jail).await
-        }
-        TOOL_LIST_TRASH => handle_list_trash(arguments, backend, cancel).await,
-        TOOL_LIST_SNAPSHOTS => handle_list_snapshots(arguments, backend, cancel).await,
-        TOOL_CLOUD_STORAGE_SUMMARY => {
-            handle_cloud_storage_summary(arguments, backend, cancel).await
-        }
-        TOOL_DIFF_DISK_SNAPSHOTS => {
-            handle_diff_disk_snapshots(arguments, backend, cancel, path_jail).await
-        }
-        TOOL_LIST_BROWSER_EXTENSIONS => {
-            handle_list_browser_extensions(arguments, backend, cancel).await
-        }
-        TOOL_LIST_AI_MODELS => handle_list_ai_models(arguments, backend, cancel).await,
-        TOOL_SCAN_AGENT_STORAGE => handle_scan_agent_storage(arguments, backend, cancel).await,
-        TOOL_LIST_GIT_WORKTREES => {
-            handle_list_git_worktrees(arguments, backend, cancel, path_jail).await
-        }
-        TOOL_DEV_INFRA_SUMMARY => handle_dev_infra_summary(arguments, backend, cancel).await,
-        TOOL_AUDIT_PERSISTENCE => handle_audit_persistence(arguments, backend, cancel).await,
-        TOOL_AUDIT_SECRET_HYGIENE => handle_audit_secret_hygiene(arguments, backend, cancel).await,
-        TOOL_AUDIT_PERMISSIONS => handle_audit_permissions(arguments, backend, cancel).await,
-        TOOL_PLAN_CLEANUP => handle_plan_cleanup(arguments, backend, cancel).await,
-        TOOL_VOLUME_SPACE_BREAKDOWN => {
-            handle_volume_space_breakdown(arguments, backend, cancel, path_jail).await
-        }
-        TOOL_PLAN_UNIVERSAL_UPGRADE => {
-            handle_plan_universal_upgrade(arguments, backend, cancel).await
-        }
-        TOOL_EXPORT_MACHINE_BUNDLE => {
-            handle_export_machine_bundle(arguments, backend, cancel).await
-        }
-        TOOL_SEARCH_LOST_PARTITIONS => {
-            handle_search_lost_partitions(arguments, backend, cancel, path_jail).await
-        }
-        TOOL_SAMPLE_PROCESS_BANDWIDTH => {
-            handle_sample_process_bandwidth(arguments, backend, cancel).await
-        }
-        TOOL_SAMPLE_DEEP_SENSORS => handle_sample_deep_sensors(arguments, backend, cancel).await,
-        TOOL_PROFILE_BOOT_TIME => handle_profile_boot_time(arguments, backend, cancel).await,
-        TOOL_LIST_INSTALL_TRACES => handle_list_install_traces(arguments, backend, cancel).await,
-        TOOL_LIST_VAULT_ENTRIES => handle_list_vault_entries(arguments, backend, cancel).await,
-        TOOL_SPACE_RECLAIMED_ANALYTICS => {
-            handle_space_reclaimed_analytics(arguments, backend, cancel).await
-        }
-        TOOL_SMART_CARE_CONTEXT => handle_smart_care_context(arguments, backend, cancel).await,
-        TOOL_LINT_CLEANERML => handle_lint_cleanerml(arguments, backend, cancel).await,
-        TOOL_PACKAGE_DISK_OWNERSHIP => {
-            handle_package_disk_ownership(arguments, backend, cancel, path_jail).await
-        }
-        TOOL_AGENT_USAGE_SUMMARY => handle_agent_usage_summary(arguments, backend, cancel).await,
-        TOOL_MCP_SECURITY_AUDIT => {
-            handle_mcp_security_audit(arguments, backend, cancel, path_jail).await
-        }
-        TOOL_PROPOSE_CLEANUP_PLAN => handle_propose_cleanup_plan(arguments, backend, cancel).await,
-        TOOL_FILE_LOCKS => handle_file_locks(arguments, backend, cancel, path_jail).await,
-        TOOL_NETWORK_TIMELINE_SUMMARY => {
-            handle_network_timeline_summary(arguments, backend, cancel).await
-        }
-        TOOL_QUARANTINE_LIST => handle_quarantine_list(arguments, backend, cancel).await,
-        other => Ok(CallToolResult::err_message(format!(
-            "Unknown or disallowed tool '{other}'. Only read-only tools are exposed: {TOOL_SYSTEM_HEALTH}, {TOOL_SCAN_JUNK}, {TOOL_LIST_AGENTS}, {TOOL_JUNK_REPORT}, {TOOL_FIND_LARGE_FILES}, {TOOL_SCAN_OPTIMIZATIONS}, {TOOL_SMART_CARE}, {TOOL_SCAN_MEDIA_DUPLICATES}, {TOOL_SCAN_BROKEN_FILES}, {TOOL_LIST_TRASH}, {TOOL_LIST_SNAPSHOTS}, {TOOL_CLOUD_STORAGE_SUMMARY}, {TOOL_DIFF_DISK_SNAPSHOTS}, {TOOL_LIST_BROWSER_EXTENSIONS}, {TOOL_LIST_AI_MODELS}, {TOOL_SCAN_AGENT_STORAGE}, {TOOL_LIST_GIT_WORKTREES}, {TOOL_DEV_INFRA_SUMMARY}, {TOOL_AUDIT_PERSISTENCE}, {TOOL_AUDIT_SECRET_HYGIENE}, {TOOL_AUDIT_PERMISSIONS}, {TOOL_PLAN_CLEANUP}, {TOOL_VOLUME_SPACE_BREAKDOWN}, {TOOL_PLAN_UNIVERSAL_UPGRADE}, {TOOL_EXPORT_MACHINE_BUNDLE}, {TOOL_SEARCH_LOST_PARTITIONS}, {TOOL_SAMPLE_PROCESS_BANDWIDTH}, {TOOL_SAMPLE_DEEP_SENSORS}, {TOOL_PROFILE_BOOT_TIME}, {TOOL_LIST_INSTALL_TRACES}, {TOOL_LIST_VAULT_ENTRIES}, {TOOL_SPACE_RECLAIMED_ANALYTICS}, {TOOL_SMART_CARE_CONTEXT}, {TOOL_LINT_CLEANERML}, {TOOL_PACKAGE_DISK_OWNERSHIP}, {TOOL_AGENT_USAGE_SUMMARY}, {TOOL_MCP_SECURITY_AUDIT}, {TOOL_PROPOSE_CLEANUP_PLAN}, {TOOL_FILE_LOCKS}, {TOOL_NETWORK_TIMELINE_SUMMARY}, {TOOL_QUARANTINE_LIST}."
-        ))),
-    }
+    let fut: Pin<Box<dyn Future<Output = Result<CallToolResult, McpError>> + Send + '_>> =
+        match name {
+            TOOL_SYSTEM_HEALTH => Box::pin(handle_system_health(arguments, backend, cancel)),
+            TOOL_SCAN_JUNK => Box::pin(handle_scan_junk(arguments, backend, cancel, progress)),
+            TOOL_LIST_AGENTS => Box::pin(handle_list_agents(arguments, backend, cancel)),
+            TOOL_JUNK_REPORT => Box::pin(handle_junk_report(arguments, backend, cancel)),
+            TOOL_FIND_LARGE_FILES | TOOL_ALIAS_FIND_LARGE_FILES => Box::pin(
+                handle_find_large_files(arguments, backend, cancel, path_jail, progress),
+            ),
+            TOOL_SCAN_OPTIMIZATIONS | TOOL_ALIAS_SCAN_OPTIMIZATIONS => Box::pin(
+                handle_scan_optimizations(arguments, backend, cancel, progress),
+            ),
+            TOOL_SMART_CARE => Box::pin(handle_smart_care(arguments, backend, cancel, progress)),
+            TOOL_SCAN_MEDIA_DUPLICATES | TOOL_ALIAS_SCAN_MEDIA_DUPLICATES => Box::pin(
+                handle_scan_media_duplicates(arguments, backend, cancel, path_jail, progress),
+            ),
+            TOOL_SCAN_BROKEN_FILES | TOOL_ALIAS_SCAN_BROKEN_FILES => Box::pin(
+                handle_scan_broken_files(arguments, backend, cancel, path_jail, progress),
+            ),
+            TOOL_LIST_TRASH => Box::pin(handle_list_trash(arguments, backend, cancel)),
+            TOOL_LIST_SNAPSHOTS => Box::pin(handle_list_snapshots(arguments, backend, cancel)),
+            TOOL_CLOUD_STORAGE_SUMMARY => {
+                Box::pin(handle_cloud_storage_summary(arguments, backend, cancel))
+            }
+            TOOL_DIFF_DISK_SNAPSHOTS => Box::pin(handle_diff_disk_snapshots(
+                arguments, backend, cancel, path_jail,
+            )),
+            TOOL_LIST_BROWSER_EXTENSIONS => {
+                Box::pin(handle_list_browser_extensions(arguments, backend, cancel))
+            }
+            TOOL_LIST_AI_MODELS => Box::pin(handle_list_ai_models(arguments, backend, cancel)),
+            TOOL_SCAN_AGENT_STORAGE => {
+                Box::pin(handle_scan_agent_storage(arguments, backend, cancel))
+            }
+            TOOL_LIST_GIT_WORKTREES => Box::pin(handle_list_git_worktrees(
+                arguments, backend, cancel, path_jail, progress,
+            )),
+            TOOL_DEV_INFRA_SUMMARY => {
+                Box::pin(handle_dev_infra_summary(arguments, backend, cancel))
+            }
+            TOOL_AUDIT_PERSISTENCE => {
+                Box::pin(handle_audit_persistence(arguments, backend, cancel))
+            }
+            TOOL_AUDIT_SECRET_HYGIENE => {
+                Box::pin(handle_audit_secret_hygiene(arguments, backend, cancel))
+            }
+            TOOL_AUDIT_PERMISSIONS => {
+                Box::pin(handle_audit_permissions(arguments, backend, cancel))
+            }
+            TOOL_PLAN_CLEANUP => {
+                Box::pin(handle_plan_cleanup(arguments, backend, cancel, progress))
+            }
+            TOOL_VOLUME_SPACE_BREAKDOWN => Box::pin(handle_volume_space_breakdown(
+                arguments, backend, cancel, path_jail, progress,
+            )),
+            TOOL_PLAN_UNIVERSAL_UPGRADE => {
+                Box::pin(handle_plan_universal_upgrade(arguments, backend, cancel))
+            }
+            TOOL_EXPORT_MACHINE_BUNDLE => {
+                Box::pin(handle_export_machine_bundle(arguments, backend, cancel))
+            }
+            TOOL_SEARCH_LOST_PARTITIONS => Box::pin(handle_search_lost_partitions(
+                arguments, backend, cancel, path_jail, progress,
+            )),
+            TOOL_SAMPLE_PROCESS_BANDWIDTH => {
+                Box::pin(handle_sample_process_bandwidth(arguments, backend, cancel))
+            }
+            TOOL_SAMPLE_DEEP_SENSORS => {
+                Box::pin(handle_sample_deep_sensors(arguments, backend, cancel))
+            }
+            TOOL_PROFILE_BOOT_TIME => {
+                Box::pin(handle_profile_boot_time(arguments, backend, cancel))
+            }
+            TOOL_LIST_INSTALL_TRACES => {
+                Box::pin(handle_list_install_traces(arguments, backend, cancel))
+            }
+            TOOL_LIST_VAULT_ENTRIES => {
+                Box::pin(handle_list_vault_entries(arguments, backend, cancel))
+            }
+            TOOL_SPACE_RECLAIMED_ANALYTICS => {
+                Box::pin(handle_space_reclaimed_analytics(arguments, backend, cancel))
+            }
+            TOOL_SMART_CARE_CONTEXT => {
+                Box::pin(handle_smart_care_context(arguments, backend, cancel))
+            }
+            TOOL_LINT_CLEANERML => Box::pin(handle_lint_cleanerml(arguments, backend, cancel)),
+            TOOL_PACKAGE_DISK_OWNERSHIP => Box::pin(handle_package_disk_ownership(
+                arguments, backend, cancel, path_jail, progress,
+            )),
+            TOOL_AGENT_USAGE_SUMMARY => {
+                Box::pin(handle_agent_usage_summary(arguments, backend, cancel))
+            }
+            TOOL_MCP_SECURITY_AUDIT => Box::pin(handle_mcp_security_audit(
+                arguments, backend, cancel, path_jail,
+            )),
+            TOOL_PROPOSE_CLEANUP_PLAN => Box::pin(handle_propose_cleanup_plan(
+                arguments, backend, cancel, progress,
+            )),
+            TOOL_FILE_LOCKS => Box::pin(handle_file_locks(arguments, backend, cancel, path_jail)),
+            TOOL_NETWORK_TIMELINE_SUMMARY => {
+                Box::pin(handle_network_timeline_summary(arguments, backend, cancel))
+            }
+            TOOL_QUARANTINE_LIST => Box::pin(handle_quarantine_list(arguments, backend, cancel)),
+            TOOL_SCAN_DISK_TREE => Box::pin(handle_scan_disk_tree(
+                arguments, backend, cancel, path_jail, progress,
+            )),
+            TOOL_FIND_EXACT_DUPLICATES => Box::pin(handle_find_exact_duplicates(
+                arguments, backend, cancel, path_jail, progress,
+            )),
+            TOOL_LIST_APPS => Box::pin(handle_list_apps(arguments, backend, cancel)),
+            TOOL_CAUSAL_FORENSICS => Box::pin(handle_causal_forensics(arguments, backend, cancel)),
+            TOOL_AGENT_FLIGHT_SESSIONS => {
+                Box::pin(handle_agent_flight_sessions(arguments, backend, cancel))
+            }
+            TOOL_MCP_FIREWALL => Box::pin(handle_mcp_firewall(arguments, backend, cancel)),
+            TOOL_HELPER_STATUS => Box::pin(handle_helper_status(arguments, backend)),
+            TOOL_SMART_STORY => Box::pin(handle_smart_story(arguments, backend, cancel)),
+            TOOL_LIST_AUDIT_LOGS => Box::pin(handle_list_audit_logs(arguments, backend, cancel)),
+            TOOL_VERIFY_AUDIT_CHAIN => {
+                Box::pin(handle_verify_audit_chain(arguments, backend, cancel))
+            }
+            TOOL_BACKUP_HEALTH => Box::pin(handle_backup_health(arguments, backend, cancel)),
+            TOOL_GGUF_VRAM_ADVISOR => {
+                Box::pin(handle_gguf_vram_advisor(arguments, backend, cancel))
+            }
+            TOOL_AGENT_QUOTAS => Box::pin(handle_agent_quotas(arguments, backend, cancel)),
+            other => Box::pin(std::future::ready(Ok(CallToolResult::err_message(
+                format!("Unknown or disallowed tool '{other}'. Only read-only tools are exposed."),
+            )))),
+        };
+    fut.await
 }
 
-async fn run_command(
+pub(crate) async fn run_command(
     backend: &Arc<dyn CoreBackend>,
     cmd: CoreCommand,
     cancel: CancellationToken,
+) -> Result<Vec<CoreEvent>, McpError> {
+    run_command_with_progress(backend, cmd, cancel, None).await
+}
+
+pub(crate) async fn run_command_with_progress(
+    backend: &Arc<dyn CoreBackend>,
+    cmd: CoreCommand,
+    cancel: CancellationToken,
+    progress: Option<&McpProgressSink>,
 ) -> Result<Vec<CoreEvent>, McpError> {
     let (tx, mut rx) = mpsc::channel::<CoreEvent>(64);
 
@@ -1153,6 +1993,9 @@ async fn run_command(
     let collect_fut = async move {
         let mut events = Vec::new();
         while let Some(ev) = rx.recv().await {
+            if let Some(sink) = progress {
+                forward_core_progress_event(&ev, sink).await;
+            }
             events.push(ev);
         }
         events
@@ -1168,14 +2011,75 @@ async fn run_command(
     Ok(events)
 }
 
+async fn forward_core_progress_event(ev: &CoreEvent, sink: &McpProgressSink) {
+    match ev {
+        CoreEvent::ScanProgress {
+            module_id,
+            scanned_files,
+            found_bytes,
+        } => {
+            sink.emit(
+                *scanned_files,
+                None,
+                Some(format!(
+                    "{module_id}: {scanned_files} files ({found_bytes} bytes)"
+                )),
+            )
+            .await;
+        }
+        CoreEvent::RecoveryScanProgress {
+            session_id,
+            progress,
+        } => {
+            let total = (progress.total_bytes > 0).then_some(progress.total_bytes);
+            sink.emit(
+                progress.bytes_scanned,
+                total,
+                Some(format!(
+                    "recovery {session_id} [{}]: {} candidates",
+                    progress.phase, progress.candidates_found
+                )),
+            )
+            .await;
+        }
+        CoreEvent::CleanProgress {
+            completed,
+            total,
+            freed_bytes,
+        } => {
+            sink.emit(
+                *completed as u64,
+                Some(*total as u64),
+                Some(format!("{completed}/{total} ({freed_bytes} bytes)")),
+            )
+            .await;
+        }
+        CoreEvent::DiskImageProgress(p) => {
+            sink.emit(p.bytes_done, Some(p.total_bytes), None).await;
+        }
+        CoreEvent::DdrescueProgress(p) => {
+            sink.emit(p.bytes_rescued, Some(p.total_bytes), None).await;
+        }
+        CoreEvent::UpdateProgress(p) => {
+            sink.emit(
+                p.downloaded_bytes,
+                p.total_bytes,
+                Some(format!("{:?}", p.stage)),
+            )
+            .await;
+        }
+        _ => {}
+    }
+}
+
 #[derive(Debug, Serialize)]
-struct PredictiveSmartOutput {
+pub(crate) struct PredictiveSmartOutput {
     reports: Vec<SmartPredictiveReport>,
     trends: Vec<SmartTrendDelta>,
 }
 
 #[derive(Debug, Serialize)]
-struct SystemHealthOutput {
+pub(crate) struct SystemHealthOutput {
     platform: PlatformProfile,
     resources: ResourceSnapshot,
     alerts: Vec<String>,
@@ -1189,7 +2093,7 @@ struct SystemHealthOutput {
     auto_start: Option<AutoStartStatus>,
 }
 
-async fn run_optional_command<T, F>(
+pub(crate) async fn run_optional_command<T, F>(
     backend: &Arc<dyn CoreBackend>,
     cmd: CoreCommand,
     cancel: CancellationToken,
@@ -1217,7 +2121,14 @@ async fn handle_system_health(
     cancel: CancellationToken,
 ) -> Result<CallToolResult, McpError> {
     let _: EmptyArgs = parse_args(arguments, TOOL_SYSTEM_HEALTH)?;
+    let output = collect_system_health_output(backend, cancel).await?;
+    Ok(CallToolResult::ok_json(&output)?)
+}
 
+pub(crate) async fn collect_system_health_output(
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<SystemHealthOutput, McpError> {
     let platform_fut = async {
         let events = run_command(backend, CoreCommand::DetectPlatform, cancel.clone()).await?;
         Ok::<PlatformProfile, McpError>(
@@ -1387,7 +2298,7 @@ async fn handle_system_health(
     let alerts = compute_health_alerts(&resources);
     let health_score =
         compute_health_score_with_hardware(&resources, anomalies, hardware_health.as_ref());
-    let output = SystemHealthOutput {
+    Ok(SystemHealthOutput {
         platform,
         resources,
         alerts,
@@ -1399,8 +2310,7 @@ async fn handle_system_health(
         sentinel_status,
         recent_sentinel_events,
         auto_start,
-    };
-    Ok(CallToolResult::ok_json(&output)?)
+    })
 }
 
 fn compute_health_alerts(resources: &ResourceSnapshot) -> Vec<String> {
@@ -1475,9 +2385,11 @@ struct ScanJunkOutput {
     duration_ms: u64,
     item_count: usize,
     total_count: usize,
+    total: usize,
     offset: usize,
     limit: usize,
     truncated: bool,
+    has_more: bool,
     items: Vec<CleanItem>,
 }
 
@@ -1507,13 +2419,14 @@ async fn handle_scan_junk(
     arguments: Map<String, Value>,
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
+    progress: Option<&McpProgressSink>,
 ) -> Result<CallToolResult, McpError> {
     let args: ScanJunkArgs = parse_args(arguments, TOOL_SCAN_JUNK)?;
 
     let (profile, filter) = parse_scan_profile_and_filter(args.profile.as_deref(), TOOL_SCAN_JUNK)?;
     let (limit, offset) = parse_pagination_args(args.limit, args.offset, TOOL_SCAN_JUNK)?;
 
-    let events = run_command(
+    let events = run_command_with_progress(
         backend,
         CoreCommand::ScanCleaners {
             profile,
@@ -1523,6 +2436,7 @@ async fn handle_scan_junk(
             sweep_days: None,
         },
         cancel,
+        progress,
     )
     .await?;
 
@@ -1542,9 +2456,11 @@ async fn handle_scan_junk(
         duration_ms: summary.duration_ms,
         item_count: items.len(),
         total_count,
+        total: total_count,
         offset,
         limit,
         truncated,
+        has_more: truncated,
         items,
     };
     Ok(CallToolResult::ok_json(&output)?)
@@ -1888,6 +2804,7 @@ async fn handle_find_large_files(
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
     path_jail: &McpPathJailConfig,
+    progress: Option<&McpProgressSink>,
 ) -> Result<CallToolResult, McpError> {
     let args: FindLargeFilesArgs =
         serde_json::from_value(Value::Object(arguments)).map_err(|err| {
@@ -1926,7 +2843,7 @@ async fn handle_find_large_files(
     let top = parse_positive_bounded_usize(args.top, "top", TOOL_FIND_LARGE_FILES, MAX_TOP_FILES)?
         .unwrap_or(DEFAULT_TOP_FILES);
 
-    let events = run_command(
+    let events = run_command_with_progress(
         backend,
         CoreCommand::FindLargeOld {
             root: root.clone(),
@@ -1938,6 +2855,7 @@ async fn handle_find_large_files(
             },
         },
         cancel,
+        progress,
     )
     .await?;
 
@@ -1964,10 +2882,13 @@ async fn handle_scan_optimizations(
     arguments: Map<String, Value>,
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
+    progress: Option<&McpProgressSink>,
 ) -> Result<CallToolResult, McpError> {
     let _: EmptyArgs = parse_args(arguments, TOOL_SCAN_OPTIMIZATIONS)?;
 
-    let events = run_command(backend, CoreCommand::ScanOptimizations, cancel).await?;
+    let events =
+        run_command_with_progress(backend, CoreCommand::ScanOptimizations, cancel, progress)
+            .await?;
     let report: OptimizationReport = events
         .into_iter()
         .find_map(|ev| match ev {
@@ -1983,10 +2904,12 @@ async fn handle_smart_care(
     arguments: Map<String, Value>,
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
+    progress: Option<&McpProgressSink>,
 ) -> Result<CallToolResult, McpError> {
     let _: EmptyArgs = parse_args(arguments, TOOL_SMART_CARE)?;
 
-    let events = run_command(backend, CoreCommand::RunSmartCareScan, cancel).await?;
+    let events =
+        run_command_with_progress(backend, CoreCommand::RunSmartCareScan, cancel, progress).await?;
     let report: SmartCareReport = events
         .into_iter()
         .find_map(|ev| match ev {
@@ -2007,6 +2930,20 @@ struct ScanMediaDuplicatesArgs {
     max_hamming_distance: Option<i64>,
     #[serde(default)]
     include_video: Option<bool>,
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    offset: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct ScanMediaDuplicatesOutput {
+    #[serde(flatten)]
+    report: MediaDuplicateReport,
+    total: usize,
+    has_more: bool,
+    offset: usize,
+    limit: usize,
 }
 
 async fn handle_scan_media_duplicates(
@@ -2014,6 +2951,7 @@ async fn handle_scan_media_duplicates(
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
     path_jail: &McpPathJailConfig,
+    progress: Option<&McpProgressSink>,
 ) -> Result<CallToolResult, McpError> {
     let args: ScanMediaDuplicatesArgs =
         serde_json::from_value(Value::Object(arguments)).map_err(|err| {
@@ -2032,8 +2970,10 @@ async fn handle_scan_media_duplicates(
     )?
     .map_or(DEFAULT_MAX_HAMMING_DISTANCE, |v| v as u32);
     let include_video = args.include_video.unwrap_or(false);
+    let (limit, offset) =
+        parse_pagination_args(args.limit, args.offset, TOOL_SCAN_MEDIA_DUPLICATES)?;
 
-    let events = run_command(
+    let events = run_command_with_progress(
         backend,
         CoreCommand::FindMediaDuplicates {
             root,
@@ -2041,9 +2981,10 @@ async fn handle_scan_media_duplicates(
             include_video,
         },
         cancel,
+        progress,
     )
     .await?;
-    let report: MediaDuplicateReport = events
+    let mut report: MediaDuplicateReport = events
         .into_iter()
         .find_map(|ev| match ev {
             CoreEvent::MediaDuplicatesReady(report) => Some(report),
@@ -2051,7 +2992,17 @@ async fn handle_scan_media_duplicates(
         })
         .ok_or(McpError::MissingEvent("MediaDuplicatesReady"))?;
 
-    Ok(CallToolResult::ok_json(&report)?)
+    let all_groups = std::mem::take(&mut report.groups);
+    let (groups, total, has_more) = paginate_vec(all_groups, offset, limit);
+    report.groups = groups;
+
+    Ok(CallToolResult::ok_json(&ScanMediaDuplicatesOutput {
+        report,
+        total,
+        has_more,
+        offset,
+        limit,
+    })?)
 }
 
 #[derive(Debug, Deserialize)]
@@ -2061,6 +3012,22 @@ struct ScanBrokenFilesArgs {
     path: Option<String>,
     #[serde(default)]
     check_bad_extensions: Option<bool>,
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    offset: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct ScanBrokenFilesOutput {
+    #[serde(flatten)]
+    report: BrokenFilesReport,
+    broken_total: usize,
+    bad_extensions_total: usize,
+    total: usize,
+    has_more: bool,
+    offset: usize,
+    limit: usize,
 }
 
 async fn handle_scan_broken_files(
@@ -2068,6 +3035,7 @@ async fn handle_scan_broken_files(
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
     path_jail: &McpPathJailConfig,
+    progress: Option<&McpProgressSink>,
 ) -> Result<CallToolResult, McpError> {
     let args: ScanBrokenFilesArgs =
         serde_json::from_value(Value::Object(arguments)).map_err(|err| {
@@ -2078,17 +3046,19 @@ async fn handle_scan_broken_files(
 
     let root = resolve_scan_root(args.path, backend, TOOL_SCAN_BROKEN_FILES, path_jail)?;
     let check_bad_extensions = args.check_bad_extensions.unwrap_or(true);
+    let (limit, offset) = parse_pagination_args(args.limit, args.offset, TOOL_SCAN_BROKEN_FILES)?;
 
-    let events = run_command(
+    let events = run_command_with_progress(
         backend,
         CoreCommand::ScanBrokenFiles {
             root,
             check_bad_extensions,
         },
         cancel,
+        progress,
     )
     .await?;
-    let report: BrokenFilesReport = events
+    let mut report: BrokenFilesReport = events
         .into_iter()
         .find_map(|ev| match ev {
             CoreEvent::BrokenFilesReady(report) => Some(report),
@@ -2096,7 +3066,22 @@ async fn handle_scan_broken_files(
         })
         .ok_or(McpError::MissingEvent("BrokenFilesReady"))?;
 
-    Ok(CallToolResult::ok_json(&report)?)
+    let all_broken = std::mem::take(&mut report.broken_files);
+    let all_bad = std::mem::take(&mut report.bad_extensions);
+    let (broken_files, broken_total, broken_more) = paginate_vec(all_broken, offset, limit);
+    let (bad_extensions, bad_extensions_total, bad_more) = paginate_vec(all_bad, offset, limit);
+    report.broken_files = broken_files;
+    report.bad_extensions = bad_extensions;
+
+    Ok(CallToolResult::ok_json(&ScanBrokenFilesOutput {
+        report,
+        broken_total,
+        bad_extensions_total,
+        total: broken_total.saturating_add(bad_extensions_total),
+        has_more: broken_more || bad_more,
+        offset,
+        limit,
+    })?)
 }
 
 #[derive(Debug, Deserialize)]
@@ -2117,9 +3102,11 @@ struct ListTrashOutput {
     sessions: Vec<AuditUndoSession>,
     items: Vec<TrashItem>,
     total_count: usize,
+    total: usize,
     offset: usize,
     limit: usize,
     truncated: bool,
+    has_more: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     permission_notices: Vec<TrashPermissionNotice>,
 }
@@ -2150,9 +3137,11 @@ async fn handle_list_trash(
         sessions,
         items,
         total_count,
+        total: total_count,
         offset,
         limit,
         truncated,
+        has_more: truncated,
         permission_notices,
     })?)
 }
@@ -2461,6 +3450,10 @@ struct ListBrowserExtensionsArgs {
 #[derive(Debug, Serialize)]
 struct BrowserDomainStorageSummary {
     domain_count: usize,
+    total: usize,
+    has_more: bool,
+    offset: usize,
+    limit: usize,
     total_bytes: u64,
     allowlisted_count: usize,
     suggested_login_count: usize,
@@ -2471,9 +3464,11 @@ struct BrowserDomainStorageSummary {
 struct ListBrowserExtensionsOutput {
     extension_count: usize,
     total_count: usize,
+    total: usize,
     offset: usize,
     limit: usize,
     truncated: bool,
+    has_more: bool,
     flagged_extension_count: usize,
     include_domains: bool,
     extensions: Vec<BrowserExtensionInfo>,
@@ -2510,7 +3505,7 @@ async fn handle_list_browser_extensions(
                 cancel.clone(),
             )
             .await?;
-            let domains = events
+            let all_domains = events
                 .into_iter()
                 .find_map(|ev| match ev {
                     CoreEvent::BrowserDomainStorageReady(entries) => Some(entries),
@@ -2518,14 +3513,20 @@ async fn handle_list_browser_extensions(
                 })
                 .ok_or(McpError::MissingEvent("BrowserDomainStorageReady"))?;
 
-            let total_bytes = domains
+            let total_bytes = all_domains
                 .iter()
                 .fold(0_u64, |acc, d| acc.saturating_add(d.total_bytes));
-            let allowlisted_count = domains.iter().filter(|d| d.is_allowlisted).count();
-            let suggested_login_count = domains.iter().filter(|d| d.is_suggested_login).count();
+            let allowlisted_count = all_domains.iter().filter(|d| d.is_allowlisted).count();
+            let suggested_login_count = all_domains.iter().filter(|d| d.is_suggested_login).count();
+            let (domains, total_domains, domains_has_more) =
+                paginate_vec(all_domains, offset, limit);
 
             Ok::<Option<BrowserDomainStorageSummary>, McpError>(Some(BrowserDomainStorageSummary {
                 domain_count: domains.len(),
+                total: total_domains,
+                has_more: domains_has_more,
+                offset,
+                limit,
                 total_bytes,
                 allowlisted_count,
                 suggested_login_count,
@@ -2546,9 +3547,11 @@ async fn handle_list_browser_extensions(
     let output = ListBrowserExtensionsOutput {
         extension_count: extensions.len(),
         total_count,
+        total: total_count,
         offset,
         limit,
         truncated,
+        has_more: truncated,
         flagged_extension_count,
         include_domains,
         extensions,
@@ -2592,9 +3595,11 @@ struct ListAiModelsOutput {
     #[serde(flatten)]
     inventory: broomie_core::cleaners::AiModelInventory,
     total_count: usize,
+    total: usize,
     offset: usize,
     limit: usize,
     truncated: bool,
+    has_more: bool,
 }
 
 async fn handle_list_ai_models(
@@ -2621,9 +3626,11 @@ async fn handle_list_ai_models(
     let output = ListAiModelsOutput {
         inventory,
         total_count,
+        total: total_count,
         offset,
         limit,
         truncated,
+        has_more: truncated,
     };
     Ok(CallToolResult::ok_json(&output)?)
 }
@@ -2653,6 +3660,22 @@ async fn handle_scan_agent_storage(
 struct ListGitWorktreesArgs {
     #[serde(default)]
     roots: Option<Vec<String>>,
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    offset: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct ListGitWorktreesOutput {
+    #[serde(flatten)]
+    report: GitHygieneReport,
+    repos_total: usize,
+    worktrees_total: usize,
+    total: usize,
+    has_more: bool,
+    offset: usize,
+    limit: usize,
 }
 
 async fn handle_list_git_worktrees(
@@ -2660,8 +3683,10 @@ async fn handle_list_git_worktrees(
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
     path_jail: &McpPathJailConfig,
+    progress: Option<&McpProgressSink>,
 ) -> Result<CallToolResult, McpError> {
     let args: ListGitWorktreesArgs = parse_args(arguments, TOOL_LIST_GIT_WORKTREES)?;
+    let (limit, offset) = parse_pagination_args(args.limit, args.offset, TOOL_LIST_GIT_WORKTREES)?;
     let home = backend.paths().home;
     let raw_roots = validate_non_empty_string_list(
         args.roots,
@@ -2681,8 +3706,14 @@ async fn handle_list_git_worktrees(
         )?);
     }
 
-    let events = run_command(backend, CoreCommand::ScanGitHygiene { roots }, cancel).await?;
-    let report: GitHygieneReport = events
+    let events = run_command_with_progress(
+        backend,
+        CoreCommand::ScanGitHygiene { roots },
+        cancel,
+        progress,
+    )
+    .await?;
+    let mut report: GitHygieneReport = events
         .into_iter()
         .find_map(|ev| match ev {
             CoreEvent::GitHygieneReady(report) => Some(*report),
@@ -2690,7 +3721,22 @@ async fn handle_list_git_worktrees(
         })
         .ok_or(McpError::MissingEvent("GitHygieneReady"))?;
 
-    Ok(CallToolResult::ok_json(&report)?)
+    let all_repos = std::mem::take(&mut report.repos);
+    let all_worktrees = std::mem::take(&mut report.worktrees);
+    let (repos, repos_total, repos_more) = paginate_vec(all_repos, offset, limit);
+    let (worktrees, worktrees_total, worktrees_more) = paginate_vec(all_worktrees, offset, limit);
+    report.repos = repos;
+    report.worktrees = worktrees;
+
+    Ok(CallToolResult::ok_json(&ListGitWorktreesOutput {
+        report,
+        repos_total,
+        worktrees_total,
+        total: repos_total.saturating_add(worktrees_total),
+        has_more: repos_more || worktrees_more,
+        offset,
+        limit,
+    })?)
 }
 
 async fn handle_dev_infra_summary(
@@ -2718,6 +3764,20 @@ async fn handle_dev_infra_summary(
 struct AuditPersistenceArgs {
     #[serde(default)]
     hide_verified_os: Option<bool>,
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    offset: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct AuditPersistenceOutput {
+    #[serde(flatten)]
+    report: PersistenceAuditReport,
+    total: usize,
+    has_more: bool,
+    offset: usize,
+    limit: usize,
 }
 
 async fn handle_audit_persistence(
@@ -2727,6 +3787,7 @@ async fn handle_audit_persistence(
 ) -> Result<CallToolResult, McpError> {
     let args: AuditPersistenceArgs = parse_args(arguments, TOOL_AUDIT_PERSISTENCE)?;
     let hide_verified_os = args.hide_verified_os.unwrap_or(true);
+    let (limit, offset) = parse_pagination_args(args.limit, args.offset, TOOL_AUDIT_PERSISTENCE)?;
 
     // Strictly local audit only: NEVER dispatches LookupVirusTotalHash.
     let events = run_command(
@@ -2735,7 +3796,7 @@ async fn handle_audit_persistence(
         cancel,
     )
     .await?;
-    let report: PersistenceAuditReport = events
+    let mut report: PersistenceAuditReport = events
         .into_iter()
         .find_map(|ev| match ev {
             CoreEvent::PersistenceAuditReady(report) => Some(*report),
@@ -2743,7 +3804,17 @@ async fn handle_audit_persistence(
         })
         .ok_or(McpError::MissingEvent("PersistenceAuditReady"))?;
 
-    Ok(CallToolResult::ok_json(&report)?)
+    let all_entries = std::mem::take(&mut report.entries);
+    let (entries, total, has_more) = paginate_vec(all_entries, offset, limit);
+    report.entries = entries;
+
+    Ok(CallToolResult::ok_json(&AuditPersistenceOutput {
+        report,
+        total,
+        has_more,
+        offset,
+        limit,
+    })?)
 }
 
 #[derive(Debug, Deserialize)]
@@ -2751,6 +3822,20 @@ async fn handle_audit_persistence(
 struct AuditSecretHygieneArgs {
     #[serde(default)]
     max_files: Option<i64>,
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    offset: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct AuditSecretHygieneOutput {
+    #[serde(flatten)]
+    report: SecretHygieneReport,
+    total: usize,
+    has_more: bool,
+    offset: usize,
+    limit: usize,
 }
 
 async fn handle_audit_secret_hygiene(
@@ -2766,6 +3851,8 @@ async fn handle_audit_secret_hygiene(
         MAX_SECRET_AUDIT_MAX_FILES,
     )?
     .unwrap_or(DEFAULT_SECRET_AUDIT_MAX_FILES);
+    let (limit, offset) =
+        parse_pagination_args(args.limit, args.offset, TOOL_AUDIT_SECRET_HYGIENE)?;
 
     let events = run_command(
         backend,
@@ -2773,7 +3860,7 @@ async fn handle_audit_secret_hygiene(
         cancel,
     )
     .await?;
-    let report: SecretHygieneReport = events
+    let mut report: SecretHygieneReport = events
         .into_iter()
         .find_map(|ev| match ev {
             CoreEvent::SecretHygieneReady(report) => Some(*report),
@@ -2781,7 +3868,27 @@ async fn handle_audit_secret_hygiene(
         })
         .ok_or(McpError::MissingEvent("SecretHygieneReady"))?;
 
-    Ok(CallToolResult::ok_json(&report)?)
+    let all_findings = std::mem::take(&mut report.findings);
+    let (findings, total, has_more) = paginate_vec(all_findings, offset, limit);
+    report.findings = findings;
+
+    Ok(CallToolResult::ok_json(&AuditSecretHygieneOutput {
+        report,
+        total,
+        has_more,
+        offset,
+        limit,
+    })?)
+}
+
+#[derive(Debug, Serialize)]
+struct AuditPermissionsOutput {
+    #[serde(flatten)]
+    report: broomie_core::analyzer::PrivacyPermissionsReport,
+    total: usize,
+    has_more: bool,
+    offset: usize,
+    limit: usize,
 }
 
 async fn handle_audit_permissions(
@@ -2789,19 +3896,29 @@ async fn handle_audit_permissions(
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
 ) -> Result<CallToolResult, McpError> {
-    run_empty_command_json(
-        arguments,
-        backend,
-        cancel,
-        TOOL_AUDIT_PERMISSIONS,
-        CoreCommand::AuditPrivacyPermissions,
-        "PrivacyPermissionsReady",
-        |ev| match ev {
+    let args: PaginationArgs = parse_args(arguments, TOOL_AUDIT_PERMISSIONS)?;
+    let (limit, offset) = parse_pagination_args(args.limit, args.offset, TOOL_AUDIT_PERMISSIONS)?;
+
+    let events = run_command(backend, CoreCommand::AuditPrivacyPermissions, cancel).await?;
+    let mut report = events
+        .into_iter()
+        .find_map(|ev| match ev {
             CoreEvent::PrivacyPermissionsReady(report) => Some(*report),
             _ => None,
-        },
-    )
-    .await
+        })
+        .ok_or(McpError::MissingEvent("PrivacyPermissionsReady"))?;
+
+    let all_entries = std::mem::take(&mut report.entries);
+    let (entries, total, has_more) = paginate_vec(all_entries, offset, limit);
+    report.entries = entries;
+
+    Ok(CallToolResult::ok_json(&AuditPermissionsOutput {
+        report,
+        total,
+        has_more,
+        offset,
+        limit,
+    })?)
 }
 
 #[derive(Debug, Deserialize)]
@@ -2824,6 +3941,7 @@ async fn handle_plan_cleanup(
     arguments: Map<String, Value>,
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
+    progress: Option<&McpProgressSink>,
 ) -> Result<CallToolResult, McpError> {
     let args: PlanCleanupArgs = parse_args(arguments, TOOL_PLAN_CLEANUP)?;
 
@@ -2840,7 +3958,7 @@ async fn handle_plan_cleanup(
         }
     };
 
-    let events = run_command(
+    let events = run_command_with_progress(
         backend,
         CoreCommand::GenerateCleanupPlan {
             profile,
@@ -2848,6 +3966,7 @@ async fn handle_plan_cleanup(
             filter,
         },
         cancel,
+        progress,
     )
     .await?;
     let plan: CleanupPlan = events
@@ -2888,11 +4007,12 @@ async fn handle_volume_space_breakdown(
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
     path_jail: &McpPathJailConfig,
+    progress: Option<&McpProgressSink>,
 ) -> Result<CallToolResult, McpError> {
     let args: VolumeSpaceBreakdownArgs = parse_args(arguments, TOOL_VOLUME_SPACE_BREAKDOWN)?;
     let root = resolve_scan_root(args.path, backend, TOOL_VOLUME_SPACE_BREAKDOWN, path_jail)?;
 
-    let events = run_command(
+    let events = run_command_with_progress(
         backend,
         CoreCommand::InspectVolumeSpaceBreakdown {
             root,
@@ -2900,6 +4020,7 @@ async fn handle_volume_space_breakdown(
             cloud_apparent_bytes: 0,
         },
         cancel,
+        progress,
     )
     .await?;
     let mut breakdown: VolumeSpaceBreakdown = events
@@ -3068,6 +4189,7 @@ async fn handle_search_lost_partitions(
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
     path_jail: &McpPathJailConfig,
+    progress: Option<&McpProgressSink>,
 ) -> Result<CallToolResult, McpError> {
     let args: SearchLostPartitionsArgs = parse_args(arguments, TOOL_SEARCH_LOST_PARTITIONS)?;
     if args.source_path.trim().is_empty() {
@@ -3091,10 +4213,11 @@ async fn handle_search_lost_partitions(
         )));
     }
 
-    let events = run_command(
+    let events = run_command_with_progress(
         backend,
         CoreCommand::SearchLostPartitions { source_path },
         cancel,
+        progress,
     )
     .await?;
     let report: LostPartitionReport = events
@@ -3468,6 +4591,7 @@ async fn handle_package_disk_ownership(
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
     path_jail: &McpPathJailConfig,
+    progress: Option<&McpProgressSink>,
 ) -> Result<CallToolResult, McpError> {
     let args: PackageDiskOwnershipArgs = parse_args(arguments, TOOL_PACKAGE_DISK_OWNERSHIP)?;
     let home = backend.paths().home;
@@ -3497,10 +4621,11 @@ async fn handle_package_disk_ownership(
     )?
     .unwrap_or(DEFAULT_PACKAGE_OWNERSHIP_MAX_FILES);
 
-    let events = run_command(
+    let events = run_command_with_progress(
         backend,
         CoreCommand::InspectPackageDiskOwnership { root, max_files },
         cancel,
+        progress,
     )
     .await?;
     let report: PackageOwnershipReport = events
@@ -3741,6 +4866,7 @@ async fn handle_propose_cleanup_plan(
     arguments: Map<String, Value>,
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
+    progress: Option<&McpProgressSink>,
 ) -> Result<CallToolResult, McpError> {
     let args: ProposeCleanupPlanArgs = parse_args(arguments, TOOL_PROPOSE_CLEANUP_PLAN)?;
 
@@ -3764,7 +4890,7 @@ async fn handle_propose_cleanup_plan(
     // Standard profiles invoke ProposeSignedCleanupPlan(persist: false); filtered profiles (e.g. "privacy")
     // compose GenerateCleanupPlan(filter) + build_signed_cleanup_proposal in memory without disk mutation.
     let proposal: SignedCleanupProposal = if filter.is_some() {
-        let events = run_command(
+        let events = run_command_with_progress(
             backend,
             CoreCommand::GenerateCleanupPlan {
                 profile,
@@ -3772,6 +4898,7 @@ async fn handle_propose_cleanup_plan(
                 filter,
             },
             cancel,
+            progress,
         )
         .await?;
         let plan: CleanupPlan = events
@@ -3800,7 +4927,7 @@ async fn handle_propose_cleanup_plan(
             PROPOSAL_DEFAULT_TTL_SECS,
         )?
     } else {
-        let events = run_command(
+        let events = run_command_with_progress(
             backend,
             CoreCommand::ProposeSignedCleanupPlan {
                 profile,
@@ -3809,6 +4936,7 @@ async fn handle_propose_cleanup_plan(
                 persist: false,
             },
             cancel,
+            progress,
         )
         .await?;
         events
@@ -4069,6 +5197,544 @@ async fn handle_quarantine_list(
         entries,
     };
     Ok(CallToolResult::ok_json(&output)?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScanDiskTreeArgs {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    max_depth: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct ScanDiskTreeOutput {
+    root: PathBuf,
+    max_depth: usize,
+    tree: DiskTreeNode,
+    extras: Option<DiskTreeScanExtras>,
+}
+
+async fn handle_scan_disk_tree(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+    path_jail: &McpPathJailConfig,
+    progress: Option<&McpProgressSink>,
+) -> Result<CallToolResult, McpError> {
+    let args: ScanDiskTreeArgs = parse_args(arguments, TOOL_SCAN_DISK_TREE)?;
+    let root = resolve_scan_root(args.path, backend, TOOL_SCAN_DISK_TREE, path_jail)?;
+    let max_depth = parse_positive_bounded_usize(
+        args.max_depth,
+        "max_depth",
+        TOOL_SCAN_DISK_TREE,
+        MAX_DISK_TREE_DEPTH as u64,
+    )?
+    .unwrap_or(DEFAULT_DISK_TREE_MAX_DEPTH);
+
+    let events = run_command_with_progress(
+        backend,
+        CoreCommand::ScanDisk {
+            root: root.clone(),
+            max_depth: Some(max_depth),
+        },
+        cancel,
+        progress,
+    )
+    .await?;
+
+    let mut tree: Option<DiskTreeNode> = None;
+    let mut extras: Option<DiskTreeScanExtras> = None;
+    for ev in events {
+        match ev {
+            CoreEvent::DiskTreeReady(t) => tree = Some(t),
+            CoreEvent::DiskTreeExtrasReady(ex) => extras = Some(ex),
+            _ => {}
+        }
+    }
+    let tree = tree.ok_or(McpError::MissingEvent("DiskTreeReady"))?;
+
+    Ok(CallToolResult::ok_json(&ScanDiskTreeOutput {
+        root,
+        max_depth,
+        tree,
+        extras,
+    })?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FindExactDuplicatesArgs {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    min_size_bytes: Option<i64>,
+    #[serde(default)]
+    include_empty_broken: Option<bool>,
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    offset: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct FindExactDuplicatesOutput {
+    #[serde(flatten)]
+    duplicates: DuplicateReport,
+    hygiene: HygieneScanReport,
+    total: usize,
+    has_more: bool,
+    offset: usize,
+    limit: usize,
+}
+
+async fn handle_find_exact_duplicates(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+    path_jail: &McpPathJailConfig,
+    progress: Option<&McpProgressSink>,
+) -> Result<CallToolResult, McpError> {
+    let args: FindExactDuplicatesArgs = parse_args(arguments, TOOL_FIND_EXACT_DUPLICATES)?;
+    let root = resolve_scan_root(args.path, backend, TOOL_FIND_EXACT_DUPLICATES, path_jail)?;
+    let min_size_bytes = parse_bounded_i64(
+        args.min_size_bytes,
+        "min_size_bytes",
+        TOOL_FIND_EXACT_DUPLICATES,
+        1,
+        MAX_EXACT_DUP_MIN_BYTES,
+    )?
+    .map_or(DEFAULT_EXACT_DUP_MIN_BYTES, |v| v as u64);
+    let include_empty_broken = args.include_empty_broken.unwrap_or(false);
+    let (limit, offset) =
+        parse_pagination_args(args.limit, args.offset, TOOL_FIND_EXACT_DUPLICATES)?;
+
+    let events = run_command_with_progress(
+        backend,
+        CoreCommand::FindDuplicates {
+            root,
+            min_size_bytes,
+            include_empty_broken,
+        },
+        cancel,
+        progress,
+    )
+    .await?;
+
+    let (mut duplicates, hygiene) = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::DuplicatesReady {
+                duplicates,
+                hygiene,
+            } => Some((duplicates, hygiene)),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("DuplicatesReady"))?;
+
+    let all_groups = std::mem::take(&mut duplicates.groups);
+    let (groups, total, has_more) = paginate_vec(all_groups, offset, limit);
+    duplicates.groups = groups;
+
+    Ok(CallToolResult::ok_json(&FindExactDuplicatesOutput {
+        duplicates,
+        hygiene,
+        total,
+        has_more,
+        offset,
+        limit,
+    })?)
+}
+
+#[derive(Debug, Serialize)]
+struct ListAppsOutput {
+    app_count: usize,
+    total: usize,
+    has_more: bool,
+    offset: usize,
+    limit: usize,
+    apps: Vec<InstalledApp>,
+}
+
+async fn handle_list_apps(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: PaginationArgs = parse_args(arguments, TOOL_LIST_APPS)?;
+    let (limit, offset) = parse_pagination_args(args.limit, args.offset, TOOL_LIST_APPS)?;
+
+    let events = run_command(backend, CoreCommand::ListInstalledApps, cancel).await?;
+    let all_apps = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::UninstallerReady { apps, .. } => Some(apps),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("UninstallerReady"))?;
+
+    let (apps, total, has_more) = paginate_vec(all_apps, offset, limit);
+    Ok(CallToolResult::ok_json(&ListAppsOutput {
+        app_count: apps.len(),
+        total,
+        has_more,
+        offset,
+        limit,
+        apps,
+    })?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CausalForensicsArgs {
+    #[serde(default)]
+    since_hours: Option<i64>,
+}
+
+async fn handle_causal_forensics(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: CausalForensicsArgs = parse_args(arguments, TOOL_CAUSAL_FORENSICS)?;
+    let since_hours = parse_bounded_i64(
+        args.since_hours,
+        "since_hours",
+        TOOL_CAUSAL_FORENSICS,
+        1,
+        MAX_CAUSAL_FORENSICS_HOURS,
+    )?
+    .unwrap_or(DEFAULT_CAUSAL_FORENSICS_HOURS);
+
+    let events = run_command(
+        backend,
+        CoreCommand::BuildCausalForensicsGraph { since_hours },
+        cancel,
+    )
+    .await?;
+    let graph: CausalForensicsGraph = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::CausalForensicsReady(graph) => Some(*graph),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("CausalForensicsReady"))?;
+
+    Ok(CallToolResult::ok_json(&graph)?)
+}
+
+#[derive(Debug, Serialize)]
+struct AgentFlightSessionsOutput {
+    count: usize,
+    total: usize,
+    has_more: bool,
+    offset: usize,
+    limit: usize,
+    sessions: Vec<AgentFlightSessionSummary>,
+}
+
+async fn handle_agent_flight_sessions(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: PaginationArgs = parse_args(arguments, TOOL_AGENT_FLIGHT_SESSIONS)?;
+    let limit = parse_positive_bounded_usize(
+        args.limit,
+        "limit",
+        TOOL_AGENT_FLIGHT_SESSIONS,
+        MAX_FLIGHT_SESSIONS_LIMIT,
+    )?
+    .unwrap_or(DEFAULT_FLIGHT_SESSIONS_LIMIT);
+    let offset = parse_non_negative_usize(args.offset, "offset", TOOL_AGENT_FLIGHT_SESSIONS)?;
+    let fetch_limit = (MAX_FLIGHT_SESSIONS_LIMIT as usize).min(offset.saturating_add(limit));
+
+    let events = run_command(
+        backend,
+        CoreCommand::ListAgentFlightSessions { limit: fetch_limit },
+        cancel,
+    )
+    .await?;
+    let all_sessions = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::AgentFlightSessionsReady(sessions) => Some(sessions),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("AgentFlightSessionsReady"))?;
+
+    let (sessions, total, has_more) = paginate_vec(all_sessions, offset, limit);
+    Ok(CallToolResult::ok_json(&AgentFlightSessionsOutput {
+        count: sessions.len(),
+        total,
+        has_more,
+        offset,
+        limit,
+        sessions,
+    })?)
+}
+
+async fn handle_mcp_firewall(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    run_empty_command_json::<McpFirewallReport, _>(
+        arguments,
+        backend,
+        cancel,
+        TOOL_MCP_FIREWALL,
+        CoreCommand::SampleMcpFirewall,
+        "McpFirewallReady",
+        |ev| match ev {
+            CoreEvent::McpFirewallReady(report) => Some(*report),
+            _ => None,
+        },
+    )
+    .await
+}
+
+#[derive(Debug, Serialize)]
+struct HelperStatusOutput {
+    opt_in_enabled: bool,
+    mcp_isolated: bool,
+    connected: bool,
+    service_name: &'static str,
+    read_only_backend: bool,
+    note: &'static str,
+}
+
+async fn handle_helper_status(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+) -> Result<CallToolResult, McpError> {
+    let _: EmptyArgs = parse_args(arguments, TOOL_HELPER_STATUS)?;
+    let cfg = backend.config();
+    let profile = backend.profile();
+    let service_name = match profile.os {
+        broomie_core::platform::OsKind::Linux(_) => "broomie-helper.service",
+        broomie_core::platform::OsKind::MacOs { .. } => "dev.broomie.helper",
+        broomie_core::platform::OsKind::Windows { .. } => "BroomieHelper",
+    };
+    let note = if cfg.helper_opt_in_enabled {
+        "Helper opt-in is enabled in config, but broomie-mcp never connects to broomie-helper sockets in read-only mode."
+    } else {
+        "Helper opt-in is disabled in config and broomie-mcp never connects to broomie-helper sockets."
+    };
+
+    Ok(CallToolResult::ok_json(&HelperStatusOutput {
+        opt_in_enabled: cfg.helper_opt_in_enabled,
+        mcp_isolated: true,
+        connected: false,
+        service_name,
+        read_only_backend: backend.is_read_only(),
+        note,
+    })?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SmartStoryArgs {
+    #[serde(default)]
+    device_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct SmartStoryOutput {
+    story_count: usize,
+    stories: Vec<SmartStoryReport>,
+}
+
+async fn handle_smart_story(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: SmartStoryArgs = parse_args(arguments, TOOL_SMART_STORY)?;
+    let device_id = parse_optional_non_empty(args.device_id, "device_id", TOOL_SMART_STORY)?;
+
+    // Strictly read-only: NEVER permits run_benchmark: true or benchmark_dir writes.
+    let events = run_command(
+        backend,
+        CoreCommand::ProbeSmartStoryAndBenchmark {
+            device_id,
+            run_benchmark: false,
+            benchmark_dir: None,
+        },
+        cancel,
+    )
+    .await?;
+
+    let stories = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::SmartStoryAndBenchmarkReady { stories, .. } => Some(stories),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("SmartStoryAndBenchmarkReady"))?;
+
+    Ok(CallToolResult::ok_json(&SmartStoryOutput {
+        story_count: stories.len(),
+        stories,
+    })?)
+}
+
+#[derive(Debug, Serialize)]
+struct ListAuditLogsOutput {
+    count: usize,
+    total: usize,
+    has_more: bool,
+    offset: usize,
+    limit: usize,
+    entries: Vec<AuditRecord>,
+}
+
+async fn handle_list_audit_logs(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: PaginationArgs = parse_args(arguments, TOOL_LIST_AUDIT_LOGS)?;
+    let limit = parse_positive_bounded_usize(
+        args.limit,
+        "limit",
+        TOOL_LIST_AUDIT_LOGS,
+        MAX_PAGINATION_LIMIT,
+    )?
+    .unwrap_or(DEFAULT_AUDIT_LOGS_LIMIT);
+    let offset = parse_non_negative_usize(args.offset, "offset", TOOL_LIST_AUDIT_LOGS)?;
+    let fetch_limit = (MAX_PAGINATION_LIMIT as usize).min(offset.saturating_add(limit));
+
+    let events = run_command(
+        backend,
+        CoreCommand::ListAuditLogs { limit: fetch_limit },
+        cancel,
+    )
+    .await?;
+    let mut all_entries = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::AuditLogsReady(entries) => Some(entries),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("AuditLogsReady"))?;
+
+    for entry in &mut all_entries {
+        if let Some(ref mut err_msg) = entry.error_msg {
+            *err_msg = broomie_core::redact_diagnostic_text(err_msg, true);
+        }
+    }
+
+    let (entries, total, has_more) = paginate_vec(all_entries, offset, limit);
+    Ok(CallToolResult::ok_json(&ListAuditLogsOutput {
+        count: entries.len(),
+        total,
+        has_more,
+        offset,
+        limit,
+        entries,
+    })?)
+}
+
+async fn handle_verify_audit_chain(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    run_empty_command_json::<AuditChainVerificationReport, _>(
+        arguments,
+        backend,
+        cancel,
+        TOOL_VERIFY_AUDIT_CHAIN,
+        CoreCommand::VerifyAuditChain,
+        "AuditChainVerified",
+        |ev| match ev {
+            CoreEvent::AuditChainVerified(report) => Some(report),
+            _ => None,
+        },
+    )
+    .await
+}
+
+async fn handle_backup_health(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    run_empty_command_json::<BackupHealthReport, _>(
+        arguments,
+        backend,
+        cancel,
+        TOOL_BACKUP_HEALTH,
+        CoreCommand::AuditBackups,
+        "BackupsAudited",
+        |ev| match ev {
+            CoreEvent::BackupsAudited(report) => Some(*report),
+            _ => None,
+        },
+    )
+    .await
+}
+
+#[derive(Debug, Serialize)]
+struct GgufVramAdvisorOutput {
+    #[serde(flatten)]
+    report: AiModelsVramReport,
+    total: usize,
+    has_more: bool,
+    offset: usize,
+    limit: usize,
+}
+
+async fn handle_gguf_vram_advisor(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: PaginationArgs = parse_args(arguments, TOOL_GGUF_VRAM_ADVISOR)?;
+    let (limit, offset) = parse_pagination_args(args.limit, args.offset, TOOL_GGUF_VRAM_ADVISOR)?;
+
+    let events = run_command(backend, CoreCommand::AssessAiModelsVramFit, cancel).await?;
+    let mut report: AiModelsVramReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::AiModelsVramAssessed(report) => Some(*report),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("AiModelsVramAssessed"))?;
+
+    let all_assessments = std::mem::take(&mut report.assessments);
+    let (assessments, total, has_more) = paginate_vec(all_assessments, offset, limit);
+    report.assessments = assessments;
+
+    Ok(CallToolResult::ok_json(&GgufVramAdvisorOutput {
+        report,
+        total,
+        has_more,
+        offset,
+        limit,
+    })?)
+}
+
+async fn handle_agent_quotas(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    run_empty_command_json::<AgentQuotaReport, _>(
+        arguments,
+        backend,
+        cancel,
+        TOOL_AGENT_QUOTAS,
+        CoreCommand::EvaluateAgentQuotas,
+        "AgentQuotasEvaluated",
+        |ev| match ev {
+            CoreEvent::AgentQuotasEvaluated(report) => Some(*report),
+            _ => None,
+        },
+    )
+    .await
 }
 
 #[cfg(test)]

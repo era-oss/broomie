@@ -73,7 +73,7 @@ fn snapshot_tree_no_shm(root: &Path) -> Vec<(PathBuf, bool, Vec<u8>)> {
 #[tokio::test]
 async fn all_41_mcp_tools_are_strictly_read_only_and_non_destructive() {
     let tools = list_tools();
-    assert_eq!(tools.len(), 41, "expected exactly 41 MCP tools");
+    assert_eq!(tools.len(), 54, "expected exactly 54 canonical MCP tools");
 
     for tool in &tools {
         assert!(
@@ -102,7 +102,7 @@ async fn all_41_mcp_tools_are_strictly_read_only_and_non_destructive() {
     let rpc_tools = resp["result"]["tools"]
         .as_array()
         .expect("tools array in tools/list");
-    assert_eq!(rpc_tools.len(), 41);
+    assert_eq!(rpc_tools.len(), 54);
 
     for tool in rpc_tools {
         let name = tool["name"].as_str().expect("tool name");
@@ -322,11 +322,15 @@ fn broomie_mcp_cargo_toml_and_sources_have_zero_broomie_helper_dependency() {
         "src/server.rs",
         "src/protocol.rs",
         "src/error.rs",
+        "src/resources.rs",
+        "src/prompts.rs",
     ] {
         let content =
             std::fs::read_to_string(manifest_dir.join(rel)).expect("read broomie-mcp source");
+        let scrubbed = content.replace("broomie_helper_status", "");
         assert!(
-            !content.contains("broomie_helper")
+            !scrubbed.contains("broomie_helper")
+                && !content.contains("broomie_helper::")
                 && !content.contains("HelperClient")
                 && !content.contains("HelperRequest"),
             "{rel} must never import or invoke broomie-helper"

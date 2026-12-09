@@ -124,7 +124,7 @@ impl CoreBackend for RecordingReadOnlyBackend {
 #[tokio::test]
 async fn v100_mcp_all_41_tools_have_strict_read_only_annotations_and_schemas() {
     let tools = list_tools();
-    assert_eq!(tools.len(), 41, "expected strictly 41 MCP tools");
+    assert_eq!(tools.len(), 54, "expected strictly 54 canonical MCP tools");
 
     let mut unique_names = BTreeSet::new();
     for tool in &tools {
@@ -175,7 +175,7 @@ async fn v100_mcp_all_41_tools_have_strict_read_only_annotations_and_schemas() {
     let rpc_tools = resp["result"]["tools"]
         .as_array()
         .expect("tools array in tools/list response");
-    assert_eq!(rpc_tools.len(), 41);
+    assert_eq!(rpc_tools.len(), 54);
 
     for tool in rpc_tools {
         let name = tool["name"].as_str().expect("tool name");
@@ -270,6 +270,12 @@ async fn v100_mcp_static_isolation_zero_helper_and_zero_live_probing_refs() {
 
     for path in src_files {
         let src = std::fs::read_to_string(&path).expect("read src file");
+        let scrubbed = src.replace("broomie_helper_status", "");
+        assert!(
+            !src.contains("broomie_helper::") && !src.contains("use broomie_helper"),
+            "{} must contain 0 imports/usages of `broomie_helper`",
+            path.display()
+        );
         for token in [
             "broomie_helper",
             "HelperClient",
@@ -277,7 +283,7 @@ async fn v100_mcp_static_isolation_zero_helper_and_zero_live_probing_refs() {
             "BROOMIE_HELPER_SOCKET",
         ] {
             assert!(
-                !src.contains(token),
+                !scrubbed.contains(token),
                 "{} must contain 0 references to `{token}`",
                 path.display()
             );
@@ -289,7 +295,9 @@ async fn v100_mcp_static_isolation_zero_helper_and_zero_live_probing_refs() {
             if !is_comment {
                 if line.contains("broomie-helper") {
                     assert!(
-                        line.contains("never connects to broomie-helper"),
+                        line.contains("never connects to broomie-helper")
+                            || trimmed
+                                == "broomie_core::platform::OsKind::Linux(_) => \"broomie-helper.service\",",
                         "{}:{}: unexpected reference to `broomie-helper`: {line}",
                         path.display(),
                         line_no + 1

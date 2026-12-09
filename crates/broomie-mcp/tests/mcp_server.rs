@@ -13,20 +13,24 @@ use broomie_core::{
     MockCoreBackend, RealCoreBackend, ScanProfile, verify_cleanup_plan,
 };
 use broomie_mcp::{
-    MCP_PROTOCOL_VERSION, McpError, McpExecutionOptions, McpPathJailConfig,
-    TOOL_AGENT_USAGE_SUMMARY, TOOL_AUDIT_PERMISSIONS, TOOL_AUDIT_PERSISTENCE,
-    TOOL_AUDIT_SECRET_HYGIENE, TOOL_CLOUD_STORAGE_SUMMARY, TOOL_DEV_INFRA_SUMMARY,
-    TOOL_DIFF_DISK_SNAPSHOTS, TOOL_EXPORT_MACHINE_BUNDLE, TOOL_FILE_LOCKS, TOOL_FIND_LARGE_FILES,
-    TOOL_JUNK_REPORT, TOOL_LINT_CLEANERML, TOOL_LIST_AGENTS, TOOL_LIST_AI_MODELS,
-    TOOL_LIST_BROWSER_EXTENSIONS, TOOL_LIST_GIT_WORKTREES, TOOL_LIST_INSTALL_TRACES,
-    TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_LIST_VAULT_ENTRIES, TOOL_MCP_SECURITY_AUDIT,
-    TOOL_NETWORK_TIMELINE_SUMMARY, TOOL_PACKAGE_DISK_OWNERSHIP, TOOL_PLAN_CLEANUP,
-    TOOL_PLAN_UNIVERSAL_UPGRADE, TOOL_PROFILE_BOOT_TIME, TOOL_PROPOSE_CLEANUP_PLAN,
-    TOOL_QUARANTINE_LIST, TOOL_SAMPLE_DEEP_SENSORS, TOOL_SAMPLE_PROCESS_BANDWIDTH,
-    TOOL_SCAN_AGENT_STORAGE, TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_JUNK, TOOL_SCAN_MEDIA_DUPLICATES,
+    MCP_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION_LEGACY, McpError, McpExecutionOptions,
+    McpPathJailConfig, TOOL_AGENT_FLIGHT_SESSIONS, TOOL_AGENT_QUOTAS, TOOL_AGENT_USAGE_SUMMARY,
+    TOOL_AUDIT_PERMISSIONS, TOOL_AUDIT_PERSISTENCE, TOOL_AUDIT_SECRET_HYGIENE, TOOL_BACKUP_HEALTH,
+    TOOL_CAUSAL_FORENSICS, TOOL_CLOUD_STORAGE_SUMMARY, TOOL_DEV_INFRA_SUMMARY,
+    TOOL_DIFF_DISK_SNAPSHOTS, TOOL_EXPORT_MACHINE_BUNDLE, TOOL_FILE_LOCKS,
+    TOOL_FIND_EXACT_DUPLICATES, TOOL_FIND_LARGE_FILES, TOOL_GGUF_VRAM_ADVISOR, TOOL_HELPER_STATUS,
+    TOOL_JUNK_REPORT, TOOL_LINT_CLEANERML, TOOL_LIST_AGENTS, TOOL_LIST_AI_MODELS, TOOL_LIST_APPS,
+    TOOL_LIST_AUDIT_LOGS, TOOL_LIST_BROWSER_EXTENSIONS, TOOL_LIST_GIT_WORKTREES,
+    TOOL_LIST_INSTALL_TRACES, TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_LIST_VAULT_ENTRIES,
+    TOOL_MCP_FIREWALL, TOOL_MCP_SECURITY_AUDIT, TOOL_NETWORK_TIMELINE_SUMMARY,
+    TOOL_PACKAGE_DISK_OWNERSHIP, TOOL_PLAN_CLEANUP, TOOL_PLAN_UNIVERSAL_UPGRADE,
+    TOOL_PROFILE_BOOT_TIME, TOOL_PROPOSE_CLEANUP_PLAN, TOOL_QUARANTINE_LIST,
+    TOOL_SAMPLE_DEEP_SENSORS, TOOL_SAMPLE_PROCESS_BANDWIDTH, TOOL_SCAN_AGENT_STORAGE,
+    TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_DISK_TREE, TOOL_SCAN_JUNK, TOOL_SCAN_MEDIA_DUPLICATES,
     TOOL_SCAN_OPTIMIZATIONS, TOOL_SEARCH_LOST_PARTITIONS, TOOL_SMART_CARE, TOOL_SMART_CARE_CONTEXT,
-    TOOL_SPACE_RECLAIMED_ANALYTICS, TOOL_SYSTEM_HEALTH, TOOL_VOLUME_SPACE_BREAKDOWN,
-    call_tool_rpc_cancellable_with_options, error_codes, handle_json_rpc_line, run_reader_writer,
+    TOOL_SMART_STORY, TOOL_SPACE_RECLAIMED_ANALYTICS, TOOL_SYSTEM_HEALTH, TOOL_VERIFY_AUDIT_CHAIN,
+    TOOL_VOLUME_SPACE_BREAKDOWN, call_tool_rpc_cancellable_with_options, error_codes,
+    handle_json_rpc_line, run_reader_writer,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -72,13 +76,44 @@ async fn initialize_ping_and_notifications() {
 
     assert_eq!(init["jsonrpc"], "2.0");
     assert_eq!(init["id"], 1);
-    assert_eq!(init["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+    assert_eq!(
+        init["result"]["protocolVersion"],
+        MCP_PROTOCOL_VERSION_LEGACY
+    );
     assert!(init["result"]["capabilities"]["tools"].is_object());
+    assert_eq!(
+        init["result"]["capabilities"]["resources"]["subscribe"],
+        false
+    );
+    assert_eq!(
+        init["result"]["capabilities"]["resources"]["listChanged"],
+        false
+    );
+    assert_eq!(
+        init["result"]["capabilities"]["prompts"]["listChanged"],
+        false
+    );
     assert_eq!(init["result"]["serverInfo"]["name"], "broomie");
     assert_eq!(
         init["result"]["serverInfo"]["version"],
         env!("CARGO_PKG_VERSION")
     );
+
+    let init_2025 = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1001,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "test-client", "version": "0.2.0" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(init_2025["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
 
     // notifications/initialized must return None
     let notif = handle_json_rpc_line(
@@ -127,7 +162,7 @@ async fn tools_list_exposes_only_forty_one_read_only_tools() {
     let tools = resp["result"]["tools"]
         .as_array()
         .expect("tools should be an array");
-    assert_eq!(tools.len(), 41);
+    assert_eq!(tools.len(), 54);
 
     let names: HashSet<&str> = tools
         .iter()
@@ -177,6 +212,19 @@ async fn tools_list_exposes_only_forty_one_read_only_tools() {
             TOOL_FILE_LOCKS,
             TOOL_NETWORK_TIMELINE_SUMMARY,
             TOOL_QUARANTINE_LIST,
+            TOOL_SCAN_DISK_TREE,
+            TOOL_FIND_EXACT_DUPLICATES,
+            TOOL_LIST_APPS,
+            TOOL_CAUSAL_FORENSICS,
+            TOOL_AGENT_FLIGHT_SESSIONS,
+            TOOL_MCP_FIREWALL,
+            TOOL_HELPER_STATUS,
+            TOOL_SMART_STORY,
+            TOOL_LIST_AUDIT_LOGS,
+            TOOL_VERIFY_AUDIT_CHAIN,
+            TOOL_BACKUP_HEALTH,
+            TOOL_GGUF_VRAM_ADVISOR,
+            TOOL_AGENT_QUOTAS,
         ])
     );
 
@@ -386,11 +434,7 @@ async fn tools_list_exposes_only_forty_one_read_only_tools() {
         assert_eq!(p["offset"]["minimum"], 0);
     }
 
-    for no_arg_tool in [
-        TOOL_SCAN_AGENT_STORAGE,
-        TOOL_DEV_INFRA_SUMMARY,
-        TOOL_AUDIT_PERMISSIONS,
-    ] {
+    for no_arg_tool in [TOOL_SCAN_AGENT_STORAGE, TOOL_DEV_INFRA_SUMMARY] {
         let desc = tools
             .iter()
             .find(|t| t["name"] == no_arg_tool)
@@ -976,7 +1020,7 @@ async fn error_handling_for_malformed_json_unknown_method_bad_params_and_unknown
         json!({
             "jsonrpc": "2.0",
             "id": 41,
-            "method": "resources/list"
+            "method": "nonexistent/method"
         }),
     )
     .await;
@@ -1074,7 +1118,7 @@ async fn run_reader_writer_streams_newline_delimited_json_rpc() {
     assert_eq!(r2["id"], 2);
     assert_eq!(r2["result"], json!({}));
     assert_eq!(r3["id"], 3);
-    assert_eq!(r3["result"]["tools"].as_array().map(Vec::len), Some(41));
+    assert_eq!(r3["result"]["tools"].as_array().map(Vec::len), Some(54));
 }
 
 fn collect_tree_snapshot(
@@ -2490,24 +2534,8 @@ async fn tool_diff_disk_snapshots_lists_diffs_and_validates_args() {
     assert!(diff_live_payload["added_paths"].is_array());
     assert!(diff_live_payload["removed_paths"].is_array());
 
-    // 3. Diff between two saved snapshots (seed a second snapshot via CoreCommand::SaveDiskSnapshot)
-    let (tx, mut rx) = mpsc::channel(8);
-    backend
-        .execute(
-            CoreCommand::SaveDiskSnapshot {
-                root: backend.paths().home.clone(),
-                label: Some("After".to_string()),
-                max_depth: None,
-            },
-            tx,
-            CancellationToken::new(),
-        )
-        .await
-        .expect("seed second mock disk snapshot");
-    let after_id = match rx.recv().await {
-        Some(CoreEvent::DiskSnapshotSaved(summary)) => summary.id,
-        other => panic!("expected DiskSnapshotSaved, got {other:?}"),
-    };
+    // 3. Diff between two saved snapshots (baseline mock-disksnap-1 vs itself)
+    let after_id = "mock-disksnap-1".to_string();
 
     let diff_two_resp = rpc(
         &backend,

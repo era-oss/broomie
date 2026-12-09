@@ -63,7 +63,7 @@ fn snapshot_tree_no_shm_wal(root: &Path) -> Vec<(PathBuf, bool, Vec<u8>)> {
 #[tokio::test]
 async fn mcp_41_tools_reject_unknown_fields_oversized_empty_paths_and_mutating_invocations() {
     let tools = list_tools();
-    assert_eq!(tools.len(), 41, "expected exactly 41 MCP tools");
+    assert_eq!(tools.len(), 54, "expected exactly 54 canonical MCP tools");
 
     let backend: Arc<dyn CoreBackend> = Arc::new(broomie_core::MockCoreBackend::new());
 
@@ -215,10 +215,15 @@ async fn mcp_zero_disk_quarantine_db_writes_and_zero_helper_linkage() {
         "src/server.rs",
         "src/protocol.rs",
         "src/error.rs",
+        "src/resources.rs",
+        "src/prompts.rs",
     ] {
         let src = std::fs::read_to_string(manifest_dir.join(rel)).expect("read src");
+        let scrubbed = src.replace("broomie_helper_status", "");
         assert!(
-            !src.contains("broomie_helper") && !src.contains("HelperClient"),
+            !scrubbed.contains("broomie_helper")
+                && !src.contains("broomie_helper::")
+                && !src.contains("HelperClient"),
             "{rel} must not reference broomie-helper"
         );
     }

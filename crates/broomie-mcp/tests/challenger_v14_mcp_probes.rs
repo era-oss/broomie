@@ -11,15 +11,25 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 #[test]
-fn challenger_v14_mcp_remains_41_strictly_read_only_tools() {
+fn challenger_v14_mcp_remains_54_strictly_read_only_tools() {
     let tools = list_tools();
-    assert_eq!(tools.len(), 41, "broomie-mcp must remain at 41 tools");
+    assert_eq!(
+        tools.len(),
+        54,
+        "broomie-mcp must expose 54 canonical tools"
+    );
     for tool in &tools {
         assert!(tool.annotations.read_only_hint, "{}", tool.name);
         assert!(!tool.annotations.destructive_hint, "{}", tool.name);
         assert_eq!(
             tool.input_schema["additionalProperties"].as_bool(),
             Some(false),
+            "{}",
+            tool.name
+        );
+        assert_eq!(
+            tool.output_schema["type"].as_str(),
+            Some("object"),
             "{}",
             tool.name
         );
