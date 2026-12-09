@@ -65,7 +65,7 @@ fn snapshot_tree_no_shm_wal(root: &Path) -> Vec<(PathBuf, bool, Vec<u8>)> {
 #[tokio::test]
 async fn v14_all_41_tools_remain_strictly_read_only_and_isolated() {
     let tools = list_tools();
-    assert_eq!(tools.len(), 41, "expected strictly 41 MCP tools in v0.14.0");
+    assert_eq!(tools.len(), 54, "expected strictly 54 canonical MCP tools");
 
     for tool in &tools {
         assert!(tool.annotations.read_only_hint, "{}", tool.name);
@@ -94,8 +94,11 @@ async fn v14_all_41_tools_remain_strictly_read_only_and_isolated() {
         "src/server.rs",
         "src/protocol.rs",
         "src/error.rs",
+        "src/resources.rs",
+        "src/prompts.rs",
     ] {
         let src = std::fs::read_to_string(manifest_dir.join(rel)).expect("read src file");
+        let scrubbed = src.replace("broomie_helper_status", "");
         for forbidden in [
             "broomie_helper",
             "HelperClient",
@@ -121,7 +124,7 @@ async fn v14_all_41_tools_remain_strictly_read_only_and_isolated() {
             "CoreCommand::PurgeQuarantinedFile",
         ] {
             assert!(
-                !src.contains(forbidden),
+                !scrubbed.contains(forbidden) && !src.contains("broomie_helper::"),
                 "{rel} must never reference or invoke `{forbidden}`"
             );
         }

@@ -23,6 +23,14 @@ pub enum McpError {
     #[error("backend did not emit expected event: {0}")]
     MissingEvent(&'static str),
 
+    /// Requested MCP resource URI does not exist.
+    #[error("resource not found: {0}")]
+    ResourceNotFound(String),
+
+    /// Client exceeded the per-client request rate limit.
+    #[error("rate limit exceeded; retry after {retry_after_ms}ms")]
+    RateLimited { retry_after_ms: u64 },
+
     /// Tool execution exceeded the configured per-tool timeout.
     #[error("tool '{tool}' timed out after {timeout_secs}s")]
     Timeout { tool: String, timeout_secs: u64 },
