@@ -29,7 +29,10 @@ use crate::commands::scan_clean::{
     ensure_clean_did_not_fail_all, evaluate_dry_run_with_safety, extract_clean_summary,
     script_format_for_path, write_clean_human, write_file_atomic,
 };
-use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
+use crate::commands::{
+    ConfirmPolicy, resolve_cwd_path, resolve_pre_mutation_mode, run_command,
+    run_with_pre_mutation_mode,
+};
 use crate::output::{
     CliExitError, cli_tr, cli_tr_fmt, cli_tr_plural, cli_tr_plural_fmt, format_bytes,
     format_number, pad_display, write_json,
@@ -1140,6 +1143,8 @@ pub async fn run_dupes(
         return run_dupes_detached(args, json, standalone, out).await;
     }
 
+    let pre_mutation_override = resolve_pre_mutation_mode(args.snapshot, args.no_snapshot)?;
+
     let effective_action: Option<DedupeAction> = args
         .action
         .map(Into::into)
@@ -1345,40 +1350,45 @@ pub async fn run_dupes(
         let mut failed_count = 0usize;
         let mut total_reclaimed_bytes = 0u64;
 
-        for (keep, targets) in eligible_groups {
-            let evs = run_command(
-                backend,
-                CoreCommand::DeduplicateGroupZeroLoss {
-                    keep: keep.clone(),
-                    targets,
-                    action,
-                    dry_run: args.dry_run,
-                },
-            )
-            .await?;
-            let rep = evs
-                .into_iter()
-                .find_map(|ev| match ev {
-                    CoreEvent::ZeroLossDedupeCompleted(r) => Some(*r),
-                    _ => None,
-                })
-                .ok_or_else(|| {
-                    miette!(
-                        "{}",
-                        cli_tr_fmt(
-                            "cli.common.missing_backend_event",
-                            &[("event", "ZeroLossDedupeCompleted")],
+        run_with_pre_mutation_mode(backend, pre_mutation_override, args.dry_run, async {
+            for (keep, targets) in eligible_groups {
+                let evs = run_command(
+                    backend,
+                    CoreCommand::DeduplicateGroupZeroLoss {
+                        keep: keep.clone(),
+                        targets,
+                        action,
+                        dry_run: args.dry_run,
+                    },
+                )
+                .await?;
+                let rep = evs
+                    .into_iter()
+                    .find_map(|ev| match ev {
+                        CoreEvent::ZeroLossDedupeCompleted(r) => Some(*r),
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        miette!(
+                            "{}",
+                            cli_tr_fmt(
+                                "cli.common.missing_backend_event",
+                                &[("event", "ZeroLossDedupeCompleted")],
+                            )
                         )
-                    )
-                })?;
+                    })?;
 
-            total_attempted += rep.results.len();
-            succeeded_count += rep.succeeded_count;
-            skipped_unsupported_count += rep.skipped_unsupported_count;
-            failed_count += rep.failed_count;
-            total_reclaimed_bytes = total_reclaimed_bytes.saturating_add(rep.total_reclaimed_bytes);
-            reports.push(rep);
-        }
+                total_attempted += rep.results.len();
+                succeeded_count += rep.succeeded_count;
+                skipped_unsupported_count += rep.skipped_unsupported_count;
+                failed_count += rep.failed_count;
+                total_reclaimed_bytes =
+                    total_reclaimed_bytes.saturating_add(rep.total_reclaimed_bytes);
+                reports.push(rep);
+            }
+            Ok(())
+        })
+        .await?;
 
         (
             Some(ZeroLossDedupeBatchOutput {
@@ -1474,13 +1484,18 @@ pub async fn run_dupes(
         let summary = if args.dry_run {
             evaluate_dry_run_with_safety(backend, media_items, false)?.summary
         } else {
-            let clean_events = run_command(
+            let clean_events = run_with_pre_mutation_mode(
                 backend,
-                CoreCommand::CleanItems {
-                    items: media_items,
-                    mode: DeletionMode::Trash,
-                    allow_active: false,
-                },
+                pre_mutation_override,
+                false,
+                run_command(
+                    backend,
+                    CoreCommand::CleanItems {
+                        items: media_items,
+                        mode: DeletionMode::Trash,
+                        allow_active: false,
+                    },
+                ),
             )
             .await?;
             extract_clean_summary(clean_events)?

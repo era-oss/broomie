@@ -3,9 +3,11 @@ pub mod analytics;
 pub mod analyze;
 pub mod audit;
 pub mod autostart;
+pub mod backups;
 pub mod care;
 pub mod cloud;
 pub mod config;
+pub mod config_llm;
 pub mod daemon;
 pub mod datasets;
 pub mod dev_v04;
@@ -31,6 +33,7 @@ pub mod rules;
 pub mod scan_clean;
 pub mod secret_run;
 pub mod sentinel;
+pub mod skill;
 pub mod sleep;
 pub mod slim;
 pub mod smart;
@@ -700,7 +703,10 @@ async fn execute_cli_with_policies_inner(
             .await
         }
         Some(Commands::Config(args)) => {
-            Box::pin(config::run_config(args, json, &backend, confirm, out)).await
+            Box::pin(config::run_config(
+                args, json, &backend, confirm, password, out,
+            ))
+            .await
         }
         Some(Commands::Diagnostics(args)) => {
             Box::pin(diagnostics::run_diagnostics(
@@ -895,6 +901,10 @@ async fn execute_cli_with_policies_inner(
         Some(Commands::Vault(args)) => {
             Box::pin(vault::run_vault(args, json, &backend, confirm, out)).await
         }
+        Some(Commands::Backups(args)) => {
+            Box::pin(backups::run_backups(args, json, &backend, out)).await
+        }
+        Some(Commands::Skill(args)) => Box::pin(skill::run_skill(args, json, &backend, out)).await,
         Some(Commands::Recover(args)) => {
             Box::pin(recover::run_recover(
                 args, json, &backend, standalone, confirm, password, out,
@@ -902,6 +912,43 @@ async fn execute_cli_with_policies_inner(
             .await
         }
     }
+}
+
+pub(crate) fn resolve_pre_mutation_mode(
+    snapshot: bool,
+    no_snapshot: bool,
+) -> miette::Result<Option<broomie_core::PreMutationMode>> {
+    let mode = broomie_core::PreMutationMode::from_cli_flags(snapshot, no_snapshot)
+        .map_err(|e| CliExitError::usage("conflicting_flags", e.to_string()))?;
+    if snapshot || no_snapshot {
+        Ok(Some(mode))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) async fn run_with_pre_mutation_mode<F, T>(
+    backend: &Arc<dyn CoreBackend>,
+    override_mode: Option<broomie_core::PreMutationMode>,
+    dry_run: bool,
+    fut: F,
+) -> miette::Result<T>
+where
+    F: std::future::Future<Output = miette::Result<T>>,
+{
+    let Some(requested_mode) = override_mode.filter(|_| !dry_run) else {
+        return fut.await;
+    };
+    let original_cfg = backend.config();
+    if original_cfg.pre_mutation_policy.mode == requested_mode {
+        return fut.await;
+    }
+    let mut updated_cfg = original_cfg.clone();
+    updated_cfg.pre_mutation_policy.mode = requested_mode;
+    run_command(backend, CoreCommand::SaveConfig(updated_cfg)).await?;
+    let res = fut.await;
+    drop(run_command(backend, CoreCommand::SaveConfig(original_cfg)).await);
+    res
 }
 
 /// Aborts a spawned `ctrl_c` listener when dropped so foreground commands never leak signal tasks.

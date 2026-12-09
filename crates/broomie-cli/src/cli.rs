@@ -6,7 +6,10 @@ use broomie_core::recovery::{
     ConflictPolicy, EncryptedContainerKind, MdatStrategy, MediaCategory, ScanMode,
     VirtualRaidLayout, VirtualRaidLevel,
 };
-use broomie_core::{AutoStartMode, DeletionMode, Language, ScanProfile};
+use broomie_core::{
+    AutoStartMode, DeletionMode, Language, LlmNetworkPolicy, LlmProtocol, ScanProfile,
+    UpdateChannel,
+};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 
@@ -186,6 +189,10 @@ pub enum Commands {
     Explain(ExplainArgs),
     /// Space Lens disk utilities and registered custom action hooks
     Disk(DiskArgs),
+    /// Inspect local backup freshness, stale locks, and restore readiness (read-only)
+    Backups(BackupsArgs),
+    /// Install Broomie's official cross-harness Agent Skill (`SKILL.md`)
+    Skill(SkillArgs),
     /// Generate shell completion scripts
     Completions(CompletionsArgs),
     /// Generate a deterministic man(1) roff manual page
@@ -410,6 +417,12 @@ pub struct CleanArgs {
     /// Emit an auditable .sh or .ps1 cleanup script to PATH without executing any deletion
     #[arg(long, value_name = "PATH")]
     pub emit_script: Option<PathBuf>,
+    /// Always create a pre-mutation snapshot (Btrfs/ZFS/APFS/VSS/CoW Vault) before non-dry-run cleanup
+    #[arg(long, conflicts_with = "no_snapshot")]
+    pub snapshot: bool,
+    /// Skip pre-mutation snapshot even when high-risk or >1 GiB triggers match
+    #[arg(long, conflicts_with = "snapshot")]
+    pub no_snapshot: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -653,10 +666,36 @@ impl From<GitOptimizePresetArg> for GitRepoOptimizePreset {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum DevModelsDedupeActionArg {
+    #[default]
+    #[value(name = "reflink")]
+    Reflink,
+}
+
+#[derive(Debug, Args)]
+pub struct DevModelsArgs {
+    /// Assess GGUF model VRAM / Apple Unified Memory fit and detect redundant quantizations
+    #[arg(long, conflicts_with = "dedupe")]
+    pub vram_fit: bool,
+    /// Deduplicate identical AI model weight files across runtimes using zero-copy CoW reflinks
+    #[arg(long, conflicts_with = "vram_fit")]
+    pub dedupe: bool,
+    /// Deduplication strategy when --dedupe is set (`reflink`)
+    #[arg(long, value_enum, default_value_t = DevModelsDedupeActionArg::Reflink, requires = "dedupe")]
+    pub action: DevModelsDedupeActionArg,
+    /// Simulate model weight deduplication without modifying files
+    #[arg(long, requires = "dedupe")]
+    pub dry_run: bool,
+    /// Skip interactive confirmation prompt when --dedupe is used without --dry-run
+    #[arg(short = 'y', long, requires = "dedupe")]
+    pub yes: bool,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum DevSubcommand {
-    /// Inspect local AI/LLM models, orphan blobs, and cross-runtime duplicates
-    Models,
+    /// Inspect local AI/LLM models, VRAM fit (--vram-fit), or CoW reflink dedupe (--dedupe)
+    Models(DevModelsArgs),
     /// Inspect or safely clean AI coding agent storage bloat (Cursor, Claude, Cline, Roo, Codex, Aider)
     AgentStorage {
         /// Clean or vacuum safe AI coding agent storage items (moves to Trash or vacuums SQLite)
@@ -947,6 +986,12 @@ pub struct DupesArgs {
     /// Emit an auditable .sh or .ps1 deduplication script to PATH without executing any deletion
     #[arg(long, value_name = "PATH", conflicts_with = "detach")]
     pub emit_script: Option<PathBuf>,
+    /// Always create a pre-mutation snapshot before non-dry-run duplicate cleanup
+    #[arg(long, conflicts_with = "no_snapshot")]
+    pub snapshot: bool,
+    /// Skip pre-mutation snapshot during duplicate cleanup
+    #[arg(long, conflicts_with = "snapshot")]
+    pub no_snapshot: bool,
 }
 
 #[derive(Debug, Args)]
@@ -997,6 +1042,8 @@ pub enum AgentsSubcommand {
     },
     /// Inspect or rewind high-autonomy Agent Flight Recorder sessions
     Flight(AgentsFlightArgs),
+    /// Evaluate coding-agent storage quotas and protected worktrees/active sessions (read-only)
+    Quotas,
 }
 
 #[derive(Debug, Args)]
@@ -1246,6 +1293,12 @@ pub struct UninstallArgs {
     /// Skip interactive confirmation prompt
     #[arg(short = 'y', long)]
     pub yes: bool,
+    /// Always create a pre-mutation snapshot before non-dry-run uninstallation
+    #[arg(long, conflicts_with = "no_snapshot")]
+    pub snapshot: bool,
+    /// Skip pre-mutation snapshot during uninstallation
+    #[arg(long, conflicts_with = "snapshot")]
+    pub no_snapshot: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1563,6 +1616,21 @@ pub enum ExtensionsSubcommand {
     List,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum UpdateChannelArg {
+    Stable,
+    Beta,
+}
+
+impl From<UpdateChannelArg> for UpdateChannel {
+    fn from(value: UpdateChannelArg) -> Self {
+        match value {
+            UpdateChannelArg::Stable => Self::Stable,
+            UpdateChannelArg::Beta => Self::Beta,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct UpdateArgs {
     /// Check GitHub Releases without downloading or modifying binaries (default)
@@ -1574,7 +1642,13 @@ pub struct UpdateArgs {
     /// Download, SHA-256 verify, extract, and atomically install the latest GitHub release
     #[arg(long, conflicts_with = "check")]
     pub apply: bool,
-    /// Skip interactive confirmation prompt when --apply is used
+    /// Release stream channel to check or install (`stable` or `beta`; defaults to config `update_channel`)
+    #[arg(long, value_enum)]
+    pub channel: Option<UpdateChannelArg>,
+    /// Download, verify, and stage the update into `update_handoff.json` without swapping or restarting yet
+    #[arg(long, conflicts_with = "check")]
+    pub stage_only: bool,
+    /// Skip interactive confirmation prompt when --apply or --stage-only is used
     #[arg(short = 'y', long)]
     pub yes: bool,
     /// GitHub repository slug (`owner/repo`) to check for releases
@@ -1703,6 +1777,12 @@ pub struct OptimizeApplyArgs {
     /// Skip interactive confirmation prompt
     #[arg(short = 'y', long)]
     pub yes: bool,
+    /// Always create a pre-mutation snapshot before non-dry-run optimization
+    #[arg(long, conflicts_with = "no_snapshot")]
+    pub snapshot: bool,
+    /// Skip pre-mutation snapshot during optimization
+    #[arg(long, conflicts_with = "snapshot")]
+    pub no_snapshot: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1710,6 +1790,9 @@ pub struct HistoryArgs {
     /// Maximum number of audit log entries to display (clamped to 1..=500)
     #[arg(long, default_value_t = 30)]
     pub limit: usize,
+    /// Verify the BLAKE3 hash-chained audit ledger integrity (exits non-zero on tamper)
+    #[arg(long)]
+    pub verify_chain: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1988,6 +2071,16 @@ pub enum RecoverSubcommand {
     /// Assemble and scan a strictly read-only Virtual Software RAID / NAS array
     #[command(name = "raid-scan")]
     RaidScan(RecoverRaidScanArgs),
+    /// Roll back or restore files from a PreMutationGuard SnapshotRef (JSON string, @FILE, or -)
+    #[command(name = "rollback-snapshot")]
+    RollbackSnapshot {
+        /// SnapshotRef JSON payload, `@FILE` / path to a JSON file, or `-` for stdin
+        #[arg(value_name = "REF")]
+        snapshot_ref: String,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
 }
 
 impl RecoverSubcommand {
@@ -2917,6 +3010,190 @@ pub enum ConfigSubcommand {
     Validate,
     /// Inspect or manage SafetyGuard path/domain whitelist entries
     Whitelist(ConfigWhitelistArgs),
+    /// Configure external BYOK LLM profiles and OS keychain credentials (never stores plaintext keys in config.toml)
+    Llm(ConfigLlmArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigLlmArgs {
+    #[command(subcommand)]
+    pub command: ConfigLlmSubcommand,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LlmProtocolArg {
+    #[value(name = "openai-chat")]
+    OpenAiChat,
+    #[value(name = "openai-responses")]
+    OpenAiResponses,
+    #[value(name = "anthropic-messages")]
+    AnthropicMessages,
+    #[value(name = "gemini")]
+    GeminiGenerateContent,
+    #[value(name = "ollama-chat")]
+    OllamaChat,
+}
+
+impl From<LlmProtocolArg> for LlmProtocol {
+    fn from(value: LlmProtocolArg) -> Self {
+        match value {
+            LlmProtocolArg::OpenAiChat => Self::OpenAiChat,
+            LlmProtocolArg::OpenAiResponses => Self::OpenAiResponses,
+            LlmProtocolArg::AnthropicMessages => Self::AnthropicMessages,
+            LlmProtocolArg::GeminiGenerateContent => Self::GeminiGenerateContent,
+            LlmProtocolArg::OllamaChat => Self::OllamaChat,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LlmNetworkPolicyArg {
+    #[value(name = "local-only")]
+    LocalOnly,
+    #[value(name = "trusted-cloud-https")]
+    TrustedCloudHttps,
+    #[value(name = "private-network-https")]
+    PrivateNetworkHttps,
+    #[value(name = "custom-cidrs")]
+    CustomCidrs,
+}
+
+impl From<LlmNetworkPolicyArg> for LlmNetworkPolicy {
+    fn from(value: LlmNetworkPolicyArg) -> Self {
+        match value {
+            LlmNetworkPolicyArg::LocalOnly => Self::LocalOnly,
+            LlmNetworkPolicyArg::TrustedCloudHttps => Self::TrustedCloudHttps,
+            LlmNetworkPolicyArg::PrivateNetworkHttps => Self::PrivateNetworkHttps,
+            LlmNetworkPolicyArg::CustomCidrs => Self::CustomCidrs,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigLlmSubcommand {
+    /// List configured BYOK LLM profiles, active selection, and keychain/env key status
+    List,
+    /// Add or update a BYOK LLM profile from a curated preset (never accepts raw secrets on argv)
+    Add {
+        /// Stable profile identifier (`[A-Za-z0-9._-]`, 1..=64 chars)
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Curated preset ID (e.g. openai-chat, openai-responses, anthropic, gemini, openrouter-zdr, ollama, lm-studio)
+        #[arg(long, value_name = "PRESET")]
+        preset: String,
+        /// Override wire protocol adapter
+        #[arg(long, value_enum)]
+        protocol: Option<LlmProtocolArg>,
+        /// Override base endpoint URL
+        #[arg(long = "base-url", value_name = "URL")]
+        base_url: Option<String>,
+        /// Override target model identifier
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        /// Environment variable name fallback (only read if OS keychain has no entry for ID)
+        #[arg(long = "api-key-env", value_name = "VAR")]
+        api_key_env: Option<String>,
+        /// Override outbound SSRF & TLS network policy tier
+        #[arg(long = "network-policy", value_enum)]
+        network_policy: Option<LlmNetworkPolicyArg>,
+        /// Set this profile as the active default LLM profile
+        #[arg(long)]
+        set_default: bool,
+    },
+    /// Store or clear a profile API key in the host OS keychain (reads from TTY prompt, --stdin, or --from-env)
+    #[command(name = "set-key")]
+    SetKey {
+        /// Target BYOK LLM profile identifier
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Read the API key from stdin instead of an interactive masked prompt
+        #[arg(long, conflicts_with_all = ["from_env", "clear"])]
+        stdin: bool,
+        /// Read the API key from the specified environment variable into the OS keychain
+        #[arg(long = "from-env", value_name = "VAR", conflicts_with_all = ["stdin", "clear"])]
+        from_env: Option<String>,
+        /// Delete any stored API key for this profile from the OS keychain
+        #[arg(long, conflicts_with_all = ["stdin", "from_env"])]
+        clear: bool,
+    },
+    /// Select the active BYOK LLM profile by ID
+    Use {
+        /// Target BYOK LLM profile identifier
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Also enable outbound BYOK LLM usage (`llm.enabled = true`)
+        #[arg(long)]
+        enable: bool,
+    },
+    /// Enable outbound BYOK LLM explanations (`llm.enabled = true`)
+    Enable,
+    /// Disable outbound BYOK LLM explanations (`llm.enabled = false`)
+    Disable,
+    /// List available models advertised by a BYOK LLM profile (defaults to active profile)
+    Models {
+        /// Optional profile ID (defaults to active profile)
+        #[arg(value_name = "ID")]
+        id: Option<String>,
+    },
+    /// Run a live connectivity and structured-output test against a BYOK LLM profile
+    Test {
+        /// Optional profile ID (defaults to active profile)
+        #[arg(value_name = "ID")]
+        id: Option<String>,
+    },
+    /// Remove a BYOK LLM profile from config.toml (and delete its OS keychain key unless --keep-key)
+    Remove {
+        /// Target BYOK LLM profile identifier
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Keep the stored API key in the OS keychain after removing the profile
+        #[arg(long)]
+        keep_key: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct BackupsArgs {
+    #[command(subcommand)]
+    pub command: BackupsSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BackupsSubcommand {
+    /// Audit local backup freshness, stale repository locks, and restore readiness (read-only)
+    Status,
+}
+
+#[derive(Debug, Args)]
+pub struct SkillArgs {
+    #[command(subcommand)]
+    pub command: SkillSubcommand,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum SkillHarnessArg {
+    Claude,
+    Codex,
+    Cursor,
+    Antigravity,
+    #[default]
+    All,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SkillSubcommand {
+    /// Install the embedded official Broomie Agent Skill (`SKILL.md`) to agent harness directories
+    Install {
+        /// Target coding-agent harness (`claude`, `codex`, `cursor`, `antigravity`, or `all`; defaults to `all`)
+        #[arg(long, value_enum, conflicts_with = "dir")]
+        harness: Option<SkillHarnessArg>,
+        /// Install directly into a custom skills directory instead of standard harness locations
+        #[arg(long, value_name = "PATH", conflicts_with = "harness")]
+        dir: Option<PathBuf>,
+        /// Preview destination paths without writing files
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Debug, Args)]

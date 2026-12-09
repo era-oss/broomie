@@ -11,7 +11,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::cli::{ConfigArgs, ConfigSubcommand, ConfigWhitelistArgs, ConfigWhitelistSubcommand};
-use crate::commands::{ConfirmPolicy, run_command};
+use crate::commands::config_llm::run_config_llm;
+use crate::commands::{ConfirmPolicy, PasswordPolicy, run_command};
 use crate::output::{
     CliExitError, cli_tr, cli_tr_fmt, cli_tr_plural_fmt, format_number, write_json,
 };
@@ -60,12 +61,13 @@ struct ConfigWhitelistUpdateOutput {
     entries: Vec<String>,
 }
 
-/// Dispatches `broomie config <show|get|set|reset|validate|whitelist>`.
+/// Dispatches `broomie config <show|get|set|reset|validate|whitelist|llm>`.
 pub async fn run_config(
     args: ConfigArgs,
     json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
+    password: &PasswordPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     match args.command {
@@ -83,10 +85,15 @@ pub async fn run_config(
         ConfigSubcommand::Whitelist(wl_args) => {
             run_config_whitelist(wl_args, json, backend, confirm, out).await
         }
+        ConfigSubcommand::Llm(llm_args) => {
+            run_config_llm(llm_args, json, backend, password, out).await
+        }
     }
 }
 
-fn load_effective_config(backend: &Arc<dyn CoreBackend>) -> miette::Result<BroomieConfig> {
+pub(crate) fn load_effective_config(
+    backend: &Arc<dyn CoreBackend>,
+) -> miette::Result<BroomieConfig> {
     let paths = backend.paths();
     let cfg_path = paths.broomie_config_path();
     if cfg_path.exists() {
@@ -126,7 +133,8 @@ fn redact_sensitive_json_fields(value: &mut Value) {
                         | "password"
                         | "secret"
                         | "headers"
-                ) || lower.contains("api_key");
+                        | "extra_headers"
+                ) || (lower.contains("api_key") && lower != "api_key_env");
 
                 if is_sensitive {
                     match v {
@@ -136,7 +144,7 @@ fn redact_sensitive_json_fields(value: &mut Value) {
                                 *hv = Value::String(REDACTED_MARKER.to_string());
                             }
                         }
-                        Value::Array(pairs) if lower == "headers" => {
+                        Value::Array(pairs) if lower == "headers" || lower == "extra_headers" => {
                             for entry in pairs {
                                 if let Value::Array(pair) = entry
                                     && pair.len() >= 2

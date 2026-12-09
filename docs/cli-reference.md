@@ -25,6 +25,7 @@ broomie [--standalone] [--json] [-q|--quiet] [-v...] [--no-color] [COMMAND]
 | `--password-stdin` | *(Subcommand convention)* Read admin password from stdin (requires `-y` unless `--dry-run`). |
 | `--paths-from <FILE\|->` | *(Path-accepting commands)* Read target file/directory paths from `FILE` or `-` (stdin); pair with `-0`/`--null` for NUL-delimited (`\0`) paths. |
 | `--emit-script <PATH>` | *(Subcommand convention)* Write an auditable `.sh` or `.ps1` script without executing deletions (`clean`, `dupes`). |
+| `--snapshot` / `--no-snapshot` | *(Subcommand convention)* Override `PreMutationGuard` smart-default snapshot policy (`ForceSnapshot` or `NoSnapshot`) on `clean`, `uninstall`, `dupes`, and `optimize apply`. |
 | `--detach` | *(Subcommand convention)* Offload long-running scans/imaging (`scan`, `analyze`, `dupes`, `recover scan`, `recover image`, `recover ddrescue`) to the background daemon and return a `job-N` ID immediately. |
 | `-h`, `--help` | Print command help. |
 | `-V`, `--version` | Print `broomie` version (`broomie 1.1.0`). |
@@ -58,7 +59,7 @@ When `--json` is active and any command fails (including `clap` usage errors), `
 | `BROOMIE_NO_UPDATE_CHECK` | Disable background GitHub release update checks and stderr update notices when truthy. |
 | `RUST_LOG` | Control `tracing` log verbosity written to `broomie.log` or stderr. |
 
-> **Pre-Runtime Commands:** `broomie completions`, `broomie manpage`, and `broomie secret-run` execute before daemon/telemetry/tracing initialization and never emit update notices or write `telemetry.db` (`secret-run` builds only a lightweight `current_thread` Tokio runtime for signal forwarding).
+> **Pre-Runtime Commands:** `broomie completions`, `broomie manpage`, `broomie secret-run`, and internal `--apply-staged-update --manifest <PATH>` execute before daemon/telemetry/tracing initialization and never emit update notices or write `telemetry.db` (`secret-run` builds only a lightweight `current_thread` Tokio runtime for signal forwarding).
 
 ---
 
@@ -85,7 +86,7 @@ Import CleanerML XML definitions, community TOML packs, or `Winapp2.ini` packs.
 
 ### `broomie scan` & `broomie clean`
 - `broomie scan [--profile quick|dev|deep] [--detach]`
-- `broomie clean [--dry-run] [--permanent | --shred] [--only <ID,...>] [--profile quick|dev|deep] [-y] [--elevate] [--password-stdin] [--paths-from <FILE|-> [-0|--null]] [--external <PATH>] [--report-file <PATH>] [--apply-plan <FILE> [--verify-sha256 <HEX>]] [--emit-script <PATH>]`
+- `broomie clean [--dry-run] [--permanent | --shred] [--only <ID,...>] [--profile quick|dev|deep] [-y] [--elevate] [--password-stdin] [--paths-from <FILE|-> [-0|--null]] [--external <PATH>] [--report-file <PATH>] [--apply-plan <FILE> [--verify-sha256 <HEX>]] [--emit-script <PATH>] [--snapshot | --no-snapshot]`
 
 ### `broomie plan`
 Generate deterministic `CleanupPlan` payloads (consumed by `broomie clean --apply-plan`) or verify/apply `SignedCleanupProposal` handoffs (`broomie://plan/<hash>` or proposal JSON files).
@@ -108,7 +109,7 @@ Scan or clean downloaded OS installer packages (`.dmg`, `.pkg`, `.deb`, `.AppIma
 ### `broomie dev`
 Scan and clean developer toolchains, `$HOME` project build artifacts, AI models, agent storage, Git bloat, and CoW worktrees.
 - `broomie dev [--idle-days <N>] [--sweep-days <DAYS>] [--all] [--clean] [--dry-run] [-y]`
-- `broomie dev models` — Local AI/LLM models (Ollama, HuggingFace, LM Studio, llama.cpp, vLLM), orphan blobs & cross-runtime duplicates.
+- `broomie dev models [--vram-fit | --dedupe [--action reflink] [--dry-run] [-y]]` — Local AI/LLM models (Ollama, HuggingFace, LM Studio, llama.cpp, vLLM), orphan blobs, GGUF VRAM/Unified-Memory fit advisor, and zero-copy CoW reflink weight deduplication.
 - `broomie dev agent-storage [--clean] [--dry-run] [-y]` — Coding-agent storage & safe SQLite `VACUUM`.
 - `broomie dev git [--root <DIR>...] [--optimize [--preset standard-safe|deep-repack|lfs-prune] [--dry-run] [-y]]` — Inspect `.git/objects` bloat & orphaned worktrees, or opt-in optimize repos safely.
 - `broomie dev infra` — Xcode, Android/Gradle, toolchain stores, containers, VM disks.
@@ -138,7 +139,7 @@ Analyze disk usage trees, volume space breakdown, snapshots, `ncdu2`, Btrfs, Lin
 
 ### `broomie dupes`
 Find exact BLAKE3 duplicates, perceptual media duplicates, broken files, bad extensions, empty directories, and broken symlinks.
-- `broomie dupes [PATH] [--min-size <SIZE>] [--empty] [--broken-symlinks] [--media [--max-distance <N>] [--include-video] [--strategy <lowest-resolution|smallest-size|oldest-modified|newest-modified|path-priority>]] [--broken-files] [--bad-extensions] [--clean] [--action <trash|reflink|hardlink|extent-dedupe>] [--dry-run] [-y] [--detach] [--emit-script <PATH>]` *(`--mode` is an alias for `--action`; perceptual media results never auto-select without `--clean`, and `--media --clean` applies opt-in keeper-preserving selection).*
+- `broomie dupes [PATH] [--min-size <SIZE>] [--empty] [--broken-symlinks] [--media [--max-distance <N>] [--include-video] [--strategy <lowest-resolution|smallest-size|oldest-modified|newest-modified|path-priority>]] [--broken-files] [--bad-extensions] [--clean] [--action <trash|reflink|hardlink|extent-dedupe>] [--dry-run] [-y] [--detach] [--emit-script <PATH>] [--snapshot | --no-snapshot]` *(`--mode` is an alias for `--action`; perceptual media results never auto-select without `--clean`, and `--media --clean` applies opt-in keeper-preserving selection).*
 
 ---
 
@@ -193,6 +194,7 @@ Network Time Machine rollups, anomaly detection, bounded `.pcap` capture/inspect
 - `broomie agents reap [PID] [--dry-run] [--force] [--tree] [--allow-non-agent] [-y]`
 - `broomie agents usage [--statusline] [--harness <ID>]` — Incremental `ccusage` token, cache-hit, 5h rolling burn-rate & USD telemetry.
 - `broomie agents flight [list [--limit 25] | rewind <SESSION_ID> [--terminate] [--dry-run] [-y]]` — Inspect or rewind CoW `flight_vault` checkpoints.
+- `broomie agents quotas` — Read-only evaluation of coding-agent storage quotas, idle worktree candidates, and active-PID/dirty-Git protections.
 
 ### `broomie audit`
 - `broomie audit [--fail-on-findings] persistence [--all] [--vt-lookup <SHA256>]`
@@ -218,6 +220,7 @@ Local PUP/adware hotspot scanner and encrypted `.bqv` ChaCha20-Poly1305 quaranti
 - `broomie config reset [--dry-run] [-y]` — Reset configuration to built-in defaults via `SaveConfig`.
 - `broomie config validate` — Validate `config.toml`, policy bounds, and SafetyGuard whitelist integrity (exits `3` when errors exist).
 - `broomie config whitelist {list | add <ENTRY> [--domain] [--dry-run] | remove <ENTRY> [--domain] [--dry-run] | clear [--domain] [--dry-run] [-y]}`
+- `broomie config llm {list | add <ID> --preset <PRESET> [--protocol <openai-chat|openai-responses|anthropic-messages|gemini|ollama-chat>] [--base-url <URL>] [--model <MODEL>] [--api-key-env <VAR>] [--network-policy <local-only|trusted-cloud-https|private-network-https|custom-cidrs>] [--set-default] | set-key <ID> [--stdin | --from-env <VAR> | --clear] | use <ID> [--enable] | enable | disable | models [ID] | test [ID] | remove <ID> [--keep-key]}` *(keys are read only from masked TTY prompt, `--stdin`, or `--from-env` and stored in the OS keychain; never accepts a raw `--api-key` CLI flag)*
 - `broomie diagnostics {list [--limit 50] [--level <LEVEL>] | clear [--dry-run] [-y] | bundle [--out <PATH>] [--limit 200]}`
 - `broomie datasets {list | install <geoip-country-mmdb|geoip-asn-mmdb|winapp2-ini|nsrl-bloom-filter> (--path <FILE> | --url <HTTPS_URL> --sha256 <HEX>) [-y]}`
 
@@ -226,9 +229,10 @@ Local PUP/adware hotspot scanner and encrypted `.bqv` ChaCha20-Poly1305 quaranti
 ## Apps, Upgrades, Bundles & System Utilities
 
 - `broomie doctor`
-- `broomie history [--limit 30]`
-- `broomie optimize` / `broomie optimize apply <ID> [--dry-run] [--elevate] [--password-stdin] [-y]` / `broomie optimize wsl-compact [--prune-docker] [--distro <NAME>...] [-y]`
-- `broomie uninstall [APP] [--remnants-only] [--keep-data] [--orphans] [--reset] [--force <PATH>] [--dry-run] [-y]`
+- `broomie backups status` — Read-only audit of Time Machine, Restic, Borg, Kopia, Snapper, Sanoid, and Proxmox Backup Server freshness, stale locks, and restore readiness.
+- `broomie history [--limit 30] [--verify-chain]` *(with `--verify-chain`, verifies the BLAKE3 hash-chained audit ledger and exits non-zero on tamper)*
+- `broomie optimize` / `broomie optimize apply <ID> [--dry-run] [--elevate] [--password-stdin] [-y] [--snapshot | --no-snapshot]` / `broomie optimize wsl-compact [--prune-docker] [--distro <NAME>...] [-y]`
+- `broomie uninstall [APP] [--remnants-only] [--keep-data] [--orphans] [--reset] [--force <PATH>] [--dry-run] [-y] [--snapshot | --no-snapshot]`
 - `broomie uninstall trace {start <LABEL> [--root <DIR>...] [--out <FILE>] | diff <APP_NAME> --baseline <FILE> | list [--limit 25] | delete <ID>}`
 - `broomie outdated [--exit-code]`
 - `broomie upgrade [--apply] [--dry-run] [-y] [--manager <M>...] [--exclude-manager <M>...] [--pin <PKG>...] [--min-age-days <N>] [--snapshot] [--remote <HOST_SPEC>... [--pre-hook <HOOK>] [--post-hook <HOOK>]]`
@@ -238,7 +242,7 @@ Local PUP/adware hotspot scanner and encrypted `.bqv` ChaCha20-Poly1305 quaranti
 - `broomie cloud {summary | dehydrate [--dry-run] [-y]}`
 - `broomie privacy {domains | traces [--clean] [--dry-run] [-y]}`
 - `broomie extensions list`
-- `broomie update [--check | --apply] [--force] [-y] [--repo era-oss/broomie]`
+- `broomie update [--check | --apply | --stage-only] [--channel stable|beta] [--force] [-y] [--repo era-oss/broomie]` *(verifies `SHA256SUMS.minisig` fail-closed, renders TTY progress on stderr, stages `update_handoff.json`, and dispatches the pure-Rust post-exit trampoline for pending Windows MSI installers)*
 - `broomie touchid [status|enable|disable] [--dry-run] [--elevate] [--password-stdin] [-y]` *(macOS)*
 - `broomie slim [PATH] [--apply] [--dry-run] [--password-stdin] [-y]` *(macOS Apple Silicon)*
 - `broomie permissions {status [--path <PATH>] | stabilize-signing [--path <PATH>] [--trust-codesign] [--reset-tcc] [-y]}` *(macOS TCC permissions & persistent code-signing stabilization)*
@@ -261,7 +265,7 @@ Local PUP/adware hotspot scanner and encrypted `.bqv` ChaCha20-Poly1305 quaranti
 - `broomie vault prune [-y]`
 
 ### `broomie recover`
-All 21 recovery subcommands operate strictly `O_RDONLY` on source media (`unlock` and inline `--unlock-*` flags always execute in-process with guaranteed volume closure on exit so credentials never cross daemon IPC):
+All 22 recovery subcommands operate strictly `O_RDONLY` on source media (`unlock` and inline `--unlock-*` flags always execute in-process with guaranteed volume closure on exit so credentials never cross daemon IPC):
 
 | Subcommand | Purpose & Key Flags |
 | :--- | :--- |
@@ -287,6 +291,7 @@ All 21 recovery subcommands operate strictly `O_RDONLY` on source media (`unlock
 | `reload-rules` | `[--path <FILE>]` — Reload external custom carving signature rules. |
 | `acr-stitch` | `<SOURCE> --out <DIR> [--include-lrv] [--allow-unknown-dest] [--max-gap-bytes 16M] [--fps 30] [--unlocked-session <ID>] [--dry-run] [-y]` |
 | `raid-scan` | `--level <raid0\|raid1\|raid5\|raid6\|raid10> --disk <PATH_OR_MISSING>... [--layout <LAYOUT>] [--chunk-size 64K] [--sector-size 512] [--data-offset 0] [--raid10-copies 2] [--mode unused\|full] [--types ...] [--inspect-only] [--unlocked-session <ID>]` *(`--level` aliases `0\|1\|5\|6\|10`; `--disk` accepts `none`/`-` for missing slots)* |
+| `rollback-snapshot` | `<REF> [-y]` — Roll back or restore files from a `PreMutationGuard` `SnapshotRef` (inline JSON, `@FILE`/path, or `-` for stdin). |
 
 ---
 
@@ -296,6 +301,7 @@ All 21 recovery subcommands operate strictly `O_RDONLY` on source media (`unlock
 - `broomie secret-run --service <S> --key <K> [--env <VAR>] -- <COMMAND> [ARGS...]` — Pre-runtime OS Keychain secret injection via child `Command::env`.
 - `broomie helper {status | install [--dry-run] [-y] | uninstall [--dry-run] [-y]}` — Manage the opt-in minimal-privilege `broomie-helper` service.
 - `broomie daemon {run [--idle-timeout <S> | --no-idle-exit] [--embed-sentinel] [--headless] | start [--idle-timeout <S> | --no-idle-exit] [--embed-sentinel] [--headless] | stop [--force] | status | jobs | attach <JOB_ID> | cancel <JOB_ID> | schema}` *(note: `daemon attach --json` streams NDJSON one event per line immediately)*
+- `broomie skill install [--harness claude|codex|cursor|antigravity|all | --dir <PATH>] [--dry-run]` — Install Broomie's embedded official Agent Skill (`SKILL.md`) into standard harness skill directories or a custom directory.
 - `broomie completions <bash|zsh|fish|powershell|elvish>` — Generate shell completions.
 - `broomie manpage` — Generate deterministic `man(1)` roff manual page on stdout.
 

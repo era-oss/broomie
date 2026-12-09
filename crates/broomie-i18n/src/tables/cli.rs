@@ -4855,7 +4855,269 @@ crate::i18n_table! {
     "cli.recover.rec_partial" => { en: "Partial ({pct}%)", vi: "Một phần ({pct}%)" },
     "cli.recover.rec_overwritten" => { en: "Overwritten", vi: "Bị ghi đè" },
     "cli.recover.rec_trim" => { en: "TRIM?", vi: "TRIM?" },
-    "cli.recover.rec_unverified" => { en: "Unverified", vi: "Chưa xác minh" }
+    "cli.recover.rec_unverified" => { en: "Unverified", vi: "Chưa xác minh" },
+
+    // ── M3 Update Progress, Handoff & Trampoline ──
+    "cli.status.update_stage_checking" => { en: "Checking", vi: "Đang kiểm tra" },
+    "cli.status.update_stage_downloading" => { en: "Downloading", vi: "Đang tải xuống" },
+    "cli.status.update_stage_verifying" => { en: "Verifying", vi: "Đang xác minh" },
+    "cli.status.update_stage_installing" => { en: "Installing", vi: "Đang cài đặt" },
+    "cli.status.update_stage_finalizing" => { en: "Finalizing", vi: "Đang hoàn tất" },
+    "cli.status.update_stage_completed" => { en: "Completed", vi: "Hoàn thành" },
+    "cli.status.update_sig_verified" => {
+        en: "Signature verified: {verified}",
+        vi: "Đã xác minh chữ ký: {verified}"
+    },
+    "cli.status.update_handoff_status" => {
+        en: "Handoff status: {status}",
+        vi: "Trạng thái bàn giao: {status}"
+    },
+    "cli.status.update_staged_manifest" => {
+        en: "Staged manifest: {path}",
+        vi: "Tệp kê khai đã chuẩn bị: {path}"
+    },
+
+    // ── M3 BYOK LLM Config ──
+    "cli.llm.key_status_none" => { en: "none", vi: "không cần" },
+    "cli.llm.key_status_keychain" => { en: "keychain", vi: "keychain" },
+    "cli.llm.key_status_env" => { en: "env", vi: "biến môi trường" },
+    "cli.llm.key_status_missing" => { en: "missing", vi: "thiếu khóa" },
+    "cli.llm.list_header" => {
+        en: "BYOK LLM ({enabled}, active: {active}, profiles: {count})",
+        vi: "BYOK LLM ({enabled}, đang chọn: {active}, hồ sơ: {count})"
+    },
+    "cli.llm.list_empty" => {
+        en: "(no BYOK LLM profiles configured)",
+        vi: "(chưa cấu hình hồ sơ BYOK LLM nào)"
+    },
+    "cli.llm.col_id" => { en: "PROFILE", vi: "HỒ SƠ" },
+    "cli.llm.col_protocol" => { en: "PROTOCOL", vi: "GIAO THỨC" },
+    "cli.llm.col_model" => { en: "MODEL", vi: "MÔ HÌNH" },
+    "cli.llm.col_key" => { en: "KEY", vi: "KHÓA" },
+    "cli.llm.col_endpoint" => { en: "ENDPOINT", vi: "ĐIỂM CUỐI" },
+    "cli.llm.presets_line" => {
+        en: "Available presets: {presets}",
+        vi: "Mẫu cài sẵn khả dụng: {presets}"
+    },
+    "cli.llm.unknown_preset" => {
+        en: "unknown LLM preset '{preset}'; available: {available}",
+        vi: "mẫu LLM '{preset}' không hợp lệ; các mẫu khả dụng: {available}"
+    },
+    "cli.llm.invalid_base_url" => {
+        en: "--base-url must start with http:// or https://",
+        vi: "--base-url phải bắt đầu bằng http:// hoặc https://"
+    },
+    "cli.llm.added_line" => {
+        en: "Saved LLM profile '{id}' (preset: {preset}).",
+        vi: "Đã lưu hồ sơ LLM '{id}' (mẫu: {preset})."
+    },
+    "cli.llm.profile_not_found" => {
+        en: "LLM profile '{id}' not found",
+        vi: "không tìm thấy hồ sơ LLM '{id}'"
+    },
+    "cli.llm.key_cleared" => {
+        en: "Cleared stored OS keychain key for LLM profile '{id}'.",
+        vi: "Đã xóa khóa OS keychain cho hồ sơ LLM '{id}'."
+    },
+    "cli.llm.env_var_missing" => {
+        en: "environment variable '{var}' is not set",
+        vi: "biến môi trường '{var}' chưa được thiết lập"
+    },
+    "cli.llm.empty_api_key" => {
+        en: "API key must not be empty",
+        vi: "khóa API không được để trống"
+    },
+    "cli.llm.key_requires_tty_or_flag" => {
+        en: "set-key requires an interactive terminal, --stdin, or --from-env <VAR>",
+        vi: "set-key yêu cầu terminal tương tác, --stdin hoặc --from-env <VAR>"
+    },
+    "cli.llm.prompt_api_key" => {
+        en: "Enter API key for LLM profile '{id}': ",
+        vi: "Nhập khóa API cho hồ sơ LLM '{id}': "
+    },
+    "cli.llm.key_stored" => {
+        en: "Stored API key in OS keychain for LLM profile '{id}' (source: {source}).",
+        vi: "Đã lưu khóa API vào OS keychain cho hồ sơ LLM '{id}' (nguồn: {source})."
+    },
+    "cli.llm.selected_line" => {
+        en: "Active LLM profile set to '{id}' ({enabled}).",
+        vi: "Đã chọn hồ sơ LLM mặc định '{id}' ({enabled})."
+    },
+    "cli.llm.enabled_line" => {
+        en: "External BYOK LLM explanations enabled.",
+        vi: "Đã bật giải thích qua BYOK LLM bên ngoài."
+    },
+    "cli.llm.disabled_line" => {
+        en: "External BYOK LLM explanations disabled.",
+        vi: "Đã tắt giải thích qua BYOK LLM bên ngoài."
+    },
+    "cli.llm.models_header" => {
+        en: "Models advertised by '{id}' ({count}):",
+        vi: "Các mô hình từ hồ sơ '{id}' ({count}):"
+    },
+    "cli.llm.models_empty" => {
+        en: "(no models returned by endpoint)",
+        vi: "(điểm cuối không trả về mô hình nào)"
+    },
+    "cli.llm.test_ok" => { en: "OK", vi: "ĐẠT" },
+    "cli.llm.test_failed" => { en: "FAILED", vi: "THẤT BẠI" },
+    "cli.llm.test_header" => {
+        en: "LLM profile '{id}' probe: {status}",
+        vi: "Kiểm tra hồ sơ LLM '{id}': {status}"
+    },
+    "cli.llm.test_details" => {
+        en: "  protocol={protocol} | model={model} | latency={ms}ms | structured={structured}",
+        vi: "  giao thức={protocol} | mô hình={model} | độ trễ={ms}ms | JSON cấu trúc={structured}"
+    },
+    "cli.llm.probe_failed_err" => {
+        en: "LLM profile '{id}' probe failed: {detail}",
+        vi: "kiểm tra hồ sơ LLM '{id}' thất bại: {detail}"
+    },
+    "cli.llm.removed_line" => {
+        en: "Removed LLM profile '{id}'.",
+        vi: "Đã xóa hồ sơ LLM '{id}'."
+    },
+
+    // ── M3 Skill Installer ──
+    "cli.skill.symlink_refused" => {
+        en: "refusing symlink target '{path}'",
+        vi: "từ chối đích là liên kết tượng trưng '{path}'"
+    },
+    "cli.skill.install_header" => {
+        en: "Broomie Agent Skill install{mode_tag}: {count} target destinations ({bytes})",
+        vi: "Cài đặt Agent Skill Broomie{mode_tag}: {count} đích ({bytes})"
+    },
+    "cli.skill.status_dry_run" => { en: "WOULD-WRITE", vi: "SẼ GHI" },
+    "cli.skill.status_installed" => { en: "INSTALLED", vi: "ĐÃ CÀI" },
+
+    // ── M3 Backups Status ──
+    "cli.backups.status_header" => {
+        en: "Backup Readiness Score: {score}/100 | Freshest backup age: {freshest} | Stale locks: {stale_locks} | Oversized caches: {oversized_caches}",
+        vi: "Điểm sẵn sàng sao lưu: {score}/100 | Tuổi sao lưu mới nhất: {freshest} | Khóa cũ: {stale_locks} | Bộ nhớ đệm quá lớn: {oversized_caches}"
+    },
+    "cli.backups.warning_line" => {
+        en: "Warning: {warning}",
+        vi: "Cảnh báo: {warning}"
+    },
+    "cli.backups.col_provider" => { en: "PROVIDER", vi: "NHÀ CUNG CẤP" },
+    "cli.backups.col_status" => { en: "STATUS", vi: "TRẠNG THÁI" },
+    "cli.backups.col_age" => { en: "AGE", vi: "TUỔI" },
+    "cli.backups.col_cache" => { en: "CACHE", vi: "BỘ ĐỆM" },
+    "cli.backups.col_last_backup" => { en: "LAST BACKUP", vi: "SAO LƯU GẦN NHẤT" },
+    "cli.backups.state_not_found" => { en: "not detected", vi: "chưa phát hiện" },
+    "cli.backups.state_stale" => { en: "stale", vi: "cũ" },
+    "cli.backups.state_fresh" => { en: "fresh", vi: "mới" },
+    "cli.backups.stale_locks_header" => {
+        en: "Stale Backup Locks ({count}):",
+        vi: "Các tệp khóa sao lưu bị kẹt ({count}):"
+    },
+
+    // ── M3 History Chain Verification ──
+    "cli.history.chain_valid" => { en: "VALID", vi: "HỢP LỆ" },
+    "cli.history.chain_tampered" => { en: "TAMPERED", vi: "BỊ CAN THIỆP" },
+    "cli.history.chain_header" => {
+        en: "BLAKE3 Audit Chain: {status} (verified entries: {verified}, legacy unhashed: {legacy})",
+        vi: "Chuỗi kiểm toán BLAKE3: {status} (mục đã xác minh: {verified}, mục cũ chưa băm: {legacy})"
+    },
+    "cli.history.chain_broken_id" => {
+        en: "  First broken row ID: {id}",
+        vi: "  ID dòng bị lỗi đầu tiên: {id}"
+    },
+    "cli.history.chain_reason" => {
+        en: "  Reason: {reason}",
+        vi: "  Lý do: {reason}"
+    },
+    "cli.history.chain_failed_err" => {
+        en: "audit log hash chain verification failed: {reason}",
+        vi: "xác minh chuỗi băm nhật ký kiểm toán thất bại: {reason}"
+    },
+
+    // ── M3 Dev Models VRAM Fit & Dedupe ──
+    "cli.dev.models_dedupe_prompt" => {
+        en: "Deduplicate identical AI model weights via zero-copy CoW reflinks?",
+        vi: "Khử trùng lặp tệp trọng số mô hình AI giống nhau bằng CoW reflink không sao chép dữ liệu?"
+    },
+    "cli.dev.models_dedupe_aborted" => {
+        en: "AI model weight deduplication aborted",
+        vi: "đã hủy khử trùng lặp trọng số mô hình AI"
+    },
+    "cli.dev.vram_fit_ok" => { en: "Fits in VRAM", vi: "Vừa VRAM" },
+    "cli.dev.vram_fit_partial" => { en: "Partial Offload", vi: "Chia tải CPU" },
+    "cli.dev.vram_fit_oversized" => { en: "Oversized", vi: "Quá kích thước" },
+    "cli.dev.vram_fit_unknown" => { en: "Indeterminate", vi: "Chưa xác định" },
+    "cli.dev.vram_header" => {
+        en: "GGUF VRAM Fit Assessment (VRAM: {vram}, RAM: {ram}, unified: {unified}, models: {count})",
+        vi: "Đánh giá tương thích VRAM GGUF (VRAM: {vram}, RAM: {ram}, bộ nhớ hợp nhất: {unified}, mô hình: {count})"
+    },
+    "cli.dev.vram_empty" => {
+        en: "(no GGUF model files found)",
+        vi: "(không tìm thấy tệp mô hình GGUF nào)"
+    },
+    "cli.dev.col_fit" => { en: "VRAM FIT", vi: "TƯƠNG THÍCH" },
+    "cli.dev.col_weights" => { en: "WEIGHTS", vi: "TRỌNG SỐ" },
+    "cli.dev.col_est_mem" => { en: "EST. MEM", vi: "DỰ KIẾN" },
+    "cli.dev.redundant_quants_header" => {
+        en: "Redundant Quantizations Detected ({count}):",
+        vi: "Phát hiện bản lượng tử hóa dư thừa ({count}):"
+    },
+    "cli.dev.reflink_cloned" => { en: "COW-CLONED", vi: "ĐÃ REFLINK" },
+    "cli.dev.reflink_dry_run" => { en: "VERIFIED", vi: "ĐÃ KIỂM TRA" },
+    "cli.dev.reflink_already_linked" => { en: "ALREADY-LINKED", vi: "ĐÃ LIÊN KẾT" },
+    "cli.dev.reflink_digest_mismatch" => { en: "MISMATCH", vi: "KHÁC BĂM" },
+    "cli.dev.reflink_unsupported" => { en: "NO-COW", vi: "KHÔNG HỖ TRỢ COW" },
+    "cli.dev.reflink_protected" => { en: "PROTECTED", vi: "ĐƯỢC BẢO VỆ" },
+    "cli.dev.reflink_cancelled" => { en: "CANCELLED", vi: "ĐÃ HỦY" },
+    "cli.dev.models_dedupe_header" => {
+        en: "AI Model Weight Reflink Dedupe{mode_tag}: clusters={clusters}, cloned={cloned}, verified={verified}, skipped={skipped}, failed={failed}, reclaimed={reclaimed}",
+        vi: "Khử trùng lặp trọng số AI bằng reflink{mode_tag}: cụm={clusters}, đã clone={cloned}, đã kiểm={verified}, bỏ qua={skipped}, lỗi={failed}, thu hồi={reclaimed}"
+    },
+
+    // ── M3 Agent Quotas ──
+    "cli.agents.quota_kind_worktrees" => { en: "Idle Worktrees", vi: "Worktree nhàn rỗi" },
+    "cli.agents.quota_kind_transcripts" => { en: "Transcripts", vi: "Bản ghi hội thoại" },
+    "cli.agents.quota_kind_flight_vault" => { en: "Flight Vault", vi: "Kho Flight" },
+    "cli.agents.quota_kind_sandboxes" => { en: "Sandboxes", vi: "Sandbox" },
+    "cli.agents.quota_kind_caches" => { en: "Agent Caches", vi: "Bộ đệm tác nhân" },
+    "cli.agents.quotas_header" => {
+        en: "Agent Storage Quotas (harnesses: {harnesses}, violations: {violations}, candidates: {candidates}, protected: {protected}, reclaimable: {reclaimable})",
+        vi: "Hạn mức lưu trữ tác nhân AI (nền tảng: {harnesses}, vi phạm: {violations}, ứng viên: {candidates}, được bảo vệ: {protected}, có thể thu hồi: {reclaimable})"
+    },
+    "cli.agents.quotas_alert" => {
+        en: "Alert: {summary}",
+        vi: "Cảnh báo: {summary}"
+    },
+    "cli.agents.col_harness" => { en: "HARNESS", vi: "NỀN TẢNG" },
+    "cli.agents.col_worktrees" => { en: "WORKTREES", vi: "WORKTREE" },
+    "cli.agents.col_protected" => { en: "PROTECTED", vi: "BẢO VỆ" },
+    "cli.agents.col_transcripts" => { en: "TRANSCRIPTS", vi: "HỘI THOẠI" },
+    "cli.agents.col_vault" => { en: "VAULT", vi: "KHO VAULT" },
+    "cli.agents.col_caches" => { en: "CACHES", vi: "BỘ ĐỆM" },
+    "cli.agents.quotas_violations_header" => {
+        en: "Quota Violations ({count}):",
+        vi: "Các vi phạm hạn mức ({count}):"
+    },
+
+    // ── M3 Pre-Mutation Snapshot Rollback ──
+    "cli.recover.snapshot_ref_not_found" => {
+        en: "snapshot ref file '{ref}' not found",
+        vi: "không tìm thấy tệp tham chiếu bản chụp '{ref}'"
+    },
+    "cli.recover.snapshot_ref_invalid" => {
+        en: "invalid SnapshotRef JSON: {err}",
+        vi: "JSON SnapshotRef không hợp lệ: {err}"
+    },
+    "cli.recover.rollback_snapshot_prompt" => {
+        en: "Roll back pre-mutation snapshot ({provider} id={id}, root={root})?",
+        vi: "Khôi phục bản chụp trước đột biến ({provider} id={id}, gốc={root})?"
+    },
+    "cli.recover.rollback_snapshot_aborted" => {
+        en: "pre-mutation snapshot rollback aborted",
+        vi: "đã hủy khôi phục bản chụp trước đột biến"
+    },
+    "cli.recover.rollback_snapshot_header" => {
+        en: "Pre-mutation snapshot rollback ({provider} id={id}): {status}",
+        vi: "Khôi phục bản chụp trước đột biến ({provider} id={id}): {status}"
+    }
 }
 
 crate::i18n_plural_table! {

@@ -31,7 +31,7 @@ use crate::commands::scan_clean::{
 };
 use crate::commands::{
     ConfirmPolicy, clean_outcome_label, deletion_mode_label, load_paths_from_source,
-    resolve_cwd_path, run_command,
+    resolve_cwd_path, resolve_pre_mutation_mode, run_command, run_with_pre_mutation_mode,
 };
 use crate::output::{
     CliExitError, cli_tr, cli_tr_fmt, cli_tr_plural_fmt, current_cli_lang, format_bytes,
@@ -300,6 +300,8 @@ pub async fn run_uninstall(
         };
     }
 
+    let pre_mutation_override = resolve_pre_mutation_mode(args.snapshot, args.no_snapshot)?;
+
     if args.orphans {
         let events = run_command(backend, CoreCommand::ScanOrphanedAppData).await?;
         let mut entries = events
@@ -340,22 +342,32 @@ pub async fn run_uninstall(
         let app_identifier = args.app.ok_or_else(|| {
             CliExitError::usage("missing_app", cli_tr("cli.tools.reset_requires_app"))
         })?;
-        return run_app_factory_reset(
-            app_identifier,
-            args.dry_run,
-            args.yes,
-            json,
+        return run_with_pre_mutation_mode(
             backend,
-            confirm,
-            out,
+            pre_mutation_override,
+            args.dry_run,
+            run_app_factory_reset(
+                app_identifier,
+                args.dry_run,
+                args.yes,
+                json,
+                backend,
+                confirm,
+                out,
+            ),
         )
         .await;
     }
 
     if let Some(raw_target) = args.force {
         let target = resolve_cwd_path(raw_target)?;
-        return run_forced_uninstall(target, args.dry_run, args.yes, json, backend, confirm, out)
-            .await;
+        return run_with_pre_mutation_mode(
+            backend,
+            pre_mutation_override,
+            args.dry_run,
+            run_forced_uninstall(target, args.dry_run, args.yes, json, backend, confirm, out),
+        )
+        .await;
     }
 
     let Some(app_identifier) = args.app else {
@@ -465,15 +477,20 @@ pub async fn run_uninstall(
         }
     }
 
-    let events = run_command(
+    let events = run_with_pre_mutation_mode(
         backend,
-        CoreCommand::UninstallApp {
-            app_identifier,
-            remnants_only: args.remnants_only,
-            mode,
-            keep_data: args.keep_data,
-            selected_remnant_paths: None,
-        },
+        pre_mutation_override,
+        mode == DeletionMode::DryRun,
+        run_command(
+            backend,
+            CoreCommand::UninstallApp {
+                app_identifier,
+                remnants_only: args.remnants_only,
+                mode,
+                keep_data: args.keep_data,
+                selected_remnant_paths: None,
+            },
+        ),
     )
     .await?;
 

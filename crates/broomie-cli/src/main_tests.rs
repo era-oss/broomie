@@ -13088,3 +13088,626 @@ async fn cli_m1c_recover_additions_inline_unlock_and_paths_from_support() {
         );
     }
 }
+
+#[test]
+fn m3c_parse_staged_update_args_and_tty_progress_bar() {
+    use std::ffi::OsString;
+
+    assert_eq!(
+        crate::parse_staged_update_args([
+            OsString::from("broomie"),
+            OsString::from("status"),
+            OsString::from("--json"),
+        ])
+        .expect("normal args"),
+        None
+    );
+    assert_eq!(
+        crate::parse_staged_update_args([
+            OsString::from("broomie"),
+            OsString::from("--apply-staged-update"),
+            OsString::from("--manifest"),
+            OsString::from("/tmp/handoff.json"),
+        ])
+        .expect("space manifest"),
+        Some(PathBuf::from("/tmp/handoff.json"))
+    );
+    assert_eq!(
+        crate::parse_staged_update_args([
+            OsString::from("broomie"),
+            OsString::from("--apply-staged-update"),
+            OsString::from("--manifest=/tmp/handoff-eq.json"),
+        ])
+        .expect("equals manifest"),
+        Some(PathBuf::from("/tmp/handoff-eq.json"))
+    );
+    assert!(
+        crate::parse_staged_update_args([
+            OsString::from("broomie"),
+            OsString::from("--apply-staged-update"),
+        ])
+        .is_err(),
+        "--apply-staged-update without --manifest must fail"
+    );
+
+    let mut tty_renderer = crate::commands::status::CliProgressRenderer {
+        is_tty: true,
+        ..Default::default()
+    };
+    let mut tty_buf = Vec::new();
+    crate::commands::status::render_update_progress(
+        &mut tty_renderer,
+        &broomie_core::UpdateProgress {
+            stage: broomie_core::UpdateStage::Downloading,
+            downloaded_bytes: 512,
+            total_bytes: Some(1024),
+            detail: "broomie.tar.xz".to_string(),
+        },
+        &mut tty_buf,
+    );
+    let tty_out = String::from_utf8(tty_buf).expect("utf8");
+    assert!(tty_out.contains("50%"), "expected 50% bar: {tty_out}");
+    assert!(tty_out.contains('\r'), "expected TTY carriage return");
+
+    let mut pipe_renderer = crate::commands::status::CliProgressRenderer {
+        is_tty: false,
+        ..Default::default()
+    };
+    let mut pipe_buf = Vec::new();
+    crate::commands::status::render_update_progress(
+        &mut pipe_renderer,
+        &broomie_core::UpdateProgress {
+            stage: broomie_core::UpdateStage::Downloading,
+            downloaded_bytes: 512,
+            total_bytes: Some(1024),
+            detail: "broomie.tar.xz".to_string(),
+        },
+        &mut pipe_buf,
+    );
+    assert!(
+        pipe_buf.is_empty(),
+        "non-TTY stderr must not emit ANSI progress bar escapes"
+    );
+}
+
+#[tokio::test]
+async fn m3c_update_stage_only_channel_and_windows_msi_trampoline() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::default());
+    let sample_info = broomie_core::UpdateCheckInfo {
+        current_version: "1.1.0".to_string(),
+        latest_version: "1.2.0-beta.1".to_string(),
+        update_available: true,
+        release_url: "https://github.com/era-oss/broomie/releases/tag/v1.2.0-beta.1".to_string(),
+        asset_name: Some("broomie-cli-x86_64-unknown-linux-gnu.tar.xz".to_string()),
+        asset_url: Some(
+            "https://github.com/era-oss/broomie/releases/download/v1.2.0-beta.1/broomie.tar.xz"
+                .to_string(),
+        ),
+        sha256_url: Some(
+            "https://github.com/era-oss/broomie/releases/download/v1.2.0-beta.1/SHA256SUMS"
+                .to_string(),
+        ),
+        ..Default::default()
+    };
+
+    // 1. --channel beta --stage-only -y --json
+    let cli_stage = Cli::try_parse_from([
+        "broomie",
+        "update",
+        "--channel",
+        "beta",
+        "--stage-only",
+        "-y",
+        "--json",
+    ])
+    .expect("parse stage-only");
+    let Some(Commands::Update(args_stage)) = cli_stage.command else {
+        panic!("expected Update");
+    };
+    assert_eq!(args_stage.channel, Some(crate::cli::UpdateChannelArg::Beta));
+    assert!(args_stage.stage_only);
+
+    let mut stage_out = Vec::new();
+    let info_stage = sample_info.clone();
+    crate::commands::status::run_update_with_full_handlers(
+        args_stage,
+        true,
+        &backend,
+        &ConfirmPolicy::RefuseNonInteractive,
+        Some(PathBuf::from("/tmp/broomie")),
+        false,
+        move |_, _, _| Ok(info_stage),
+        move |_, _, _| unreachable!("apply_fn must not run for --stage-only"),
+        move |info, exe| {
+            Ok((
+                broomie_core::UpdateApplyResult {
+                    previous_version: info.current_version.clone(),
+                    new_version: info.latest_version.clone(),
+                    binary_path: exe.to_path_buf(),
+                    sha256_verified: "aa".repeat(32),
+                    method: broomie_core::UpdateMethod::BinarySwap,
+                    restart_required: true,
+                    relaunch_path: Some(PathBuf::from("/tmp/staged/broomie")),
+                    ..Default::default()
+                },
+                PathBuf::from("/tmp/state/update_handoff.json"),
+            ))
+        },
+        move |_| unreachable!("MSI trampoline must not run during --stage-only"),
+        &mut stage_out,
+    )
+    .await
+    .expect("stage-only succeeds");
+    let stage_json: serde_json::Value =
+        serde_json::from_slice(&stage_out).expect("stage-only json");
+    assert_eq!(stage_json["signature_verified"], true);
+    assert_eq!(stage_json["handoff_status"], "staged_pending_swap");
+    assert_eq!(
+        stage_json["staged_manifest"],
+        "/tmp/state/update_handoff.json"
+    );
+
+    // 2. --apply -y --json with pending_installer executes MSI trampoline hook
+    let cli_msi = Cli::try_parse_from(["broomie", "update", "--apply", "-y", "--json"])
+        .expect("parse msi apply");
+    let Some(Commands::Update(args_msi)) = cli_msi.command else {
+        panic!("expected Update");
+    };
+    let trampoline_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let trampoline_flag = Arc::clone(&trampoline_called);
+    let mut msi_out = Vec::new();
+    crate::commands::status::run_update_with_full_handlers(
+        args_msi,
+        true,
+        &backend,
+        &ConfirmPolicy::RefuseNonInteractive,
+        Some(PathBuf::from("C:/Program Files/Broomie/broomie.exe")),
+        false,
+        move |_, _, _| Ok(sample_info),
+        move |info, exe, mut pre_swap| {
+            pre_swap()?;
+            Ok(broomie_core::UpdateApplyResult {
+                previous_version: info.current_version.clone(),
+                new_version: info.latest_version.clone(),
+                binary_path: exe.to_path_buf(),
+                sha256_verified: "bb".repeat(32),
+                method: broomie_core::UpdateMethod::WindowsInstaller,
+                restart_required: true,
+                pending_installer: Some(PathBuf::from("C:/temp/broomie.msi")),
+                ..Default::default()
+            })
+        },
+        move |_, _| unreachable!("stage_fn must not run for --apply"),
+        move |applied| {
+            assert_eq!(
+                applied.pending_installer.as_deref(),
+                Some(std::path::Path::new("C:/temp/broomie.msi"))
+            );
+            trampoline_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        },
+        &mut msi_out,
+    )
+    .await
+    .expect("msi apply succeeds");
+    assert!(
+        trampoline_called.load(std::sync::atomic::Ordering::SeqCst),
+        "pending_installer must trigger MSI trampoline execution"
+    );
+    let msi_json: serde_json::Value = serde_json::from_slice(&msi_out).expect("msi json");
+    assert_eq!(msi_json["signature_verified"], true);
+    assert_eq!(msi_json["handoff_status"], "trampoline_spawned_msi");
+}
+
+#[tokio::test]
+async fn m3c_config_llm_lifecycle_and_no_api_key_flag_invariant() {
+    use broomie_core::platform::KeychainBackend;
+
+    // Security invariant: --api-key CLI argument MUST NEVER exist
+    assert!(
+        Cli::try_parse_from([
+            "broomie",
+            "config",
+            "llm",
+            "add",
+            "p1",
+            "--preset",
+            "openai-chat",
+            "--api-key",
+            "sk-leak"
+        ])
+        .is_err(),
+        "config llm add must reject --api-key flag"
+    );
+    assert!(
+        Cli::try_parse_from([
+            "broomie",
+            "config",
+            "llm",
+            "set-key",
+            "p1",
+            "--api-key",
+            "sk-leak"
+        ])
+        .is_err(),
+        "config llm set-key must reject --api-key flag"
+    );
+
+    let mock_backend = Arc::new(MockCoreBackend::default());
+    let backend: Arc<dyn CoreBackend> = mock_backend.clone();
+    let keychain = broomie_core::platform::MockKeychainBackend::new();
+
+    let run_llm = |argv: Vec<&str>, pwd: PasswordPolicy| {
+        let backend = backend.clone();
+        let kc = &keychain;
+        let cli = Cli::try_parse_from(&argv).expect("parse llm cmd");
+        let Some(Commands::Config(cfg_args)) = cli.command else {
+            panic!("expected Config");
+        };
+        let crate::cli::ConfigSubcommand::Llm(llm_args) = cfg_args.command else {
+            panic!("expected ConfigSubcommand::Llm");
+        };
+        let json = cli.json;
+        async move {
+            let mut out = Vec::new();
+            crate::commands::config_llm::run_config_llm_with_keychain(
+                llm_args,
+                json,
+                &backend,
+                &pwd,
+                kc,
+                |var| {
+                    if var == "MOCK_BYOK_ENV_KEY" {
+                        Some("sk-from-env-secret-123".to_string())
+                    } else {
+                        None
+                    }
+                },
+                &mut out,
+            )
+            .await
+            .map(|()| out)
+        }
+    };
+
+    // 1. Add profile from preset with overrides + --set-default
+    let add_out = run_llm(
+        vec![
+            "broomie",
+            "--json",
+            "config",
+            "llm",
+            "add",
+            "work-openai",
+            "--preset",
+            "openai-chat",
+            "--model",
+            "gpt-4.1-mini",
+            "--api-key-env",
+            "OPENAI_API_KEY",
+            "--network-policy",
+            "trusted-cloud-https",
+            "--set-default",
+        ],
+        PasswordPolicy::NonInteractive,
+    )
+    .await
+    .expect("llm add");
+    let add_val: serde_json::Value = serde_json::from_slice(&add_out).expect("add json");
+    assert_eq!(add_val["action"], "added");
+    assert_eq!(add_val["profile_id"], "work-openai");
+    assert_eq!(add_val["active_profile_id"], "work-openai");
+
+    // 2. Store key via --from-env
+    let env_out = run_llm(
+        vec![
+            "broomie",
+            "--json",
+            "config",
+            "llm",
+            "set-key",
+            "work-openai",
+            "--from-env",
+            "MOCK_BYOK_ENV_KEY",
+        ],
+        PasswordPolicy::NonInteractive,
+    )
+    .await
+    .expect("set-key --from-env");
+    let env_text = String::from_utf8(env_out).expect("utf8");
+    assert!(!env_text.contains("sk-from-env-secret-123"));
+    assert_eq!(
+        keychain
+            .get_secret(
+                broomie_core::config::BROOMIE_KEYCHAIN_SERVICE,
+                "llm_profile:work-openai"
+            )
+            .expect("get_secret")
+            .as_deref()
+            .map(String::as_str),
+        Some("sk-from-env-secret-123")
+    );
+
+    // 3. Store key via --stdin and masked TTY prompt
+    run_llm(
+        vec![
+            "broomie",
+            "--json",
+            "config",
+            "llm",
+            "set-key",
+            "work-openai",
+            "--stdin",
+        ],
+        PasswordPolicy::from_stdin("sk-stdin-secret-456\n"),
+    )
+    .await
+    .expect("set-key --stdin");
+    assert_eq!(
+        keychain
+            .get_secret(
+                broomie_core::config::BROOMIE_KEYCHAIN_SERVICE,
+                "llm_profile:work-openai"
+            )
+            .expect("get_secret")
+            .as_deref()
+            .map(String::as_str),
+        Some("sk-stdin-secret-456")
+    );
+
+    run_llm(
+        vec![
+            "broomie",
+            "--json",
+            "config",
+            "llm",
+            "set-key",
+            "work-openai",
+        ],
+        PasswordPolicy::scripted(["sk-tty-secret-789"]),
+    )
+    .await
+    .expect("set-key interactive tty");
+    assert_eq!(
+        keychain
+            .get_secret(
+                broomie_core::config::BROOMIE_KEYCHAIN_SERVICE,
+                "llm_profile:work-openai"
+            )
+            .expect("get_secret")
+            .as_deref()
+            .map(String::as_str),
+        Some("sk-tty-secret-789")
+    );
+
+    // Non-TTY without flags must fail
+    assert!(
+        run_llm(
+            vec![
+                "broomie",
+                "--json",
+                "config",
+                "llm",
+                "set-key",
+                "work-openai"
+            ],
+            PasswordPolicy::NonInteractive,
+        )
+        .await
+        .is_err()
+    );
+
+    // 4. List, use --enable, enable, disable, models, test
+    let list_out = run_llm(
+        vec!["broomie", "--json", "config", "llm", "list"],
+        PasswordPolicy::NonInteractive,
+    )
+    .await
+    .expect("llm list");
+    let list_str = String::from_utf8(list_out.clone()).expect("utf8");
+    assert!(!list_str.contains("sk-tty-secret-789"));
+    let list_val: serde_json::Value = serde_json::from_slice(&list_out).expect("list json");
+    assert_eq!(list_val["profiles"][0]["key_status"], "keychain");
+    assert_eq!(list_val["profiles"][0]["active"], true);
+
+    let use_out = run_llm(
+        vec![
+            "broomie",
+            "--json",
+            "config",
+            "llm",
+            "use",
+            "work-openai",
+            "--enable",
+        ],
+        PasswordPolicy::NonInteractive,
+    )
+    .await
+    .expect("llm use --enable");
+    let use_val: serde_json::Value = serde_json::from_slice(&use_out).expect("use json");
+    assert_eq!(use_val["enabled"], true);
+
+    let models_out = run_llm(
+        vec![
+            "broomie",
+            "--json",
+            "config",
+            "llm",
+            "models",
+            "work-openai",
+        ],
+        PasswordPolicy::NonInteractive,
+    )
+    .await
+    .expect("llm models");
+    let models_val: serde_json::Value = serde_json::from_slice(&models_out).expect("models json");
+    assert_eq!(models_val["profile_id"], "work-openai");
+    assert!(models_val["models"].is_array());
+
+    let test_out = run_llm(
+        vec!["broomie", "--json", "config", "llm", "test", "work-openai"],
+        PasswordPolicy::NonInteractive,
+    )
+    .await
+    .expect("llm test");
+    let test_val: serde_json::Value = serde_json::from_slice(&test_out).expect("test json");
+    assert_eq!(test_val["ok"], true);
+
+    let dis_out = run_llm(
+        vec!["broomie", "--json", "config", "llm", "disable"],
+        PasswordPolicy::NonInteractive,
+    )
+    .await
+    .expect("llm disable");
+    let dis_val: serde_json::Value = serde_json::from_slice(&dis_out).expect("disable json");
+    assert_eq!(dis_val["enabled"], false);
+
+    // 5. Remove clears keychain unless --keep-key
+    run_llm(
+        vec![
+            "broomie",
+            "--json",
+            "config",
+            "llm",
+            "remove",
+            "work-openai",
+        ],
+        PasswordPolicy::NonInteractive,
+    )
+    .await
+    .expect("llm remove");
+    assert_eq!(
+        keychain
+            .get_secret(
+                broomie_core::config::BROOMIE_KEYCHAIN_SERVICE,
+                "llm_profile:work-openai"
+            )
+            .expect("get_secret"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn m3c_track_ab_commands_and_pre_mutation_snapshot_flags() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let capture_backend = Arc::new(M1cCaptureBackend::new(
+        tmp.path(),
+        M1cBackendOverrides::default(),
+    ));
+    let backend: Arc<dyn CoreBackend> = capture_backend.clone();
+    let mut out = Vec::new();
+
+    // 1. backups status, dev models --vram-fit, dev models --dedupe, agents quotas, history --verify-chain
+    for argv in [
+        vec!["broomie", "--json", "backups", "status"],
+        vec!["broomie", "--json", "dev", "models", "--vram-fit"],
+        vec![
+            "broomie",
+            "--json",
+            "dev",
+            "models",
+            "--dedupe",
+            "--action",
+            "reflink",
+            "--dry-run",
+        ],
+        vec![
+            "broomie", "--json", "dev", "models", "--dedupe", "--action", "reflink", "-y",
+        ],
+        vec!["broomie", "--json", "agents", "quotas"],
+        vec!["broomie", "--json", "history", "--verify-chain"],
+    ] {
+        let cli = Cli::try_parse_from(&argv).expect("parse m3c cmd");
+        out.clear();
+        execute_cli_with_confirm(cli, backend.clone(), &ConfirmPolicy::AlwaysYes, &mut out)
+            .await
+            .unwrap_or_else(|e| panic!("exec {argv:?}: {e}"));
+        let _: serde_json::Value = serde_json::from_slice(&out).expect("valid json");
+    }
+
+    // 2. --snapshot and --no-snapshot mutual exclusion
+    for bad in [
+        vec!["broomie", "clean", "--snapshot", "--no-snapshot"],
+        vec!["broomie", "uninstall", "foo", "--snapshot", "--no-snapshot"],
+        vec!["broomie", "dupes", "--clean", "--snapshot", "--no-snapshot"],
+        vec![
+            "broomie",
+            "optimize",
+            "apply",
+            "opt.id",
+            "--snapshot",
+            "--no-snapshot",
+        ],
+    ] {
+        assert!(
+            Cli::try_parse_from(&bad).is_err(),
+            "conflicting snapshot flags must fail: {bad:?}"
+        );
+    }
+
+    // 3. --snapshot / --no-snapshot temporarily apply PreMutationMode via SaveConfig and restore
+    let clean_target = tmp.path().join("clean_target.tmp");
+    std::fs::write(&clean_target, b"hello").expect("write target");
+    drop(capture_backend.take_commands());
+    let list_file = tmp.path().join("paths.txt");
+    std::fs::write(&list_file, format!("{}\n", clean_target.display())).expect("write list");
+    let cli_snap = Cli::try_parse_from([
+        "broomie",
+        "--json",
+        "clean",
+        "--paths-from",
+        list_file.to_str().expect("utf8"),
+        "--snapshot",
+        "-y",
+    ])
+    .expect("parse clean --snapshot");
+    out.clear();
+    execute_cli_with_confirm(
+        cli_snap,
+        backend.clone(),
+        &ConfirmPolicy::AlwaysYes,
+        &mut out,
+    )
+    .await
+    .expect("clean --snapshot");
+    let new_cmds = capture_backend.take_commands();
+    assert!(
+        new_cmds.iter().any(|c| matches!(
+            c,
+            CoreCommand::SaveConfig(cfg)
+                if cfg.pre_mutation_policy.mode == broomie_core::PreMutationMode::ForceSnapshot
+        )),
+        "expected temporary SaveConfig(ForceSnapshot)"
+    );
+    assert_eq!(
+        backend.config().pre_mutation_policy.mode,
+        broomie_core::PreMutationMode::SmartDefault,
+        "original PreMutationMode must be restored after operation"
+    );
+
+    // 4. recover rollback-snapshot <REF> -y --json
+    let snap_ref = broomie_core::SnapshotRef {
+        provider: broomie_core::PreMutationSnapshotProvider::CowVault,
+        id: "snap-m3c-test".to_string(),
+        created_at_ms: 1_700_000_000_000,
+        label: "test".to_string(),
+        target_root: tmp.path().to_path_buf(),
+        rollback_supported: true,
+    };
+    let snap_json = snap_ref.to_json().expect("serialize snap_ref");
+    let cli_rb = Cli::try_parse_from([
+        "broomie",
+        "--json",
+        "recover",
+        "rollback-snapshot",
+        &snap_json,
+        "-y",
+    ])
+    .expect("parse rollback-snapshot");
+    out.clear();
+    execute_cli_with_confirm(cli_rb, backend.clone(), &ConfirmPolicy::AlwaysYes, &mut out)
+        .await
+        .expect("rollback-snapshot");
+    let rb_val: serde_json::Value = serde_json::from_slice(&out).expect("rb json");
+    assert_eq!(rb_val["succeeded"], true);
+}

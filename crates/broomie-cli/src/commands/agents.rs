@@ -2,8 +2,8 @@ use std::io::Write;
 use std::sync::Arc;
 
 use broomie_core::monitor::{
-    AgentNode, AgentRole, AgentState, AgentTreeSnapshot, AgentUsageReport, DuplicateMcpAlert,
-    ReapAction, ReapReport, UsageTokenTotals,
+    AgentNode, AgentQuotaReport, AgentQuotaResourceKind, AgentRole, AgentState, AgentTreeSnapshot,
+    AgentUsageReport, DuplicateMcpAlert, ReapAction, ReapReport, UsageTokenTotals,
 };
 use broomie_core::{
     AgentFlightSessionSummary, CoreBackend, CoreCommand, CoreEvent, FlightRewindReport,
@@ -58,7 +58,126 @@ pub async fn run(
         AgentsSubcommand::Flight(flight_args) => {
             run_flight(flight_args, json, confirm, backend, out).await
         }
+        AgentsSubcommand::Quotas => run_quotas(json, backend, out).await,
     }
+}
+
+fn quota_kind_label(kind: AgentQuotaResourceKind) -> &'static str {
+    match kind {
+        AgentQuotaResourceKind::IdleWorktrees => cli_tr("cli.agents.quota_kind_worktrees"),
+        AgentQuotaResourceKind::Transcripts => cli_tr("cli.agents.quota_kind_transcripts"),
+        AgentQuotaResourceKind::FlightVault => cli_tr("cli.agents.quota_kind_flight_vault"),
+        AgentQuotaResourceKind::StoppedSandboxes => cli_tr("cli.agents.quota_kind_sandboxes"),
+        AgentQuotaResourceKind::AgentCaches => cli_tr("cli.agents.quota_kind_caches"),
+    }
+}
+
+async fn run_quotas(
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let events = run_command(backend, CoreCommand::EvaluateAgentQuotas).await?;
+    let report: AgentQuotaReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::AgentQuotasEvaluated(rep) => Some(*rep),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "AgentQuotasEvaluated")],
+                )
+            )
+        })?;
+
+    if json {
+        return write_json(out, &report);
+    }
+
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.agents.quotas_header",
+            &[
+                ("harnesses", &format_number(report.harness_usages.len())),
+                ("violations", &format_number(report.violations.len())),
+                (
+                    "candidates",
+                    &format_number(report.reclaim_candidates.len())
+                ),
+                ("protected", &format_number(report.protected_items.len())),
+                ("reclaimable", &format_bytes(report.total_reclaimable_bytes)),
+            ],
+        )
+    )
+    .into_diagnostic()?;
+
+    if let Some(ref summary) = report.alert_summary {
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.agents.quotas_alert", &[("summary", summary)])
+        )
+        .into_diagnostic()?;
+    }
+
+    if !report.harness_usages.is_empty() {
+        writeln!(
+            out,
+            "{} {:>10} {:>10} {:>12} {:>12} {:>12}",
+            pad_display(cli_tr("cli.agents.col_harness"), 16),
+            cli_tr("cli.agents.col_worktrees"),
+            cli_tr("cli.agents.col_protected"),
+            cli_tr("cli.agents.col_transcripts"),
+            cli_tr("cli.agents.col_vault"),
+            cli_tr("cli.agents.col_caches"),
+        )
+        .into_diagnostic()?;
+        for h in &report.harness_usages {
+            writeln!(
+                out,
+                "{} {:>10} {:>10} {:>12} {:>12} {:>12}",
+                pad_display(&h.harness_id, 16),
+                h.total_worktrees,
+                h.protected_worktrees,
+                format_bytes(h.transcript_bytes),
+                format_bytes(h.flight_vault_bytes),
+                format_bytes(h.cache_bytes.saturating_add(h.sandbox_bytes)),
+            )
+            .into_diagnostic()?;
+        }
+    }
+
+    if !report.violations.is_empty() {
+        writeln!(out).into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.agents.quotas_violations_header",
+                &[("count", &format_number(report.violations.len()))],
+            )
+        )
+        .into_diagnostic()?;
+        for v in &report.violations {
+            writeln!(
+                out,
+                "  - [{} / {}] {} (reclaimable {})",
+                v.harness_id,
+                quota_kind_label(v.resource_kind),
+                v.summary,
+                format_bytes(v.reclaimable_bytes),
+            )
+            .into_diagnostic()?;
+        }
+    }
+
+    Ok(())
 }
 
 async fn run_list(
