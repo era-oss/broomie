@@ -256,9 +256,6 @@ impl RealCoreBackend {
         id: String,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         let storage = self.storage.clone();
         let id_bg = id.clone();
         let deleted = tokio::task::spawn_blocking(move || -> Result<bool, BroomieError> {
@@ -280,9 +277,6 @@ impl RealCoreBackend {
         watched_root: Option<PathBuf>,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         let db = self.storage.clone().ok_or_else(|| {
             BroomieError::Other("storage database is unavailable for recovery vault".to_string())
         })?;
@@ -369,9 +363,6 @@ impl RealCoreBackend {
         dry_run: bool,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only && !dry_run {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         let existing_storage = self.storage.clone();
         let db_path = self.paths.broomie_telemetry_db();
         let blocked = self.storage_newer_schema_blocked.clone();
@@ -409,9 +400,6 @@ impl RealCoreBackend {
         &self,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         let vault_cfg = self.effective_vault_config();
         let storage = self.storage.clone();
 
@@ -465,9 +453,6 @@ impl RealCoreBackend {
         dry_run: bool,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only && !dry_run {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         let guard = self.guard.clone();
         let report =
             tokio::task::spawn_blocking(move || -> Result<Mp4RepairReport, BroomieError> {
@@ -570,9 +555,6 @@ impl RealCoreBackend {
         dry_run: bool,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only && !dry_run {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         let paths = self.paths.clone();
         let (path, rule, warnings) = tokio::task::spawn_blocking(move || {
             install_validated_rule_toml(&paths, &filename, &raw_toml, dry_run)

@@ -6,20 +6,27 @@
 
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+#[cfg(feature = "http-client")]
+use std::io;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+#[cfg(feature = "http-client")]
 use std::time::Duration;
 
 use aho_corasick::{AhoCorasick, MatchKind};
+#[cfg(feature = "http-client")]
 use broomie_platform::http::{HttpClientError, HttpRequestOptions, SsrfPolicy, stream_to_writer};
 use broomie_platform::{
     StandardPaths, collect_mount_points_under, dir_device_id, is_container_or_vm_storage_path,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(feature = "http-client")]
 use tokio_util::sync::CancellationToken;
-use zeroize::{Zeroize, Zeroizing};
+#[cfg(feature = "http-client")]
+use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::error::AnalyzerError;
 
@@ -27,8 +34,11 @@ use crate::error::AnalyzerError;
 const MAX_INSPECT_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// Bounded max directory walk depth when searching for stale `.env` backups.
 const MAX_ENV_WALK_DEPTH: usize = 3;
+#[cfg(feature = "http-client")]
 const LIVE_SECRET_HTTP_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(feature = "http-client")]
 const LIVE_SECRET_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(feature = "http-client")]
 const LIVE_SECRET_MAX_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Severity level for a secret hygiene finding.
@@ -3106,12 +3116,14 @@ fn eval_cel_node(node: &CelNode, finding: &SecretHygieneFinding) -> bool {
     }
 }
 
+#[cfg(feature = "http-client")]
 struct LiveSecretEndpointSpec {
     url: &'static str,
     headers: Vec<(&'static str, Zeroizing<String>)>,
     user_agent: Option<&'static str>,
 }
 
+#[cfg(feature = "http-client")]
 fn build_live_secret_http_options(
     rule_id: &str,
     raw_token: &str,
@@ -3221,6 +3233,7 @@ fn build_live_secret_http_options(
     Ok(opts)
 }
 
+#[cfg(feature = "http-client")]
 fn execute_live_secret_http_probe(
     rule_id: &str,
     redacted_preview: String,
@@ -3295,11 +3308,25 @@ fn execute_live_secret_http_probe(
 /// Never logs or includes `raw_token` in the returned [`LiveSecretVerificationResult`].
 pub fn verify_live_secret(rule_id: &str, raw_token: &str) -> LiveSecretVerificationResult {
     let redacted_preview = redact_secret(raw_token);
-    let opts = match build_live_secret_http_options(rule_id, raw_token) {
-        Ok(opts) => opts,
-        Err(err_res) => return err_res,
-    };
-    execute_live_secret_http_probe(rule_id, redacted_preview, opts, &CancellationToken::new())
+    #[cfg(feature = "http-client")]
+    {
+        let opts = match build_live_secret_http_options(rule_id, raw_token) {
+            Ok(opts) => opts,
+            Err(err_res) => return err_res,
+        };
+        execute_live_secret_http_probe(rule_id, redacted_preview, opts, &CancellationToken::new())
+    }
+    #[cfg(not(feature = "http-client"))]
+    {
+        LiveSecretVerificationResult {
+            rule_id: rule_id.to_string(),
+            redacted_preview,
+            status: LiveVerificationStatus::UnsupportedRule,
+            http_status: None,
+            detail: "live HTTP verification is disabled when compiled without `http-client`"
+                .to_string(),
+        }
+    }
 }
 
 /// Backwards-compatible alias for [`verify_live_secret`].
@@ -3481,6 +3508,7 @@ mod tests {
         assert!(!is_remote_cleartext_http("http://127.0.0.1:8080/mcp"));
     }
 
+    #[cfg(feature = "http-client")]
     #[test]
     fn live_secret_http_options_enforce_https_ssrf_redirects_and_all_supported_rules() {
         let cases = [
@@ -3602,6 +3630,7 @@ mod tests {
         assert_eq!(empty.status, LiveVerificationStatus::UnsupportedRule);
     }
 
+    #[cfg(feature = "http-client")]
     #[test]
     fn live_secret_http_probe_blocks_ssrf_streams_statuses_and_enforces_limits() {
         use broomie_platform::http::IpCidr;

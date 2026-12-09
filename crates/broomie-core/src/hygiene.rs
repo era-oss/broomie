@@ -213,7 +213,7 @@ pub fn render_schtasks_hygiene_args(
             task_cmd,
         ]
     } else {
-        let days = (hours / 24).clamp(1, 365);
+        let days = hours.div_ceil(24).clamp(1, 365);
         vec![
             "/Create".to_string(),
             "/F".to_string(),
@@ -226,6 +226,17 @@ pub fn render_schtasks_hygiene_args(
             "/TR".to_string(),
             task_cmd,
         ]
+    }
+}
+
+fn macos_launchctl_gui_domain() -> String {
+    #[cfg(unix)]
+    {
+        format!("gui/{}", nix::unistd::geteuid().as_raw())
+    }
+    #[cfg(not(unix))]
+    {
+        "gui/501".to_string()
     }
 }
 
@@ -340,7 +351,11 @@ pub fn install_hygiene_timer_with_runner(
                 render_launchd_hygiene_plist(exe_path, profile_name, hours),
             )?;
             let plist_str = plist_path.to_string_lossy().into_owned();
-            runner.run("launchctl", &["load", "-w", &plist_str])?;
+            let domain = macos_launchctl_gui_domain();
+            if let Err(err) = runner.run("launchctl", &["bootout", &domain, &plist_str]) {
+                tracing::debug!(%err, "launchctl bootout before bootstrap returned error (best-effort)");
+            }
+            runner.run("launchctl", &["bootstrap", &domain, &plist_str])?;
 
             Ok(TimerStatus {
                 installed: true,
@@ -443,8 +458,9 @@ pub fn uninstall_hygiene_timer_with_runner(
         OsKind::MacOs { .. } => {
             let plist_path = launchd_plist_path(paths, profile_name);
             let plist_str = plist_path.to_string_lossy().into_owned();
-            if let Err(err) = runner.run("launchctl", &["unload", "-w", &plist_str]) {
-                tracing::debug!(%err, "launchctl unload returned error during hygiene uninstall");
+            let domain = macos_launchctl_gui_domain();
+            if let Err(err) = runner.run("launchctl", &["bootout", &domain, &plist_str]) {
+                tracing::debug!(%err, "launchctl bootout returned error during hygiene uninstall");
             }
             if plist_path.exists() {
                 std::fs::remove_file(&plist_path)?;
@@ -495,6 +511,18 @@ fn is_schtasks_missing_error(msg: &str) -> bool {
         || lower.contains("not exist")
         || lower.contains("not found")
         || lower.contains("no such")
+        || lower.contains("0x80070002")
+        || lower.contains("nicht finden")
+        || lower.contains("nicht vorhanden")
+        || lower.contains("existiert nicht")
+        || lower.contains("introuvable")
+        || lower.contains("n'existe pas")
+        || lower.contains("no se encuentra")
+        || lower.contains("encontrar el archivo")
+        || lower.contains("no existe")
+        || msg.contains("見つかりません")
+        || msg.contains("找不到")
+        || msg.contains("不存在")
 }
 
 fn parse_systemd_hygiene_interval_minutes(content: &str) -> Option<u64> {
@@ -648,6 +676,16 @@ pub fn parse_schtasks_query_list(raw: &str) -> (Option<bool>, Option<String>, Op
     let mut next_run: Option<String> = None;
     let mut last_run: Option<String> = None;
 
+    // Locale-independent `<Enabled>true|false</Enabled>` support when querying `schtasks /XML`.
+    if raw.contains("<Enabled>") {
+        let lower_raw = raw.to_ascii_lowercase();
+        if lower_raw.contains("<enabled>false</enabled>") {
+            active = Some(false);
+        } else if lower_raw.contains("<enabled>true</enabled>") {
+            active = Some(true);
+        }
+    }
+
     for line in raw.lines() {
         let Some((key, val)) = line.split_once(':') else {
             continue;
@@ -655,21 +693,46 @@ pub fn parse_schtasks_query_list(raw: &str) -> (Option<bool>, Option<String>, Op
         let key_norm = key.trim().to_ascii_lowercase();
         let val_norm = val.trim();
         match key_norm.as_str() {
-            "status" | "scheduled task state" => {
+            "status"
+            | "scheduled task state"
+            | "statut"
+            | "état de la tâche planifiée"
+            | "estado"
+            | "zustand"
+            | "状態" => {
                 let lower = val_norm.to_ascii_lowercase();
-                if lower.contains("disabled") {
+                if lower.contains("disabled")
+                    || lower.contains("deaktiviert")
+                    || lower.contains("désactiv")
+                    || lower.contains("deshabilit")
+                    || val_norm.contains("無効")
+                {
                     active = Some(false);
                 } else if lower.contains("ready")
                     || lower.contains("running")
                     || lower.contains("enabled")
+                    || lower.contains("bereit")
+                    || lower.contains("wird ausgeführt")
+                    || lower.contains("prêt")
+                    || lower.contains("listo")
+                    || val_norm.contains("準備完了")
+                    || val_norm.contains("実行中")
                 {
                     active = Some(true);
                 }
             }
-            "next run time" => {
+            "next run time"
+            | "nächste laufzeit"
+            | "prochaine exécution"
+            | "próxima ejecución"
+            | "次回実行時刻" => {
                 next_run = normalize_non_empty_scheduler_ts(val_norm);
             }
-            "last run time" => {
+            "last run time"
+            | "letzte laufzeit"
+            | "dernière exécution"
+            | "última ejecución"
+            | "前回実行時刻" => {
                 last_run = normalize_non_empty_scheduler_ts(val_norm);
             }
             _ => {}
@@ -813,30 +876,40 @@ fn hygiene_timer_status_inner(
         }
         OsKind::Windows { .. } => {
             let task_name = windows_task_name(profile_name);
-            if (cfg!(target_os = "windows") || query_live_scheduler)
-                && let Ok(out) = runner.run(
-                    "schtasks",
-                    &["/Query", "/TN", &task_name, "/FO", "LIST", "/V"],
-                )
-            {
-                let (active, next_run_at, scheduler_last_run) = parse_schtasks_query_list(&out);
-                return Ok(TimerStatus {
-                    installed: true,
-                    backend: "windows-task-scheduler".to_string(),
-                    unit_path: None,
-                    interval_minutes: None,
-                    detail: if out.is_empty() {
-                        format!("Scheduled task {task_name} present")
-                    } else {
-                        out.lines()
-                            .next()
-                            .unwrap_or("Scheduled task present")
-                            .to_string()
-                    },
-                    active: active.or(Some(true)),
-                    last_run_at: recorded_last_run.or(scheduler_last_run),
-                    next_run_at,
-                });
+            if cfg!(target_os = "windows") || query_live_scheduler {
+                let xml_out = runner
+                    .run("schtasks", &["/Query", "/TN", &task_name, "/XML"])
+                    .ok();
+                let list_out = runner
+                    .run(
+                        "schtasks",
+                        &["/Query", "/TN", &task_name, "/FO", "LIST", "/V"],
+                    )
+                    .ok();
+                if let Some(out) = list_out.as_ref().or(xml_out.as_ref()) {
+                    let (list_active, next_run_at, scheduler_last_run) =
+                        parse_schtasks_query_list(out);
+                    let xml_active = xml_out
+                        .as_deref()
+                        .and_then(|x| parse_schtasks_query_list(x).0);
+                    return Ok(TimerStatus {
+                        installed: true,
+                        backend: "windows-task-scheduler".to_string(),
+                        unit_path: None,
+                        interval_minutes: None,
+                        detail: if out.is_empty() {
+                            format!("Scheduled task {task_name} present")
+                        } else {
+                            out.lines()
+                                .next()
+                                .unwrap_or("Scheduled task present")
+                                .to_string()
+                        },
+                        active: xml_active.or(list_active).or(Some(true)),
+                        last_run_at: recorded_last_run.or(scheduler_last_run),
+                        next_run_at,
+                    });
+                }
             }
             Ok(TimerStatus {
                 installed: false,
@@ -1580,5 +1653,27 @@ dry_run_only = false
             DeletionMode::Permanent
         );
         assert_eq!(sweep.effective_deletion_mode(true), DeletionMode::DryRun);
+    }
+
+    #[test]
+    fn windows_schtasks_rounds_up_above_24h_and_parses_locale_independent_xml() {
+        let args_36h =
+            render_schtasks_hygiene_args(Path::new(r"C:\Broomie\broomie.exe"), "daily-safe", 36);
+        let mo_pos = args_36h
+            .iter()
+            .position(|a| a == "/MO")
+            .expect("/MO present");
+        assert_eq!(args_36h[mo_pos + 1], "2", "36h must not floor to 24h (1d)");
+        assert!(args_36h.contains(&"DAILY".to_string()));
+
+        let xml_disabled = "<Task><Settings><Enabled>false</Enabled></Settings></Task>";
+        assert_eq!(parse_schtasks_query_list(xml_disabled).0, Some(false));
+
+        let german_list = "Aufgabenname: \\BroomieHygiene-daily-safe\nStatus: Bereit\n";
+        assert_eq!(parse_schtasks_query_list(german_list).0, Some(true));
+        assert!(is_schtasks_missing_error(
+            "FEHLER: Das System kann die angegebene Datei nicht finden."
+        ));
+        assert!(!is_schtasks_missing_error("FEHLER: Zugriff verweigert."));
     }
 }

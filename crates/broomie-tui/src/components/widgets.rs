@@ -795,6 +795,7 @@ pub fn format_startup_backend_label(backend: StartupBackend, lang: Language) -> 
 pub fn format_autostart_backend_label(backend: AutoStartBackend) -> &'static str {
     match backend {
         AutoStartBackend::LinuxXdgAutostart => "Linux XDG Autostart",
+        AutoStartBackend::LinuxSystemdUser => "Linux systemd --user",
         AutoStartBackend::MacOsLaunchAgent => "macOS LaunchAgent",
         AutoStartBackend::WindowsRegistryRun => "Windows Registry Run",
     }

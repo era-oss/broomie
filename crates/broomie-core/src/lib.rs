@@ -26,6 +26,7 @@ pub mod sleep_mode;
 pub mod slim;
 pub mod smart_care;
 pub mod touchid;
+pub mod ui_model;
 pub mod update;
 pub mod update_install;
 pub mod upgrade;
@@ -50,12 +51,13 @@ pub use broomie_platform as platform;
 pub use broomie_recovery as recovery;
 pub use broomie_storage as storage;
 
+pub use broomie_platform::permissions::SystemPermissionsSnapshot;
 pub use config::{
     BroomieConfig, CustomDiskActionHook, DEFAULT_DEV_CACHE_SWEEP_INTERVAL_HOURS,
     DEFAULT_DEV_CACHE_SWEEP_STALE_DAYS, DEV_CACHE_SWEEP_PROFILE_NAME, DeletionMode,
     ElevationPreference, HYGIENE_CADENCE_HOURS, HygieneProfile, IconSet, Language,
     MediaSelectionLearningConfig, ScanProfile, ThemeKind, UiMode, default_dev_cache_sweep_profile,
-    default_hygiene_profiles,
+    default_hygiene_profiles, detect_system_language,
 };
 pub use daemon::{
     BROOMIE_DAEMON_CHILD_ENV, BROOMIE_DAEMON_SOCKET_ENV, BROOMIE_NO_DAEMON_ENV, BackgroundJobInfo,
@@ -67,7 +69,8 @@ pub use daemon::{
     daemon_protocol_schema, ensure_daemon_pid_stopped, ensure_secure_socket_dir,
     extract_safe_ndjson_envelope, force_stop_running_daemon, init_startup_exe,
     is_idempotent_retryable_command, prepare_daemon_for_self_update, resolve_daemon_endpoint,
-    resolve_daemon_spawn_exe, resolve_daemon_spawn_exe_with, spawn_detached_daemon, startup_exe,
+    resolve_daemon_spawn_exe, resolve_daemon_spawn_exe_with, spawn_detached_daemon,
+    spawn_detached_daemon_with_headless, startup_exe,
 };
 pub use diagnostics::{
     BreadcrumbKind, BreadcrumbStore, CLEAN_FAILED_ERROR_CODE, DEFAULT_BREADCRUMB_CAPACITY,
@@ -89,10 +92,11 @@ pub use engine::MockCoreBackend;
 pub use engine::{RealCoreBackend, parse_virustotal_file_json};
 pub use error::{BroomieError, SafetyError, is_daemon_busy_error_message};
 pub use events::{
-    AgentFlightSessionSummary, BackendMode, BackendRuntimeInfo, CleanItemOutcome, CleanSummary,
-    CoreBackend, CoreCommand, CoreEvent, DaemonControl, DatasetPackKind, DatasetStatusEntry,
-    DevInfraInventory, FlightRewindReport, HelperServiceStatus, RecoverySessionSummary,
-    ScanSummary, VirusTotalHashVerdict, WslVhdxCompactReport, scan_dedup_key,
+    AccessClass, AgentFlightSessionSummary, BackendMode, BackendRuntimeInfo, CleanItemOutcome,
+    CleanSummary, CommandDomain, CommandPolicy, CoreBackend, CoreCommand, CoreEvent, DaemonControl,
+    DatasetPackKind, DatasetStatusEntry, DevInfraInventory, FlightRewindReport, HelperEbpfMode,
+    HelperServiceCapabilities, HelperServiceStatus, RecoverySessionSummary, ScanSummary,
+    VirusTotalHashVerdict, WslVhdxCompactReport, scan_dedup_key,
 };
 pub use explainer::{ExplainerKind, PlainEnglishExplanation, explain_entity};
 pub use hidden_insights::{

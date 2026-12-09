@@ -667,7 +667,15 @@ fn parse_vss_locale_number(num_raw: &str) -> Option<f64> {
 
 fn parse_vss_size_bytes(raw: &str) -> (Option<u64>, bool) {
     let trimmed = raw.trim();
-    if trimmed.to_ascii_uppercase().contains("UNBOUNDED") {
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.contains("UNBOUNDED")
+        || upper.contains("UNBEGRENZT")
+        || upper.contains("ILLIMIT")
+        || upper.contains("ILIMITAD")
+        || upper.contains("SIN L")
+        || trimmed.contains("制限なし")
+        || trimmed.contains("無制限")
+    {
         return (None, true);
     }
     let mut parts = trimmed.split_whitespace();
@@ -681,11 +689,11 @@ fn parse_vss_size_bytes(raw: &str) -> (Option<u64>, bool) {
         return (None, false);
     };
     let mult = match unit_raw.to_ascii_lowercase().as_str() {
-        "b" | "bytes" => 1.0,
-        "kb" | "kib" => 1024.0,
-        "mb" | "mib" => 1024.0 * 1024.0,
-        "gb" | "gib" => 1024.0 * 1024.0 * 1024.0,
-        "tb" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "b" | "bytes" | "byte" | "o" | "octets" | "octet" => 1.0,
+        "kb" | "kib" | "ko" | "kio" => 1024.0,
+        "mb" | "mib" | "mo" | "mio" => 1024.0 * 1024.0,
+        "gb" | "gib" | "go" | "gio" => 1024.0 * 1024.0 * 1024.0,
+        "tb" | "tib" | "to" | "tio" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
         _ => return (None, false),
     };
     (Some((val * mult).round() as u64), false)
@@ -709,12 +717,14 @@ pub fn parse_vss_shadowstorage_output(output: &str) -> Vec<VssShadowStorageInfo>
     let mut cur_allocated: Option<u64> = None;
     let mut cur_max: Option<u64> = None;
     let mut cur_unbounded = false;
+    let mut size_field_idx: u8 = 0;
 
     let flush = |entries: &mut Vec<VssShadowStorageInfo>,
                  vol: &mut Option<String>,
                  alloc: &mut Option<u64>,
                  max_b: &mut Option<u64>,
-                 unbounded: &mut bool| {
+                 unbounded: &mut bool,
+                 field_idx: &mut u8| {
         if let Some(v) = vol.take() {
             entries.push(VssShadowStorageInfo {
                 volume: v,
@@ -726,6 +736,7 @@ pub fn parse_vss_shadowstorage_output(output: &str) -> Vec<VssShadowStorageInfo>
         *alloc = None;
         *max_b = None;
         *unbounded = false;
+        *field_idx = 0;
     };
 
     for raw_line in output.lines() {
@@ -734,26 +745,68 @@ pub fn parse_vss_shadowstorage_output(output: &str) -> Vec<VssShadowStorageInfo>
             continue;
         }
         let lower = line.to_ascii_lowercase();
-        if lower.starts_with("for volume:") {
-            flush(
-                &mut entries,
-                &mut cur_volume,
-                &mut cur_allocated,
-                &mut cur_max,
-                &mut cur_unbounded,
-            );
-            cur_volume = extract_drive_token(line);
-        } else if lower.starts_with("allocated shadow copy storage space:")
-            && let Some((_, rhs)) = line.split_once(':')
-        {
-            let (bytes, _) = parse_vss_size_bytes(rhs);
-            cur_allocated = bytes;
-        } else if lower.starts_with("maximum shadow copy storage space:")
-            && let Some((_, rhs)) = line.split_once(':')
-        {
-            let (bytes, unb) = parse_vss_size_bytes(rhs);
-            cur_max = bytes;
-            cur_unbounded = unb;
+        let is_volume_header = lower.starts_with("for volume:")
+            || ((line.contains(r"\\?\Volume{") || line.contains("Volume{"))
+                && extract_drive_token(line).is_some()
+                && cur_volume.as_deref() != extract_drive_token(line).as_deref()
+                && !line.split_once(':').is_some_and(|(_, rhs)| {
+                    let (b, u) = parse_vss_size_bytes(rhs);
+                    b.is_some() || u
+                }));
+        if is_volume_header {
+            // `vssadmin` sometimes prints "For volume: ..." followed by "Shadow Copy Storage volume: ...".
+            let vol_tok = extract_drive_token(line);
+            if lower.starts_with("for volume:") || cur_volume.is_none() || size_field_idx >= 3 {
+                flush(
+                    &mut entries,
+                    &mut cur_volume,
+                    &mut cur_allocated,
+                    &mut cur_max,
+                    &mut cur_unbounded,
+                    &mut size_field_idx,
+                );
+                cur_volume = vol_tok;
+            }
+            continue;
+        }
+        if lower.starts_with("shadow copy storage volume:") {
+            continue;
+        }
+
+        if let Some((_, rhs)) = line.split_once(':') {
+            if lower.starts_with("used shadow copy storage space:") {
+                size_field_idx = size_field_idx.max(1);
+            } else if lower.starts_with("allocated shadow copy storage space:") {
+                let (bytes, _) = parse_vss_size_bytes(rhs);
+                cur_allocated = bytes;
+                size_field_idx = size_field_idx.max(2);
+            } else if lower.starts_with("maximum shadow copy storage space:") {
+                let (bytes, unb) = parse_vss_size_bytes(rhs);
+                cur_max = bytes;
+                cur_unbounded = unb;
+                size_field_idx = 3;
+            } else if cur_volume.is_some() {
+                // Locale-independent positional fallback inside each `vssadmin` block:
+                // 0 = Used space, 1 = Allocated space, 2 = Maximum space.
+                let (bytes, unb) = parse_vss_size_bytes(rhs);
+                if bytes.is_some() || unb {
+                    match size_field_idx {
+                        0 => {
+                            size_field_idx = 1;
+                        }
+                        1 => {
+                            cur_allocated = bytes;
+                            size_field_idx = 2;
+                        }
+                        2 => {
+                            cur_max = bytes;
+                            cur_unbounded = unb;
+                            size_field_idx = 3;
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
     }
     flush(
@@ -762,6 +815,7 @@ pub fn parse_vss_shadowstorage_output(output: &str) -> Vec<VssShadowStorageInfo>
         &mut cur_allocated,
         &mut cur_max,
         &mut cur_unbounded,
+        &mut size_field_idx,
     );
     entries
 }
@@ -1343,4 +1397,37 @@ pub fn execute_wsl_vhdx_compaction_with_runner(
         sparse_vhd_enabled,
         notes,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vss_shadowstorage_parser_supports_german_and_french_locales() {
+        let german = "\
+Für Volume: (C:)\\\\?\\Volume{11111111-1111-1111-1111-111111111111}\\\n\
+Schattenkopie-Speichervolume: (C:)\\\\?\\Volume{11111111-1111-1111-1111-111111111111}\\\n\
+  Verwendeter Schattenkopie-Speicherbereich: 5,50 GB\n\
+  Zugewiesener Schattenkopie-Speicherbereich: 12,0 GB\n\
+  Maximaler Schattenkopie-Speicherbereich: UNBEGRENZT\n";
+        let de_entries = parse_vss_shadowstorage_output(german);
+        assert_eq!(de_entries.len(), 1);
+        assert_eq!(de_entries[0].volume, "C:");
+        assert!(de_entries[0].unbounded);
+        assert!(de_entries[0].allocated_bytes >= 11 * 1024 * 1024 * 1024);
+        assert!(build_vss_shadowstorage_recommendation(&de_entries).is_some());
+
+        let french = "\
+Pour le volume : (D:)\\\\?\\Volume{22222222-2222-2222-2222-222222222222}\\\n\
+  Espace de stockage de cliché instantané utilisé : 1,00 Go\n\
+  Espace de stockage de cliché instantané alloué : 2,00 Go\n\
+  Espace de stockage de cliché instantané maximum : 10,00 Go\n";
+        let fr_entries = parse_vss_shadowstorage_output(french);
+        assert_eq!(fr_entries.len(), 1);
+        assert_eq!(fr_entries[0].volume, "D:");
+        assert!(!fr_entries[0].unbounded);
+        assert_eq!(fr_entries[0].max_bytes, Some(10 * 1024 * 1024 * 1024));
+    }
 }

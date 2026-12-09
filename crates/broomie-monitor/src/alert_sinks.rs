@@ -14,8 +14,10 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+#[cfg(feature = "http-client")]
 use std::time::Duration;
 
+#[cfg(feature = "http-client")]
 use broomie_platform::http::{
     HttpClientError, HttpRequestOptions, IpCidr, SsrfPolicy, execute as execute_http,
 };
@@ -23,6 +25,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
+#[cfg(feature = "http-client")]
 use tokio_util::sync::CancellationToken;
 
 use crate::network_anomalies::AlertSeverity;
@@ -30,7 +33,9 @@ use crate::triggers::{TriggerAlertEvent, TriggerMetric};
 
 const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 3_000;
+#[cfg(feature = "http-client")]
 const MAX_ALERT_RESPONSE_BYTES: u64 = 64 * 1024;
+#[cfg(feature = "http-client")]
 const TELEGRAM_DEFAULT_API_BASE: &str = "https://api.telegram.org";
 
 /// Errors produced while validating, formatting, or delivering push alerts.
@@ -43,6 +48,7 @@ pub enum AlertSinkError {
     #[error("invalid private CIDR `{cidr}`: {reason}")]
     InvalidCidr { cidr: String, reason: String },
     /// Pure-Rust HTTP transport, SSRF, timeout, or cancellation failure.
+    #[cfg(feature = "http-client")]
     #[error("alert HTTP transport error: {0}")]
     Http(#[from] HttpClientError),
     /// Remote alert endpoint returned a non-2xx HTTP status code.
@@ -275,6 +281,7 @@ impl AlertDeliveryPolicy {
     }
 
     /// Builds a [`SsrfPolicy`] from `allowed_private_cidrs`, rejecting invalid CIDR strings.
+    #[cfg(feature = "http-client")]
     pub fn build_ssrf_policy(&self) -> Result<SsrfPolicy, AlertSinkError> {
         let mut parsed = Vec::with_capacity(self.allowed_private_cidrs.len());
         for raw in &self.allowed_private_cidrs {
@@ -391,6 +398,7 @@ pub struct AlertSinkBatchOutcome {
     pub result: Result<AlertDeliveryReceipt, AlertSinkError>,
 }
 
+#[cfg(feature = "http-client")]
 const fn severity_label(severity: AlertSeverity) -> &'static str {
     match severity {
         AlertSeverity::Info => "info",
@@ -399,6 +407,7 @@ const fn severity_label(severity: AlertSeverity) -> &'static str {
     }
 }
 
+#[cfg(feature = "http-client")]
 const fn severity_upper(severity: AlertSeverity) -> &'static str {
     match severity {
         AlertSeverity::Info => "INFO",
@@ -407,6 +416,7 @@ const fn severity_upper(severity: AlertSeverity) -> &'static str {
     }
 }
 
+#[cfg(feature = "http-client")]
 const fn default_ntfy_priority(severity: AlertSeverity) -> u8 {
     match severity {
         AlertSeverity::Info => 3,
@@ -415,6 +425,7 @@ const fn default_ntfy_priority(severity: AlertSeverity) -> u8 {
     }
 }
 
+#[cfg(feature = "http-client")]
 const fn default_gotify_priority(severity: AlertSeverity) -> u8 {
     match severity {
         AlertSeverity::Info => 2,
@@ -423,6 +434,7 @@ const fn default_gotify_priority(severity: AlertSeverity) -> u8 {
     }
 }
 
+#[cfg(feature = "http-client")]
 const fn discord_embed_color(severity: AlertSeverity) -> u32 {
     match severity {
         AlertSeverity::Info => 0x34_98_DB,
@@ -431,6 +443,7 @@ const fn discord_embed_color(severity: AlertSeverity) -> u32 {
     }
 }
 
+#[cfg(feature = "http-client")]
 fn sanitize_header_value(raw: &str) -> String {
     raw.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -439,6 +452,7 @@ fn sanitize_header_value(raw: &str) -> String {
         .to_string()
 }
 
+#[cfg(feature = "http-client")]
 fn validate_non_empty_url(raw: &str, label: &str) -> Result<String, AlertSinkError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
@@ -449,6 +463,7 @@ fn validate_non_empty_url(raw: &str, label: &str) -> Result<String, AlertSinkErr
     Ok(trimmed.to_string())
 }
 
+#[cfg(feature = "http-client")]
 fn validate_no_control(raw: &str, label: &str) -> Result<String, AlertSinkError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
@@ -459,6 +474,7 @@ fn validate_no_control(raw: &str, label: &str) -> Result<String, AlertSinkError>
     Ok(trimmed.to_string())
 }
 
+#[cfg(feature = "http-client")]
 fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
@@ -484,6 +500,7 @@ fn encode_base64(input: &[u8]) -> String {
     out
 }
 
+#[cfg(feature = "http-client")]
 fn escape_html(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -497,6 +514,7 @@ fn escape_html(raw: &str) -> String {
     out
 }
 
+#[cfg(feature = "http-client")]
 fn normalize_gotify_endpoint(server_url: &str) -> Result<String, AlertSinkError> {
     let trimmed = validate_non_empty_url(server_url, "gotify.server_url")?;
     let no_trailing = trimmed.trim_end_matches('/');
@@ -507,6 +525,7 @@ fn normalize_gotify_endpoint(server_url: &str) -> Result<String, AlertSinkError>
     }
 }
 
+#[cfg(feature = "http-client")]
 fn build_telegram_endpoint(
     api_base_url: Option<&str>,
     bot_token: &str,
@@ -531,6 +550,7 @@ fn build_telegram_endpoint(
     ))
 }
 
+#[cfg(feature = "http-client")]
 fn format_plain_summary(alert: &AlertNotification) -> String {
     let mut parts = vec![format!(
         "[{}] {}",
@@ -552,6 +572,7 @@ fn format_plain_summary(alert: &AlertNotification) -> String {
 ///
 /// Exposed for deterministic unit verification of every sink's URL, headers, body payload,
 /// `https_only`, and [`SsrfPolicy`] configuration.
+#[cfg(feature = "http-client")]
 pub fn build_sink_http_request(
     sink: &AlertSinkConfig,
     alert: &AlertNotification,
@@ -827,6 +848,7 @@ pub fn build_sink_http_request(
 }
 
 /// Formats and delivers `alert` to a single configured `sink` over [`broomie_platform::http`].
+#[cfg(feature = "http-client")]
 pub fn dispatch_alert(
     sink: &AlertSinkConfig,
     alert: &AlertNotification,
@@ -851,6 +873,7 @@ pub fn dispatch_alert(
 
 /// Delivers `alert` across every configured `sink` independently so a failure on one sink does
 /// not block delivery to the remaining sinks.
+#[cfg(feature = "http-client")]
 pub fn dispatch_alert_to_sinks(
     sinks: &[AlertSinkConfig],
     alert: &AlertNotification,
@@ -871,13 +894,18 @@ pub fn dispatch_alert_to_sinks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "http-client")]
     use std::collections::HashMap;
+    #[cfg(feature = "http-client")]
     use std::io::{BufRead, BufReader, Read, Write};
+    #[cfg(feature = "http-client")]
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
+    #[cfg(feature = "http-client")]
     use std::thread;
 
     use crate::triggers::{TriggerComparator, TriggerMetric};
 
+    #[cfg(feature = "http-client")]
     #[derive(Debug)]
     struct CapturedHttpRequest {
         method: String,
@@ -886,6 +914,7 @@ mod tests {
         body: Vec<u8>,
     }
 
+    #[cfg(feature = "http-client")]
     fn spawn_mock_http_server(
         expected_requests: usize,
         status_line: &'static str,
@@ -975,6 +1004,7 @@ mod tests {
         (addr, handle)
     }
 
+    #[cfg(feature = "http-client")]
     fn loopback_allow_policy(addr: SocketAddr) -> AlertDeliveryPolicy {
         AlertDeliveryPolicy {
             allowed_private_cidrs: vec![format!("{}/32", addr.ip())],
@@ -984,6 +1014,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "http-client")]
     fn sample_alert() -> AlertNotification {
         let mut alert = AlertNotification::new(
             "Disk Space Low on NVMe0",
@@ -999,6 +1030,7 @@ mod tests {
         alert
     }
 
+    #[cfg(feature = "http-client")]
     #[test]
     fn ssrf_blocks_loopback_and_private_ranges_by_default_and_allows_explicit_homelab_cidrs() {
         let strict = AlertDeliveryPolicy::default();
@@ -1124,6 +1156,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "http-client")]
     #[test]
     fn delivers_and_formats_all_six_homelab_push_sinks_over_mock_loopback() {
         let (addr, handle) = spawn_mock_http_server(7, "200 OK", Duration::ZERO);
@@ -1292,6 +1325,7 @@ mod tests {
         assert_eq!(webhook_json["metadata"]["free_gib"], 6.4);
     }
 
+    #[cfg(feature = "http-client")]
     #[test]
     fn alert_sink_surfaces_http_errors_timeouts_and_cancellations() {
         let alert = sample_alert();

@@ -57,6 +57,7 @@ use broomie_monitor::{
     SmartProtocol, SmartStoryReport, SmartTrendDelta, SsdTrimAndBenchmarkReport, TimerStatus,
     TopProcessEntry, UsageTokenTotals,
 };
+use broomie_platform::permissions::SystemPermissionsSnapshot;
 use broomie_platform::{
     AppGroupSource, BinaryTrustInfo, CloudProvider, DevToolchain, ElevationCredential,
     ElevationPassword, ElevationPlan, ElevationTool, FileLockHolder, FileLockReport, LinuxDistro,
@@ -86,9 +87,10 @@ use crate::config::{BroomieConfig, DeletionMode, ScanProfile};
 use crate::diagnostics::{DiagnosticLevel, DiagnosticLogStore};
 use crate::error::{BroomieError, SafetyError};
 use crate::events::{
-    AgentFlightSessionSummary, CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand, CoreEvent,
-    DatasetPackKind, DatasetStatusEntry, DevInfraInventory, FlightRewindReport,
-    HelperServiceStatus, ScanSummary, VirusTotalHashVerdict, WslVhdxCompactReport,
+    AccessClass, AgentFlightSessionSummary, CleanItemOutcome, CleanSummary, CoreBackend,
+    CoreCommand, CoreEvent, DatasetPackKind, DatasetStatusEntry, DevInfraInventory,
+    FlightRewindReport, HelperServiceStatus, ScanSummary, VirusTotalHashVerdict,
+    WslVhdxCompactReport,
 };
 use crate::explainer::explain_entity;
 use crate::hidden_insights::HiddenSpaceInsightCleanResult;
@@ -1223,28 +1225,6 @@ impl MockCoreBackend {
     }
 }
 
-fn is_mock_read_only_allowed(cmd: &CoreCommand) -> bool {
-    match cmd {
-        CoreCommand::PickWindowTarget => true,
-        CoreCommand::CleanItems { mode, .. } => *mode == DeletionMode::DryRun,
-        CoreCommand::EmptyTrash { dry_run: true }
-        | CoreCommand::ReapAgents { dry_run: true, .. }
-        | CoreCommand::DeduplicateGroupZeroLoss { dry_run: true, .. }
-        | CoreCommand::OptimizeGitRepos { dry_run: true, .. }
-        | CoreCommand::ScrubFileMetadata { dry_run: true, .. }
-        | CoreCommand::SlimUniversalApps { dry_run: true, .. }
-        | CoreCommand::FixSshKeyPermissions { dry_run: true, .. }
-        | CoreCommand::ApplyUniversalUpgrade { dry_run: true, .. }
-        | CoreCommand::RestoreTrashItems { dry_run: true, .. }
-        | CoreCommand::RestoreSnapshotItems { dry_run: true, .. }
-        | CoreCommand::ExportRecoveryCandidates { dry_run: true, .. }
-        | CoreCommand::RestoreVaultEntry { dry_run: true, .. }
-        | CoreCommand::RepairMp4WithReference { dry_run: true, .. }
-        | CoreCommand::InstallCommunityRulePack { dry_run: true, .. } => true,
-        _ => !crate::daemon::server::is_mutating_command(cmd),
-    }
-}
-
 #[async_trait]
 impl CoreBackend for MockCoreBackend {
     async fn execute(
@@ -1256,9 +1236,17 @@ impl CoreBackend for MockCoreBackend {
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
         }
-        if self.read_only && !is_mock_read_only_allowed(&cmd) {
+        let policy = cmd.command_policy();
+        if self.read_only && !matches!(policy.access_class, AccessClass::ReadOnly) {
+            return Err(BroomieError::ReadOnly(format!(
+                "read-only mock backend refuses command in {:?} access class",
+                policy.access_class
+            )));
+        }
+        #[cfg(not(feature = "mutating-engine"))]
+        if !matches!(policy.access_class, AccessClass::ReadOnly) {
             return Err(BroomieError::ReadOnly(
-                "read-only mock backend refuses mutating commands".to_string(),
+                "mutating commands are disabled in read-only engine build".to_string(),
             ));
         }
 
@@ -1269,6 +1257,15 @@ impl CoreBackend for MockCoreBackend {
                     CoreEvent::PlatformDetected(Box::new(self.profile.clone())),
                 )
                 .await;
+                Ok(())
+            }
+            CoreCommand::ProbeSystemPermissions => {
+                let snapshot = SystemPermissionsSnapshot::baseline_for_profile(
+                    &self.profile,
+                    None,
+                    self.config().lang,
+                );
+                RealCoreBackend::emit(&events, CoreEvent::SystemPermissionsProbed(snapshot)).await;
                 Ok(())
             }
             CoreCommand::ScanCleaners {
@@ -1308,9 +1305,6 @@ impl CoreBackend for MockCoreBackend {
                 mode,
                 allow_active,
             } => {
-                if self.read_only && mode != DeletionMode::DryRun {
-                    return Err(BroomieError::Other("backend is read-only".to_string()));
-                }
                 let summary = self
                     .mock_execute_clean(&items, mode, allow_active, &events)
                     .await;
@@ -1920,9 +1914,6 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::ClearDiagnosticLogs { .. } => {
-                if self.read_only {
-                    return Err(BroomieError::Other("backend is read-only".to_string()));
-                }
                 self.diagnostics.clear();
                 Ok(())
             }
@@ -2387,9 +2378,6 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::ApplySmartCareSafe { items, dry_run } => {
-                if self.read_only && !dry_run {
-                    return Err(BroomieError::Other("backend is read-only".to_string()));
-                }
                 let (safe_items, skipped_non_safe_or_elevated) =
                     filter_smart_care_safe_items(&items);
                 let mode = if dry_run {
@@ -4936,9 +4924,6 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::QuitBlockingProcesses { targets, force } => {
-                if self.read_only {
-                    return Err(BroomieError::Other("backend is read-only".to_string()));
-                }
                 let report = crate::process_quit::quit_blocking_processes(
                     &targets,
                     force,
@@ -4956,9 +4941,6 @@ impl CoreBackend for MockCoreBackend {
                 command_template,
                 target_path,
             } => {
-                if self.read_only {
-                    return Err(BroomieError::Other("backend is read-only".to_string()));
-                }
                 let guard =
                     crate::safety::SafetyGuard::new(&self.paths(), self.profile().privilege);
                 if guard.is_protected_path(&target_path) {
@@ -5005,9 +4987,6 @@ impl CoreBackend for MockCoreBackend {
                 prune_docker,
                 distros,
             } => {
-                if self.read_only {
-                    return Err(BroomieError::Other("backend is read-only".to_string()));
-                }
                 let report = WslVhdxCompactReport {
                     pruned_docker: prune_docker,
                     wsl_shutdown: true,
@@ -5026,9 +5005,6 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::ExportDiskSnapshotNcdu2 { root, out_path } => {
-                if self.read_only {
-                    return Err(BroomieError::Other("backend is read-only".to_string()));
-                }
                 let tree = self.fixture_disk_tree(root);
                 let mut buf = Vec::new();
                 export_ncdu_binary(&tree, &mut buf)?;
@@ -5061,13 +5037,7 @@ impl CoreBackend for MockCoreBackend {
                 RealCoreBackend::emit(&events, CoreEvent::BtrfsCompsizeReady(report)).await;
                 Ok(())
             }
-            CoreCommand::ScanAgentUsage { persist_offsets } => {
-                if self.read_only && persist_offsets {
-                    return Err(BroomieError::Other(
-                        "read-only backend cannot access broomie-helper or mutate state"
-                            .to_string(),
-                    ));
-                }
+            CoreCommand::ScanAgentUsage { persist_offsets: _ } => {
                 let totals = UsageTokenTotals {
                     input_tokens: 1_250_000,
                     output_tokens: 210_000,
@@ -5159,13 +5129,7 @@ impl CoreBackend for MockCoreBackend {
                     .await;
                 Ok(())
             }
-            CoreCommand::AuditSecretHygieneAdvanced { verify_live, .. } => {
-                if self.read_only && verify_live {
-                    return Err(BroomieError::Other(
-                        "read-only backend cannot access broomie-helper or mutate state"
-                            .to_string(),
-                    ));
-                }
+            CoreCommand::AuditSecretHygieneAdvanced { .. } => {
                 let report = SecretHygieneReport {
                     scanned_files: 12,
                     findings: vec![SecretHygieneFinding {
@@ -5188,12 +5152,6 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::PinMcpBaseline { server_id, approve } => {
-                if self.read_only {
-                    return Err(BroomieError::Other(
-                        "read-only backend cannot access broomie-helper or mutate state"
-                            .to_string(),
-                    ));
-                }
                 RealCoreBackend::emit(
                     &events,
                     CoreEvent::McpBaselineUpdated {
@@ -5210,12 +5168,6 @@ impl CoreBackend for MockCoreBackend {
                 env_var,
                 dry_run,
             } => {
-                if self.read_only && !dry_run {
-                    return Err(BroomieError::Other(
-                        "read-only backend cannot access broomie-helper or mutate state"
-                            .to_string(),
-                    ));
-                }
                 let service = format!("broomie.mcp.{server_name}");
                 let result = McpSecretMigrationResult {
                     config_path,
@@ -5301,12 +5253,6 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::CaptureAgentFlightCheckpoint { pid } => {
-                if self.read_only {
-                    return Err(BroomieError::Other(
-                        "read-only backend cannot access broomie-helper or mutate state"
-                            .to_string(),
-                    ));
-                }
                 let summary = AgentFlightSessionSummary {
                     session_id: format!("flight-mock-{pid}-1700000000"),
                     pid,
@@ -5337,12 +5283,6 @@ impl CoreBackend for MockCoreBackend {
                 terminate_agent,
                 dry_run,
             } => {
-                if self.read_only && !dry_run {
-                    return Err(BroomieError::Other(
-                        "read-only backend cannot access broomie-helper or mutate state"
-                            .to_string(),
-                    ));
-                }
                 let report = FlightRewindReport {
                     session_id,
                     dry_run,
@@ -5358,12 +5298,6 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::DeduplicateWorktreeReflinks { repo_root, dry_run } => {
-                if self.read_only && !dry_run {
-                    return Err(BroomieError::Other(
-                        "read-only backend cannot access broomie-helper or mutate state"
-                            .to_string(),
-                    ));
-                }
                 let report = WorktreeReflinkReport {
                     repo_root,
                     dry_run,
@@ -5383,14 +5317,8 @@ impl CoreBackend for MockCoreBackend {
                 profile,
                 deletion_mode,
                 summary,
-                persist,
+                persist: _,
             } => {
-                if self.read_only && persist {
-                    return Err(BroomieError::Other(
-                        "read-only backend cannot access broomie-helper or mutate state"
-                            .to_string(),
-                    ));
-                }
                 let plan = build_cleanup_plan(profile, deletion_mode, self.items.clone())?;
                 let proposal = build_signed_cleanup_proposal(
                     &self.paths,
@@ -5455,12 +5383,6 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::ApplySignedCleanupProposal { dry_run, .. } => {
-                if self.read_only && !dry_run {
-                    return Err(BroomieError::Other(
-                        "read-only backend cannot access broomie-helper or mutate state"
-                            .to_string(),
-                    ));
-                }
                 let mode = if dry_run {
                     DeletionMode::DryRun
                 } else {
@@ -5526,12 +5448,6 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::GetHelperStatus => {
-                if self.read_only {
-                    return Err(BroomieError::Other(
-                        "read-only backend cannot access broomie-helper or mutate state"
-                            .to_string(),
-                    ));
-                }
                 let status = HelperServiceStatus {
                     opt_in_enabled: self.config().helper_opt_in_enabled,
                     binary_path: Some(PathBuf::from("/usr/local/bin/broomie-helper")),
@@ -5552,12 +5468,6 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::InstallHelperService { dry_run } => {
-                if self.read_only {
-                    return Err(BroomieError::Other(
-                        "read-only backend cannot access broomie-helper or mutate state"
-                            .to_string(),
-                    ));
-                }
                 if !dry_run && let Ok(mut cfg) = self.config.write() {
                     cfg.helper_opt_in_enabled = true;
                 }
@@ -5585,12 +5495,6 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::UninstallHelperService { dry_run } => {
-                if self.read_only {
-                    return Err(BroomieError::Other(
-                        "read-only backend cannot access broomie-helper or mutate state"
-                            .to_string(),
-                    ));
-                }
                 if !dry_run && let Ok(mut cfg) = self.config.write() {
                     cfg.helper_opt_in_enabled = false;
                 }
@@ -5641,9 +5545,6 @@ impl CoreBackend for MockCoreBackend {
                 }
             }
             CoreCommand::EmptyTrash { dry_run } => {
-                if !dry_run && self.read_only {
-                    return Err(BroomieError::Other("backend is read-only".to_string()));
-                }
                 let already_emptied = self.trash_emptied.read().map(|g| *g).unwrap_or(false);
                 let (items_removed, bytes_freed) =
                     if already_emptied { (0, 0) } else { (1, 48_120) };
@@ -5794,20 +5695,10 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::UpsertTriggerRule { rule } => {
-                if self.read_only {
-                    return Err(BroomieError::ReadOnly(
-                        "UpsertTriggerRule cannot run in read-only mode".to_string(),
-                    ));
-                }
                 RealCoreBackend::emit(&events, CoreEvent::TriggerRulesReady(vec![rule])).await;
                 Ok(())
             }
             CoreCommand::DeleteTriggerRule { .. } => {
-                if self.read_only {
-                    return Err(BroomieError::ReadOnly(
-                        "DeleteTriggerRule cannot run in read-only mode".to_string(),
-                    ));
-                }
                 RealCoreBackend::emit(&events, CoreEvent::TriggerRulesReady(Vec::new())).await;
                 Ok(())
             }
@@ -5822,11 +5713,6 @@ impl CoreBackend for MockCoreBackend {
                 unit_names,
                 dry_run,
             } => {
-                if self.read_only {
-                    return Err(BroomieError::ReadOnly(
-                        "SleepApp cannot run in read-only mode".to_string(),
-                    ));
-                }
                 let rec = AppSleepStateRecord {
                     app_id,
                     display_name,
@@ -5842,11 +5728,6 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::WakeApp { app_id, dry_run } => {
-                if self.read_only {
-                    return Err(BroomieError::ReadOnly(
-                        "WakeApp cannot run in read-only mode".to_string(),
-                    ));
-                }
                 let now_ms = Utc::now().timestamp_millis();
                 let rec = AppSleepStateRecord {
                     app_id,
@@ -5867,11 +5748,6 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::RunProBalancePass { dry_run } => {
-                if self.read_only {
-                    return Err(BroomieError::ReadOnly(
-                        "RunProBalancePass cannot run in read-only mode".to_string(),
-                    ));
-                }
                 let report = ProBalancePassReport {
                     evaluated_at: Utc::now(),
                     enabled: self.config().probalance_policy.enabled,
@@ -5913,11 +5789,6 @@ impl CoreBackend for MockCoreBackend {
                 out_path,
                 max_packets: _,
             } => {
-                if self.read_only {
-                    return Err(BroomieError::ReadOnly(
-                        "ExportNetworkPcap cannot run in read-only mode".to_string(),
-                    ));
-                }
                 RealCoreBackend::emit(
                     &events,
                     CoreEvent::NetworkPcapExported {
@@ -5950,11 +5821,6 @@ impl CoreBackend for MockCoreBackend {
                 ini_content,
                 ..
             } => {
-                if self.read_only {
-                    return Err(BroomieError::ReadOnly(
-                        "ImportWinapp2Ini cannot run in read-only mode".to_string(),
-                    ));
-                }
                 let report = transpile_winapp2_ini(&source_label, &ini_content);
                 RealCoreBackend::emit(&events, CoreEvent::Winapp2ImportReady(Box::new(report)))
                     .await;
@@ -5995,11 +5861,6 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::RunBatchSilentUninstall { dry_run, .. } => {
-                if self.read_only {
-                    return Err(BroomieError::ReadOnly(
-                        "RunBatchSilentUninstall cannot run in read-only mode".to_string(),
-                    ));
-                }
                 let report = BatchUninstallReport {
                     dry_run,
                     sequential_only: true,
@@ -6030,11 +5891,6 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::ApplyFilenameSanitize { dry_run, .. } => {
-                if self.read_only {
-                    return Err(BroomieError::ReadOnly(
-                        "ApplyFilenameSanitize cannot run in read-only mode".to_string(),
-                    ));
-                }
                 let result = FilenameSanitizeApplyResult {
                     dry_run,
                     renamed_count: 0,
@@ -6070,11 +5926,6 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::WipeFreeSpace { options } => {
-                if self.read_only {
-                    return Err(BroomieError::ReadOnly(
-                        "WipeFreeSpace cannot run in read-only mode".to_string(),
-                    ));
-                }
                 let report = WipeFreeSpaceReport {
                     target_dir: options.target_dir,
                     filesystem: "ext4".to_string(),
@@ -6107,11 +5958,6 @@ impl CoreBackend for MockCoreBackend {
                 rule_id,
                 severity,
             } => {
-                if self.read_only {
-                    return Err(BroomieError::ReadOnly(
-                        "QuarantineFile cannot run in read-only mode".to_string(),
-                    ));
-                }
                 let rec = QuarantineEntryRecord {
                     id: "mock-q-1".to_string(),
                     original_path: path.to_string_lossy().into_owned(),
@@ -6146,11 +5992,6 @@ impl CoreBackend for MockCoreBackend {
                 dry_run,
                 ..
             } => {
-                if self.read_only {
-                    return Err(BroomieError::ReadOnly(
-                        "RestoreQuarantinedFile cannot run in read-only mode".to_string(),
-                    ));
-                }
                 let outcome = QuarantineRestoreOutcome {
                     entry_id,
                     destination: dest_override
@@ -6166,11 +6007,6 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::PurgeQuarantinedFile { entry_id } => {
-                if self.read_only {
-                    return Err(BroomieError::ReadOnly(
-                        "PurgeQuarantinedFile cannot run in read-only mode".to_string(),
-                    ));
-                }
                 RealCoreBackend::emit(&events, CoreEvent::QuarantinePurged { entry_id }).await;
                 Ok(())
             }
@@ -6186,11 +6022,6 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::InstallDatasetPack { kind, .. } => {
-                if self.read_only {
-                    return Err(BroomieError::ReadOnly(
-                        "InstallDatasetPack cannot run in read-only mode".to_string(),
-                    ));
-                }
                 let entry = DatasetStatusEntry {
                     kind,
                     name: kind.as_str().to_string(),
@@ -6246,11 +6077,6 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::UnlockEncryptedVolume { source_path, .. } => {
-                if self.read_only {
-                    return Err(BroomieError::ReadOnly(
-                        "UnlockEncryptedVolume cannot run in read-only mode".to_string(),
-                    ));
-                }
                 let mock_reader: Arc<dyn ReadAt> =
                     Arc::new(MemorySource::new(vec![0u8; 64 * 1024]));
                 let session_id = insert_unlocked_volume(
@@ -6287,11 +6113,6 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::CloseUnlockedVolume { session_id } => {
-                if self.read_only {
-                    return Err(BroomieError::ReadOnly(
-                        "CloseUnlockedVolume cannot run in read-only mode".to_string(),
-                    ));
-                }
                 let _ = close_unlocked_volume(&self.unlocked_volumes, &session_id)?;
                 RealCoreBackend::emit(&events, CoreEvent::UnlockedVolumeClosed { session_id })
                     .await;
@@ -6332,11 +6153,6 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::ExportRmaDiagnosticBundle { out_path, .. } => {
-                if self.read_only {
-                    return Err(BroomieError::ReadOnly(
-                        "ExportRmaDiagnosticBundle cannot run in read-only mode".to_string(),
-                    ));
-                }
                 RealCoreBackend::emit(
                     &events,
                     CoreEvent::RmaDiagnosticBundleExported {
@@ -6383,11 +6199,6 @@ impl CoreBackend for MockCoreBackend {
                 dry_run,
                 ..
             } => {
-                if !dry_run && self.read_only {
-                    return Err(BroomieError::ReadOnly(
-                        "ExecuteEmergencyEvacuation cannot run in read-only mode".to_string(),
-                    ));
-                }
                 let summary = EmergencyEvacuationSummary {
                     device_id: plan.device_id,
                     source_mount: plan.source_mount,
@@ -6460,11 +6271,6 @@ impl CoreBackend for MockCoreBackend {
                 dry_run,
                 ..
             } => {
-                if !dry_run && self.read_only {
-                    return Err(BroomieError::ReadOnly(
-                        "ApplyRemoteUpgrade cannot run in read-only mode".to_string(),
-                    ));
-                }
                 let outcomes: Vec<RemoteHostUpgradeOutcome> = hosts
                     .into_iter()
                     .map(|h| RemoteHostUpgradeOutcome {

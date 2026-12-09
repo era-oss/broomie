@@ -10,10 +10,14 @@ description = "Disk space analyzer, BLAKE3 duplicate finder, uninstaller remnant
 [lints]
 workspace = true
 
+[features]
+default = ["http-client"]
+http-client = ["broomie-platform/http-client"]
+
 [dependencies]
 aho-corasick = { workspace = true }
 blake3 = { workspace = true }
-broomie-platform = { workspace = true }
+broomie-platform = { workspace = true, default-features = false }
 chrono = { workspace = true }
 image = { workspace = true }
 infer = { workspace = true }

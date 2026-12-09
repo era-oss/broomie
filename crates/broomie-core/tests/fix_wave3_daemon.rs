@@ -96,6 +96,7 @@ async fn start_bound_server(
         endpoint,
         idle_timeout_secs: None,
         embed_sentinel: false,
+        headless: false,
     };
     let server = DaemonServer::bind_with_options(cfg, backend, None, shutdown)
         .await
@@ -698,6 +699,7 @@ async fn core29_concurrent_client_cap_enforced_and_recovers() {
             endpoint: ep.clone(),
             idle_timeout_secs: None,
             embed_sentinel: false,
+            headless: false,
         },
         backend,
         None,

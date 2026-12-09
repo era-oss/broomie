@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 async-trait = { workspace = true }
-broomie-platform = { workspace = true }
+broomie-platform = { workspace = true, default-features = false }
 chrono = { workspace = true }
 flate2 = { workspace = true }
 futures-util = { workspace = true }

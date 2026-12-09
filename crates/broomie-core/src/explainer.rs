@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+#[cfg(feature = "http-client")]
 use std::time::Duration;
 
+#[cfg(feature = "http-client")]
 use broomie_platform::http::{HttpRequestOptions, SsrfPolicy, execute as execute_http};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "http-client")]
 use tokio_util::sync::CancellationToken;
 
 use broomie_platform::StandardPaths;
@@ -13,7 +16,9 @@ use crate::config::BroomieConfig;
 const EMBEDDED_EXPLAINER_TOML: &str = include_str!("../../../rules/data/explainer.toml");
 const MAX_OVERRIDE_EXPLAINER_BYTES: u64 = 2 * 1024 * 1024;
 const BYOK_OPENAI_CHAT_URL: &str = "https://api.openai.com/v1/chat/completions";
+#[cfg(feature = "http-client")]
 const MAX_AI_RESPONSE_BYTES: usize = 512 * 1024;
+#[cfg(feature = "http-client")]
 const AI_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Domain category for plain-English entity explanations.
@@ -450,6 +455,7 @@ fn is_valid_byok_api_key(key: &str) -> bool {
     !key.is_empty() && !key.chars().any(|c| c.is_control() || c == '"' || c == '\\')
 }
 
+#[cfg(feature = "http-client")]
 fn build_explainer_http_options(
     url: &str,
     json_body: &str,
@@ -490,6 +496,7 @@ fn build_explainer_http_options(
     Some(opts)
 }
 
+#[cfg(feature = "http-client")]
 fn post_json_http(url: &str, json_body: &str, bearer_key: Option<&str>) -> Option<String> {
     let opts = build_explainer_http_options(url, json_body, bearer_key)?;
     let resp = execute_http(&opts, &CancellationToken::new()).ok()?;
@@ -497,6 +504,11 @@ fn post_json_http(url: &str, json_body: &str, bearer_key: Option<&str>) -> Optio
         return None;
     }
     String::from_utf8(resp.body).ok()
+}
+
+#[cfg(not(feature = "http-client"))]
+fn post_json_http(_url: &str, _json_body: &str, _bearer_key: Option<&str>) -> Option<String> {
+    None
 }
 
 #[cfg(test)]
@@ -512,6 +524,7 @@ mod tests {
         assert!(!is_valid_byok_api_key("sk-bad\nline"));
     }
 
+    #[cfg(feature = "http-client")]
     #[test]
     fn http_options_enforce_https_ssrf_and_max_response_bytes() {
         let byok = build_explainer_http_options(

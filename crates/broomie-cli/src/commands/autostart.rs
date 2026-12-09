@@ -62,6 +62,7 @@ fn extract_autostart_status(events: Vec<CoreEvent>) -> miette::Result<AutoStartS
 fn format_backend(backend: AutoStartBackend) -> &'static str {
     match backend {
         AutoStartBackend::LinuxXdgAutostart => "Linux XDG Autostart",
+        AutoStartBackend::LinuxSystemdUser => "Linux systemd --user",
         AutoStartBackend::MacOsLaunchAgent => "macOS LaunchAgent",
         AutoStartBackend::WindowsRegistryRun => "Windows Registry Run",
     }

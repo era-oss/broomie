@@ -7,6 +7,8 @@ pub mod linux {
 }
 
 pub mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::platform_impl::macos_pid_uid;
 pub mod mock;
 pub mod windows;
 #[cfg(target_os = "windows")]

@@ -95,6 +95,8 @@ pub use plist::{
 };
 #[cfg(target_os = "windows")]
 pub use process::WindowsJobGuard;
+#[cfg(target_os = "macos")]
+pub use process::macos_pid_uid;
 pub use process::mock::{MockProcessBackend, RecordedSignal};
 pub use process::{
     AppGroupKind, AppGroupSource, ProcessAppGroupMetadata, ProcessGroupKey, ProcessInfo,

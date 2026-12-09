@@ -9,7 +9,9 @@
 use std::net::Ipv6Addr;
 use std::time::Duration;
 
+use broomie_platform::BoundedCommandError;
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
 use crate::error::BroomieError;
 
@@ -88,6 +90,18 @@ pub struct RemoteSshOutput {
 /// Injectable non-shell SSH command runner for offline unit testing.
 pub trait RemoteUpgradeRunner: Send + Sync {
     fn run_ssh(&self, ssh_args: &[String]) -> Result<RemoteSshOutput, BroomieError>;
+
+    /// Executes one SSH invocation honoring mid-command `cancel` termination.
+    fn run_ssh_with_cancel(
+        &self,
+        ssh_args: &[String],
+        cancel: &CancellationToken,
+    ) -> Result<RemoteSshOutput, BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        self.run_ssh(ssh_args)
+    }
 }
 
 /// Production [`RemoteUpgradeRunner`] spawning `ssh` directly (`Command::new("ssh")`).
@@ -96,17 +110,37 @@ pub struct SystemRemoteUpgradeRunner;
 
 impl RemoteUpgradeRunner for SystemRemoteUpgradeRunner {
     fn run_ssh(&self, ssh_args: &[String]) -> Result<RemoteSshOutput, BroomieError> {
+        self.run_ssh_with_cancel(ssh_args, &CancellationToken::new())
+    }
+
+    fn run_ssh_with_cancel(
+        &self,
+        ssh_args: &[String],
+        cancel: &CancellationToken,
+    ) -> Result<RemoteSshOutput, BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
         // Concurrent bounded draining of stdout + stderr (threads keep reading past the cap),
         // so neither pipe can fill up and deadlock or SIGPIPE a live remote upgrade.
-        let refs: Vec<&str> = ssh_args.iter().map(String::as_str).collect();
-        let out = broomie_platform::run_command_bounded(
+        let os_args: Vec<&std::ffi::OsStr> = ssh_args
+            .iter()
+            .map(|s| std::ffi::OsStr::new(s.as_str()))
+            .collect();
+        let cancel_cb = || cancel.is_cancelled();
+        let out = broomie_platform::run_command_bounded_os_with_cancel(
             "ssh",
-            &refs,
+            &os_args,
             &[],
+            None,
             SSH_COMMAND_TIMEOUT,
             MAX_SSH_OUTPUT_BYTES,
+            Some(&cancel_cb),
         )
-        .map_err(|err| BroomieError::Other(format!("ssh invocation failed: {err}")))?;
+        .map_err(|err| match err {
+            BoundedCommandError::Cancelled => BroomieError::Cancelled,
+            other => BroomieError::Other(format!("ssh invocation failed: {other}")),
+        })?;
         Ok(RemoteSshOutput {
             exit_code: out.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -544,7 +578,23 @@ pub fn plan_remote_upgrade(
     pre_hook: Option<&str>,
     post_hook: Option<&str>,
 ) -> Result<RemoteUpgradePlan, BroomieError> {
-    plan_remote_upgrade_with_runner(hosts, pre_hook, post_hook, &SystemRemoteUpgradeRunner)
+    plan_remote_upgrade_with_cancel(hosts, pre_hook, post_hook, &CancellationToken::new())
+}
+
+/// Cancellable variant of [`plan_remote_upgrade`] honoring mid-command `cancel`.
+pub fn plan_remote_upgrade_with_cancel(
+    hosts: &[String],
+    pre_hook: Option<&str>,
+    post_hook: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<RemoteUpgradePlan, BroomieError> {
+    plan_remote_upgrade_with_runner_and_cancel(
+        hosts,
+        pre_hook,
+        post_hook,
+        &SystemRemoteUpgradeRunner,
+        cancel,
+    )
 }
 
 /// Injectable variant of [`plan_remote_upgrade`] for deterministic offline tests.
@@ -554,6 +604,26 @@ pub fn plan_remote_upgrade_with_runner(
     post_hook: Option<&str>,
     runner: &dyn RemoteUpgradeRunner,
 ) -> Result<RemoteUpgradePlan, BroomieError> {
+    plan_remote_upgrade_with_runner_and_cancel(
+        hosts,
+        pre_hook,
+        post_hook,
+        runner,
+        &CancellationToken::new(),
+    )
+}
+
+/// Injectable, cancellable variant of [`plan_remote_upgrade`].
+pub fn plan_remote_upgrade_with_runner_and_cancel(
+    hosts: &[String],
+    pre_hook: Option<&str>,
+    post_hook: Option<&str>,
+    runner: &dyn RemoteUpgradeRunner,
+    cancel: &CancellationToken,
+) -> Result<RemoteUpgradePlan, BroomieError> {
+    if cancel.is_cancelled() {
+        return Err(BroomieError::Cancelled);
+    }
     let ValidatedRemoteUpgrade {
         hosts: parsed_hosts,
         pre_argv,
@@ -563,9 +633,12 @@ pub fn plan_remote_upgrade_with_runner(
     let mut warnings = Vec::new();
 
     for (raw_host, spec) in hosts.iter().zip(parsed_hosts.iter()) {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
         // Read-only package manager + pending-update discovery via POSIX `command -v`.
         let args = spec.build_ssh_args(&["sh", "-c", REMOTE_PROBE_SCRIPT]);
-        match runner.run_ssh(&args) {
+        match runner.run_ssh_with_cancel(&args, cancel) {
             Ok(out) if out.exit_code == 0 => {
                 let (mgr, pending, detail) = parse_probe_output(&out.stdout);
                 let preview_command = if mgr.upgrade_argv().is_empty() {
@@ -611,6 +684,7 @@ pub fn plan_remote_upgrade_with_runner(
                     detail,
                 });
             }
+            Err(BroomieError::Cancelled) => return Err(BroomieError::Cancelled),
             Err(err) => {
                 warnings.push(format!(
                     "host '{}' ssh error: {err}",
@@ -646,13 +720,33 @@ pub fn apply_remote_upgrade(
     confirmed: bool,
     dry_run: bool,
 ) -> Result<RemoteUpgradeReport, BroomieError> {
-    apply_remote_upgrade_with_runner(
+    apply_remote_upgrade_with_cancel(
+        hosts,
+        pre_hook,
+        post_hook,
+        confirmed,
+        dry_run,
+        &CancellationToken::new(),
+    )
+}
+
+/// Cancellable variant of [`apply_remote_upgrade`] honoring mid-command `cancel`.
+pub fn apply_remote_upgrade_with_cancel(
+    hosts: &[String],
+    pre_hook: Option<&str>,
+    post_hook: Option<&str>,
+    confirmed: bool,
+    dry_run: bool,
+    cancel: &CancellationToken,
+) -> Result<RemoteUpgradeReport, BroomieError> {
+    apply_remote_upgrade_with_runner_and_cancel(
         hosts,
         pre_hook,
         post_hook,
         confirmed,
         dry_run,
         &SystemRemoteUpgradeRunner,
+        cancel,
     )
 }
 
@@ -665,6 +759,30 @@ pub fn apply_remote_upgrade_with_runner(
     dry_run: bool,
     runner: &dyn RemoteUpgradeRunner,
 ) -> Result<RemoteUpgradeReport, BroomieError> {
+    apply_remote_upgrade_with_runner_and_cancel(
+        hosts,
+        pre_hook,
+        post_hook,
+        confirmed,
+        dry_run,
+        runner,
+        &CancellationToken::new(),
+    )
+}
+
+/// Injectable, cancellable variant of [`apply_remote_upgrade`].
+pub fn apply_remote_upgrade_with_runner_and_cancel(
+    hosts: &[String],
+    pre_hook: Option<&str>,
+    post_hook: Option<&str>,
+    confirmed: bool,
+    dry_run: bool,
+    runner: &dyn RemoteUpgradeRunner,
+    cancel: &CancellationToken,
+) -> Result<RemoteUpgradeReport, BroomieError> {
+    if cancel.is_cancelled() {
+        return Err(BroomieError::Cancelled);
+    }
     let ValidatedRemoteUpgrade {
         hosts: parsed_hosts,
         pre_argv,
@@ -678,7 +796,8 @@ pub fn apply_remote_upgrade_with_runner(
         ));
     }
 
-    let plan = plan_remote_upgrade_with_runner(hosts, pre_hook, post_hook, runner)?;
+    let plan =
+        plan_remote_upgrade_with_runner_and_cancel(hosts, pre_hook, post_hook, runner, cancel)?;
     let mut outcomes = Vec::with_capacity(parsed_hosts.len());
     let mut succeeded_hosts = 0usize;
     let mut failed_hosts = 0usize;
@@ -687,6 +806,9 @@ pub fn apply_remote_upgrade_with_runner(
     let mut cascade_halted = false;
 
     for (probe, spec) in plan.hosts.iter().zip(parsed_hosts.iter()) {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
         if dry_run {
             if !probe.reachable {
                 skipped_hosts += 1;
@@ -766,7 +888,7 @@ pub fn apply_remote_upgrade_with_runner(
         let pre_out = if let Some(ref pre) = pre_argv {
             let refs: Vec<&str> = pre.iter().map(String::as_str).collect();
             let args = spec.build_ssh_args(&refs);
-            let res = runner.run_ssh(&args)?;
+            let res = runner.run_ssh_with_cancel(&args, cancel)?;
             if res.exit_code != 0 {
                 failed_hosts += 1;
                 cascade_halted = true;
@@ -789,7 +911,7 @@ pub fn apply_remote_upgrade_with_runner(
         };
 
         let up_args = spec.build_ssh_args(upgrade_argv);
-        let up_res = runner.run_ssh(&up_args)?;
+        let up_res = runner.run_ssh_with_cancel(&up_args, cancel)?;
         if up_res.exit_code != 0 {
             failed_hosts += 1;
             cascade_halted = true;
@@ -815,7 +937,7 @@ pub fn apply_remote_upgrade_with_runner(
         let post_out = if let Some(ref post) = post_argv {
             let refs: Vec<&str> = post.iter().map(String::as_str).collect();
             let args = spec.build_ssh_args(&refs);
-            let res = runner.run_ssh(&args)?;
+            let res = runner.run_ssh_with_cancel(&args, cancel)?;
             if res.exit_code != 0 {
                 failed_hosts += 1;
                 cascade_halted = true;
@@ -869,4 +991,49 @@ pub fn apply_remote_upgrade_with_runner(
         outcomes,
         notes,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    struct CancelAwareRunner;
+    impl RemoteUpgradeRunner for CancelAwareRunner {
+        fn run_ssh(&self, _ssh_args: &[String]) -> Result<RemoteSshOutput, BroomieError> {
+            Ok(RemoteSshOutput {
+                exit_code: 0,
+                stdout: "mgr=apt\npending=0\ndetail=ok\n".to_string(),
+                stderr: String::new(),
+            })
+        }
+
+        fn run_ssh_with_cancel(
+            &self,
+            ssh_args: &[String],
+            cancel: &CancellationToken,
+        ) -> Result<RemoteSshOutput, BroomieError> {
+            if ssh_args.iter().any(|a| a.contains("host-b")) {
+                cancel.cancel();
+            }
+            if cancel.is_cancelled() {
+                return Err(BroomieError::Cancelled);
+            }
+            self.run_ssh(ssh_args)
+        }
+    }
+
+    #[test]
+    fn remote_upgrade_honors_cancellation_during_probe_and_apply() {
+        let cancel = CancellationToken::new();
+        let err = plan_remote_upgrade_with_runner_and_cancel(
+            &["ops@host-a.lan".to_string(), "ops@host-b.lan".to_string()],
+            None,
+            None,
+            &CancelAwareRunner,
+            &cancel,
+        )
+        .expect_err("mid-run cancel must abort probe cascade");
+        assert!(matches!(err, BroomieError::Cancelled));
+    }
 }

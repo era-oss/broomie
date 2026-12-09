@@ -304,7 +304,7 @@ async fn smart_care_real_backend_read_only_and_defense_in_depth() {
         )
         .await
         .expect_err("ApplySmartCareSafe must fail on read_only backend");
-    assert!(matches!(ro_apply_err, BroomieError::Other(_)));
+    assert!(matches!(ro_apply_err, BroomieError::ReadOnly(_)));
     assert!(safe_file.exists(), "read_only rejection must not delete");
 
     // 2. Writable backend with StorageDb rejects smuggled Caution/Moderate/Elevated/Active items

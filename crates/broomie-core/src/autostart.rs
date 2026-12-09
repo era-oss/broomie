@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::BroomieError;
 
 const LINUX_DESKTOP_FILENAME: &str = "broomie.desktop";
+const LINUX_SYSTEMD_SERVICE_FILENAME: &str = "broomie.service";
 const MACOS_PLIST_LABEL: &str = "com.broomie.autostart";
 const MACOS_PLIST_FILENAME: &str = "com.broomie.autostart.plist";
 #[cfg(target_os = "windows")]
@@ -33,6 +34,8 @@ pub enum AutoStartMode {
 pub enum AutoStartBackend {
     /// Linux XDG Autostart `.desktop` entry (`~/.config/autostart/broomie.desktop`).
     LinuxXdgAutostart,
+    /// Linux `systemd --user` service unit (`~/.config/systemd/user/broomie.service`) for headless servers.
+    LinuxSystemdUser,
     /// macOS `LaunchAgents` property list (`~/Library/LaunchAgents/com.broomie.autostart.plist`).
     MacOsLaunchAgent,
     /// Windows per-user Registry Run key (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
@@ -903,6 +906,155 @@ fn default_win_store() -> Option<&'static dyn WindowsRunKeyStore> {
 }
 
 /// Inspects OS auto-start status for the given [`OsKind`] without creating files or directories.
+fn macos_launchctl_gui_domain() -> String {
+    #[cfg(unix)]
+    {
+        format!("gui/{}", nix::unistd::geteuid().as_raw())
+    }
+    #[cfg(not(unix))]
+    {
+        "gui/501".to_string()
+    }
+}
+
+/// Resolves the per-user systemd unit path (`~/.config/systemd/user/broomie.service`).
+pub fn linux_systemd_user_service_path(paths: &StandardPaths) -> PathBuf {
+    let config_root = if paths.config_dir.file_name().and_then(|n| n.to_str()) == Some("broomie") {
+        paths
+            .config_dir
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| paths.home.join(".config"))
+    } else {
+        paths.config_dir.clone()
+    };
+    config_root
+        .join("systemd")
+        .join("user")
+        .join(LINUX_SYSTEMD_SERVICE_FILENAME)
+}
+
+fn escape_systemd_service_arg(raw: &str) -> Result<String, BroomieError> {
+    if raw.contains(['\0', '\r', '\n']) {
+        return Err(BroomieError::Other(
+            "systemd ExecStart argument contains forbidden control character".to_string(),
+        ));
+    }
+    let mut escaped = String::with_capacity(raw.len() + 4);
+    for ch in raw.chars() {
+        match ch {
+            '\\' => escaped.push_str(r"\\"),
+            '"' => escaped.push_str(r#"\""#),
+            '%' => escaped.push_str("%%"),
+            '$' => escaped.push_str("$$"),
+            other => escaped.push(other),
+        }
+    }
+    if escaped.chars().any(char::is_whitespace) || escaped.is_empty() {
+        Ok(format!("\"{escaped}\""))
+    } else {
+        Ok(escaped)
+    }
+}
+
+/// Builds a headless Linux `systemd --user` service unit (`broomie.service`).
+pub fn build_linux_systemd_user_service(
+    exe: &Path,
+    args: &[String],
+    mode: AutoStartMode,
+) -> Result<String, BroomieError> {
+    let exe_str = exe.to_string_lossy();
+    let mut parts = vec![escape_systemd_service_arg(&exe_str)?];
+    for arg in args {
+        parts.push(escape_systemd_service_arg(arg)?);
+    }
+    let exec_start = parts.join(" ");
+    let mode_tag = match mode {
+        AutoStartMode::Daemon => "daemon",
+        AutoStartMode::Gui => "gui",
+        AutoStartMode::Sentinel => "sentinel",
+    };
+    Ok(format!(
+        "[Unit]\n\
+         Description=Broomie Background Service\n\
+         After=network-online.target\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         # X-Broomie-Mode={mode_tag}\n\
+         ExecStart={exec_start}\n\
+         Restart=on-failure\n\
+         RestartSec=5\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n"
+    ))
+}
+
+/// Parses a `systemd --user` unit into `(enabled, mode, exec_command)`.
+pub fn parse_linux_systemd_user_service(content: &str) -> (bool, AutoStartMode, Option<String>) {
+    let mut exec_start: Option<String> = None;
+    let mut mode = AutoStartMode::Daemon;
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(tag) = trimmed.strip_prefix("# X-Broomie-Mode=") {
+            mode = match tag.trim() {
+                "gui" => AutoStartMode::Gui,
+                "sentinel" => AutoStartMode::Sentinel,
+                _ => AutoStartMode::Daemon,
+            };
+        } else if let Some(val) = trimmed.strip_prefix("ExecStart=") {
+            let cmd = val.trim().replace("%%", "%").replace("$$", "$");
+            if !cmd.is_empty() {
+                exec_start = Some(cmd);
+            }
+        }
+    }
+    let has_exec = exec_start.is_some();
+    (has_exec, mode, exec_start)
+}
+
+/// Inspects OS login auto-start status using full [`PlatformProfile`] context
+/// (using `systemd --user` on headless Linux servers without a desktop session).
+pub fn autostart_status_for_profile(
+    profile: &PlatformProfile,
+    paths: &StandardPaths,
+    win_store: Option<&dyn WindowsRunKeyStore>,
+) -> Result<AutoStartStatus, BroomieError> {
+    if matches!(profile.os, OsKind::Linux(_)) && profile.desktop_env.is_none() {
+        let unit_path = linux_systemd_user_service_path(paths);
+        let location = unit_path.display().to_string();
+        return match std::fs::read_to_string(&unit_path) {
+            Ok(content) => {
+                let (enabled, mode, command) = parse_linux_systemd_user_service(&content);
+                Ok(AutoStartStatus {
+                    enabled,
+                    mode,
+                    backend: AutoStartBackend::LinuxSystemdUser,
+                    command,
+                    location,
+                    detail: if enabled {
+                        format!("systemd --user unit enabled ({mode:?})")
+                    } else {
+                        "systemd --user unit incomplete".to_string()
+                    },
+                })
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(AutoStartStatus {
+                enabled: false,
+                mode: AutoStartMode::Daemon,
+                backend: AutoStartBackend::LinuxSystemdUser,
+                command: None,
+                location,
+                detail: "systemd --user autostart disabled (not configured)".to_string(),
+            }),
+            Err(err) => Err(BroomieError::Io(err)),
+        };
+    }
+    autostart_status_for_os(&profile.os, paths, win_store)
+}
+
+/// Inspects OS login auto-start configuration for the given [`OsKind`] without creating files.
 pub fn autostart_status_for_os(
     os: &OsKind,
     paths: &StandardPaths,
@@ -1007,6 +1159,78 @@ pub fn autostart_status_for_os(
 
 /// Enables or disables OS auto-start for the given [`OsKind`] with injectable command runner and
 /// Windows registry store.
+/// Enables or disables OS login auto-start using full [`PlatformProfile`] context
+/// (generating a `systemd --user` unit on headless Linux servers when `desktop_env` is `None`).
+pub fn set_autostart_for_profile(
+    profile: &PlatformProfile,
+    paths: &StandardPaths,
+    current_exe: &Path,
+    enabled: bool,
+    mode: AutoStartMode,
+    runner: &dyn TimerCommandRunner,
+    win_store: Option<&dyn WindowsRunKeyStore>,
+) -> Result<AutoStartStatus, BroomieError> {
+    if matches!(profile.os, OsKind::Linux(_)) && profile.desktop_env.is_none() {
+        let unit_path = linux_systemd_user_service_path(paths);
+        let location = unit_path.display().to_string();
+        if enabled {
+            let effective_mode = match mode {
+                AutoStartMode::Gui => AutoStartMode::Daemon,
+                other => other,
+            };
+            let (exe, args) = resolve_autostart_command(current_exe, effective_mode);
+            let content = build_linux_systemd_user_service(&exe, &args, effective_mode)?;
+            write_file_atomic(&unit_path, &content)?;
+            if let Err(err) = runner.run("systemctl", &["--user", "daemon-reload"]) {
+                tracing::debug!(%err, "systemctl --user daemon-reload returned error (best-effort)");
+            }
+            if let Err(err) = runner.run(
+                "systemctl",
+                &["--user", "enable", "--now", LINUX_SYSTEMD_SERVICE_FILENAME],
+            ) {
+                tracing::debug!(%err, "systemctl --user enable --now returned error (best-effort)");
+            }
+            let (_, parsed_mode, command) = parse_linux_systemd_user_service(&content);
+            return Ok(AutoStartStatus {
+                enabled: true,
+                mode: parsed_mode,
+                backend: AutoStartBackend::LinuxSystemdUser,
+                command,
+                location,
+                detail: format!("systemd --user unit enabled ({parsed_mode:?})"),
+            });
+        } else {
+            if let Err(err) = runner.run(
+                "systemctl",
+                &["--user", "disable", "--now", LINUX_SYSTEMD_SERVICE_FILENAME],
+            ) {
+                tracing::debug!(%err, "systemctl --user disable --now returned error (best-effort)");
+            }
+            remove_file_idempotent(&unit_path)?;
+            if let Err(err) = runner.run("systemctl", &["--user", "daemon-reload"]) {
+                tracing::debug!(%err, "systemctl --user daemon-reload returned error (best-effort)");
+            }
+            return Ok(AutoStartStatus {
+                enabled: false,
+                mode,
+                backend: AutoStartBackend::LinuxSystemdUser,
+                command: None,
+                location,
+                detail: "systemd --user unit disabled".to_string(),
+            });
+        }
+    }
+    set_autostart_for_os(
+        &profile.os,
+        paths,
+        current_exe,
+        enabled,
+        mode,
+        runner,
+        win_store,
+    )
+}
+
 pub fn set_autostart_for_os(
     os: &OsKind,
     paths: &StandardPaths,
@@ -1048,17 +1272,18 @@ pub fn set_autostart_for_os(
         OsKind::MacOs { .. } => {
             let path = macos_launch_agent_plist_path(paths);
             let location = path.display().to_string();
+            let domain = macos_launchctl_gui_domain();
             if enabled {
                 let (exe, args) = resolve_autostart_command(current_exe, mode);
                 let content = build_macos_launch_agent_plist(&exe, &args, mode)?;
                 if path.exists()
-                    && let Err(err) = runner.run("launchctl", &["unload", "-w", &location])
+                    && let Err(err) = runner.run("launchctl", &["bootout", &domain, &location])
                 {
-                    tracing::debug!(%err, "launchctl unload -w before reload returned error (best-effort)");
+                    tracing::debug!(%err, "launchctl bootout before reload returned error (best-effort)");
                 }
                 write_file_atomic(&path, &content)?;
-                if let Err(err) = runner.run("launchctl", &["load", "-w", &location]) {
-                    tracing::debug!(%err, "launchctl load -w returned error (best-effort)");
+                if let Err(err) = runner.run("launchctl", &["bootstrap", &domain, &location]) {
+                    tracing::debug!(%err, "launchctl bootstrap returned error (best-effort)");
                 }
                 let (_, parsed_mode, command) = parse_macos_launch_agent_plist(&content);
                 Ok(AutoStartStatus {
@@ -1070,8 +1295,8 @@ pub fn set_autostart_for_os(
                     detail: format!("LaunchAgent enabled ({parsed_mode:?})"),
                 })
             } else {
-                if let Err(err) = runner.run("launchctl", &["unload", "-w", &location]) {
-                    tracing::debug!(%err, "launchctl unload -w returned error (best-effort)");
+                if let Err(err) = runner.run("launchctl", &["bootout", &domain, &location]) {
+                    tracing::debug!(%err, "launchctl bootout returned error (best-effort)");
                 }
                 remove_file_idempotent(&path)?;
                 Ok(AutoStartStatus {
@@ -1121,7 +1346,7 @@ pub fn autostart_status(
     profile: &PlatformProfile,
     paths: &StandardPaths,
 ) -> Result<AutoStartStatus, BroomieError> {
-    autostart_status_for_os(&profile.os, paths, default_win_store())
+    autostart_status_for_profile(profile, paths, default_win_store())
 }
 
 /// Enables or disables OS login auto-start for the host platform.
@@ -1132,8 +1357,8 @@ pub fn set_autostart(
     enabled: bool,
     mode: AutoStartMode,
 ) -> Result<AutoStartStatus, BroomieError> {
-    set_autostart_for_os(
-        &profile.os,
+    set_autostart_for_profile(
+        profile,
         paths,
         current_exe,
         enabled,
@@ -1521,11 +1746,11 @@ mod tests {
         let calls = runner.calls();
         assert_eq!(calls.len(), 3);
         assert_eq!(calls[0].0, "launchctl");
-        assert_eq!(calls[0].1[0], "load");
-        assert_eq!(calls[0].1[1], "-w");
+        assert_eq!(calls[0].1[0], "bootstrap");
+        assert!(calls[0].1[1].starts_with("gui/"));
         assert_eq!(calls[1].0, "launchctl");
-        assert_eq!(calls[1].1[0], "unload");
-        assert_eq!(calls[1].1[1], "-w");
+        assert_eq!(calls[1].1[0], "bootout");
+        assert!(calls[1].1[1].starts_with("gui/"));
     }
 
     #[test]
@@ -1742,8 +1967,54 @@ mod tests {
         .expect("reload mode");
         let calls = runner.calls();
         assert_eq!(calls.len(), 3);
-        assert_eq!(calls[0].1[0], "load");
-        assert_eq!(calls[1].1[0], "unload");
-        assert_eq!(calls[2].1[0], "load");
+        assert_eq!(calls[0].1[0], "bootstrap");
+        assert_eq!(calls[1].1[0], "bootout");
+        assert_eq!(calls[2].1[0], "bootstrap");
+    }
+
+    #[test]
+    fn headless_linux_server_generates_and_manages_systemd_user_unit() {
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let mut headless_prof = linux_profile();
+        headless_prof.desktop_env = None;
+
+        let runner = MockRunner::new(false);
+        let st_enabled = set_autostart_for_profile(
+            &headless_prof,
+            &paths,
+            Path::new("/usr/local/bin/broomie"),
+            true,
+            AutoStartMode::Daemon,
+            &runner,
+            None,
+        )
+        .expect("enable headless systemd --user");
+        assert!(st_enabled.enabled);
+        assert_eq!(st_enabled.backend, AutoStartBackend::LinuxSystemdUser);
+        assert_eq!(st_enabled.mode, AutoStartMode::Daemon);
+
+        let unit_path = linux_systemd_user_service_path(&paths);
+        assert!(unit_path.is_file());
+        let content = std::fs::read_to_string(&unit_path).expect("read systemd unit");
+        assert!(content.contains("ExecStart=/usr/local/bin/broomie daemon run --no-idle-exit"));
+        assert!(content.contains("WantedBy=default.target"));
+
+        let st_read = autostart_status_for_profile(&headless_prof, &paths, None).expect("status");
+        assert!(st_read.enabled);
+        assert_eq!(st_read.backend, AutoStartBackend::LinuxSystemdUser);
+
+        let st_disabled = set_autostart_for_profile(
+            &headless_prof,
+            &paths,
+            Path::new("/usr/local/bin/broomie"),
+            false,
+            AutoStartMode::Daemon,
+            &runner,
+            None,
+        )
+        .expect("disable headless systemd --user");
+        assert!(!st_disabled.enabled);
+        assert!(!unit_path.exists());
     }
 }

@@ -10,8 +10,12 @@ description = "Real-time resource telemetry, coding agent zombie reaper, and Jun
 [lints]
 workspace = true
 
+[features]
+default = ["http-client"]
+http-client = ["broomie-platform/http-client"]
+
 [dependencies]
-broomie-platform = { workspace = true }
+broomie-platform = { workspace = true, default-features = false }
 broomie-storage = { workspace = true }
 chrono = { workspace = true }
 include_dir = { workspace = true }

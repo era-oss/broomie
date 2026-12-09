@@ -598,3 +598,25 @@ async fn v100_mcp_read_only_tools_propose_cleanup_plan_and_mutator_denials_write
     );
     assert!(!paths.data_dir.join("proposal.key").exists());
 }
+
+#[test]
+fn v100_mcp_dependency_tree_excludes_mutating_and_http_crates() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let output = std::process::Command::new("cargo")
+        .args(["tree", "-p", "broomie-mcp", "--offline"])
+        .current_dir(manifest_dir)
+        .output()
+        .expect("execute cargo tree -p broomie-mcp");
+    assert!(
+        output.status.success(),
+        "cargo tree failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let tree = String::from_utf8_lossy(&output.stdout);
+    for forbidden in ["broomie-helper", "trash ", "broomie-i18n", "ureq "] {
+        assert!(
+            !tree.contains(forbidden),
+            "broomie-mcp dependency tree must not include `{forbidden}`:\n{tree}"
+        );
+    }
+}

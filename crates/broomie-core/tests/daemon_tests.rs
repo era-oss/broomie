@@ -106,6 +106,7 @@ async fn start_bound_server(
         endpoint,
         idle_timeout_secs: idle_override.map(|d| d.as_secs().max(1)),
         embed_sentinel: false,
+        headless: false,
     };
     let server = DaemonServer::bind_with_options(cfg, backend, idle_override, shutdown)
         .await
@@ -786,6 +787,7 @@ async fn concurrent_auto_spawn_launches_exactly_one_daemon_for_eight_clients() {
                     endpoint: ep_to_bind.clone(),
                     idle_timeout_secs: None,
                     embed_sentinel: false,
+                    headless: false,
                 };
                 let b = Arc::clone(&backend);
                 let s = sd.clone();
@@ -861,6 +863,7 @@ async fn build_id_mismatch_replaces_idle_daemon_and_preserves_busy_daemon() {
             endpoint: ep_bind.clone(),
             idle_timeout_secs: None,
             embed_sentinel: false,
+            headless: false,
         };
         let b = Arc::clone(&backend_a);
         let s = sd_new_clone.clone();
@@ -1501,6 +1504,7 @@ async fn missing_unix_socket_parent_dir_returns_not_found_and_auto_spawn_secures
             endpoint: server_ep.clone(),
             idle_timeout_secs: None,
             embed_sentinel: false,
+            headless: false,
         };
         let backend = Arc::clone(&real_backend);
         let tok = shutdown.clone();
@@ -2189,6 +2193,7 @@ async fn stale_idle_daemon_with_live_client_releases_listener_and_replaces_clean
             endpoint: spawn_ep.clone(),
             idle_timeout_secs: None,
             embed_sentinel: false,
+            headless: false,
         };
         let b = Arc::clone(&backend_c);
         let s = new_sd_c.clone();
@@ -2304,6 +2309,7 @@ async fn legacy_pre_squash_0_8_0_daemon_with_schema_v7_is_gracefully_replaced() 
             endpoint: spawn_ep.clone(),
             idle_timeout_secs: None,
             embed_sentinel: false,
+            headless: false,
         };
         let b = Arc::clone(&backend_c);
         let s = new_sd_c.clone();
@@ -2419,6 +2425,7 @@ async fn legacy_v0_9_0_daemon_with_schema_v1_is_gracefully_replaced() {
             endpoint: spawn_ep.clone(),
             idle_timeout_secs: None,
             embed_sentinel: false,
+            headless: false,
         };
         let b = Arc::clone(&backend_c);
         let s = new_sd_c.clone();

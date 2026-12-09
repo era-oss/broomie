@@ -620,11 +620,11 @@ where
     }
 
     remove_temp_arm64_files(&tmp_paths);
-    let backup_trashed = if plan.backup_path.exists() {
-        crate::safety::trash_path_platform_safe(&plan.backup_path).is_ok()
-    } else {
-        false
-    };
+    #[cfg(feature = "mutating-engine")]
+    let backup_trashed = plan.backup_path.exists()
+        && crate::safety::trash_path_platform_safe(&plan.backup_path).is_ok();
+    #[cfg(not(feature = "mutating-engine"))]
+    let backup_trashed = false;
 
     SlimExecutionOutcome {
         bundle_path: plan.bundle_path.clone(),

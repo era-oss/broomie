@@ -55,6 +55,106 @@ pub(super) struct CachedDiskScanMetrics {
     pub(super) permission_denied_count: u64,
 }
 
+/// Coalesces rapid progress callbacks from synchronous `spawn_blocking` workers onto an async
+/// `mpsc::Sender<CoreEvent>` without blocking workers or dropping the latest progress update.
+pub(crate) struct CoalescingProgressSender {
+    latest: Arc<Mutex<Option<CoreEvent>>>,
+    closed: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CoalescingProgressHandle {
+    latest: Arc<Mutex<Option<CoreEvent>>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl CoalescingProgressHandle {
+    pub(crate) fn update(&self, event: CoreEvent) {
+        *self
+            .latest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(event);
+        self.notify.notify_one();
+    }
+}
+
+impl Drop for CoalescingProgressSender {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        self.notify.notify_one();
+    }
+}
+
+impl CoalescingProgressSender {
+    pub(crate) fn spawn(events: mpsc::Sender<CoreEvent>) -> Self {
+        let latest = Arc::new(Mutex::new(None::<CoreEvent>));
+        let closed = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+
+        let latest_bg = Arc::clone(&latest);
+        let closed_bg = Arc::clone(&closed);
+        let notify_bg = Arc::clone(&notify);
+        let handle = tokio::spawn(async move {
+            loop {
+                let notified = notify_bg.notified();
+                loop {
+                    let next = latest_bg
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    let Some(ev) = next else {
+                        break;
+                    };
+                    if events.send(ev).await.is_err() {
+                        return;
+                    }
+                }
+                if closed_bg.load(Ordering::Acquire) {
+                    let final_ev = latest_bg
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    if let Some(ev) = final_ev {
+                        drop(events.send(ev).await);
+                    }
+                    break;
+                }
+                let is_empty = latest_bg
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_none();
+                if is_empty && !closed_bg.load(Ordering::Acquire) {
+                    notified.await;
+                }
+            }
+        });
+
+        Self {
+            latest,
+            closed,
+            notify,
+            handle: Some(handle),
+        }
+    }
+
+    pub(crate) fn handle(&self) -> CoalescingProgressHandle {
+        CoalescingProgressHandle {
+            latest: Arc::clone(&self.latest),
+            notify: Arc::clone(&self.notify),
+        }
+    }
+
+    pub(crate) async fn finish(mut self) {
+        self.closed.store(true, Ordering::Release);
+        self.notify.notify_one();
+        if let Some(handle) = self.handle.take() {
+            drop(handle.await);
+        }
+    }
+}
+
 /// Production [`CoreBackend`] wiring `broomie-platform`, `broomie-storage`, `broomie-cleaners`,
 /// `broomie-monitor`, `broomie-analyzer`, and [`SafetyGuard`].
 pub struct RealCoreBackend {
@@ -88,10 +188,12 @@ pub struct RealCoreBackend {
     pub(super) unlocked_volumes: Arc<Mutex<HashMap<String, v14::UnlockedVolumeEntry>>>,
     pub(super) last_smart_grades: Arc<Mutex<HashMap<String, SmartHealthGrade>>>,
     pub(super) trigger_telemetry_cache: Arc<Mutex<v13::TriggerTelemetryCache>>,
+    pub(super) process_write_batcher: Arc<Mutex<Option<Arc<broomie_storage::ProcessWriteBatcher>>>>,
 }
 
 impl Drop for RealCoreBackend {
     fn drop(&mut self) {
+        self.shutdown_process_write_batcher();
         v14::clear_all_unlocked_volumes(&self.unlocked_volumes);
     }
 }
@@ -234,7 +336,7 @@ impl RealCoreBackend {
     /// (never creates or writes to `telemetry.db` or records process write samples).
     pub fn new_read_only_with_paths(paths: StandardPaths) -> Result<Self, BroomieError> {
         let profile = PlatformProfile::detect();
-        let config = BroomieConfig::load_or_default(&paths)?;
+        let config = BroomieConfig::load_or_default_read_only(&paths)?;
         let blocked = Arc::new(AtomicBool::new(false));
         let storage = open_storage_ro_graceful(&paths.broomie_telemetry_db(), Some(&blocked))?;
         let mut backend = Self::with_context(profile, paths, config, storage)?.with_read_only(true);
@@ -284,6 +386,7 @@ impl RealCoreBackend {
             unlocked_volumes: Arc::new(Mutex::new(HashMap::new())),
             last_smart_grades: Arc::new(Mutex::new(HashMap::new())),
             trigger_telemetry_cache: Arc::new(Mutex::new(v13::TriggerTelemetryCache::default())),
+            process_write_batcher: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -301,8 +404,70 @@ impl RealCoreBackend {
 
     /// Marks this backend as read-only, disabling telemetry writes on `SampleResources`.
     pub fn with_read_only(mut self, read_only: bool) -> Self {
+        if read_only {
+            self.shutdown_process_write_batcher();
+        }
         self.read_only = read_only;
         self
+    }
+
+    pub(super) fn get_or_init_process_write_batcher(
+        &self,
+        db: &Arc<StorageDb>,
+    ) -> Option<Arc<broomie_storage::ProcessWriteBatcher>> {
+        if self.read_only {
+            return None;
+        }
+        let mut guard = self
+            .process_write_batcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.as_ref() {
+            return Some(Arc::clone(existing));
+        }
+        match db.process_write_batcher(broomie_storage::ProcessWriteBatchConfig::default()) {
+            Ok(batcher) => {
+                let arc = Arc::new(batcher);
+                *guard = Some(Arc::clone(&arc));
+                Some(arc)
+            }
+            Err(err) => {
+                tracing::warn!(%err, "failed to start telemetry ProcessWriteBatcher");
+                None
+            }
+        }
+    }
+
+    /// Flushes any queued process write telemetry samples to SQLite synchronously.
+    pub fn flush_process_write_batcher(&self) {
+        let batcher = {
+            let guard = self
+                .process_write_batcher
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.as_ref().map(Arc::clone)
+        };
+        if let Some(batcher) = batcher
+            && let Err(err) = batcher.flush()
+        {
+            tracing::debug!(%err, "failed flushing telemetry ProcessWriteBatcher");
+        }
+    }
+
+    /// Flushes and shuts down the background process write telemetry worker if running.
+    pub fn shutdown_process_write_batcher(&self) {
+        let batcher = {
+            let mut guard = self
+                .process_write_batcher
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.take()
+        };
+        if let Some(batcher) = batcher
+            && let Err(err) = batcher.shutdown()
+        {
+            tracing::debug!(%err, "failed shutting down telemetry ProcessWriteBatcher");
+        }
     }
 
     /// Overrides the elevation runner (e.g. with [`broomie_platform::MockElevationRunner`]).
@@ -387,7 +552,21 @@ impl CoreBackend for RealCoreBackend {
             return Err(BroomieError::Cancelled);
         }
 
+        let policy = cmd.command_policy();
         let cmd_feature = cmd.feature_context().1;
+        if !matches!(policy.access_class, crate::events::AccessClass::ReadOnly) {
+            if self.read_only {
+                return Err(BroomieError::ReadOnly(format!(
+                    "{cmd_feature} requires a writable backend ({:?})",
+                    policy.access_class
+                )));
+            }
+            #[cfg(not(feature = "mutating-engine"))]
+            return Err(BroomieError::ReadOnly(format!(
+                "{cmd_feature} is unavailable without the `mutating-engine` feature"
+            )));
+        }
+
         let cmd_span = tracing::info_span!("core_cmd", feature = cmd_feature);
         async move {
             match cmd {
@@ -398,6 +577,9 @@ impl CoreBackend for RealCoreBackend {
                     )
                     .await;
                     Ok(())
+                }
+                CoreCommand::ProbeSystemPermissions => {
+                    self.cmd_probe_system_permissions(events).await
                 }
 
                 CoreCommand::ScanCleaners {
@@ -687,9 +869,6 @@ impl CoreBackend for RealCoreBackend {
                 }
 
                 CoreCommand::SaveConfig(new_cfg) => {
-                    if self.read_only {
-                        return Err(BroomieError::Other("backend is read-only".to_string()));
-                    }
                     let _save_guard = self.config_save_lock.lock().await;
                     let paths = self.paths.clone();
                     let cfg_to_save = new_cfg.clone();
@@ -1349,7 +1528,7 @@ impl CoreBackend for RealCoreBackend {
                     pre_hook,
                     post_hook,
                 } => {
-                    self.cmd_plan_remote_upgrade(hosts, pre_hook, post_hook, events)
+                    self.cmd_plan_remote_upgrade(hosts, pre_hook, post_hook, events, cancel)
                         .await
                 }
                 CoreCommand::ApplyRemoteUpgrade {
@@ -1360,7 +1539,7 @@ impl CoreBackend for RealCoreBackend {
                     dry_run,
                 } => {
                     self.cmd_apply_remote_upgrade(
-                        hosts, pre_hook, post_hook, confirmed, dry_run, events,
+                        hosts, pre_hook, post_hook, confirmed, dry_run, events, cancel,
                     )
                     .await
                 }
@@ -1450,6 +1629,22 @@ impl CoreBackend for RealCoreBackend {
 
     fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    fn notify_background_job_finished(&self, title: String, message: String, is_failure: bool) {
+        let severity = if is_failure {
+            broomie_monitor::AlertSeverity::Warning
+        } else {
+            broomie_monitor::AlertSeverity::Info
+        };
+        self.dispatch_core_alert_with_options(
+            title,
+            message,
+            severity,
+            "daemon_job",
+            vec!["daemon".to_string(), "job".to_string()],
+            true,
+        );
     }
 }
 
@@ -1575,6 +1770,41 @@ mod tests {
             warnings.len(),
             2,
             "expected exactly 1 RW startup warn + 1 RO startup warn without spam, got: {warnings:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn coalescing_progress_sender_delivers_latest_update_on_backpressured_channel() {
+        use crate::events::CoreEvent;
+        use tokio::sync::mpsc;
+
+        let (tx, mut rx) = mpsc::channel(1);
+        let coalescer = super::CoalescingProgressSender::spawn(tx);
+        let handle = coalescer.handle();
+
+        for i in 1..=500usize {
+            handle.update(CoreEvent::CleanProgress {
+                completed: i,
+                total: 500,
+                freed_bytes: (i as u64) * 1024,
+            });
+        }
+        coalescer.finish().await;
+
+        let mut received = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let CoreEvent::CleanProgress { completed, .. } = ev {
+                received.push(completed);
+            }
+        }
+        assert!(
+            !received.is_empty(),
+            "at least the latest coalesced progress must arrive"
+        );
+        assert_eq!(
+            received.last().copied(),
+            Some(500),
+            "final progress update 500/500 must NEVER be dropped"
         );
     }
 }

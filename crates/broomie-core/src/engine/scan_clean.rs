@@ -103,9 +103,10 @@ impl RealCoreBackend {
         let inspector = self.inspector.clone();
         let storage = self.storage_arc();
         let cancel_bg = cancel.clone();
-        let events_bg = events.clone();
+        let progress_tx = super::CoalescingProgressSender::spawn(events.clone());
+        let progress_handle = progress_tx.handle();
 
-        tokio::task::spawn_blocking(move || {
+        let res = tokio::task::spawn_blocking(move || {
             guard.execute_clean_with_progress(
                 &items,
                 mode,
@@ -114,18 +115,18 @@ impl RealCoreBackend {
                 storage.as_deref(),
                 &cancel_bg,
                 Some(&|completed, total, freed_bytes| {
-                    if let Err(err) = events_bg.try_send(CoreEvent::CleanProgress {
+                    progress_handle.update(CoreEvent::CleanProgress {
                         completed,
                         total,
                         freed_bytes,
-                    }) {
-                        tracing::trace!(%err, "clean progress event dropped");
-                    }
+                    });
                 }),
             )
         })
         .await
-        .map_err(|e| BroomieError::Other(format!("clean task join error: {e}")))?
+        .map_err(|e| BroomieError::Other(format!("clean task join error: {e}")))?;
+        progress_tx.finish().await;
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -259,9 +260,6 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         let item_paths: Vec<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
         let helper_opt_in = self.read_config().helper_opt_in_enabled;
         let summary = match self
@@ -354,9 +352,6 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
         }
@@ -386,17 +381,14 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
-
         let guard = self.guard.clone();
         let elevation_runner = self.elevation_runner.clone();
         let inspector = self.inspector.clone();
         let storage = self.storage.clone();
         let cancel_bg = cancel.clone();
-        let events_bg = events.clone();
 
+        let progress_tx = super::CoalescingProgressSender::spawn(events.clone());
+        let progress_handle = progress_tx.handle();
         let res = tokio::task::spawn_blocking(move || {
             guard.execute_clean_elevated_with_options(
                 &items,
@@ -409,18 +401,17 @@ impl RealCoreBackend {
                 storage.as_deref(),
                 &cancel_bg,
                 Some(&|completed, total, freed_bytes| {
-                    if let Err(err) = events_bg.try_send(CoreEvent::CleanProgress {
+                    progress_handle.update(CoreEvent::CleanProgress {
                         completed,
                         total,
                         freed_bytes,
-                    }) {
-                        tracing::trace!(%err, "clean progress event dropped");
-                    }
+                    });
                 }),
             )
         })
         .await
         .map_err(|e| BroomieError::Other(format!("elevated clean task join error: {e}")))?;
+        progress_tx.finish().await;
 
         match res {
             Ok(summary) => {
@@ -444,9 +435,6 @@ impl RealCoreBackend {
         outcome: String,
         error: Option<String>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         if let Some(db) = self.storage.clone() {
             tokio::task::spawn_blocking(move || -> Result<(), BroomieError> {
                 let record = AuditRecord {
@@ -583,9 +571,6 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         let (safe_items, skipped_non_safe_or_elevated) = filter_smart_care_safe_items(&items);
         let mode = if dry_run {
             DeletionMode::DryRun
@@ -619,9 +604,6 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         validate_hygiene_profile_name(&profile_name)?;
         let cfg = self.read_config();
         let hygiene_profile = cfg
@@ -1008,9 +990,6 @@ impl RealCoreBackend {
         interval_hours: Option<u64>,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         validate_hygiene_profile_name(&profile_name)?;
         let cfg = self.read_config();
         let hours = match interval_hours {
@@ -1080,9 +1059,6 @@ impl RealCoreBackend {
         profile_name: String,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         let profile = self.profile.clone();
         let paths = self.paths.clone();
         let runner = self.timer_runner.clone();
@@ -1133,9 +1109,6 @@ impl RealCoreBackend {
         stale_days: Option<u64>,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         validate_hygiene_profile_name(&profile_name)?;
         let hours = interval_hours.max(1);
         let resolved_stale = stale_days.map(|d| d.max(1));
@@ -1411,9 +1384,6 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
-        if self.read_only && !dry_run {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
         }
@@ -1747,9 +1717,6 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
-        if self.read_only && !dry_run {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
         }

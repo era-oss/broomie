@@ -573,6 +573,10 @@ fn run_bounded_command_captured(
             });
         }
     };
+    #[cfg(target_os = "windows")]
+    let _job_guard = broomie_platform::WindowsJobGuard::new()
+        .ok()
+        .filter(|job| job.assign_child_best_effort(&child));
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();

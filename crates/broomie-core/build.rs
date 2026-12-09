@@ -11,6 +11,7 @@ const LAYER_0_1_WORKSPACE_CRATES: &[&str] = &[
     "broomie-analyzer",
     "broomie-monitor",
     "broomie-recovery",
+    "broomie-helper",
 ];
 
 fn main() {

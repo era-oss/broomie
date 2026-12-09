@@ -13,7 +13,7 @@ workspace = true
 [dependencies]
 aho-corasick = { workspace = true }
 blake3 = { workspace = true }
-broomie-platform = { workspace = true }
+broomie-platform = { workspace = true, default-features = false }
 chrono = { workspace = true }
 crc32fast = { workspace = true }
 directories = { workspace = true }

@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use broomie_analyzer::{UpgradeDecision, UpgradePlan, UpgradePlanItem, validate_safe_package_name};
-use broomie_platform::run_command_bounded;
+use broomie_platform::run_command_bounded_os_with_cancel;
 use broomie_storage::{AuditRecord, StorageDb};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -170,12 +170,13 @@ pub fn execute_universal_upgrade_plan(
     storage: Option<&StorageDb>,
     cancel: &CancellationToken,
 ) -> UniversalUpgradeApplyResult {
+    let cancel_bg = cancel.clone();
     execute_universal_upgrade_plan_with_runner(
         plan,
         dry_run,
         storage,
         cancel,
-        run_upgrade_command_bounded,
+        move |program, args| run_upgrade_command_bounded_with_cancel(program, args, &cancel_bg),
     )
 }
 
@@ -409,13 +410,29 @@ fn skipped_outcome(
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn run_upgrade_command_bounded(program: &str, args: &[&str]) -> Result<String, String> {
-    let out = run_command_bounded(
+    run_upgrade_command_bounded_with_cancel(program, args, &CancellationToken::new())
+}
+
+fn run_upgrade_command_bounded_with_cancel(
+    program: &str,
+    args: &[&str],
+    cancel: &CancellationToken,
+) -> Result<String, String> {
+    if cancel.is_cancelled() {
+        return Err("command cancelled".to_string());
+    }
+    let os_args: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsStr::new).collect();
+    let cancel_cb = || cancel.is_cancelled();
+    let out = run_command_bounded_os_with_cancel(
         program,
-        args,
+        &os_args,
         &[],
+        None,
         UPGRADE_CMD_TIMEOUT,
         UPGRADE_CMD_MAX_BYTES,
+        Some(&cancel_cb),
     )
     .map_err(|e| e.to_string())?;
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -456,4 +473,33 @@ fn truncate_snippet(raw: &str) -> String {
     out.push_str(&trimmed[..cut_byte]);
     out.push('…');
     out
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn upgrade_command_honors_cancellation_mid_command() {
+        let cancel = CancellationToken::new();
+        let cancel_bg = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            cancel_bg.cancel();
+        });
+        let started = std::time::Instant::now();
+        let err = run_upgrade_command_bounded_with_cancel("sleep", &["5"], &cancel)
+            .expect_err("must cancel slow upgrade command mid-execution");
+        assert!(
+            err.to_ascii_lowercase().contains("cancel"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancellation took too long: {:?}",
+            started.elapsed()
+        );
+    }
 }

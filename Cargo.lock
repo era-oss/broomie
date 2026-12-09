@@ -700,7 +700,6 @@ dependencies = [
  "broomie-analyzer",
  "broomie-cleaners",
  "broomie-helper",
- "broomie-i18n",
  "broomie-monitor",
  "broomie-platform",
  "broomie-recovery",

@@ -10,7 +10,7 @@ use broomie_core::daemon::{
     BROOMIE_NO_DAEMON_ENV, BackgroundJobInfo, BackgroundJobState, ClientKind, DaemonClientConfig,
     DaemonCoreBackend, DaemonEndpoint, DaemonServer, DaemonServerConfig, DaemonStatusInfo,
     build_id, connect_existing, connect_or_spawn, daemon_protocol_schema, resolve_daemon_endpoint,
-    spawn_detached_daemon, startup_exe,
+    spawn_detached_daemon_with_headless, startup_exe,
 };
 use broomie_core::platform::StandardPaths;
 use broomie_core::{BroomieConfig, BroomieError, CoreCommand, CoreEvent};
@@ -230,14 +230,19 @@ pub(crate) async fn run_daemon_command_with_io(
             idle_timeout,
             no_idle_exit,
             embed_sentinel,
+            headless,
         } => {
             let (_paths, config, endpoint) = resolve_endpoint_and_config()?;
-            let idle_timeout_secs =
-                resolve_idle_timeout(idle_timeout, no_idle_exit, config.daemon_idle_timeout_secs);
+            let idle_timeout_secs = if headless {
+                None
+            } else {
+                resolve_idle_timeout(idle_timeout, no_idle_exit, config.daemon_idle_timeout_secs)
+            };
             let server_cfg = DaemonServerConfig {
                 endpoint,
                 idle_timeout_secs,
                 embed_sentinel,
+                headless,
             };
             let sid = broomie_core::init_process_session("daemon");
             tracing::info!(
@@ -247,6 +252,7 @@ pub(crate) async fn run_daemon_command_with_io(
                 schema = broomie_core::storage::LATEST_SCHEMA_VERSION,
                 target = std::env::consts::OS,
                 arch = std::env::consts::ARCH,
+                headless,
                 "broomie-daemon session started"
             );
             DaemonServer::run(server_cfg).await.into_diagnostic()
@@ -255,12 +261,16 @@ pub(crate) async fn run_daemon_command_with_io(
             idle_timeout,
             no_idle_exit,
             embed_sentinel,
+            headless,
             json,
         } => {
             let (_paths, config, endpoint) = resolve_endpoint_and_config()?;
             ensure_endpoint_parent_dir(&endpoint)?;
-            let idle_timeout_secs =
-                resolve_idle_timeout(idle_timeout, no_idle_exit, config.daemon_idle_timeout_secs);
+            let idle_timeout_secs = if headless {
+                None
+            } else {
+                resolve_idle_timeout(idle_timeout, no_idle_exit, config.daemon_idle_timeout_secs)
+            };
             let exe = startup_exe();
             let client_cfg = DaemonClientConfig {
                 endpoint,
@@ -274,7 +284,13 @@ pub(crate) async fn run_daemon_command_with_io(
             let spawned_flag = Arc::clone(&spawned);
             let client = connect_or_spawn_with_spawner(client_cfg, build_id(), move |ep| {
                 spawned_flag.store(true, Ordering::Release);
-                spawn_detached_daemon(&exe, ep, idle_timeout_secs, embed_sentinel)
+                spawn_detached_daemon_with_headless(
+                    &exe,
+                    ep,
+                    idle_timeout_secs,
+                    embed_sentinel,
+                    headless,
+                )
             })
             .await
             .into_diagnostic()?;
@@ -283,7 +299,7 @@ pub(crate) async fn run_daemon_command_with_io(
             if !spawned.load(Ordering::Acquire) {
                 let mismatches = daemon_start_flag_mismatch_warnings(
                     idle_timeout,
-                    no_idle_exit,
+                    no_idle_exit || headless,
                     embed_sentinel,
                     &status,
                 );
@@ -797,6 +813,7 @@ mod tests {
                 endpoint: endpoint.clone(),
                 idle_timeout_secs: None,
                 embed_sentinel: false,
+                headless: false,
             },
             real,
             None,

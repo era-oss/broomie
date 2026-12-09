@@ -1287,7 +1287,8 @@ async fn v060_real_backend_read_only_rejects_mutating_and_allows_reads_and_dry_r
         [CoreEvent::CommunityRuleInstalled { dry_run: true, .. }]
     ));
 
-    // DiffAndSaveInstallTrace computes diff without writing to DB when read-only
+    // DiffAndSaveInstallTrace is classified Mutating: read-only rejects it consistently, while a
+    // writable backend without a DB handle still computes the diff without persisting to SQLite.
     let trace_dir = tmp.path().join("ro-trace");
     write_file(&trace_dir.join("a.txt"), b"1");
     let evs = dispatch(
@@ -1303,8 +1304,27 @@ async fn v060_real_backend_read_only_rejects_mutating_and_allows_reads_and_dry_r
         other => panic!("unexpected baseline: {other:?}"),
     };
     write_file(&trace_dir.join("b.txt"), b"22");
-    let evs = dispatch(
+    let diff_ro_err = dispatch_err(
         &ro_backend,
+        CoreCommand::DiffAndSaveInstallTrace {
+            app_name: "ReadOnlyDiff".to_string(),
+            before: baseline.clone(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(diff_ro_err, BroomieError::ReadOnly(_)),
+        "expected BroomieError::ReadOnly on read-only DiffAndSaveInstallTrace, got {diff_ro_err:?}"
+    );
+    let no_db_backend = RealCoreBackend::with_context(
+        linux_profile(),
+        paths.clone(),
+        BroomieConfig::default(),
+        None,
+    )
+    .expect("no-db backend");
+    let evs = dispatch(
+        &no_db_backend,
         CoreCommand::DiffAndSaveInstallTrace {
             app_name: "ReadOnlyDiff".to_string(),
             before: baseline,

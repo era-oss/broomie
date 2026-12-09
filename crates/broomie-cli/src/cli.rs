@@ -1784,6 +1784,9 @@ pub enum DaemonSubcommand {
         /// Embed the Sentinel Trash-Watcher loop inside the daemon (implies persistent)
         #[arg(long)]
         embed_sentinel: bool,
+        /// Run persistently in headless server/homelab mode (keeps fast loop ticking with 0 clients)
+        #[arg(long, conflicts_with = "idle_timeout")]
+        headless: bool,
     },
     /// Spawn the detached background daemon if not already running
     Start {
@@ -1796,6 +1799,9 @@ pub enum DaemonSubcommand {
         /// Embed the Sentinel Trash-Watcher loop inside the daemon (implies persistent)
         #[arg(long)]
         embed_sentinel: bool,
+        /// Run persistently in headless server/homelab mode (keeps fast loop ticking with 0 clients)
+        #[arg(long, conflicts_with = "idle_timeout")]
+        headless: bool,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,

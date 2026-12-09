@@ -31,8 +31,11 @@ pub const BROOMIE_NO_UPDATE_CHECK_ENV: &str = "BROOMIE_NO_UPDATE_CHECK";
 
 const UPDATE_CHECK_CACHE_FILENAME: &str = "update_check_cache.json";
 const MAX_NOTES_EXCERPT_CHARS: usize = 4096;
+#[cfg(feature = "http-client")]
 const GITHUB_API_TIMEOUT: Duration = Duration::from_secs(20);
+#[cfg(feature = "http-client")]
 const GITHUB_API_MAX_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(feature = "self-update")]
 const UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_UPDATE_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
 const ALLOWED_UPDATE_HOSTS: &[&str] = &[
@@ -1056,6 +1059,7 @@ pub fn interpret_github_http_response(
     }
 }
 
+#[cfg(feature = "http-client")]
 fn format_http_headers(headers: &[(String, String)]) -> String {
     let mut out = String::from("HTTP/1.1 200 OK\r\n");
     for (k, v) in headers {
@@ -1067,6 +1071,7 @@ fn format_http_headers(headers: &[(String, String)]) -> String {
     out
 }
 
+#[cfg(feature = "http-client")]
 fn map_http_err(err: broomie_platform::http::HttpClientError) -> BroomieError {
     match err {
         broomie_platform::http::HttpClientError::Cancelled => BroomieError::Cancelled,
@@ -1078,6 +1083,7 @@ fn map_http_err(err: broomie_platform::http::HttpClientError) -> BroomieError {
     }
 }
 
+#[cfg(feature = "http-client")]
 fn run_http_conditional_github_api(
     url: &str,
     if_none_match: Option<&str>,
@@ -1113,6 +1119,17 @@ fn run_http_conditional_github_api(
     Ok((resp.status, raw_headers, body))
 }
 
+#[cfg(not(feature = "http-client"))]
+fn run_http_conditional_github_api(
+    _url: &str,
+    _if_none_match: Option<&str>,
+    _timeout: Duration,
+) -> Result<(u16, String, String), BroomieError> {
+    Err(BroomieError::Other(
+        "http-client feature is disabled in read-only build".to_string(),
+    ))
+}
+
 fn fetch_github_release_conditional(
     repo: &str,
     current_version: &str,
@@ -1129,6 +1146,7 @@ fn fetch_github_release_conditional(
             profile.arch
         ))
     })?;
+    #[cfg(feature = "http-client")]
     let (http_code, raw_headers, body) =
         match run_http_conditional_github_api(&url, if_none_match, GITHUB_API_TIMEOUT) {
             Ok(res) => res,
@@ -1149,6 +1167,9 @@ fn fetch_github_release_conditional(
                 return Err(err);
             }
         };
+    #[cfg(not(feature = "http-client"))]
+    let (http_code, raw_headers, body) =
+        run_http_conditional_github_api(&url, if_none_match, Duration::from_secs(20))?;
     interpret_github_http_response(
         http_code,
         &raw_headers,
@@ -2026,81 +2047,93 @@ pub fn apply_github_release_update_for_package(
         .or_else(|| asset_url.rsplit('/').next().filter(|s| !s.is_empty()))
         .ok_or_else(|| BroomieError::Other("update check result missing asset name".to_string()))?;
 
-    let cancel = tokio_util::sync::CancellationToken::new();
-
-    let mut sha_opts = broomie_platform::http::HttpRequestOptions::get(sha256_url);
-    sha_opts.timeout = Duration::from_secs(30);
-    sha_opts.connect_timeout = Some(Duration::from_secs(10));
-    sha_opts.max_response_bytes = 1024 * 1024;
-    sha_opts.max_redirects = 5;
-    sha_opts.https_only = true;
-    sha_opts.ssrf_policy = broomie_platform::http::SsrfPolicy::public_only();
-    sha_opts.user_agent = Some("broomie".to_string());
-
-    let checksum_resp =
-        broomie_platform::http::execute(&sha_opts, &cancel).map_err(map_http_err)?;
-    if !(200..300).contains(&checksum_resp.status) {
-        return Err(BroomieError::CommandFailed {
-            program: "http".to_string(),
-            reason: format!("checksum fetch returned HTTP {}", checksum_resp.status),
-        });
+    #[cfg(not(feature = "self-update"))]
+    {
+        let _ = (&asset_name, &asset_url, &sha256_url, &package);
+        Err(BroomieError::Other(
+            "self-update feature is disabled in read-only build".to_string(),
+        ))
     }
-    let checksum_text = String::from_utf8_lossy(&checksum_resp.body);
-    let expected_sha256 = parse_sha256_checksum(&checksum_text, asset_name).ok_or_else(|| {
+
+    #[cfg(feature = "self-update")]
+    {
+        let cancel = tokio_util::sync::CancellationToken::new();
+
+        let mut sha_opts = broomie_platform::http::HttpRequestOptions::get(sha256_url);
+        sha_opts.timeout = Duration::from_secs(30);
+        sha_opts.connect_timeout = Some(Duration::from_secs(10));
+        sha_opts.max_response_bytes = 1024 * 1024;
+        sha_opts.max_redirects = 5;
+        sha_opts.https_only = true;
+        sha_opts.ssrf_policy = broomie_platform::http::SsrfPolicy::public_only();
+        sha_opts.user_agent = Some("broomie".to_string());
+
+        let checksum_resp =
+            broomie_platform::http::execute(&sha_opts, &cancel).map_err(map_http_err)?;
+        if !(200..300).contains(&checksum_resp.status) {
+            return Err(BroomieError::CommandFailed {
+                program: "http".to_string(),
+                reason: format!("checksum fetch returned HTTP {}", checksum_resp.status),
+            });
+        }
+        let checksum_text = String::from_utf8_lossy(&checksum_resp.body);
+        let expected_sha256 = parse_sha256_checksum(&checksum_text, asset_name).ok_or_else(|| {
         BroomieError::Other(format!(
             "checksum document at `{sha256_url}` did not contain a valid SHA-256 digest for `{asset_name}`"
         ))
     })?;
 
-    let mut asset_opts = broomie_platform::http::HttpRequestOptions::get(asset_url);
-    asset_opts.timeout = UPDATE_DOWNLOAD_TIMEOUT;
-    asset_opts.connect_timeout = Some(Duration::from_secs(15));
-    asset_opts.max_response_bytes = MAX_UPDATE_ARCHIVE_BYTES as u64;
-    asset_opts.max_redirects = 5;
-    asset_opts.https_only = true;
-    asset_opts.ssrf_policy = broomie_platform::http::SsrfPolicy::public_only();
-    asset_opts.user_agent = Some("broomie".to_string());
+        let mut asset_opts = broomie_platform::http::HttpRequestOptions::get(asset_url);
+        asset_opts.timeout = UPDATE_DOWNLOAD_TIMEOUT;
+        asset_opts.connect_timeout = Some(Duration::from_secs(15));
+        asset_opts.max_response_bytes = MAX_UPDATE_ARCHIVE_BYTES as u64;
+        asset_opts.max_redirects = 5;
+        asset_opts.https_only = true;
+        asset_opts.ssrf_policy = broomie_platform::http::SsrfPolicy::public_only();
+        asset_opts.user_agent = Some("broomie".to_string());
 
-    let archive_resp =
-        broomie_platform::http::execute(&asset_opts, &cancel).map_err(map_http_err)?;
-    if !(200..300).contains(&archive_resp.status) {
-        return Err(BroomieError::CommandFailed {
-            program: "http".to_string(),
-            reason: format!("archive download returned HTTP {}", archive_resp.status),
-        });
+        let archive_resp =
+            broomie_platform::http::execute(&asset_opts, &cancel).map_err(map_http_err)?;
+        if !(200..300).contains(&archive_resp.status) {
+            return Err(BroomieError::CommandFailed {
+                program: "http".to_string(),
+                reason: format!("archive download returned HTTP {}", archive_resp.status),
+            });
+        }
+        let archive_bytes = archive_resp.body;
+
+        if !verify_sha256_bytes(&archive_bytes, &expected_sha256) {
+            let actual = sha256_hex(&archive_bytes);
+            return Err(BroomieError::Other(format!(
+                "SHA-256 verification failed for `{asset_name}`: expected {expected_sha256}, got {actual}"
+            )));
+        }
+
+        let expected_bin = package.binary_name();
+        let binary_bytes =
+            extract_binary_from_archive_bytes(&archive_bytes, asset_name, expected_bin)?;
+        let (staged_bytes, macos_signing_outcome, tcc_regrant_hint) =
+            crate::update_install::prepare_standalone_binary_for_swap(
+                &binary_bytes,
+                current_exe,
+                expected_bin,
+            )?;
+        let backup_path = atomic_swap_binary_with_rollback(&staged_bytes, current_exe)?;
+
+        Ok(UpdateApplyResult {
+            previous_version: info.current_version.clone(),
+            new_version: info.latest_version.clone(),
+            binary_path: current_exe.to_path_buf(),
+            sha256_verified: expected_sha256,
+            backup_path,
+            method: crate::update_install::UpdateMethod::BinarySwap,
+            restart_required: true,
+            relaunch_path: Some(current_exe.to_path_buf()),
+            pending_installer: None,
+            macos_signing_outcome,
+            tcc_regrant_hint,
+        })
     }
-    let archive_bytes = archive_resp.body;
-
-    if !verify_sha256_bytes(&archive_bytes, &expected_sha256) {
-        let actual = sha256_hex(&archive_bytes);
-        return Err(BroomieError::Other(format!(
-            "SHA-256 verification failed for `{asset_name}`: expected {expected_sha256}, got {actual}"
-        )));
-    }
-
-    let expected_bin = package.binary_name();
-    let binary_bytes = extract_binary_from_archive_bytes(&archive_bytes, asset_name, expected_bin)?;
-    let (staged_bytes, macos_signing_outcome, tcc_regrant_hint) =
-        crate::update_install::prepare_standalone_binary_for_swap(
-            &binary_bytes,
-            current_exe,
-            expected_bin,
-        )?;
-    let backup_path = atomic_swap_binary_with_rollback(&staged_bytes, current_exe)?;
-
-    Ok(UpdateApplyResult {
-        previous_version: info.current_version.clone(),
-        new_version: info.latest_version.clone(),
-        binary_path: current_exe.to_path_buf(),
-        sha256_verified: expected_sha256,
-        backup_path,
-        method: crate::update_install::UpdateMethod::BinarySwap,
-        restart_required: true,
-        relaunch_path: Some(current_exe.to_path_buf()),
-        pending_installer: None,
-        macos_signing_outcome,
-        tcc_regrant_hint,
-    })
 }
 
 #[cfg(test)]

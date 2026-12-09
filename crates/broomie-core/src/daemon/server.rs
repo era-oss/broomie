@@ -23,8 +23,7 @@ use crate::daemon::transport::{
 };
 use crate::engine::RealCoreBackend;
 use crate::error::BroomieError;
-use crate::events::{CoreBackend, CoreCommand, CoreEvent};
-use crate::optimizer::OptimizationAction;
+use crate::events::{AccessClass, CoreBackend, CoreCommand, CoreEvent};
 use crate::sentinel::handle_sentinel_candidate_with_profile;
 
 const MAX_BUFFERED_JOB_EVENTS: usize = 4096;
@@ -51,6 +50,7 @@ pub struct DaemonServerConfig {
     pub endpoint: DaemonEndpoint,
     pub idle_timeout_secs: Option<u64>,
     pub embed_sentinel: bool,
+    pub headless: bool,
 }
 
 #[derive(Debug)]
@@ -224,6 +224,7 @@ impl JobManager {
                 ))),
             };
 
+            let mut alert_info: Option<(String, String, bool)> = None;
             {
                 let mut guard = manager.inner.lock().await;
                 if let Some(entry) = guard.jobs.get_mut(&job_id) {
@@ -231,20 +232,40 @@ impl JobManager {
                     match exec_res {
                         Ok(()) => {
                             entry.info.state = BackgroundJobState::Completed;
+                            alert_info = Some((
+                                format!("Background job completed: {}", entry.info.label),
+                                format!(
+                                    "Job {} ({}) finished with {} event(s).",
+                                    entry.info.job_id, entry.info.label, entry.info.event_count
+                                ),
+                                false,
+                            ));
                         }
                         Err(err) if is_cancelled_error(&err) || job_cancel.is_cancelled() => {
                             entry.info.state = BackgroundJobState::Cancelled;
                             entry.info.error = Some("cancelled".to_string());
                         }
                         Err(err) => {
+                            let err_msg = err.to_string();
                             entry.info.state = BackgroundJobState::Failed;
-                            entry.info.error = Some(err.to_string());
+                            entry.info.error = Some(err_msg.clone());
+                            alert_info = Some((
+                                format!("Background job failed: {}", entry.info.label),
+                                format!(
+                                    "Job {} ({}) failed: {err_msg}",
+                                    entry.info.job_id, entry.info.label
+                                ),
+                                true,
+                            ));
                         }
                     }
                     // Drop the broadcast sender so attached receivers drain remaining events and observe Closed.
                     entry.tx = None;
                 }
                 prune_finished_jobs_locked(&mut guard);
+            }
+            if let Some((title, message, is_failure)) = alert_info {
+                backend.notify_background_job_finished(title, message, is_failure);
             }
         });
 
@@ -342,152 +363,7 @@ fn prune_finished_jobs_locked(guard: &mut JobManagerInner) {
 
 /// Returns `true` if `cmd` is a read-only/scan command safe to run as a detached background job.
 pub fn is_background_job_allowed(cmd: &CoreCommand) -> bool {
-    matches!(
-        cmd,
-        CoreCommand::DetectPlatform
-            | CoreCommand::ScanCleaners { .. }
-            | CoreCommand::SampleResources
-            | CoreCommand::ScanAgents
-            | CoreCommand::ScanDisk { .. }
-            | CoreCommand::ListHiddenSpaceInsights
-            | CoreCommand::FindLargeOld { .. }
-            | CoreCommand::FindDuplicates { .. }
-            | CoreCommand::FindMediaDuplicates { .. }
-            | CoreCommand::ScanBrokenFiles { .. }
-            | CoreCommand::ScanHygiene { .. }
-            | CoreCommand::ListSentinelEvents { .. }
-            | CoreCommand::SentinelStatus
-            | CoreCommand::GenerateJunkReport { .. }
-            | CoreCommand::RadarTimerStatus
-            | CoreCommand::HygieneTimerStatus { .. }
-            | CoreCommand::ScanExternalVolume { .. }
-            | CoreCommand::CheckUpdate { .. }
-            | CoreCommand::GetTouchIdStatus
-            | CoreCommand::ScanUniversalApps { .. }
-            | CoreCommand::ListAuditLogs { .. }
-            | CoreCommand::ListDiagnosticLogs { .. }
-            | CoreCommand::ListStartup
-            | CoreCommand::GetAutoStartStatus
-            | CoreCommand::ListInstalledApps
-            | CoreCommand::FindAppRemnants { .. }
-            | CoreCommand::ScanAppLeftovers { .. }
-            | CoreCommand::ScanOrphanedAppData
-            | CoreCommand::ScanOutdatedPackages
-            | CoreCommand::SampleHardwareHealth
-            | CoreCommand::SampleProcessNetwork { .. }
-            | CoreCommand::ScanOptimizations
-            | CoreCommand::RunSmartCareScan
-            | CoreCommand::ScanTrashAndAuditUndo
-            | CoreCommand::ListSnapshots
-            | CoreCommand::BrowseSnapshotDir { .. }
-            | CoreCommand::ListRecoveryDrives
-            | CoreCommand::InspectRecoverySource { .. }
-            | CoreCommand::ReadRecoverySourceHex { .. }
-            | CoreCommand::CheckRecoveryDestination { .. }
-            | CoreCommand::ListRecoverySessions { .. }
-            | CoreCommand::LoadRecoverySession { .. }
-            | CoreCommand::StartRecoveryScan { .. }
-            | CoreCommand::PreviewRecoveryCandidate { .. }
-            | CoreCommand::ScanCloudStorage
-            | CoreCommand::ListDiskSnapshots { .. }
-            | CoreCommand::DiffDiskSnapshots { .. }
-            | CoreCommand::ScanAppFactoryReset { .. }
-            | CoreCommand::ScanForcedUninstall { .. }
-            | CoreCommand::BuildSentinelLeftoverItems { .. }
-            | CoreCommand::InspectBrowserDomainStorage
-            | CoreCommand::ListBrowserExtensions
-            | CoreCommand::SamplePredictiveSmart
-            | CoreCommand::GenerateCleanupPlan { .. }
-            | CoreCommand::ScanAiModels
-            | CoreCommand::ScanAgentStorage
-            | CoreCommand::ScanGitHygiene { .. }
-            | CoreCommand::ScanDevInfra
-            | CoreCommand::AuditPersistence { .. }
-            | CoreCommand::LookupVirusTotalHash { .. }
-            | CoreCommand::InspectFileMetadata { .. }
-            | CoreCommand::ScanOsTraces
-            | CoreCommand::AuditSecretHygiene { .. }
-            | CoreCommand::AuditPrivacyPermissions
-            | CoreCommand::ProbeVolumeSanitization { .. }
-            | CoreCommand::InspectVolumeSpaceBreakdown { .. }
-            | CoreCommand::InspectCollectorBasketRisks { .. }
-            | CoreCommand::PlanUniversalUpgrade { .. }
-            | CoreCommand::ExportMachineBundle { out_path: None }
-            | CoreCommand::DiffMachineBundles { .. }
-            | CoreCommand::SearchLostPartitions { .. }
-            | CoreCommand::ScanLostPartition { .. }
-            | CoreCommand::SampleProcessBandwidth { .. }
-            | CoreCommand::SampleDeepSensors
-            | CoreCommand::ProfileBootTime
-            | CoreCommand::CaptureInstallBaseline { .. }
-            | CoreCommand::ListInstallTraces { .. }
-            | CoreCommand::ListVaultEntries { .. }
-            | CoreCommand::GetSpaceReclaimedAnalytics { .. }
-            | CoreCommand::EvaluateSmartCareContext { .. }
-            | CoreCommand::ImportCleanerMlXml { .. }
-            | CoreCommand::InspectPackageDiskOwnership { .. }
-            | CoreCommand::InspectActiveCleanBlockers { .. }
-            | CoreCommand::LoadMediaThumbnail { .. }
-            | CoreCommand::InspectBtrfsCompsize { .. }
-            | CoreCommand::ScanAgentUsage {
-                persist_offsets: false,
-            }
-            | CoreCommand::AuditMcpSecurity { .. }
-            | CoreCommand::AuditSecretHygieneAdvanced {
-                verify_live: false,
-                ..
-            }
-            | CoreCommand::MigrateMcpSecretToKeychain { dry_run: true, .. }
-            | CoreCommand::SampleMcpFirewall
-            | CoreCommand::ListAgentFlightSessions { .. }
-            | CoreCommand::RewindAgentFlightSession { dry_run: true, .. }
-            | CoreCommand::DeduplicateWorktreeReflinks { dry_run: true, .. }
-            | CoreCommand::ProposeSignedCleanupPlan { persist: false, .. }
-            | CoreCommand::VerifySignedCleanupProposal { .. }
-            | CoreCommand::ApplySignedCleanupProposal { dry_run: true, .. }
-            | CoreCommand::BuildCausalForensicsGraph { .. }
-            | CoreCommand::GetHelperStatus
-            | CoreCommand::InstallHelperService { dry_run: true }
-            | CoreCommand::UninstallHelperService { dry_run: true }
-            | CoreCommand::InspectFileLocks { .. }
-            | CoreCommand::SampleAggregatedApps { .. }
-            | CoreCommand::ListTriggerRules
-            | CoreCommand::ListAppSleepStates
-            | CoreCommand::SampleNetworkTimeline { .. }
-            | CoreCommand::SampleNetworkAnomalies
-            | CoreCommand::InspectNetworkPcap { .. }
-            | CoreCommand::ExplainEntity { .. }
-            | CoreCommand::ScanFilenameSanitize { .. }
-            | CoreCommand::ScanCorruptedVideosAndElf { .. }
-            | CoreCommand::ScanPupThreats { .. }
-            | CoreCommand::ListQuarantineEntries { .. }
-            | CoreCommand::VerifyMachineBundle { .. }
-            | CoreCommand::ListDatasetStatuses
-            | CoreCommand::AnalyzeDdrescueBadSectorImpact { .. }
-            | CoreCommand::BuildRecoveryMacbTimeline { .. }
-            | CoreCommand::SearchUnallocatedKeywords { .. }
-            | CoreCommand::DiffSnapperSnapshots { .. }
-            | CoreCommand::ReloadExternalCarvingRules { .. }
-            | CoreCommand::ProbeSmartStoryAndBenchmark {
-                run_benchmark: false,
-                ..
-            }
-            | CoreCommand::PlanEmergencyEvacuation { .. }
-            | CoreCommand::ScanVirtualRaid { .. }
-            | CoreCommand::ScanRemoteDiskSsh { .. }
-            | CoreCommand::PlanRemoteUpgrade { .. }
-            | CoreCommand::RunEcmpTraceroute { .. }
-            | CoreCommand::RenderPrometheusMetrics
-            | CoreCommand::ApplyDdrescueFillMode { dry_run: true, .. }
-            | CoreCommand::RollbackSnapperSnapshot { dry_run: true, .. }
-            | CoreCommand::ExecuteEmergencyEvacuation { dry_run: true, .. }
-            | CoreCommand::StitchCameraVideoAcr {
-                options: broomie_recovery::AcrStitchOptions { dry_run: true, .. },
-                ..
-            }
-            | CoreCommand::RepairMp4Streaming { dry_run: true, .. }
-            | CoreCommand::ApplyRemoteUpgrade { dry_run: true, .. }
-    )
+    cmd.command_policy().background_allowed
 }
 
 fn is_cancelled_error(err: &BroomieError) -> bool {
@@ -502,10 +378,8 @@ fn is_cancelled_error(err: &BroomieError) -> bool {
 
 /// Returns `true` if `cmd` mutates disk/system state (requiring graceful shutdown to wait).
 pub fn is_mutating_command(cmd: &CoreCommand) -> bool {
-    matches!(
-        cmd,
-        CoreCommand::CreateDiskImage { .. } | CoreCommand::CreateDdrescueImage { .. }
-    ) || !is_background_job_allowed(cmd)
+    let policy = cmd.command_policy();
+    matches!(policy.access_class, AccessClass::Mutating) || !policy.background_allowed
 }
 
 /// Returns `true` if `cmd` must never execute inside the headless daemon over IPC.
@@ -514,28 +388,7 @@ pub fn is_mutating_command(cmd: &CoreCommand) -> bool {
 /// client-local in-RAM secrets, or would let an IPC peer make the daemon run caller-supplied
 /// programs. `DaemonCoreBackend` routes every such command to its local in-process backend.
 pub fn is_elevated_ipc_rejected(cmd: &CoreCommand) -> bool {
-    match cmd {
-        CoreCommand::CleanItemsElevated { .. }
-        | CoreCommand::SetTouchId { .. }
-        | CoreCommand::SlimUniversalApps { .. }
-        | CoreCommand::InstallHelperService { dry_run: false }
-        | CoreCommand::UninstallHelperService { dry_run: false }
-        | CoreCommand::UnlockEncryptedVolume { .. }
-        // Optimize-VHD / diskpart require Administrator elevation (CORE-07).
-        | CoreCommand::CompactWslVhdx { .. }
-        // Full uninstalls may run elevated package-manager / UAC uninstallers (CORE-11).
-        | CoreCommand::UninstallApp {
-            remnants_only: false,
-            ..
-        } => true,
-        // Any command-carrying recommendation (elevated or not) embeds a caller-supplied
-        // program/args/elevation plan; never let the daemon execute it on an IPC peer's behalf
-        // (CORE-05). Advisory recommendations are never executed and stay daemon-safe.
-        CoreCommand::ApplyOptimization { recommendation, .. } => {
-            matches!(recommendation.action, OptimizationAction::Command { .. })
-        }
-        _ => false,
-    }
+    cmd.command_policy().elevated_ipc_rejected
 }
 
 struct ServerState {
@@ -565,7 +418,7 @@ impl ServerState {
     }
 
     fn is_persistent(&self) -> bool {
-        self.idle_duration.is_none() || self.config.embed_sentinel
+        self.idle_duration.is_none() || self.config.embed_sentinel || self.config.headless
     }
 
     async fn sample_resources_warm_or_live(&self) -> Result<ResourceSnapshot, BroomieError> {
@@ -650,7 +503,7 @@ impl DaemonServer {
     ) -> Result<Self, BroomieError> {
         let listener = DaemonListener::bind(&config.endpoint).await?;
         let state_notify = Arc::new(Notify::new());
-        let idle_duration = if config.embed_sentinel {
+        let idle_duration = if config.embed_sentinel || config.headless {
             None
         } else {
             idle_override.or_else(|| config.idle_timeout_secs.map(Duration::from_secs))
@@ -876,6 +729,7 @@ impl DaemonServer {
         if let Some(handle) = sentinel_task {
             drop(handle.await);
         }
+        state.backend.shutdown_process_write_batcher();
         Ok(())
     }
 }
@@ -1001,10 +855,25 @@ fn spawn_embedded_sentinel(state: Arc<ServerState>) -> tokio::task::JoinHandle<(
         let watch_paths = default_sentinel_watch_paths(&paths);
         if let Err(err) = run_sentinel_watcher(&watch_paths, &cancel, |candidate| {
             let storage = backend.storage();
-            if let Err(err) =
-                handle_sentinel_candidate_with_profile(&profile, &paths, storage, &candidate, true)
-            {
-                tracing::warn!(%err, app = %candidate.app_name, "embedded sentinel failed to handle candidate");
+            match handle_sentinel_candidate_with_profile(
+                &profile, &paths, storage, &candidate, true,
+            ) {
+                Ok(rec) => {
+                    backend.dispatch_core_alert_with_options(
+                        format!("Sentinel detected uninstalled app: {}", rec.app_name),
+                        format!(
+                            "Detected leftovers for '{}' ({} items, {} bytes). Run `broomie uninstall \"{}\" --remnants-only` to review.",
+                            rec.app_name, rec.remnant_count, rec.remnant_bytes, rec.app_name
+                        ),
+                        broomie_monitor::AlertSeverity::Warning,
+                        "sentinel",
+                        vec!["sentinel".to_string()],
+                        false,
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(%err, app = %candidate.app_name, "embedded sentinel failed to handle candidate");
+                }
             }
         }) {
             tracing::warn!(%err, "embedded sentinel watcher stopped");
@@ -1079,9 +948,10 @@ fn spawn_v13_fast_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
             }
             let has_rules = has_enabled_trigger_rules(&state.backend).await;
             let probalance_on = state.backend.config().probalance_policy.enabled;
-            let anomaly_on =
-                state.connected_clients.load(Ordering::SeqCst) > 0 || state.config.embed_sentinel;
-            if !has_rules && !probalance_on && !anomaly_on {
+            let anomaly_on = state.connected_clients.load(Ordering::SeqCst) > 0
+                || state.config.embed_sentinel
+                || state.config.headless;
+            if !has_rules && !probalance_on && !anomaly_on && !state.is_persistent() {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
@@ -1094,6 +964,10 @@ fn spawn_v13_fast_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {
                     if !has_clients_or_persistent(&state) {
                         continue;
+                    }
+                    let swept_volumes = state.backend.sweep_expired_unlocked_volumes();
+                    if swept_volumes > 0 {
+                        tracing::debug!(swept_volumes, "swept expired unlocked volume leases");
                     }
                     if has_enabled_trigger_rules(&state.backend).await
                         && let Ok(resources) = state.sample_resources_warm_or_live().await
@@ -1112,8 +986,7 @@ fn spawn_v13_fast_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
                     {
                         tracing::debug!(%err, "v0.13 probalance tick failed");
                     }
-                    if (state.connected_clients.load(Ordering::SeqCst) > 0
-                        || state.config.embed_sentinel)
+                    if anomaly_on
                         && let Err(err) = state.backend.run_v13_network_anomaly_tick().await
                     {
                         tracing::debug!(%err, "v0.13 network anomaly tick failed");
@@ -2183,6 +2056,7 @@ mod tests {
                 },
                 idle_timeout_secs: None,
                 embed_sentinel: false,
+                headless: false,
             },
             idle_duration: None,
             started_at: Instant::now(),
@@ -2822,5 +2696,54 @@ mod tests {
         assert!(state.shutdown.is_cancelled());
         drop(write_half);
         drop(server_handle.await);
+    }
+
+    #[tokio::test]
+    async fn headless_daemon_is_persistent_with_zero_clients_and_sweeps_unlocked_volumes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = test_server_state(&tmp, 4, 4, 4);
+        assert!(!state.config.headless);
+
+        let paths = crate::platform::StandardPaths::for_home(tmp.path().to_path_buf());
+        let backend = Arc::new(
+            crate::engine::RealCoreBackend::with_context(
+                crate::platform::PlatformProfile::detect(),
+                paths,
+                crate::config::BroomieConfig::default(),
+                None,
+            )
+            .expect("backend"),
+        );
+        let sock_dir = tmp.path().join("sock");
+        std::fs::create_dir_all(&sock_dir).expect("create sock dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod sock dir 0700");
+        }
+        let ep = DaemonEndpoint {
+            socket_path: sock_dir.join("headless.sock"),
+            lock_path: sock_dir.join("headless.lock"),
+        };
+        let srv = DaemonServer::bind_with_options(
+            DaemonServerConfig {
+                endpoint: ep,
+                idle_timeout_secs: Some(30),
+                embed_sentinel: false,
+                headless: true,
+            },
+            backend,
+            Some(Duration::from_millis(50)),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("bind headless daemon");
+        assert!(
+            srv.state.is_persistent(),
+            "headless=true must keep daemon persistent without idle exit"
+        );
+        assert!(has_clients_or_persistent(&srv.state));
+        assert_eq!(srv.state.backend.sweep_expired_unlocked_volumes(), 0);
     }
 }

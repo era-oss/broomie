@@ -22,7 +22,9 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(feature = "self-update")]
+use std::time::Instant;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use broomie_platform::{OsKind, PlatformProfile, StandardPaths};
 use serde::{Deserialize, Serialize};
@@ -32,13 +34,15 @@ use crate::error::BroomieError;
 use crate::macos_signing::UpdateSigningOutcome;
 #[cfg(target_os = "macos")]
 use crate::macos_signing::{MacosSigningKind, UpdateSigningPlan};
+#[cfg(feature = "self-update")]
+use crate::update::parse_sha256_checksum;
 #[cfg(target_os = "macos")]
 use crate::update::run_bounded_binary_command;
 use crate::update::{
     InstallPackaging, ReleaseAsset, Sha256Hasher, UpdateApplyResult, UpdateCheckResult,
     UpdatePackage, atomic_swap_binary_with_rollback, atomic_swap_file_from_path,
     detect_install_packaging_with, extract_binary_from_archive_bytes, is_newer_version,
-    parse_sha256_checksum, sha256_hex_matches, strip_v_prefix, validate_https_url,
+    sha256_hex_matches, strip_v_prefix, validate_https_url,
 };
 
 /// Default `CFBundleIdentifier` of `Broomie.app` (see `scripts/release/package-macos-dmg.sh`).
@@ -48,8 +52,11 @@ pub const BROOMIE_BUNDLE_ID: &str = "dev.broomie.app";
 pub const MAX_SELF_UPDATE_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
 const MAX_ARCHIVE_IN_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
+#[cfg(feature = "self-update")]
 const CHECKSUM_DOC_MAX_BYTES: usize = 1024 * 1024;
+#[cfg(feature = "self-update")]
 const DOWNLOAD_MAX_TIME_SECS: u64 = 1800;
+#[cfg(feature = "self-update")]
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(120);
 const HOMEBREW_UPGRADE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
@@ -1055,6 +1062,7 @@ pub fn verify_download(
     Ok(())
 }
 
+#[cfg(feature = "self-update")]
 struct HashingProgressWriter<'a, W: Write> {
     inner: &'a mut W,
     hasher: Sha256Hasher,
@@ -1064,6 +1072,7 @@ struct HashingProgressWriter<'a, W: Write> {
     on_progress: &'a mut dyn FnMut(UpdateProgress),
 }
 
+#[cfg(feature = "self-update")]
 impl<W: Write> Write for HashingProgressWriter<'_, W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.inner.write_all(buf)?;
@@ -1089,6 +1098,7 @@ impl<W: Write> Write for HashingProgressWriter<'_, W> {
     }
 }
 
+#[cfg(feature = "self-update")]
 fn map_update_http_err(err: broomie_platform::http::HttpClientError) -> BroomieError {
     match err {
         broomie_platform::http::HttpClientError::Cancelled => BroomieError::Cancelled,
@@ -1100,6 +1110,7 @@ fn map_update_http_err(err: broomie_platform::http::HttpClientError) -> BroomieE
     }
 }
 
+#[cfg(feature = "self-update")]
 fn fetch_expected_sha256(sha256_url: &str, asset_name: &str) -> Result<String, BroomieError> {
     validate_https_url(sha256_url, "sha256")?;
     let mut opts = broomie_platform::http::HttpRequestOptions::get(sha256_url);
@@ -1127,8 +1138,16 @@ fn fetch_expected_sha256(sha256_url: &str, asset_name: &str) -> Result<String, B
     })
 }
 
+#[cfg(not(feature = "self-update"))]
+fn fetch_expected_sha256(_sha256_url: &str, _asset_name: &str) -> Result<String, BroomieError> {
+    Err(BroomieError::Other(
+        "self-update feature is disabled in read-only build".to_string(),
+    ))
+}
+
 /// Streams `url` into `dest` via pure-Rust HTTPS (`broomie_platform::http`), reporting progress and
 /// honoring `cancel`. Returns `(bytes, sha256_hex)` of what was written.
+#[cfg(feature = "self-update")]
 fn stream_download(
     url: &str,
     dest: &Path,
@@ -1172,6 +1191,19 @@ fn stream_download(
         detail: String::new(),
     });
     Ok((bytes, digest))
+}
+
+#[cfg(not(feature = "self-update"))]
+fn stream_download(
+    _url: &str,
+    _dest: &Path,
+    _expected_size: Option<u64>,
+    _cancel: &CancellationToken,
+    _on_progress: &mut dyn FnMut(UpdateProgress),
+) -> Result<(u64, String), BroomieError> {
+    Err(BroomieError::Other(
+        "self-update feature is disabled in read-only build".to_string(),
+    ))
 }
 
 /// Returns `true` if `bytes` start with the ELF magic (`\x7FELF`), as AppImages do.
@@ -1979,6 +2011,23 @@ pub(crate) fn swap_staged_app_bundle(
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn swap_standalone_binary_with_privileged_fallback(
+    staged_bin: &Path,
+    target: &Path,
+) -> Result<(Option<PathBuf>, bool), BroomieError> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| BroomieError::Other("target binary has no parent directory".into()))?;
+    let writable = is_dir_writable(parent);
+    let (backup, used_priv) = swap_app_bundle_with_privileged_fallback(
+        writable,
+        || atomic_swap_file_from_path(staged_bin, target),
+        || swap_standalone_binary_privileged(staged_bin, target),
+    )?;
+    Ok((backup, used_priv))
+}
+
+#[cfg(target_os = "macos")]
 fn install_macos_dmg_with_options<F>(
     dmg: &Path,
     bundle: &Path,
@@ -2110,6 +2159,14 @@ where
     crate::macos_signing::clear_macos_quarantine(bundle);
     crate::macos_signing::refresh_launch_services(bundle);
     crate::macos_signing::verify_bundle_signature(bundle)?;
+    #[cfg(feature = "mutating-engine")]
+    if let Err(err) =
+        crate::engine::tools_optimize::helper_service::helper_service_support::sync_installed_macos_helper_for_bundle(
+            bundle,
+        )
+    {
+        tracing::warn!(%err, bundle = %bundle.display(), "failed synchronizing installed macOS helper after bundle update");
+    }
     Ok((backup, signing_outcome, tcc_regrant_hint))
 }
 
@@ -2323,6 +2380,52 @@ fn swap_app_bundle_privileged(new_app: &Path, bundle: &Path) -> Result<(), Broom
         BroomieError::ElevationAuthFailed(format!(
             "administrator authorization for updating {} failed: {err}",
             bundle.display()
+        ))
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn swap_standalone_binary_privileged(staged_bin: &Path, target: &Path) -> Result<(), BroomieError> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| BroomieError::Other("target binary has no parent directory".into()))?;
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| BroomieError::Other("target binary has no file name".into()))?;
+    let suffix = unique_suffix();
+    let stage_target = parent.join(format!(".{name}.update-{suffix}"));
+    let backup = parent.join(format!(".{name}.old-{suffix}"));
+    let script = [
+        "on run argv",
+        "set srcBin to quoted form of (item 1 of argv)",
+        "set dstBin to quoted form of (item 2 of argv)",
+        "set stageBin to quoted form of (item 3 of argv)",
+        "set backupBin to quoted form of (item 4 of argv)",
+        "do shell script \"/usr/bin/install -m 0755 \" & srcBin & \" \" & stageBin & \" || { /bin/rm -f \" & stageBin & \"; exit 1; }; /bin/mv \" & dstBin & \" \" & backupBin & \" || { /bin/rm -f \" & stageBin & \"; exit 1; }; if /bin/mv \" & stageBin & \" \" & dstBin & \"; then /bin/rm -f \" & backupBin & \"; else /bin/mv \" & backupBin & \" \" & dstBin & \"; /bin/rm -f \" & stageBin & \"; exit 1; fi\" with prompt \"Broomie needs administrator access to update the binary.\" with administrator privileges",
+        "end run",
+    ];
+    let mut args: Vec<String> = Vec::new();
+    for line in script {
+        args.push("-e".to_string());
+        args.push(line.to_string());
+    }
+    args.push("--".to_string());
+    for p in [staged_bin, target, stage_target.as_path(), backup.as_path()] {
+        args.push(p.to_string_lossy().into_owned());
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_bounded_binary_command(
+        "/usr/bin/osascript",
+        &arg_refs,
+        Duration::from_secs(600),
+        64 * 1024,
+    )
+    .map(|_| ())
+    .map_err(|err| {
+        BroomieError::ElevationAuthFailed(format!(
+            "administrator authorization for updating {} failed: {err}",
+            target.display()
         ))
     })
 }

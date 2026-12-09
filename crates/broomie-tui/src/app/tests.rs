@@ -2579,6 +2579,7 @@ async fn prepare_force_update_backend_stops_daemon_before_detaching_to_local() {
             endpoint: ep.clone(),
             idle_timeout_secs: None,
             embed_sentinel: false,
+            headless: false,
         },
         srv_backend,
         None,

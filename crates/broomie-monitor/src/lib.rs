@@ -42,9 +42,10 @@ pub use agents::{
 };
 pub use alert_sinks::{
     AlertDeliveryPolicy, AlertDeliveryReceipt, AlertNotification, AlertSinkBatchOutcome,
-    AlertSinkConfig, AlertSinkError, NtfyAuth, build_sink_http_request, dispatch_alert,
-    dispatch_alert_to_sinks,
+    AlertSinkConfig, AlertSinkError, NtfyAuth,
 };
+#[cfg(feature = "http-client")]
+pub use alert_sinks::{build_sink_http_request, dispatch_alert, dispatch_alert_to_sinks};
 pub use app_groups::{
     AggregatedAppGroup, aggregate_processes_by_app, aggregate_processes_with_classifier,
 };

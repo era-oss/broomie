@@ -7488,6 +7488,7 @@ pub fn format_agent_state(state: AgentState) -> &'static str {
 pub fn format_autostart_backend(backend: AutoStartBackend) -> &'static str {
     match backend {
         AutoStartBackend::LinuxXdgAutostart => "Linux XDG Autostart",
+        AutoStartBackend::LinuxSystemdUser => "Linux systemd --user",
         AutoStartBackend::MacOsLaunchAgent => "macOS LaunchAgent",
         AutoStartBackend::WindowsRegistryRun => "Windows Registry Run",
     }

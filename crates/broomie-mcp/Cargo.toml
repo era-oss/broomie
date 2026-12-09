@@ -11,7 +11,7 @@ description = "Safe read-only stdio MCP server for broomie"
 workspace = true
 
 [dependencies]
-broomie-core = { workspace = true }
+broomie-core = { workspace = true, default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -27,5 +27,7 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-broomie-core = { workspace = true, features = ["test-support"] }
+broomie-core = { workspace = true, default-features = false, features = [
+  "test-support",
+] }
 tempfile = { workspace = true }

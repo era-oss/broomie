@@ -11,7 +11,7 @@ description = "Bundled SQLite storage for broomie audit logs and Junk Radar tele
 workspace = true
 
 [dependencies]
-broomie-platform = { workspace = true }
+broomie-platform = { workspace = true, default-features = false }
 chrono = { workspace = true }
 flate2 = { workspace = true }
 rusqlite = { workspace = true, features = ["functions"] }

@@ -5,8 +5,8 @@ use std::path::Path;
 use std::process::Command;
 
 use broomie_core::{
-    BroomieConfig, CoreBackend, CoreCommand, CoreEvent, DeletionMode, MockCoreBackend,
-    RealCoreBackend, ScanProfile, daemon::server::is_mutating_command,
+    BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
+    MockCoreBackend, RealCoreBackend, ScanProfile, daemon::server::is_mutating_command,
     is_idempotent_retryable_command,
 };
 use broomie_monitor::{
@@ -90,9 +90,9 @@ async fn read_only_backend_rejects_helper_rpcs_and_mutations_with_isolation_erro
             .execute(cmd, tx, CancellationToken::new())
             .await
             .expect_err("read-only backend must reject helper RPC / mutation");
-        assert_eq!(
-            err.to_string(),
-            "read-only backend cannot access broomie-helper or mutate state"
+        assert!(
+            matches!(err, BroomieError::ReadOnly(_)),
+            "expected ReadOnly, got {err:?}"
         );
     }
 

@@ -675,6 +675,7 @@ pub enum TaskKind {
     ApplyRemoteUpgrade,
     RunEcmpTraceroute,
     RenderPrometheusMetrics,
+    ProbeSystemPermissions,
 }
 
 impl TaskKind {
@@ -893,6 +894,7 @@ impl TaskKind {
             CoreCommand::ApplyRemoteUpgrade { .. } => Self::ApplyRemoteUpgrade,
             CoreCommand::RunEcmpTraceroute { .. } => Self::RunEcmpTraceroute,
             CoreCommand::RenderPrometheusMetrics => Self::RenderPrometheusMetrics,
+            CoreCommand::ProbeSystemPermissions => Self::ProbeSystemPermissions,
         }
     }
 
@@ -1016,6 +1018,7 @@ impl TaskKind {
                 | Self::PlanRemoteUpgrade
                 | Self::RunEcmpTraceroute
                 | Self::RenderPrometheusMetrics
+                | Self::ProbeSystemPermissions
         )
     }
 
@@ -1210,6 +1213,7 @@ impl TaskKind {
             Self::ApplyRemoteUpgrade => Some(BusyOp::RemoteUpgradeApply),
             Self::RunEcmpTraceroute => Some(BusyOp::EcmpTraceroute),
             Self::RenderPrometheusMetrics => Some(BusyOp::PrometheusMetrics),
+            Self::ProbeSystemPermissions => None,
         }
     }
 }

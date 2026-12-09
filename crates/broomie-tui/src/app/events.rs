@@ -3876,6 +3876,7 @@ impl AppState {
                     self.set_banner(StatusLevel::Info, msg);
                 }
             }
+            CoreEvent::SystemPermissionsProbed(_) => {}
             CoreEvent::Error(msg) => {
                 self.apply_scoped_core_error(None, None, None, msg);
             }
